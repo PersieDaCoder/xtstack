@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-cargo build --locked -p xtstack-app
-bin="$target_dir/debug/xtstack"
+cargo build --locked -p xtstack-app -p xtstack-cli
+bin="$target_dir/debug/xtstack-gui"
+cli="$target_dir/debug/xtstack"
 
 "$bin" --paths
+"$cli" --json paths
 "$bin" --scene work --theme dark --settle --size 1440x900 --snap "$dist/smoke-linux.png"
 echo "snapshot: ok"
 

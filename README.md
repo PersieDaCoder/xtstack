@@ -1,6 +1,6 @@
 # XTStack
 
-A native desktop app for Azure DevOps work items and pull requests, across several accounts and organizations at the same time. Written in Rust with [Rune](https://github.com/anomalyco/rune). No browser engine inside.
+A native desktop app and command-line client for Azure DevOps work items and pull requests, across several accounts and organizations at the same time. Written in Rust with [Rune](https://github.com/anomalyco/rune). No browser engine inside.
 
 ![Home](screenshots/home.png)
 
@@ -27,7 +27,8 @@ Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0. Medians of 5 runs. XTStack
 | Sprint backlog and taskboard | Yes | Yes |
 | Queries | Yes, saved on your computer | Yes, shared with the team |
 | Pull request review, vote, merge | Yes | Yes |
-| Boards outside a sprint, capacity, pipelines, wiki, test plans | **No** | Yes |
+| Scriptable CLI and raw REST API access | Yes (`xtstack`; any Azure DevOps endpoint via `xtstack api`) | No |
+| Boards outside a sprint, capacity, pipelines, wiki, test plans | Desktop app: **No**; CLI: yes (typed commands and `xtstack api`) | Yes |
 
 ## Download and install
 
@@ -101,7 +102,7 @@ PATs are kept only in the system credential store: Keychain, Windows Credential 
 ## Current limits
 
 > [!WARNING]
-> Version 0.1.0. Saving from the screens is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
+> Version 0.1.0. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
 
 - Lists are read again in full every 2 minutes.
 - My work lists only items assigned to you. Use Query, Sprint, an ID or a URL for others.
@@ -116,10 +117,74 @@ PATs are kept only in the system credential store: Keychain, Windows Credential 
 
 The screenshots show demo data.
 
+
+## Command-line tool
+
+`xtstack` is the command-line client for the same accounts, routes, audit log and PATs as the desktop app. The desktop binary is `xtstack-gui`; the CLI binary is `xtstack`.
+
+```bash
+# Add an account. The PAT is read from the prompt or from standard input, never from argv.
+xtstack auth login --org varkeyeducation --project "Product Development - SXP" --pat-stdin < pat.txt
+xtstack auth list --json
+
+# Work items
+xtstack item list --mine --top 20
+xtstack item show 43731
+xtstack item update 43731 --state Active --field RemainingWork=4 --dry-run
+xtstack item update 43731 --state Active --field RemainingWork=4 --yes
+xtstack item create --type Task --title "Fix login" --description "Steps" --parent 43731 --yes
+xtstack item comment 43731 --text "Tested on dev" --yes
+
+# Queries, sprints, metadata
+xtstack query run --wiql "SELECT [System.Id] FROM WorkItems WHERE [System.State] = 'Active'"
+xtstack sprint list
+xtstack sprint items --sprint "Sprint 17"
+xtstack meta types
+
+# Pull requests
+xtstack pr list --to-review
+xtstack pr show <url-or-id>
+xtstack pr diff <id> --file src/app.ts
+xtstack pr comment <id> --file src/app.ts --line 42 --text "Nit" --yes
+xtstack pr vote <id> --vote approve --yes
+xtstack pr complete <id> --strategy squash --delete-source --yes
+
+# Admin and every other REST endpoint
+xtstack project list
+xtstack team list --project "Product Development - SXP"
+xtstack pipeline list
+xtstack api GET "/_apis/wit/workitems/43731?api-version=7.1"
+xtstack api POST "/_apis/wit/workitems/$Task?api-version=7.1" --body-file task.json --yes
+```
+
+Global flags: `--org`, `--project`, `--account`, `--team`, `--json`, `--dry-run`, `--yes`, `--quiet`, `--config-dir`, `--data-dir`.
+
+Writes show a preview and ask before sending unless `--yes` is passed; `--dry-run` never sends. Deletes need a matching `--confirm` value. The CLI writes the same `audit.jsonl` as the app. For headless use without a keychain, set `XTSTACK_PAT` together with `--org` (and `--project`): the PAT is used for that process and not saved.
+
+The CLI accepts only personal access tokens (PATs), same as the desktop app. It shares the system credential store and the same config/data folders (`xtstack paths`). On Linux and Windows it reads PATs saved by older app builds and keeps the new entries readable by both.
+
+An agent skill is included at `.agents/skills/xtstack/SKILL.md`. `.claude/skills` links to `../.agents/skills`, so Claude Code and clients that read `.agents/skills` (Codex, Pi and others) use the same skill.
+
+### Install the CLI
+
+The desktop packages include the CLI alongside the GUI:
+
+- Linux packages install `/usr/bin/xtstack` and `/usr/bin/xtstack-gui`.
+- macOS `XTStack.app/Contents/MacOS/xtstack` is the CLI; releases also include `xtstack-<version>-macos-<arch>-cli.tar.gz`.
+- Windows installs `xtstack.exe` next to `XTStack.exe` in `%LOCALAPPDATA%\Programs\XTStack`.
+
+From source:
+
+```bash
+cargo install --path crates/xtstack-cli
+xtstack completions bash > ~/.local/share/bash-completion/completions/xtstack
+```
+
 ## Build from source
 
 ```bash
 cargo run -p xtstack-app -- --demo
+cargo run -p xtstack-cli -- --help
 cargo test --workspace
 ```
 

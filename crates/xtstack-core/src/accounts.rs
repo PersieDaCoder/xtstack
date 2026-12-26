@@ -428,13 +428,26 @@ fn outcome(result: &Result<Receipt, WriteError>) -> Value {
     }
 }
 
+pub fn audit_write(path: &Path, write: &Write, result: &Result<Receipt, WriteError>, at: &str) {
+    let (target, what) = write.about();
+    let mut places: Vec<Value> = Vec::new();
+    for place in write.places() {
+        let row = json!({"org": place.org, "project": place.project, "account": place.account});
+        if !places.contains(&row) {
+            places.push(row);
+        }
+    }
+    let line = json!({"at": at, "places": places, "target": target, "what": what, "result": outcome(result)});
+    let _ = add_line(path, &line);
+}
+
 pub struct Desk {
     transport: Arc<dyn Transport + Send>,
     vault: Arc<dyn Vault>,
     file: PathBuf,
     old_file: Option<PathBuf>,
     now: fn() -> String,
-    open: Mutex<Option<Import>>,
+    open: Mutex<Option<(Option<SystemTime>, Import)>>,
     turn: Mutex<()>,
 }
 
@@ -448,13 +461,16 @@ impl Desk {
     }
 
     pub fn connections(&self) -> Result<Import, String> {
+        let stamp = fs::metadata(&self.file).and_then(|m| m.modified()).ok();
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = &*open {
+        if let Some((cached, found)) = &*open
+            && *cached == stamp
+        {
             return Ok(found.clone());
         }
         let found = self.connect(&load_book(&self.file)?);
         if found.problems.is_empty() {
-            *open = Some(found.clone());
+            *open = Some((stamp, found.clone()));
         }
         Ok(found)
     }
@@ -470,16 +486,7 @@ impl Desk {
     pub fn write(&self, write: &Write, reviewed: SystemTime) -> Result<Receipt, WriteError> {
         let found = self.connections().map_err(WriteError::Setup)?;
         let result = write_with(self.transport(), &found, write, reviewed);
-        let (target, what) = write.about();
-        let mut places: Vec<Value> = Vec::new();
-        for place in write.places() {
-            let row = json!({"org": place.org, "project": place.project, "account": place.account});
-            if !places.contains(&row) {
-                places.push(row);
-            }
-        }
-        let line = json!({"at": (self.now)(), "places": places, "target": target, "what": what, "result": outcome(&result)});
-        let _ = add_line(&self.audit_file(), &line);
+        audit_write(&self.audit_file(), write, &result, &(self.now)());
         result
     }
 
@@ -528,6 +535,7 @@ impl Desk {
             same_account(&verdict, expect.as_deref())?;
             return Ok(Done::Verdict(verdict));
         }
+        let _guard = self.lock_file().map_err(|e| Trouble::new(format!("cannot lock {}: {e}", self.file.display()), "Check that the folder is writable, then try again."))?;
         let mut book = load_book(&self.file).map_err(|e| Trouble::new(e, format!("Correct or move the file, then try again. The PATs in the {STORE} are safe.")))?;
         match order {
             Order::Load => return Ok(self.done(book, Vec::new())),
@@ -588,6 +596,15 @@ impl Desk {
     fn done(&self, book: Book, notes: Vec<String>) -> Done {
         let can_import = !book.imported && self.old_file.as_ref().is_some_and(|p| p.is_file());
         Done::Book { book, notes, can_import }
+    }
+
+    fn lock_file(&self) -> std::io::Result<fs::File> {
+        if let Some(folder) = self.file.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let file = fs::OpenOptions::new().create(true).read(true).write(true).open(self.file.with_file_name("accounts.lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 
     fn save(&self, book: &Book) -> Result<(), Trouble> {

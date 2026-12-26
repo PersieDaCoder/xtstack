@@ -1,6 +1,5 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod folders;
 mod hub;
 
 use std::process::ExitCode;
@@ -8,15 +7,13 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::SystemTime;
 
-use xtstack_core::accounts::{Desk, Vault};
+use xtstack_core::accounts::Desk;
 use xtstack_core::client::UreqTransport;
-use xtstack_core::credentials::Secret;
 use xtstack_core::store::Shelf;
 use xtstack_ui::app::{App as State, Mode, Screen};
 use rune::{App, Chrome, CloseResponse, QuitResponse};
-use rune::credentials::{CredentialError, Credentials};
 
-use folders::Folders;
+use xtstack_platform::{Folders, Keychain, keychain_smoke};
 use hub::{Hub, Post, clicked, keep_house};
 
 const APP_ID: &str = "dev.xtstack.app";
@@ -25,68 +22,11 @@ const LIVE_BY_DEFAULT: bool = !cfg!(debug_assertions);
 
 const WINDOW: Chrome = Chrome { full_size_content: false, ..Chrome::DEFAULT };
 
-const HELP: &str = "xtstack [--demo | --live | --paths | --keychain-smoke]
+const HELP: &str = "xtstack-gui [--demo | --live | --paths | --keychain-smoke]
   --demo            invented data, no network (default in a debug build)
   --live            data from Azure DevOps (default in a release build)
   --paths           print the folders of the app
   --keychain-smoke  write, read and delete a dummy secret in the credential store of the system";
-
-const STORE_HINT: &str = if cfg!(target_os = "linux") {
-    "no Secret Service is running. Install and start GNOME Keyring or KWallet, then try again"
-} else {
-    "this system has no credential store"
-};
-
-const SERVICE: &str = "dev.xtstack.pat";
-
-struct Keychain {
-    store: Credentials,
-}
-
-fn store_error(error: CredentialError) -> String {
-    match error {
-        CredentialError::Unsupported => STORE_HINT.to_owned(),
-        other => other.to_string(),
-    }
-}
-
-impl Vault for Keychain {
-    fn read(&self, name: &str) -> Result<Option<Secret>, String> {
-        let found = self.store.read_account(SERVICE, name).map_err(store_error)?;
-        let text = found.map(|c| String::from_utf8(c.secret().to_vec()).map(Secret::new)).transpose();
-        text.map_err(|_| "the saved PAT is not text".to_owned())
-    }
-
-    fn write(&self, name: &str, secret: &Secret) -> Result<(), String> {
-        self.store.write_account(SERVICE, name, secret.expose().as_bytes()).map_err(store_error)
-    }
-
-    fn delete(&self, name: &str) -> Result<(), String> {
-        self.store.delete_account(SERVICE, name).map(|_| ()).map_err(store_error)
-    }
-}
-
-fn keychain_smoke() -> Result<(), String> {
-    const SERVICE: &str = "dev.xtstack.smoke";
-    const ACCOUNT: &str = "dummy";
-    const DUMMY: &[u8] = b"dummy-not-a-token";
-    let store = Credentials::system();
-    if !store.is_persistent() {
-        return Err("the store is not the credential store of the system".into());
-    }
-    let step = |name: &str, error: &CredentialError| format!("{name}: {}", store_error(error.clone()));
-    store.write_account(SERVICE, ACCOUNT, DUMMY).map_err(|e| step("write", &e))?;
-    println!("write ok");
-    let read = store.read_account(SERVICE, ACCOUNT).map_err(|e| step("read", &e));
-    let same = read.as_ref().is_ok_and(|found| found.as_ref().is_some_and(|c| c.secret() == DUMMY));
-    println!("read {}", if same { "ok" } else { "fail" });
-    let gone = store.delete_account(SERVICE, ACCOUNT).map_err(|e| step("delete", &e))?;
-    println!("delete {}", if gone { "ok" } else { "fail" });
-    let left = store.read_account(SERVICE, ACCOUNT).map_err(|e| step("read after delete", &e))?;
-    println!("read after delete {}", if left.is_none() { "ok, nothing left" } else { "fail" });
-    read?;
-    if same && gone && left.is_none() { Ok(()) } else { Err("a step did not return the expected value".into()) }
-}
 
 fn asks_first(app: App<State>) -> App<State> {
     app.on_quit_request(|s, _| if s.may_leave() { QuitResponse::Quit } else { QuitResponse::Defer })
@@ -110,7 +50,7 @@ fn run_live() -> ExitCode {
     if let Err(error) = rune_notify::register(&rune_notify::Identity::new(APP_ID, "XTStack")) {
         eprintln!("xtstack: notifications are off: {error}");
     }
-    let vault = Arc::new(Keychain { store: Credentials::system() });
+    let vault = Arc::new(Keychain);
     let desk = Arc::new(Desk::new(Arc::new(UreqTransport::new(true)), vault, &folder, Some(old_file), stamp));
     let app = asks_first(App::new(xtstack_ui::spec(|| State::empty(Mode::Live))).chrome(WINDOW));
     let handle = app.handle();
