@@ -126,7 +126,7 @@ fn an_item_loads_with_its_family_links_comments_and_history() {
     let seen = fake.seen.lock().unwrap();
     assert!(seen.iter().all(|r| r.method == Method::Get || r.url.contains("/workitemsbatch?")));
     let read = seen.iter().find(|r| r.url.contains("/workitems/7?")).unwrap();
-    assert!(read.url.contains("$expand=relations") && read.headers.iter().any(|h| h.1 == basic("tok-work")));
+    assert!(read.url.contains("$expand=all") && read.headers.iter().any(|h| h.1 == basic("tok-work")));
     assert!(seen.iter().any(|r| r.url.contains("/contoso/Alpha%20One/_apis/wit/workItems/7/comments")));
 }
 

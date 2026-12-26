@@ -349,6 +349,8 @@ pub struct App {
     pub refresher: Option<Refresher>,
     /// Drops what the connection kept. A manual sync calls it before it reads.
     pub freshen: Option<Freshen>,
+    /// Drops replies that are kept, before a read that the user asks for.
+    pub fresh: Option<Refresher>,
     pub refreshing: bool,
     pub synced: Option<String>,
     notice_shown: Option<(String, f64)>,
@@ -478,6 +480,7 @@ impl App {
             recent: Vec::new(),
             refresher: None,
             freshen: None,
+            fresh: None,
             refreshing: false,
             synced: None,
             notice_shown: None,
@@ -525,6 +528,7 @@ impl App {
         if self.refreshing || self.loading {
             return;
         }
+        self.want_fresh();
         match self.screen {
             Screen::Sprint => self.reload_board(),
             Screen::Query if self.queries.ran.is_some() => self.run_query(),
@@ -569,6 +573,12 @@ impl App {
             self.read_home();
         }
         self.refresh();
+    }
+
+    pub(crate) fn want_fresh(&self) {
+        if let Some(forget) = &self.fresh {
+            forget();
+        }
     }
 
     pub fn receive(&mut self, snapshot: Snapshot) {

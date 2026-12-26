@@ -9,6 +9,7 @@ pub mod home;
 pub mod html;
 pub mod live;
 pub mod model;
+pub mod reuse;
 pub mod share;
 pub mod store;
 pub mod update;

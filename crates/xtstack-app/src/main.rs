@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use xtstack_core::accounts::Desk;
 use xtstack_core::cache::Cached;
 use xtstack_core::client::UreqTransport;
+use xtstack_core::reuse::Reuse;
 use xtstack_core::store::Shelf;
 use xtstack_ui::app::{App as State, Mode, Screen};
 use rune::{App, Chrome, CloseResponse, QuitResponse};
@@ -57,7 +58,7 @@ fn run_live() -> ExitCode {
     if std::env::var_os("XTSTACK_SYNC").is_some_and(|v| v == "1") {
         web = web.syncing(Some(data.join("sync.json")));
     }
-    let desk = Arc::new(Desk::new(Arc::new(web), vault, &folder, Some(old_file), stamp));
+    let desk = Arc::new(Desk::new(Arc::new(Reuse::new(web)), vault, &folder, Some(old_file), stamp));
     let app = asks_first(App::new(xtstack_ui::spec(|| State::empty(Mode::Live))).chrome(WINDOW));
     let handle = app.handle();
     let front = handle.clone();

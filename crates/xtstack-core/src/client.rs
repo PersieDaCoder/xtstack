@@ -114,9 +114,9 @@ impl UreqTransport {
             .max_redirects(0)
             .https_only(https_only)
             .timeout_global(Some(Duration::from_secs(60)))
-            // ureq keeps 3 by default: with 8 parallel reads, 5 would shake hands again each time.
-            .max_idle_connections_per_host(8)
-            .max_idle_connections(24)
+            // Reads run 8 wide and more. ureq keeps 3 per host by default and opens the others again.
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(16)
             .build();
         Self { agent: config.into() }
     }

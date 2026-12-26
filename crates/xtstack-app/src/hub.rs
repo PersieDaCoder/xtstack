@@ -123,6 +123,8 @@ impl Hub {
         let last = self.clone();
         s.dash.flusher = Some(Arc::new(move || last.flush()));
         let shared = Arc::new(Shared::new(SHARE));
+        let desk = self.desk.clone();
+        s.fresh = Some(Arc::new(move || desk.transport().forget()));
         self.install_reads(s, shared.clone());
         self.install_writes(s, shared);
         s.dash.notifier = Some(Arc::new(Toasts));
