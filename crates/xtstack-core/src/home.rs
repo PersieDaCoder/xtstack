@@ -645,7 +645,9 @@ pub fn view(data: &HomeData, marks: &Marks, lens: &Lens) -> HomeView {
         if reasons.is_empty() {
             if shown && watch.mine && watch.status == PrStatus::Active {
                 idle += 1;
-                out.waiting.push(watch.pr.key());
+                if !watch.pr.draft {
+                    out.waiting.push(watch.pr.key());
+                }
             }
             continue;
         }

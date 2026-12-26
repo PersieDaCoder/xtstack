@@ -481,7 +481,10 @@ fn the_loader_reads_home_with_get_and_queries_only() {
         .on(Method::Get, "/pullRequests/10/commits", commits("cara@x.com"))
         .on(Method::Get, "/threads?", reply(threads))
         .on(Method::Get, "/iterations?api", reply(json!({"value": [{"id": 1, "createdDate": t(-500)}, {"id": 2, "createdDate": t(-30)}]})))
-        .on(Method::Get, "policy/evaluations", reply(json!({"value": [{"evaluationId": "e", "status": "rejected", "configuration": {"isBlocking": true, "type": {"displayName": "Build"}}}]})))
+        .on(Method::Get, "policy/evaluations", reply(json!({"value": [
+            {"evaluationId": "m", "status": "rejected", "configuration": {"isBlocking": true, "type": {"id": "fa4e907d-c16b-4a4c-9dfa-4916e5d171ab", "displayName": "Require a merge strategy"}}},
+            {"evaluationId": "e", "status": "rejected", "configuration": {"isBlocking": true, "type": {"displayName": "Build"}}}
+        ]})))
         .on(Method::Get, "timeframe=current", reply(json!({"value": [{"id": "s", "name": "S1", "path": "Alpha\\S1", "attributes": {"finishDate": "2026-03-13T00:00:00Z"}}]})))
         .on(Method::Get, "workitemtypes", reply(json!({"value": [{"name": "Task", "states": [{"name": "Active", "category": "InProgress"}]}]})))
         .on(Method::Post, "/wiql", reply(json!({"workItems": [{"id": 45}]})))

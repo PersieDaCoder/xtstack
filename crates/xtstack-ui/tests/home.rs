@@ -330,8 +330,31 @@ fn due_dates_comments_and_waiting_rows_open_their_subject() {
 fn an_item_without_changes_for_days_is_marked() {
     let mut page = Page::new(live, true);
     let mut load = data().1;
-    let item = load.items.iter_mut().find(|w| w.category == "InProgress" && w.done.is_none()).unwrap();
-    item.item.changed = "2026-12-15T09:00:00Z".into();
+    for item in load.items.iter_mut().filter(|w| w.category == "InProgress" && w.done.is_none()) {
+        item.item.changed = "2026-12-15T09:00:00Z".into();
+    }
     reply(&mut page, load);
     assert!(page.under("home-progress").contains("No change"), "{}", page.under("home-progress"));
+}
+
+#[test]
+fn cached_comments_drafts_and_merged_rows_show_no_empty_facts() {
+    let mut page = Page::new(live, true);
+    let mut load = data().1;
+    for comment in load.prs.iter_mut().flat_map(|p| p.threads.iter_mut().flatten()).flat_map(|t| &mut t.comments) {
+        comment.body.clear();
+    }
+    let waiting = {
+        reply(&mut page, load.clone());
+        page.rt.state.dash.view.waiting.clone()
+    };
+    assert!(page.under("home-talk").contains("Reading the comments"), "{}", page.under("home-talk"));
+    assert!(!page.all().iter().filter_map(|e| e.key.as_ref()).any(|k| k.starts_with("talk-")));
+    load.prs.iter_mut().find(|w| w.pr.key() == waiting[0]).unwrap().pr.draft = true;
+    page.rt.update(|s, _| s.dash.clock = Some(NOW + 121_000));
+    page.settle();
+    reply(&mut page, load);
+    assert!(!page.rt.state.dash.view.waiting.contains(&waiting[0]));
+    assert!(page.under("home-flow").contains("draft"));
+    assert!(!page.under("home-done").contains(" of "), "{}", page.under("home-done"));
 }

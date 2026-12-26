@@ -186,7 +186,7 @@ fn steps(s: &App, k: &Kit) -> Vec<Step> {
     };
     let blocked = |r: &Reason| matches!(r, Reason::CheckFailed { .. } | Reason::Conflict);
     vec![
-        Step { name: "In review", count: mine.map_or(0, |g| g.idle), ink: t.second, solid: false, first: None },
+        Step { name: "In review", count: s.dash.view.waiting.len(), ink: t.second, solid: false, first: None },
         of("To answer", t.danger, false, |r| matches!(r, Reason::Comments { .. })),
         of("Blocked", t.danger, true, blocked),
         of("Ready", t.active_dot, true, |r| matches!(r, Reason::Ready)),
@@ -206,7 +206,9 @@ fn hatch(mut shape: Shape, [x, y, w, h]: [f32; 4], ink: Color) -> Shape {
 fn flow(s: &App, k: &Kit, tight: bool) -> El {
     let t = tone(k.dark);
     let steps = steps(s, k);
-    let total: usize = steps.iter().map(|s| s.count).sum();
+    let drafts = s.dash.view.groups.iter().map(|g| g.idle).sum::<usize>().saturating_sub(s.dash.view.waiting.len());
+    let total = steps.iter().map(|s| s.count).sum::<usize>() + drafts;
+    let total = if drafts == 0 { format!("{total} open") } else { format!("{total} open, {drafts} draft{}", if drafts == 1 { "" } else { "s" }) };
     let most = steps.iter().map(|s| s.count).max().unwrap_or(1).max(1) as f32;
     let bars: Vec<(f32, Color, bool)> = steps.iter().map(|s| (s.count as f32 / most, s.ink, s.solid)).collect();
     let chart = canvas_with(move |[w, h], _| {
@@ -255,7 +257,7 @@ fn flow(s: &App, k: &Kit, tight: bool) -> El {
         .gap(10.0)
         .role("group")
         .label("My open pull requests")
-        .child(row().w_full().items_center().child(words("My pull requests", HEADING, t.ink).truncate().role("heading")).child(row().grow(1.0)).child(words(format!("{total} open"), BODY, t.second)))
+        .child(row().w_full().items_center().child(words("My pull requests", HEADING, t.ink).truncate().role("heading")).child(row().grow(1.0)).child(words(total, BODY, t.second)))
         .child(heads)
         .child(chart.w_full().h(0.0).grow(1.0).min_h(0.0).a11y_hidden())
 }

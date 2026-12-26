@@ -25,6 +25,7 @@ pub const ALL: &[Scene] = &[
     ("home-empty", |s| {
         s.go(Screen::Home);
         s.dash.view.groups.clear();
+        s.dash.view.waiting.clear();
         s.dash.view.need_you = 0;
         s.dash.view.fresh = 0;
         s.dash.view.elsewhere = 0;
