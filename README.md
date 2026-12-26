@@ -1,6 +1,6 @@
 # XTStack
 
-A native desktop app and command-line client for Azure DevOps work items and pull requests, across several accounts and organizations at the same time. Written in Rust with [Rune](https://github.com/anomalyco/rune). No browser engine inside.
+A native desktop app and command-line client for Azure DevOps work items and pull requests, across several accounts and organizations at the same time. Written in Rust with [Rune](https://github.com/anomalyco/rune). **No browser engine inside.**
 
 ![Home](screenshots/home.png)
 
@@ -14,7 +14,7 @@ A native desktop app and command-line client for Azure DevOps work items and pul
 | Time from start to usable | 0.24 s | 6.8 s |
 | Installed size | 100 MB | nothing to install |
 
-Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0. Medians of 5 runs. XTStack ran the 0.1.0 release build with 10,000 demo work items and no network. Azure DevOps ran in Helium (Chromium 159), a new profile, not signed in, on the public project `dnceng/public`. Run `scripts/benchmark.sh all 5` to reproduce.
+Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0.
 
 **Features**
 
