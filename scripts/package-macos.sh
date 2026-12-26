@@ -25,6 +25,8 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/licenses"
 lipo -create "${bins[@]}" -output "$app/Contents/MacOS/xtstack-gui"
 lipo -create "${cli_bins[@]}" -output "$app/Contents/MacOS/xtstack"
+# A toolchain without a working rust-objcopy only warns and leaves the symbols in (about 20% of the size).
+strip "$app/Contents/MacOS/xtstack-gui" "$app/Contents/MacOS/xtstack"
 minimum=$(otool -l "${bins[0]}" | awk '$1 == "minos" { print $2; exit }')
 cp packaging/icon/xtstack.icns "$app/Contents/Resources/xtstack.icns"
 cp assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt THIRD-PARTY.md "$app/Contents/Resources/licenses/"
@@ -62,7 +64,7 @@ ditto -c -k --keepParent "$app" "$zip"
 cli_stage=$(mktemp -d)
 trap 'rm -rf "$stage" "$cli_stage"' EXIT
 mkdir -p "$cli_stage/xtstack-$version-macos-$arch"
-lipo -create "${cli_bins[@]}" -output "$cli_stage/xtstack-$version-macos-$arch/xtstack"
+cp "$app/Contents/MacOS/xtstack" "$cli_stage/xtstack-$version-macos-$arch/xtstack"
 cli_tar="$dist/xtstack-$version-macos-$arch-cli.tar.gz"
 rm -f "$cli_tar"
 tar -C "$cli_stage" -czf "$cli_tar" "xtstack-$version-macos-$arch"

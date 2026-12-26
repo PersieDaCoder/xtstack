@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
@@ -7,6 +8,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::credentials::Secret;
+use crate::memo::Memo;
 
 const HOSTS: [&str; 4] = ["dev.azure.com", "vssps.dev.azure.com", "app.vssps.visualstudio.com", "almsearch.dev.azure.com"];
 const READ_ONLY_POSTS: [&str; 2] = ["/_apis/wit/wiql", "/_apis/wit/workitemsbatch"];
@@ -89,10 +91,15 @@ pub trait Transport: Sync {
     fn pause(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
+
+    fn memo(&self) -> Option<&Memo> {
+        None
+    }
 }
 
 pub struct UreqTransport {
     agent: ureq::Agent,
+    memo: Memo,
 }
 
 impl UreqTransport {
@@ -102,12 +109,18 @@ impl UreqTransport {
             .max_redirects(0)
             .https_only(https_only)
             .timeout_global(Some(Duration::from_secs(60)))
+            // One per parallel reader, so a burst of reads does not handshake again. The default is 3.
+            .max_idle_connections_per_host(crate::live::WIDTH)
             .build();
-        Self { agent: config.into() }
+        Self { agent: config.into(), memo: Memo::default() }
     }
 }
 
 impl Transport for UreqTransport {
+    fn memo(&self) -> Option<&Memo> {
+        Some(&self.memo)
+    }
+
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
         let body = request.body.as_deref();
         let limit = Duration::from_secs(60 + body.map_or(0, |b| b.len() as u64 / SLOWEST_UPLOAD));
@@ -232,6 +245,41 @@ impl<'a> Client<'a> {
 
     pub fn account(&self) -> &str {
         &self.account
+    }
+
+    pub(crate) fn recall<T: Send + Sync + 'static>(&self, topic: &str, about: &str) -> Option<Arc<T>> {
+        self.transport.memo()?.get(topic, &self.about(about), self.token)
+    }
+
+    pub(crate) fn remember<T: Send + Sync + 'static>(&self, topic: &'static str, about: &str, keep: Duration, value: T) {
+        if let Some(memo) = self.transport.memo() {
+            memo.put(topic, &self.about(about), self.token, keep, Arc::new(value));
+        }
+    }
+
+    pub(crate) fn remembered<T: Clone + Send + Sync + 'static>(
+        &self,
+        topic: &'static str,
+        about: &str,
+        keep: Duration,
+        read: impl FnOnce() -> Result<T, AdoError>,
+    ) -> Result<T, AdoError> {
+        if let Some(value) = self.recall::<T>(topic, about) {
+            return Ok(T::clone(&value));
+        }
+        let value = read()?;
+        self.remember(topic, about, keep, value.clone());
+        Ok(value)
+    }
+
+    fn about(&self, about: &str) -> String {
+        format!("{}/{about}", self.org).to_lowercase()
+    }
+
+    fn forget(&self) {
+        if let Some(memo) = self.transport.memo() {
+            memo.forget(self.token);
+        }
     }
 
     pub fn get_json(&self, url: &str, operation: &'static str, scope: &'static str) -> Result<Value, AdoError> {
@@ -487,6 +535,7 @@ impl<'a> Client<'a> {
     }
 
     fn not_signed_in(&self, status: u16, call: &Call) -> AdoError {
+        self.forget();
         let hint = format!("not signed in (HTTP {status}: redirect, 203 or HTML reply); replace the PAT");
         AdoError { status: Some(status), ..self.error(ErrorKind::NotSignedIn, call.operation, hint) }
     }
@@ -568,6 +617,9 @@ impl<'a> Client<'a> {
     fn status_error(&self, response: &HttpResponse, call: &Call) -> AdoError {
         let status = response.status;
         let scope = call.scope;
+        if status == 401 {
+            self.forget();
+        }
         let (kind, mut hint) = match status {
             401 => (ErrorKind::Unauthorized, format!("HTTP 401: the PAT is wrong or expired, or lacks scope {scope}")),
             403 => (ErrorKind::Forbidden, format!("HTTP 403: no permission; check access rights and scope {scope}")),

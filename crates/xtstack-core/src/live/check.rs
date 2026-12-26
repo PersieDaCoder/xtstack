@@ -41,7 +41,8 @@ pub fn verify_with(transport: &dyn Transport, org: &str, token: &Secret, project
 pub fn projects_with_pull_requests(transport: &dyn Transport, org: &str, token: &Secret, names: &[String], ids: &[&str]) -> Vec<String> {
     let connection = Connection { key: org.to_owned(), org: org.to_owned(), project: String::new(), token: token.clone(), account: None };
     let Ok(session) = sign_in(transport, &connection) else { return Vec::new() };
-    let busy = par_map(names, |name| pull_requests_in(&session, Some(name), ids).is_ok_and(|found| !found.is_empty()));
+    let has = |name: &str, id: &str, role| pull_requests_in(&session, Some(name), id, role).is_ok_and(|found| !found.is_empty());
+    let busy = par_map(names, |name| ids.iter().any(|id| ["reviewerId", "creatorId"].iter().any(|role| has(name, id, role))));
     names.iter().zip(busy).filter(|(_, busy)| *busy).map(|(name, _)| name.clone()).collect()
 }
 

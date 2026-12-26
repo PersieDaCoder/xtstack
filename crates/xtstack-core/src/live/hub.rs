@@ -128,16 +128,19 @@ fn walk(node: &Value, path: &str, out: &mut Vec<Sprint>) {
     }
 }
 
+/// Work item types and states. The reply is large and rarely changes, so only the names are kept for a while.
 pub(super) fn read_kinds(session: &Session, place: &Project) -> Result<Vec<KindStates>, AdoError> {
-    let url = format!("{}/_apis/wit/workitemtypes?api-version=7.1", base(place, None));
-    let reply = session.client.get_json(&url, "read work item types", WORK)?;
-    Ok(list(&reply, "value")
-        .iter()
-        .map(|kind| KindStates {
-            kind: text(kind, "/name"),
-            states: list(kind, "states").iter().map(|s| (text(s, "/name"), text(s, "/category"))).collect(),
-        })
-        .collect())
+    session.client.remembered("kinds", &place.project, KINDS_KEPT, || {
+        let url = format!("{}/_apis/wit/workitemtypes?api-version=7.1", base(place, None));
+        let reply = session.client.get_json(&url, "read work item types", WORK)?;
+        Ok(list(&reply, "value")
+            .iter()
+            .map(|kind| KindStates {
+                kind: text(kind, "/name"),
+                states: list(kind, "states").iter().map(|s| (text(s, "/name"), text(s, "/category"))).collect(),
+            })
+            .collect())
+    })
 }
 
 pub fn load_sprints_with(transport: &dyn Transport, found: Import, place: &Project, team: Option<&str>) -> Result<SprintPlan, String> {

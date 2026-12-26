@@ -6,6 +6,7 @@ pub mod dates;
 pub mod home;
 pub mod html;
 pub mod live;
+pub mod memo;
 pub mod model;
 pub mod store;
 pub mod update;
