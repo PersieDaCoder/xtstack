@@ -65,8 +65,8 @@ Each number is the median of 5 runs. The range (lowest to highest run) is in bra
 
 | Package | Size |
 |---|---|
-| Windows installer | about 20 MB |
-| Linux packages | about 25 to 28 MB |
+| Windows installer | about 21 MB |
+| Linux packages | about 26 to 31 MB |
 | macOS disk image (Apple silicon and Intel) | about 57 MB |
 
 **Features**
