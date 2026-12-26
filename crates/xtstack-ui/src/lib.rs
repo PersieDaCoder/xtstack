@@ -7,6 +7,7 @@ mod dash;
 pub mod demo;
 pub mod html;
 mod grid;
+mod icons;
 mod inbox;
 mod item;
 mod many;
@@ -26,7 +27,7 @@ mod text;
 pub mod theme;
 mod work;
 
-use rune::{AppSpec, Cx, El, Tx, col, row};
+use rune::{AppSpec, Cx, El, Tx, col, icon, row};
 use rune_kit::{Combobox, ComboboxOption};
 
 use app::{ADD_PLACE, ALL_PROJECTS, App, PROJECT_KEY, ProjectChoice, Screen, left_text};
@@ -37,13 +38,14 @@ pub const SIZE: (f32, f32) = (1440.0, 900.0);
 
 fn rail(s: &App, k: &rune_kit::Kit) -> El {
     let t = tone(k.dark);
-    let mut out = col().key("rail").w(64.0).h_full().fill(t.panel).border_sides([0.0, 1.0, 0.0, 0.0], t.hairline).role("navigation").label("Screens");
+    let open = s.dash.settings.sidebar_open;
+    let mut out = col().key("rail").w(s.rail_w()).h_full().fill(t.panel).border_sides([0.0, 1.0, 0.0, 0.0], t.hairline).role("navigation").label("Screens");
     let entries = [
-        ("rail-home", "Home", "Home", "1", Screen::Home),
-        ("rail-work", "Work", "My work", "2", Screen::Work),
-        ("rail-prs", "PRs", "PRs: pull requests", "3", Screen::Inbox),
-        ("rail-sprint", "Sprint", "Sprint", "4", Screen::Sprint),
-        ("rail-query", "Query", "Query: work item queries", "5", Screen::Query),
+        ("rail-home", &icons::HOME, "Home", "Home", "1", Screen::Home),
+        ("rail-work", &icons::WORK, "Work", "My work", "2", Screen::Work),
+        ("rail-prs", &icons::PRS, "PRs", "PRs: pull requests", "3", Screen::Inbox),
+        ("rail-sprint", &icons::SPRINT, "Sprint", "Sprint", "4", Screen::Sprint),
+        ("rail-query", &icons::QUERY, "Query", "Query: work item queries", "5", Screen::Query),
     ];
     let home = match s.screen {
         Screen::Item | Screen::Review if s.from_home => Screen::Home,
@@ -51,14 +53,10 @@ fn rail(s: &App, k: &rune_kit::Kit) -> El {
         Screen::Review => Screen::Inbox,
         screen => screen,
     };
-    for (key, name, full, press, screen) in entries {
+    for (key, glyph, name, full, press, screen) in entries {
         let on = home == screen;
-        let mut cell = row()
-            .key(key)
-            .w_full()
-            .h(40.0)
-            .items_center()
-            .justify_center()
+        let ink = if on { t.ink } else { t.second };
+        let mut cell = rail_cell(key, open)
             .role("button")
             .label(full)
             .help(format!("{full} ({})", combo(press)))
@@ -68,9 +66,37 @@ fn rail(s: &App, k: &rune_kit::Kit) -> El {
         if on {
             cell = cell.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
         }
-        out = out.child(cell.child(label(name, if on { t.ink } else { t.second })));
+        out = out.child(cell.child(icon(glyph, 20.0).color(ink)).children(open.then(|| label(name, ink))));
     }
-    out
+    let (glyph, word, full) = if open {
+        (&icons::COLLAPSE, "Collapse", "Collapse the sidebar")
+    } else {
+        (&icons::EXPAND, "Expand", "Expand the sidebar")
+    };
+    let toggle = rail_cell("sidebar-toggle", open)
+        .role("button")
+        .label(full)
+        .help(full)
+        .focusable(true)
+        .hover_fill(t.ink.alpha(0.06))
+        .on_press(|s: &mut App| s.toggle_sidebar())
+        .child(icon(glyph, 20.0).color(t.second))
+        .children(open.then(|| label(word, t.second)));
+    let settings = rail_cell("settings-open", open)
+        .role("button")
+        .label("Settings")
+        .help("Settings")
+        .focusable(true)
+        .hover_fill(t.ink.alpha(0.06))
+        .on_press(|s: &mut App, tx: &mut Tx| s.open_settings(tx))
+        .child(icon(&icons::SETTINGS, 20.0).color(t.second))
+        .children(open.then(|| label("Settings", t.second)));
+    out.child(col().grow(1.0)).child(toggle).child(settings)
+}
+
+fn rail_cell(key: &'static str, open: bool) -> El {
+    let cell = row().key(key).w_full().h(40.0).items_center();
+    if open { cell.px(14.0).gap(10.0) } else { cell.justify_center() }
 }
 
 const ADD_LABEL: &str = "Add account or project";
@@ -170,13 +196,13 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .gap(12.0)
         .items_center()
         .child(project_switch(s, k, layer))
-        .child(pill(k, "Go to", Look::Outline).help(format!("Find or open anything: a command, a title, an ID or a URL ({})", combo("K"))).on_press(|s: &mut App, tx: &mut Tx| s.open_palette(tx)).build(k).key("palette-open"))
         .child(row().grow(1.0))
         .child(account)
         .children(new_item)
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    cx.zoom(f32::from(s.scale()) / 100.0);
     let dark = s.theme.unwrap_or_else(|| cx.system_dark());
     let k = theme::kit(dark);
     let t = tone(dark);

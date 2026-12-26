@@ -127,6 +127,8 @@ pub struct Settings {
     pub emails: Vec<(String, String)>,
     pub switches: Switches,
     pub widths: BTreeMap<String, f32>,
+    pub scale: Option<u16>,
+    pub sidebar_open: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

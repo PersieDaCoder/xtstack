@@ -1,7 +1,7 @@
 use rune::{Color, El, TextEdit, TextHighlight, Tx, col, el, row};
 use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput};
 
-use crate::app::{ALL_PROJECTS, App, Body, Change, DELETE_KEY, Extra, FACETS, Facet, Field, Pane, RAIL_W, SEARCH_KEY, Screen, Slot, is_long};
+use crate::app::{ALL_PROJECTS, App, Body, Change, DELETE_KEY, Extra, FACETS, Facet, Field, Pane, SEARCH_KEY, Screen, Slot, is_long};
 use crate::changes::{self, Line};
 use crate::choose::{chooser, tags};
 use crate::grid::{self, Col, fit};
@@ -593,7 +593,7 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
-    let span = window - RAIL_W;
+    let span = window - s.rail_w();
     let width = span - 1.0 - panes::shown(s, Pane::Preview, window, span);
     let left = col().key("work-list").h_full().child(filters(s, k, width, layer)).child(rule(k)).child(list(s, k, width)).child(sync(s, k, width));
     let pane = panes::shown(s, Pane::Preview, window, span);
