@@ -230,6 +230,11 @@ impl Shelf {
 
     pub fn forget(&self, org: &str, account: &str) -> Result<(), String> {
         let gone = |o: &str, a: &str| o.eq_ignore_ascii_case(org) && a.eq_ignore_ascii_case(account);
+        // The kept copy of the incremental sync holds items too; it is read again.
+        match fs::remove_file(self.folder.join("sync.json")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot remove sync.json: {}", error.kind())),
+            _ => {}
+        }
         if let Some(mut cached) = self.home()? {
             let data = &mut cached.data;
             data.prs.retain(|p| !gone(&p.pr.org, &p.pr.account));

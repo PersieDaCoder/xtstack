@@ -8,6 +8,7 @@ use std::sync::mpsc::channel;
 use std::time::SystemTime;
 
 use xtstack_core::accounts::Desk;
+use xtstack_core::cache::Cached;
 use xtstack_core::client::UreqTransport;
 use xtstack_core::store::Shelf;
 use xtstack_ui::app::{App as State, Mode, Screen};
@@ -51,7 +52,12 @@ fn run_live() -> ExitCode {
         eprintln!("xtstack: notifications are off: {error}");
     }
     let vault = Arc::new(Keychain);
-    let desk = Arc::new(Desk::new(Arc::new(UreqTransport::new(true)), vault, &folder, Some(old_file), stamp));
+    let mut web = Cached::new(UreqTransport::new(true));
+    // Off unless asked for: the reporting revisions are not yet proven against a real organization.
+    if std::env::var_os("XTSTACK_SYNC").is_some_and(|v| v == "1") {
+        web = web.syncing(Some(data.join("sync.json")));
+    }
+    let desk = Arc::new(Desk::new(Arc::new(web), vault, &folder, Some(old_file), stamp));
     let app = asks_first(App::new(xtstack_ui::spec(|| State::empty(Mode::Live))).chrome(WINDOW));
     let handle = app.handle();
     let front = handle.clone();

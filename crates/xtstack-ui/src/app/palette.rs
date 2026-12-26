@@ -30,7 +30,7 @@ impl Command {
         match self {
             Command::NewItem => "New item",
             Command::NewPull => "New pull request",
-            Command::Refresh => "Read the data again",
+            Command::Refresh => "Sync now",
             Command::Switch => "Switch project",
             Command::Review => "Review changes of the open item",
             Command::Submit => "Submit the open review",
@@ -261,7 +261,7 @@ impl App {
                 self.show(Screen::Inbox, tx);
                 self.start_pull(tx);
             }
-            Command::Refresh => self.refresh(),
+            Command::Refresh => self.sync_now(),
             Command::Switch => self.open_switcher(tx),
             Command::Review => self.open_review(),
             Command::Submit => self.open_submit(),

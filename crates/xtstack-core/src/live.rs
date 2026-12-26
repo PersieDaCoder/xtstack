@@ -19,6 +19,7 @@ mod hub;
 mod item;
 mod pull;
 mod read;
+mod sync;
 
 pub use check::{Verdict, projects_with_pull_requests, verify_with};
 pub use hub::{
@@ -259,7 +260,8 @@ pub(crate) fn work_item(session: &Session, value: &Value) -> Option<WorkItem> {
 }
 
 fn my_work_items(session: &Session) -> (Vec<WorkItem>, Vec<AdoError>) {
-    let ids = match wiql(session, MINE, WORK_ITEM_LIMIT) {
+    let followed = sync::follow(session);
+    let ids = match sync::wiql_since(session, followed.as_ref(), MINE, "", WORK_ITEM_LIMIT) {
         Ok(ids) => ids,
         Err(error) => return (Vec::new(), vec![error]),
     };
@@ -268,7 +270,12 @@ fn my_work_items(session: &Session) -> (Vec<WorkItem>, Vec<AdoError>) {
         let hint = format!("showing only the {WORK_ITEM_LIMIT} most recently changed items");
         errors.push(session.client.error(ErrorKind::Unexpected, "query work items", hint));
     }
-    match batch(session, &ids, &FIELDS, "read work items") {
+    let mut fields = FIELDS.to_vec();
+    if followed.is_some() {
+        // The fields of Home too, so that both share one kept copy of an item.
+        fields.extend(["System.CommentCount", "Microsoft.VSTS.Common.StateChangeDate"]);
+    }
+    match sync::batch_since(session, followed.as_ref(), &ids, &fields, "read work items") {
         Ok(values) => (values.iter().filter_map(|v| work_item(session, v)).collect(), errors),
         Err(error) => {
             errors.push(error);
@@ -309,6 +316,14 @@ fn pull_requests_in(session: &Session, project: Option<&str>, ids: &[&str]) -> R
 }
 
 fn my_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
+    // One list of the organization answers for every project. Ask project by project only if it is refused.
+    if only.len() != 1
+        && let Ok(mut found) = pull_requests_in(session, None, ids)
+    {
+        let wanted = |v: &Value| only.iter().any(|p| text(v, "/repository/project/name").eq_ignore_ascii_case(p));
+        found.retain(|v| only.is_empty() || wanted(v));
+        return (found, Vec::new());
+    }
     let names = if only.is_empty() { projects(session).unwrap_or_default() } else { only.to_vec() };
     let targets: Vec<Option<&str>> =
         if names.is_empty() { vec![None] } else { names.iter().map(|n| Some(n.as_str())).collect() };
@@ -533,6 +548,9 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
         })
         .collect();
     snapshot.errors = found.problems.into_iter().chain(errors.iter().map(AdoError::to_string)).collect();
+    if let Some(cache) = transport.cache() {
+        cache.save();
+    }
     (snapshot, errors)
 }
 

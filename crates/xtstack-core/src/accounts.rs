@@ -525,6 +525,18 @@ impl Desk {
 
     pub fn run(&self, order: Order) -> Result<Done, Trouble> {
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // Anything but a look at the list may change who is signed in, or asks to check it again.
+        // Forget before, so the order reads fresh, and after, so nothing read meanwhile stays.
+        struct Forget<'a>(&'a dyn Transport);
+        impl Drop for Forget<'_> {
+            fn drop(&mut self) {
+                self.0.forget();
+            }
+        }
+        let _forget = (!matches!(order, Order::Load)).then(|| {
+            self.transport.forget();
+            Forget(self.transport())
+        });
         if let Order::Verify { org, projects, token, expect } = order {
             let token = match (token, &expect) {
                 (Some(token), _) => token,

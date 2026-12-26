@@ -89,6 +89,9 @@ pub fn load_home_with(transport: &dyn Transport, found: Import, ask: &HomeAsk) -
     data.items = items(&work, &orgs, ask, &data.prs, &trouble);
     let (problems, retry_after) = trouble.0.into_inner().unwrap_or_else(|e| e.into_inner());
     data.problems = problems;
+    if let Some(cache) = transport.cache() {
+        cache.save();
+    }
     HomeLoad { data, retry_after }
 }
 
@@ -145,14 +148,14 @@ impl<'s, 'a> Org<'s, 'a> {
     }
 }
 
-fn completed(session: &Session, project: &str, ids: &[String], since: &str) -> Result<Vec<Value>, AdoError> {
+fn completed(session: &Session, project: Option<&str>, ids: &[String], since: &str) -> Result<Vec<Value>, AdoError> {
+    let scope = project.map(|p| format!("/{}", segment(p))).unwrap_or_default();
     let mut out = Vec::new();
     for id in ids {
         let url = format!(
-            "{BASE}/{}/{}/_apis/git/pullrequests?searchCriteria.status=completed&searchCriteria.creatorId={}\
+            "{BASE}/{}{scope}/_apis/git/pullrequests?searchCriteria.status=completed&searchCriteria.creatorId={}\
              &searchCriteria.queryTimeRangeType=closed&searchCriteria.minTime={}&$top={PAGE}&api-version=7.1",
             session.connection.org,
-            segment(project),
             segment(id),
             segment(since)
         );
@@ -182,8 +185,19 @@ fn pull_requests(org: &Org, found: &Import, ask: &HomeAsk, me: &[Me], trouble: &
         read |= failed.is_empty() || !mine.is_empty();
         values.extend(mine.into_iter().map(|v| (v, *session)));
         failures.extend(failed.into_iter().map(|e| (e, codes(session))));
-        for project in projects.iter().filter(|_| !ask.since.is_empty() && codes(session)) {
-            match completed(session, project, &org.ids, &ask.since) {
+        if ask.since.is_empty() || !codes(session) {
+            continue;
+        }
+        // As for the open ones: one list of the organization, and project by project if it is refused.
+        if projects.len() > 1
+            && let Ok(done) = completed(session, None, &org.ids, &ask.since)
+        {
+            let wanted = |v: &Value| projects.iter().any(|p| text(v, "/repository/project/name").eq_ignore_ascii_case(p));
+            values.extend(done.into_iter().filter(wanted).map(|v| (v, *session)));
+            continue;
+        }
+        for project in &projects {
+            match completed(session, Some(project), &org.ids, &ask.since) {
                 Ok(done) => values.extend(done.into_iter().map(|v| (v, *session))),
                 Err(error) => failures.push((error, false)),
             }
@@ -304,11 +318,14 @@ fn current_sprints(work: &[&Session], ask: &HomeAsk, trouble: &Trouble) -> Vec<C
 
 fn items(work: &[&Session], orgs: &[Org], ask: &HomeAsk, prs: &[PrWatch], trouble: &Trouble) -> Vec<ItemWatch> {
     let lists = par_map(work, |session| {
-        let mut ids = trouble.keep(wiql(session, MINE, WORK_ITEM_LIMIT)).unwrap_or_default();
-        ids.extend(trouble.keep(wiql(session, DONE, DONE_LIMIT)).unwrap_or_default());
+        let followed = sync::follow(session);
+        let mine = sync::wiql_since(session, followed.as_ref(), MINE, "", WORK_ITEM_LIMIT);
+        let mut ids = trouble.keep(mine).unwrap_or_default();
+        let done = sync::wiql_since(session, followed.as_ref(), DONE, &ask.since, DONE_LIMIT);
+        ids.extend(trouble.keep(done).unwrap_or_default());
         ids.sort_unstable();
         ids.dedup();
-        read_items(session, &ids, ask, trouble)
+        read_items(session, followed.as_ref(), &ids, ask, trouble)
     });
     let mut seen = HashSet::new();
     let mut found: Vec<(ItemWatch, &Session)> = Vec::new();
@@ -349,13 +366,13 @@ fn old_item<'b>(ask: &'b HomeAsk, watch: &ItemWatch) -> Option<&'b ItemWatch> {
     ask.before.iter().flat_map(|b| &b.items).find(|w| w.item.id == watch.item.id && w.item.org.eq_ignore_ascii_case(&watch.item.org))
 }
 
-fn read_items(session: &Session, ids: &[u64], ask: &HomeAsk, trouble: &Trouble) -> Vec<ItemWatch> {
+fn read_items(session: &Session, followed: Option<&sync::Followed>, ids: &[u64], ask: &HomeAsk, trouble: &Trouble) -> Vec<ItemWatch> {
     if ids.is_empty() {
         return Vec::new();
     }
     let mut fields = FIELDS.to_vec();
     fields.extend([COUNT, MOVED]);
-    let Some(values) = trouble.keep(batch(session, ids, &fields, "read work items")) else { return Vec::new() };
+    let Some(values) = trouble.keep(sync::batch_since(session, followed, ids, &fields, "read work items")) else { return Vec::new() };
     let place = Project { org: session.connection.org.clone(), project: session.connection.project.clone(), account: String::new() };
     let kinds = trouble.keep(read_kinds(session, &place)).unwrap_or_default();
     let today = crate::dates::millis(&ask.since);
@@ -393,10 +410,22 @@ fn link_pull_requests(found: &mut [(ItemWatch, &Session)], orgs: &[Org], prs: &[
     let mut links: Links = HashMap::new();
     for org in orgs {
         let ids: Vec<u64> = found.iter().filter(|(w, _)| w.item.org.eq_ignore_ascii_case(&org.name)).map(|(w, _)| u64::from(w.item.id)).collect();
+        // Links are kept between quick refreshes only; a deep one reads them all again.
+        let cache = org.sessions[0].client.cache().filter(|c| c.syncs());
+        let key = format!("{}||relations", org.name).to_lowercase();
+        let kept = cache.filter(|_| !ask.deep).map(|c| c.items(&key, &ids)).unwrap_or_default();
+        for (id, value) in &kept {
+            links.insert((org.name.to_lowercase(), *id as u32), linked(&org.name, value));
+        }
+        let ids: Vec<u64> = ids.into_iter().filter(|id| !kept.contains_key(id)).collect();
         for chunk in ids.chunks(PAGE) {
+            let epoch = cache.map(|c| c.epoch());
             let url = format!("{BASE}/{}/_apis/wit/workitemsbatch?api-version=7.1", org.name);
             let body = json!({ "ids": chunk, "$expand": "Relations", "errorPolicy": "omit" });
             let Some(reply) = trouble.keep(org.first(|s| s.client.post_read(&url, &body, "read links of work items", WORK))) else { continue };
+            if let Some((cache, epoch)) = cache.zip(epoch) {
+                cache.keep_items(&key, epoch, list(&reply, "value"));
+            }
             for value in list(&reply, "value").iter().filter(|v| !v.is_null()) {
                 let Some(id) = number(value, "/id") else { continue };
                 links.insert((org.name.to_lowercase(), id), linked(&org.name, value));
@@ -405,7 +434,7 @@ fn link_pull_requests(found: &mut [(ItemWatch, &Session)], orgs: &[Org], prs: &[
     }
     let mut states: HashMap<(String, u32), (Option<PrStatus>, Option<String>)> =
         prs.iter().map(|w| ((w.pr.org.to_lowercase(), w.pr.id), (Some(w.status), w.closed.clone()))).collect();
-    let old = ask.before.iter().flat_map(|b| &b.items).flat_map(|i| i.prs.iter().flatten()).filter(|p| p.status == Some(PrStatus::Completed));
+    let old = ask.before.iter().flat_map(|b| &b.items).flat_map(|i| i.prs.iter().flatten()).filter(|p| p.status == Some(PrStatus::Completed) || !ask.deep && p.status == Some(PrStatus::Abandoned));
     for pr in old {
         states.entry((pr.org.to_lowercase(), pr.id)).or_insert((pr.status, pr.closed.clone()));
     }

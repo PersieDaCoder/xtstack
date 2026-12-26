@@ -166,6 +166,8 @@ impl Hub {
         }));
         let hub = self.clone();
         let lists = shared.clone();
+        s.freshen = Some(Arc::new(move || hub.desk.transport().stale()));
+        let hub = self.clone();
         s.refresher = Some(Arc::new(move || {
             let lists = lists.clone();
             hub.run("ado-snapshot", move |hub| {
