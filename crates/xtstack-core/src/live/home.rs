@@ -2,7 +2,7 @@ use super::find::{Link, mentions, parse_link};
 use super::form::item_comments;
 use super::hub::{base, read_kinds};
 use super::item::artifact;
-use super::pull::{commits, iterations, pr_root, pr_status, raw_pr, reviewers};
+use super::pull::{commits, iterations, open_checks, pr_root, pr_status, raw_pr, reviewers};
 use super::*;
 use crate::home::{CurrentSprint, HomeData, ItemWatch, LinkedPr, Marks, Me, PrWatch, Said, Source, SourceState};
 use crate::model::{ItemComment, LinkTarget, PrStatus, Sprint};
@@ -248,7 +248,7 @@ fn watch(org: &Org, session: &Session, value: &Value, ask: &HomeAsk, me: &[Me], 
         pr.open_threads = talk.threads.iter().filter(|t| t.is_open()).count() as u32;
         (watch.threads, watch.my_last, watch.pr) = (Some(talk.threads), talk.my_last, pr);
     }
-    let checks = trouble.keep(org.first(|s| read_checks(s, &watch.project_id, watch.pr.id)));
+    let checks = trouble.keep(org.first(|s| open_checks(s, &watch.project_id, watch.pr.id)));
     watch.checks = checks.or(watch.checks);
     if !mine
         && watch.my_last.is_some()

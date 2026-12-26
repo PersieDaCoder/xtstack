@@ -34,7 +34,7 @@ pub fn age(now: i64, when: Option<&str>) -> String {
     }
 }
 
-fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool) -> El {
+fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool, detail: bool) -> El {
     let t = tone(k.dark);
     let id = row_id(entry);
     let chosen = s.dash.chosen.as_ref() == Some(&id);
@@ -48,7 +48,7 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool) -> El {
     let name_w = if matches!(entry.target, Target::Pr(_)) { if wide { 132.0 } else { 120.0 } } else { 44.0 };
     let title = TextStyle { weight: if entry.fresh { 600.0 } else { 400.0 }, ..BODY };
     let bare = matches!(&entry.reason, Reason::StillOpen { no_screenshot: true, .. });
-    let (cells, facts) = if wide { facts::cells(s, k, entry) } else { None }.unzip();
+    let (cells, facts) = if detail { facts::cells(s, k, entry) } else { None }.unzip();
     let mut shell = row()
         .key(format!("row-{id}"))
         .w_full()
@@ -61,13 +61,14 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool) -> El {
         .label(format!("{}{} {} {}{}{reason}{}", if entry.fresh { "New: " } else { "" }, entry.name, entry.title, facts.unwrap_or_default(), if bare { "No screenshot " } else { "" }, if when.is_empty() { String::new() } else { format!(" {when} ago") }))
         .focusable(true)
         .hover_fill(t.ink.alpha(0.04))
-        .child(row().w(name_w).child(words(entry.name.clone(), DATA, t.second).truncate()))
+        .child(facts::name(&entry.name, name_w, t.second))
         .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(entry.title.clone(), title, t.ink).truncate()));
     let mut why = row().gap(6.0).max_w(220.0).min_w(0.0).items_center().child(dot(mark)).child(words(if bare { "No screenshot".to_owned() } else { reason }, BODY, ink).truncate());
     if cells.is_some() {
         why = why.w(facts::REASON_W);
     }
-    shell = shell.children(cells).child(why).child(row().w(facts::AGE_W).justify_end().child(words(when, DATA, t.second)));
+    let done = !detail && matches!(entry.reason, Reason::Done(_));
+    shell = shell.children(cells).children((!done).then_some(why)).child(row().w(facts::AGE_W).justify_end().child(words(when, DATA, t.second)));
     if chosen {
         shell = shell.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
     }
@@ -89,13 +90,14 @@ fn group(s: &App, k: &Kit, group: &HomeGroup, wide: bool) -> El {
         let name = if shown < total { format!("Show all {total}") } else { "Show fewer".into() };
         pill(k, &name, Look::Outline).on_press(move |s: &mut App| s.toggle_group(kind)).build(k).key(format!("{}-all", key_of_group(kind)))
     });
-    head = if wide && LEFT.contains(&kind) {
+    let detail = wide && LEFT.contains(&kind);
+    head = if detail {
         head.child(facts::columns(k, kind == GroupKind::MyPrs)).child(row().w(facts::REASON_W + facts::AGE_W + 16.0).justify_end().children(all))
     } else {
         head.children(all)
     };
     let out = card(k).key(key_of_group(kind)).w_full().role("group").label(group_name(kind)).px(6.0).pt(4.0).pb(8.0).child(head);
-    out.children(group.rows.iter().take(shown).map(|r| line(s, k, r, wide)))
+    out.children(group.rows.iter().take(shown).map(|r| line(s, k, r, wide, detail)))
 }
 
 fn foot(s: &App, k: &Kit) -> El {

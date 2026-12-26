@@ -86,11 +86,20 @@ fn check(value: &Value, org: &str, project: &str) -> Option<Check> {
 }
 
 pub(crate) fn checks(session: &Session, project_id: &str, id: u32) -> Result<Vec<Check>, AdoError> {
+    evaluations(session, project_id, id, |_| true)
+}
+
+/// Azure DevOps rejects the merge strategy policy until a merge type is chosen, so an open pull request has not failed it.
+pub(super) fn open_checks(session: &Session, project_id: &str, id: u32) -> Result<Vec<Check>, AdoError> {
+    evaluations(session, project_id, id, |v| text(v, "/configuration/type/id") != MERGE_POLICY)
+}
+
+fn evaluations(session: &Session, project_id: &str, id: u32, keep: fn(&Value) -> bool) -> Result<Vec<Check>, AdoError> {
     let org = &session.connection.org;
     let artifact = segment(&format!("vstfs:///CodeReview/CodeReviewId/{project_id}/{id}"));
     let url = format!("{BASE}/{org}/{}/_apis/policy/evaluations?artifactId={artifact}&$top=200&api-version=7.1-preview.1", segment(project_id));
     let reply = session.client.get_json(&url, "read branch policies", CODE)?;
-    Ok(list(&reply, "value").iter().filter_map(|v| check(v, org, project_id)).collect())
+    Ok(list(&reply, "value").iter().filter(|v| keep(v)).filter_map(|v| check(v, org, project_id)).collect())
 }
 
 fn statuses(session: &Session, root: &str) -> Result<Vec<Check>, AdoError> {

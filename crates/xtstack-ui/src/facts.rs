@@ -1,6 +1,6 @@
 use xtstack_core::dates::{Day, millis};
 use xtstack_core::home::{HomeRow, ItemWatch, PrWatch, Target};
-use xtstack_core::model::{PrKey, PrStatus, Vote};
+use xtstack_core::model::{CheckState, PrKey, PrStatus, Vote};
 use rune::{Color, El, Key, Mods, TextStyle, Tx, col, row};
 use rune_kit::Kit;
 
@@ -120,7 +120,7 @@ pub fn cells(s: &App, k: &Kit, entry: &HomeRow) -> Option<(El, String)> {
     };
     let builds: Vec<_> = watch.checks.iter().flatten().filter(|c| c.build.is_some()).collect();
     let passed = builds.iter().filter(|c| c.passes()).count();
-    let (build, build_ink) = if builds.is_empty() { ("\u{2013}".to_owned(), t.second) } else { (format!("{passed}/{}", builds.len()), if builds.iter().any(|c| c.failed()) { t.danger } else { t.second }) };
+    let (build, build_ink) = if builds.is_empty() { ("\u{2013}".to_owned(), t.second) } else { (if passed == 0 && builds.iter().all(|c| !c.failed()) { if builds.iter().any(|c| c.state == CheckState::Running) { "Running".to_owned() } else { "Not run".to_owned() } } else { format!("{passed}/{}", builds.len()) }, if builds.iter().any(|c| c.failed()) { t.danger } else { t.second }) };
     let open = watch.threads.iter().flatten().filter(|c| c.is_open()).count();
     let threads = if watch.threads.is_none() { "\u{2013}".to_owned() } else { format!("{open} open") };
     let spoken = format!("{who} {build} {threads} ");
@@ -136,10 +136,13 @@ pub fn cells(s: &App, k: &Kit, entry: &HomeRow) -> Option<(El, String)> {
     ))
 }
 
+pub fn name(text: &str, width: f32, ink: Color) -> El {
+    let shell = row().w(width).min_w(0.0);
+    let Some((repo, id)) = text.rsplit_once(' ') else { return shell.child(words(text.to_owned(), DATA, ink).truncate()) };
+    shell.gap(6.0).child(row().min_w(0.0).shrink().child(words(repo.to_owned(), DATA, ink).truncate())).child(row().child(words(id.to_owned(), DATA, ink)))
+}
+
 fn held_by(watch: &PrWatch) -> String {
-    if watch.pr.draft {
-        return "Draft".into();
-    }
     let mut quiet: Vec<_> = watch.reviewers.iter().filter(|r| !r.declined && r.vote == Vote::NoVote).collect();
     quiet.sort_by_key(|r| !r.required);
     if let Some(first) = quiet.first() {
@@ -168,7 +171,7 @@ pub fn waiting(s: &App, k: &Kit) -> Option<El> {
                 .h(LINE_H)
                 .gap(12.0)
                 .items_center()
-                .child(row().w(122.0).child(words(name, DATA, t.second).truncate()))
+                .child(self::name(&name, 132.0, t.second))
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(watch.pr.title.clone(), BODY, t.ink).truncate()))
                 .child(row().max_w(130.0).min_w(0.0).child(words(who, BODY, t.second).truncate()))
                 .child(row().w(AGE_W).justify_end().child(words(since, DATA, t.second))),
@@ -186,6 +189,8 @@ pub fn talk(s: &App, k: &Kit) -> Option<El> {
             said.extend(last.map(|(at, comment)| (at, watch, thread, comment)));
         }
     }
+    let any = !said.is_empty();
+    said.retain(|entry| !entry.3.body.trim().is_empty());
     said.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let mut out = panel(k, "home-talk", "Latest comments", 0);
     for (_, watch, thread, comment) in said.iter().take(5) {
@@ -210,13 +215,16 @@ pub fn talk(s: &App, k: &Kit) -> Option<El> {
                 .child(row().w_full().pl(14.0).child(words(body, BODY, t.second).truncate())),
         );
     }
-    (!said.is_empty()).then_some(out)
+    if said.is_empty() {
+        out = out.child(row().px(12.0).h(LINE_H).items_center().child(words("Reading the comments", BODY, t.second)));
+    }
+    any.then_some(out)
 }
 
 pub fn progress(s: &App, k: &Kit) -> Option<El> {
     let t = tone(k.dark);
     let mut items: Vec<&ItemWatch> = open_items(s).filter(|w| w.category.eq_ignore_ascii_case("InProgress")).collect();
-    items.sort_by_key(|w| millis(&w.item.changed));
+    items.sort_by_key(|w| std::cmp::Reverse(millis(&w.item.changed)));
     let mut out = panel(k, "home-progress", "In progress", items.len());
     for watch in items.iter().take(5) {
         let still = millis(&watch.item.changed).map_or(0, |at| (s.now() - at) / 86_400_000);
@@ -231,7 +239,7 @@ pub fn progress(s: &App, k: &Kit) -> Option<El> {
                 .child(row().w(44.0).child(words(watch.item.id.to_string(), DATA, t.second)))
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(watch.item.title.clone(), BODY, t.ink).truncate()))
                 .child(words(text, BODY, if still >= STALE { t.danger } else { t.second }))
-                .child(row().w(AGE_W).justify_end().child(words(hours, DATA, t.second))),
+                .children((!hours.is_empty()).then(|| words(hours, DATA, t.second))),
         );
     }
     (!items.is_empty()).then_some(out)
