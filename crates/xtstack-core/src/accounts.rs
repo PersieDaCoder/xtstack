@@ -485,6 +485,8 @@ impl Desk {
 
     pub fn write(&self, write: &Write, reviewed: SystemTime) -> Result<Receipt, WriteError> {
         let found = self.connections().map_err(WriteError::Setup)?;
+        // The checks before a write must see the server as it is now.
+        self.transport.forget();
         let result = write_with(self.transport(), &found, write, reviewed);
         audit_write(&self.audit_file(), write, &result, &(self.now)());
         result
@@ -525,6 +527,10 @@ impl Desk {
 
     pub fn run(&self, order: Order) -> Result<Done, Trouble> {
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        // Every other order changes a PAT or checks one, so it must reach the server.
+        if !matches!(order, Order::Load) {
+            self.transport.forget();
+        }
         if let Order::Verify { org, projects, token, expect } = order {
             let token = match (token, &expect) {
                 (Some(token), _) => token,

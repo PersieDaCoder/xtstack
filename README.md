@@ -107,6 +107,7 @@ PATs are kept only in the system credential store: Keychain, Windows Credential 
 > Version 0.1.1. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
 
 - Lists are read again in full every 2 minutes.
+- Your identity, projects, work item types and the current sprint can be up to 10 minutes old. Refresh reads them again.
 - My work lists only items assigned to you. Use Query, Sprint, an ID or a URL for others.
 - A pull request with your commits shows only if you are also its author or a reviewer.
 - A deleted work item can be restored only from the message that appears after the delete.

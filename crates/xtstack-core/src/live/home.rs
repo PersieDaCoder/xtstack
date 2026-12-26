@@ -18,6 +18,8 @@ pub struct HomeAsk {
     pub emails: Vec<(String, String)>,
     pub since: String,
     pub deep: bool,
+    /// Only the pull requests: no work items and no sprints.
+    pub prs_only: bool,
     pub marks: Marks,
     pub before: Option<Box<HomeData>>,
 }
@@ -84,7 +86,7 @@ pub fn load_home_with(transport: &dyn Transport, found: Import, ask: &HomeAsk) -
         })
         .collect();
 
-    let work: Vec<&Session> = sessions.iter().filter(|s| is_routed(&found.routes, s, false)).collect();
+    let work: Vec<&Session> = sessions.iter().filter(|s| !ask.prs_only && is_routed(&found.routes, s, false)).collect();
     data.sprints = current_sprints(&work, ask, &trouble);
     data.items = items(&work, &orgs, ask, &data.prs, &trouble);
     let (problems, retry_after) = trouble.0.into_inner().unwrap_or_else(|e| e.into_inner());

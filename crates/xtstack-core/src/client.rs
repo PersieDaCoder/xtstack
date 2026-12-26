@@ -89,6 +89,9 @@ pub trait Transport: Sync {
     fn pause(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
+
+    /// The user asks for fresh data, or is about to write. A transport that keeps replies drops them.
+    fn forget(&self) {}
 }
 
 pub struct UreqTransport {
@@ -102,6 +105,9 @@ impl UreqTransport {
             .max_redirects(0)
             .https_only(https_only)
             .timeout_global(Some(Duration::from_secs(60)))
+            // Reads run 8 wide and more. ureq keeps 3 per host by default and opens the others again.
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(16)
             .build();
         Self { agent: config.into() }
     }

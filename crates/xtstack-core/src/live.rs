@@ -500,11 +500,13 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
     }
     let counts = par_map(&pending, |(pr, repo_id, session)| {
         let repo = if repo_id.is_empty() { &pr.repo } else { repo_id };
-        let url = format!(
-            "{}/pullRequests/{}/threads?api-version=7.1",
-            pr_url(&pr.org, &pr.project, repo),
-            pr.id
-        );
+        // The same address as Home uses, so that one read serves both. A name needs the project.
+        let base = if repo_id.is_empty() {
+            pr_url(&pr.org, &pr.project, repo)
+        } else {
+            format!("{BASE}/{}/_apis/git/repositories/{}", pr.org, segment(repo))
+        };
+        let url = format!("{base}/pullRequests/{}/threads?api-version=7.1", pr.id);
         threads(&session.client, &url).map(|t| open_threads(&t))
     });
     for ((mut pr, _, _), count) in pending.into_iter().zip(counts) {

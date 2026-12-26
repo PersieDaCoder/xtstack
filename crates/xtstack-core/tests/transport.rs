@@ -1,5 +1,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
@@ -78,4 +80,33 @@ fn a_write_without_an_answer_is_not_sent_again_by_the_transport() {
         assert!(seen.recv_timeout(Duration::from_secs(5)).is_ok());
         assert!(seen.recv_timeout(Duration::from_millis(300)).is_err(), "{method:?} was sent twice");
     }
+}
+
+#[test]
+fn a_second_wave_of_parallel_reads_opens_no_new_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x", listener.local_addr().unwrap());
+    let opened = Arc::new(AtomicUsize::new(0));
+    let count = opened.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut stream = stream.unwrap();
+            std::thread::spawn(move || {
+                while read_request(&mut stream).is_some() {
+                    std::thread::sleep(Duration::from_millis(100));
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+                }
+            });
+        }
+    });
+    let transport = UreqTransport::new(false);
+    for _ in 0..2 {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| transport.send(&request(Method::Get, &url, None)).unwrap());
+            }
+        });
+    }
+    assert_eq!(opened.load(Ordering::SeqCst), 8);
 }

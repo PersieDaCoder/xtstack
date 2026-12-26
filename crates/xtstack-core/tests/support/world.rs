@@ -2,14 +2,18 @@
 //! Payload sizes are made up: compare bytes with each other, not with a real organization.
 #![allow(dead_code)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use url::Url;
 use xtstack_core::client::{HttpRequest, HttpResponse, Method, Transport};
 use xtstack_core::credentials::{Connection, Import, Secret};
+use xtstack_core::home::{Due, HomeData, Pace};
 use xtstack_core::live::{self, HomeAsk, Limits, Link, Read, Request};
 use xtstack_core::model::*;
+use xtstack_core::reuse::Reuse;
 use xtstack_core::accounts::Place;
 use xtstack_core::write::{FieldEdit, ItemPatch, Spot, Write, field, write_with};
 
@@ -78,7 +82,7 @@ fn item(org: &str, id: u64, relations: bool) -> Value {
 }
 
 fn mine(id: u64) -> bool {
-    id % 3 == 0
+    id.is_multiple_of(3)
 }
 
 fn pull(org: &str, id: u64, status: &str) -> Value {
@@ -208,7 +212,7 @@ fn place(project: &str) -> Project {
     Project { org: org.into(), project: project.into(), account: ME.into() }
 }
 
-fn ask(deep: bool, before: Option<&xtstack_core::home::HomeData>) -> HomeAsk {
+fn ask(deep: bool, before: Option<&HomeData>) -> HomeAsk {
     HomeAsk { since: TODAY.into(), deep, before: before.cloned().map(Box::new), ..HomeAsk::default() }
 }
 
@@ -216,15 +220,75 @@ fn item_ref(id: u32) -> ItemRef {
     ItemRef { org: "contoso".into(), project: "Alpha".into(), account: ME.into(), id, kind: "Task".into(), title: String::new(), state: "Active".into(), assigned_to: String::new(), remaining: None }
 }
 
-fn read<T: Transport>(meter: &Meter<T>, what: Read) {
+/// The app's transport over the meter, or the meter alone to see what the reads ask for.
+pub enum Rig {
+    Direct(Meter<World>),
+    Reused(Box<Reuse<Meter<World>>>, Arc<AtomicU64>),
+}
+
+impl Rig {
+    pub fn new(delay: Duration, reuse: bool) -> Rig {
+        let meter = Meter::new(World, delay);
+        if !reuse {
+            return Rig::Direct(meter);
+        }
+        let seconds = Arc::new(AtomicU64::new(0));
+        let clock = seconds.clone();
+        Rig::Reused(Box::new(Reuse::with_clock(meter, move || Duration::from_secs(clock.load(Ordering::SeqCst)))), seconds)
+    }
+
+    pub fn meter(&self) -> &Meter<World> {
+        match self {
+            Rig::Direct(meter) => meter,
+            Rig::Reused(reuse, _) => reuse.inner(),
+        }
+    }
+
+    pub fn transport(&self) -> &dyn Transport {
+        match self {
+            Rig::Direct(meter) => meter,
+            Rig::Reused(reuse, _) => reuse.as_ref(),
+        }
+    }
+
+    pub fn at(&self, second: u64) {
+        if let Rig::Reused(_, clock) = self {
+            clock.store(second, Ordering::SeqCst);
+        }
+    }
+
+    pub fn now(&self) -> u64 {
+        match self {
+            Rig::Direct(_) => 0,
+            Rig::Reused(_, clock) => clock.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn measure<R>(&self, action: impl FnOnce(&dyn Transport) -> R) -> (Stats, R) {
+        self.meter().measure(|_| action(self.transport()))
+    }
+}
+
+/// What the deep tick starts: Home and the snapshot, side by side.
+fn home_and_snapshot(m: &dyn Transport, before: Option<&HomeData>) -> (HomeData, Snapshot) {
+    std::thread::scope(|scope| {
+        let home = scope.spawn(|| live::load_home_with(m, found(), &ask(true, before)).data);
+        let snapshot = live::load_snapshot_with(m, found()).0;
+        (home.join().expect("home"), snapshot)
+    })
+}
+
+fn read(meter: &dyn Transport, what: Read) {
     live::read_with(meter, found(), &what).unwrap_or_else(|e| panic!("{what:?}: {e}"));
 }
 
-fn screen<T: Transport>(meter: &Meter<T>, request: Request) {
+fn screen(meter: &dyn Transport, request: Request) {
     live::answer_with(meter, found(), &request).unwrap_or_else(|e| panic!("{request:?}: {e}"));
 }
 
-fn send<T: Transport>(meter: &Meter<T>, write: Write) {
+fn send(meter: &dyn Transport, write: Write) {
+    // `Desk::write` does this before every write.
+    meter.forget();
     write_with(meter, &found(), &write, SystemTime::now()).unwrap_or_else(|e| panic!("{e}"));
 }
 
@@ -233,51 +297,56 @@ pub struct Measured {
     pub stats: Stats,
 }
 
-/// Every user action, measured one at a time. The actions that the app runs together are run together.
-pub fn actions(delay: Duration) -> Vec<Measured> {
-    let meter = Meter::new(World, delay);
+/// Every user action, in the order of one session, 30 seconds apart. With `reuse`, the replies
+/// that the app would still hold are used, as in the running app.
+pub fn actions(delay: Duration, reuse: bool) -> Vec<Measured> {
+    let rig = Rig::new(delay, reuse);
     let mut out = Vec::new();
     macro_rules! action {
         ($name:literal, $body:expr) => {{
-            let (stats, result) = meter.measure($body);
+            rig.at(rig.now() + 30);
+            let (stats, result) = rig.measure($body);
             out.push(Measured { name: $name, stats });
             result
         }};
     }
 
     // What App::tick and Hub::install start at launch: Home, the snapshot and the update check.
-    let home = action!("startup", |m| std::thread::scope(|scope| {
-        let home = scope.spawn(|| live::load_home_with(m, found(), &ask(true, None)));
-        scope.spawn(|| live::load_snapshot_with(m, found()));
+    let (home, snapshot) = action!("startup", |m| std::thread::scope(|scope| {
         scope.spawn(|| xtstack_core::update::check(m).expect("update"));
-        home.join().expect("home")
-    }))
-    .data;
-    action!("home: cold, deep", |m| live::load_home_with(m, found(), &ask(true, None)));
+        home_and_snapshot(m, None)
+    }));
+    action!("home: refresh by hand", |m| {
+        m.forget();
+        live::load_home_with(m, found(), &ask(true, Some(&home)));
+    });
     action!("home: poll, lists (2 min)", |m| live::load_home_with(m, found(), &ask(false, Some(&home))));
     action!("home: poll, deep (5 min)", |m| live::load_home_with(m, found(), &ask(true, Some(&home))));
-    let snapshot = action!("snapshot (lists refresh)", |m| live::load_snapshot_with(m, found())).0;
-    action!("tick: 5 min (deep + snapshot)", |m| std::thread::scope(|scope| {
-        scope.spawn(|| live::load_home_with(m, found(), &ask(true, Some(&home))));
-        scope.spawn(|| live::load_snapshot_with(m, found()));
-    }));
+    action!("snapshot (lists refresh)", |m| live::load_snapshot_with(m, found()));
+    action!("tick: 5 min (deep + snapshot)", |m| home_and_snapshot(m, Some(&home)));
 
-    action!("open work item", |m| std::thread::scope(|scope| {
-        let wanted = item_ref(1001);
-        scope.spawn(|| live::load_item_detail_with(m, found(), &item_ref(1001)).expect("detail"));
-        scope.spawn(move || read(m, Read::Form(wanted)));
-        scope.spawn(|| read(m, Read::Kinds(place("Alpha"))));
-        scope.spawn(|| read(m, Read::Kind { place: place("Alpha"), kind: "Task".into() }));
-    }));
+    let open_item = |m: &dyn Transport| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| live::load_item_detail_with(m, found(), &item_ref(1001)).expect("detail"));
+            scope.spawn(|| read(m, Read::Form(item_ref(1001))));
+            scope.spawn(|| read(m, Read::Kinds(place("Alpha"))));
+            scope.spawn(|| read(m, Read::Kind { place: place("Alpha"), kind: "Task".into() }));
+        })
+    };
+    action!("open work item", open_item);
 
     let pr = snapshot.pull_requests.iter().find(|p| p.id == 101).cloned().expect("PR 101");
     let key = pr.key();
-    action!("open pull request", |m| std::thread::scope(|scope| {
-        scope.spawn(|| live::load_pr_detail_with(m, found(), &pr, Limits::default()).expect("diff"));
-        scope.spawn(|| read(m, Read::Overview(key.clone())));
-        scope.spawn(|| read(m, Read::Builds(key.clone())));
-    }));
+    let open_pull = |m: &dyn Transport| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| live::load_pr_detail_with(m, found(), &pr, Limits::default()).expect("diff"));
+            scope.spawn(|| read(m, Read::Overview(key.clone())));
+            scope.spawn(|| read(m, Read::Builds(key.clone())));
+        })
+    };
+    action!("open pull request", open_pull);
     action!("compare iterations", |m| read(m, Read::Compare { pr: Box::new(pr.clone()), from: 1, to: 3 }));
+    action!("open pull request again", open_pull);
 
     let sprint = action!("sprint: plan", |m| live::load_sprints_with(m, found(), &place("Alpha"), None).expect("plan")).sprints.remove(0);
     action!("sprint: items", |m| screen(m, Request::SprintItems { place: place("Alpha"), team: None, sprint: sprint.clone() }));
@@ -294,13 +363,18 @@ pub fn actions(delay: Duration) -> Vec<Measured> {
         read(m, Read::Branches { place: place("Alpha"), repo: "web".into(), wanted: String::new() });
     });
 
-    // `xtstack pr list` (crates/xtstack-cli/src/prs.rs) loads all of Home.
-    action!("cli: pr list", |m| live::load_home_with(m, found(), &HomeAsk::default()));
-
+    // A CLI command is its own process, so it starts with nothing kept.
+    action!("cli: pr list", |m| {
+        m.forget();
+        live::load_home_with(m, found(), &HomeAsk { prs_only: true, ..HomeAsk::default() })
+    });
     // `xtstack auth login` with all projects: verify once to list them, then verify them.
+    // `Desk::run` forgets before each, so both reach the server.
     action!("auth login (verify x2)", |m| {
         let token = Secret::new("tok-contoso".into());
+        m.forget();
         let first = live::verify_with(m, "contoso", &token, &[]).expect("verify");
+        m.forget();
         live::verify_with(m, "contoso", &token, &first.projects).expect("verify projects");
     });
 
@@ -311,25 +385,30 @@ pub fn actions(delay: Duration) -> Vec<Measured> {
     out
 }
 
-/// One hour with the app open and nothing changing, driven by the real `Pace` of Home.
-/// Returns the number of list polls, the number of deep polls and the requests they made.
-pub fn idle_hour(measured: &[Measured]) -> (usize, usize, Stats) {
-    use xtstack_core::home::{Due, Pace};
-    let cost = |name: &str| &measured.iter().find(|m| m.name == name).expect(name).stats;
+/// One hour with the app open and nothing changing, run for real at the times that `Pace` of
+/// Home gives. Returns the list polls, the deep polls and the requests they made.
+pub fn idle_hour(reuse: bool) -> (usize, usize, Stats) {
+    let rig = Rig::new(Duration::ZERO, reuse);
+    let (mut home, _) = home_and_snapshot(rig.transport(), None);
+    rig.meter().take();
     let mut pace = Pace::default();
     pace.done(Due::Deep, 0, None);
     let (mut lists, mut deep) = (0, 0);
-    for second in 1..=3600_i64 {
-        if let Some(due) = pace.due(second * 1000) {
-            match due {
-                Due::Deep => deep += 1,
-                Due::Lists => lists += 1,
-            }
-            pace.done(due, second * 1000, None);
-        }
-    }
     let mut total = Stats::default();
-    total.add(cost("home: poll, lists (2 min)"), lists);
-    total.add(cost("tick: 5 min (deep + snapshot)"), deep);
+    for second in 1..=3600_u64 {
+        let Some(due) = pace.due(second as i64 * 1000) else { continue };
+        rig.at(second);
+        let (stats, next) = rig.measure(|m| match due {
+            Due::Deep => home_and_snapshot(m, Some(&home)).0,
+            Due::Lists => live::load_home_with(m, found(), &ask(false, Some(&home))).data,
+        });
+        match due {
+            Due::Deep => deep += 1,
+            Due::Lists => lists += 1,
+        }
+        home = next;
+        total.add(&stats, 1);
+        pace.done(due, second as i64 * 1000, None);
+    }
     (lists, deep, total)
 }

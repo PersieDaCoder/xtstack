@@ -188,6 +188,7 @@ impl App {
     }
 
     pub fn read_home(&mut self) {
+        self.want_fresh();
         self.dash.pace = Pace::default();
         self.ask_home(Due::Deep);
     }
@@ -210,6 +211,7 @@ impl App {
             emails: self.dash.settings.emails.clone(),
             since: xtstack_core::dates::iso(self.day_start()),
             deep: due == Due::Deep,
+            prs_only: false,
             marks: self.dash.marks.clone(),
             before: self.dash.data.clone().map(Box::new),
         };

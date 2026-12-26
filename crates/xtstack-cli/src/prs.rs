@@ -365,7 +365,7 @@ pub fn run(command: PrCmd, ctx: &Context) -> Result<(), String> {
 fn list(mine: bool, to_review: bool, top: Option<usize>, ctx: &Context) -> Result<(), String> {
     let found = ctx.found()?;
     let emails = Shelf::new(&ctx.folders.data).settings().map(|s| s.emails).unwrap_or_default();
-    let ask = HomeAsk { emails, ..HomeAsk::default() };
+    let ask = HomeAsk { emails, prs_only: true, ..HomeAsk::default() };
     let data = load_home_with(ctx.transport(), found, &ask).data;
     let mut prs: Vec<&xtstack_core::home::PrWatch> = data
         .prs

@@ -57,7 +57,8 @@ pub fn load_item_detail_with(transport: &dyn Transport, found: Import, wanted: &
 
 fn item_detail(session: &Session, id: u32) -> Result<ItemDetail, AdoError> {
     let org = &session.connection.org;
-    let url = format!("{BASE}/{org}/_apis/wit/workitems/{id}?$expand=relations&api-version=7.1");
+    // `all` is what the form reads at the same time, so one read serves both.
+    let url = format!("{BASE}/{org}/_apis/wit/workitems/{id}?$expand=all&api-version=7.1");
     let value = session.client.get_json(&url, "read work item", WORK)?;
     let Some(item) = work_item(session, &value) else {
         let hint = "the reply has no work item".to_string();

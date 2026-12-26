@@ -119,6 +119,8 @@ impl Hub {
         }));
         let last = self.clone();
         s.dash.flusher = Some(Arc::new(move || last.flush()));
+        let desk = self.desk.clone();
+        s.fresh = Some(Arc::new(move || desk.transport().forget()));
         self.install_reads(s);
         self.install_writes(s);
         s.dash.notifier = Some(Arc::new(Toasts));
