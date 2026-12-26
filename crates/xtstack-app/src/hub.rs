@@ -7,6 +7,7 @@ use xtstack_core::accounts::{Desk, Order};
 use xtstack_core::home::Event;
 use xtstack_core::live::{self, HomeAsk, Limits, Read};
 use xtstack_core::model::{ItemRef, PrKey, Project, PullRequest, Snapshot};
+use xtstack_core::share::Shared;
 use xtstack_core::store::{self, Shelf};
 use xtstack_core::write::Write;
 use xtstack_ui::app::{App as State, Keep, Notifier, Saver, Screen, Stored, keep};
@@ -15,6 +16,8 @@ use rune_notify::{Click, Notification};
 
 const FLUSH: Duration = Duration::from_secs(3);
 const LOG_LINES: usize = 50;
+/// Long enough for the two list loads of one tick to meet, short enough for a manual refresh.
+const SHARE: Duration = Duration::from_secs(10);
 
 pub type Change = Box<dyn FnOnce(&mut State, &mut Tx) + Send>;
 pub type Post = Arc<dyn Fn(Change) + Send + Sync>;
@@ -119,8 +122,9 @@ impl Hub {
         }));
         let last = self.clone();
         s.dash.flusher = Some(Arc::new(move || last.flush()));
-        self.install_reads(s);
-        self.install_writes(s);
+        let shared = Arc::new(Shared::new(SHARE));
+        self.install_reads(s, shared.clone());
+        self.install_writes(s, shared);
         s.dash.notifier = Some(Arc::new(Toasts));
         match store::load_queries(&self.queries) {
             Ok(queries) => {
@@ -135,7 +139,7 @@ impl Hub {
         s.check_update();
     }
 
-    fn install_reads(&self, s: &mut State) {
+    fn install_reads(&self, s: &mut State, shared: Arc<Shared>) {
         let hub = self.clone();
         s.loader = Some(Arc::new(move |pr: PullRequest| {
             hub.run("ado-pr-detail", move |hub| {
@@ -161,10 +165,12 @@ impl Hub {
             });
         }));
         let hub = self.clone();
+        let lists = shared.clone();
         s.refresher = Some(Arc::new(move || {
-            hub.run("ado-snapshot", |hub| {
+            let lists = lists.clone();
+            hub.run("ado-snapshot", move |hub| {
                 let snapshot = match hub.desk.connections() {
-                    Ok(found) => live::load_snapshot_with(hub.desk.transport(), found).0,
+                    Ok(found) => live::load_snapshot_with(&lists.over(hub.desk.transport()), found).0,
                     Err(error) => Snapshot { errors: vec![error], ..Snapshot::default() },
                 };
                 Some(Box::new(move |s, tx| {
@@ -185,8 +191,9 @@ impl Hub {
         }));
         let hub = self.clone();
         s.dash.loader = Some(Arc::new(move |ask: HomeAsk| {
+            let shared = shared.clone();
             hub.run("ado-home", move |hub| {
-                let load = hub.desk.connections().map(|found| live::load_home_with(hub.desk.transport(), found, &ask));
+                let load = hub.desk.connections().map(|found| live::load_home_with(&shared.over(hub.desk.transport()), found, &ask));
                 Some(Box::new(move |s, _| s.receive_home(load)))
             });
         }));
@@ -199,11 +206,13 @@ impl Hub {
         }));
     }
 
-    fn install_writes(&self, s: &mut State) {
+    fn install_writes(&self, s: &mut State, shared: Arc<Shared>) {
         let hub = self.clone();
         s.out.writer = Some(Arc::new(move |ticket: u32, write: Write, reviewed: SystemTime| {
+            let shared = shared.clone();
             hub.run("ado-write", move |hub| {
                 let result = hub.desk.write(&write, reviewed);
+                shared.forget();
                 Some(Box::new(move |s, tx| s.receive_write(ticket, result, tx)))
             });
         }));
@@ -345,6 +354,16 @@ mod tests {
         assert_eq!(room.rt.state.screen, Screen::Home);
         assert_eq!(room.rt.state.items.iter().map(|i| i.id).collect::<Vec<_>>(), [7]);
         assert_eq!(room.wrote(), 0);
+    }
+
+    #[test]
+    fn the_two_loads_of_a_start_ask_who_you_are_once() {
+        let room = room();
+        // The start has run the list refresh. The Home read and one more refresh follow at once.
+        (room.rt.state.dash.loader.clone().unwrap())(HomeAsk { deep: true, ..HomeAsk::default() });
+        (room.rt.state.refresher.clone().unwrap())();
+        let asked = |part: &str| room.web.urls().iter().filter(|url| url.contains(part)).count();
+        assert_eq!((asked("connectionData"), asked("searchCriteria.creatorId")), (1, 1));
     }
 
     #[test]
