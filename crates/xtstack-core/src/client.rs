@@ -9,7 +9,7 @@ use url::Url;
 use crate::credentials::Secret;
 
 const HOSTS: [&str; 4] = ["dev.azure.com", "vssps.dev.azure.com", "app.vssps.visualstudio.com", "almsearch.dev.azure.com"];
-const READ_ONLY_POSTS: [&str; 2] = ["/_apis/wit/wiql", "/_apis/wit/workitemsbatch"];
+pub(crate) const READ_ONLY_POSTS: [&str; 2] = ["/_apis/wit/wiql", "/_apis/wit/workitemsbatch"];
 const ATTEMPTS: u32 = 3;
 const LONGEST_PAUSE: u64 = 60;
 const JSON_LIMIT: u64 = 32 * 1024 * 1024;
