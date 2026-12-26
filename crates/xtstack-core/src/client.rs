@@ -6,10 +6,11 @@ use base64::Engine;
 use serde_json::Value;
 use url::Url;
 
+use crate::cache::Cache;
 use crate::credentials::Secret;
 
 const HOSTS: [&str; 4] = ["dev.azure.com", "vssps.dev.azure.com", "app.vssps.visualstudio.com", "almsearch.dev.azure.com"];
-const READ_ONLY_POSTS: [&str; 2] = ["/_apis/wit/wiql", "/_apis/wit/workitemsbatch"];
+pub(crate) const READ_ONLY_POSTS: [&str; 2] = ["/_apis/wit/wiql", "/_apis/wit/workitemsbatch"];
 const ATTEMPTS: u32 = 3;
 const LONGEST_PAUSE: u64 = 60;
 const JSON_LIMIT: u64 = 32 * 1024 * 1024;
@@ -89,6 +90,14 @@ pub trait Transport: Sync {
     fn pause(&self, duration: Duration) {
         std::thread::sleep(duration);
     }
+
+    /// What this transport keeps between requests, if anything.
+    fn cache(&self) -> Option<&Cache> {
+        None
+    }
+
+    /// Drops everything kept, because an account or a PAT changed.
+    fn forget(&self) {}
 }
 
 pub struct UreqTransport {
@@ -102,6 +111,9 @@ impl UreqTransport {
             .max_redirects(0)
             .https_only(https_only)
             .timeout_global(Some(Duration::from_secs(60)))
+            // ureq keeps 3 by default: with 8 parallel reads, 5 would shake hands again each time.
+            .max_idle_connections_per_host(8)
+            .max_idle_connections(24)
             .build();
         Self { agent: config.into() }
     }
@@ -232,6 +244,10 @@ impl<'a> Client<'a> {
 
     pub fn account(&self) -> &str {
         &self.account
+    }
+
+    pub(crate) fn cache(&self) -> Option<&'a Cache> {
+        self.transport.cache()
     }
 
     pub fn get_json(&self, url: &str, operation: &'static str, scope: &'static str) -> Result<Value, AdoError> {

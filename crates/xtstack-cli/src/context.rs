@@ -3,6 +3,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
 use xtstack_core::accounts::{Book, Desk, Done, Order, Trouble, parse_address};
+use xtstack_core::cache::Cached;
 use xtstack_core::client::{Transport, UreqTransport};
 use xtstack_core::credentials::{Connection, Import, Secret};
 use xtstack_core::dates::utc;
@@ -31,7 +32,7 @@ pub struct Context {
     pub options: Options,
     pub format: Format,
     pub folders: Folders,
-    pub transport: Arc<UreqTransport>,
+    pub transport: Arc<Cached<UreqTransport>>,
     pub desk: Desk,
     env_pat: Option<String>,
     env_import: OnceLock<Result<Import, String>>,
@@ -49,7 +50,7 @@ impl Context {
         if let Some(dir) = &options.data_dir {
             folders.data = dir.clone();
         }
-        let transport = Arc::new(UreqTransport::new(true));
+        let transport = Arc::new(Cached::new(UreqTransport::new(true)));
         let vault = Arc::new(Keychain);
         let desk = Desk::new(
             transport.clone(),
