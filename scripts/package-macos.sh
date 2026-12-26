@@ -41,7 +41,12 @@ ditto "$app" "$stage/XTStack.app"
 ln -s /Applications "$stage/Applications"
 dmg="$dist/xtstack-$version-macos-$arch.dmg"
 rm -f "$dmg"
-hdiutil create -quiet -volname "XTStack" -srcfolder "$stage" -ov -format UDZO "$dmg"
+tries=0
+until hdiutil create -volname "XTStack" -srcfolder "$stage" -ov -format UDZO "$dmg"; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 5 ] || exit 1
+  sleep 10
+done
 
 zip="$dist/xtstack-$version-macos-$arch.zip"
 rm -f "$zip"
