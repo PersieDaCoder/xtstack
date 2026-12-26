@@ -1,0 +1,238 @@
+use xtstack_core::dates::{Day, millis};
+use xtstack_core::home::{HomeRow, ItemWatch, PrWatch, Target};
+use xtstack_core::model::{PrKey, PrStatus, Vote};
+use rune::{Color, El, Key, Mods, TextStyle, Tx, col, row};
+use rune_kit::Kit;
+
+use crate::app::{App, PrPage};
+use crate::dash::{LINE_H, age};
+use crate::glance::{CARD, card, pad};
+use crate::parts::{dot, words};
+use crate::theme::{BODY, BODY_SMALL, DATA, FIGURE_SMALL, HEADING, Tone, tone};
+
+pub const WHO_W: f32 = 116.0;
+pub const FACT_W: f32 = 56.0;
+pub const REASON_W: f32 = 176.0;
+pub const AGE_W: f32 = 32.0;
+
+const STALE: i64 = 3;
+
+fn here(s: &App, org: &str, project: &str) -> bool {
+    s.current_project().is_none_or(|p| p.org.eq_ignore_ascii_case(org) && p.project.eq_ignore_ascii_case(project))
+}
+
+fn open_items(s: &App) -> impl Iterator<Item = &ItemWatch> {
+    let open = |w: &&ItemWatch| w.done.is_none() && !["completed", "resolved", "removed"].contains(&w.category.to_lowercase().as_str());
+    s.dash.data.iter().flat_map(|d| &d.items).filter(open).filter(|w| here(s, &w.item.org, &w.item.project))
+}
+
+fn watch_of<'a>(s: &'a App, key: &PrKey) -> Option<&'a PrWatch> {
+    s.dash.data.as_ref()?.prs.iter().find(|w| w.pr.id == key.id && w.pr.org.eq_ignore_ascii_case(&key.place.org))
+}
+
+fn press(shell: El, t: &Tone, label: String, open: impl Fn(&mut App, &mut Tx) + Clone + 'static) -> El {
+    let enter = open.clone();
+    shell
+        .w_full()
+        .px(12.0)
+        .radius(CARD)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .hover_fill(t.ink.alpha(0.04))
+        .on_press(move |s: &mut App, tx: &mut Tx| open(s, tx))
+        .on_key_preview(move |s: &mut App, ev, tx: &mut Tx| {
+            let hit = ev.key == Key::Enter && ev.mods == Mods::default();
+            if hit {
+                enter(s, tx);
+            }
+            hit
+        })
+}
+
+fn head(t: &Tone, name: &'static str, count: usize) -> El {
+    row().w_full().h(36.0).px(12.0).gap(8.0).items_center().child(words(name, HEADING, t.ink).role("heading")).children((count > 0).then(|| words(count.to_string(), BODY, t.second)))
+}
+
+fn panel(k: &Kit, key: &'static str, name: &'static str, count: usize) -> El {
+    card(k).key(key).w_full().role("group").label(name).px(6.0).pt(4.0).pb(8.0).child(head(&tone(k.dark), name, count))
+}
+
+fn when(days: i64) -> String {
+    match days {
+        0 => "Today".into(),
+        1 => "Tomorrow".into(),
+        d if d < 0 => format!("{} late", if d == -1 { "1 day".into() } else { format!("{} days", -d) }),
+        d => format!("In {d} days"),
+    }
+}
+
+pub fn due(s: &App, k: &Kit, tight: bool) -> El {
+    let t = tone(k.dark);
+    let mut dated: Vec<(i64, &ItemWatch)> = open_items(s).filter_map(|w| Some((Day::from_iso(w.item.finish_date.as_deref()?)?.since(s.today), w))).collect();
+    dated.sort_by_key(|(days, w)| (*days, w.item.priority.unwrap_or(9), w.item.id));
+    let count = |test: fn(i64) -> bool| dated.iter().filter(|(d, _)| test(*d)).count();
+    let steps = [("Late", count(|d| d < 0), t.danger), ("Today", count(|d| d == 0), t.ink), ("Next 7 days", count(|d| (1..=7).contains(&d)), t.ink)];
+    let mut heads = row().w_full();
+    for (name, count, ink) in steps {
+        heads = heads.child(col().w(0.0).grow(1.0).min_w(0.0).child(words(count.to_string(), FIGURE_SMALL, if count == 0 { t.second } else { ink })).child(words(name, BODY_SMALL, t.second).truncate()));
+    }
+    let mut out = card(k).key("home-due").w(0.0).grow(1.0).h_full().px(pad(tight)).py(pad(tight)).gap(10.0).role("group").label("Due dates").child(words("Due dates", HEADING, t.ink).role("heading")).child(heads);
+    let near: Vec<_> = dated.into_iter().filter(|(d, _)| *d <= 7).take(if tight { 2 } else { 4 }).collect();
+    if near.is_empty() {
+        return out.child(words("No open item is due in the next 7 days.", BODY, t.second).wrap());
+    }
+    let mut list = col().w_full();
+    for (days, w) in near {
+        let (id, text, item) = (w.item.id, when(days), w.item.reference());
+        list = list.child(
+            press(row().key(format!("due-{}-{id}", w.item.org)), &t, format!("{id} {} {text}", w.item.title), move |s: &mut App, tx: &mut Tx| s.open_home_item(&item, tx))
+                .px(0.0)
+                .h(27.0)
+                .gap(10.0)
+                .items_center()
+                .child(words(id.to_string(), DATA, t.second))
+                .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(w.item.title.clone(), BODY, t.ink).truncate()))
+                .child(words(text, BODY, if days < 0 { t.danger } else if days == 0 { t.active } else { t.second })),
+        );
+    }
+    out = out.child(list);
+    out
+}
+
+pub fn columns(k: &Kit, mine: bool) -> El {
+    let t = tone(k.dark);
+    let name = |text: &'static str, width: f32| row().w(width).child(words(text, BODY_SMALL, t.second));
+    row().gap(12.0).items_center().child(name(if mine { "Approved" } else { "Author" }, WHO_W)).child(name("Builds", FACT_W)).child(name("Threads", FACT_W))
+}
+
+pub fn cells(s: &App, k: &Kit, entry: &HomeRow) -> Option<(El, String)> {
+    let t = tone(k.dark);
+    let Target::Pr(key) = &entry.target else { return None };
+    let watch = watch_of(s, key)?;
+    let voters: Vec<_> = watch.reviewers.iter().filter(|r| !r.declined).collect();
+    let yes = voters.iter().filter(|r| matches!(r.vote, Vote::Approved | Vote::ApprovedWithSuggestions)).count();
+    let against = voters.iter().any(|r| r.vote == Vote::Rejected);
+    let (who, who_ink) = match (watch.mine, voters.len()) {
+        (false, _) => (watch.pr.author.clone(), t.second),
+        (true, 0) => ("No reviewer".into(), t.second),
+        (true, all) => (format!("{yes} of {all}"), if against { t.danger } else if yes == all { t.active } else { t.second }),
+    };
+    let builds: Vec<_> = watch.checks.iter().flatten().filter(|c| c.build.is_some()).collect();
+    let passed = builds.iter().filter(|c| c.passes()).count();
+    let (build, build_ink) = if builds.is_empty() { ("\u{2013}".to_owned(), t.second) } else { (format!("{passed}/{}", builds.len()), if builds.iter().any(|c| c.failed()) { t.danger } else { t.second }) };
+    let open = watch.threads.iter().flatten().filter(|c| c.is_open()).count();
+    let threads = if watch.threads.is_none() { "\u{2013}".to_owned() } else { format!("{open} open") };
+    let spoken = format!("{who} {build} {threads} ");
+    let cell = |text: String, ink: Color, width: f32, font: TextStyle| row().w(width).min_w(0.0).child(words(text, font, ink).truncate());
+    Some((
+        row()
+            .gap(12.0)
+            .items_center()
+            .child(cell(who, who_ink, WHO_W, BODY))
+            .child(cell(build, build_ink, FACT_W, DATA))
+            .child(cell(threads, if open > 0 { t.ink } else { t.second }, FACT_W, BODY)),
+        spoken,
+    ))
+}
+
+fn held_by(watch: &PrWatch) -> String {
+    if watch.pr.draft {
+        return "Draft".into();
+    }
+    let mut quiet: Vec<_> = watch.reviewers.iter().filter(|r| !r.declined && r.vote == Vote::NoVote).collect();
+    quiet.sort_by_key(|r| !r.required);
+    if let Some(first) = quiet.first() {
+        let more = if quiet.len() > 1 { format!(" +{}", quiet.len() - 1) } else { String::new() };
+        return format!("{}{more}", first.person.name);
+    }
+    if let Some(r) = watch.reviewers.iter().find(|r| matches!(r.vote, Vote::Waiting | Vote::Rejected)) {
+        return format!("{} wants changes", r.person.name);
+    }
+    if let Some(text) = watch.check_state() {
+        return text.into();
+    }
+    if watch.auto_complete { "Auto-complete is on".into() } else { "No reviewer".into() }
+}
+
+pub fn waiting(s: &App, k: &Kit) -> Option<El> {
+    let t = tone(k.dark);
+    let mut held: Vec<&PrWatch> = s.dash.view.waiting.iter().filter_map(|key| watch_of(s, key)).collect();
+    held.sort_by_key(|w| millis(&w.pr.created));
+    let mut out = panel(k, "home-waiting", "Waiting for others", held.len());
+    for watch in held.iter().take(6) {
+        let (name, who, since) = (format!("{} {}", watch.pr.repo, watch.pr.id), held_by(watch), age(s.now(), Some(&watch.pr.created)));
+        let key = watch.pr.key();
+        out = out.child(
+            press(row().key(format!("waiting-{}-{}", watch.pr.org, watch.pr.id)), &t, format!("{name} {} {who} {since}", watch.pr.title), move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, None, PrPage::Overview, tx))
+                .h(LINE_H)
+                .gap(12.0)
+                .items_center()
+                .child(row().w(122.0).child(words(name, DATA, t.second).truncate()))
+                .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(watch.pr.title.clone(), BODY, t.ink).truncate()))
+                .child(row().max_w(130.0).min_w(0.0).child(words(who, BODY, t.second).truncate()))
+                .child(row().w(AGE_W).justify_end().child(words(since, DATA, t.second))),
+        );
+    }
+    (!held.is_empty()).then_some(out)
+}
+
+pub fn talk(s: &App, k: &Kit) -> Option<El> {
+    let t = tone(k.dark);
+    let mut said: Vec<_> = Vec::new();
+    for watch in s.dash.data.iter().flat_map(|d| &d.prs).filter(|w| w.status == PrStatus::Active && here(s, &w.pr.org, &w.pr.project)) {
+        for thread in watch.threads.iter().flatten() {
+            let last = thread.comments.iter().filter(|c| !c.mine).filter_map(|c| Some((millis(&c.when)?, c))).max_by_key(|c| c.0);
+            said.extend(last.map(|(at, comment)| (at, watch, thread, comment)));
+        }
+    }
+    said.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let mut out = panel(k, "home-talk", "Latest comments", 0);
+    for (_, watch, thread, comment) in said.iter().take(5) {
+        let body: String = comment.body.split_whitespace().take(40).collect::<Vec<_>>().join(" ");
+        let (name, since, who) = (format!("{} {}", watch.pr.repo, watch.pr.id), age(s.now(), Some(&comment.when)), comment.author.name.clone());
+        let (key, id) = (watch.pr.key(), thread.id);
+        out = out.child(
+            press(col().key(format!("talk-{}-{}-{id}", watch.pr.org, watch.pr.id)), &t, format!("{who} {name} {since} {body}"), move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, Some(id), PrPage::Files, tx))
+                .h(48.0)
+                .justify_center()
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(dot(if thread.is_open() { t.active_dot } else { t.outline }))
+                        .child(words(who, TextStyle { weight: 600.0, ..BODY }, t.ink))
+                        .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(name, DATA, t.second).truncate()))
+                        .child(words(since, DATA, t.second)),
+                )
+                .child(row().w_full().pl(14.0).child(words(body, BODY, t.second).truncate())),
+        );
+    }
+    (!said.is_empty()).then_some(out)
+}
+
+pub fn progress(s: &App, k: &Kit) -> Option<El> {
+    let t = tone(k.dark);
+    let mut items: Vec<&ItemWatch> = open_items(s).filter(|w| w.category.eq_ignore_ascii_case("InProgress")).collect();
+    items.sort_by_key(|w| millis(&w.item.changed));
+    let mut out = panel(k, "home-progress", "In progress", items.len());
+    for watch in items.iter().take(5) {
+        let still = millis(&watch.item.changed).map_or(0, |at| (s.now() - at) / 86_400_000);
+        let text = if still >= STALE { format!("No change {still}d") } else { watch.item.state.clone() };
+        let hours = watch.item.remaining_work.map(|h| format!("{} h", h.get())).unwrap_or_default();
+        let item = watch.item.reference();
+        out = out.child(
+            press(row().key(format!("progress-{}-{}", watch.item.org, watch.item.id)), &t, format!("{} {} {text} {hours}", watch.item.id, watch.item.title), move |s: &mut App, tx: &mut Tx| s.open_home_item(&item, tx))
+                .h(LINE_H)
+                .gap(12.0)
+                .items_center()
+                .child(row().w(44.0).child(words(watch.item.id.to_string(), DATA, t.second)))
+                .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(watch.item.title.clone(), BODY, t.ink).truncate()))
+                .child(words(text, BODY, if still >= STALE { t.danger } else { t.second }))
+                .child(row().w(AGE_W).justify_end().child(words(hours, DATA, t.second))),
+        );
+    }
+    (!items.is_empty()).then_some(out)
+}

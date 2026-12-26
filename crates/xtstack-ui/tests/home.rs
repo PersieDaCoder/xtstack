@@ -287,3 +287,51 @@ fn settings_keep_the_switches() {
     let settings = KEPT.with(|k| k.lock().unwrap().iter().rev().find_map(|k| if let Keep::Settings(s) = k { Some(s.clone()) } else { None })).unwrap();
     assert!(!settings.switches.merged && settings.switches.comments);
 }
+
+#[test]
+fn the_overview_counts_match_the_lists_and_open_the_first_row() {
+    let mut page = home();
+    let need = page.rt.state.dash.view.need_you;
+    assert_eq!(page.under("home-need"), need.to_string());
+    let causes: usize = (0..5).filter(|i| page.has(&format!("home-cause-{i}"))).map(|i| page.under(&format!("home-cause-{i}")).split(' ').next().unwrap().parse::<usize>().unwrap()).sum();
+    assert_eq!(causes, need);
+    page.click("home-cause-1");
+    assert!(page.rt.state.chosen_row().unwrap().reason.text().contains("failed"));
+    page.click("home-step-3");
+    assert!(page.rt.state.chosen_row().unwrap().reason.text().contains("Ready"));
+    page.click("home-step-0");
+    assert_eq!(page.rt.state.screen, Screen::Inbox);
+}
+
+#[test]
+fn due_dates_comments_and_waiting_rows_open_their_subject() {
+    let mut page = home();
+    assert!(!page.says("Sprint hours left"));
+    let key = |page: &Page, start: &str| page.all().into_iter().filter_map(|e| e.key).find(|k| k.starts_with(start)).unwrap_or_else(|| panic!("no {start}"));
+    let due = key(&page, "due-");
+    page.click(&due);
+    assert_eq!(page.rt.state.screen, Screen::Item);
+    assert!(page.rt.state.selected.as_ref().unwrap().ends_with(due.rsplit('-').next().unwrap()));
+    page.press(Key::Escape, Mods::default());
+    assert_eq!(page.rt.state.screen, Screen::Home);
+    let waiting = key(&page, "waiting-");
+    page.rt.update(|_, tx| tx.focus(waiting.clone(), true));
+    page.settle();
+    let focused: Vec<_> = page.all().iter().filter(|e| e.focused).map(|e| e.key.clone()).collect();
+    page.press(Key::Enter, Mods::default());
+    assert_eq!((page.rt.state.screen, page.rt.state.pulls.page), (Screen::Review, PrPage::Overview), "{focused:?}");
+    page.press(Key::Escape, Mods::default());
+    let talk = key(&page, "talk-");
+    page.click(&talk);
+    assert_eq!((page.rt.state.screen, page.rt.state.pulls.page), (Screen::Review, PrPage::Files));
+}
+
+#[test]
+fn an_item_without_changes_for_days_is_marked() {
+    let mut page = Page::new(live, true);
+    let mut load = data().1;
+    let item = load.items.iter_mut().find(|w| w.category == "InProgress" && w.done.is_none()).unwrap();
+    item.item.changed = "2026-12-15T09:00:00Z".into();
+    reply(&mut page, load);
+    assert!(page.under("home-progress").contains("No change"), "{}", page.under("home-progress"));
+}

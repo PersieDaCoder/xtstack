@@ -19,7 +19,7 @@ pub fn split(s: &App, k: &Kit, pane: Pane, window: f32, span: f32, main: El, sid
     SplitPane::new(SplitAxis::Horizontal, ratio, first, second)
         .key(pane.key())
         .min_sizes(mins.0, mins.1)
-        .divider_color(t.hairline)
+        .divider_color(if pane == Pane::Home { rune::Color::TRANSPARENT } else { t.hairline })
         .hover_color(t.outline)
         .active_color(t.marker)
         .handle_size(9.0)

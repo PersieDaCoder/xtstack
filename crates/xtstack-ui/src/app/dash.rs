@@ -378,6 +378,17 @@ impl App {
         }
     }
 
+    pub fn open_home_pr(&mut self, key: &PrKey, thread: Option<u32>, page: PrPage, tx: &mut Tx) {
+        self.leave_home();
+        self.open_watched(key, thread, page, tx);
+    }
+
+    pub fn open_home_item(&mut self, item: &xtstack_core::model::ItemRef, tx: &mut Tx) {
+        self.leave_home();
+        self.open_reference(item, tx);
+        self.from_home = true;
+    }
+
     pub fn open_watched(&mut self, key: &PrKey, thread: Option<u32>, page: PrPage, tx: &mut Tx) {
         let known = self.known_pr(&key.place.org, key.id);
         let index = match known {
@@ -457,6 +468,17 @@ impl App {
             tx.focus(format!("row-{id}"), true);
             tx.scroll_into_view(format!("row-{id}"));
         }
+    }
+
+    pub fn jump_row(&mut self, id: &str, tx: &mut Tx) {
+        if !self.home_rows().iter().any(|r| row_id(r) == id)
+            && let Some(kind) = self.dash.view.groups.iter().find(|g| g.rows.iter().any(|r| row_id(r) == id)).map(|g| g.kind)
+        {
+            self.dash.opened.insert(kind as u8);
+        }
+        self.dash.chosen = Some(id.to_owned());
+        tx.focus(format!("row-{id}"), true);
+        tx.scroll_into_view(format!("row-{id}"));
     }
 
     pub fn toggle_group(&mut self, kind: GroupKind) {

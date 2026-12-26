@@ -1,5 +1,5 @@
 use xtstack_core::home::{CurrentSprint, HomeData, ItemWatch, LinkedPr, Me, PrWatch, Said, Source, SourceState};
-use xtstack_core::model::{Check, CheckState, PrComment, PrStatus, Project, PullRequest, Sprint, Vote, WorkItem};
+use xtstack_core::model::{Check, CheckState, PrComment, PrStatus, Project, PullRequest, Sprint, ThreadStatus, Vote, WorkItem};
 
 use super::reads::overview;
 use super::{CODE_ACCOUNT, ITERATION, ORGS, person};
@@ -9,8 +9,26 @@ pub fn now() -> i64 {
     xtstack_core::dates::millis("2026-12-25T09:00:00Z").unwrap_or_default()
 }
 
+const TALK: [&str; 6] = [
+    "DEMO comment. Can we keep the old name until the next release?",
+    "DEMO comment. This query runs twice when the page opens.",
+    "DEMO comment. Please add a test for the empty state.",
+    "DEMO comment. The label is cut at 200% zoom.",
+    "DEMO comment. Looks good, one small question about the limit.",
+    "DEMO comment. The retry hides the first error.",
+];
+
 fn watch(app: &App, pr: &PullRequest) -> PrWatch {
-    let view = overview(app, pr);
+    let mut view = overview(app, pr);
+    let turn = pr.id as usize;
+    for (at, thread) in view.threads.iter_mut().enumerate() {
+        if let Some(last) = thread.comments.last_mut() {
+            last.body = TALK[(turn + at) % TALK.len()].into();
+        }
+        if at > turn % 4 {
+            thread.status = ThreadStatus::Closed;
+        }
+    }
     PrWatch {
         pr: pr.clone(),
         status: PrStatus::Active,
@@ -32,7 +50,7 @@ fn watch(app: &App, pr: &PullRequest) -> PrWatch {
 fn said(watch: &mut PrWatch, name: &str, count: u32, when: &str) {
     if let Some(thread) = watch.threads.iter_mut().flatten().next() {
         for i in 0..count {
-            thread.comments.push(PrComment { id: 90 + i, parent: 1, author: person(name), body: "DEMO reply.".into(), when: when.into(), mine: false });
+            thread.comments.push(PrComment { id: 90 + i, parent: 1, author: person(name), body: TALK[(watch.pr.id + i) as usize % TALK.len()].into(), when: when.into(), mine: false });
         }
         when.clone_into(&mut thread.updated);
     }

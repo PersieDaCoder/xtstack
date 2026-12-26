@@ -304,6 +304,7 @@ pub struct HomeView {
     pub need_you: usize,
     pub fresh: usize,
     pub elsewhere: usize,
+    pub waiting: Vec<PrKey>,
     pub sprints: Vec<SprintNote>,
 }
 
@@ -642,7 +643,10 @@ pub fn view(data: &HomeData, marks: &Marks, lens: &Lens) -> HomeView {
         }
         let stamp = if kind == GroupKind::DoneToday { "merged".to_string() } else { watch.stamp(&reasons) };
         if reasons.is_empty() {
-            idle += usize::from(shown && watch.mine && watch.status == PrStatus::Active);
+            if shown && watch.mine && watch.status == PrStatus::Active {
+                idle += 1;
+                out.waiting.push(watch.pr.key());
+            }
             continue;
         }
         if mark.is_some_and(|m| m.hidden.as_ref() == Some(&stamp)) {
