@@ -6,6 +6,8 @@ mod create;
 mod dash;
 pub mod demo;
 pub mod html;
+mod facts;
+mod glance;
 mod grid;
 mod icons;
 mod inbox;
@@ -209,7 +211,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mut layer = Vec::new();
     let window = cx.window_size().0;
     let body = match s.screen {
-        Screen::Home => dash::view(s, k, window),
+        Screen::Home => dash::view(s, k, cx.window_size()),
         Screen::Work => work::view(s, k, window, &mut layer),
         Screen::Item => item::view(s, k, window, &mut layer),
         Screen::Sprint => sprint::view(s, k, window, &mut layer),

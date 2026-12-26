@@ -40,6 +40,7 @@ pub const GLACIER_INK: Hex = Hex(0x2766EF);
 pub const LIMB_MID: Hex = Hex(0x6F9AF5);
 pub const LIMB_PALE: Hex = Hex(0xDBE6FD);
 pub const ERROR: Hex = Hex(0xFF9A7A);
+pub const EMBER: Hex = Hex(0xFF6B45);
 pub const DEEP_RED: Hex = Hex(0xB42318);
 
 pub const SANS: &str = "Host Grotesk Light";
@@ -75,6 +76,11 @@ pub const BUTTON: TextStyle = martian(12.0, 500.0, 14.0, 0.36);
 pub const DATA: TextStyle = martian(11.0, 400.0, 14.0, 0.0).features("'tnum' 1");
 pub const MICRO: TextStyle = martian(10.0, 400.0, 12.0, 0.5);
 pub const CODE: TextStyle = martian(11.0, 400.0, 18.0, 0.0);
+
+pub const HEADING: TextStyle = host(15.0, 500.0, 20.0);
+pub const FIGURE_BIG: TextStyle = host(88.0, 300.0, 84.0).tracking(-3.5);
+pub const FIGURE: TextStyle = host(60.0, 300.0, 58.0).tracking(-2.0);
+pub const FIGURE_SMALL: TextStyle = host(26.0, 300.0, 30.0).tracking(-0.5);
 
 pub const HAIRLINE: f32 = 1.0;
 pub const ROW_H: f32 = 28.0;

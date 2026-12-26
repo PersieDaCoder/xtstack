@@ -116,7 +116,7 @@ pub fn work_items() -> Vec<WorkItem> {
                 remaining_work: planned.then(|| rng.below(16)).and_then(hours),
                 original_estimate: planned.then(|| 4 + rng.below(16)).and_then(hours),
                 start_date: planned.then(|| "2026-12-14".into()),
-                finish_date: planned.then(|| "2026-12-24".into()),
+                finish_date: planned.then(|| ["2026-12-31", "2026-12-24", "2026-12-29", "2026-12-25", "2026-12-30"][i / ORGS.len() % 5].into()),
             }
         })
         .collect()

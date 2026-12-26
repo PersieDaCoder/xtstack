@@ -2,12 +2,15 @@ use xtstack_core::home::{GroupKind, HomeGroup, HomeRow, Reason, SourceState, Tar
 use rune::{El, ScrollSpec, TextStyle, Tx, col, row};
 use rune_kit::Kit;
 
-use crate::app::{ALL_PROJECTS, App, Pane, Screen, Tab, act_name, group_name, row_id};
+use crate::app::{App, Pane, act_name, group_name, row_id};
+use crate::facts;
+use crate::glance::{self, CARD, GAP, card};
 use crate::panes;
-use crate::parts::{Look, chip, dot, label, note, pill, rule, words};
-use crate::theme::{BODY, BODY_LONG, DATA, ITEM_TITLE, ROW_H, tone};
+use crate::parts::{Look, dot, note, pill, words};
+use crate::theme::{BODY, BODY_LONG, DATA, HEADING, ITEM_TITLE, tone};
 use crate::work::no_account;
 
+pub const LINE_H: f32 = 32.0;
 const LEFT: [GroupKind; 2] = [GroupKind::MyPrs, GroupKind::ToReview];
 
 fn key_of_group(kind: GroupKind) -> &'static str {
@@ -21,7 +24,7 @@ fn key_of_group(kind: GroupKind) -> &'static str {
     }
 }
 
-fn age(now: i64, when: Option<&str>) -> String {
+pub fn age(now: i64, when: Option<&str>) -> String {
     let Some(at) = when.and_then(xtstack_core::dates::millis) else { return String::new() };
     let minutes = ((now - at) / 60_000).max(0);
     match minutes {
@@ -42,28 +45,31 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool) -> El {
     };
     let reason = if entry.more > 0 { format!("{} +{}", entry.reason.text(), entry.more) } else { entry.reason.text() };
     let when = age(s.now(), entry.when.as_deref());
-    let name_w = if matches!(entry.target, Target::Pr(_)) { if wide { 150.0 } else { 120.0 } } else { 64.0 };
+    let name_w = if matches!(entry.target, Target::Pr(_)) { if wide { 132.0 } else { 120.0 } } else { 44.0 };
     let title = TextStyle { weight: if entry.fresh { 600.0 } else { 400.0 }, ..BODY };
     let bare = matches!(&entry.reason, Reason::StillOpen { no_screenshot: true, .. });
+    let (cells, facts) = if wide { facts::cells(s, k, entry) } else { None }.unzip();
     let mut shell = row()
         .key(format!("row-{id}"))
         .w_full()
-        .h(ROW_H)
+        .h(LINE_H)
         .px(12.0)
         .gap(12.0)
         .items_center()
+        .radius(CARD)
         .role("button")
-        .label(format!("{}{} {} {}{reason}{}", if entry.fresh { "New: " } else { "" }, entry.name, entry.title, if bare { "No screenshot " } else { "" }, if when.is_empty() { String::new() } else { format!(" {when} ago") }))
+        .label(format!("{}{} {} {}{}{reason}{}", if entry.fresh { "New: " } else { "" }, entry.name, entry.title, facts.unwrap_or_default(), if bare { "No screenshot " } else { "" }, if when.is_empty() { String::new() } else { format!(" {when} ago") }))
         .focusable(true)
         .hover_fill(t.ink.alpha(0.04))
         .child(row().w(name_w).child(words(entry.name.clone(), DATA, t.second).truncate()))
         .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(entry.title.clone(), title, t.ink).truncate()));
-    if bare {
-        shell = shell.child(chip(k, "No screenshot"));
+    let mut why = row().gap(6.0).max_w(220.0).min_w(0.0).items_center().child(dot(mark)).child(words(if bare { "No screenshot".to_owned() } else { reason }, BODY, ink).truncate());
+    if cells.is_some() {
+        why = why.w(facts::REASON_W);
     }
-    shell = shell.child(row().gap(6.0).max_w(220.0).min_w(0.0).items_center().child(dot(mark)).child(words(reason, BODY, ink).truncate())).child(row().w(32.0).justify_end().child(words(when, DATA, t.second)));
+    shell = shell.children(cells).child(why).child(row().w(facts::AGE_W).justify_end().child(words(when, DATA, t.second)));
     if chosen {
-        shell = shell.fill(if k.dark { t.chosen } else { t.panel }).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
+        shell = shell.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
     }
     let (open, pick) = (id.clone(), id);
     shell
@@ -78,76 +84,18 @@ fn group(s: &App, k: &Kit, group: &HomeGroup, wide: bool) -> El {
     let kind = group.kind;
     let total = group.rows.len();
     let shown = s.shown_in(kind).min(total);
-    let mut head = row().w_full().h(32.0).px(12.0).gap(8.0).items_center().child(label(group_name(kind), t.second)).child(words(total.to_string(), DATA, t.second)).child(row().grow(1.0));
-    if total > kind.limit() {
+    let mut head = row().w_full().h(36.0).px(12.0).gap(8.0).items_center().child(words(group_name(kind), HEADING, t.ink).role("heading")).child(words(total.to_string(), BODY, t.second)).child(row().grow(1.0));
+    let all = (total > kind.limit()).then(|| {
         let name = if shown < total { format!("Show all {total}") } else { "Show fewer".into() };
-        head = head.child(pill(k, &name, Look::Outline).on_press(move |s: &mut App| s.toggle_group(kind)).build(k).key(format!("{}-all", key_of_group(kind))));
-    }
-    let mut out = col().key(key_of_group(kind)).w_full().role("group").label(group_name(kind)).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).pb(8.0).child(head);
-    out = out.children(group.rows.iter().take(shown).map(|r| line(s, k, r, wide)));
-    if group.idle > 0 {
-        let text = format!("{} {}nothing to do, waiting for review", group.idle, if total > 0 { "more: " } else { "with " });
-        out = out.child(
-            row()
-                .key("home-idle")
-                .w_full()
-                .h(ROW_H)
-                .px(12.0)
-                .items_center()
-                .role("button")
-                .label(text.clone())
-                .focusable(true)
-                .hover_fill(t.ink.alpha(0.04))
-                .on_press(|s: &mut App, tx: &mut Tx| {
-                    s.set_tab(Tab::Mine);
-                    s.show(Screen::Inbox, tx);
-                })
-                .child(words(text, BODY, t.second)),
-        );
-    }
-    out
-}
-
-fn strip(s: &App, k: &Kit, wide: bool) -> El {
-    let t = tone(k.dark);
-    let v = &s.dash.view;
-    let mut bar = row().key("home-strip").w_full().h(32.0).px(16.0).gap(16.0).items_center();
-    let need = if v.need_you == 0 { "Nothing needs you now.".to_owned() } else { format!("{} {} you", v.need_you, if v.need_you == 1 { "needs" } else { "need" }) };
-    bar = bar.child(words(need, TextStyle { weight: 600.0, ..BODY }, if v.need_you > 0 { t.ink } else { t.second }).key("home-need"));
-    if v.fresh > 0 {
-        let since = s.dash.since.as_ref().filter(|_| wide).map(|c| format!(" since {c}")).unwrap_or_default();
-        bar = bar.child(words(format!("{} new{since}", v.fresh), BODY, t.ink).key("home-fresh"));
-    }
-    if wide {
-        for (i, sprint) in v.sprints.iter().take(2).enumerate() {
-            let days = if sprint.work_days_left == 1 { "1 work day left".to_owned() } else { format!("{} work days left", sprint.work_days_left) };
-            let name = if v.sprints.len() > 1 { format!("{} {}", sprint.place.project, sprint.name) } else { sprint.name.clone() };
-            bar = bar.child(words(format!("{name}: {days}, {} h remaining", (sprint.remaining * 100.0).round() / 100.0), BODY, t.second).key(format!("home-sprint-{i}")).truncate());
-        }
+        pill(k, &name, Look::Outline).on_press(move |s: &mut App| s.toggle_group(kind)).build(k).key(format!("{}-all", key_of_group(kind)))
+    });
+    head = if wide && LEFT.contains(&kind) {
+        head.child(facts::columns(k, kind == GroupKind::MyPrs)).child(row().w(facts::REASON_W + facts::AGE_W + 16.0).justify_end().children(all))
     } else {
-        for g in v.groups.iter().filter(|g| !LEFT.contains(&g.kind) && !g.rows.is_empty()) {
-            let kind = g.kind;
-            let name = match kind {
-                GroupKind::StillOpen => "to close",
-                GroupKind::PlanGaps => "plan gaps",
-                GroupKind::News => "news",
-                _ => "done",
-            };
-            let text = format!("{} {name}", g.rows.len());
-            bar = bar.child(row().key(format!("jump-{}", key_of_group(kind))).h(24.0).px(6.0).items_center().radius(2.0).role("button").label(text.clone()).focusable(true).hover_fill(t.ink.alpha(0.06)).on_press(move |s: &mut App, tx: &mut Tx| s.jump_group(kind, tx)).child(words(text, BODY, t.second)));
-        }
-    }
-    bar = bar.child(row().grow(1.0));
-    if v.elsewhere > 0 {
-        let text = format!("{} in other projects", v.elsewhere);
-        bar = bar.child(
-            row().key("home-elsewhere").h(24.0).px(6.0).items_center().radius(2.0).role("button").label(text.clone()).focusable(true).hover_fill(t.ink.alpha(0.06)).on_press(|s: &mut App, tx: &mut Tx| {
-                s.choose_project(ALL_PROJECTS);
-                s.focus_screen(tx);
-            }).child(words(text, BODY, t.danger)),
-        );
-    }
-    bar
+        head.children(all)
+    };
+    let out = card(k).key(key_of_group(kind)).w_full().role("group").label(group_name(kind)).px(6.0).pt(4.0).pb(8.0).child(head);
+    out.children(group.rows.iter().take(shown).map(|r| line(s, k, r, wide)))
 }
 
 fn foot(s: &App, k: &Kit) -> El {
@@ -176,14 +124,15 @@ fn plural(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
-pub fn view(s: &App, k: &Kit, window: f32) -> El {
+pub fn view(s: &App, k: &Kit, size: (f32, f32)) -> El {
     let t = tone(k.dark);
     let page = col().key("home").w_full().grow(1.0).min_h(0.0);
     if s.needs_account() {
         return page.child(no_account(k));
     }
+    let window = size.0;
     let wide = window >= 1200.0;
-    let scroll = |key: &'static str, name: &'static str| col().key(key).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).role("region").label(name);
+    let scroll = |key: &'static str, name: &'static str| col().key(key).w_full().grow(1.0).min_h(0.0).gap(GAP).pb(GAP).scroll(ScrollSpec { stick_bottom: false }).role("region").label(name);
     if s.dash.data.is_none() {
         let mut orgs: Vec<String> = s.keyring.book.holders.iter().filter(|h| h.enabled).map(|h| h.org.to_lowercase()).collect();
         let mut accounts: Vec<String> = s.keyring.book.holders.iter().filter(|h| h.enabled).map(|h| h.account.to_lowercase()).collect();
@@ -215,13 +164,17 @@ pub fn view(s: &App, k: &Kit, window: f32) -> El {
             .child(words("Nothing needs you now.", BODY_LONG, t.ink))
             .children(s.dash.at.as_ref().map(|at| note(k, format!("Checked {at}"))))
     });
-    let of = |left: bool| groups.iter().filter(move |g| LEFT.contains(&g.kind) == left).map(|g| group(s, k, g, wide));
+    let of = |left: bool| groups.iter().filter(move |g| LEFT.contains(&g.kind) == left && !g.rows.is_empty()).map(|g| group(s, k, g, wide));
+    let (talk, waiting, progress) = (facts::talk(s, k), facts::waiting(s, k), facts::progress(s, k));
     let body = if wide {
-        let main = scroll("home-left", "Pull requests").children(quiet).children(of(true));
-        let side = scroll("home-right", "Work items").children(of(false));
-        col().key("home-rows").w_full().grow(1.0).min_h(0.0).on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx)).child(panes::split(s, k, Pane::Home, window, window - s.rail_w(), main, side))
+        let half = |card: El| col().w(0.0).grow(1.0).min_w(0.0).child(card);
+        let pair = row().w_full().gap(GAP).items_start().children(talk.map(half)).children(waiting.map(half));
+        let main = scroll("home-left", "Pull requests").pr(GAP / 2.0).children(quiet).children(of(true)).child(pair);
+        let side = scroll("home-right", "Work items").pl(GAP / 2.0).children(of(false)).children(progress);
+        col().key("home-rows").w_full().grow(1.0).min_h(0.0).on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx)).child(panes::split(s, k, Pane::Home, window, window - s.rail_w() - 2.0 * GAP, main, side))
     } else {
-        col().key("home-rows").w_full().grow(1.0).min_h(0.0).on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx)).child(scroll("home-left", "What needs you").children(quiet).children(of(true)).children(of(false)))
+        col().key("home-rows").w_full().grow(1.0).min_h(0.0).on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx)).child(scroll("home-left", "What needs you").children(quiet).children(of(true)).children(talk).children(waiting).children(of(false)).children(progress))
     };
-    page.child(strip(s, k, wide)).child(rule(k)).child(body).child(foot(s, k))
+    let board = col().w_full().grow(1.0).min_h(0.0).px(GAP).pt(GAP).gap(GAP).child(glance::strip(s, k, size)).child(body);
+    page.child(board).child(foot(s, k))
 }
