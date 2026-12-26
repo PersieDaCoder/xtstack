@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::{HttpRequest, HttpResponse, Method, READ_ONLY_POSTS, Transport};
+use crate::memo::Memo;
 
 const MINUTE: i64 = 60_000;
 const IDENTITY: i64 = 60 * MINUTE;
@@ -345,6 +346,10 @@ impl<T: Transport> Transport for Cached<T> {
 
     fn pause(&self, duration: Duration) {
         self.inner.pause(duration);
+    }
+
+    fn memo(&self) -> Option<&Memo> {
+        self.inner.memo()
     }
 
     fn cache(&self) -> Option<&Cache> {

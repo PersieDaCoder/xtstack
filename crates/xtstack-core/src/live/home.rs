@@ -152,8 +152,7 @@ impl<'s, 'a> Org<'s, 'a> {
 
 fn completed(session: &Session, project: Option<&str>, ids: &[String], since: &str) -> Result<Vec<Value>, AdoError> {
     let scope = project.map(|p| format!("/{}", segment(p))).unwrap_or_default();
-    let mut out = Vec::new();
-    for id in ids {
+    let replies = par_map(ids, |id| {
         let url = format!(
             "{BASE}/{}{scope}/_apis/git/pullrequests?searchCriteria.status=completed&searchCriteria.creatorId={}\
              &searchCriteria.queryTimeRangeType=closed&searchCriteria.minTime={}&$top={PAGE}&api-version=7.1",
@@ -161,8 +160,11 @@ fn completed(session: &Session, project: Option<&str>, ids: &[String], since: &s
             segment(id),
             segment(since)
         );
-        let reply = session.client.get_json(&url, "list merged pull requests", CODE)?;
-        out.extend_from_slice(list(&reply, "value"));
+        session.client.get_json(&url, "list merged pull requests", CODE)
+    });
+    let mut out = Vec::new();
+    for reply in replies {
+        out.extend_from_slice(list(&reply?, "value"));
     }
     Ok(out)
 }
@@ -198,8 +200,8 @@ fn pull_requests(org: &Org, found: &Import, ask: &HomeAsk, me: &[Me], trouble: &
             values.extend(done.into_iter().filter(wanted).map(|v| (v, *session)));
             continue;
         }
-        for project in &projects {
-            match completed(session, Some(project), &org.ids, &ask.since) {
+        for done in par_map(&projects, |project| completed(session, Some(project), &org.ids, &ask.since)) {
+            match done {
                 Ok(done) => values.extend(done.into_iter().map(|v| (v, *session))),
                 Err(error) => failures.push((error, false)),
             }
@@ -321,21 +323,28 @@ fn current_sprints(work: &[&Session], ask: &HomeAsk, trouble: &Trouble) -> Vec<C
 fn items(work: &[&Session], orgs: &[Org], ask: &HomeAsk, prs: &[PrWatch], trouble: &Trouble) -> Vec<ItemWatch> {
     let lists = par_map(work, |session| {
         let followed = sync::follow(session);
-        let mine = sync::wiql_since(session, followed.as_ref(), MINE, "", WORK_ITEM_LIMIT);
-        let mut ids = trouble.keep(mine).unwrap_or_default();
-        let done = sync::wiql_since(session, followed.as_ref(), DONE, &ask.since, DONE_LIMIT);
-        ids.extend(trouble.keep(done).unwrap_or_default());
+        let queries = [(MINE, "", WORK_ITEM_LIMIT), (DONE, ask.since.as_str(), DONE_LIMIT)];
+        let mut ids: Vec<u64> = par_map(&queries, |(query, day, top)| sync::wiql_since(session, followed.as_ref(), query, day, *top))
+            .into_iter()
+            .flat_map(|found| trouble.keep(found).unwrap_or_default())
+            .collect();
         ids.sort_unstable();
         ids.dedup();
-        read_items(session, followed.as_ref(), &ids, ask, trouble)
+        read_items(session, &ids, ask, trouble)
     });
     let mut seen = HashSet::new();
     let mut found: Vec<(ItemWatch, &Session)> = Vec::new();
+    let mut links = Links::new();
     for (session, items) in work.iter().zip(lists) {
-        let new = items.into_iter().filter(|w| seen.insert((w.item.org.to_lowercase(), w.item.id)));
-        found.extend(new.map(|w| (w, *session)));
+        for (watch, linked) in items {
+            let key = (watch.item.org.to_lowercase(), watch.item.id);
+            if seen.insert(key.clone()) {
+                links.insert(key, linked);
+                found.push((watch, *session));
+            }
+        }
     }
-    link_pull_requests(&mut found, orgs, prs, ask, trouble);
+    link_pull_requests(&mut found, &links, orgs, prs, ask, trouble);
     let read = par_map(&found, |(watch, session)| {
         let known = ask.marks.comment_count(&watch.item.org, watch.item.id);
         let old = old_item(ask, watch);
@@ -368,18 +377,24 @@ fn old_item<'b>(ask: &'b HomeAsk, watch: &ItemWatch) -> Option<&'b ItemWatch> {
     ask.before.iter().flat_map(|b| &b.items).find(|w| w.item.id == watch.item.id && w.item.org.eq_ignore_ascii_case(&watch.item.org))
 }
 
-fn read_items(session: &Session, followed: Option<&sync::Followed>, ids: &[u64], ask: &HomeAsk, trouble: &Trouble) -> Vec<ItemWatch> {
+type Linked = (Vec<(String, u32)>, bool);
+type Links = HashMap<(String, u32), Linked>;
+
+fn read_items(session: &Session, ids: &[u64], ask: &HomeAsk, trouble: &Trouble) -> Vec<(ItemWatch, Linked)> {
     if ids.is_empty() {
         return Vec::new();
     }
     let mut fields = FIELDS.to_vec();
     fields.extend([COUNT, MOVED]);
-    let Some(values) = trouble.keep(sync::batch_since(session, followed, ids, &fields, "read work items")) else { return Vec::new() };
+    let Some(found) = trouble.keep(current_items(session, ids, &fields, true, "read work items")) else { return Vec::new() };
+    if let Some(error) = &found.links_failed {
+        trouble.add(error, false);
+    }
     let place = Project { org: session.connection.org.clone(), project: session.connection.project.clone(), account: String::new() };
     let kinds = trouble.keep(read_kinds(session, &place)).unwrap_or_default();
     let today = crate::dates::millis(&ask.since);
     let mut out = Vec::new();
-    for value in &values {
+    for value in &found.values {
         let Some(item) = work_item(session, value) else { continue };
         let kind = kinds.iter().find(|k| k.kind.eq_ignore_ascii_case(&item.kind));
         let category = kind.and_then(|k| k.states.iter().find(|s| s.0.eq_ignore_ascii_case(&item.state))).map(|s| s.1.clone()).unwrap_or_default();
@@ -394,7 +409,8 @@ fn read_items(session: &Session, followed: Option<&sync::Followed>, ids: &[u64],
         if category.eq_ignore_ascii_case("Removed") {
             continue;
         }
-        out.push(ItemWatch {
+        let links = linked(&session.connection.org, value);
+        let watch = ItemWatch {
             comments: field(COUNT).and_then(Value::as_u64).unwrap_or_default() as u32,
             others: None,
             prs: None,
@@ -402,38 +418,13 @@ fn read_items(session: &Session, followed: Option<&sync::Followed>, ids: &[u64],
             done: moved.filter(|_| recent && (closed || testing)),
             category,
             item,
-        });
+        };
+        out.push((watch, links));
     }
     out
 }
 
-fn link_pull_requests(found: &mut [(ItemWatch, &Session)], orgs: &[Org], prs: &[PrWatch], ask: &HomeAsk, trouble: &Trouble) {
-    type Links = HashMap<(String, u32), (Vec<(String, u32)>, bool)>;
-    let mut links: Links = HashMap::new();
-    for org in orgs {
-        let ids: Vec<u64> = found.iter().filter(|(w, _)| w.item.org.eq_ignore_ascii_case(&org.name)).map(|(w, _)| u64::from(w.item.id)).collect();
-        // Links are kept between quick refreshes only; a deep one reads them all again.
-        let cache = org.sessions[0].client.cache().filter(|c| c.syncs());
-        let key = format!("{}||relations", org.name).to_lowercase();
-        let kept = cache.filter(|_| !ask.deep).map(|c| c.items(&key, &ids)).unwrap_or_default();
-        for (id, value) in &kept {
-            links.insert((org.name.to_lowercase(), *id as u32), linked(&org.name, value));
-        }
-        let ids: Vec<u64> = ids.into_iter().filter(|id| !kept.contains_key(id)).collect();
-        for chunk in ids.chunks(PAGE) {
-            let epoch = cache.map(|c| c.epoch());
-            let url = format!("{BASE}/{}/_apis/wit/workitemsbatch?api-version=7.1", org.name);
-            let body = json!({ "ids": chunk, "$expand": "Relations", "errorPolicy": "omit" });
-            let Some(reply) = trouble.keep(org.first(|s| s.client.post_read(&url, &body, "read links of work items", WORK))) else { continue };
-            if let Some((cache, epoch)) = cache.zip(epoch) {
-                cache.keep_items(&key, epoch, list(&reply, "value"));
-            }
-            for value in list(&reply, "value").iter().filter(|v| !v.is_null()) {
-                let Some(id) = number(value, "/id") else { continue };
-                links.insert((org.name.to_lowercase(), id), linked(&org.name, value));
-            }
-        }
-    }
+fn link_pull_requests(found: &mut [(ItemWatch, &Session)], links: &Links, orgs: &[Org], prs: &[PrWatch], ask: &HomeAsk, trouble: &Trouble) {
     let mut states: HashMap<(String, u32), (Option<PrStatus>, Option<String>)> =
         prs.iter().map(|w| ((w.pr.org.to_lowercase(), w.pr.id), (Some(w.status), w.closed.clone()))).collect();
     let old = ask.before.iter().flat_map(|b| &b.items).flat_map(|i| i.prs.iter().flatten()).filter(|p| p.status == Some(PrStatus::Completed) || !ask.deep && p.status == Some(PrStatus::Abandoned));
@@ -462,7 +453,7 @@ fn link_pull_requests(found: &mut [(ItemWatch, &Session)], orgs: &[Org], prs: &[
     }
 }
 
-fn linked(org: &str, value: &Value) -> (Vec<(String, u32)>, bool) {
+fn linked(org: &str, value: &Value) -> Linked {
     let mut out: Vec<(String, u32)> = Vec::new();
     let mut picture = false;
     for relation in list(value, "relations") {

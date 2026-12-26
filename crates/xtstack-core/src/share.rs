@@ -6,7 +6,9 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::cache::Cache;
 use crate::client::{HttpRequest, HttpResponse, Method, READ_ONLY_POSTS, Transport};
+use crate::memo::Memo;
 
 /// URL, body, and a hash of the headers, so a reply is never given to another PAT.
 type Key = (String, Option<Vec<u8>>, u64);
@@ -80,5 +82,23 @@ impl Transport for Reads<'_> {
 
     fn pause(&self, duration: Duration) {
         self.through.pause(duration);
+    }
+
+    fn memo(&self) -> Option<&Memo> {
+        self.through.memo()
+    }
+
+    fn cache(&self) -> Option<&Cache> {
+        self.through.cache()
+    }
+
+    fn forget(&self) {
+        self.shared.forget();
+        self.through.forget();
+    }
+
+    fn stale(&self) {
+        self.shared.forget();
+        self.through.stale();
     }
 }

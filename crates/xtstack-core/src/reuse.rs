@@ -9,7 +9,9 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::cache::Cache;
 use crate::client::{HttpRequest, HttpResponse, Method, Transport};
+use crate::memo::Memo;
 
 /// How long a reply also answers the same question from another part of the app.
 pub const SHARED: Duration = Duration::from_secs(10);
@@ -203,8 +205,21 @@ impl<T: Transport> Transport for Reuse<T> {
         self.inner.pause(duration);
     }
 
+    fn memo(&self) -> Option<&Memo> {
+        self.inner.memo()
+    }
+
+    fn cache(&self) -> Option<&Cache> {
+        self.inner.cache()
+    }
+
     fn forget(&self) {
         self.lock().forget();
         self.inner.forget();
+    }
+
+    fn stale(&self) {
+        self.lock().forget();
+        self.inner.stale();
     }
 }

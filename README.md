@@ -107,7 +107,8 @@ PATs are kept only in the system credential store: Keychain, Windows Credential 
 > Version 0.1.1. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
 
 - **Sync** (top bar, Cmd+R on macOS, Ctrl+R elsewhere, or F5) reads the newest data now: lists, Home and the open work item or pull request. It does not use kept replies.
-- Lists are read again every 2 minutes. Who you are (`connectionData`), work item types, the project list and file contents are reused for a while; a change to an account or PAT drops them.
+- Lists are read again every 2 minutes. A work item is read again when its revision changed, and in full at least every 10 minutes. So a renamed person or area can show the old name for that long.
+- Who you are (`connectionData`), work item types, the project list and file contents are reused for a while; a change to an account or PAT drops them.
 - `XTSTACK_SYNC=1` (desktop app, experimental, off by default) reads only the work items that changed, with the reporting revisions of Azure DevOps and a watermark in `sync.json`. A change can then take up to 15 minutes to show if Azure DevOps does not report it, and renamed areas or iterations up to 1 hour.
 - My work lists only items assigned to you. Use Query, Sprint, an ID or a URL for others.
 - A pull request with your commits shows only if you are also its author or a reviewer.

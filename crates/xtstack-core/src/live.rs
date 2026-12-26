@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -45,7 +46,11 @@ pub(crate) use pull::{
 pub(crate) const BASE: &str = "https://dev.azure.com";
 pub(crate) const PAGE: usize = 200;
 const PAGES: usize = 5;
-const WIDTH: usize = 8;
+pub(crate) const WIDTH: usize = 8;
+const IDENTITY_KEPT: Duration = Duration::from_secs(60 * 60);
+const PROJECTS_KEPT: Duration = Duration::from_secs(10 * 60);
+const KINDS_KEPT: Duration = Duration::from_secs(60 * 60);
+const ITEMS_KEPT: Duration = Duration::from_secs(10 * 60);
 const WORK_ITEM_LIMIT: usize = 500;
 pub(crate) const WORK: &str = "Work Items (read)";
 pub(crate) const CODE: &str = "Code (read)";
@@ -137,8 +142,25 @@ fn client<'a>(transport: &'a dyn Transport, connection: &'a Connection) -> Clien
     Client::new(transport, &connection.token, &connection.org, &label).with_key(&connection.key)
 }
 
+/// Asks Azure DevOps who the PAT is. Use this where the answer decides a write or checks the PAT itself.
 pub(crate) fn sign_in<'a>(transport: &'a dyn Transport, connection: &'a Connection) -> Result<Session<'a>, AdoError> {
     let client = client(transport, connection);
+    let identity = identify(&client, connection)?;
+    client.remember("identity", "", IDENTITY_KEPT, identity.clone());
+    let client = client.with_account(&identity.sign_in_name);
+    Ok(Session { connection, identity, client })
+}
+
+/// For reads: who a PAT is does not change, so ask once and remember.
+fn known_sign_in<'a>(transport: &'a dyn Transport, connection: &'a Connection) -> Result<Session<'a>, AdoError> {
+    let client = client(transport, connection);
+    let Some(identity) = client.recall::<Identity>("identity", "") else { return sign_in(transport, connection) };
+    let identity = Identity::clone(&identity);
+    let client = client.with_account(&identity.sign_in_name);
+    Ok(Session { connection, identity, client })
+}
+
+fn identify(client: &Client, connection: &Connection) -> Result<Identity, AdoError> {
     let url = format!("{BASE}/{}/_apis/connectionData?api-version=7.1-preview", connection.org);
     let data = client.get_json(&url, "read identity", ANY)?;
     let id = text(&data, "/authenticatedUser/id");
@@ -149,8 +171,7 @@ pub(crate) fn sign_in<'a>(transport: &'a dyn Transport, connection: &'a Connecti
     }
     let account = text(&data, "/authenticatedUser/properties/Account/$value");
     let sign_in_name = if account.is_empty() { display_name.clone() } else { account };
-    let client = client.with_account(&sign_in_name);
-    Ok(Session { connection, identity: Identity { id, sign_in_name, display_name }, client })
+    Ok(Identity { id, sign_in_name, display_name })
 }
 
 pub(crate) fn sessions<'a>(
@@ -166,7 +187,7 @@ pub(crate) fn sessions<'a>(
         }
     }
     let mut known = Vec::new();
-    for result in par_map(&once, |connection| sign_in(transport, connection)) {
+    for result in par_map(&once, |connection| known_sign_in(transport, connection)) {
         match result {
             Ok(session) => known.push(session),
             Err(error) => errors.push(error),
@@ -213,14 +234,92 @@ pub(crate) fn wiql(session: &Session, query: &str, top: usize) -> Result<Vec<u64
 }
 
 pub(crate) fn batch(session: &Session, ids: &[u64], fields: &[&str], operation: &'static str) -> Result<Vec<Value>, AdoError> {
+    batch_with(session, ids, "fields", &json!(fields), operation)
+}
+
+fn batch_with(session: &Session, ids: &[u64], key: &str, ask: &Value, operation: &'static str) -> Result<Vec<Value>, AdoError> {
     let url = format!("{BASE}/{}/_apis/wit/workitemsbatch?api-version=7.1", session.connection.org);
     let mut items = Vec::new();
     for chunk in ids.chunks(PAGE) {
-        let body = json!({ "ids": chunk, "fields": fields, "errorPolicy": "omit" });
-        let reply = session.client.post_read(&url, &body, operation, WORK)?;
-        items.extend(list(&reply, "value").iter().filter(|v| !v.is_null()).cloned());
+        let mut body = json!({ "ids": chunk, "errorPolicy": "omit" });
+        body[key] = ask.clone();
+        let mut reply = session.client.post_read(&url, &body, operation, WORK)?;
+        if let Some(Value::Array(values)) = reply.get_mut("value").map(Value::take) {
+            items.extend(values.into_iter().filter(|v| !v.is_null()));
+        }
     }
     Ok(items)
+}
+
+type Held = HashMap<u64, (Instant, Arc<Value>)>;
+
+pub(crate) struct Items {
+    pub(crate) values: Vec<Arc<Value>>,
+    /// The fields arrived, the links did not.
+    pub(crate) links_failed: Option<AdoError>,
+}
+
+/// Work items in the order of `ids`, with their links when `links` is set. An item read a short time
+/// ago is only read again when its revision moved, so a quiet list costs one small request instead of
+/// every field of every item.
+pub(crate) fn current_items(
+    session: &Session,
+    ids: &[u64],
+    fields: &[&str],
+    links: bool,
+    operation: &'static str,
+) -> Result<Items, AdoError> {
+    let topic = if links { "linked items" } else { "items" };
+    let project = session.connection.project.as_str();
+    let held = session.client.recall::<Held>(topic, project);
+    let known = |id: &u64| held.as_ref()?.get(id).filter(|(at, _)| at.elapsed() < ITEMS_KEPT);
+    let check: Vec<u64> = ids.iter().copied().filter(|id| known(id).is_some()).collect();
+    let revisions: HashMap<u64, u64> = batch(session, &check, &["System.Rev"], operation)?
+        .iter()
+        .filter_map(|v| Some((v.get("id")?.as_u64()?, v.get("rev")?.as_u64()?)))
+        .collect();
+    let mut found = Held::with_capacity(ids.len());
+    let mut wanted = Vec::new();
+    for id in ids {
+        match known(id) {
+            Some(entry) if revisions.get(id).is_some_and(|rev| entry.1.get("rev").and_then(Value::as_u64) == Some(*rev)) => {
+                found.insert(*id, entry.clone());
+            }
+            // Asked about and not answered: it was deleted or is hidden now.
+            Some(_) if !revisions.contains_key(id) => {}
+            _ => wanted.push(*id),
+        }
+    }
+    let mut read = batch(session, &wanted, fields, operation)?;
+    let mut links_failed = None;
+    if links {
+        match batch_with(session, &wanted, "$expand", &json!("Relations"), "read links of work items") {
+            Ok(linked) => {
+                let mut relations: HashMap<u64, Value> = linked
+                    .into_iter()
+                    .filter_map(|mut v| Some((v.get("id")?.as_u64()?, v.get_mut("relations")?.take())))
+                    .collect();
+                for value in &mut read {
+                    if let Some(found) = value.get("id").and_then(Value::as_u64).and_then(|id| relations.remove(&id)) {
+                        value["relations"] = found;
+                    }
+                }
+            }
+            Err(error) => links_failed = Some(error),
+        }
+    }
+    let now = Instant::now();
+    for value in read {
+        if let Some(id) = value.get("id").and_then(Value::as_u64) {
+            found.insert(id, (now, Arc::new(value)));
+        }
+    }
+    let values = ids.iter().filter_map(|id| Some(found.get(id)?.1.clone())).collect();
+    // Without the links the answer is not complete: read it all again the next time.
+    if links_failed.is_none() {
+        session.client.remember(topic, project, ITEMS_KEPT, found);
+    }
+    Ok(Items { values, links_failed })
 }
 
 pub(crate) fn work_item(session: &Session, value: &Value) -> Option<WorkItem> {
@@ -274,42 +373,49 @@ fn my_work_items(session: &Session) -> (Vec<WorkItem>, Vec<AdoError>) {
     if followed.is_some() {
         // The fields of Home too, so that both share one kept copy of an item.
         fields.extend(["System.CommentCount", "Microsoft.VSTS.Common.StateChangeDate"]);
-    }
-    match sync::batch_since(session, followed.as_ref(), &ids, &fields, "read work items") {
-        Ok(values) => (values.iter().filter_map(|v| work_item(session, v)).collect(), errors),
-        Err(error) => {
-            errors.push(error);
-            (Vec::new(), errors)
+        match sync::batch_since(session, followed.as_ref(), &ids, &fields, "read work items") {
+            Ok(values) => (values.iter().filter_map(|v| work_item(session, v)).collect(), errors),
+            Err(error) => {
+                errors.push(error);
+                (Vec::new(), errors)
+            }
+        }
+    } else {
+        match current_items(session, &ids, &FIELDS, false, "read work items") {
+            Ok(items) => (items.values.iter().filter_map(|v| work_item(session, v)).collect(), errors),
+            Err(error) => {
+                errors.push(error);
+                (Vec::new(), errors)
+            }
         }
     }
 }
 
 fn projects(session: &Session) -> Result<Vec<String>, AdoError> {
-    let url = format!("{BASE}/{}/_apis/projects?$top={PAGE}&api-version=7.1", session.connection.org);
-    let reply = session.client.get_json(&url, "list projects", "Project and Team (read)")?;
-    Ok(list(&reply, "value").iter().map(|p| text(p, "/name")).filter(|n| !n.is_empty()).collect())
+    session.client.remembered("projects", "", PROJECTS_KEPT, || {
+        let url = format!("{BASE}/{}/_apis/projects?$top={PAGE}&api-version=7.1", session.connection.org);
+        let reply = session.client.get_json(&url, "list projects", "Project and Team (read)")?;
+        Ok(list(&reply, "value").iter().map(|p| text(p, "/name")).filter(|n| !n.is_empty()).collect())
+    })
 }
 
-fn pull_requests_in(session: &Session, project: Option<&str>, ids: &[&str]) -> Result<Vec<Value>, AdoError> {
+fn pull_requests_in(session: &Session, project: Option<&str>, id: &str, role: &str) -> Result<Vec<Value>, AdoError> {
     let scope = project.map(|p| format!("/{}", segment(p))).unwrap_or_default();
     let mut found = Vec::new();
-    for id in ids {
-        for role in ["reviewerId", "creatorId"] {
-            for page in 0..PAGES {
-                let url = format!(
-                    "{BASE}/{}{scope}/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.{role}={}\
-                     &$top={PAGE}&$skip={}&api-version=7.1",
-                    session.connection.org,
-                    segment(id),
-                    page * PAGE
-                );
-                let reply = session.client.get_json(&url, "list pull requests", CODE)?;
-                let values = list(&reply, "value");
-                found.extend_from_slice(values);
-                if values.len() < PAGE {
-                    break;
-                }
-            }
+    for page in 0..PAGES {
+        let url = format!(
+            "{BASE}/{}{scope}/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.{role}={}\
+             &$top={PAGE}&$skip={}&api-version=7.1",
+            session.connection.org,
+            segment(id),
+            page * PAGE
+        );
+        let mut reply = session.client.get_json(&url, "list pull requests", CODE)?;
+        let Some(Value::Array(values)) = reply.get_mut("value").map(Value::take) else { break };
+        let more = values.len() >= PAGE;
+        found.extend(values);
+        if !more {
+            break;
         }
     }
     Ok(found)
@@ -317,21 +423,31 @@ fn pull_requests_in(session: &Session, project: Option<&str>, ids: &[&str]) -> R
 
 fn my_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
     // One list of the organization answers for every project. Ask project by project only if it is refused.
-    if only.len() != 1
-        && let Ok(mut found) = pull_requests_in(session, None, ids)
-    {
-        let wanted = |v: &Value| only.iter().any(|p| text(v, "/repository/project/name").eq_ignore_ascii_case(p));
-        found.retain(|v| only.is_empty() || wanted(v));
-        return (found, Vec::new());
+    if only.len() != 1 {
+        let asks: Vec<(Option<&str>, &str, &str)> =
+            ids.iter().flat_map(|id| ["reviewerId", "creatorId"].map(|role| (None, *id, role))).collect();
+        let replies = par_map(&asks, |(target, id, role)| pull_requests_in(session, *target, id, role));
+        if replies.iter().all(Result::is_ok) {
+            let mut found: Vec<Value> = replies.into_iter().flat_map(|reply| reply.unwrap_or_default()).collect();
+            let wanted = |v: &Value| only.iter().any(|p| text(v, "/repository/project/name").eq_ignore_ascii_case(p));
+            found.retain(|v| only.is_empty() || wanted(v));
+            return (found, Vec::new());
+        }
     }
     let names = if only.is_empty() { projects(session).unwrap_or_default() } else { only.to_vec() };
     let targets: Vec<Option<&str>> =
         if names.is_empty() { vec![None] } else { names.iter().map(|n| Some(n.as_str())).collect() };
+    let asks: Vec<(Option<&str>, &str, &str)> = targets
+        .iter()
+        .flat_map(|target| ids.iter().flat_map(move |id| ["reviewerId", "creatorId"].map(|role| (*target, *id, role))))
+        .collect();
+    let mut replies = par_map(&asks, |(target, id, role)| pull_requests_in(session, *target, id, role)).into_iter();
     let mut found = Vec::new();
     let mut errors = Vec::new();
     for target in &targets {
-        match pull_requests_in(session, *target, ids) {
-            Ok(values) => found.extend(values),
+        // One project that fails gives one error and none of its rows.
+        match replies.by_ref().take(ids.len() * 2).collect::<Vec<_>>().into_iter().collect::<Result<Vec<_>, _>>() {
+            Ok(values) => found.extend(values.into_iter().flatten()),
             Err(error) => errors.push(AdoError { target: target.unwrap_or_default().into(), ..error }),
         }
     }
