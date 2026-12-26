@@ -20,7 +20,7 @@ install -m 644 packaging/linux/dev.xtstack.app.desktop "$top/share/applications/
 install -m 644 packaging/icon/xtstack-256.png "$icons/256x256/apps/dev.xtstack.app.png"
 install -m 644 packaging/icon/xtstack-512.png "$icons/512x512/apps/dev.xtstack.app.png"
 install -m 644 packaging/icon/xtstack.svg "$icons/scalable/apps/dev.xtstack.app.svg"
-install -m 644 assets/fonts/OFL-*.txt THIRD-PARTY.md "$top/share/licenses/xtstack/"
+install -m 644 assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt THIRD-PARTY.md "$top/share/licenses/xtstack/"
 if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$top/share/applications/dev.xtstack.app.desktop"; fi
 
 out="$dist/$name.tar.gz"

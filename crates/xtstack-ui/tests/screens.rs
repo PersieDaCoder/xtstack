@@ -38,9 +38,11 @@ fn middle(page: &Page, key: &str) -> (f32, f32) {
 
 #[test]
 fn the_rail_has_only_screens_that_work() {
-    let page = Page::demo();
+    let mut page = Page::demo();
+    assert_eq!(page.under("rail"), "");
+    page.click("sidebar-toggle");
     let rail = page.under("rail").to_lowercase();
-    assert_eq!(rail.lines().collect::<Vec<_>>(), ["home", "work", "prs", "sprint", "query"]);
+    assert_eq!(rail.lines().collect::<Vec<_>>(), ["home", "work", "prs", "sprint", "query", "collapse", "settings"]);
     assert!(!page.says("Not in this prototype"));
 }
 
@@ -476,4 +478,23 @@ fn an_empty_remaining_takes_the_estimate_with_tab() {
     page.click("edit-remaining");
     page.press(Key::Tab, Mods::default());
     assert_eq!(page.rt.state.draft.as_ref().unwrap().remaining.text, "8");
+}
+
+#[test]
+fn the_size_starts_at_80_percent_and_the_gear_changes_it() {
+    assert_eq!(xtstack_ui::app::App::demo().scale(), 80);
+    let mut page = support::Page::demo();
+    page.click("settings-open");
+    page.click("scale-125");
+    page.rt.update(|s, _| assert_eq!(s.scale(), 125));
+}
+
+#[test]
+fn a_review_from_home_has_no_home_button() {
+    let mut page = support::Page::demo();
+    page.rt.update(|s, tx| s.show(xtstack_ui::app::Screen::Home, tx));
+    page.settle();
+    page.press(rune::Key::Enter, rune::Mods::default());
+    page.rt.update(|s, _| assert!(s.from_home && s.screen == xtstack_ui::app::Screen::Review));
+    assert!(page.has("pr-title") && !page.has("back") && !page.has("palette-open"));
 }

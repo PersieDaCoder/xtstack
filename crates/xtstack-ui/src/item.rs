@@ -3,7 +3,7 @@ use xtstack_core::write::{ItemRel, LinkEdit};
 use rune::{El, TextEdit, Tx, col, row};
 use rune_kit::{Kit, TextArea, TextAreaMetrics, TextInput};
 
-use crate::app::{App, Body, Field, Mode, Pad, Pane, RAIL_W, RELS, link_name, rel_name, repo_url, short_time, size_text};
+use crate::app::{App, Body, Field, Mode, Pad, Pane, RELS, link_name, rel_name, repo_url, short_time, size_text};
 use crate::panes;
 use crate::parts::{Look, Picker, chip, combo, dot, field, label, note, picker, picture, pill, rule, status, words};
 use crate::theme::{BODY, DATA, SCREEN_TITLE, tone};
@@ -22,8 +22,8 @@ fn nav(s: &App, k: &Kit, index: usize) -> El {
         Some(at) => format!("{} of {}", at + 1, s.listed_len()),
         None => "Not in the list".to_owned(),
     };
-    let mut bar = row().key("item-nav").w_full().h(44.0).px(16.0).gap(8.0).items_center().child(
-        pill(k, if s.from_home { "Back to Home" } else { "Back to list" }, Look::Outline).help("One step back (Esc)").on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx)).build(k).key("item-back"),
+    let mut bar = row().key("item-nav").w_full().h(44.0).px(16.0).gap(8.0).items_center().children(
+        (!s.from_home).then(|| pill(k, "Back to list", Look::Outline).help("One step back (Esc)").on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx)).build(k).key("item-back")),
     );
     if let Some(from) = s.trail.last().and_then(|key| s.index_of(key)).map(|i| &s.items[i]) {
         bar = bar.child(
@@ -457,5 +457,5 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .child(more_menu(s, k, false, layer))
         .child(open_in_ado(k, "ado-item"))
         .child(review_button(s, k));
-    page.child(nav(s, k, index)).child(heading(s, k, index)).child(rule(k)).child(panes::split(s, k, Pane::Side, window, window - RAIL_W, main, side)).child(foot)
+    page.child(nav(s, k, index)).child(heading(s, k, index)).child(rule(k)).child(panes::split(s, k, Pane::Side, window, window - s.rail_w(), main, side)).child(foot)
 }

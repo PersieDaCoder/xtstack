@@ -15,7 +15,7 @@ top="$stage/XTStack"
 mkdir -p "$top/licenses"
 cp "$target_dir/$triple/release/xtstack.exe" "$top/XTStack.exe"
 cp packaging/windows/README.txt THIRD-PARTY.md "$top/"
-cp assets/fonts/OFL-*.txt "$top/licenses/"
+cp assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt "$top/licenses/"
 
 out="$dist/$name.zip"
 rm -f "$out"

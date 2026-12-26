@@ -2,7 +2,7 @@ use xtstack_core::home::{GroupKind, HomeGroup, HomeRow, Reason, SourceState, Tar
 use rune::{El, ScrollSpec, TextStyle, Tx, col, row};
 use rune_kit::Kit;
 
-use crate::app::{ALL_PROJECTS, App, Pane, RAIL_W, Screen, Tab, act_name, group_name, row_id};
+use crate::app::{ALL_PROJECTS, App, Pane, Screen, Tab, act_name, group_name, row_id};
 use crate::panes;
 use crate::parts::{Look, chip, dot, label, note, pill, rule, words};
 use crate::theme::{BODY, BODY_LONG, DATA, ITEM_TITLE, ROW_H, tone};
@@ -224,7 +224,7 @@ pub fn view(s: &App, k: &Kit, window: f32) -> El {
     let body = if wide {
         let main = scroll("home-left", "Pull requests").children(quiet).children(of(true));
         let side = scroll("home-right", "Work items").children(of(false));
-        col().key("home-rows").w_full().grow(1.0).min_h(0.0).on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx)).child(panes::split(s, k, Pane::Home, window, window - RAIL_W, main, side))
+        col().key("home-rows").w_full().grow(1.0).min_h(0.0).on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx)).child(panes::split(s, k, Pane::Home, window, window - s.rail_w(), main, side))
     } else {
         col().key("home-rows").w_full().grow(1.0).min_h(0.0).on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx)).child(scroll("home-left", "What needs you").children(quiet).children(of(true)).children(of(false)))
     };

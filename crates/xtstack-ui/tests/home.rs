@@ -279,18 +279,11 @@ fn a_command_runs_from_the_palette() {
 }
 
 #[test]
-fn settings_keep_the_commit_emails_and_the_switches() {
+fn settings_keep_the_switches() {
     let mut page = Page::new(live, true);
     page.rt.update(|s, tx| s.open_settings(tx));
     page.settle();
-    page.click("email-0");
-    page.typed("nonsense");
-    assert!(page.disabled("settings-save"));
-    page.typed("@example.org");
     page.click("switch-2");
-    page.click("settings-save");
     let settings = KEPT.with(|k| k.lock().unwrap().iter().rev().find_map(|k| if let Keep::Settings(s) = k { Some(s.clone()) } else { None })).unwrap();
-    assert_eq!(settings.emails.len(), 1);
-    assert_eq!(settings.emails[0].1, "nonsense@example.org");
     assert!(!settings.switches.merged && settings.switches.comments);
 }

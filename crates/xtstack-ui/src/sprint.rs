@@ -1,7 +1,7 @@
 use rune::{El, PayloadHoverPhase, ScrollSpec, Tx, col, row};
 use rune_kit::{Kit, SegmentedControl};
 
-use crate::app::{App, Pane, RAIL_W, Screen, missing_plan};
+use crate::app::{App, Pane, Screen, missing_plan};
 use crate::grid::{self, Col, fit};
 use crate::panes;
 use crate::parts::{Look, Picker, dot, label, note, picker, pill, rule, state_color, words};
@@ -279,7 +279,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     if s.board.taskboard {
         return page.child(taskboard(s, k)).child(foot(s, k));
     }
-    let span = window - RAIL_W;
+    let span = window - s.rail_w();
     let room = span - 1.0 - panes::shown(s, Pane::Preview, window, span);
     let (cols, _) = columns(s, room - 16.0);
     let list = col().key("sprint-list").h_full().child(grid::table(s, k, Screen::Sprint, cols)).child(foot(s, k));

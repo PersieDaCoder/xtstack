@@ -10,11 +10,34 @@ pub struct SettingsForm {
     pub log: Vec<WriteLog>,
 }
 
+pub const SCALES: [u16; 6] = [70, 80, 90, 100, 110, 125];
+const DEFAULT_SCALE: u16 = 80;
+const SIDEBAR_CLOSED: f32 = 48.0;
+const SIDEBAR_OPEN: f32 = 144.0;
+
 fn split(text: &str) -> Vec<String> {
     text.split([',', ';', ' ', '\n']).map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned).collect()
 }
 
 impl App {
+    pub fn rail_w(&self) -> f32 {
+        if self.dash.settings.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED }
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.dash.settings.sidebar_open = !self.dash.settings.sidebar_open;
+        self.keep_settings();
+    }
+
+    pub fn scale(&self) -> u16 {
+        self.dash.settings.scale.unwrap_or(DEFAULT_SCALE).clamp(SCALES[0], SCALES[SCALES.len() - 1])
+    }
+
+    pub fn set_scale(&mut self, percent: u16) {
+        self.dash.settings.scale = Some(percent);
+        self.keep_settings();
+    }
+
     pub fn open_settings(&mut self, tx: &mut Tx) {
         let mut accounts: Vec<String> = Vec::new();
         for holder in &self.keyring.book.holders {
@@ -38,7 +61,7 @@ impl App {
         };
         self.open_menu = None;
         self.settings = Some(SettingsForm { emails, log });
-        tx.focus_when_shown("email-0", true);
+        tx.focus_when_shown(format!("scale-{}", self.scale()), true);
     }
 
     pub fn settings_problem(&self) -> Option<String> {
