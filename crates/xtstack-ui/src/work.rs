@@ -768,7 +768,7 @@ pub fn errors_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             let org = trouble.org.clone();
             head = head.child(pill(k, "Open token page", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.browse_tokens(&org, tx)).build(k).key(format!("error-token-{i}")));
         }
-        head = head.child(pill(k, if s.refreshing { "Reading" } else { "Retry" }, Look::Outline).disabled(s.refreshing).on_press(|s: &mut App| s.refresh()).build(k).key(format!("error-retry-{i}")));
+        head = head.child(pill(k, if s.refreshing { "Reading" } else { "Retry" }, Look::Outline).disabled(s.refreshing).on_press(|s: &mut App| s.sync_now()).build(k).key(format!("error-retry-{i}")));
         let mut entry = col().key(format!("error-{i}")).w_full().py(8.0).gap(4.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(head);
         if !trouble.org.is_empty() {
             let last = s.last_read(&trouble.org).map_or("No complete read yet.".to_owned(), |at| format!("Last complete read: {at}."));

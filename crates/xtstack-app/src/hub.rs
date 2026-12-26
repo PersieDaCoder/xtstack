@@ -161,6 +161,8 @@ impl Hub {
             });
         }));
         let hub = self.clone();
+        s.freshen = Some(Arc::new(move || hub.desk.transport().stale()));
+        let hub = self.clone();
         s.refresher = Some(Arc::new(move || {
             hub.run("ado-snapshot", |hub| {
                 let snapshot = match hub.desk.connections() {

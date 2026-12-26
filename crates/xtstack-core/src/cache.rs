@@ -129,7 +129,7 @@ impl Cache {
         }
     }
 
-    /// Something was written: what was read before may be old.
+    /// Something was written, or the user asks for the newest: what was read before may be old.
     fn written(&self) {
         let mut state = self.state();
         state.kept.lists.clear();
@@ -353,6 +353,10 @@ impl<T: Transport> Transport for Cached<T> {
 
     fn forget(&self) {
         self.cache.clear();
+    }
+
+    fn stale(&self) {
+        self.cache.written();
     }
 }
 

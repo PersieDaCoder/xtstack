@@ -98,6 +98,9 @@ pub trait Transport: Sync {
 
     /// Drops everything kept, because an account or a PAT changed.
     fn forget(&self) {}
+
+    /// Drops the data that was read, so that the next read asks the server. Who is signed in stays.
+    fn stale(&self) {}
 }
 
 pub struct UreqTransport {

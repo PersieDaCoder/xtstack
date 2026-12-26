@@ -198,6 +198,13 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
             .build(k)
             .key("update-available")
     });
+    let busy = s.refreshing || s.loading;
+    let sync = pill(k, if busy { "Syncing" } else { "Sync" }, Look::Outline)
+        .disabled(busy)
+        .help(format!("Read the newest data from Azure DevOps ({} or F5)", combo("R")))
+        .on_press(|s: &mut App| s.sync_now())
+        .build(k)
+        .key("sync-now");
     row()
         .key("top")
         .w_full()
@@ -208,6 +215,7 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .child(project_switch(s, k, layer))
         .child(row().grow(1.0))
         .children(update)
+        .child(sync)
         .child(account)
         .children(new_item)
 }

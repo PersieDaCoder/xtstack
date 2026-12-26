@@ -16,7 +16,7 @@ const EVERYWHERE: &[Line] = &[
     (&["\u{2318}", "5"], "Query"),
     (&["\u{2318}", "P"], "Switch project"),
     (&["\u{2318}", "0"], "All projects"),
-    (&["\u{2318}", "R"], "Read the data again"),
+    (&["\u{2318}", "R"], "Sync now (also F5)"),
     (&["\u{21E7}", "\u{2318}", "C"], "Copy the link"),
     (&["O"], "Open in Azure DevOps"),
     (&["?"], "Show these keys"),

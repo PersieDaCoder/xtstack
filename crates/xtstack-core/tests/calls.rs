@@ -171,6 +171,19 @@ fn removing_an_account_removes_the_kept_items() {
 }
 
 #[test]
+fn a_manual_sync_reads_everything_again_but_not_who_you_are() {
+    let _turn = turn();
+    let web = syncing(None);
+    titles(&web);
+    titles(&web);
+    web.stale();
+    let from = web.inner().count();
+    titles(&web);
+    let urls = web.inner().since(from);
+    assert_eq!((count(&urls, "wiql"), count(&urls, "workitemsbatch"), count(&urls, "connectionData")), (4, 4, 0), "{urls:?}");
+}
+
+#[test]
 fn a_write_forgets_what_was_read() {
     let _turn = turn();
     let web = syncing(None);

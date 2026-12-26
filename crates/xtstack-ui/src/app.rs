@@ -228,6 +228,7 @@ impl Pad {
 pub type DetailLoader = Arc<dyn Fn(PullRequest) + Send + Sync>;
 pub type ItemLoader = Arc<dyn Fn(ItemRef) + Send + Sync>;
 pub type Refresher = Arc<dyn Fn() + Send + Sync>;
+pub type Freshen = Arc<dyn Fn() + Send + Sync>;
 pub type Asker = Arc<dyn Fn(u32, Request) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +347,8 @@ pub struct App {
     pub leaving: bool,
     pub recent: Vec<String>,
     pub refresher: Option<Refresher>,
+    /// Drops what the connection kept. A manual sync calls it before it reads.
+    pub freshen: Option<Freshen>,
     pub refreshing: bool,
     pub synced: Option<String>,
     notice_shown: Option<(String, f64)>,
@@ -474,6 +477,7 @@ impl App {
             leaving: false,
             recent: Vec::new(),
             refresher: None,
+            freshen: None,
             refreshing: false,
             synced: None,
             notice_shown: None,
@@ -534,6 +538,37 @@ impl App {
             }
             None => self.notice = Some("DEMO: the data is invented, so there is nothing new to read.".into()),
         }
+    }
+
+    /// The sync the user asks for: the lists, Home and the open item or pull request, all from the server.
+    pub fn sync_now(&mut self) {
+        if self.refreshing || self.loading {
+            return;
+        }
+        if let Some(freshen) = &self.freshen {
+            freshen();
+        }
+        match self.screen {
+            Screen::Item => {
+                if let Some(key) = self.selected.clone() {
+                    self.reload_open_item(&key);
+                }
+            }
+            Screen::Review if !self.pr_loading => {
+                // The same comparison, up to the newest push. Drafts and read marks stay.
+                match self.detail.as_ref().map(|d| d.from) {
+                    Some(from) => self.compare(from, u32::MAX),
+                    None => self.retry_pr(),
+                }
+                self.need_overview();
+            }
+            _ => {}
+        }
+        // `refresh` reads Home only when Home is on the screen.
+        if self.screen != Screen::Home && self.dash.loader.is_some() {
+            self.read_home();
+        }
+        self.refresh();
     }
 
     pub fn receive(&mut self, snapshot: Snapshot) {
@@ -1618,8 +1653,9 @@ impl App {
             self.focus_screen(tx);
             return true;
         }
-        if ev.is_command('r') && !ev.mods.shift {
-            self.refresh();
+        let reload = ev.key == Key::Function(5) && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
+        if reload || ev.is_command('r') && !ev.mods.shift {
+            self.sync_now();
             return true;
         }
         if ev.is_command('c') && ev.mods.shift {
