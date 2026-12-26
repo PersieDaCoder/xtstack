@@ -1,21 +1,21 @@
-# ADO Hub
+# XTStack
 
 A native desktop app for Azure DevOps work items and pull requests, across several accounts and organizations at the same time. Written in Rust with [Rune](https://github.com/anomalyco/rune). No browser engine inside.
 
 ![Home](screenshots/home.png)
 
-## ADO Hub compared with Azure DevOps in a browser
+## XTStack compared with Azure DevOps in a browser
 
 **Resources.** Measured on one Mac: Apple M4 (10 cores), 16 GB RAM, macOS.
 
-| Resource | Whole computer | ADO Hub | Azure DevOps in a browser |
+| Resource | Whole computer | XTStack | Azure DevOps in a browser |
 |---|---|---|---|
 | RAM | 16 GB | **199 MB** | 933 MB (9 processes, one tab) |
 | CPU at idle | 10 cores | about 2.5% of one core | not measured |
 | Disk | 460 GB | 100 MB (macOS app, both processor types) | no installation |
 
 > [!NOTE]
-> This is one reading of each, not a benchmark. ADO Hub ran with its demo data (10,000 work items). The browser was a new Chromium profile with one tab: the work item list of a public project, not signed in. Your numbers will be different.
+> This is one reading of each, not a benchmark. XTStack ran with its demo data (10,000 work items). The browser was a new Chromium profile with one tab: the work item list of a public project, not signed in. Your numbers will be different.
 
 **Download sizes**
 
@@ -27,7 +27,7 @@ A native desktop app for Azure DevOps work items and pull requests, across sever
 
 **Features**
 
-| Task | ADO Hub | Browser |
+| Task | XTStack | Browser |
 |---|---|---|
 | Work items from several organizations in one list | Yes | No |
 | Several accounts signed in at the same time | Yes | One per browser profile |
@@ -40,20 +40,20 @@ A native desktop app for Azure DevOps work items and pull requests, across sever
 
 ## Download and install
 
-Get the files from the [Releases page](https://github.com/PersieDaCoder/ado-hub/releases/latest). `SHA256SUMS` lists the checksums.
+Get the files from the [Releases page](https://github.com/PersieDaCoder/xtstack/releases/latest). `SHA256SUMS` lists the checksums.
 
 ### Windows 10 and 11 (64-bit)
 
-Run `ado-hub-<version>-windows-x86_64-setup.exe`. It needs no administrator rights and adds a Start menu entry, a desktop shortcut and an uninstaller. A portable `.zip` is also available.
+Run `xtstack-<version>-windows-x86_64-setup.exe`. It needs no administrator rights and adds a Start menu entry, a desktop shortcut and an uninstaller. A portable `.zip` is also available.
 
 The files are not signed, so SmartScreen can stop the first start. Select **More info**, then **Run anyway**.
 
 ### macOS 13 or later
 
-Open the `.dmg` and drag **ADO Hub** to **Applications**. The app is not notarized by Apple, so macOS stops the first start. Open **System Settings > Privacy & Security** and select **Open Anyway**, or run:
+Open the `.dmg` and drag **XTStack** to **Applications**. The app is not notarized by Apple, so macOS stops the first start. Open **System Settings > Privacy & Security** and select **Open Anyway**, or run:
 
 ```bash
-xattr -dr com.apple.quarantine "/Applications/ADO Hub.app"
+xattr -dr com.apple.quarantine "/Applications/XTStack.app"
 ```
 
 ### Linux (x86_64 and arm64)
@@ -61,32 +61,32 @@ xattr -dr com.apple.quarantine "/Applications/ADO Hub.app"
 Debian 12, Ubuntu 22.04 or later:
 
 ```bash
-sudo apt install ./ado-hub-*-linux-x86_64.deb
+sudo apt install ./xtstack-*-linux-x86_64.deb
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install ./ado-hub-*-linux-x86_64.rpm
+sudo dnf install ./xtstack-*-linux-x86_64.rpm
 ```
 
 openSUSE Tumbleweed:
 
 ```bash
-sudo zypper install --allow-unsigned-rpm ./ado-hub-*-linux-x86_64.rpm
+sudo zypper install --allow-unsigned-rpm ./xtstack-*-linux-x86_64.rpm
 ```
 
 Arch:
 
 ```bash
-sudo pacman -U ./ado-hub-*-linux-x86_64.pkg.tar.zst
+sudo pacman -U ./xtstack-*-linux-x86_64.pkg.tar.zst
 ```
 
 Any other distribution, with the AppImage:
 
 ```bash
-chmod +x ado-hub-*-linux-x86_64.AppImage
-./ado-hub-*-linux-x86_64.AppImage
+chmod +x xtstack-*-linux-x86_64.AppImage
+./xtstack-*-linux-x86_64.AppImage
 ```
 
 A `.tar.gz` with `install.sh` is also available. Linux needs glibc 2.35 or later (not RHEL 9), a Vulkan driver, and a Secret Service (GNOME Keyring or KWallet) to save your PATs.
@@ -128,7 +128,7 @@ The screenshots show demo data.
 ## Build from source
 
 ```bash
-cargo run -p ado-app -- --demo
+cargo run -p xtstack-app -- --demo
 cargo test --workspace
 ```
 

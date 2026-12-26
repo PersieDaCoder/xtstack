@@ -5,23 +5,23 @@ arch=${1:-$(uname -m)}
 case "$arch" in x86_64|aarch64) triple=$arch-unknown-linux-gnu;; *) echo "unknown architecture $arch" >&2; exit 2;; esac
 
 hide_build_paths
-cargo build --release --locked -p ado-app --target "$triple"
+cargo build --release --locked -p xtstack-app --target "$triple"
 
-name="ado-hub-$version-linux-$arch"
+name="xtstack-$version-linux-$arch"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 top="$stage/$name"
 icons="$top/share/icons/hicolor"
-mkdir -p "$top/bin" "$top/share/applications" "$top/share/licenses/ado-hub" "$icons/256x256/apps" "$icons/512x512/apps" "$icons/scalable/apps"
-install -m 755 "$target_dir/$triple/release/ado-hub" "$top/bin/ado-hub"
+mkdir -p "$top/bin" "$top/share/applications" "$top/share/licenses/xtstack" "$icons/256x256/apps" "$icons/512x512/apps" "$icons/scalable/apps"
+install -m 755 "$target_dir/$triple/release/xtstack" "$top/bin/xtstack"
 install -m 755 packaging/linux/install.sh "$top/install.sh"
 install -m 644 packaging/linux/README.txt "$top/README.txt"
-install -m 644 packaging/linux/dev.adohub.app.desktop "$top/share/applications/dev.adohub.app.desktop"
-install -m 644 packaging/icon/ado-hub-256.png "$icons/256x256/apps/dev.adohub.app.png"
-install -m 644 packaging/icon/ado-hub-512.png "$icons/512x512/apps/dev.adohub.app.png"
-install -m 644 packaging/icon/ado-hub.svg "$icons/scalable/apps/dev.adohub.app.svg"
-install -m 644 assets/fonts/OFL-*.txt THIRD-PARTY.md "$top/share/licenses/ado-hub/"
-if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$top/share/applications/dev.adohub.app.desktop"; fi
+install -m 644 packaging/linux/dev.xtstack.app.desktop "$top/share/applications/dev.xtstack.app.desktop"
+install -m 644 packaging/icon/xtstack-256.png "$icons/256x256/apps/dev.xtstack.app.png"
+install -m 644 packaging/icon/xtstack-512.png "$icons/512x512/apps/dev.xtstack.app.png"
+install -m 644 packaging/icon/xtstack.svg "$icons/scalable/apps/dev.xtstack.app.svg"
+install -m 644 assets/fonts/OFL-*.txt THIRD-PARTY.md "$top/share/licenses/xtstack/"
+if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$top/share/applications/dev.xtstack.app.desktop"; fi
 
 out="$dist/$name.tar.gz"
 tar -C "$stage" --owner=0 --group=0 -czf "$out" "$name"
@@ -36,8 +36,8 @@ done
 appdir="$stage/AppDir"
 mkdir -p "$appdir/usr"
 cp -R "$top/bin" "$top/share" "$appdir/usr/"
-cp "$top/share/applications/dev.adohub.app.desktop" "$appdir/"
-cp packaging/icon/ado-hub-256.png "$appdir/dev.adohub.app.png"
-ln -s usr/bin/ado-hub "$appdir/AppRun"
+cp "$top/share/applications/dev.xtstack.app.desktop" "$appdir/"
+cp packaging/icon/xtstack-256.png "$appdir/dev.xtstack.app.png"
+ln -s usr/bin/xtstack "$appdir/AppRun"
 ARCH="$arch" appimagetool --appimage-extract-and-run --no-appstream --runtime-file "/opt/appimage/runtime-$arch" "$appdir" "$dist/$name.AppImage"
 ls -l "$dist/$name".*

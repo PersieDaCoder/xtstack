@@ -1,0 +1,163 @@
+use xtstack_core::html::is_blank;
+use std::collections::HashMap;
+
+use rune::{Block, ClipboardContent, El, InlineImage, Mark, TextEdit, Tx, col, row};
+use rune_kit::{ComboboxState, Kit, Markdown, MarkdownStyle, TextArea, TextInput};
+
+use crate::app::{App, Body, Pad, Slot};
+use crate::choose::chooser;
+use crate::html;
+use crate::parts::{Look, chip, field, label, note, pill, words};
+use crate::theme::{BODY, BODY_LONG, tone};
+use crate::work::{blocks, open_in_ado};
+
+fn tool(k: &Kit, key: String, face: &'static str, name: &'static str, on: bool, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let t = tone(k.dark);
+    row()
+        .key(key)
+        .h(24.0)
+        .min_w(24.0)
+        .px(6.0)
+        .items_center()
+        .justify_center()
+        .radius(2.0)
+        .border(1.0, if on { t.ink } else { rune::Color::TRANSPARENT })
+        .hover_fill(t.ink.alpha(0.08))
+        .role("button")
+        .label(name)
+        .help(name)
+        .focusable(true)
+        .on_press(act)
+        .child(words(face, BODY, if on { t.ink } else { t.second }))
+}
+
+pub fn tools(s: &App, k: &Kit, pad: Pad, key: &str, edit: &TextEdit, layer: &mut Vec<El>) -> El {
+    let change = |apply: fn(&mut TextEdit), focus: String| {
+        move |s: &mut App, tx: &mut Tx| {
+            if let Some(edit) = s.pad_mut(pad) {
+                apply(edit);
+            }
+            tx.focus(focus.clone(), false);
+        }
+    };
+    let on = |mark: &Mark| edit.has_mark(mark);
+    let here = edit.selection_in_list();
+    let mut bar = row()
+        .key(format!("{key}-tools"))
+        .w_full()
+        .gap(2.0)
+        .items_center()
+        .child(tool(k, format!("{key}-bold"), "B", "Bold", on(&Mark::Bold), change(|e| e.toggle_mark(Mark::Bold), key.to_owned())))
+        .child(tool(k, format!("{key}-italic"), "I", "Italic", on(&Mark::Italic), change(|e| e.toggle_mark(Mark::Italic), key.to_owned())))
+        .child(tool(k, format!("{key}-code"), "Code", "Code", on(&Mark::Code), change(|e| e.toggle_mark(Mark::Code), key.to_owned())))
+        .child(tool(k, format!("{key}-heading"), "Heading", "Heading", false, change(|e| e.toggle_block(Block::Heading(3)), key.to_owned())))
+        .child(tool(k, format!("{key}-list"), "List", "Bullet list", here, change(|e| e.toggle_block(Block::Bullet(0)), key.to_owned())))
+        .child(tool(k, format!("{key}-numbers"), "1. 2.", "Numbered list", false, change(|e| e.toggle_block(Block::Numbered(0)), key.to_owned())));
+    let linking = s.linking.as_ref().filter(|l| l.0 == pad);
+    bar = bar.child(tool(k, format!("{key}-link"), "Link", "Link the selected text", linking.is_some(), move |s: &mut App, tx: &mut Tx| {
+        s.linking = if s.linking.as_ref().is_some_and(|l| l.0 == pad) { None } else { Some((pad, TextEdit::new(""))) };
+        if s.linking.is_some() {
+            tx.focus_when_shown("link-url", true);
+        }
+    }))
+    .child(chooser(s, k, Slot::Mention(pad), layer));
+    let Some((_, url)) = linking else { return bar };
+    let focus = key.to_owned();
+    let (go, enter) = (focus.clone(), focus);
+    let input = TextInput::new(url)
+        .plain()
+        .width(None)
+        .label("Address of the link")
+        .placeholder("https://")
+        .on_edit_opt(|s: &mut App| s.linking.as_mut().map(|l| &mut l.1))
+        .on_key(move |s: &mut App, ev, tx: &mut Tx| {
+            if ev.key == rune::Key::Enter && !ev.mods.cmd {
+                s.set_link(&enter, tx);
+                return true;
+            }
+            false
+        })
+        .build(k)
+        .key("link-url");
+    let add = pill(k, "Set link", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.set_link(&go, tx)).build(k).key("link-set");
+    col().w_full().gap(6.0).child(bar).child(row().w_full().gap(8.0).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(field(k, url.focused, input))).child(add))
+}
+
+pub fn pad(s: &App, k: &Kit, which: Pad, key: String, name: &'static str, hint: &'static str, edit: &TextEdit, rows: (usize, usize), layer: &mut Vec<El>) -> El {
+    let shots = if edit.pills().next().is_some() { s.pictures() } else { HashMap::new() };
+    let input = TextArea::new(edit)
+        .plain()
+        .width(None)
+        .auto_grow(rows.0, rows.1)
+        .return_inserts_newline(true)
+        .label(name)
+        .placeholder(hint)
+        .on_edit_opt(move |s: &mut App| s.pad_mut(which))
+        .on_key(App::on_confirm_key)
+        .on_input_paste(move |s: &mut App, content: &ClipboardContent, _: &mut Tx| s.paste_into(which, content))
+        .pill_inline_image(move |id| {
+            let image = shots.get(id)?;
+            let [w, h] = image.size()?.map(|v| v as f32);
+            let scale = (320.0 / w).min(200.0 / h).min(1.0);
+            Some(InlineImage::new(image.pixels().clone(), w * scale, h * scale, 0.0))
+        })
+        .build(k)
+        .key(key.clone());
+    let shell = field(k, edit.focused, input);
+    let open = edit.focused || s.linking.as_ref().is_some_and(|l| l.0 == which) || s.choosers.get(&Slot::Mention(which)).is_some_and(ComboboxState::is_open);
+    if open { col().w_full().gap(4.0).child(tools(s, k, which, &key, edit, layer)).child(shell) } else { shell }
+}
+
+pub fn prose(s: &App, k: &Kit, source: &str, font: rune::TextStyle) -> El {
+    let t = tone(k.dark);
+    let heading = rune::TextStyle { weight: 600.0, ..font };
+    let style = (1..=6).fold(MarkdownStyle::from_kit(k).body_font(font).text(t.ink).link(t.active), |style, level| style.heading_font(level, heading));
+    let mut view = Markdown::new(s.name_mentions(source)).selectable(true).hard_breaks(true).html_as_text(true).autolink(true).on_link_tx(|s: &mut App, url: &str, tx: &mut rune::Tx| crate::item::browse(s, tx, url));
+    let pictures = s.pictures();
+    if source.contains("![") {
+        view = view.images(move |src| pictures.get(src).cloned());
+    }
+    view.render(&style).w_full()
+}
+
+pub fn body(s: &App, k: &Kit, which: Body, key: &'static str, source: &str, rows: usize, layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let markdown = s.selected_index().and_then(|i| s.form_of(i)).is_some_and(|f| f.is_markdown(which.field()));
+    let rich = s.draft.as_ref().and_then(|d| d.body(which)).filter(|_| s.can_write() && !markdown);
+    let head = row().w_full().min_h(28.0).items_center().gap(8.0).child(label(which.name(), t.second)).child(row().grow(1.0));
+    let ado = if which == Body::Description { "ado-description" } else { "ado-criteria" };
+    let out = col().key(key).w_full().gap(6.0);
+    let Some(rich) = rich else {
+        let shown = if source.trim().is_empty() {
+            note(k, "No text.")
+        } else if markdown {
+            prose(s, k, source, BODY_LONG)
+        } else if html::blocks(source).is_empty() {
+            note(k, "No text.")
+        } else {
+            blocks(s, k, source)
+        };
+        if !markdown {
+            return out.child(head).child(shown);
+        }
+        return out.child(head.child(chip(k, "Read-only")).child(open_in_ado(k, ado))).child(note(k, "This text is stored as Markdown. Edit it in Azure DevOps.")).child(shown);
+    };
+    let locked = rich.is_locked();
+    let mut out = out.child(if locked { head.child(chip(k, "Part read-only")).child(open_in_ado(k, ado)) } else { head });
+    if locked {
+        out = out.child(note(k, "The marked parts have formatting that this app cannot keep, so they stay as they are. You can edit the text around them."));
+    }
+    let mut first = true;
+    for (i, piece) in rich.pieces.iter().enumerate() {
+        match &piece.edit {
+            Some(edit) => {
+                let name = if first { format!("{key}-edit") } else { format!("{key}-edit-{i}") };
+                first = false;
+                out = out.child(pad(s, k, Pad::Body(which, i), name, which.name(), "No text", edit, (2, rows), layer));
+            }
+            None if is_blank(piece.source()) => {}
+            None => out = out.child(col().key(format!("{key}-locked-{i}")).w_full().pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], t.outline).child(blocks(s, k, piece.source()))),
+        }
+    }
+    out
+}

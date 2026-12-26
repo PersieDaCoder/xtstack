@@ -6,5 +6,5 @@ dist=${DIST:-$root/dist}
 mkdir -p "$dist"
 
 hide_build_paths() {
-  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$root=/ado-hub"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$root=/xtstack"
 }

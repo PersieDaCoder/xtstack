@@ -6,20 +6,20 @@ triple=${1:-$default}
 
 hide_build_paths
 case "$triple" in *-msvc) export RUSTFLAGS="$RUSTFLAGS -C target-feature=+crt-static";; esac
-cargo build --release --locked -p ado-app --target "$triple"
+cargo build --release --locked -p xtstack-app --target "$triple"
 
-name="ado-hub-$version-windows-x86_64"
+name="xtstack-$version-windows-x86_64"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-top="$stage/ADO Hub"
+top="$stage/XTStack"
 mkdir -p "$top/licenses"
-cp "$target_dir/$triple/release/ado-hub.exe" "$top/ADO Hub.exe"
+cp "$target_dir/$triple/release/xtstack.exe" "$top/XTStack.exe"
 cp packaging/windows/README.txt THIRD-PARTY.md "$top/"
 cp assets/fonts/OFL-*.txt "$top/licenses/"
 
 out="$dist/$name.zip"
 rm -f "$out"
-if command -v zip >/dev/null; then (cd "$stage" && zip -qrX "$out" "ADO Hub"); else (cd "$stage" && 7z a -tzip -bso0 "$(cygpath -w "$out" 2>/dev/null || echo "$out")" "ADO Hub"); fi
+if command -v zip >/dev/null; then (cd "$stage" && zip -qrX "$out" "XTStack"); else (cd "$stage" && 7z a -tzip -bso0 "$(cygpath -w "$out" 2>/dev/null || echo "$out")" "XTStack"); fi
 
 native() { if command -v cygpath >/dev/null; then cygpath -w "$1"; else echo "$1"; fi; }
 makensis=$(command -v makensis || true)
@@ -29,7 +29,7 @@ if [ "${OS:-}" = "Windows_NT" ]; then flag=//; export MSYS2_ARG_CONV_EXCL="*"; f
 "$makensis" "${flag}V2" \
   "${flag}DVERSION=$version" \
   "${flag}DSOURCE=$(native "$top")" \
-  "${flag}DICON=$(native "$root/packaging/icon/ado-hub.ico")" \
+  "${flag}DICON=$(native "$root/packaging/icon/xtstack.ico")" \
   "${flag}DOUTFILE=$(native "$dist/$name-setup.exe")" \
   "$(native "$root/packaging/windows/installer.nsi")"
 ls -l "$out" "$dist/$name-setup.exe"

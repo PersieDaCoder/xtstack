@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/debug/ado-hub"
+BIN = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/debug/xtstack"
 SNAPS = ROOT / "snaps"
 TMP = Path(tempfile.mkdtemp())
 FAILED = []
@@ -55,7 +55,7 @@ def check(name, ok):
 
 
 def scenes():
-    source = (ROOT / "crates/ado-ui/src/scenes.rs").read_text()
+    source = (ROOT / "crates/xtstack-ui/src/scenes.rs").read_text()
     return re.findall(r'^    \("([a-z-]+)",', source, re.M)
 
 

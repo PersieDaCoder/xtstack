@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-cargo build --locked -p ado-app
-bin="$target_dir/debug/ado-hub"
+cargo build --locked -p xtstack-app
+bin="$target_dir/debug/xtstack"
 
 "$bin" --paths
 "$bin" --scene work --theme dark --settle --size 1440x900 --snap "$dist/smoke-linux.png"

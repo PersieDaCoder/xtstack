@@ -1,8 +1,8 @@
 Unicode true
 !include "MUI2.nsh"
 
-!define NAME "ADO Hub"
-!define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ADOHub"
+!define NAME "XTStack"
+!define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\XTStack"
 
 Name "${NAME}"
 OutFile "${OUTFILE}"
@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
 
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\ADO Hub.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\XTStack.exe"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -33,11 +33,11 @@ Section "Install"
   SetOutPath "$INSTDIR"
   File /r "${SOURCE}\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\ADO Hub.exe"
-  CreateShortcut "$DESKTOP\${NAME}.lnk" "$INSTDIR\ADO Hub.exe"
+  CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\XTStack.exe"
+  CreateShortcut "$DESKTOP\${NAME}.lnk" "$INSTDIR\XTStack.exe"
   WriteRegStr HKCU "${KEY}" "DisplayName" "${NAME}"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\ADO Hub.exe"
+  WriteRegStr HKCU "${KEY}" "DisplayIcon" "$INSTDIR\XTStack.exe"
   WriteRegStr HKCU "${KEY}" "Publisher" "PersieDaCoder"
   WriteRegStr HKCU "${KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
@@ -49,7 +49,7 @@ SectionEnd
 Section "Uninstall"
   Delete "$SMPROGRAMS\${NAME}.lnk"
   Delete "$DESKTOP\${NAME}.lnk"
-  Delete "$INSTDIR\ADO Hub.exe"
+  Delete "$INSTDIR\XTStack.exe"
   Delete "$INSTDIR\README.txt"
   Delete "$INSTDIR\THIRD-PARTY.md"
   RMDir /r "$INSTDIR\licenses"
