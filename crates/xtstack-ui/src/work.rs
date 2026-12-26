@@ -269,14 +269,16 @@ fn sync(s: &App, k: &Kit, width: f32) -> El {
                 .child(words(caption, BODY, t.ink)),
         );
     }
-    if let Some(at) = &s.synced {
+    if s.synced.is_some() {
         let line = match (&s.stale_at, s.refreshing) {
-            (Some(saved), true) => format!("Saved list from {saved}. Reading"),
-            (Some(saved), false) => format!("Saved list from {saved}"),
-            (None, true) => "Reading".to_owned(),
-            (None, false) => format!("Synced {at}"),
+            (Some(saved), true) => Some(format!("Saved list from {saved}. Reading")),
+            (Some(saved), false) => Some(format!("Saved list from {saved}")),
+            (None, true) => Some("Reading".to_owned()),
+            (None, false) => None,
         };
-        bar = bar.child(words(line, BODY, if s.stale_at.is_some() { t.ink } else { t.second }).key("synced"));
+        if let Some(line) = line {
+            bar = bar.child(words(line, BODY, if s.stale_at.is_some() { t.ink } else { t.second }).key("synced"));
+        }
     }
     bar.child(words(format!("{} of {}", s.visible.len(), s.in_scope), DATA, t.second))
 }
@@ -585,8 +587,8 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
         .children(note)
         .child(pending(s, k));
-    let actions = row().w_full().gap(8.0).child(review_button(s, k));
-    let actions = if width >= 400.0 { actions.child(open_in_ado(k, "ado-item")).child(row().grow(1.0)).child(delete_button(s, k)) } else { actions.child(row().grow(1.0)).child(more_menu(s, k, true, layer)) };
+    let actions = row().w_full().gap(8.0).child(row().grow(1.0)).child(review_button(s, k));
+    let actions = if width >= 400.0 { actions.child(open_in_ado(k, "ado-item")).child(delete_button(s, k)) } else { actions.child(more_menu(s, k, true, layer)) };
     pane.child(body).child(foot.child(actions))
 }
 

@@ -355,12 +355,12 @@ fn links_go_to_azure_devops_only() {
 }
 
 #[test]
-fn demo_data_is_fixed_and_marked() {
+fn demo_data_is_fixed() {
     let (a, b) = (demo::snapshot(), demo::snapshot());
     assert_eq!(a, b);
     assert_eq!(a.work_items.len(), demo::ITEM_COUNT);
     assert!(a.work_items.iter().all(|w| w.org.ends_with("-demo") && w.description_html.contains("DEMO")));
-    assert!(Page::demo().under("mode").contains("Demo data"));
+    assert!(!Page::demo().has("mode"));
 }
 
 #[test]

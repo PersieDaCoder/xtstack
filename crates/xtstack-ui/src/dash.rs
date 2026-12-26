@@ -167,14 +167,9 @@ fn foot(s: &App, k: &Kit) -> El {
     }
     if let Some(error) = &s.dash.error {
         let since = s.dash.at.as_ref().map_or_else(|| "Not read".to_owned(), |at| format!("Not updated since {at}"));
-        return bar.child(words(format!("{since}: {error}"), BODY, t.danger).key("home-error").truncate()).child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.read_home()).build(k).key("home-retry"));
+        bar = bar.child(words(format!("{since}: {error}"), BODY, t.danger).key("home-error").truncate()).child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.read_home()).build(k).key("home-retry"));
     }
-    let state = match (&s.dash.at, s.is_reading_home()) {
-        (Some(at), false) => format!("Synced {at}"),
-        (Some(at), true) => format!("Synced {at}, reading"),
-        (None, _) => "Reading".into(),
-    };
-    bar.child(words(state, BODY, t.second).key("home-synced"))
+    bar
 }
 
 fn plural(count: usize, one: &str) -> String {

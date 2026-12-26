@@ -297,7 +297,7 @@ fn a_refresh_keeps_the_selection_and_the_edits() {
     let state = &page.rt.state;
     assert_eq!(state.selected.as_deref(), Some(key.as_str()));
     assert!(state.is_edited(&edited) && state.parked[&edited].remaining.text == "77" && state.server.contains_key(&edited));
-    assert!(page.under("synced").starts_with("Synced"));
+    assert!(!page.has("synced"));
 }
 
 #[test]
