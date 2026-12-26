@@ -18,5 +18,5 @@ done
 run fedora:latest "dnf install -y /dist/$base.rpm >/dev/null && $check"
 run opensuse/tumbleweed "zypper -n --no-gpg-checks install /dist/$base.rpm >/dev/null && $check"
 if [ "$arch" = x86_64 ]; then
-  run archlinux:latest "pacman -Syu --noconfirm >/dev/null && pacman -U --noconfirm /dist/$base.pkg.tar.zst >/dev/null && $check"
+  run archlinux:latest "pacman -Syu --noconfirm --disable-sandbox >/dev/null && pacman -U --noconfirm --disable-sandbox /dist/$base.pkg.tar.zst >/dev/null && $check"
 fi
