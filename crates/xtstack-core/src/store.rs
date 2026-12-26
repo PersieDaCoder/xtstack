@@ -12,7 +12,7 @@ use crate::home::{HomeData, Marks, Switches};
 use crate::model::{PrKey, Project, Snapshot, Vote};
 use crate::write::{ItemPatch, NewItem, NewPr, Note};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LocalQuery {
     pub org: String,
     pub project: String,
@@ -55,6 +55,10 @@ pub(crate) fn write_whole(path: &Path, value: &Value) -> Result<(), String> {
 }
 
 const AUDIT_LIMIT: u64 = 5 * 1024 * 1024;
+
+pub fn record_audit(path: &Path, value: &Value) -> Result<(), String> {
+    add_line(path, value)
+}
 
 pub(crate) fn add_line(path: &Path, value: &Value) -> Result<(), String> {
     static TURN: Mutex<()> = Mutex::new(());

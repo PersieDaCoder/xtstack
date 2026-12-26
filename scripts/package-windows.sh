@@ -6,14 +6,15 @@ triple=${1:-$default}
 
 hide_build_paths
 case "$triple" in *-msvc) export RUSTFLAGS="$RUSTFLAGS -C target-feature=+crt-static";; esac
-cargo build --release --locked -p xtstack-app --target "$triple"
+cargo build --release --locked -p xtstack-app -p xtstack-cli --target "$triple"
 
 name="xtstack-$version-windows-x86_64"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 top="$stage/XTStack"
 mkdir -p "$top/licenses"
-cp "$target_dir/$triple/release/xtstack.exe" "$top/XTStack.exe"
+cp "$target_dir/$triple/release/xtstack-gui.exe" "$top/XTStack.exe"
+cp "$target_dir/$triple/release/xtstack.exe" "$top/xtstack.exe"
 cp packaging/windows/README.txt THIRD-PARTY.md "$top/"
 cp assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt "$top/licenses/"
 

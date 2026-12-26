@@ -1,6 +1,6 @@
 ObjC.import('CoreGraphics');
 const se = Application('System Events');
-const proc = se.processes.byName('xtstack');
+const proc = se.processes.byName('xtstack-gui');
 proc.frontmost = true;
 delay(0.5);
 const win = proc.windows()[0];

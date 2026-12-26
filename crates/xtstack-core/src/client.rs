@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::credentials::Secret;
 
-const HOSTS: [&str; 3] = ["dev.azure.com", "vssps.dev.azure.com", "app.vssps.visualstudio.com"];
+const HOSTS: [&str; 4] = ["dev.azure.com", "vssps.dev.azure.com", "app.vssps.visualstudio.com", "almsearch.dev.azure.com"];
 const READ_ONLY_POSTS: [&str; 2] = ["/_apis/wit/wiql", "/_apis/wit/workitemsbatch"];
 const ATTEMPTS: u32 = 3;
 const LONGEST_PAUSE: u64 = 60;
@@ -74,6 +74,13 @@ impl HttpResponse {
     fn wait(&self) -> Option<u32> {
         self.retry_after.map(|wait| u32::try_from(wait).unwrap_or(u32::MAX))
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct RawReply {
+    pub status: u16,
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 pub trait Transport: Sync {
@@ -314,6 +321,101 @@ impl<'a> Client<'a> {
             self.transport.pause(Duration::from_secs(wait.min(LONGEST_PAUSE)));
         }
         Ok(value)
+    }
+
+    /// Sends a request to any Azure DevOps REST endpoint under this organization.
+    /// Safe reads retry and back off; writes are sent once and report `unsure` on ambiguity.
+    pub fn raw(
+        &self,
+        method: Method,
+        url: &str,
+        payload: Payload,
+        content_type: Option<&str>,
+        operation: &'static str,
+        scope: &'static str,
+        max_bytes: u64,
+    ) -> Result<RawReply, AdoError> {
+        let call = Call { operation, scope };
+        let Some(url) = self.check_api_url(url) else {
+            return Err(self.error(ErrorKind::Blocked, operation, "refused: not an allowed Azure DevOps address".into()));
+        };
+        let kind = content_type.or(match &payload {
+            Payload::Nothing => None,
+            Payload::Json(_) => Some("application/json"),
+            Payload::Patch(_) => Some("application/json-patch+json"),
+            Payload::Bytes(_) => Some("application/octet-stream"),
+        });
+        let body: Option<Vec<u8>> = match payload {
+            Payload::Nothing => None,
+            Payload::Json(value) | Payload::Patch(value) => Some(value.to_string().into_bytes()),
+            Payload::Bytes(bytes) => Some(bytes),
+        };
+        let request = HttpRequest { method, url: url.to_string(), headers: self.headers("application/json", kind), body, max_bytes };
+        let safe_read = method == Method::Get || (method == Method::Post && url.path().contains("/_apis/search/"));
+        let unsure = |kind: ErrorKind, status: Option<u16>, why: String| {
+            let hint = format!("{why}. Azure DevOps may have saved this change. Read it again before you send it again");
+            AdoError { status, unsure: true, ..self.error(kind, operation, hint) }
+        };
+        let mut attempt = 1;
+        loop {
+            let response = match self.transport.send(&request) {
+                Ok(response) => response,
+                Err(_) if safe_read && attempt < ATTEMPTS => {
+                    self.transport.pause(Duration::from_secs(1 << attempt));
+                    attempt += 1;
+                    continue;
+                }
+                Err(reason) => {
+                    let message = format!("network error: {reason}");
+                    return Err(if safe_read { self.error(ErrorKind::Network, operation, message) } else { unsure(ErrorKind::Network, None, message) });
+                }
+            };
+            let status = response.status;
+            if status == 429 || status == 503 {
+                let wait = response.retry_after.unwrap_or(1 << attempt);
+                if safe_read && attempt < ATTEMPTS && wait <= LONGEST_PAUSE {
+                    self.transport.pause(Duration::from_secs(wait));
+                    attempt += 1;
+                    continue;
+                }
+            }
+            if (300..400).contains(&status) || status == 203 || response.content_type.starts_with("text/html") && status < 400 {
+                return Err(self.not_signed_in(status, &call));
+            }
+            if status >= 500 && !safe_read {
+                return Err(unsure(ErrorKind::Http, Some(status), format!("HTTP {status}")));
+            }
+            if !(200..300).contains(&status) {
+                return Err(if safe_read { self.status_error(&response, &call) } else { self.refusal(&response, &call) });
+            }
+            if response.too_large {
+                return Err(self.error(ErrorKind::Unexpected, operation, "reply is too large".into()));
+            }
+            if let Some(wait) = response.retry_after {
+                self.transport.pause(Duration::from_secs(wait.min(LONGEST_PAUSE)));
+            }
+            return Ok(RawReply { status, content_type: response.content_type, body: response.body });
+        }
+    }
+
+    fn check_api_url(&self, url: &str) -> Option<Url> {
+        let parsed = Url::parse(url).ok()?;
+        let host = parsed.host_str()?;
+        if parsed.scheme() != "https"
+            || !HOSTS.contains(&host)
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.port().is_some()
+        {
+            return None;
+        }
+        if host == "dev.azure.com" || host == "almsearch.dev.azure.com" {
+            let first = parsed.path_segments()?.next()?;
+            if !first.eq_ignore_ascii_case(&self.org) {
+                return None;
+            }
+        }
+        Some(parsed)
     }
 
     fn refusal(&self, response: &HttpResponse, call: &Call) -> AdoError {

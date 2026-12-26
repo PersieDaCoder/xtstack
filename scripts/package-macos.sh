@@ -12,16 +12,19 @@ esac
 hide_build_paths
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-13.0}
 bins=()
+cli_bins=()
 for triple in "${triples[@]}"; do
   rustup target add "$triple" >/dev/null 2>&1 || true
-  cargo build --release --locked -p xtstack-app --target "$triple"
-  bins+=("$target_dir/$triple/release/xtstack")
+  cargo build --release --locked -p xtstack-app -p xtstack-cli --target "$triple"
+  bins+=("$target_dir/$triple/release/xtstack-gui")
+  cli_bins+=("$target_dir/$triple/release/xtstack")
 done
 
 app="$dist/XTStack.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/licenses"
-lipo -create "${bins[@]}" -output "$app/Contents/MacOS/xtstack"
+lipo -create "${bins[@]}" -output "$app/Contents/MacOS/xtstack-gui"
+lipo -create "${cli_bins[@]}" -output "$app/Contents/MacOS/xtstack"
 minimum=$(otool -l "${bins[0]}" | awk '$1 == "minos" { print $2; exit }')
 cp packaging/icon/xtstack.icns "$app/Contents/Resources/xtstack.icns"
 cp assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt THIRD-PARTY.md "$app/Contents/Resources/licenses/"
@@ -29,11 +32,15 @@ sed -e "s/@VERSION@/$version/g" -e "s/@MINIMUM@/$minimum/g" packaging/macos/Info
 plutil -lint -s "$app/Contents/Info.plist"
 
 if [ -n "${SIGN_IDENTITY:-}" ]; then
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app/Contents/MacOS/xtstack"
+  codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app/Contents/MacOS/xtstack-gui"
   codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$app"
 else
+  codesign --force --sign - "$app/Contents/MacOS/xtstack"
+  codesign --force --sign - "$app/Contents/MacOS/xtstack-gui"
   codesign --force --sign - "$app"
 fi
-codesign --verify --strict "$app"
+codesign --verify --strict --deep "$app"
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -51,4 +58,12 @@ done
 zip="$dist/xtstack-$version-macos-$arch.zip"
 rm -f "$zip"
 ditto -c -k --keepParent "$app" "$zip"
-ls -l "$dmg" "$zip"
+
+cli_stage=$(mktemp -d)
+trap 'rm -rf "$stage" "$cli_stage"' EXIT
+mkdir -p "$cli_stage/xtstack-$version-macos-$arch"
+lipo -create "${cli_bins[@]}" -output "$cli_stage/xtstack-$version-macos-$arch/xtstack"
+cli_tar="$dist/xtstack-$version-macos-$arch-cli.tar.gz"
+rm -f "$cli_tar"
+tar -C "$cli_stage" -czf "$cli_tar" "xtstack-$version-macos-$arch"
+ls -l "$dmg" "$zip" "$cli_tar"

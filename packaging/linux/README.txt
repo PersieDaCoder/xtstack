@@ -2,8 +2,9 @@ XTStack for Linux
 
 Install:    ./install.sh            (in ~/.local, no root)
 Remove:     ./install.sh --uninstall
-Run only:   ./bin/xtstack
-Demo data:  ./bin/xtstack --demo
+Run only:   ./bin/xtstack-gui
+Demo data:  ./bin/xtstack-gui --demo
+CLI:        ./bin/xtstack --help
 
 Needs:
 - Wayland or X11, with libxkbcommon and libwayland-client or libX11/libxcb

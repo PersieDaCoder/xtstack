@@ -1,8 +1,6 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use rune::dirs::{AppDirs, home_from};
-
 const ID: &str = if cfg!(windows) { "XTStack" } else { "xtstack" };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -17,20 +15,40 @@ impl Folders {
         Self::from_env(|name| std::env::var_os(name))
     }
 
-    fn from_env(var: impl Fn(&str) -> Option<OsString>) -> Option<Self> {
-        let dirs = AppDirs::from_env(ID, &var)?;
+    pub fn from_env(var: impl Fn(&str) -> Option<OsString>) -> Option<Self> {
         let home = home_from(&var)?;
-        let (config, data) = if dirs.is_rooted() {
-            (dirs.config().to_owned(), dirs.data().to_owned())
+        let env = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let root = env("RUNE_DIRS_ROOT");
+        let (config, data) = if let Some(root) = root {
+            (root.join("config").join(ID), root.join("data").join(ID))
         } else if cfg!(target_os = "macos") {
             (home.join(".config").join(ID), home.join(".config").join(ID))
         } else if cfg!(windows) {
-            (dirs.config().to_owned(), dirs.state().to_owned())
+            let roaming = env("APPDATA").unwrap_or_else(|| home.join("AppData").join("Roaming"));
+            let local = env("LOCALAPPDATA").unwrap_or_else(|| home.join("AppData").join("Local"));
+            (roaming.join(ID), local.join(ID))
         } else {
-            (dirs.config().to_owned(), dirs.data().to_owned())
+            let config = env("XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+            let data = env("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share"));
+            (config.join(ID), data.join(ID))
         };
         Some(Self { config, data, old_pats: home.join(".config").join("xp-kb").join("ado-credentials.json") })
     }
+}
+
+fn home_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    var(key).or_else(|| {
+        if cfg!(windows) {
+            var("HOMEDRIVE").zip(var("HOMEPATH")).map(|(d, p)| {
+                let mut path = PathBuf::from(d);
+                path.push(p);
+                path.into_os_string()
+            })
+        } else {
+            None
+        }
+    }).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 #[cfg(test)]

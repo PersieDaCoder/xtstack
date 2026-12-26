@@ -1,0 +1,176 @@
+use clap::Subcommand;
+use serde_json::Value;
+use xtstack_core::api::{ApiRequest, api_with};
+use xtstack_core::client::{Method, Payload};
+use time_now::today;
+use xtstack_core::dates::Day;
+use xtstack_core::live::{load_boards_with, load_sprint_items_with, load_sprints_with};
+
+use crate::context::Context;
+use crate::output::text_columns;
+
+#[derive(Subcommand, Debug)]
+pub enum SprintCmd {
+    /// List teams and sprints
+    List,
+    /// List work items in a sprint
+    Items {
+        /// Sprint name, path, or ID (defaults to the current or first sprint)
+        #[arg(long)]
+        sprint: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BoardCmd {
+    /// List boards and columns
+    List,
+}
+
+pub fn run_sprint(command: SprintCmd, ctx: &Context) -> Result<(), String> {
+    let place = ctx.place(false)?;
+    let found = ctx.found()?;
+    let plan = load_sprints_with(ctx.transport(), found.clone(), &place, ctx.options.team.as_deref())?;
+    match command {
+        SprintCmd::List => {
+            if ctx.format.json {
+                ctx.format.data(&plan)?;
+            } else {
+                if let Some(team) = &plan.team {
+                    ctx.format.line(&format!("team: {team}"));
+                }
+                let rows: Vec<Vec<String>> = plan
+                    .sprints
+                    .iter()
+                    .map(|s| vec![s.id.clone(), s.name.clone(), s.path.clone(), s.start.clone().unwrap_or_default(), s.finish.clone().unwrap_or_default()])
+                    .collect();
+                ctx.format.line_always(&text_columns(&rows, &["ID", "NAME", "PATH", "START", "FINISH"]));
+                for note in &plan.notes {
+                    ctx.format.line(note);
+                }
+            }
+            Ok(())
+        }
+        SprintCmd::Items { sprint } => {
+            let chosen = match sprint {
+                Some(wanted) => plan
+                    .sprints
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&wanted) || s.id.eq_ignore_ascii_case(&wanted) || s.path.eq_ignore_ascii_case(&wanted))
+                    .or_else(|| plan.sprints.iter().find(|s| s.name.to_lowercase().contains(&wanted.to_lowercase())))
+                    .ok_or_else(|| format!("sprint {wanted} was not found"))?
+                    .clone(),
+                None => {
+                    let now = today();
+                    plan.sprints
+                        .iter()
+                        .find(|s| {
+                            let start = s.start.as_deref().and_then(Day::from_iso);
+                            let finish = s.finish.as_deref().and_then(Day::from_iso);
+                            start.zip(finish).is_some_and(|(a, b)| a <= now && now <= b)
+                        })
+                        .or_else(|| plan.sprints.first())
+                        .ok_or("no sprint was found")?
+                        .clone()
+                }
+            };
+            let set = load_sprint_items_with(ctx.transport(), found, &place, ctx.options.team.as_deref(), &chosen)?;
+            if ctx.format.json {
+                ctx.format.data(&set)?;
+            } else {
+                ctx.format.line(&format!("sprint: {} ({})", chosen.name, chosen.path));
+                let rows: Vec<Vec<String>> = set
+                    .items
+                    .iter()
+                    .map(|i| vec![i.id.to_string(), i.kind.clone(), i.state.clone(), i.assigned_to.clone(), i.title.clone(), i.remaining_work.map(|h| h.to_string()).unwrap_or_default()])
+                    .collect();
+                ctx.format.line_always(&text_columns(&rows, &["ID", "TYPE", "STATE", "ASSIGNEE", "TITLE", "REMAINING"]));
+                for note in &set.notes {
+                    ctx.format.line(note);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn run_board(command: BoardCmd, ctx: &Context) -> Result<(), String> {
+    match command {
+        BoardCmd::List => {
+            let place = ctx.place(false)?;
+            let found = ctx.found()?;
+            let boards = load_boards_with(ctx.transport(), found, &place, ctx.options.team.as_deref())?;
+            if ctx.format.json {
+                ctx.format.data(&boards)?;
+            } else {
+                let rows: Vec<Vec<String>> = boards
+                    .iter()
+                    .map(|b| {
+                        vec![
+                            b.name.clone(),
+                            b.columns
+                                .iter()
+                                .map(|c| format!("{}({}){}", c.name, c.limit, if c.states.is_empty() { String::new() } else { format!(" [{}]", c.states.values().cloned().collect::<Vec<_>>().join("/")) }))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        ]
+                    })
+                    .collect();
+                ctx.format.line_always(&text_columns(&rows, &["BOARD", "COLUMNS"]));
+            }
+            Ok(())
+        }
+    }
+}
+
+mod time_now {
+    use std::time::SystemTime;
+    use xtstack_core::dates::{Day, utc};
+
+    pub fn today() -> Day {
+        let now = utc(SystemTime::now());
+        Day::from_iso(&now).unwrap_or_else(|| Day::new(1970, 1, 1).expect("epoch"))
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum BacklogCmd {
+    /// List backlogs for a team
+    List,
+    /// List work items in a backlog
+    Items {
+        #[arg(long)]
+        id: String,
+    },
+}
+
+pub fn run_backlog(command: BacklogCmd, ctx: &Context) -> Result<(), String> {
+    let team = ctx.options.team.clone().ok_or("--team is required for backlog commands")?;
+    let org = crate::context::normalise_org(&ctx.org()?)?;
+    let project = ctx.project(&org)?;
+    let path = match command {
+        BacklogCmd::List => format!("{}/_apis/work/backlogs?api-version=7.1", xtstack_core::client::segment(&team)),
+        BacklogCmd::Items { id } => format!("{}/_apis/work/backlogs/{}/workItems?api-version=7.1", xtstack_core::client::segment(&team), xtstack_core::client::segment(&id)),
+    };
+    let full = format!("{}/{}", xtstack_core::client::segment(&project), path);
+    let found = ctx.found()?;
+    let request = ApiRequest {
+        method: Method::Get,
+        org,
+        project: Some(project),
+        account: ctx.options.account.clone(),
+        path: full,
+        payload: Payload::Nothing,
+        content_type: None,
+        api_version: Some("7.1".into()),
+        max_bytes: 32 * 1024 * 1024,
+    };
+    let reply = api_with(ctx.transport(), &found, &request)?;
+    let value: Value = if reply.body.trim_ascii().is_empty() { Value::Null } else { serde_json::from_slice(&reply.body).map_err(|e| format!("response is not JSON: {e}"))? };
+    if ctx.format.json {
+        ctx.format.value(&value);
+    } else {
+        println!("{}", serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string()));
+    }
+    Ok(())
+}

@@ -5,7 +5,7 @@ arch=${1:-$(uname -m)}
 case "$arch" in x86_64|aarch64) triple=$arch-unknown-linux-gnu;; *) echo "unknown architecture $arch" >&2; exit 2;; esac
 
 hide_build_paths
-cargo build --release --locked -p xtstack-app --target "$triple"
+cargo build --release --locked -p xtstack-app -p xtstack-cli --target "$triple"
 
 name="xtstack-$version-linux-$arch"
 stage=$(mktemp -d)
@@ -13,6 +13,7 @@ trap 'rm -rf "$stage"' EXIT
 top="$stage/$name"
 icons="$top/share/icons/hicolor"
 mkdir -p "$top/bin" "$top/share/applications" "$top/share/licenses/xtstack" "$icons/256x256/apps" "$icons/512x512/apps" "$icons/scalable/apps"
+install -m 755 "$target_dir/$triple/release/xtstack-gui" "$top/bin/xtstack-gui"
 install -m 755 "$target_dir/$triple/release/xtstack" "$top/bin/xtstack"
 install -m 755 packaging/linux/install.sh "$top/install.sh"
 install -m 644 packaging/linux/README.txt "$top/README.txt"
@@ -38,6 +39,6 @@ mkdir -p "$appdir/usr"
 cp -R "$top/bin" "$top/share" "$appdir/usr/"
 cp "$top/share/applications/dev.xtstack.app.desktop" "$appdir/"
 cp packaging/icon/xtstack-256.png "$appdir/dev.xtstack.app.png"
-ln -s usr/bin/xtstack "$appdir/AppRun"
+ln -s usr/bin/xtstack-gui "$appdir/AppRun"
 ARCH="$arch" appimagetool --appimage-extract-and-run --no-appstream --runtime-file "/opt/appimage/runtime-$arch" "$appdir" "$dist/$name.AppImage"
 ls -l "$dist/$name".*
