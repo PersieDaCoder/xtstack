@@ -279,9 +279,9 @@ mod tests {
                 Method::Get,
                 "api.github.com/repos/PersieDaCoder/xtstack/releases/latest",
                 ok(json!({
-                    "tag_name": "v0.1.0",
-                    "name": "XTStack 0.1.0",
-                    "html_url": "https://github.com/PersieDaCoder/xtstack/releases/tag/v0.1.0"
+                    "tag_name": concat!("v", env!("CARGO_PKG_VERSION")),
+                    "name": concat!("XTStack ", env!("CARGO_PKG_VERSION")),
+                    "html_url": concat!("https://github.com/PersieDaCoder/xtstack/releases/tag/v", env!("CARGO_PKG_VERSION"))
                 })),
             )
     }
@@ -405,7 +405,7 @@ mod tests {
             panic!("update state was {:?}", room.rt.state.update);
         };
         assert_eq!(version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(url, "https://github.com/PersieDaCoder/xtstack/releases/tag/v0.1.0");
+        assert_eq!(url, concat!("https://github.com/PersieDaCoder/xtstack/releases/tag/v", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
