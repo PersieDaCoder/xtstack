@@ -12,9 +12,9 @@ name="xtstack-$version-windows-x86_64"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 top="$stage/XTStack"
-mkdir -p "$top/licenses"
+mkdir -p "$top/licenses" "$top/cli"
 cp "$target_dir/$triple/release/xtstack-gui.exe" "$top/XTStack.exe"
-cp "$target_dir/$triple/release/xtstack.exe" "$top/xtstack.exe"
+cp "$target_dir/$triple/release/xtstack.exe" "$top/cli/xtstack.exe"
 cp packaging/windows/README.txt THIRD-PARTY.md "$top/"
 cp assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt "$top/licenses/"
 

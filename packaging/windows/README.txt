@@ -5,7 +5,7 @@ Portable:   unzip the folder and start "XTStack.exe".
 The files are not signed, so SmartScreen can stop the first start. Select "More info", then "Run anyway".
 
 Demo data:  "XTStack.exe" --demo
-CLI:        "xtstack.exe" --help
+CLI:        "cli\xtstack.exe" --help
 Settings:   %APPDATA%\XTStack
 PATs:       Windows Credential Manager, service dev.xtstack.pat
 Needs:      Windows 10 or 11, 64-bit

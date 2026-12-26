@@ -173,7 +173,7 @@ The desktop packages include the CLI alongside the GUI:
 
 - Linux packages install `/usr/bin/xtstack` and `/usr/bin/xtstack-gui`.
 - macOS `XTStack.app/Contents/MacOS/xtstack` is the CLI; releases also include `xtstack-<version>-macos-<arch>-cli.tar.gz`.
-- Windows installs `xtstack.exe` next to `XTStack.exe` in `%LOCALAPPDATA%\Programs\XTStack`.
+- Windows installs `xtstack.exe` in `%LOCALAPPDATA%\Programs\XTStack\cli`.
 
 From source:
 
