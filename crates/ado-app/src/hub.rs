@@ -1,0 +1,395 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, SystemTime};
+
+use ado_core::accounts::{Desk, Order};
+use ado_core::home::Event;
+use ado_core::live::{self, HomeAsk, Limits, Read};
+use ado_core::model::{ItemRef, PrKey, Project, PullRequest, Snapshot};
+use ado_core::store::{self, Shelf};
+use ado_core::write::Write;
+use ado_ui::app::{App as State, Keep, Notifier, Saver, Screen, Stored, keep};
+use rune::Tx;
+use rune_notify::{Click, Notification};
+
+const FLUSH: Duration = Duration::from_secs(3);
+const LOG_LINES: usize = 50;
+
+pub type Change = Box<dyn FnOnce(&mut State, &mut Tx) + Send>;
+pub type Post = Arc<dyn Fn(Change) + Send + Sync>;
+pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>);
+
+pub enum Chore {
+    Keep(Keep),
+    Forget(String, String),
+    Flush(Sender<()>),
+}
+
+#[derive(Clone)]
+pub struct Hub {
+    pub desk: Arc<Desk>,
+    pub shelf: Arc<Shelf>,
+    pub queries: PathBuf,
+    pub post: Post,
+    pub spawn: Spawn,
+    pub chores: Sender<Chore>,
+}
+
+pub fn keep_house(shelf: &Shelf, post: &Post, chores: Receiver<Chore>) {
+    let mut told = false;
+    for chore in chores {
+        let result = match chore {
+            Chore::Keep(what) => keep(shelf, &what),
+            Chore::Forget(org, account) => shelf.forget(&org, &account),
+            Chore::Flush(done) => {
+                let _ = done.send(());
+                Ok(())
+            }
+        };
+        if let Err(error) = result
+            && !told
+        {
+            told = true;
+            post(Box::new(move |s, _| s.notice = Some(format!("Drafts and settings are not saved: {error}"))));
+        }
+    }
+}
+
+pub fn settle_focus(s: &mut State, tx: &mut Tx, screen: Screen) {
+    if s.screen == screen && !s.has_dialog() && s.open_menu.is_none() && !tx.text_focused() {
+        s.focus_screen(tx);
+    }
+}
+
+struct Toasts;
+
+impl Notifier for Toasts {
+    fn post(&self, event: &Event) {
+        rune_notify::post(&toast(event));
+    }
+}
+
+fn toast(event: &Event) -> Notification {
+    let PrKey { place, repo, id } = &event.target;
+    let mut out = Notification::new(format!("{}/{}/{id}", place.org, repo).to_lowercase(), &event.text)
+        .body(&event.detail)
+        .info("org", &place.org)
+        .info("project", &place.project)
+        .info("account", &place.account)
+        .info("repo", repo)
+        .info("id", id.to_string());
+    if let Some(thread) = event.thread {
+        out = out.info("thread", thread.to_string());
+    }
+    out
+}
+
+pub fn clicked(click: &Click) -> Option<(PrKey, Option<u32>)> {
+    let part = |name: &str| click.get(name).map(str::to_owned);
+    let place = Project { org: part("org")?, project: part("project")?, account: part("account")? };
+    Some((PrKey { place, repo: part("repo")?, id: click.get("id")?.parse().ok()? }, click.get("thread").and_then(|t| t.parse().ok())))
+}
+
+impl Hub {
+    fn run(&self, name: &'static str, work: impl FnOnce(&Hub) -> Option<Change> + Send + 'static) {
+        let hub = self.clone();
+        (self.spawn)(
+            name,
+            Box::new(move || {
+                if let Some(change) = work(&hub) {
+                    (hub.post)(change);
+                }
+            }),
+        );
+    }
+
+    pub fn flush(&self) {
+        let (done, wait) = channel();
+        if self.chores.send(Chore::Flush(done)).is_ok() {
+            let _ = wait.recv_timeout(FLUSH);
+        }
+    }
+
+    pub fn install(&self, s: &mut State, tx: &mut Tx) {
+        s.restore(Stored::read(&self.shelf));
+        let chores = self.chores.clone();
+        s.dash.keeper = Some(Arc::new(move |what| {
+            let _ = chores.send(Chore::Keep(what));
+        }));
+        let last = self.clone();
+        s.dash.flusher = Some(Arc::new(move || last.flush()));
+        self.install_reads(s);
+        self.install_writes(s);
+        s.dash.notifier = Some(Arc::new(Toasts));
+        match store::load_queries(&self.queries) {
+            Ok(queries) => {
+                let path = self.queries.clone();
+                s.queries.locals = queries;
+                s.queries.saver = Some(Arc::new(move |queries: &[store::LocalQuery]| store::save_queries(&path, queries)) as Saver);
+            }
+            Err(error) => s.notice = Some(error),
+        }
+        s.show(Screen::Home, tx);
+        s.load_accounts(tx);
+    }
+
+    fn install_reads(&self, s: &mut State) {
+        let hub = self.clone();
+        s.loader = Some(Arc::new(move |pr: PullRequest| {
+            hub.run("ado-pr-detail", move |hub| {
+                let detail = hub.desk.connections().and_then(|found| live::load_pr_detail_with(hub.desk.transport(), found, &pr, Limits::default()));
+                Some(Box::new(move |s, tx| {
+                    s.receive_detail(&format!("{}/{}/{}", pr.org, pr.repo, pr.id), detail);
+                    settle_focus(s, tx, Screen::Review);
+                }))
+            });
+        }));
+        let hub = self.clone();
+        s.item_loader = Some(Arc::new(move |wanted: ItemRef| {
+            hub.run("ado-item-detail", move |hub| {
+                let detail = hub.desk.connections().and_then(|found| live::load_item_detail_with(hub.desk.transport(), found, &wanted));
+                Some(Box::new(move |s, _| s.receive_item(&wanted.org, wanted.id, detail)))
+            });
+        }));
+        let hub = self.clone();
+        s.asker = Some(Arc::new(move |ticket: u32, request: live::Request| {
+            hub.run("ado-screen", move |hub| {
+                let reply = hub.desk.connections().and_then(|found| live::answer_with(hub.desk.transport(), found, &request));
+                Some(Box::new(move |s, _| s.answer(ticket, reply)))
+            });
+        }));
+        let hub = self.clone();
+        s.refresher = Some(Arc::new(move || {
+            hub.run("ado-snapshot", |hub| {
+                let snapshot = match hub.desk.connections() {
+                    Ok(found) => live::load_snapshot_with(hub.desk.transport(), found).0,
+                    Err(error) => Snapshot { errors: vec![error], ..Snapshot::default() },
+                };
+                Some(Box::new(move |s, tx| {
+                    let first = s.loading;
+                    s.receive(snapshot);
+                    if first {
+                        settle_focus(s, tx, s.screen);
+                    }
+                }))
+            });
+        }));
+        let hub = self.clone();
+        s.library.reader = Some(Arc::new(move |ticket: u32, read: Read| {
+            hub.run("ado-read", move |hub| {
+                let data = hub.desk.read(&read);
+                Some(Box::new(move |s, tx| s.receive_read(ticket, data, tx)))
+            });
+        }));
+        let hub = self.clone();
+        s.dash.loader = Some(Arc::new(move |ask: HomeAsk| {
+            hub.run("ado-home", move |hub| {
+                let load = hub.desk.connections().map(|found| live::load_home_with(hub.desk.transport(), found, &ask));
+                Some(Box::new(move |s, _| s.receive_home(load)))
+            });
+        }));
+    }
+
+    fn install_writes(&self, s: &mut State) {
+        let hub = self.clone();
+        s.out.writer = Some(Arc::new(move |ticket: u32, write: Write, reviewed: SystemTime| {
+            hub.run("ado-write", move |hub| {
+                let result = hub.desk.write(&write, reviewed);
+                Some(Box::new(move |s, tx| s.receive_write(ticket, result, tx)))
+            });
+        }));
+        let hub = self.clone();
+        s.keyring.sender = Some(Arc::new(move |ticket: u32, order: Order| {
+            hub.run("ado-accounts", move |hub| {
+                let gone = if let Order::Remove { org, account } = &order { Some((org.clone(), account.clone())) } else { None };
+                let done = hub.desk.run(order);
+                if let (Some((org, account)), true) = (gone, done.is_ok()) {
+                    let _ = hub.chores.send(Chore::Forget(org, account));
+                }
+                Some(Box::new(move |s, tx| s.receive_account(ticket, done, tx)))
+            });
+        }));
+        let audit = self.desk.audit_file();
+        s.dash.auditor = Some(Arc::new(move || store::last_writes(&audit, LOG_LINES)));
+    }
+}
+
+#[cfg(test)]
+#[path = "../../ado-core/tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use ado_core::accounts::{Access, Book, Holder, Place, save_book};
+    use ado_core::client::Method;
+    use ado_core::credentials::Secret;
+    use ado_core::home::EventKind;
+    use ado_core::store::Draft;
+    use ado_core::write::ItemPatch;
+    use ado_ui::app::Mode;
+    use rune::{Env, Runtime, TextEdit};
+    use serde_json::json;
+
+    use super::support::{Fake, FakeVault, Folder, identity, json as ok};
+    use super::*;
+
+    const ME: &str = "work@example.com";
+
+    struct Room {
+        folder: Folder,
+        web: Arc<Fake>,
+        vault: Arc<FakeVault>,
+        hub: Hub,
+        changes: Arc<Mutex<Vec<Change>>>,
+        rt: Runtime<State>,
+    }
+
+    fn item() -> serde_json::Value {
+        json!({"id": 7, "rev": 3, "fields": {
+            "System.WorkItemType": "Task", "System.Title": "Old title", "System.State": "Active",
+            "System.TeamProject": "Alpha", "System.IterationPath": "Alpha", "System.AreaPath": "Alpha",
+            "System.ChangedDate": "2026-02-01T00:00:00Z",
+            "System.AssignedTo": {"displayName": "Work", "uniqueName": ME}
+        }})
+    }
+
+    fn web() -> Fake {
+        let mut saved = item();
+        saved["rev"] = json!(4);
+        saved["fields"]["System.Title"] = json!("New title");
+        Fake::default()
+            .on(Method::Get, "_apis/connectionData", identity("id-work", ME, "Work"))
+            .on(Method::Post, "_apis/wit/wiql", ok(json!({"workItems": [{"id": 7}]})))
+            .on(Method::Post, "_apis/wit/workitemsbatch", ok(json!({"value": [item()]})))
+            .on(Method::Patch, "_apis/wit/workitems/7", ok(saved))
+            .on(Method::Get, "_apis/wit/workitems/7", ok(item()))
+            .on(Method::Get, "_apis/git/pullrequests", ok(json!({"value": []})))
+    }
+
+    fn book() -> Book {
+        let access = Access { project: "Alpha".into(), ..Access::default() };
+        Book {
+            holders: vec![Holder { org: "contoso".into(), account: ME.into(), enabled: true, access: vec![access], ..Holder::default() }],
+            places: vec![Place { org: "contoso".into(), project: "Alpha".into(), work: Some(ME.into()), code: Some(ME.into()), confirmed: true }],
+            ..Book::default()
+        }
+    }
+
+    fn start(folder: Folder, web: Arc<Fake>, vault: Arc<FakeVault>) -> Room {
+        let desk = Arc::new(Desk::new(web.clone(), vault.clone(), &folder.0.join("config"), None, || "2026-02-03T09:00".into()));
+        let changes: Arc<Mutex<Vec<Change>>> = Arc::default();
+        let inbox = changes.clone();
+        let post: Post = Arc::new(move |change| inbox.lock().unwrap().push(change));
+        let shelf = Arc::new(Shelf::new(&folder.0.join("data")));
+        let (chores, work) = channel();
+        let (house, teller) = (shelf.clone(), post.clone());
+        std::thread::spawn(move || keep_house(&house, &teller, work));
+        let hub = Hub { desk, shelf, queries: folder.0.join("config").join("queries.json"), post, spawn: |_, work| work(), chores };
+        let rt = Runtime::new(State::empty(Mode::Live), ado_ui::view, ado_ui::SIZE, Env::new(true, 1.0));
+        let mut room = Room { folder, web, vault, hub, changes, rt };
+        let hub = room.hub.clone();
+        room.rt.update(|s, tx| hub.install(s, tx));
+        room.settle();
+        room
+    }
+
+    fn room() -> Room {
+        let folder = Folder::new();
+        std::fs::create_dir_all(folder.0.join("config")).unwrap();
+        std::fs::create_dir_all(folder.0.join("data")).unwrap();
+        save_book(&folder.0.join("config").join("accounts.json"), &book()).unwrap();
+        let vault = Arc::new(FakeVault::default());
+        vault.kept.lock().unwrap().insert(ado_core::accounts::vault_name("contoso", ME), Secret::new("tok-work".into()));
+        start(folder, Arc::new(web()), vault)
+    }
+
+    impl Room {
+        fn settle(&mut self) {
+            for _ in 0..20 {
+                self.rt.frame(0.1);
+                let changes: Vec<Change> = self.changes.lock().unwrap().drain(..).collect();
+                for change in changes {
+                    self.rt.update(|s, tx| change(s, tx));
+                }
+            }
+        }
+
+        fn wrote(&self) -> usize {
+            self.web.seen.lock().unwrap().iter().filter(|r| r.method == Method::Patch).count()
+        }
+    }
+
+    #[test]
+    fn the_app_starts_on_home_with_the_items_of_the_account() {
+        let room = room();
+        assert_eq!(room.rt.state.screen, Screen::Home);
+        assert_eq!(room.rt.state.items.iter().map(|i| i.id).collect::<Vec<_>>(), [7]);
+        assert_eq!(room.wrote(), 0);
+    }
+
+    #[test]
+    fn a_confirmed_change_is_written_once_and_logged() {
+        let mut room = room();
+        room.rt.update(|s, _| {
+            s.show(Screen::Work, &mut Tx::default());
+            s.select_item(0);
+            s.draft.as_mut().unwrap().title = TextEdit::new("New title");
+            s.open_review();
+        });
+        room.settle();
+        assert_eq!(room.wrote(), 0);
+        room.rt.update(|s, _| s.confirm_review());
+        room.settle();
+        assert_eq!(room.wrote(), 1);
+        assert_eq!((room.rt.state.items[0].title.as_str(), room.rt.state.items[0].rev), ("New title", 4));
+        let log = room.rt.state.dash.auditor.as_ref().unwrap()();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].who.contains(ME));
+    }
+
+    #[test]
+    fn a_draft_and_the_list_are_back_after_a_restart() {
+        let mut room = room();
+        room.rt.update(|s, _| {
+            s.show(Screen::Work, &mut Tx::default());
+            s.select_item(0);
+            s.draft.as_mut().unwrap().title = TextEdit::new("Half done");
+            assert!(!s.may_leave());
+        });
+        room.hub.flush();
+        assert!(matches!(room.hub.shelf.drafts().unwrap().as_slice(), [Draft::Item(ItemPatch { id: 7, .. })]));
+        assert_eq!(room.hub.shelf.snapshot().unwrap().unwrap().snapshot.work_items.len(), 1);
+        let Room { folder, vault, .. } = room;
+        let next = start(folder, Arc::new(Fake::default()), vault);
+        assert_eq!(next.rt.state.items.len(), 1);
+        assert_eq!(next.rt.state.edited_keys().len(), 1);
+        assert_eq!(next.wrote(), 0);
+    }
+
+    #[test]
+    fn a_removed_account_leaves_no_cached_items() {
+        let room = room();
+        room.hub.flush();
+        let sender = room.rt.state.keyring.sender.clone().unwrap();
+        sender(99, Order::Remove { org: "contoso".into(), account: ME.into() });
+        room.hub.flush();
+        assert!(room.hub.shelf.snapshot().unwrap().unwrap().snapshot.work_items.is_empty());
+        assert!(room.vault.names().is_empty());
+        assert!(!room.folder.text().contains("tok-work"));
+    }
+
+    #[test]
+    fn a_click_on_a_notification_finds_the_pull_request() {
+        let target = PrKey { place: Project { org: "contoso".into(), project: "Alpha".into(), account: ME.into() }, repo: "Web App".into(), id: 11 };
+        let event = Event { kind: EventKind::Comments, text: "2 new comments".into(), detail: "PR 11".into(), target: target.clone(), thread: Some(4) };
+        let note = toast(&event);
+        let info = [("org", "contoso"), ("project", "Alpha"), ("account", ME), ("repo", "Web App"), ("id", "11"), ("thread", "4")];
+        let click = Click { id: "x".into(), info: info.map(|(k, v)| (k.to_owned(), v.to_owned())).into() };
+        assert_eq!(clicked(&click), Some((target, Some(4))));
+        assert_eq!(note, info.iter().fold(Notification::new("contoso/web app/11", "2 new comments").body("PR 11"), |n, (k, v)| n.info(*k, *v)));
+        assert_eq!(clicked(&Click::default()), None);
+    }
+}

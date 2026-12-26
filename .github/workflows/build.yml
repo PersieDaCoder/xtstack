@@ -1,0 +1,127 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test
+        run: scripts/linux-docker.sh test
+        env:
+          CARGO_BUILD_JOBS: "4"
+      - name: Headless snapshot
+        run: scripts/linux-docker.sh shell scripts/smoke-linux.sh
+      - name: Package x86_64
+        run: scripts/linux-docker.sh package x86_64
+      - name: Package aarch64
+        run: scripts/linux-docker.sh package aarch64
+      - name: Install on each distribution
+        run: scripts/test-linux-packages.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ado-hub-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
+            dist/*.AppImage
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Test
+        run: cargo test --workspace --locked -- --test-threads=1
+      - name: Credential Manager
+        run: cargo run --locked -p ado-app -- --keychain-smoke
+      - name: Package
+        run: |
+          command -v makensis || [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ] || choco install nsis -y
+          scripts/package-windows.sh
+      - name: Install, start and uninstall
+        shell: pwsh
+        run: |
+          $setup = (Get-ChildItem dist\*-setup.exe).FullName
+          Start-Process $setup -ArgumentList '/S' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\ADO Hub\ADO Hub.exe"
+          if (-not (Test-Path $exe)) { throw "not installed" }
+          $snap = "$PWD\dist\smoke-windows.png"
+          $run = Start-Process $exe -ArgumentList "--demo --scene work --theme dark --settle --size 1440x900 --snap `"$snap`"" -PassThru
+          if (-not $run.WaitForExit(120000)) { $run.Kill(); throw "no exit" }
+          if (-not (Test-Path $snap)) { throw "no snapshot" }
+          Start-Process "$env:LOCALAPPDATA\Programs\ADO Hub\Uninstall.exe" -ArgumentList '/S' -Wait
+          Start-Sleep 5
+          if (Test-Path $exe) { throw "not removed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ado-hub-windows
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
+            dist/smoke-windows.png
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Package
+        run: scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ado-hub-macos
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          rm -f smoke-*.png
+          sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "ADO Hub ${GITHUB_REF_NAME#v}" --generate-notes

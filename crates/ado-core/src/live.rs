@@ -1,0 +1,766 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use serde_json::{Value, json};
+
+use crate::accounts::Place;
+use crate::client::{AdoError, Client, ErrorKind, Transport, segment};
+use crate::credentials::{Connection, Import};
+use crate::model::{
+    Account, Area, ChangedFile, Comment, Fault, Hours, PrDetail, Project, PullRequest, Side, Snapshot, Thread, ThreadStatus, Vote, WorkItem,
+};
+
+mod check;
+mod find;
+mod form;
+mod home;
+mod hub;
+mod item;
+mod pull;
+mod read;
+
+pub use check::{Verdict, projects_with_pull_requests, verify_with};
+pub use hub::{
+    Reply, Request, answer_with, load_queries_with, load_sprint_items_with, load_sprints_with, run_query_with,
+};
+pub use find::{
+    Link, Matches, load_any_with, load_boards_with, load_changed_with, load_mentions_with, parse_link, search_items_with,
+};
+pub use form::{
+    load_areas_with, load_file_with, load_form_with, load_iterations_with, load_kind_with, load_kinds_with, load_people_with, load_tags_with,
+};
+pub use home::{HomeAsk, HomeLoad, load_home_with};
+pub use item::load_item_detail_with;
+pub use pull::{
+    load_branches_with, load_builds_with, load_compare_with, load_overview_with, load_repos_with,
+};
+pub use read::{Data, Read, read_with};
+pub(crate) use form::{item_comment, person, plain, raw_item, stored_as_markdown};
+pub(crate) use pull::{
+    checks as read_checks, iterations as read_iterations, pr_status, raw_pr, status_name, strategies as read_strategies, threads_of, web,
+};
+
+pub(crate) const BASE: &str = "https://dev.azure.com";
+pub(crate) const PAGE: usize = 200;
+const PAGES: usize = 5;
+const WIDTH: usize = 8;
+const WORK_ITEM_LIMIT: usize = 500;
+pub(crate) const WORK: &str = "Work Items (read)";
+pub(crate) const CODE: &str = "Code (read)";
+const ANY: &str = "Identity (read)";
+const MINE: &str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project \
+AND [System.AssignedTo] = @Me AND [System.State] NOT IN ('Closed', 'Removed') ORDER BY [System.ChangedDate] DESC";
+const RECENT: &str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project \
+ORDER BY [System.ChangedDate] DESC";
+const FIELDS: [&str; 17] = [
+    "System.WorkItemType",
+    "System.Title",
+    "System.State",
+    "System.TeamProject",
+    "System.AssignedTo",
+    "System.IterationPath",
+    "System.AreaPath",
+    "System.Tags",
+    "Microsoft.VSTS.Common.Priority",
+    "System.CreatedDate",
+    "System.ChangedDate",
+    "System.Description",
+    "Microsoft.VSTS.Common.AcceptanceCriteria",
+    "Microsoft.VSTS.Scheduling.RemainingWork",
+    "Microsoft.VSTS.Scheduling.OriginalEstimate",
+    "Microsoft.VSTS.Scheduling.StartDate",
+    "Microsoft.VSTS.Scheduling.FinishDate",
+];
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub max_files: usize,
+    pub max_file_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { max_files: 300, max_file_bytes: 512 * 1024, max_total_bytes: 20 * 1024 * 1024 }
+    }
+}
+
+pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..WIDTH.min(items.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else { break };
+                    let result = f(item);
+                    done.lock().unwrap_or_else(|e| e.into_inner()).push((index, result));
+                }
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
+    done.sort_by_key(|entry| entry.0);
+    done.into_iter().map(|entry| entry.1).collect()
+}
+
+#[derive(Clone)]
+pub(crate) struct Identity {
+    pub(crate) id: String,
+    pub(crate) sign_in_name: String,
+    pub(crate) display_name: String,
+}
+
+pub(crate) struct Session<'a> {
+    pub(crate) connection: &'a Connection,
+    pub(crate) identity: Identity,
+    pub(crate) client: Client<'a>,
+}
+
+pub(crate) fn text(value: &Value, path: &str) -> String {
+    value.pointer(path).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+pub(crate) fn number(value: &Value, path: &str) -> Option<u32> {
+    value.pointer(path).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok())
+}
+
+pub(crate) fn list<'v>(value: &'v Value, key: &str) -> &'v [Value] {
+    value.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
+}
+
+fn client<'a>(transport: &'a dyn Transport, connection: &'a Connection) -> Client<'a> {
+    let label = format!("PAT `{}`", connection.key);
+    Client::new(transport, &connection.token, &connection.org, &label).with_key(&connection.key)
+}
+
+pub(crate) fn sign_in<'a>(transport: &'a dyn Transport, connection: &'a Connection) -> Result<Session<'a>, AdoError> {
+    let client = client(transport, connection);
+    let url = format!("{BASE}/{}/_apis/connectionData?api-version=7.1-preview", connection.org);
+    let data = client.get_json(&url, "read identity", ANY)?;
+    let id = text(&data, "/authenticatedUser/id");
+    let display_name = text(&data, "/authenticatedUser/providerDisplayName");
+    if id.is_empty() || id.starts_with("aaaaaaaa-aaaa") || display_name == "Anonymous" {
+        let hint = "not signed in (anonymous identity); replace the PAT".to_string();
+        return Err(client.error(ErrorKind::NotSignedIn, "read identity", hint));
+    }
+    let account = text(&data, "/authenticatedUser/properties/Account/$value");
+    let sign_in_name = if account.is_empty() { display_name.clone() } else { account };
+    let client = client.with_account(&sign_in_name);
+    Ok(Session { connection, identity: Identity { id, sign_in_name, display_name }, client })
+}
+
+pub(crate) fn sessions<'a>(
+    transport: &'a dyn Transport,
+    connections: &[&'a Connection],
+    errors: &mut Vec<AdoError>,
+) -> Vec<Session<'a>> {
+    let same = |a: &Connection, b: &Connection| a.org.eq_ignore_ascii_case(&b.org) && a.token == b.token;
+    let mut once: Vec<&'a Connection> = Vec::new();
+    for connection in connections {
+        if !once.iter().any(|c| same(c, connection)) {
+            once.push(connection);
+        }
+    }
+    let mut known = Vec::new();
+    for result in par_map(&once, |connection| sign_in(transport, connection)) {
+        match result {
+            Ok(session) => known.push(session),
+            Err(error) => errors.push(error),
+        }
+    }
+    connections
+        .iter()
+        .filter_map(|connection| {
+            let identity = known.iter().find(|s| same(s.connection, connection))?.identity.clone();
+            let client = client(transport, connection).with_account(&identity.sign_in_name);
+            Some(Session { connection, identity, client })
+        })
+        .collect()
+}
+
+pub(crate) fn one_per_pat(sessions: &mut Vec<Session>) {
+    let mut seen: Vec<&Connection> = Vec::new();
+    sessions.retain(|s| {
+        let new = !seen.iter().any(|c| c.org.eq_ignore_ascii_case(&s.connection.org) && c.token == s.connection.token);
+        seen.push(s.connection);
+        new
+    });
+}
+
+pub(crate) fn is_routed(routes: &[Place], session: &Session, code: bool) -> bool {
+    let Some(place) = routes.iter().find(|p| p.is(&session.connection.org, &session.connection.project)) else { return true };
+    let account = if code { &place.code } else { &place.work };
+    account.as_ref().is_some_and(|a| a.eq_ignore_ascii_case(&session.identity.sign_in_name))
+}
+
+pub(crate) fn is_expected(error: &AdoError) -> bool {
+    matches!(error.kind, ErrorKind::Unauthorized | ErrorKind::Forbidden | ErrorKind::NotFound)
+}
+
+pub(crate) fn wiql(session: &Session, query: &str, top: usize) -> Result<Vec<u64>, AdoError> {
+    let connection = session.connection;
+    let url = format!(
+        "{BASE}/{}/{}/_apis/wit/wiql?$top={top}&api-version=7.1",
+        connection.org,
+        segment(&connection.project)
+    );
+    let reply = session.client.post_read(&url, &json!({ "query": query }), "query work items", WORK)?;
+    Ok(list(&reply, "workItems").iter().filter_map(|w| w.get("id")?.as_u64()).collect())
+}
+
+pub(crate) fn batch(session: &Session, ids: &[u64], fields: &[&str], operation: &'static str) -> Result<Vec<Value>, AdoError> {
+    let url = format!("{BASE}/{}/_apis/wit/workitemsbatch?api-version=7.1", session.connection.org);
+    let mut items = Vec::new();
+    for chunk in ids.chunks(PAGE) {
+        let body = json!({ "ids": chunk, "fields": fields, "errorPolicy": "omit" });
+        let reply = session.client.post_read(&url, &body, operation, WORK)?;
+        items.extend(list(&reply, "value").iter().filter(|v| !v.is_null()).cloned());
+    }
+    Ok(items)
+}
+
+pub(crate) fn work_item(session: &Session, value: &Value) -> Option<WorkItem> {
+    let empty = Value::Null;
+    let fields = value.get("fields").unwrap_or(&empty);
+    let field = |name: &str| fields.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let hours = |name: &str| fields.get(name).and_then(Value::as_f64).and_then(|n| Hours::new(n.max(0.0)));
+    let date = |name: &str| fields.get(name).and_then(Value::as_str).map(str::to_string);
+    let assigned = fields.get("System.AssignedTo");
+    let project = field("System.TeamProject");
+    Some(WorkItem {
+        org: session.connection.org.clone(),
+        project: if project.is_empty() { session.connection.project.clone() } else { project },
+        account: session.identity.sign_in_name.clone(),
+        id: number(value, "/id")?,
+        rev: number(value, "/rev").unwrap_or_default(),
+        kind: field("System.WorkItemType"),
+        title: field("System.Title"),
+        state: field("System.State"),
+        assigned_to: assigned
+            .and_then(|a| a.as_str().or_else(|| a.get("displayName")?.as_str()))
+            .unwrap_or_default()
+            .to_string(),
+        iteration: field("System.IterationPath"),
+        area: field("System.AreaPath"),
+        tags: field("System.Tags"),
+        priority: number(fields, "/Microsoft.VSTS.Common.Priority"),
+        created: field("System.CreatedDate"),
+        changed: field("System.ChangedDate"),
+        description_html: field("System.Description"),
+        acceptance_html: field("Microsoft.VSTS.Common.AcceptanceCriteria"),
+        remaining_work: hours("Microsoft.VSTS.Scheduling.RemainingWork"),
+        original_estimate: hours("Microsoft.VSTS.Scheduling.OriginalEstimate"),
+        start_date: date("Microsoft.VSTS.Scheduling.StartDate"),
+        finish_date: date("Microsoft.VSTS.Scheduling.FinishDate"),
+    })
+}
+
+fn my_work_items(session: &Session) -> (Vec<WorkItem>, Vec<AdoError>) {
+    let ids = match wiql(session, MINE, WORK_ITEM_LIMIT) {
+        Ok(ids) => ids,
+        Err(error) => return (Vec::new(), vec![error]),
+    };
+    let mut errors = Vec::new();
+    if ids.len() >= WORK_ITEM_LIMIT {
+        let hint = format!("showing only the {WORK_ITEM_LIMIT} most recently changed items");
+        errors.push(session.client.error(ErrorKind::Unexpected, "query work items", hint));
+    }
+    match batch(session, &ids, &FIELDS, "read work items") {
+        Ok(values) => (values.iter().filter_map(|v| work_item(session, v)).collect(), errors),
+        Err(error) => {
+            errors.push(error);
+            (Vec::new(), errors)
+        }
+    }
+}
+
+fn projects(session: &Session) -> Result<Vec<String>, AdoError> {
+    let url = format!("{BASE}/{}/_apis/projects?$top={PAGE}&api-version=7.1", session.connection.org);
+    let reply = session.client.get_json(&url, "list projects", "Project and Team (read)")?;
+    Ok(list(&reply, "value").iter().map(|p| text(p, "/name")).filter(|n| !n.is_empty()).collect())
+}
+
+fn pull_requests_in(session: &Session, project: Option<&str>, ids: &[&str]) -> Result<Vec<Value>, AdoError> {
+    let scope = project.map(|p| format!("/{}", segment(p))).unwrap_or_default();
+    let mut found = Vec::new();
+    for id in ids {
+        for role in ["reviewerId", "creatorId"] {
+            for page in 0..PAGES {
+                let url = format!(
+                    "{BASE}/{}{scope}/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.{role}={}\
+                     &$top={PAGE}&$skip={}&api-version=7.1",
+                    session.connection.org,
+                    segment(id),
+                    page * PAGE
+                );
+                let reply = session.client.get_json(&url, "list pull requests", CODE)?;
+                let values = list(&reply, "value");
+                found.extend_from_slice(values);
+                if values.len() < PAGE {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn my_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
+    let names = if only.is_empty() { projects(session).unwrap_or_default() } else { only.to_vec() };
+    let targets: Vec<Option<&str>> =
+        if names.is_empty() { vec![None] } else { names.iter().map(|n| Some(n.as_str())).collect() };
+    let mut found = Vec::new();
+    let mut errors = Vec::new();
+    for target in &targets {
+        match pull_requests_in(session, *target, ids) {
+            Ok(values) => found.extend(values),
+            Err(error) => errors.push(AdoError { target: target.unwrap_or_default().into(), ..error }),
+        }
+    }
+    if errors.len() == targets.len() && errors.windows(2).all(|w| w[0].kind == w[1].kind) {
+        errors.truncate(1);
+        errors.iter_mut().for_each(|e| e.target = "".into());
+    }
+    (found, errors)
+}
+
+pub(crate) fn vote(value: i64) -> Vote {
+    match value {
+        10 => Vote::Approved,
+        5 => Vote::ApprovedWithSuggestions,
+        -5 => Vote::Waiting,
+        -10 => Vote::Rejected,
+        _ => Vote::NoVote,
+    }
+}
+
+fn pull_request(value: &Value, sessions: &[&Session], finder: &Session) -> Option<PullRequest> {
+    let reviewers = list(value, "reviewers");
+    let reviewer = sessions.iter().find_map(|s| {
+        reviewers
+            .iter()
+            .find(|r| text(r, "/id").eq_ignore_ascii_case(&s.identity.id))
+            .map(|r| (*s, r))
+    });
+    let creator = text(value, "/createdBy/id");
+    let author = sessions.iter().find(|s| s.identity.id.eq_ignore_ascii_case(&creator)).copied();
+    let account = reviewer.map(|r| r.0).or(author).unwrap_or(finder);
+    let branch = |path: &str| {
+        let name = text(value, path);
+        name.strip_prefix("refs/heads/").map(str::to_string).unwrap_or(name)
+    };
+    Some(PullRequest {
+        org: finder.connection.org.clone(),
+        project: text(value, "/repository/project/name"),
+        repo: text(value, "/repository/name"),
+        account: account.identity.sign_in_name.clone(),
+        id: number(value, "/pullRequestId")?,
+        title: text(value, "/title"),
+        author: text(value, "/createdBy/displayName"),
+        source_branch: branch("/sourceRefName"),
+        target_branch: branch("/targetRefName"),
+        created: text(value, "/creationDate"),
+        draft: value.get("isDraft").and_then(Value::as_bool).unwrap_or_default(),
+        my_vote: reviewer.map(|r| vote(r.1.get("vote").and_then(Value::as_i64).unwrap_or_default())),
+        required: reviewer.and_then(|r| r.1.get("isRequired")?.as_bool()).unwrap_or_default(),
+        conflicts: text(value, "/mergeStatus") == "conflicts",
+        open_threads: 0,
+    })
+}
+
+pub(crate) fn pr_url(org: &str, project: &str, repo: &str) -> String {
+    format!("{BASE}/{org}/{}/_apis/git/repositories/{}", segment(project), segment(repo))
+}
+
+pub(crate) fn status(name: &str) -> ThreadStatus {
+    match name {
+        "active" => ThreadStatus::Active,
+        "fixed" => ThreadStatus::Fixed,
+        "wontFix" => ThreadStatus::WontFix,
+        "byDesign" => ThreadStatus::ByDesign,
+        "pending" => ThreadStatus::Pending,
+        _ => ThreadStatus::Closed,
+    }
+}
+
+fn thread(value: &Value) -> Option<Thread> {
+    let deleted = |v: &Value| v.get("isDeleted").and_then(Value::as_bool).unwrap_or_default();
+    if deleted(value) {
+        return None;
+    }
+    let comments: Vec<Comment> = list(value, "comments")
+        .iter()
+        .filter(|c| !deleted(c) && text(c, "/commentType") != "system")
+        .map(|c| Comment {
+            author: text(c, "/author/displayName"),
+            body: text(c, "/content"),
+            when: text(c, "/publishedDate"),
+        })
+        .collect();
+    if comments.is_empty() {
+        return None;
+    }
+    let right = number(value, "/threadContext/rightFileStart/line");
+    let left = number(value, "/threadContext/leftFileStart/line");
+    let path = value.pointer("/threadContext/filePath").and_then(Value::as_str);
+    Some(Thread {
+        id: number(value, "/id")?,
+        path: path.map(|p| p.trim_start_matches('/').to_string()),
+        side: if right.is_none() && left.is_some() { Side::Old } else { Side::New },
+        line: right.or(left),
+        status: status(&text(value, "/status")),
+        comments,
+    })
+}
+
+fn open_threads(threads: &[Thread]) -> u32 {
+    threads.iter().filter(|t| matches!(t.status, ThreadStatus::Active | ThreadStatus::Pending)).count() as u32
+}
+
+fn threads(client: &Client, url: &str) -> Result<Vec<Thread>, AdoError> {
+    let reply = client.get_json(url, "read pull request threads", CODE)?;
+    Ok(list(&reply, "value").iter().filter_map(thread).collect())
+}
+
+pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot, Vec<AdoError>) {
+    let mut errors = Vec::new();
+    let connections: Vec<&Connection> = found.connections.iter().collect();
+    let sessions = sessions(transport, &connections, &mut errors);
+    let signed = errors.len();
+    let mut snapshot = Snapshot::default();
+
+    let mut known = HashSet::new();
+    for session in &sessions {
+        if known.insert(session.identity.sign_in_name.to_lowercase()) {
+            snapshot.accounts.push(Account {
+                sign_in_name: session.identity.sign_in_name.clone(),
+                display_name: session.identity.display_name.clone(),
+            });
+        }
+        let project = Project {
+            org: session.connection.org.clone(),
+            project: session.connection.project.clone(),
+            account: session.identity.sign_in_name.clone(),
+        };
+        if !project.project.is_empty() && !snapshot.projects.contains(&project) {
+            snapshot.projects.push(project);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    for (session, (items, failed)) in sessions.iter().zip(par_map(&sessions, my_work_items)) {
+        let quiet = !is_routed(&found.routes, session, false);
+        errors.extend(failed.into_iter().filter(|e| !quiet || !is_expected(e)));
+        snapshot
+            .work_items
+            .extend(items.into_iter().filter(|w| seen.insert((w.org.to_lowercase(), w.id))));
+    }
+    snapshot.work_items.sort_by(|a, b| b.changed.cmp(&a.changed));
+    let listed_items = errors.len();
+
+    let mut orgs: BTreeMap<String, Vec<&Session>> = BTreeMap::new();
+    for session in &sessions {
+        orgs.entry(session.connection.org.to_lowercase()).or_default().push(session);
+    }
+    let chosen = |session: &Session| -> Vec<&Session> {
+        let c = session.connection;
+        sessions.iter().filter(|s| s.connection.org.eq_ignore_ascii_case(&c.org) && s.connection.token == c.token).collect()
+    };
+    let mut readers: Vec<&Session> = Vec::new();
+    for session in &sessions {
+        if !readers.iter().any(|r| r.connection.org.eq_ignore_ascii_case(&session.connection.org) && r.connection.token == session.connection.token) {
+            readers.push(session);
+        }
+    }
+    let codes = |session: &Session| chosen(session).into_iter().any(|s| is_routed(&found.routes, s, true));
+    readers.sort_by_key(|s| !codes(s));
+    let lists = par_map(&readers, |session| {
+        let mut ids: Vec<&str> =
+            orgs[&session.connection.org.to_lowercase()].iter().map(|s| s.identity.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let only: Vec<String> = if found.routes.is_empty() { Vec::new() } else { chosen(session).iter().map(|s| s.connection.project.clone()).collect() };
+        my_pull_requests(session, &ids, &only)
+    });
+    let mut listed = HashSet::new();
+    let mut pending: Vec<(PullRequest, String, &Session)> = Vec::new();
+    for (session, (values, failed)) in readers.into_iter().zip(lists) {
+        let quiet = !codes(session);
+        errors.extend(failed.into_iter().filter(|e| !quiet || !is_expected(e)));
+        let org = session.connection.org.to_lowercase();
+        for value in &values {
+            let Some(pr) = pull_request(value, &orgs[&org], session) else { continue };
+            if listed.insert((org.clone(), pr.id)) {
+                pending.push((pr, text(value, "/repository/id"), session));
+            }
+        }
+    }
+    let counts = par_map(&pending, |(pr, repo_id, session)| {
+        let repo = if repo_id.is_empty() { &pr.repo } else { repo_id };
+        let url = format!(
+            "{}/pullRequests/{}/threads?api-version=7.1",
+            pr_url(&pr.org, &pr.project, repo),
+            pr.id
+        );
+        threads(&session.client, &url).map(|t| open_threads(&t))
+    });
+    for ((mut pr, _, _), count) in pending.into_iter().zip(counts) {
+        match count {
+            Ok(count) => pr.open_threads = count,
+            Err(error) => errors.push(AdoError { target: format!("PR {}", pr.id).into(), ..error }),
+        }
+        snapshot.pull_requests.push(pr);
+    }
+    snapshot
+        .pull_requests
+        .sort_by(|a, b| b.required.cmp(&a.required).then_with(|| b.created.cmp(&a.created)));
+
+    snapshot.faults = errors
+        .iter()
+        .enumerate()
+        .map(|(i, error)| Fault {
+            org: error.org.to_string(),
+            account: error.account.to_string(),
+            area: if i < signed {
+                Area::SignIn
+            } else if i < listed_items {
+                Area::Items
+            } else {
+                Area::Code
+            },
+            refused: matches!(error.kind, ErrorKind::NotSignedIn | ErrorKind::Unauthorized | ErrorKind::Forbidden),
+            text: error.to_string(),
+        })
+        .collect();
+    snapshot.errors = found.problems.into_iter().chain(errors.iter().map(AdoError::to_string)).collect();
+    (snapshot, errors)
+}
+
+struct Change {
+    path: String,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+fn change(entry: &Value) -> Option<Change> {
+    let item = entry.get("item")?;
+    if item.get("isFolder").and_then(Value::as_bool).unwrap_or_default() {
+        return None;
+    }
+    if matches!(text(item, "/gitObjectType").as_str(), "tree" | "commit") {
+        return None;
+    }
+    let kind = text(entry, "/changeType").to_lowercase();
+    let mut path = text(item, "/path");
+    if path.is_empty() {
+        path = text(entry, "/originalPath");
+    }
+    let sha = |key: &str| {
+        let value = text(item, key);
+        (value.len() >= 40 && value.chars().all(|c| c.is_ascii_hexdigit())).then_some(value)
+    };
+    let kinds: Vec<&str> = kind.split(',').map(str::trim).collect();
+    let old = if kinds.contains(&"add") { None } else { sha("/originalObjectId") };
+    let new = if kinds.contains(&"delete") { None } else { sha("/objectId") };
+    let old = match old {
+        None if kinds == ["rename"] => new.clone(),
+        other => other,
+    };
+    Some(Change { path: path.trim_start_matches('/').to_string(), old, new })
+}
+
+enum Blob {
+    Text(String),
+    Binary,
+    TooLarge,
+    OverBudget,
+    Failed(String),
+}
+
+fn files(client: &Client, base: &str, changes: &[Change], limits: Limits, notes: &mut Vec<String>) -> Vec<ChangedFile> {
+    let mut shas: Vec<&str> =
+        changes.iter().flat_map(|c| [c.old.as_deref(), c.new.as_deref()]).flatten().collect();
+    shas.sort_unstable();
+    shas.dedup();
+    let total = AtomicU64::new(0);
+    let blobs: HashMap<&str, Blob> = shas
+        .iter()
+        .copied()
+        .zip(par_map(&shas, |sha| {
+            if total.load(Ordering::Relaxed) >= limits.max_total_bytes {
+                return Blob::OverBudget;
+            }
+            let url = format!("{base}/blobs/{sha}?$format=octetstream&api-version=7.1");
+            match client.get_bytes(&url, "read file content", CODE, limits.max_file_bytes) {
+                Ok(None) => Blob::TooLarge,
+                Ok(Some(bytes)) => {
+                    total.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    if bytes.contains(&0) {
+                        Blob::Binary
+                    } else {
+                        String::from_utf8(bytes).map_or(Blob::Binary, Blob::Text)
+                    }
+                }
+                Err(error) => Blob::Failed(error.to_string()),
+            }
+        }))
+        .collect();
+    changes
+        .iter()
+        .map(|change| {
+            let mut problem = None;
+            let mut side = |sha: &Option<String>| {
+                let Some(sha) = sha else { return String::new() };
+                match &blobs[sha.as_str()] {
+                    Blob::Text(content) => return content.clone(),
+                    Blob::Binary => problem = Some("binary file, not shown".to_string()),
+                    Blob::TooLarge => {
+                        problem = Some(format!("larger than {} KB, not shown", limits.max_file_bytes / 1024));
+                    }
+                    Blob::OverBudget => problem = Some("total size limit reached, not loaded".to_string()),
+                    Blob::Failed(error) => problem = Some(error.clone()),
+                }
+                String::new()
+            };
+            let (mut old_text, mut new_text) = (side(&change.old), side(&change.new));
+            if let Some(problem) = problem {
+                notes.push(format!("{}: {problem}", change.path));
+                old_text.clear();
+                new_text.clear();
+            }
+            ChangedFile { path: change.path.clone(), old_text, new_text }
+        })
+        .collect()
+}
+
+fn detail(session: &Session, pr: &PullRequest, range: Option<(u32, u32)>, limits: Limits) -> Result<PrDetail, AdoError> {
+    let client = &session.client;
+    let base = pr_url(&session.connection.org, &pr.project, &pr.repo);
+    let url = format!("{base}/pullRequests/{}/iterations?api-version=7.1", pr.id);
+    let iterations = client.get_json(&url, "read pull request iterations", CODE)?;
+    let Some(last) = list(&iterations, "value").iter().filter_map(|i| number(i, "/id")).max() else {
+        let hint = "the pull request has no iterations".to_string();
+        return Err(client.error(ErrorKind::Unexpected, "read pull request iterations", hint));
+    };
+
+    let (from, last) = range.map_or((0, last), |(from, to)| (from, to.min(last)));
+
+    let mut notes = Vec::new();
+    let mut changes = Vec::new();
+    let mut skip = 0;
+    loop {
+        let url = format!(
+            "{base}/pullRequests/{}/iterations/{last}/changes?$compareTo={from}&$top=2000&$skip={skip}&api-version=7.1",
+            pr.id
+        );
+        let reply = client.get_json(&url, "read changed files", CODE)?;
+        changes.extend(list(&reply, "changeEntries").iter().filter_map(change));
+        let next = reply.get("nextSkip").and_then(Value::as_u64).unwrap_or_default();
+        if next <= skip || changes.len() > limits.max_files {
+            break;
+        }
+        skip = next;
+    }
+    if changes.len() > limits.max_files {
+        notes.push(format!("showing the first {} changed files; this pull request has more", limits.max_files));
+        changes.truncate(limits.max_files);
+    }
+    let files = files(client, &base, &changes, limits, &mut notes);
+
+    let url = format!(
+        "{base}/pullRequests/{}/threads?api-version=7.1&$iteration={last}&$baseIteration={from}",
+        pr.id
+    );
+    let threads = match threads(client, &url) {
+        Ok(threads) => threads,
+        Err(error) => {
+            notes.push(error.to_string());
+            Vec::new()
+        }
+    };
+    let mut pr = pr.clone();
+    pr.open_threads = open_threads(&threads);
+    Ok(PrDetail { pr, files, threads, errors: notes, from, seen: last })
+}
+
+pub fn load_pr_detail_with(
+    transport: &dyn Transport,
+    found: Import,
+    pr: &PullRequest,
+    limits: Limits,
+) -> Result<PrDetail, String> {
+    pr_detail(transport, found, pr, None, limits)
+}
+
+fn pr_detail(
+    transport: &dyn Transport,
+    found: Import,
+    pr: &PullRequest,
+    range: Option<(u32, u32)>,
+    limits: Limits,
+) -> Result<PrDetail, String> {
+    let connections: Vec<&Connection> =
+        found.connections.iter().filter(|c| c.org.eq_ignore_ascii_case(&pr.org)).collect();
+    if connections.is_empty() {
+        return Err(format!("no PAT for organization {} (account {})", pr.org, pr.account));
+    }
+    let mut failures = Vec::new();
+    let mut sessions = sessions(transport, &connections, &mut failures);
+    sessions.sort_by_key(|s| (!s.identity.sign_in_name.eq_ignore_ascii_case(&pr.account), !is_routed(&found.routes, s, true)));
+    one_per_pat(&mut sessions);
+    for session in &sessions {
+        match detail(session, pr, range, limits) {
+            Ok(mut loaded) => {
+                if !session.identity.sign_in_name.eq_ignore_ascii_case(&pr.account) {
+                    let reader = &session.identity.sign_in_name;
+                    loaded.errors.push(format!("read with {reader}; {} could not read it", pr.account));
+                }
+                return Ok(loaded);
+            }
+            Err(error) => failures.push(error),
+        }
+    }
+    let reasons: Vec<String> = failures.iter().map(AdoError::to_string).collect();
+    Err(format!("cannot read PR {} for {} on {}: {}", pr.id, pr.account, pr.org, reasons.join("; ")))
+}
+
+pub struct ConnectionProbe {
+    pub key: String,
+    pub org: String,
+    pub identity: Result<(), AdoError>,
+    pub my_items: Option<Result<usize, AdoError>>,
+    pub rich_fields: Vec<String>,
+}
+
+pub fn probe_connections(transport: &dyn Transport, found: &Import, sample: usize) -> Vec<ConnectionProbe> {
+    par_map(&found.connections, |connection| {
+        let mut probe = ConnectionProbe {
+            key: connection.key.clone(),
+            org: connection.org.clone(),
+            identity: Ok(()),
+            my_items: None,
+            rich_fields: Vec::new(),
+        };
+        let session = match sign_in(transport, connection) {
+            Ok(session) => session,
+            Err(error) => {
+                probe.identity = Err(error);
+                return probe;
+            }
+        };
+        probe.my_items = Some(wiql(&session, MINE, WORK_ITEM_LIMIT).map(|ids| ids.len()));
+        if let Ok(values) = wiql(&session, RECENT, sample).and_then(|ids| batch(&session, &ids, &FIELDS, "read work items")) {
+            probe.rich_fields = values
+                .iter()
+                .filter_map(|v| work_item(&session, v))
+                .flat_map(|w| [w.description_html, w.acceptance_html])
+                .filter(|html| !html.trim().is_empty())
+                .take(sample)
+                .collect();
+        }
+        probe
+    })
+}

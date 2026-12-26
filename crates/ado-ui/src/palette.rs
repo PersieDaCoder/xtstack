@@ -1,0 +1,52 @@
+use rune::{El, ScrollSpec, Tx, col, row};
+use rune_kit::{Dialog, Kit, TextInput};
+
+use crate::app::{App, PALETTE_KEY};
+use crate::parts::{dot, field, note, words};
+use crate::theme::{BODY, BODY_LONG, ROW_H, tone};
+
+pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
+    let Some(palette) = &s.palette else { return };
+    let t = tone(k.dark);
+    let input = TextInput::new(&palette.text)
+        .plain()
+        .width(None)
+        .label("Command, title, ID or URL")
+        .placeholder("Type a command, a title, an ID, or paste a URL")
+        .on_edit_opt(|s: &mut App| s.palette.as_mut().map(|p| &mut p.text))
+        .on_change(|s: &mut App, _| s.palette_typed())
+        .on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.palette_key(ev, tx))
+        .autofocus()
+        .build(k)
+        .key(PALETTE_KEY);
+    let mut list = col().key("palette-list").w_full().px(1.0).max_h(420.0).scroll(ScrollSpec { stick_bottom: false }).role("listbox").label("Results");
+    for (i, (_, name, about)) in s.palette_hits().into_iter().enumerate() {
+        let on = i == palette.at;
+        let mut line = row()
+            .key(format!("hit-{i}"))
+            .w_full()
+            .h(ROW_H)
+            .px(12.0)
+            .gap(12.0)
+            .items_center()
+            .role("option")
+            .focusable(true)
+            .label(format!("{name}, {about}"))
+            .hover_fill(t.ink.alpha(0.04))
+            .on_press(move |s: &mut App, tx: &mut Tx| s.run_hit(i, tx))
+            .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(name, BODY_LONG, t.ink).truncate()))
+            .child(col().max_w(260.0).child(words(about, BODY, t.second).truncate()));
+        if on {
+            line = line.fill(if k.dark { t.chosen } else { t.panel }).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
+        }
+        list = list.child(line);
+    }
+    let mut body = col().key("palette-body").w_full().pb(12.0).gap(8.0).child(col().w_full().px(20.0).child(field(k, palette.text.focused, input))).child(list);
+    if palette.waiting {
+        body = body.child(row().key("palette-wait").px(20.0).gap(8.0).items_center().child(dot(t.marker)).child(note(k, "Reading Azure DevOps.")));
+    }
+    for (i, text) in palette.notes.iter().enumerate() {
+        body = body.child(col().key(format!("palette-note-{i}")).w_full().px(20.0).child(note(k, text.clone())));
+    }
+    Dialog::new("palette", "GO TO").open(true).width(680.0).fit().child(body).on_close_tx(|s: &mut App, tx: &mut Tx| s.close_palette(tx)).build(k, layer);
+}

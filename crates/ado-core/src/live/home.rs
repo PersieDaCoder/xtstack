@@ -1,0 +1,458 @@
+use super::find::{Link, mentions, parse_link};
+use super::form::item_comments;
+use super::hub::{base, read_kinds};
+use super::item::artifact;
+use super::pull::{commits, iterations, pr_root, pr_status, raw_pr, reviewers};
+use super::*;
+use crate::home::{CurrentSprint, HomeData, ItemWatch, LinkedPr, Marks, Me, PrWatch, Said, Source, SourceState};
+use crate::model::{ItemComment, LinkTarget, PrStatus, Sprint};
+
+const DONE_LIMIT: usize = 100;
+const DONE: &str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.AssignedTo] = @Me \
+AND [Microsoft.VSTS.Common.StateChangeDate] >= @Today ORDER BY [System.ChangedDate] DESC";
+const COUNT: &str = "System.CommentCount";
+const MOVED: &str = "Microsoft.VSTS.Common.StateChangeDate";
+
+#[derive(Clone, Debug, Default)]
+pub struct HomeAsk {
+    pub emails: Vec<(String, String)>,
+    pub since: String,
+    pub deep: bool,
+    pub marks: Marks,
+    pub before: Option<Box<HomeData>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HomeLoad {
+    pub data: HomeData,
+    pub retry_after: Option<u32>,
+}
+
+struct Trouble(Mutex<(Vec<String>, Option<u32>)>);
+
+impl Trouble {
+    fn add(&self, error: &AdoError, quiet: bool) {
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        held.1 = held.1.max(error.retry_after);
+        let line = error.to_string();
+        if !quiet && !held.0.contains(&line) {
+            held.0.push(line);
+        }
+    }
+
+    fn keep<T>(&self, result: Result<T, AdoError>) -> Option<T> {
+        result.map_err(|error| self.add(&error, false)).ok()
+    }
+}
+
+struct Org<'s, 'a> {
+    name: String,
+    sessions: Vec<&'s Session<'a>>,
+    ids: Vec<String>,
+}
+
+pub fn load_home_with(transport: &dyn Transport, found: Import, ask: &HomeAsk) -> HomeLoad {
+    let trouble = Trouble(Mutex::new((found.problems.clone(), None)));
+    let connections: Vec<&Connection> = found.connections.iter().collect();
+    let mut refused = Vec::new();
+    let sessions = sessions(transport, &connections, &mut refused);
+    refused.iter().for_each(|error| trouble.add(error, false));
+    let orgs = organizations(&sessions);
+    let me = identities(&orgs, &ask.emails);
+
+    let pulls = par_map(&orgs, |org| pull_requests(org, &found, ask, &me, &trouble));
+    let mut data = HomeData { me, ..HomeData::default() };
+    let mut names: Vec<String> = Vec::new();
+    for connection in &found.connections {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&connection.org)) {
+            names.push(connection.org.clone());
+        }
+    }
+    let mut code: HashMap<String, SourceState> = HashMap::new();
+    for (org, (prs, state)) in orgs.iter().zip(pulls) {
+        code.insert(org.name.to_lowercase(), state);
+        data.prs.extend(prs);
+    }
+    data.sources = names
+        .into_iter()
+        .map(|name| {
+            let lost = refused.iter().find(|e| *e.org == *name).map(|e| SourceState::Failed(e.to_string()));
+            let state = code.remove(&name.to_lowercase()).or(lost).unwrap_or(SourceState::Failed("not signed in".into()));
+            let mut accounts: Vec<String> = data.me.iter().filter(|m| m.org.eq_ignore_ascii_case(&name)).map(|m| m.account.clone()).collect();
+            accounts.dedup();
+            Source { org: name, accounts, state }
+        })
+        .collect();
+
+    let work: Vec<&Session> = sessions.iter().filter(|s| is_routed(&found.routes, s, false)).collect();
+    data.sprints = current_sprints(&work, ask, &trouble);
+    data.items = items(&work, &orgs, ask, &data.prs, &trouble);
+    let (problems, retry_after) = trouble.0.into_inner().unwrap_or_else(|e| e.into_inner());
+    data.problems = problems;
+    HomeLoad { data, retry_after }
+}
+
+fn organizations<'s, 'a>(sessions: &'s [Session<'a>]) -> Vec<Org<'s, 'a>> {
+    let mut orgs: Vec<Org> = Vec::new();
+    for session in sessions {
+        let name = &session.connection.org;
+        let at = orgs.iter().position(|o| o.name.eq_ignore_ascii_case(name)).unwrap_or_else(|| {
+            orgs.push(Org { name: name.clone(), sessions: Vec::new(), ids: Vec::new() });
+            orgs.len() - 1
+        });
+        orgs[at].sessions.push(session);
+        if !orgs[at].ids.contains(&session.identity.id) {
+            orgs[at].ids.push(session.identity.id.clone());
+        }
+    }
+    orgs
+}
+
+fn identities(orgs: &[Org], emails: &[(String, String)]) -> Vec<Me> {
+    let mut out: Vec<Me> = Vec::new();
+    for org in orgs {
+        for session in &org.sessions {
+            let account = &session.identity.sign_in_name;
+            if out.iter().any(|m| m.org.eq_ignore_ascii_case(&org.name) && m.id == session.identity.id) {
+                continue;
+            }
+            let own = emails.iter().filter(|(a, _)| a.eq_ignore_ascii_case(account)).map(|(_, email)| email.trim().to_lowercase());
+            let mut emails: Vec<String> = own.filter(|e| !e.is_empty()).collect();
+            if emails.is_empty() {
+                emails.push(account.to_lowercase());
+            }
+            out.push(Me { org: org.name.clone(), account: account.clone(), id: session.identity.id.clone(), emails });
+        }
+    }
+    out
+}
+
+impl<'s, 'a> Org<'s, 'a> {
+    fn first<T>(&self, read: impl Fn(&Session) -> Result<T, AdoError>) -> Result<T, AdoError> {
+        let mut failed = None;
+        let mut tried: Vec<&Connection> = Vec::new();
+        for session in &self.sessions {
+            if tried.iter().any(|c| c.token == session.connection.token) {
+                continue;
+            }
+            tried.push(session.connection);
+            match read(session) {
+                Ok(value) => return Ok(value),
+                Err(error) => failed = failed.or(Some(error)),
+            }
+        }
+        Err(failed.unwrap_or_else(|| self.sessions[0].client.error(ErrorKind::Unexpected, "read", "no reader".into())))
+    }
+}
+
+fn completed(session: &Session, project: &str, ids: &[String], since: &str) -> Result<Vec<Value>, AdoError> {
+    let mut out = Vec::new();
+    for id in ids {
+        let url = format!(
+            "{BASE}/{}/{}/_apis/git/pullrequests?searchCriteria.status=completed&searchCriteria.creatorId={}\
+             &searchCriteria.queryTimeRangeType=closed&searchCriteria.minTime={}&$top={PAGE}&api-version=7.1",
+            session.connection.org,
+            segment(project),
+            segment(id),
+            segment(since)
+        );
+        let reply = session.client.get_json(&url, "list merged pull requests", CODE)?;
+        out.extend_from_slice(list(&reply, "value"));
+    }
+    Ok(out)
+}
+
+fn pull_requests(org: &Org, found: &Import, ask: &HomeAsk, me: &[Me], trouble: &Trouble) -> (Vec<PrWatch>, SourceState) {
+    let ids: Vec<&str> = org.ids.iter().map(String::as_str).collect();
+    let mut readers: Vec<&Session> = Vec::new();
+    for session in &org.sessions {
+        if !readers.iter().any(|r| r.connection.token == session.connection.token) {
+            readers.push(session);
+        }
+    }
+    let codes = |session: &Session| org.sessions.iter().any(|s| s.connection.token == session.connection.token && is_routed(&found.routes, s, true));
+    readers.sort_by_key(|s| !codes(s));
+    let (mut values, mut failures, mut read) = (Vec::new(), Vec::new(), false);
+    for session in &readers {
+        let mut projects: Vec<String> =
+            org.sessions.iter().filter(|s| s.connection.token == session.connection.token).map(|s| s.connection.project.clone()).collect();
+        projects.dedup();
+        let only = if found.routes.is_empty() { &[][..] } else { &projects[..] };
+        let (mine, failed) = my_pull_requests(session, &ids, only);
+        read |= failed.is_empty() || !mine.is_empty();
+        values.extend(mine.into_iter().map(|v| (v, *session)));
+        failures.extend(failed.into_iter().map(|e| (e, codes(session))));
+        for project in projects.iter().filter(|_| !ask.since.is_empty() && codes(session)) {
+            match completed(session, project, &org.ids, &ask.since) {
+                Ok(done) => values.extend(done.into_iter().map(|v| (v, *session))),
+                Err(error) => failures.push((error, false)),
+            }
+        }
+    }
+    let state = match failures.first() {
+        Some((error, _)) if !read && is_expected(error) => SourceState::NoCode,
+        Some((error, _)) if !read => SourceState::Failed(error.to_string()),
+        _ => SourceState::Ok,
+    };
+    failures.iter().for_each(|(error, loud)| trouble.add(error, is_expected(error) && (!loud || state == SourceState::NoCode)));
+    let mut seen = HashSet::new();
+    values.retain(|(value, _)| number(value, "/pullRequestId").is_some_and(|id| seen.insert(id)));
+    let gone: Vec<u32> = ask.marks.tracked().into_iter().filter(|(o, id)| o.eq_ignore_ascii_case(&org.name) && !seen.contains(id)).map(|t| t.1).collect();
+    if state == SourceState::Ok {
+        for (at, value) in par_map(&gone, |id| org.first(|s| raw_pr(s, *id))).into_iter().enumerate() {
+            match value {
+                Ok(value) => values.push((value, org.sessions[0])),
+                Err(error) => trouble.add(&AdoError { target: format!("PR {}", gone[at]).into(), ..error }, false),
+            }
+        }
+    }
+    let watched = par_map(&values, |(value, session)| watch(org, session, value, ask, me, trouble));
+    (watched.into_iter().flatten().collect(), state)
+}
+
+fn watch(org: &Org, session: &Session, value: &Value, ask: &HomeAsk, me: &[Me], trouble: &Trouble) -> Option<PrWatch> {
+    let mut pr = pull_request(value, &org.sessions, session)?;
+    let status = pr_status(value);
+    let head = text(value, "/lastMergeSourceCommit/commitId");
+    let old = ask.before.iter().flat_map(|b| &b.prs).find(|w| w.pr.id == pr.id && w.pr.org.eq_ignore_ascii_case(&pr.org));
+    let root = pr_root(&session.connection.org, value);
+    let emails: Vec<&String> = me.iter().filter(|m| m.org.eq_ignore_ascii_case(&org.name)).flat_map(|m| &m.emails).collect();
+    let mine = match old.filter(|o| o.head == head && !head.is_empty()) {
+        Some(old) => Some(old.mine),
+        None => trouble.keep(org.first(|s| commits(s, &root))).map(|all| all.iter().any(|c| emails.iter().any(|e| **e == c.email))),
+    };
+    let mine = mine.or(old.map(|o| o.mine)).unwrap_or_default();
+    let mut watch = PrWatch {
+        status,
+        creator: text(value, "/createdBy/id"),
+        repo_id: text(value, "/repository/id"),
+        project_id: text(value, "/repository/project/id"),
+        mine,
+        auto_complete: value.get("autoCompleteSetBy").is_some_and(Value::is_object),
+        reviewers: reviewers(value, &org.ids),
+        checks: old.and_then(|o| o.checks.clone()),
+        threads: old.and_then(|o| o.threads.clone()),
+        my_last: old.and_then(|o| o.my_last.clone()),
+        pushed: old.and_then(|o| o.pushed.clone()),
+        closed: value.get("closedDate").and_then(Value::as_str).map(str::to_string),
+        pr: pr.clone(),
+        head,
+    };
+    let reviewing = !mine && watch.reviewers.iter().any(|r| r.me);
+    let read = ask.deep || old.is_none();
+    if status != PrStatus::Active || !read || !(mine || reviewing) {
+        watch.pr.open_threads = old.map_or(0, |o| o.pr.open_threads);
+        return Some(watch);
+    }
+    if let Some(talk) = trouble.keep(org.first(|s| threads_of(s, &root, &org.ids))) {
+        pr.open_threads = talk.threads.iter().filter(|t| t.is_open()).count() as u32;
+        (watch.threads, watch.my_last, watch.pr) = (Some(talk.threads), talk.my_last, pr);
+    }
+    let checks = trouble.keep(org.first(|s| read_checks(s, &watch.project_id, watch.pr.id)));
+    watch.checks = checks.or(watch.checks);
+    if !mine
+        && watch.my_last.is_some()
+        && let Some(turns) = trouble.keep(org.first(|s| iterations(s, &root)))
+    {
+        watch.pushed = turns.last().filter(|t| t.id > 1).map(|t| t.when.clone());
+    }
+    Some(watch)
+}
+
+fn current_sprints(work: &[&Session], ask: &HomeAsk, trouble: &Trouble) -> Vec<CurrentSprint> {
+    if let Some(before) = ask.before.as_ref().filter(|_| !ask.deep) {
+        return before.sprints.clone();
+    }
+    let mut places: Vec<(Project, &Session)> = Vec::new();
+    for session in work {
+        let place = Project {
+            org: session.connection.org.clone(),
+            project: session.connection.project.clone(),
+            account: session.identity.sign_in_name.clone(),
+        };
+        if !places.iter().any(|(p, _)| p.org.eq_ignore_ascii_case(&place.org) && p.project.eq_ignore_ascii_case(&place.project)) {
+            places.push((place, session));
+        }
+    }
+    let read = par_map(&places, |(place, session)| {
+        let url = format!("{}/_apis/work/teamsettings/iterations?$timeframe=current&api-version=7.1", base(place, None));
+        session.client.get_json(&url, "read current sprint", WORK)
+    });
+    let day = |value: &Value, name: &str| value.pointer(name).and_then(Value::as_str).map(str::to_owned);
+    let mut out = Vec::new();
+    for ((place, _), reply) in places.into_iter().zip(read) {
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(error) => {
+                trouble.add(&error, is_expected(&error));
+                continue;
+            }
+        };
+        out.extend(list(&reply, "value").iter().map(|s| CurrentSprint {
+            place: place.clone(),
+            sprint: Sprint {
+                id: text(s, "/id"),
+                name: text(s, "/name"),
+                path: text(s, "/path"),
+                start: day(s, "/attributes/startDate"),
+                finish: day(s, "/attributes/finishDate"),
+            },
+        }));
+    }
+    out
+}
+
+fn items(work: &[&Session], orgs: &[Org], ask: &HomeAsk, prs: &[PrWatch], trouble: &Trouble) -> Vec<ItemWatch> {
+    let lists = par_map(work, |session| {
+        let mut ids = trouble.keep(wiql(session, MINE, WORK_ITEM_LIMIT)).unwrap_or_default();
+        ids.extend(trouble.keep(wiql(session, DONE, DONE_LIMIT)).unwrap_or_default());
+        ids.sort_unstable();
+        ids.dedup();
+        read_items(session, &ids, ask, trouble)
+    });
+    let mut seen = HashSet::new();
+    let mut found: Vec<(ItemWatch, &Session)> = Vec::new();
+    for (session, items) in work.iter().zip(lists) {
+        let new = items.into_iter().filter(|w| seen.insert((w.item.org.to_lowercase(), w.item.id)));
+        found.extend(new.map(|w| (w, *session)));
+    }
+    link_pull_requests(&mut found, orgs, prs, ask, trouble);
+    let read = par_map(&found, |(watch, session)| {
+        let known = ask.marks.comment_count(&watch.item.org, watch.item.id);
+        let old = old_item(ask, watch);
+        let same = old.filter(|o| o.comments == watch.comments && o.others.is_some());
+        let grew = known.is_some_and(|known| watch.comments > known);
+        let ready = watch.done.is_none() && watch.prs.as_ref().is_some_and(|p| !p.is_empty() && p.iter().all(|p| p.status == Some(PrStatus::Completed)));
+        if let Some(old) = same.filter(|o| !ready || o.screenshot.is_some()) {
+            return Some((old.others.clone(), old.screenshot));
+        }
+        if !grew && !ready {
+            return None;
+        }
+        let comments = trouble.keep(item_comments(session, &watch.item.project, watch.item.id))?;
+        let picture = comments.iter().any(|c| c.html.to_lowercase().contains("<img"));
+        let said = |c: &ItemComment| Said { when: c.when.clone(), mentions_me: mentions(c, &session.identity.id) };
+        Some((Some(comments.iter().filter(|c| !c.mine).map(said).collect()), Some(picture)))
+    });
+    let mut out = Vec::new();
+    for ((mut watch, _), read) in found.into_iter().zip(read) {
+        if let Some((others, picture)) = read {
+            let file = watch.screenshot == Some(true);
+            (watch.others, watch.screenshot) = (others, picture.map(|p| p || file));
+        }
+        out.push(watch);
+    }
+    out
+}
+
+fn old_item<'b>(ask: &'b HomeAsk, watch: &ItemWatch) -> Option<&'b ItemWatch> {
+    ask.before.iter().flat_map(|b| &b.items).find(|w| w.item.id == watch.item.id && w.item.org.eq_ignore_ascii_case(&watch.item.org))
+}
+
+fn read_items(session: &Session, ids: &[u64], ask: &HomeAsk, trouble: &Trouble) -> Vec<ItemWatch> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut fields = FIELDS.to_vec();
+    fields.extend([COUNT, MOVED]);
+    let Some(values) = trouble.keep(batch(session, ids, &fields, "read work items")) else { return Vec::new() };
+    let place = Project { org: session.connection.org.clone(), project: session.connection.project.clone(), account: String::new() };
+    let kinds = trouble.keep(read_kinds(session, &place)).unwrap_or_default();
+    let today = crate::dates::millis(&ask.since);
+    let mut out = Vec::new();
+    for value in &values {
+        let Some(item) = work_item(session, value) else { continue };
+        let kind = kinds.iter().find(|k| k.kind.eq_ignore_ascii_case(&item.kind));
+        let category = kind.and_then(|k| k.states.iter().find(|s| s.0.eq_ignore_ascii_case(&item.state))).map(|s| s.1.clone()).unwrap_or_default();
+        let field = |name: &str| value.get("fields").and_then(|f| f.get(name));
+        let moved = field(MOVED).and_then(Value::as_str).map(str::to_string);
+        let closed = ["Completed", "Resolved"].iter().any(|c| category.eq_ignore_ascii_case(c)) || item.state.eq_ignore_ascii_case("Closed");
+        let recent = moved.as_deref().and_then(crate::dates::millis) >= today && today.is_some();
+        let testing = item.state.to_lowercase().contains("test");
+        if closed && !recent {
+            continue;
+        }
+        if category.eq_ignore_ascii_case("Removed") {
+            continue;
+        }
+        out.push(ItemWatch {
+            comments: field(COUNT).and_then(Value::as_u64).unwrap_or_default() as u32,
+            others: None,
+            prs: None,
+            screenshot: None,
+            done: moved.filter(|_| recent && (closed || testing)),
+            category,
+            item,
+        });
+    }
+    out
+}
+
+fn link_pull_requests(found: &mut [(ItemWatch, &Session)], orgs: &[Org], prs: &[PrWatch], ask: &HomeAsk, trouble: &Trouble) {
+    type Links = HashMap<(String, u32), (Vec<(String, u32)>, bool)>;
+    let mut links: Links = HashMap::new();
+    for org in orgs {
+        let ids: Vec<u64> = found.iter().filter(|(w, _)| w.item.org.eq_ignore_ascii_case(&org.name)).map(|(w, _)| u64::from(w.item.id)).collect();
+        for chunk in ids.chunks(PAGE) {
+            let url = format!("{BASE}/{}/_apis/wit/workitemsbatch?api-version=7.1", org.name);
+            let body = json!({ "ids": chunk, "$expand": "Relations", "errorPolicy": "omit" });
+            let Some(reply) = trouble.keep(org.first(|s| s.client.post_read(&url, &body, "read links of work items", WORK))) else { continue };
+            for value in list(&reply, "value").iter().filter(|v| !v.is_null()) {
+                let Some(id) = number(value, "/id") else { continue };
+                links.insert((org.name.to_lowercase(), id), linked(&org.name, value));
+            }
+        }
+    }
+    let mut states: HashMap<(String, u32), (Option<PrStatus>, Option<String>)> =
+        prs.iter().map(|w| ((w.pr.org.to_lowercase(), w.pr.id), (Some(w.status), w.closed.clone()))).collect();
+    let old = ask.before.iter().flat_map(|b| &b.items).flat_map(|i| i.prs.iter().flatten()).filter(|p| p.status == Some(PrStatus::Completed));
+    for pr in old {
+        states.entry((pr.org.to_lowercase(), pr.id)).or_insert((pr.status, pr.closed.clone()));
+    }
+    let mut missing: Vec<(String, u32)> = links.values().flat_map(|l| &l.0).map(|(org, id)| (org.to_lowercase(), *id)).filter(|k| !states.contains_key(k)).collect();
+    missing.sort();
+    missing.dedup();
+    let read = par_map(&missing, |(name, id)| {
+        let org = orgs.iter().find(|o| o.name.eq_ignore_ascii_case(name))?;
+        org.first(|s| raw_pr(s, *id)).map_err(|error| trouble.add(&error, is_expected(&error))).ok()
+    });
+    for (key, value) in missing.into_iter().zip(read) {
+        let closed = value.as_ref().and_then(|v| v.get("closedDate")?.as_str().map(str::to_string));
+        states.insert(key, (value.as_ref().map(pr_status), closed));
+    }
+    for (watch, _) in found {
+        let Some((prs, picture)) = links.get(&(watch.item.org.to_lowercase(), watch.item.id)) else { continue };
+        watch.screenshot = picture.then_some(true);
+        let state = |(org, id): &(String, u32)| {
+            let (status, closed) = states.get(&(org.to_lowercase(), *id)).cloned().unwrap_or_default();
+            LinkedPr { org: org.clone(), id: *id, status, closed }
+        };
+        watch.prs = Some(prs.iter().map(state).collect());
+    }
+}
+
+fn linked(org: &str, value: &Value) -> (Vec<(String, u32)>, bool) {
+    let mut out: Vec<(String, u32)> = Vec::new();
+    let mut picture = false;
+    for relation in list(value, "relations") {
+        let url = text(relation, "/url");
+        let pr = match text(relation, "/rel").as_str() {
+            "ArtifactLink" => match artifact(&url) {
+                LinkTarget::PullRequest { id, .. } => Some((org.to_string(), id)),
+                _ => None,
+            },
+            "Hyperlink" => match parse_link(&url) {
+                Some(Link::Pr { org, id }) => Some((org, id)),
+                _ => None,
+            },
+            "AttachedFile" => {
+                let name = text(relation, "/attributes/name").to_lowercase();
+                picture |= [".png", ".jpg", ".jpeg", ".gif", ".webp"].iter().any(|end| name.ends_with(end));
+                None
+            }
+            _ => None,
+        };
+        out.extend(pr.filter(|pr| !out.contains(pr)));
+    }
+    (out, picture)
+}
