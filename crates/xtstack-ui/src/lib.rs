@@ -30,9 +30,9 @@ mod work;
 use rune::{AppSpec, Cx, El, Tx, col, icon, row};
 use rune_kit::{Combobox, ComboboxOption};
 
-use app::{ADD_PLACE, ALL_PROJECTS, App, Mode, PROJECT_KEY, ProjectChoice, Screen, left_text};
-use parts::{Look, chevron, chip, combo, dot, label, pill, rule, words};
-use theme::{BODY, VIEW_TITLE, tone};
+use app::{ADD_PLACE, ALL_PROJECTS, App, PROJECT_KEY, ProjectChoice, Screen, left_text};
+use parts::{Look, chevron, combo, dot, label, pill, rule, words};
+use theme::{BODY, tone};
 
 pub const SIZE: (f32, f32) = (1440.0, 900.0);
 
@@ -152,15 +152,6 @@ fn project_switch(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
 
 fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
-    let title = match s.screen {
-        Screen::Home => "Home",
-        Screen::Work => "My work",
-        Screen::Item => "Work item",
-        Screen::Sprint => "Sprint",
-        Screen::Query => "Query",
-        Screen::Accounts => "Accounts",
-        _ => "Pull requests",
-    };
     let account = match s.screen {
         Screen::Work | Screen::Item | Screen::Sprint | Screen::Query => s.selected_index().map(|i| (s.items[i].account.clone(), s.items[i].org.clone())),
         _ => s.open_pr.as_ref().filter(|_| s.screen == Screen::Review).map(|p| (p.account.clone(), p.org.clone())),
@@ -197,17 +188,6 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .child(dot(if warning.is_some() { t.danger } else if s.accounts.is_empty() { t.second } else { t.active_dot }))
         .child(words(who, BODY, t.second).truncate())
         .children(warning.map(|w| words(w, BODY, t.danger).key("pat-warning")));
-    let dark = k.dark;
-    let mark = match s.mode {
-        Mode::Demo => "Demo data",
-        Mode::Live if s.sends() => "Live",
-        Mode::Live => "Live, read-only",
-    };
-    let theme = pill(k, if dark { "Light" } else { "Dark" }, Look::Outline)
-        .help(if dark { "Use the light theme" } else { "Use the dark theme" })
-        .on_press(move |s: &mut App, tx: &mut Tx| s.toggle_theme(dark, tx))
-        .build(k)
-        .key("theme");
     row()
         .key("top")
         .w_full()
@@ -216,12 +196,9 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .gap(12.0)
         .items_center()
         .child(project_switch(s, k, layer))
-        .child(words(title, VIEW_TITLE, t.ink).text_case(rune::text::TextCase::Uppercase).role("heading"))
-        .child(chip(k, mark).key("mode"))
-        .children(new_item)
         .child(row().grow(1.0))
         .child(account)
-        .child(theme)
+        .children(new_item)
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {

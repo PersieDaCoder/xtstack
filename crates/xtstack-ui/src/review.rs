@@ -442,16 +442,20 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .child(words(format!("Reviewing as {}", s.writes_as(&pr.org, &pr.project, true).unwrap_or_else(|| pr.account.clone())), BODY, t.second).key("acting-as").truncate());
     if !s.since.is_empty() {
         let count = s.since.len();
-        foot = foot.child(chip(k, format!("Changed since your review: {count} {}", if count == 1 { "file" } else { "files" })).key("since")).child(pill(k, "Show all files", Look::Outline).on_press(|s: &mut App| s.show_every_file()).build(k).key("show-all"));
+        foot = foot.child(chip(k, format!("Changed since your review: {count} {}", if count == 1 { "file" } else { "files" })).key("since"));
     }
     let next = s.near_pr(true).filter(|_| s.submitted.is_some() && s.submitted == s.open_key());
+    if next.is_none() && window >= 1300.0 {
+        foot = foot.child(words("V read, ] file, T thread, N next, ? keys", BODY, t.second).key("review-hint"));
+    }
+    foot = foot.child(row().grow(1.0));
+    if !s.since.is_empty() {
+        foot = foot.child(pill(k, "Show all files", Look::Outline).on_press(|s: &mut App| s.show_every_file()).build(k).key("show-all"));
+    }
     if let Some(index) = next {
         let title: String = s.prs[index].title.chars().take(36).collect();
         foot = foot.child(pill(k, &format!("Next: {title}"), Look::Outline).help("Open the next pull request of the list (N)").on_press(|s: &mut App, tx: &mut Tx| s.step_pr(true, tx)).build(k).key("next-pr"));
-    } else if window >= 1300.0 {
-        foot = foot.child(words("V read, ] file, T thread, N next, ? keys", BODY, t.second).key("review-hint"));
     }
-    let foot = foot.child(row().grow(1.0));
     let foot = if s.can_write() { foot } else { foot.child(words("This window cannot write.", BODY, t.second)) };
     let foot = foot.child(pill(k, &format!("Submit review  {}", send_key()), Look::Primary).disabled(!s.can_write() || !s.has_review()).on_press(|s: &mut App| s.open_submit()).build(k).key("submit-review"));
     page.child(head).child(rule(k)).child(body).child(foot)
