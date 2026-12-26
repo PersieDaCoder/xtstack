@@ -8,5 +8,6 @@ pub mod html;
 pub mod live;
 pub mod model;
 pub mod store;
+pub mod update;
 pub mod wiql;
 pub mod write;

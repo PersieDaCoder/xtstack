@@ -1,8 +1,8 @@
 use rune::{El, Tx, col, row};
 use rune_kit::{Dialog, Kit};
 
-use crate::app::{App, SCALES};
-use crate::parts::{Look, label, pill, words};
+use crate::app::{App, SCALES, UpdateState};
+use crate::parts::{Look, label, pill, rule, words};
 use crate::theme::{BODY, tone};
 
 const SWITCHES: [&str; 5] = ["New comments on my pull requests", "Failed checks and conflicts", "Merged pull requests", "Reviews that need me", "The author answered my comments"];
@@ -23,6 +23,32 @@ pub fn check_line(k: &Kit, key: String, name: &str, on: bool, act: impl Fn(&mut 
         .child(words(name.to_owned(), BODY, t.ink))
 }
 
+fn update_block(s: &App, k: &Kit) -> El {
+    let t = tone(k.dark);
+    let (message, ink) = match &s.update {
+        UpdateState::Idle => ("Not checked yet.".to_owned(), t.second),
+        UpdateState::Checking => ("Checking for updates...".to_owned(), t.second),
+        UpdateState::Latest { version, .. } => (format!("You have the latest version, {version}."), t.second),
+        UpdateState::Newer { version, .. } => (format!("Version {version} is available. You have {}.", crate::VERSION), t.ink),
+        UpdateState::Failed(error) => (format!("Update check failed: {error}."), t.danger),
+    };
+    let check = if s.update.checking() { "Checking..." } else { "Check for updates" };
+    let head = row()
+        .w_full()
+        .gap(12.0)
+        .items_center()
+        .child(words(format!("XTStack {}", crate::VERSION), BODY, t.ink).key("current-version"))
+        .child(row().grow(1.0))
+        .child(pill(k, check, Look::Outline).disabled(s.update.checking()).on_press(|s: &mut App, _: &mut Tx| s.check_update()).build(k).key("update-check"));
+    let mut status = row().w_full().gap(12.0).items_center().child(words(message, BODY, ink).key("update-status").wrap());
+    if s.update.url().is_some() {
+        status = status.child(row().grow(1.0)).child(
+            pill(k, "Open release", Look::Outline).help("Open the release page in the browser").on_press(|s: &mut App, tx: &mut Tx| s.open_update(tx)).build(k).key("update-open"),
+        );
+    }
+    col().key("settings-updates").w_full().gap(8.0).child(label("Updates", t.second)).child(head).child(status)
+}
+
 pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     if s.settings.is_none() {
         return;
@@ -41,6 +67,6 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     for (i, (name, on)) in SWITCHES.iter().zip(states).enumerate() {
         tell = tell.child(check_line(k, format!("switch-{i}"), name, on, move |s: &mut App, _: &mut Tx| s.flip_switch(i)));
     }
-    let body = col().key("settings-body").w_full().px(20.0).pb(20.0).gap(16.0).child(size).child(tell);
+    let body = col().key("settings-body").w_full().px(20.0).pb(20.0).gap(16.0).child(size).child(tell).child(rule(k)).child(update_block(s, k));
     Dialog::new("settings", "SETTINGS").open(true).width(480.0).fit().body_scrollable(true).child(body).on_close_tx(|s: &mut App, tx: &mut Tx| s.close_settings(tx)).build(k, layer);
 }

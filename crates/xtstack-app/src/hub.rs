@@ -132,6 +132,7 @@ impl Hub {
         }
         s.show(Screen::Home, tx);
         s.load_accounts(tx);
+        s.check_update();
     }
 
     fn install_reads(&self, s: &mut State) {
@@ -189,6 +190,13 @@ impl Hub {
                 Some(Box::new(move |s, _| s.receive_home(load)))
             });
         }));
+        let hub = self.clone();
+        s.update_loader = Some(Arc::new(move || {
+            hub.run("xtstack-update", |hub| {
+                let result = xtstack_core::update::check(hub.desk.transport());
+                Some(Box::new(move |s, _| s.receive_update(result)))
+            });
+        }));
     }
 
     fn install_writes(&self, s: &mut State) {
@@ -229,7 +237,7 @@ mod tests {
     use xtstack_core::home::EventKind;
     use xtstack_core::store::Draft;
     use xtstack_core::write::ItemPatch;
-    use xtstack_ui::app::Mode;
+    use xtstack_ui::app::{Mode, UpdateState};
     use rune::{Env, Runtime, TextEdit};
     use serde_json::json;
 
@@ -267,6 +275,15 @@ mod tests {
             .on(Method::Patch, "_apis/wit/workitems/7", ok(saved))
             .on(Method::Get, "_apis/wit/workitems/7", ok(item()))
             .on(Method::Get, "_apis/git/pullrequests", ok(json!({"value": []})))
+            .on(
+                Method::Get,
+                "api.github.com/repos/PersieDaCoder/xtstack/releases/latest",
+                ok(json!({
+                    "tag_name": "v0.1.0",
+                    "name": "XTStack 0.1.0",
+                    "html_url": "https://github.com/PersieDaCoder/xtstack/releases/tag/v0.1.0"
+                })),
+            )
     }
 
     fn book() -> Book {
@@ -379,6 +396,16 @@ mod tests {
         assert!(room.hub.shelf.snapshot().unwrap().unwrap().snapshot.work_items.is_empty());
         assert!(room.vault.names().is_empty());
         assert!(!room.folder.text().contains("tok-work"));
+    }
+
+    #[test]
+    fn the_app_checks_the_remote_latest_build_on_start() {
+        let room = room();
+        let UpdateState::Latest { version, url } = &room.rt.state.update else {
+            panic!("update state was {:?}", room.rt.state.update);
+        };
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(url, "https://github.com/PersieDaCoder/xtstack/releases/tag/v0.1.0");
     }
 
     #[test]

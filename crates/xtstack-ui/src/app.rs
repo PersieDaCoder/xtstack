@@ -33,6 +33,7 @@ mod shelf;
 mod shots;
 mod talk;
 mod troubles;
+mod updates;
 mod writes;
 
 pub use accounts::{ADD_PLACE, Flow, Goal, Keyring, Sender, Step, WARN_DAYS, Wait, days_left, left_text};
@@ -55,6 +56,7 @@ pub use shelf::Shelved;
 pub use shots::{Shots, is_picture};
 pub use talk::Talk;
 pub use troubles::{Known, OrgTrouble};
+pub use updates::{UpdateLoader, UpdateState};
 pub use writes::{Act, Job, Outbox, Pen, Plan, Snag, Then, Writer};
 
 pub const REVIEW_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -361,6 +363,8 @@ pub struct App {
     pub dash: Dash,
     pub palette: Option<Palette>,
     pub settings: Option<SettingsForm>,
+    pub update: UpdateState,
+    pub update_loader: Option<UpdateLoader>,
     pub shelved: Shelved,
     pub comments: HashMap<String, Talk>,
     pub guests: Vec<PullRequest>,
@@ -487,6 +491,8 @@ impl App {
             dash: Dash::default(),
             palette: None,
             settings: None,
+            update: UpdateState::Idle,
+            update_loader: None,
             shelved: Shelved::default(),
             comments: HashMap::new(),
             guests: Vec::new(),
