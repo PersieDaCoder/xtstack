@@ -37,6 +37,7 @@ use parts::{Look, chevron, combo, dot, label, pill, rule, words};
 use theme::{BODY, tone};
 
 pub const SIZE: (f32, f32) = (1440.0, 900.0);
+pub const VERSION: &str = xtstack_core::update::CURRENT_VERSION;
 
 fn rail(s: &App, k: &rune_kit::Kit) -> El {
     let t = tone(k.dark);
@@ -190,6 +191,13 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .child(dot(if warning.is_some() { t.danger } else if s.accounts.is_empty() { t.second } else { t.active_dot }))
         .child(words(who, BODY, t.second).truncate())
         .children(warning.map(|w| words(w, BODY, t.danger).key("pat-warning")));
+    let update = s.update.available_version().map(|version| {
+        pill(k, &format!("Update {version}"), Look::Outline)
+            .help(format!("XTStack {version} is available. Open the release page to download it"))
+            .on_press(|s: &mut App, tx: &mut Tx| s.open_update(tx))
+            .build(k)
+            .key("update-available")
+    });
     row()
         .key("top")
         .w_full()
@@ -199,6 +207,7 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .items_center()
         .child(project_switch(s, k, layer))
         .child(row().grow(1.0))
+        .children(update)
         .child(account)
         .children(new_item)
 }

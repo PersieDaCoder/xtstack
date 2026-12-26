@@ -34,6 +34,8 @@ Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0. Medians of 5 runs. XTStack
 
 Get the files from the [Releases page](https://github.com/PersieDaCoder/xtstack/releases/latest). `SHA256SUMS` lists the checksums.
 
+XTStack checks GitHub for the latest release when it starts. **Settings > Updates** shows the current version, checks again and opens the release page.
+
 ### Windows 10 and 11 (64-bit)
 
 Run `xtstack-<version>-windows-x86_64-setup.exe`. It needs no administrator rights and adds a Start menu entry, a desktop shortcut and an uninstaller. A portable `.zip` is also available.

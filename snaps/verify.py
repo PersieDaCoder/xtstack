@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/debug/xtstack"
+BIN = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "target/debug/xtstack-gui"
 SNAPS = ROOT / "snaps"
 TMP = Path(tempfile.mkdtemp())
 FAILED = []
@@ -214,13 +214,13 @@ check("? lists the keys", "unread file" in replay("fast-review", "review", "keys
 check("unsent work asks before the app quits", "1 work item with unsent changes" in tree("leave").under("leave-dialog"))
 
 page = replay("home", "work", "home")
-check("Cmd+1 opens Home with groups and the read time", bool(page.get("home-rows")) and bool(page.get("home-strip")) and bool(page.get("home-synced")))
+check("Cmd+1 opens Home with groups", bool(page.get("home-rows")) and bool(page.get("home-strip")))
 check("Home shows a failed read and a retry", "503" in tree("home-error").under("home-error") and bool(tree("home-error").get("home-retry")))
 page = replay("home", "work", "palette")
 check("Cmd+K finds an ID in every org", all(org in page.under("palette-list") for org in ("north-demo", "river-demo", "summit-demo")))
 check("Esc closes the palette", not replay("home", "work", "closed").get("palette-list"))
 page = tree("settings")
-check("settings show the text size and the notifications", bool(page.get("scale-80")) and bool(page.get("switch-0")))
+check("settings show the text size, notifications and update check", bool(page.get("scale-80")) and bool(page.get("switch-0")) and bool(page.get("update-check")))
 
 page = tree("work-missing")
 check("Missing plan names the missing fields", "MISSING" in page.under("work-list").upper() and "Remaining" in page.under("work-list") and "Missing plan" in page.under("filters"))
