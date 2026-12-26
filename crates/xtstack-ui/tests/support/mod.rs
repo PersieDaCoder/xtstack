@@ -17,6 +17,7 @@ impl Page {
     pub fn sized(state: fn() -> App, dark: bool, size: (f32, f32)) -> Page {
         let rt = rune::App::new(xtstack_ui::spec(state)).headless_runtime(size, Env::new(dark, 1.0));
         let mut page = Page { rt };
+        page.rt.update(|s, _| s.dash.settings.scale = Some(100));
         page.settle();
         page
     }

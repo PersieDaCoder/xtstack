@@ -4,7 +4,7 @@ use rune_kit::diff::{Annotation, DiffMode, DiffView};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Dialog, FileNode, Kit, Menu, MenuItem, SegmentedControl, TextArea, Tree, TreeItem, TreeStyle};
 
-use crate::app::{App, COMPOSE_KEY, Compose, DraftComment, FileMark, Pane, RAIL_W, Submit, Target, PrPage, is_open, short_time, thread_name, vote_label};
+use crate::app::{App, COMPOSE_KEY, Compose, DraftComment, FileMark, Pane, Submit, Target, PrPage, is_open, short_time, thread_name, vote_label};
 use crate::panes;
 use crate::pull;
 use crate::send::{mark, snag, who};
@@ -363,7 +363,7 @@ fn compare_bar(s: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
-    let page = col().key("review").w_full().grow(1.0).min_h(0.0).on_layout(|s: &mut App, rect| s.window = rect[2] + RAIL_W);
+    let page = col().key("review").w_full().grow(1.0).min_h(0.0).on_layout(|s: &mut App, rect| s.window = rect[2] + s.rail_w());
     let Some(pr) = &s.open_pr else {
         return page.child(empty(k, "No pull request open", "Open one from the inbox."));
     };
@@ -390,7 +390,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .py(8.0)
         .gap(12.0)
         .items_center()
-        .child(pill(k, if s.from_home { "Home" } else { "Inbox" }, Look::Outline).help("One step back (Esc)").on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx)).build(k).key("back"))
+        .children((!s.from_home).then(|| pill(k, "Inbox", Look::Outline).help("One step back (Esc)").on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx)).build(k).key("back")))
         .child(
             col()
                 .w(0.0).grow(1.0)
@@ -418,7 +418,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     } else if let Some(error) = &s.pr_error {
         col().w_full().grow(1.0).items_center().justify_center().gap(8.0).child(words("The changes did not load", ITEM_TITLE, t.ink)).child(words(error.clone(), BODY, t.danger).wrap()).child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.retry_pr()).build(k).key("pr-retry"))
     } else {
-        let span = window - RAIL_W;
+        let span = window - s.rail_w();
         let rest = span - 1.0 - panes::shown(s, Pane::Files, window, span);
         let inner = panes::split(s, k, Pane::Threads, window, rest, diff(s, k), threads(s, k));
         panes::split(s, k, Pane::Files, window, span, inner, tree(s, k, panes::shown(s, Pane::Files, window, span)))

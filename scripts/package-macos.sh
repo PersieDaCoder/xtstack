@@ -24,7 +24,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/licenses"
 lipo -create "${bins[@]}" -output "$app/Contents/MacOS/xtstack"
 minimum=$(otool -l "${bins[0]}" | awk '$1 == "minos" { print $2; exit }')
 cp packaging/icon/xtstack.icns "$app/Contents/Resources/xtstack.icns"
-cp assets/fonts/OFL-*.txt THIRD-PARTY.md "$app/Contents/Resources/licenses/"
+cp assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt THIRD-PARTY.md "$app/Contents/Resources/licenses/"
 sed -e "s/@VERSION@/$version/g" -e "s/@MINIMUM@/$minimum/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 plutil -lint -s "$app/Contents/Info.plist"
 

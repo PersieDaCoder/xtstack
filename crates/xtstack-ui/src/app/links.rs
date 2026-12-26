@@ -59,7 +59,7 @@ impl App {
 
     fn link_pull(&mut self, org: &str, id: u32) {
         let (Some(at), Some(index)) = (self.known_pr(org, id), self.selected_index()) else {
-            self.notice = Some(format!("Pull request {id} is not loaded. Open it with Go to, then link the item on its Overview."));
+            self.notice = Some(format!("Pull request {id} is not loaded. Open it with {}, then link the item on its Overview.", crate::parts::combo("K")));
             return;
         };
         let (pr, item) = (&self.prs[at], &self.items[index]);

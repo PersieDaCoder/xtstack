@@ -2,6 +2,8 @@
 
 Fonts: Host Grotesk, Martian Mono and Saira, SIL Open Font License 1.1 (see the OFL files).
 
+Icons: Carbon Icons 11.94.0 (https://github.com/carbon-design-system/carbon), Apache License 2.0, Copyright IBM Corp. (see LICENSE-carbon.txt).
+
 Rune (https://github.com/anomalyco/rune), MIT License, Copyright (c) 2026 Anomaly.
 
 | Crate | Version | License | Source |

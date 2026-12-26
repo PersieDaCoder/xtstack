@@ -41,7 +41,7 @@ impl Command {
             Command::CopyLink => "Copy the link",
             Command::Browse => "Open in Azure DevOps",
             Command::Accounts => "Accounts, PATs and projects",
-            Command::Settings => "Settings and write log",
+            Command::Settings => "Settings",
             Command::Theme => "Change the theme",
             Command::Keys => "Show the keys",
         }

@@ -220,7 +220,7 @@ page = replay("home", "work", "palette")
 check("Cmd+K finds an ID in every org", all(org in page.under("palette-list") for org in ("north-demo", "river-demo", "summit-demo")))
 check("Esc closes the palette", not replay("home", "work", "closed").get("palette-list"))
 page = tree("settings")
-check("settings show the commit emails and the write log", bool(page.get("settings-save")) and bool(page.get("write-log")))
+check("settings show the text size and the notifications", bool(page.get("scale-80")) and bool(page.get("switch-0")))
 
 page = tree("work-missing")
 check("Missing plan names the missing fields", "MISSING" in page.under("work-list").upper() and "Remaining" in page.under("work-list") and "Missing plan" in page.under("filters"))

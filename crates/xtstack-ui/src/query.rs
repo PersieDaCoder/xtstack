@@ -2,7 +2,7 @@ use xtstack_core::wiql::{FIELDS, Op, field};
 use rune::{El, ScrollSpec, Tx, col, row};
 use rune_kit::{Kit, Menu, MenuItem, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeSelectCause, TreeStyle};
 
-use crate::app::{App, ClauseRow, Pane, QueryNode, RAIL_W, Screen};
+use crate::app::{App, ClauseRow, Pane, QueryNode, Screen};
 use crate::grid::{self, Col, fit};
 use crate::panes;
 use crate::parts::{self, Look, chevron, dot, machine, note, pill, rule, send_key, words};
@@ -399,7 +399,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     if s.project.is_none() {
         return page.child(grid::choose_project(s, k, "Queries belong to one project."));
     }
-    let span = window - RAIL_W;
+    let span = window - s.rail_w();
     let main = span - 1.0 - panes::shown(s, Pane::Saved, window, span);
     let list = if s.selected.is_some() && !s.queries.rows.is_empty() {
         let pane = panes::shown(s, Pane::Preview, window, main);

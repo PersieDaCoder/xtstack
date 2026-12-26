@@ -16,7 +16,6 @@ pub enum Pane {
 
 const PANES: [Pane; 6] = [Pane::Preview, Pane::Side, Pane::Files, Pane::Threads, Pane::Saved, Pane::Home];
 
-pub const RAIL_W: f32 = 64.0;
 const NARROW: f32 = 1300.0;
 const THREADS_FROM: f32 = 1280.0;
 

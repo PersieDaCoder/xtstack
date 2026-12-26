@@ -5,7 +5,7 @@ use xtstack_core::model::{PullRequest, Vote};
 use rune::{Align, El, Tx, col, row};
 use rune_kit::{Cell, Kit, SegmentedControl, SortDir, Table, TableColumn, TextInput};
 
-use crate::app::{App, PR_SEARCH_KEY, RAIL_W, TABS, Tab, short_time, vote_label};
+use crate::app::{App, PR_SEARCH_KEY, TABS, Tab, short_time, vote_label};
 use crate::grid::{Col, fit};
 use crate::parts::{Look, chip, dot, field, pill, rule, words};
 use crate::theme::{BODY, DATA, table_style, tone};
@@ -143,7 +143,7 @@ pub fn view(s: &App, k: &Kit, window: f32) -> El {
             .on_sort(|s: &mut App, column, dir, _| s.sort_prs(column, dir == SortDir::Descending))
             .style(table_style(k))
             .scroll_bar(true);
-        for col in columns(s, window - RAIL_W - 16.0) {
+        for col in columns(s, window - s.rail_w() - 16.0) {
             table = table.column(col);
         }
         table
