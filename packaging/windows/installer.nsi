@@ -1,5 +1,11 @@
 Unicode true
 !include "MUI2.nsh"
+!include "WinMessages.nsh"
+!include "StrFunc.nsh"
+
+${StrStr}
+${UnStrStr}
+${UnStrRep}
 
 !define NAME "XTStack"
 !define KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\XTStack"
@@ -21,6 +27,42 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function AddToUserPath
+  ReadRegStr $0 HKCU "Environment" "Path"
+  StrCpy $1 "$INSTDIR\cli"
+  StrCpy $3 ";$0;"
+  ${StrStr} $2 "$3" ";$1;"
+  StrCmp $2 "" 0 done
+  StrCmp $0 "" 0 append
+  WriteRegExpandStr HKCU "Environment" "Path" "$1"
+  Goto done
+  append:
+  WriteRegExpandStr HKCU "Environment" "Path" "$0;$1"
+  done:
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
+FunctionEnd
+
+Function un.RemoveFromUserPath
+  ReadRegStr $0 HKCU "Environment" "Path"
+  StrCpy $1 "$INSTDIR\cli"
+  StrCpy $3 ";$0;"
+  ${UnStrStr} $2 "$3" ";$1;"
+  StrCmp $2 "" done
+  ${UnStrRep} $0 "$0" ";$1;" ";"
+  ${UnStrRep} $0 "$0" ";$1" ""
+  ${UnStrRep} $0 "$0" "$1;" ""
+  StrCmp $0 "$1" 0 not_only
+  StrCpy $0 ""
+  not_only:
+  StrCmp $0 "" 0 write
+  DeleteRegValue HKCU "Environment" "Path"
+  Goto done
+  write:
+  WriteRegExpandStr HKCU "Environment" "Path" "$0"
+  done:
+  SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
+FunctionEnd
 
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "${NAME}"
@@ -44,9 +86,11 @@ Section "Install"
   WriteRegStr HKCU "${KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
+  Call AddToUserPath
 SectionEnd
 
 Section "Uninstall"
+  Call un.RemoveFromUserPath
   Delete "$SMPROGRAMS\${NAME}.lnk"
   Delete "$DESKTOP\${NAME}.lnk"
   Delete "$INSTDIR\XTStack.exe"

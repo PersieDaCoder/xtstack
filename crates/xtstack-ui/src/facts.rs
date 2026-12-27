@@ -1,7 +1,7 @@
 use xtstack_core::dates::{Day, millis};
 use xtstack_core::home::{HomeRow, ItemWatch, PrWatch, Target};
 use xtstack_core::model::{CheckState, PrKey, PrStatus, Vote};
-use rune::{Color, El, Key, Mods, TextStyle, Tx, col, row};
+use rune::{Color, El, Key, Mods, ScrollSpec, TextStyle, Tx, col, row};
 use rune_kit::Kit;
 
 use crate::app::{App, PrPage};
@@ -78,12 +78,12 @@ pub fn due(s: &App, k: &Kit, tight: bool) -> El {
         heads = heads.child(col().w(0.0).grow(1.0).min_w(0.0).child(words(count.to_string(), FIGURE_SMALL, if count == 0 { t.second } else { ink })).child(words(name, BODY_SMALL, t.second).truncate()));
     }
     let mut out = card(k).key("home-due").w(0.0).grow(1.0).h_full().px(pad(tight)).py(pad(tight)).gap(10.0).role("group").label("Due dates").child(words("Due dates", HEADING, t.ink).role("heading")).child(heads);
-    let near: Vec<_> = dated.into_iter().filter(|(d, _)| *d <= 7).take(if tight { 2 } else { 4 }).collect();
-    if near.is_empty() {
+    let due: Vec<_> = dated.into_iter().filter(|(d, _)| *d <= 7).collect();
+    if due.is_empty() {
         return out.child(words("No open item is due in the next 7 days.", BODY, t.second).wrap());
     }
-    let mut list = col().w_full();
-    for (days, w) in near {
+    let mut list = col().key("home-due-list").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).role("region").label("Due items");
+    for (days, w) in due {
         let (id, text, item) = (w.item.id, when(days), w.item.reference());
         list = list.child(
             press(row().key(format!("due-{}-{id}", w.item.org)), &t, format!("{id} {} {text}", w.item.title), move |s: &mut App, tx: &mut Tx| s.open_home_item(&item, tx))

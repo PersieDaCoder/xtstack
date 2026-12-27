@@ -40,18 +40,22 @@ pub enum AuthCmd {
     Import,
     /// Set the work and code account for a project
     Route {
+        /// Account that writes work items
         #[arg(long)]
         work: Option<String>,
+        /// Account that writes pull requests
         #[arg(long)]
         code: Option<String>,
     },
     /// Add a project to an existing account, using its stored PAT
     AddProject {
+        /// Project name
         #[arg(long)]
         name: Option<String>,
     },
     /// Remove a project route and access entries
     DropProject {
+        /// Project name
         #[arg(long)]
         name: Option<String>,
     },

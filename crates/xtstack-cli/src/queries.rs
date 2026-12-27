@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::Subcommand;
@@ -17,27 +18,38 @@ pub enum QueryCmd {
     Local,
     /// Run a WIQL query, a saved local query, or a saved Azure DevOps query
     Run {
+        /// WIQL text to run
         #[arg(long)]
         wiql: Option<String>,
+        /// Path to a file that contains the WIQL text
         #[arg(long)]
         file: Option<PathBuf>,
+        /// Name or ID of a saved query (local first, then Azure DevOps)
         #[arg(long)]
         saved: Option<String>,
+        /// ID of a saved Azure DevOps query
         #[arg(long)]
         id: Option<String>,
+        /// Show at most this many results from the start of the query result
         #[arg(long)]
         top: Option<usize>,
     },
     /// Save a query on this computer
     Save {
+        /// Name for the local query
         name: String,
+        /// WIQL text to save
         #[arg(long)]
         wiql: Option<String>,
+        /// Path to a file that contains the WIQL text
         #[arg(long)]
         file: Option<PathBuf>,
     },
     /// Remove a query saved on this computer
-    Remove { name: String },
+    Remove {
+        /// Name of the local query to remove
+        name: String,
+    },
 }
 
 fn local_path(ctx: &Context) -> PathBuf {
@@ -133,12 +145,58 @@ pub fn run(command: QueryCmd, ctx: &Context) -> Result<(), String> {
             if ctx.format.json {
                 ctx.format.data(&set)?;
             } else {
+                let lookup: HashMap<u32, &xtstack_core::model::WorkItem> = set.items.iter().map(|i| (i.id, i)).collect();
+                let parents: HashMap<u32, Option<u32>> = set.rows.iter().copied().collect();
+                let tree = set.rows.iter().any(|(_, parent)| parent.is_some());
+                let depth = |id: u32| {
+                    let (mut at, mut level) = (id, 0usize);
+                    while let Some(Some(parent)) = parents.get(&at) {
+                        if *parent == at || level >= 32 {
+                            break;
+                        }
+                        at = *parent;
+                        level += 1;
+                    }
+                    level
+                };
                 let rows: Vec<Vec<String>> = set
-                    .items
+                    .rows
                     .iter()
-                    .map(|i| vec![i.org.clone(), i.id.to_string(), i.kind.clone(), i.state.clone(), i.assigned_to.clone(), i.title.clone()])
+                    .filter_map(|(id, parent)| {
+                        let item = *lookup.get(id)?;
+                        Some(if tree {
+                            let indent = "  ".repeat(depth(*id));
+                            vec![
+                                item.org.clone(),
+                                item.id.to_string(),
+                                parent.map(|p| p.to_string()).unwrap_or_default(),
+                                item.kind.clone(),
+                                item.state.clone(),
+                                item.assigned_to.clone(),
+                                format!("{indent}{}", item.title),
+                            ]
+                        } else {
+                            vec![
+                                item.org.clone(),
+                                item.id.to_string(),
+                                item.kind.clone(),
+                                item.state.clone(),
+                                item.assigned_to.clone(),
+                                item.title.clone(),
+                            ]
+                        })
+                    })
                     .collect();
-                ctx.format.line_always(&text_columns(&rows, &["ORG", "ID", "TYPE", "STATE", "ASSIGNEE", "TITLE"]));
+                let headers: &[&str] = if tree {
+                    &["ORG", "ID", "PARENT", "TYPE", "STATE", "ASSIGNEE", "TITLE"]
+                } else {
+                    &["ORG", "ID", "TYPE", "STATE", "ASSIGNEE", "TITLE"]
+                };
+                if rows.is_empty() {
+                    ctx.format.line("No items match the query.");
+                } else {
+                    ctx.format.line_always(&text_columns(&rows, headers));
+                }
                 for note in &set.notes {
                     ctx.format.line(note);
                 }

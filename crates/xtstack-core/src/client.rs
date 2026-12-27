@@ -638,7 +638,9 @@ impl<'a> Client<'a> {
             self.forget();
         }
         let (kind, mut hint) = match status {
+            401 if scope.is_empty() => (ErrorKind::Unauthorized, "HTTP 401: the PAT is wrong or expired, or lacks the scope this command needs".to_string()),
             401 => (ErrorKind::Unauthorized, format!("HTTP 401: the PAT is wrong or expired, or lacks scope {scope}")),
+            403 if scope.is_empty() => (ErrorKind::Forbidden, "HTTP 403: no permission; check access rights and your PAT scope".to_string()),
             403 => (ErrorKind::Forbidden, format!("HTTP 403: no permission; check access rights and scope {scope}")),
             404 => (ErrorKind::NotFound, "HTTP 404: missing, or hidden from this account".to_string()),
             429 => (

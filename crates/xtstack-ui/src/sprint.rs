@@ -1,7 +1,7 @@
 use rune::{El, PayloadHoverPhase, ScrollSpec, Tx, col, row};
 use rune_kit::{Kit, SegmentedControl};
 
-use crate::app::{App, Pane, Screen, missing_plan};
+use crate::app::{App, Pane, Screen, is_done, missing_plan};
 use crate::grid::{self, Col, fit};
 use crate::panes;
 use crate::parts::{Look, Picker, dot, label, note, picker, pill, rule, state_color, words};
@@ -61,8 +61,9 @@ fn totals(s: &App, k: &Kit) -> El {
     let total = &s.board.totals;
     let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     let on = s.board.missing;
-    bar.child(words(count(total.items, "item", "items"), BODY, t.second).key("sprint-count"))
-        .child(words(format!("{} h remaining", (total.remaining * 100.0).round() / 100.0), BODY, t.second).key("sprint-hours"))
+    let (shown, one, many) = if s.board.taskboard { (s.board.cards.len(), "card", "cards") } else { (total.items, "item", "items") };
+    bar.child(words(count(shown, one, many), BODY, t.second).key("sprint-count"))
+        .child(words(format!("{} h remaining on open items", (total.remaining * 100.0).round() / 100.0), BODY, t.second).key("sprint-hours"))
         .child(
             row()
                 .key("sprint-missing")
@@ -130,7 +131,11 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
     let on = s.selected.as_ref() == Some(&key);
     let edited = s.is_edited(&key);
     let person = if item.assigned_to.is_empty() { "Nobody".to_owned() } else { item.assigned_to.clone() };
-    let hours = item.remaining_work.map_or_else(|| if missing_plan(item) { "No hours".to_owned() } else { String::new() }, |h| format!("{h} h"));
+    let hours = if is_done(&item.state) {
+        String::new()
+    } else {
+        item.remaining_work.map_or_else(|| if missing_plan(item) { "No hours".to_owned() } else { String::new() }, |h| format!("{h} h"))
+    };
     let mut out = col()
         .key(format!("card-{key}"))
         .w_full()

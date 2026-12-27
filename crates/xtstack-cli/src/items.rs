@@ -30,79 +30,110 @@ pub enum ItemCmd {
         /// Search in title and description
         #[arg(long)]
         search: Option<String>,
+        /// Only items assigned to you (the default)
+        #[arg(long, conflicts_with = "all")]
+        mine: bool,
         /// All assigned items (default lists items assigned to me)
         #[arg(long)]
         all: bool,
         /// Exclude closed and removed items (default for my work)
         #[arg(long)]
         open: bool,
+        /// Only items in this state
         #[arg(long)]
         state: Option<String>,
+        /// Only items of this work item type
         #[arg(long = "type")]
         kind: Option<String>,
+        /// Only items assigned to this person
         #[arg(long)]
         assignee: Option<String>,
+        /// Only items in this iteration (short name or full path)
         #[arg(long)]
         iteration: Option<String>,
+        /// Only items with these tags
         #[arg(long)]
         tags: Option<String>,
+        /// Show at most this many items
         #[arg(long)]
         top: Option<usize>,
     },
-    /// Search work items by words
+    /// Search work items by words or ID
     Search {
+        /// Words from the title or description, or a work item ID
         words: String,
+        /// Show at most this many items
         #[arg(long)]
         top: Option<usize>,
     },
     /// Create a work item
     Create {
+        /// Work item type, for example Task or Bug
         #[arg(long = "type")]
         kind: String,
+        /// Work item title
         #[arg(long)]
         title: String,
+        /// Description text or HTML
         #[arg(long)]
         description: Option<String>,
+        /// Read the description from a file
         #[arg(long)]
         description_file: Option<PathBuf>,
+        /// Parent work item ID
         #[arg(long)]
         parent: Option<u32>,
+        /// Assignee email address or name
         #[arg(long)]
         assignee: Option<String>,
+        /// Acceptance criteria text or HTML
         #[arg(long)]
         acceptance: Option<String>,
+        /// Original estimate in hours
         #[arg(long)]
         estimate: Option<String>,
+        /// Extra field as FIELD=VALUE (repeatable)
         #[arg(long, value_name = "FIELD=VALUE")]
         field: Vec<String>,
+        /// Hyperlink URL to add (repeatable)
         #[arg(long)]
         hyperlink: Vec<String>,
     },
     /// Update fields and links of a work item
     Update {
         id: String,
+        /// New title
         #[arg(long)]
         title: Option<String>,
+        /// New state
         #[arg(long)]
         state: Option<String>,
+        /// New assignee email address or name
         #[arg(long)]
         assignee: Option<String>,
+        /// Field to change as FIELD=VALUE (repeatable)
         #[arg(long, value_name = "FIELD=VALUE")]
         field: Vec<String>,
+        /// Parent work item ID to set
         #[arg(long)]
         parent: Option<u32>,
+        /// Remove the parent link
         #[arg(long)]
         no_parent: bool,
+        /// Hyperlink URL to add (repeatable)
         #[arg(long)]
         hyperlink: Vec<String>,
+        /// Work item link as REL:ID (repeatable)
         #[arg(long, value_name = "REL:ID")]
         link: Vec<String>,
     },
     /// Add a comment to a work item
     Comment {
         id: String,
+        /// Comment text
         #[arg(long)]
         text: Option<String>,
+        /// Read the comment text from a file
         #[arg(long)]
         text_file: Option<PathBuf>,
         /// Treat the text as raw HTML
@@ -112,16 +143,20 @@ pub enum ItemCmd {
     /// Edit a comment written by the writing account
     EditComment {
         id: String,
+        /// Comment ID to edit
         #[arg(long)]
         comment: u32,
+        /// New comment text
         #[arg(long)]
         text: Option<String>,
+        /// Read the new comment text from a file
         #[arg(long)]
         text_file: Option<PathBuf>,
     },
     /// Delete a comment written by the writing account
     DeleteComment {
         id: String,
+        /// Comment ID to delete
         #[arg(long)]
         comment: u32,
     },
@@ -137,14 +172,17 @@ pub enum ItemCmd {
     /// Attach files to a work item
     Attach {
         id: String,
+        /// File to attach (repeatable)
         #[arg(long, required = true)]
         file: Vec<PathBuf>,
     },
     /// Download an attachment
     Download {
         id: String,
+        /// Attachment file name (defaults when there is only one)
         #[arg(long)]
         name: Option<String>,
+        /// Output file path
         #[arg(long)]
         out: Option<PathBuf>,
     },
@@ -155,7 +193,7 @@ pub enum ItemCmd {
 pub fn run(command: ItemCmd, ctx: &Context) -> Result<(), String> {
     match command {
         ItemCmd::Show { id } => show(&id, ctx),
-        ItemCmd::List { query, search, all, open, state, kind, assignee, iteration, tags, top } => {
+        ItemCmd::List { query, search, all, mine: _, open, state, kind, assignee, iteration, tags, top } => {
             list(query, search, all, open, state, kind, assignee, iteration, tags, top, ctx)
         }
         ItemCmd::Search { words, top } => search(words, top, ctx),
@@ -313,7 +351,7 @@ fn query_for(
         clauses.push(format!("[System.WorkItemType] = {}", quote(kind)));
     }
     if let Some(iteration) = iteration.as_deref().filter(|i| !i.is_empty()) {
-        clauses.push(format!("[System.IterationPath] CONTAINS {}", quote(iteration)));
+        clauses.push(format!("[System.IterationPath] = {}", quote(iteration)));
     }
     if let Some(tags) = tags.as_deref().filter(|t| !t.is_empty()) {
         clauses.push(format!("[System.Tags] CONTAINS {}", quote(tags)));
@@ -341,6 +379,42 @@ fn print_items(set: &xtstack_core::model::ItemSet, ctx: &Context) {
     }
 }
 
+fn validate_filters(ctx: &Context, place: &Project, state: &Option<String>, kind: &Option<String>) -> Result<(), String> {
+    let state = state.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let kind = kind.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    if state.is_none() && kind.is_none() {
+        return Ok(());
+    }
+    let kinds = match ctx.read(&Read::Kinds(place.clone())) {
+        Ok(Data::Kinds(kinds)) => kinds,
+        _ => return Ok(()),
+    };
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    if let Some(kind) = kind
+        && !kinds.iter().any(|k| k.name.eq_ignore_ascii_case(kind))
+    {
+        let mut names: Vec<String> = kinds.iter().map(|k| k.name.clone()).collect();
+        names.sort_by_key(|n| n.to_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        return Err(format!("work item type {kind:?} is not valid for {}/{}; valid types: {}", place.org, place.project, names.join(", ")));
+    }
+    if let Some(state) = state {
+        let mut valid: Vec<String> = Vec::new();
+        for name in kinds.iter().flat_map(|k| k.states.iter().map(|(s, _)| s.clone())) {
+            if !valid.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
+                valid.push(name);
+            }
+        }
+        if !valid.iter().any(|v| v.eq_ignore_ascii_case(state)) {
+            valid.sort_by_key(|n| n.to_lowercase());
+            return Err(format!("state {state:?} is not valid for {}/{}; valid states: {}", place.org, place.project, valid.join(", ")));
+        }
+    }
+    Ok(())
+}
+
 fn list(
     query: Option<String>,
     search_words: Option<String>,
@@ -359,6 +433,13 @@ fn list(
     let mut set = if let Some(words) = search_words {
         search_items_with(ctx.transport(), found, &place, &words)?
     } else {
+        if query.is_none() {
+            validate_filters(ctx, &place, &state, &kind)?;
+        }
+        let iteration = iteration.map(|value| {
+            let value = value.trim().to_string();
+            if !value.is_empty() && !value.contains('\\') { format!("{}\\{}", place.project, value) } else { value }
+        });
         let wiql = query.unwrap_or_else(|| query_for(all, open, &state, &kind, &assignee, &iteration, &tags));
         run_query_with(ctx.transport(), found, &place, ctx.options.team.as_deref(), &wiql)?
     };

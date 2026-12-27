@@ -1,7 +1,8 @@
+use xtstack_core::live::parse_link;
 use rune::{El, ScrollSpec, Tx, col, row};
 use rune_kit::{Dialog, Kit, TextInput};
 
-use crate::app::{App, PALETTE_KEY};
+use crate::app::{App, Hit, PALETTE_KEY};
 use crate::parts::{dot, field, note, words};
 use crate::theme::{BODY, BODY_LONG, ROW_H, tone};
 
@@ -20,7 +21,11 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .build(k)
         .key(PALETTE_KEY);
     let mut list = col().key("palette-list").w_full().px(1.0).max_h(420.0).scroll(ScrollSpec { stick_bottom: false }).role("listbox").label("Results");
-    for (i, (_, name, about)) in s.palette_hits().into_iter().enumerate() {
+    let hits = s.palette_hits();
+    let typed = palette.text.text.trim();
+    let local = hits.iter().any(|(hit, ..)| matches!(hit, Hit::Item(_) | Hit::Pr(_) | Hit::FoundItem(_) | Hit::FoundPr(_)));
+    let no_local = parse_link(typed).is_some() && !local && !palette.waiting && palette.answered.as_deref() != Some(typed);
+    for (i, (_, name, about)) in hits.into_iter().enumerate() {
         let on = i == palette.at;
         let mut line = row()
             .key(format!("hit-{i}"))
@@ -42,6 +47,9 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         list = list.child(line);
     }
     let mut body = col().key("palette-body").w_full().pb(12.0).gap(8.0).child(col().w_full().px(20.0).child(field(k, palette.text.focused, input))).child(list);
+    if no_local {
+        body = body.child(col().key("palette-local-none").w_full().px(20.0).child(note(k, "No local match. Press Enter to look for it in Azure DevOps.")));
+    }
     if palette.waiting {
         body = body.child(row().key("palette-wait").px(20.0).gap(8.0).items_center().child(dot(t.marker)).child(note(k, "Reading Azure DevOps.")));
     }

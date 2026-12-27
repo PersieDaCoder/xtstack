@@ -6,6 +6,7 @@ use xtstack_core::api::{ApiRequest, api_with};
 use xtstack_core::client::{Method, Payload, segment};
 
 use crate::context::{Context, normalise_org};
+use crate::output::text_columns;
 
 #[derive(Args, Debug)]
 pub struct ApiCmd {
@@ -38,31 +39,40 @@ pub enum ProjectCmd {
     Show { name: Option<String> },
     /// Create a project
     Create {
+        /// Project name
         #[arg(long)]
         name: String,
+        /// Project description
         #[arg(long, default_value = "")]
         description: String,
+        /// Project visibility: private or public
         #[arg(long, default_value = "private")]
         visibility: String,
         /// Process template ID (GUID) from `xtstack api GET /_apis/process/processes`
         #[arg(long)]
         process_id: Option<String>,
+        /// Source control type: git or tfvc
         #[arg(long, default_value = "git")]
         source_control: String,
     },
     /// Update a project
     Update {
+        /// New project name
         #[arg(long)]
         name: Option<String>,
+        /// New project description
         #[arg(long)]
         description: Option<String>,
+        /// JSON request body
         #[arg(long)]
         body: Option<String>,
+        /// Read the JSON request body from a file
         #[arg(long)]
         body_file: Option<PathBuf>,
     },
     /// Delete a project
     Delete {
+        /// Project name
         #[arg(long)]
         name: Option<String>,
         /// Must match the project name
@@ -73,16 +83,33 @@ pub enum ProjectCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum TeamCmd {
+    /// List teams
     List,
+    /// Show a team
     Show { team: String },
-    Create { name: String, #[arg(long)] description: Option<String> },
-    Delete { team: String, #[arg(long)] confirm: Option<String> },
+    /// Create a team
+    Create {
+        name: String,
+        /// Team description
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Delete a team
+    Delete {
+        team: String,
+        /// Must match the team name
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// List the members of a team
     Members { team: String },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum UserCmd {
+    /// List users in the organization
     List,
+    /// Show one user
     Show { id: String },
 }
 
@@ -92,13 +119,16 @@ pub enum PermissionCmd {
     Namespaces,
     /// List access control entries for a namespace and security token
     List {
+        /// Security namespace ID
         #[arg(long)]
         namespace_id: String,
+        /// Security token
         #[arg(long)]
         token: String,
     },
     /// List access control entries across all namespaces for a token
     Token {
+        /// Security token
         #[arg(long)]
         token: String,
     },
@@ -106,24 +136,40 @@ pub enum PermissionCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum RepoCmd {
+    /// List repositories
     List,
+    /// Show a repository
     Show { repo: String },
-    Branches { repo: String, #[arg(long, default_value = "")] wanted: String },
+    /// List branches of a repository
+    Branches {
+        repo: String,
+        /// Only branches whose name contains this text
+        #[arg(long, default_value = "")]
+        wanted: String,
+    },
+    /// List branch policies of a repository
     Policies { repo: String },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum PipelineCmd {
+    /// List build pipelines
     List,
+    /// Show a build pipeline
     Show { id: u32 },
+    /// List builds
     Builds {
+        /// Only builds of this pipeline ID
         #[arg(long)]
         definition: Option<u32>,
+        /// Show at most this many builds
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
+    /// Queue a build
     Run {
         id: u32,
+        /// Branch to build
         #[arg(long)]
         branch: String,
     },
@@ -131,8 +177,11 @@ pub enum PipelineCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum ReleaseCmd {
+    /// List release definitions
     Definitions,
+    /// List recent deployments
     Deployments {
+        /// Show at most this many deployments
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
@@ -140,8 +189,11 @@ pub enum ReleaseCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum TestCmd {
+    /// List test plans
     Plans,
+    /// List test runs
     Runs {
+        /// Show at most this many test runs
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
@@ -149,16 +201,28 @@ pub enum TestCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum WikiCmd {
+    /// List wikis
     List,
+    /// Show a wiki page
     Page { wiki: String, path: String },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum HookCmd {
+    /// List service hooks
     List,
+    /// Show a service hook
     Show { id: String },
-    Delete { id: String, #[arg(long)] confirm: Option<String> },
+    /// Delete a service hook
+    Delete {
+        id: String,
+        /// Must match the service hook ID
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Create a service hook
     Create {
+        /// JSON request body file
         #[arg(long)]
         body_file: PathBuf,
     },
@@ -166,15 +230,21 @@ pub enum HookCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum SearchCmd {
+    /// Search work items
     Work {
+        /// Search words
         #[arg(long)]
         words: String,
+        /// Show at most this many results
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
+    /// Search code
     Code {
+        /// Search words
         #[arg(long)]
         words: String,
+        /// Show at most this many results
         #[arg(long, default_value_t = 20)]
         top: usize,
     },
@@ -190,6 +260,74 @@ fn emit_value(ctx: &Context, value: &Value) -> Result<(), String> {
         ctx.format.value(value);
     } else if !ctx.format.quiet {
         println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()));
+    }
+    Ok(())
+}
+
+fn plain_cell(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Array(items) => items.iter().map(plain_cell).collect::<Vec<_>>().join(", "),
+        Value::Object(map) => ["displayName", "name", "uniqueName", "id"].iter().find_map(|key| map.get(*key).map(plain_cell)).unwrap_or_default(),
+        Value::Null => String::new(),
+    }
+}
+
+fn at(value: &Value, path: &[&str]) -> String {
+    let mut cur = value;
+    for key in path {
+        let Some(next) = cur.get(*key) else { return String::new() };
+        cur = next;
+    }
+    plain_cell(cur)
+}
+
+fn at_any(value: &Value, paths: &[&[&str]]) -> String {
+    paths.iter().map(|path| at(value, path)).find(|text| !text.is_empty()).unwrap_or_default()
+}
+
+fn flag(value: &Value, path: &[&str]) -> String {
+    let mut cur = value;
+    for key in path {
+        let Some(next) = cur.get(*key) else { return String::new() };
+        cur = next;
+    }
+    match cur {
+        Value::Bool(flag) => if *flag { "yes" } else { "no" }.into(),
+        other => plain_cell(other),
+    }
+}
+
+fn rows_of(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).or_else(|| value.get("value").and_then(Value::as_array).map(Vec::as_slice)).unwrap_or(&[])
+}
+
+fn emit_list(ctx: &Context, value: &Value, headers: &[&str], empty: &str, cells: impl Fn(&Value) -> Vec<String>) -> Result<(), String> {
+    if ctx.format.json {
+        ctx.format.value(value);
+        return Ok(());
+    }
+    let rows: Vec<Vec<String>> = rows_of(value).iter().map(cells).collect();
+    if rows.is_empty() {
+        ctx.format.line(empty);
+    } else {
+        ctx.format.line_always(&text_columns(&rows, headers));
+    }
+    Ok(())
+}
+
+fn emit_fields(ctx: &Context, value: &Value, fields: &[(&str, &[&str])]) -> Result<(), String> {
+    if ctx.format.json {
+        ctx.format.value(value);
+        return Ok(());
+    }
+    for (label, path) in fields {
+        let text = at(value, path);
+        if !text.is_empty() {
+            ctx.format.line(&format!("{label}: {text}"));
+        }
     }
     Ok(())
 }
@@ -359,10 +497,23 @@ pub fn run_api(command: ApiCmd, ctx: &Context) -> Result<(), String> {
 pub fn run_project(command: ProjectCmd, ctx: &Context) -> Result<(), String> {
     let org = normalise_org(&ctx.org()?)?;
     match command {
-        ProjectCmd::List => emit_value(ctx, &call(ctx, Method::Get, "/_apis/projects?$top=1000", None)?),
+        ProjectCmd::List => {
+            let value = call(ctx, Method::Get, "/_apis/projects?$top=1000", None)?;
+            emit_list(ctx, &value, &["NAME", "STATE", "VISIBILITY", "ID"], "No projects found.", |v| {
+                vec![at(v, &["name"]), at(v, &["state"]), at(v, &["visibility"]), at(v, &["id"])]
+            })
+        }
         ProjectCmd::Show { name } => {
             let name = name.or_else(|| ctx.options.project.clone()).ok_or("--project is required")?;
-            emit_value(ctx, &call(ctx, Method::Get, &format!("/_apis/projects/{}?includeCapabilities=true", segment(&name)), None)?)
+            let value = call(ctx, Method::Get, &format!("/_apis/projects/{}?includeCapabilities=true", segment(&name)), None)?;
+            emit_fields(ctx, &value, &[
+                ("Name", &["name"]),
+                ("ID", &["id"]),
+                ("State", &["state"]),
+                ("Visibility", &["visibility"]),
+                ("Description", &["description"]),
+                ("Process", &["capabilities", "processTemplate", "templateTypeId"]),
+            ])
         }
         ProjectCmd::Create { name, description, visibility, process_id, source_control } => {
             let vc = if source_control.eq_ignore_ascii_case("tfvc") {
@@ -415,8 +566,21 @@ pub fn run_project(command: ProjectCmd, ctx: &Context) -> Result<(), String> {
 
 pub fn run_team(command: TeamCmd, ctx: &Context) -> Result<(), String> {
     match command {
-        TeamCmd::List => emit_value(ctx, &call(ctx, Method::Get, "/_apis/projects/{project}/teams", None)?),
-        TeamCmd::Show { team } => emit_value(ctx, &call(ctx, Method::Get, &format!("/_apis/projects/{{project}}/teams/{}", segment(&team)), None)?),
+        TeamCmd::List => {
+            let value = call(ctx, Method::Get, "/_apis/projects/{project}/teams", None)?;
+            emit_list(ctx, &value, &["NAME", "ID", "DESCRIPTION"], "No teams found.", |v| {
+                vec![at(v, &["name"]), at(v, &["id"]), at(v, &["description"])]
+            })
+        }
+        TeamCmd::Show { team } => {
+            let value = call(ctx, Method::Get, &format!("/_apis/projects/{{project}}/teams/{}", segment(&team)), None)?;
+            emit_fields(ctx, &value, &[
+                ("Name", &["name"]),
+                ("ID", &["id"]),
+                ("Description", &["description"]),
+                ("Project", &["projectName"]),
+            ])
+        }
         TeamCmd::Create { name, description } => {
             let body = json!({"name": name, "description": description.unwrap_or_default()});
             if let Some(result) = call_write(ctx, Method::Post, "/_apis/projects/{project}/teams", Some(body), "Create team")? {
@@ -433,7 +597,16 @@ pub fn run_team(command: TeamCmd, ctx: &Context) -> Result<(), String> {
             }
             Ok(())
         }
-        TeamCmd::Members { team } => emit_value(ctx, &call(ctx, Method::Get, &format!("/_apis/projects/{{project}}/teams/{}/members", segment(&team)), None)?),
+        TeamCmd::Members { team } => {
+            let value = call(ctx, Method::Get, &format!("/_apis/projects/{{project}}/teams/{}/members", segment(&team)), None)?;
+            emit_list(ctx, &value, &["NAME", "UNIQUE", "ID"], "No team members found.", |v| {
+                vec![
+                    at_any(v, &[&["identity", "displayName"], &["displayName"]]),
+                    at_any(v, &[&["identity", "uniqueName"], &["uniqueName"]]),
+                    at_any(v, &[&["identity", "id"], &["id"]]),
+                ]
+            })
+        }
     }
 }
 
@@ -441,14 +614,38 @@ pub fn run_user(command: UserCmd, ctx: &Context) -> Result<(), String> {
     let org = normalise_org(&ctx.org()?)?;
     let base = format!("https://vssps.dev.azure.com/{}/_apis/graph", segment(&org));
     match command {
-        UserCmd::List => emit_value(ctx, &call(ctx, Method::Get, &format!("{base}/users?api-version=7.1-preview.1"), None)?),
-        UserCmd::Show { id } => emit_value(ctx, &call(ctx, Method::Get, &format!("{base}/users/{}?api-version=7.1-preview.1", segment(&id)), None)?),
+        UserCmd::List => {
+            let value = call(ctx, Method::Get, &format!("{base}/users?api-version=7.1-preview.1"), None)?;
+            emit_list(ctx, &value, &["DISPLAY NAME", "PRINCIPAL NAME", "EMAIL", "ID"], "No users found.", |v| {
+                vec![
+                    at(v, &["displayName"]),
+                    at(v, &["principalName"]),
+                    at(v, &["mailAddress"]),
+                    at_any(v, &[&["id"], &["originId"]]),
+                ]
+            })
+        }
+        UserCmd::Show { id } => {
+            let value = call(ctx, Method::Get, &format!("{base}/users/{}?api-version=7.1-preview.1", segment(&id)), None)?;
+            emit_fields(ctx, &value, &[
+                ("Display name", &["displayName"]),
+                ("Principal name", &["principalName"]),
+                ("Email", &["mailAddress"]),
+                ("ID", &["id"]),
+                ("Origin ID", &["originId"]),
+            ])
+        }
     }
 }
 
 pub fn run_permission(command: PermissionCmd, ctx: &Context) -> Result<(), String> {
     match command {
-        PermissionCmd::Namespaces => emit_value(ctx, &call(ctx, Method::Get, "/_apis/securitynamespaces", None)?),
+        PermissionCmd::Namespaces => {
+            let value = call(ctx, Method::Get, "/_apis/securitynamespaces", None)?;
+            emit_list(ctx, &value, &["ID", "NAME", "DISPLAY NAME"], "No security namespaces found.", |v| {
+                vec![at_any(v, &[&["namespaceId"], &["id"]]), at(v, &["name"]), at(v, &["displayName"])]
+            })
+        }
         PermissionCmd::List { namespace_id, token } => emit_value(ctx, &call(ctx, Method::Get, &format!("/_apis/accesscontrolentries/{}?token={}", segment(&namespace_id), segment(&token)), None)?),
         PermissionCmd::Token { token } => emit_value(ctx, &call(ctx, Method::Get, &format!("/_apis/accesscontrollists?token={}", segment(&token)), None)?),
     }
@@ -456,8 +653,25 @@ pub fn run_permission(command: PermissionCmd, ctx: &Context) -> Result<(), Strin
 
 pub fn run_repo(command: RepoCmd, ctx: &Context) -> Result<(), String> {
     match command {
-        RepoCmd::List => emit_value(ctx, &call(ctx, Method::Get, "/{project}/_apis/git/repositories", None)?),
-        RepoCmd::Show { repo } => emit_value(ctx, &call(ctx, Method::Get, &format!("/{{project}}/_apis/git/repositories/{}", segment(&repo)), None)?),
+        RepoCmd::List => {
+            let value = call(ctx, Method::Get, "/{project}/_apis/git/repositories", None)?;
+            emit_list(ctx, &value, &["NAME", "DEFAULT BRANCH", "ID"], "No repositories found.", |v| {
+                vec![
+                    at(v, &["name"]),
+                    at(v, &["defaultBranch"]).trim_start_matches("refs/heads/").to_owned(),
+                    at(v, &["id"]),
+                ]
+            })
+        }
+        RepoCmd::Show { repo } => {
+            let value = call(ctx, Method::Get, &format!("/{{project}}/_apis/git/repositories/{}", segment(&repo)), None)?;
+            emit_fields(ctx, &value, &[
+                ("Name", &["name"]),
+                ("ID", &["id"]),
+                ("Default branch", &["defaultBranch"]),
+                ("Web URL", &["webUrl"]),
+            ])
+        }
         RepoCmd::Branches { repo, wanted } => {
             let place = xtstack_core::model::Project { org: ctx.org()?, project: project_of(ctx)?, account: ctx.place(true)?.account };
             let found = ctx.found()?;
@@ -471,17 +685,49 @@ pub fn run_repo(command: RepoCmd, ctx: &Context) -> Result<(), String> {
             }
             Ok(())
         }
-        RepoCmd::Policies { repo } => emit_value(ctx, &call(ctx, Method::Get, &format!("/{{project}}/_apis/git/repositories/{}/policyConfigurations", segment(&repo)), None)?),
+        RepoCmd::Policies { repo } => {
+            let value = call(ctx, Method::Get, &format!("/{{project}}/_apis/git/repositories/{}/policyConfigurations", segment(&repo)), None)?;
+            emit_list(ctx, &value, &["ID", "TYPE", "ENABLED", "BLOCKING"], "No policies found.", |v| {
+                vec![
+                    at(v, &["id"]),
+                    at_any(v, &[&["type", "displayName"], &["type", "id"]]),
+                    flag(v, &["isEnabled"]),
+                    flag(v, &["isBlocking"]),
+                ]
+            })
+        }
     }
 }
 
 pub fn run_pipeline(command: PipelineCmd, ctx: &Context) -> Result<(), String> {
     match command {
-        PipelineCmd::List => emit_value(ctx, &call(ctx, Method::Get, "/{project}/_apis/build/definitions", None)?),
-        PipelineCmd::Show { id } => emit_value(ctx, &call(ctx, Method::Get, &format!("/{{project}}/_apis/build/definitions/{id}"), None)?),
+        PipelineCmd::List => {
+            let value = call(ctx, Method::Get, "/{project}/_apis/build/definitions", None)?;
+            emit_list(ctx, &value, &["ID", "NAME", "PATH"], "No pipelines found.", |v| {
+                vec![at(v, &["id"]), at(v, &["name"]), at(v, &["path"])]
+            })
+        }
+        PipelineCmd::Show { id } => {
+            let value = call(ctx, Method::Get, &format!("/{{project}}/_apis/build/definitions/{id}"), None)?;
+            emit_fields(ctx, &value, &[
+                ("Name", &["name"]),
+                ("ID", &["id"]),
+                ("Path", &["path"]),
+                ("Repository", &["repository", "name"]),
+            ])
+        }
         PipelineCmd::Builds { definition, top } => {
             let filter = definition.map(|id| format!("&definitions={id}")).unwrap_or_default();
-            emit_value(ctx, &call(ctx, Method::Get, &format!("/{{project}}/_apis/build/builds?$top={top}{filter}"), None)?)
+            let value = call(ctx, Method::Get, &format!("/{{project}}/_apis/build/builds?$top={top}{filter}"), None)?;
+            emit_list(ctx, &value, &["ID", "NUMBER", "STATUS", "RESULT", "PIPELINE"], "No builds found.", |v| {
+                vec![
+                    at(v, &["id"]),
+                    at(v, &["buildNumber"]),
+                    at(v, &["status"]),
+                    at(v, &["result"]),
+                    at(v, &["definition", "name"]),
+                ]
+            })
         }
         PipelineCmd::Run { id, branch } => {
             let branch = if branch.starts_with("refs/") { branch } else { format!("refs/heads/{branch}") };
@@ -496,21 +742,57 @@ pub fn run_pipeline(command: PipelineCmd, ctx: &Context) -> Result<(), String> {
 
 pub fn run_release(command: ReleaseCmd, ctx: &Context) -> Result<(), String> {
     match command {
-        ReleaseCmd::Definitions => emit_value(ctx, &call(ctx, Method::Get, "/{project}/_apis/release/definitions", None)?),
-        ReleaseCmd::Deployments { top } => emit_value(ctx, &call(ctx, Method::Get, &format!("/{{project}}/_apis/release/deployments?$top={top}"), None)?),
+        ReleaseCmd::Definitions => {
+            let value = call(ctx, Method::Get, "/{project}/_apis/release/definitions", None)?;
+            emit_list(ctx, &value, &["ID", "NAME", "PATH"], "No release definitions found.", |v| {
+                vec![at(v, &["id"]), at(v, &["name"]), at(v, &["path"])]
+            })
+        }
+        ReleaseCmd::Deployments { top } => {
+            let value = call(ctx, Method::Get, &format!("/{{project}}/_apis/release/deployments?$top={top}"), None)?;
+            emit_list(ctx, &value, &["ID", "RELEASE", "ENVIRONMENT", "STATUS"], "No deployments found.", |v| {
+                vec![
+                    at(v, &["id"]),
+                    at(v, &["release", "name"]),
+                    at(v, &["environment", "name"]),
+                    at_any(v, &[&["deploymentStatus"], &["status"]]),
+                ]
+            })
+        }
     }
 }
 
 pub fn run_test(command: TestCmd, ctx: &Context) -> Result<(), String> {
     match command {
-        TestCmd::Plans => emit_value(ctx, &call(ctx, Method::Get, "/{project}/_apis/test/plans", None)?),
-        TestCmd::Runs { top } => emit_value(ctx, &call(ctx, Method::Get, &format!("/{{project}}/_apis/test/runs?$top={top}"), None)?),
+        TestCmd::Plans => {
+            let value = call(ctx, Method::Get, "/{project}/_apis/test/plans", None)?;
+            emit_list(ctx, &value, &["ID", "NAME", "STATE", "AREA"], "No test plans found.", |v| {
+                vec![at(v, &["id"]), at(v, &["name"]), at(v, &["state"]), at(v, &["areaPath"])]
+            })
+        }
+        TestCmd::Runs { top } => {
+            let value = call(ctx, Method::Get, &format!("/{{project}}/_apis/test/runs?$top={top}"), None)?;
+            emit_list(ctx, &value, &["ID", "NAME", "STATE", "TOTAL", "PASSED"], "No test runs found.", |v| {
+                vec![
+                    at(v, &["id"]),
+                    at(v, &["name"]),
+                    at(v, &["state"]),
+                    at(v, &["totalTests"]),
+                    at(v, &["passedTests"]),
+                ]
+            })
+        }
     }
 }
 
 pub fn run_wiki(command: WikiCmd, ctx: &Context) -> Result<(), String> {
     match command {
-        WikiCmd::List => emit_value(ctx, &call(ctx, Method::Get, "/{project}/_apis/wiki/wikis", None)?),
+        WikiCmd::List => {
+            let value = call(ctx, Method::Get, "/{project}/_apis/wiki/wikis", None)?;
+            emit_list(ctx, &value, &["NAME", "TYPE", "MAPPED PATH"], "No wikis found.", |v| {
+                vec![at(v, &["name"]), at(v, &["type"]), at(v, &["mappedPath"])]
+            })
+        }
         WikiCmd::Page { wiki, path } => {
             let path: Vec<String> = path.trim_start_matches('/').split('/').filter(|p| !p.is_empty()).map(segment).collect();
             emit_value(ctx, &call(ctx, Method::Get, &format!("/{{project}}/_apis/wiki/wikis/{}/pages/{}?includeContent=true", segment(&wiki), path.join("/")), None)?)
@@ -520,8 +802,22 @@ pub fn run_wiki(command: WikiCmd, ctx: &Context) -> Result<(), String> {
 
 pub fn run_hook(command: HookCmd, ctx: &Context) -> Result<(), String> {
     match command {
-        HookCmd::List => emit_value(ctx, &call(ctx, Method::Get, "/_apis/hooks/subscriptions", None)?),
-        HookCmd::Show { id } => emit_value(ctx, &call(ctx, Method::Get, &format!("/_apis/hooks/subscriptions/{}", segment(&id)), None)?),
+        HookCmd::List => {
+            let value = call(ctx, Method::Get, "/_apis/hooks/subscriptions", None)?;
+            emit_list(ctx, &value, &["ID", "EVENT", "CONSUMER", "STATUS"], "No service hooks found.", |v| {
+                vec![at(v, &["id"]), at(v, &["eventType"]), at(v, &["consumerId"]), at(v, &["status"])]
+            })
+        }
+        HookCmd::Show { id } => {
+            let value = call(ctx, Method::Get, &format!("/_apis/hooks/subscriptions/{}", segment(&id)), None)?;
+            emit_fields(ctx, &value, &[
+                ("ID", &["id"]),
+                ("Event", &["eventType"]),
+                ("Consumer", &["consumerId"]),
+                ("Status", &["status"]),
+                ("Publisher", &["publisherId"]),
+            ])
+        }
         HookCmd::Delete { id, confirm } => {
             if !ctx.options.dry_run && confirm.as_deref() != Some(id.as_str()) {
                 return Err(format!("deletion needs --confirm {id}"));

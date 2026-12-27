@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use serde_json::json;
 use xtstack_core::live::{
     HomeAsk, load_any_with, load_branches_with, load_builds_with, load_compare_with, load_home_with,
     load_overview_with, load_repos_with, parse_link,
@@ -18,12 +19,15 @@ use crate::util::{write_error, write_ok};
 
 #[derive(Subcommand, Debug)]
 pub enum PrCmd {
-    /// List pull requests from Home
+    /// List open pull requests
     List {
+        /// Only pull requests opened by one of your accounts
         #[arg(long)]
         mine: bool,
+        /// Only pull requests where your review is required
         #[arg(long)]
         to_review: bool,
+        /// Show at most this many pull requests
         #[arg(long)]
         top: Option<usize>,
     },
@@ -32,10 +36,13 @@ pub enum PrCmd {
     /// Show changed files and threads
     Diff {
         id: String,
+        /// Iteration to compare from (default 0: all changes in the pull request)
         #[arg(long)]
         from: Option<u32>,
+        /// Iteration to compare to (default: the latest iteration)
         #[arg(long)]
         to: Option<u32>,
+        /// Only show this file path
         #[arg(long)]
         file: Option<String>,
     },
@@ -44,16 +51,22 @@ pub enum PrCmd {
     /// Comment on a pull request, file, line, or reply to a thread
     Comment {
         id: String,
+        /// Comment text
         #[arg(long)]
         text: Option<String>,
+        /// Read the comment text from a file
         #[arg(long)]
         text_file: Option<PathBuf>,
+        /// Reply to this review thread ID
         #[arg(long)]
         reply: Option<u32>,
+        /// Comment on this file path
         #[arg(long)]
         file: Option<String>,
+        /// Comment on this line of the file
         #[arg(long)]
         line: Option<u32>,
+        /// Line side for a file comment: new or old
         #[arg(long, default_value = "new")]
         side: String,
     },
@@ -67,6 +80,7 @@ pub enum PrCmd {
     /// Set a review thread status
     Resolve {
         id: String,
+        /// Review thread ID
         #[arg(long)]
         thread: u32,
         /// active, fixed, wontfix, closed, bydesign, pending
@@ -75,54 +89,75 @@ pub enum PrCmd {
     },
     /// Create a pull request
     Create {
+        /// Repository name
         #[arg(long)]
         repo: String,
+        /// Source branch name
         #[arg(long)]
         source: String,
+        /// Target branch name
         #[arg(long)]
         target: String,
+        /// Pull request title
         #[arg(long)]
         title: String,
+        /// Pull request description
         #[arg(long)]
         description: Option<String>,
+        /// Read the description from a file
         #[arg(long)]
         description_file: Option<PathBuf>,
+        /// Create the pull request as a draft
         #[arg(long)]
         draft: bool,
+        /// Reviewer email address or name (repeatable)
         #[arg(long)]
         reviewer: Vec<String>,
+        /// Required reviewer email address or name (repeatable)
         #[arg(long)]
         required_reviewer: Vec<String>,
+        /// Work item ID to link (repeatable)
         #[arg(long = "work-item")]
         work_item: Vec<u32>,
     },
     /// Edit a pull request title, description, target branch, or draft state
     Edit {
         id: String,
+        /// New pull request title
         #[arg(long)]
         title: Option<String>,
+        /// New pull request description
         #[arg(long)]
         description: Option<String>,
+        /// Read the new description from a file
         #[arg(long)]
         description_file: Option<PathBuf>,
+        /// New target branch name
         #[arg(long)]
         target: Option<String>,
+        /// Mark the pull request as a draft
         #[arg(long)]
         draft: bool,
+        /// Publish the draft pull request
         #[arg(long)]
         publish: bool,
     },
     /// Complete a pull request
     Complete {
         id: String,
+        /// Merge strategy: squash, merge, rebase, or rebase-merge
         #[arg(long, default_value = "squash")]
         strategy: String,
+        /// Delete the source branch after merging
         #[arg(long)]
         delete_source: bool,
+        /// Close linked work items after merging
         #[arg(long)]
         close_items: bool,
+        /// Custom merge commit message
         #[arg(long)]
         message: Option<String>,
+        /// Set auto-complete instead of completing now
         #[arg(long)]
         auto: bool,
     },
@@ -133,22 +168,27 @@ pub enum PrCmd {
     /// Add a reviewer
     ReviewerAdd {
         id: String,
+        /// Reviewer email address or name
         #[arg(long)]
         person: String,
+        /// Mark the reviewer as required
         #[arg(long)]
         required: bool,
     },
     /// Remove a reviewer
     ReviewerRemove {
         id: String,
+        /// Reviewer email address or name
         #[arg(long)]
         person: String,
     },
     /// Link or unlink work items
     Link {
         id: String,
+        /// Work item ID to link (repeatable)
         #[arg(long)]
         add: Vec<u32>,
+        /// Work item ID to unlink (repeatable)
         #[arg(long)]
         remove: Vec<u32>,
     },
@@ -160,8 +200,10 @@ pub enum PrCmd {
     Repos,
     /// List branches of a repository
     Branches {
+        /// Repository name
         #[arg(long)]
         repo: String,
+        /// Only branches whose name contains this text
         #[arg(long, default_value = "")]
         wanted: String,
     },
@@ -207,6 +249,11 @@ fn print_overview(overview: &PrOverview, ctx: &Context) {
     ctx.format.line(&format!("PR {} [{}] {} {}", pr.id, if pr.draft { "draft" } else { "active" }, pr.title, overview.url));
     ctx.format.line(&format!("  {}/{} repo {}: {} -> {}", pr.org, pr.project, pr.repo, pr.source_branch, pr.target_branch));
     ctx.format.line(&format!("  status {:?}, merge {}, reader {}", overview.status, overview.merge, overview.reader));
+    if let Some(by) = &overview.auto_complete {
+        let name = if !by.name.is_empty() { by.name.clone() } else if !by.unique.is_empty() { by.unique.clone() } else { by.id.clone() };
+        let extra = if !by.unique.is_empty() && by.unique != name { format!(" ({})", by.unique) } else { String::new() };
+        ctx.format.line(&format!("  auto-complete: set by {name}{extra}"));
+    }
     if let Some(vote) = pr.my_vote {
         ctx.format.line(&format!("  my vote: {vote:?}"));
     }
@@ -399,7 +446,11 @@ fn list(mine: bool, to_review: bool, top: Option<usize>, ctx: &Context) -> Resul
             ]
         })
         .collect();
-    ctx.format.line_always(&text_columns(&rows, &["ORG", "PROJECT", "REPO", "ID", "TITLE", "AUTHOR", "STATE", "MINE", "REVIEW", "CONFLICT"]));
+    if rows.is_empty() {
+        ctx.format.line("No pull requests found.");
+    } else {
+        ctx.format.line_always(&text_columns(&rows, &["ORG", "PROJECT", "REPO", "ID", "TITLE", "AUTHOR", "STATE", "MINE", "REVIEW", "CONFLICT"]));
+    }
     for problem in &data.problems {
         ctx.format.line(problem);
     }
@@ -410,7 +461,7 @@ fn diff(id: String, from: Option<u32>, to: Option<u32>, file: Option<String>, ct
     let key = resolve_pr(ctx, &id)?;
     let view = overview(ctx, &key)?;
     let to = to.unwrap_or_else(|| view.latest());
-    let from = from.unwrap_or_else(|| to.saturating_sub(1));
+    let from = from.unwrap_or(0);
     let found = ctx.found()?;
     let detail = load_compare_with(ctx.transport(), found, &view.pr, from, to, Default::default())?;
     if ctx.format.json {
@@ -424,12 +475,8 @@ fn diff(id: String, from: Option<u32>, to: Option<u32>, file: Option<String>, ct
         {
             continue;
         }
-        ctx.format.line(&format!("--- {} ({} -> {})", changed.path, from, to));
-        if !changed.old_text.is_empty() {
-            ctx.format.line(&format!("- {}", changed.old_text));
-        }
-        if !changed.new_text.is_empty() {
-            ctx.format.line(&format!("+ {}", changed.new_text));
+        for line in crate::diff::unified(&changed.path, &changed.old_text, &changed.new_text, from, to) {
+            ctx.format.line_always(&line);
         }
     }
     for thread in &detail.threads {
@@ -566,16 +613,45 @@ fn edit(id: String, title: Option<String>, description: Option<String>, descript
     write_ok(ctx, &receipt)
 }
 
+fn strategy_label(strategy: MergeStrategy) -> &'static str {
+    match strategy {
+        MergeStrategy::NoFastForward => "merge commit",
+        MergeStrategy::Squash => "squash",
+        MergeStrategy::Rebase => "rebase",
+        MergeStrategy::RebaseMerge => "rebase with merge commit",
+    }
+}
+
 fn complete(id: String, strategy_text: String, delete_source: bool, close_items: bool, message: Option<String>, auto: bool, ctx: &Context) -> Result<(), String> {
     let key = resolve_pr(ctx, &id)?;
     let view = overview(ctx, &key)?;
     let options = MergeOptions { strategy: strategy(&strategy_text)?, delete_source, close_items, message };
     let seen = view.latest();
-    let how = if auto { Finish::AutoComplete { seen, options } } else { Finish::Complete { seen, options } };
+    let action = if auto { "auto_complete" } else { "complete" };
+    if ctx.format.json && ctx.options.dry_run {
+        ctx.format.data(&json!({
+            "dry_run": true,
+            "action": action,
+            "writing_as": key.place.account,
+            "org": key.place.org,
+            "project": key.place.project,
+            "repo": key.repo,
+            "pr": key.id,
+            "options": &options,
+        }))?;
+        return Ok(());
+    }
     ctx.format.line(&format!("{} pull request {} as {}", if auto { "Set auto-complete on" } else { "Complete" }, key.id, key.place.account));
+    ctx.format.line(&format!("  merge strategy: {}", strategy_label(options.strategy)));
+    ctx.format.line(&format!("  delete source branch: {}", if delete_source { "yes" } else { "no" }));
+    ctx.format.line(&format!("  close work items: {}", if close_items { "yes" } else { "no" }));
+    if let Some(message) = options.message.as_deref().filter(|m| !m.trim().is_empty()) {
+        ctx.format.line(&format!("  merge message: {message}"));
+    }
     if !ctx.confirm("Send this pull request update.")? {
         return Ok(());
     }
+    let how = if auto { Finish::AutoComplete { seen, options } } else { Finish::Complete { seen, options } };
     let receipt = ctx.write(&Write::Finish { pr: key, how }).map_err(write_error)?;
     write_ok(ctx, &receipt)
 }
@@ -588,6 +664,23 @@ fn finish(id: String, how: Finish, ctx: &Context) -> Result<(), String> {
         other => other,
     };
     let _ = view.latest();
+    let action = match &how {
+        Finish::Abandon => "abandon",
+        Finish::Reactivate => "reactivate",
+        _ => "update",
+    };
+    if ctx.format.json && ctx.options.dry_run {
+        ctx.format.data(&json!({
+            "dry_run": true,
+            "action": action,
+            "writing_as": key.place.account,
+            "org": key.place.org,
+            "project": key.place.project,
+            "repo": key.repo,
+            "pr": key.id,
+        }))?;
+        return Ok(());
+    }
     ctx.format.line(&format!("{:?} pull request {} as {}", how, key.id, key.place.account));
     if !ctx.confirm("Update this pull request.")? {
         return Ok(());

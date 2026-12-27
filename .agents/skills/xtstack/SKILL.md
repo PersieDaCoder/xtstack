@@ -32,7 +32,7 @@ xtstack auth whoami --org <org> --account <account> --json
 ## Work items
 
 ```bash
-xtstack item list --mine --top 20 --json
+xtstack item list --top 20 --json
 xtstack item list --all --state Active --type Task --json
 xtstack item search "words" --top 20 --json
 xtstack item show 123 --json

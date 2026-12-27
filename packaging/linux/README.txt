@@ -1,7 +1,8 @@
 XTStack for Linux
 
-Install:    ./install.sh            (in ~/.local, no root)
+Install:    ./install.sh            (in ~/.local, no root; adds ~/.local/bin to PATH)
 Remove:     ./install.sh --uninstall
+After install, open a new terminal to use the CLI: xtstack --help
 Run only:   ./bin/xtstack-gui
 Demo data:  ./bin/xtstack-gui --demo
 CLI:        ./bin/xtstack --help

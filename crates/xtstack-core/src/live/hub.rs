@@ -368,6 +368,9 @@ pub fn run_query_with(transport: &dyn Transport, found: Import, place: &Project,
     });
     match read {
         Ok(((items, rows), session)) => {
+            // The batch read returns items sorted by ID; restore the order the query gave.
+            let mut by_id: HashMap<u32, WorkItem> = items.into_iter().map(|item| (item.id, item)).collect();
+            let items: Vec<WorkItem> = rows.iter().filter_map(|(id, _)| by_id.remove(id)).collect();
             let mut notes = notes(&errors);
             if rows.len() >= RESULT_LIMIT {
                 notes.push(format!("showing only the first {RESULT_LIMIT} results"));
