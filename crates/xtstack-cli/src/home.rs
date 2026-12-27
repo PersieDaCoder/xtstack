@@ -1,8 +1,6 @@
-use std::time::SystemTime;
-
 use clap::Subcommand;
 use serde_json::json;
-use xtstack_core::dates::{Day, millis, utc};
+use xtstack_core::dates::{day_at, day_start as local_day_start, iso, local_iso, now as now_millis};
 use xtstack_core::home::{Lens, look};
 use xtstack_core::live::{HomeAsk, load_home_with};
 use xtstack_core::store::{Shelf, last_writes};
@@ -37,7 +35,7 @@ pub fn run_log(count: usize, ctx: &Context) -> Result<(), String> {
         ctx.format.data(&rows)?;
         return Ok(());
     }
-    let rows: Vec<Vec<String>> = entries.iter().map(|e| vec![e.at.clone(), e.who.clone(), e.target.clone(), e.what.clone(), e.result.clone()]).collect();
+    let rows: Vec<Vec<String>> = entries.iter().map(|e| vec![local_iso(&e.at), e.who.clone(), e.target.clone(), e.what.clone(), e.result.clone()]).collect();
     ctx.format.line_always(&text_columns(&rows, &["WHEN", "WHO", "TARGET", "WHAT", "RESULT"]));
     Ok(())
 }
@@ -77,13 +75,13 @@ pub fn run_home(deep: bool, ctx: &Context) -> Result<(), String> {
     let found = ctx.found()?;
     let shelf = Shelf::new(&ctx.folders.data);
     let settings = shelf.settings().unwrap_or_default();
-    let ask = HomeAsk { emails: settings.emails.clone(), deep, ..HomeAsk::default() };
+    let now = now_millis();
+    let today = day_at(now);
+    let day_start = local_day_start(now);
+    let ask = HomeAsk { emails: settings.emails.clone(), since: iso(day_start), deep, ..HomeAsk::default() };
     let load = load_home_with(ctx.transport(), found, &ask);
     let data = load.data;
-    let now = utc(SystemTime::now());
-    let today = Day::from_iso(&now).unwrap_or_else(|| Day::new(1970, 1, 1).expect("epoch"));
-    let day_start = millis(&format!("{today}T00:00:00Z")).unwrap_or_default();
-    let lens = Lens { now: millis(&now).unwrap_or_default(), day_start, today, project: None, focus: None, switches: settings.switches };
+    let lens = Lens { now, day_start, today, project: None, focus: None, switches: settings.switches };
     let marks = shelf.marks().unwrap_or_default();
     let result = look(&data, &marks, &lens);
     if ctx.format.json {

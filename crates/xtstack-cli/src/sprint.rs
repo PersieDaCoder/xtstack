@@ -2,7 +2,6 @@ use clap::Subcommand;
 use serde_json::Value;
 use xtstack_core::api::{ApiRequest, api_with};
 use xtstack_core::client::{Method, Payload};
-use time_now::today;
 use xtstack_core::dates::Day;
 use xtstack_core::live::{load_boards_with, load_sprint_items_with, load_sprints_with};
 
@@ -61,7 +60,7 @@ pub fn run_sprint(command: SprintCmd, ctx: &Context) -> Result<(), String> {
                     .ok_or_else(|| format!("sprint {wanted} was not found"))?
                     .clone(),
                 None => {
-                    let now = today();
+                    let now = xtstack_core::dates::day_at(xtstack_core::dates::now());
                     plan.sprints
                         .iter()
                         .find(|s| {
@@ -120,16 +119,6 @@ pub fn run_board(command: BoardCmd, ctx: &Context) -> Result<(), String> {
             }
             Ok(())
         }
-    }
-}
-
-mod time_now {
-    use std::time::SystemTime;
-    use xtstack_core::dates::{Day, utc};
-
-    pub fn today() -> Day {
-        let now = utc(SystemTime::now());
-        Day::from_iso(&now).unwrap_or_else(|| Day::new(1970, 1, 1).expect("epoch"))
     }
 }
 

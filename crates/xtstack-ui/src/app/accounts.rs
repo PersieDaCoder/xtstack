@@ -160,7 +160,7 @@ pub fn left_text(days: i64) -> String {
 
 impl App {
     pub fn stamp(&self) -> String {
-        if self.mode == Mode::Demo { format!("{}T09:00", self.today) } else { format!("{}T{}", self.today, local_clock()) }
+        if self.mode == Mode::Demo { format!("{}T{}", self.today, clock_of(demo::now())) } else { format!("{}T{}", self.today, local_clock()) }
     }
 
     pub fn needs_account(&self) -> bool {

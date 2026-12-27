@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 
-use xtstack_core::dates::Day;
 use xtstack_core::model::{PullRequest, Vote};
 use rune::{Align, El, Tx, col, row};
 use rune_kit::{Cell, Kit, SegmentedControl, SortDir, Table, TableColumn, TextInput};
@@ -38,7 +37,7 @@ fn flags(k: &Kit, pr: &PullRequest, unsent: usize, news: Option<&'static str>, c
 }
 
 fn age(s: &App, created: &str) -> String {
-    Day::from_iso(created).map_or_else(|| short_time(created), |day| format!("{} d", s.today.since(day).max(0)))
+    xtstack_core::dates::local_day(created).map_or_else(|| short_time(created), |day| format!("{} d", s.today.since(day).max(0)))
 }
 
 const COLUMNS: [(&str, &str, f32, u8); 9] = [

@@ -134,7 +134,7 @@ fn access_rows(k: &Kit, holder: &Holder) -> El {
 }
 
 fn when(text: &str) -> String {
-    if text.is_empty() { "never".into() } else { text.replace('T', " ") }
+    if text.is_empty() { "never".into() } else { xtstack_core::dates::local_iso(text).replace('T', " ") }
 }
 
 fn expiry_text(s: &App, k: &Kit, holder: &Holder) -> El {
