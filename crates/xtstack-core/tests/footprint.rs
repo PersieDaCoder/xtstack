@@ -101,7 +101,7 @@ fn answer(server: &Server, request: &HttpRequest) -> (&'static str, Value) {
         return ("policies", json!({"value": []}));
     }
     if url.contains("_apis/git/pullrequests?") {
-        let mine = url.contains("/P0/") && url.contains("creatorId") && url.contains("status=active");
+        let mine = url.contains("creatorId") && url.contains("status=active");
         let values: Vec<Value> = if mine {
             (1..=PRS).map(|id| json!({"pullRequestId": id, "title": "Change", "status": "active", "createdBy": {"id": "id-work"}, "reviewers": [],
                 "repository": {"id": "repo", "name": "web", "project": {"id": "p0", "name": "P0"}},

@@ -65,8 +65,8 @@ fn an_idle_hour_stays_within_its_request_budget() {
     assert!(hour.unanswered().is_empty());
     assert!(hour.requests() <= 1092, "{} requests", hour.requests());
     assert!(hour.identity_reads() <= 12, "{} identity reads", hour.identity_reads());
-    // Without reuse the same hour is what the app cost before.
-    assert_eq!(world::idle_hour(false).2.requests(), 1536);
+    // Without reuse, the other merged request cuts still apply.
+    assert_eq!(world::idle_hour(false).2.requests(), 1368);
 }
 
 #[test]
