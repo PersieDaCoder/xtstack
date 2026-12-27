@@ -11,6 +11,7 @@ const SERVICE: &str = "dev.xtstack.pat";
 
 pub struct Keychain;
 
+#[cfg(not(target_os = "macos"))]
 impl Keychain {
     fn entry(service: &str, name: &str) -> Result<keyring::Entry, String> {
         keyring::Entry::new(service, name).map_err(store_error)
@@ -43,6 +44,55 @@ impl Keychain {
     }
 }
 
+/// Use the system `security` tool on macOS. Items created or read this way carry the tool's
+/// stable Apple identity instead of each ad-hoc signed XTStack build's changing cdhash, so an
+/// app update does not prompt for the login keychain password again.
+#[cfg(target_os = "macos")]
+impl Keychain {
+    fn read_entry(service: &str, name: &str) -> Result<Option<Secret>, String> {
+        let out = std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", service, "-a", name, "-w"])
+            .output()
+            .map_err(|error| format!("cannot read the macOS keychain: {error}"))?;
+        if out.status.code() == Some(44) {
+            return Ok(None);
+        }
+        if !out.status.success() {
+            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if detail.is_empty() { "cannot read the macOS keychain".into() } else { detail });
+        }
+        let mut bytes = out.stdout;
+        while bytes.last().is_some_and(|byte| matches!(byte, b'\n' | b'\r')) {
+            bytes.pop();
+        }
+        secret_text(bytes).map(Some)
+    }
+
+    fn write_entry(service: &str, name: &str, secret: &Secret) -> Result<(), String> {
+        let out = std::process::Command::new("/usr/bin/security")
+            .args(["add-generic-password", "-U", "-s", service, "-a", name, "-w", secret.expose()])
+            .output()
+            .map_err(|error| format!("cannot save to the macOS keychain: {error}"))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if detail.is_empty() { "cannot save to the macOS keychain".into() } else { detail })
+    }
+
+    fn delete_entry(service: &str, name: &str) -> Result<(), String> {
+        let out = std::process::Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", service, "-a", name])
+            .output()
+            .map_err(|error| format!("cannot delete from the macOS keychain: {error}"))?;
+        if out.status.success() || out.status.code() == Some(44) {
+            return Ok(());
+        }
+        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if detail.is_empty() { "cannot delete from the macOS keychain".into() } else { detail })
+    }
+}
+
 fn secret_text(bytes: Vec<u8>) -> Result<Secret, String> {
     String::from_utf8(bytes).map(Secret::new).map_err(|_| "the saved PAT is not text".to_owned())
 }
@@ -61,6 +111,7 @@ impl Vault for Keychain {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn store_error(error: keyring::Error) -> String {
     match error {
         keyring::Error::PlatformFailure(_) | keyring::Error::NoStorageAccess(_) => STORE_HINT.to_owned(),
@@ -72,23 +123,15 @@ pub fn keychain_smoke() -> Result<(), String> {
     const SERVICE: &str = "dev.xtstack.smoke";
     const ACCOUNT: &str = "dummy";
     const DUMMY: &[u8] = b"dummy-not-a-token";
-    let entry = keyring::Entry::new(SERVICE, ACCOUNT).map_err(store_error)?;
-    entry.set_secret(DUMMY).map_err(store_error)?;
+    let _ = Keychain::delete_entry(SERVICE, ACCOUNT);
+    Keychain::write_entry(SERVICE, ACCOUNT, &Secret::new("dummy-not-a-token".into()))?;
     println!("write ok");
-    let read = entry.get_secret().map_err(store_error);
-    let same = read.as_ref().is_ok_and(|secret| secret == DUMMY);
+    let read = Keychain::read_entry(SERVICE, ACCOUNT);
+    let same = read.as_ref().is_ok_and(|secret| secret.as_ref().is_some_and(|secret| secret.expose().as_bytes() == DUMMY));
     println!("read {}", if same { "ok" } else { "fail" });
-    let gone = match entry.delete_credential() {
-        Ok(()) => true,
-        Err(keyring::Error::NoEntry) => false,
-        Err(error) => return Err(store_error(error)),
-    };
+    let gone = Keychain::delete_entry(SERVICE, ACCOUNT).is_ok();
     println!("delete {}", if gone { "ok" } else { "fail" });
-    let left = match entry.get_secret() {
-        Ok(_) => false,
-        Err(keyring::Error::NoEntry) => true,
-        Err(error) => return Err(store_error(error)),
-    };
+    let left = matches!(Keychain::read_entry(SERVICE, ACCOUNT), Ok(None));
     println!("read after delete {}", if left { "ok, nothing left" } else { "fail" });
     read?;
     if same && gone && left { Ok(()) } else { Err("a step did not return the expected value".into()) }
@@ -182,7 +225,7 @@ mod legacy {
 
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod legacy {
     use super::Secret;
 
