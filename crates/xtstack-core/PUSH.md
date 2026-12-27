@@ -14,21 +14,21 @@ need a server: the event parser and the relay contract.
 ## Measured
 
 `cargo test -p xtstack-core --test traffic -- --nocapture`. Request counts are exact for the fake world.
-Bytes depend on the fixture sizes and are not Azure DevOps sizes. One PAT, idle, no changes.
+Bytes depend on the fixture sizes and are not Azure DevOps sizes. One PAT, idle, no changes; merged v0.1.2 request cuts are active.
 
 | Requests | small before | small after | large before | large after |
 |---|---:|---:|---:|---:|
-| One deep tick (Home deep + list refresh) | 41 | 28 | 173 | 119 |
-| Idle hour (24 list reads + 12 deep ticks) | 732 | 576 | 2820 | 2172 |
+| One deep tick (Home deep + list refresh) | 39 | 27 | 69 | 52 |
+| Idle hour (24 list reads + 12 deep ticks) | 684 | 540 | 1404 | 1200 |
 
 Small is 1 project, 8 active PRs, 15 work items. Large is 4 projects, 40 PRs, 120 items. A Home lists
-read (every 2 min) is 10 / 31 and does not change.
+read (every 2 min) is 9 / 24.
 
 The repeats were identity, project list, active PR lists, one work item query, and every PR's threads. The
 list refresh now asks for threads at the same address as Home. A reply is shared for 10 s, only for reads,
 only for the same PAT, and only after a clean 200. A write by the app drops all of them.
 
-Replies in series for one deep tick (the wait), with a fake 50 ms reply: 14 to 12 small, 33 to 27 large.
+Replies in series for one deep tick (the wait), with a fake 50 ms reply: 11 to 11 small, 13 to 12 large.
 These are timings, so they move by one or two between runs.
 
 A change is seen after at most 2 min for lists, and at most 5 min for PR threads and checks. Those are the
@@ -38,17 +38,18 @@ timer constants in `home.rs`.
 
 | Option | Delay to see a change | Idle requests per hour, small / large | Needs |
 |---|---|---|---|
-| Polling, before | up to 2 to 5 min | 732 / 2820 | nothing |
-| Polling, now | up to 2 to 5 min | 576 / 2172 | nothing |
-| Service Hooks, relay, full read every 15 min | seconds (assumed) | 112 / 476 (modelled) | admin, HTTPS service |
-| Service Hooks, relay, full read every hour | seconds (assumed) | 28 / 119 (modelled) | admin, HTTPS service |
-| Work item revisions watermark | as today | not modelled | local item store |
+| Polling, before this share change | up to 2 to 5 min | 684 / 1404 | nothing |
+| Polling, now | up to 2 to 5 min | 540 / 1200 | nothing |
+| Service Hooks, relay, full read every 15 min | seconds (assumed) | 108 / 208 (modelled) | admin, HTTPS service |
+| Service Hooks, relay, full read every hour | seconds (assumed) | 27 / 52 (modelled) | admin, HTTPS service |
+| Work item revisions watermark | as today | implemented opt-in (`XTSTACK_SYNC=1`); see `EVAL.md` | local item store (`sync.json`) |
 | SignalR | - | - | not supported |
 
 The push numbers are a model of a targeted refresh that the app does not have: one batch read for a work
-item, three reads (PR, threads, checks) for a PR. With 30 events an hour and an hourly full read: 88 / 179.
-With 300 events an hour and a full read every 15 min, the small world sends more than polling does (712
-against 576) unless events that arrive together are read together.
+item, three reads (PR, threads, checks) for a PR. With 30 events an hour and an hourly full read: 87 / 112.
+With 300 events an hour and a full read every 15 min, the small world sends more than polling does (708
+against 540); the large world saves (808 against 1200) unless events that arrive together are read
+together.
 
 No option here reaches 1000x. That needs no full read at all, and then a lost event stays lost.
 
@@ -105,7 +106,8 @@ receiving side was not evaluated.
 `fields` returns only what changed
 ([reference](https://learn.microsoft.com/en-us/rest/api/azure/devops/wit/reporting-work-item-revisions/read-reporting-revisions-get)).
 It covers work items only, for everyone in scope and not just the user. The PR list has no "changed since"
-filter, so PR reads stay as they are. It needs a local item store, so it is a change of its own.
+filter, so PR reads stay as they are. Implemented opt-in in v0.1.2 (`XTSTACK_SYNC=1`; see `EVAL.md`) with
+a persisted watermark in `sync.json`; still experimental and not proven against a real organization.
 
 ## SignalR
 

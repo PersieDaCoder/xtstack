@@ -104,7 +104,7 @@ PATs are kept only in the system credential store: Keychain, Windows Credential 
 ## Current limits
 
 > [!WARNING]
-> Version 0.1.1. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
+> Version 0.1.2. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
 
 - **Sync** (top bar, Cmd+R on macOS, Ctrl+R elsewhere, or F5) reads the newest data now: lists, Home and the open work item or pull request. It does not use kept replies.
 - Lists are read again every 2 minutes. A work item is read again when its revision changed, and in full at least every 10 minutes. So a renamed person or area can show the old name for that long.
@@ -113,6 +113,22 @@ PATs are kept only in the system credential store: Keychain, Windows Credential 
 - My work lists only items assigned to you. Use Query, Sprint, an ID or a URL for others.
 - A pull request with your commits shows only if you are also its author or a reviewer.
 - A deleted work item can be restored only from the message that appears after the delete.
+
+## API evals
+
+Offline Azure DevOps request evals live in [`crates/xtstack-core/EVAL.md`](crates/xtstack-core/EVAL.md) (request counts, bytes, simulated latency, limits) and [`crates/xtstack-core/PUSH.md`](crates/xtstack-core/PUSH.md) (Service Hooks/push options). No network or PATs.
+
+Merged `v0.1.2` vs `v0.1.1` on the invented 2-org / 3-project world (30 open items per project, 12 open PRs, simulated 50 ms round trip, invented payloads):
+
+- Common actions: **−45% requests**, **−59% bytes**, **−45% simulated wait**
+- Idle hour: **1536 -> 810 requests**, **17.8 -> 6.8 MB**; with `XTSTACK_SYNC=1`: **729 requests**
+- Best action: compare iterations **24 -> 3 requests**, **96.8 -> 8.8 KB**
+- Writes stay unchanged; **not near 1000x**. Real Azure DevOps latency, payload sizes and rate limits are not measured.
+
+```bash
+cargo run -p xtstack-core --example ado_eval
+cargo test -p xtstack-core --test eval --test reuse --test calls --test traffic --test footprint
+```
 
 ## Screens
 
