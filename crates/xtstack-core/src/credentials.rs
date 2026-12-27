@@ -7,7 +7,7 @@ use zeroize::Zeroizing;
 use crate::accounts::Place;
 
 pub const STORE: &str = if cfg!(target_os = "macos") {
-    "Keychain"
+    "credential file"
 } else if cfg!(windows) {
     "Windows Credential Manager"
 } else {
