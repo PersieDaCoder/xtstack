@@ -5,7 +5,7 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 use xtstack_core::accounts::{Book, Done, Order, Place, token_page};
 use xtstack_core::credentials::Secret;
-use xtstack_core::dates::utc;
+use xtstack_core::dates::{local_iso, utc};
 
 use crate::context::{Context, normalise_org, trouble_text};
 use crate::output::text_columns;
@@ -118,7 +118,7 @@ fn print_book(book: &Book, ctx: &Context, notes: &[String]) {
                 h.display_name.clone(),
                 if h.enabled { "enabled".into() } else { "disabled".into() },
                 h.expires.clone().unwrap_or_else(|| "-".into()),
-                h.checked.clone(),
+                local_iso(&h.checked),
             ]
         })
         .collect();
@@ -273,7 +273,7 @@ fn check(ctx: &Context) -> Result<(), String> {
                 });
                 ctx.format.value(&value.unwrap_or(Value::Null));
             } else if let Some(h) = holder {
-                ctx.format.line(&format!("{} on {}: project list {}, last check {}", h.account, h.org, h.listing.reach.name(), h.checked));
+                ctx.format.line(&format!("{} on {}: project list {}, last check {}", h.account, h.org, h.listing.reach.name(), local_iso(&h.checked)));
                 for a in &h.access {
                     ctx.format.line(&format!("  {}: work {}, code {}, build {}", a.project, a.work.reach.name(), a.code.reach.name(), a.build.reach.name()));
                     for note in [&a.work.note, &a.code.note, &a.build.note].into_iter().filter(|n| !n.is_empty()) {

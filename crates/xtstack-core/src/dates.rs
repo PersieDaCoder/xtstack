@@ -1,6 +1,8 @@
 use std::fmt;
 use std::time::SystemTime;
 
+use rune_core::LocalTime;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Day(i64);
 
@@ -78,6 +80,72 @@ pub fn millis(iso: &str) -> Option<i64> {
         at -= if rest.as_bytes()[sign] == b'-' { -shift } else { shift } * 60_000;
     }
     Some(at)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Local {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub offset: i32,
+}
+
+fn zoned(iso: &str) -> bool {
+    iso.get(11..).is_some_and(|clock| clock.bytes().any(|b| matches!(b, b'Z' | b'z' | b'+' | b'-')))
+}
+
+fn from_local(time: LocalTime) -> Local {
+    Local { year: time.year, month: time.month, day: time.day, hour: time.hour, minute: time.minute, second: time.second, offset: time.offset }
+}
+
+pub fn local(iso: &str) -> Option<Local> {
+    let at = millis(iso)?;
+    Some(from_local(if zoned(iso) { LocalTime::at(at) } else { LocalTime::at_offset(at, 0) }))
+}
+
+pub fn local_day(iso: &str) -> Option<Day> {
+    let time = local(iso)?;
+    Day::new(time.year, time.month, time.day)
+}
+
+pub fn local_iso(iso: &str) -> String {
+    let Some(time) = local(iso) else { return iso.to_owned() };
+    let date = match Day::new(time.year, time.month, time.day) {
+        Some(day) => day.to_string(),
+        None => return iso.to_owned(),
+    };
+    if iso.get(11..).is_none() {
+        return date;
+    }
+    if iso.get(16..17) == Some(":") {
+        format!("{date}T{:02}:{:02}:{:02}", time.hour, time.minute, time.second)
+    } else {
+        format!("{date}T{:02}:{:02}", time.hour, time.minute)
+    }
+}
+
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
+
+pub fn day_at(at: i64) -> Day {
+    let time = LocalTime::at(at);
+    Day::new(time.year, time.month, time.day).unwrap_or(Day(0))
+}
+
+pub fn day_start(at: i64) -> i64 {
+    let base = day_at(at).0 * 86_400_000;
+    let mut offset = i64::from(LocalTime::at(base).offset);
+    let mut start = base - offset * 1000;
+    let again = i64::from(LocalTime::at(start).offset);
+    if again != offset {
+        offset = again;
+        start = base - offset * 1000;
+    }
+    start
 }
 
 pub fn utc(at: SystemTime) -> String {

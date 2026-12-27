@@ -4,7 +4,7 @@ use std::sync::Arc;
 use base64::Engine;
 use clap::Subcommand;
 use serde_json::json;
-use xtstack_core::dates::Day;
+use xtstack_core::dates::{Day, local_iso};
 use xtstack_core::html::to_text;
 use xtstack_core::live::{
     Data, Read, load_any_with, load_item_detail_with, parse_link, run_query_with, search_items_with,
@@ -241,8 +241,9 @@ fn show(id: &str, ctx: &Context) -> Result<(), String> {
     }
     if let Some(form) = &form {
         for (name, value) in &form.fields {
+            let shown = display_field(name, value);
             if !value.is_empty() && !SKIP_FIELDS.contains(&name.as_str()) {
-                ctx.format.line(&format!("  {name}: {value}"));
+                ctx.format.line(&format!("  {name}: {shown}"));
             }
         }
         if !w.description_html.is_empty() {
@@ -263,7 +264,7 @@ fn show(id: &str, ctx: &Context) -> Result<(), String> {
     if !detail.comments.is_empty() {
         ctx.format.line("comments:");
         for comment in &detail.comments {
-            ctx.format.line(&format!("  [{}] {}: {}", comment.when, comment.author, to_text(&comment.body)));
+            ctx.format.line(&format!("  [{}] {}: {}", local_iso(&comment.when), comment.author, to_text(&comment.body)));
         }
     }
     for note in &detail.errors {
@@ -787,12 +788,31 @@ fn history(id: &str, ctx: &Context) -> Result<(), String> {
         return Ok(());
     }
     for entry in &detail.history {
-        ctx.format.line(&format!("{} {}", entry.when, entry.author));
+        ctx.format.line(&format!("{} {}", local_iso(&entry.when), entry.author));
         for change in &entry.changes {
-            ctx.format.line(&format!("  {}: {} -> {}", change.field, change.old, change.new));
+            let old = display_change(&change.field, &change.old);
+            let new = display_change(&change.field, &change.new);
+            ctx.format.line(&format!("  {}: {} -> {}", change.field, old, new));
         }
     }
     Ok(())
+}
+
+fn display_field(name: &str, value: &str) -> String {
+    if value.get(10..11) != Some("T") {
+        return value.to_owned();
+    }
+    if name.starts_with("Microsoft.VSTS.Scheduling.") {
+        return value.get(..10).unwrap_or(value).to_owned();
+    }
+    local_iso(value)
+}
+
+fn display_change(field: &str, value: &str) -> String {
+    if field.to_lowercase().ends_with("date") && value.get(10..11) == Some("T") {
+        return value.get(..10).unwrap_or(value).to_owned();
+    }
+    display_field(field, value)
 }
 
 #[allow(dead_code)]

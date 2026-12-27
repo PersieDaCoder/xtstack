@@ -590,7 +590,7 @@ impl App {
             self.reread_if_changed();
             return;
         }
-        let at = if self.mode == Mode::Demo { "09:00".into() } else { local_clock() };
+        let at = if self.mode == Mode::Demo { clock_of(demo::now()) } else { local_clock() };
         if self.dash.keeper.is_some() {
             self.keep(Keep::Snapshot(Box::new(snapshot.clone()), at.clone()));
         }
@@ -1851,15 +1851,16 @@ pub fn key_of(org: &str, id: u32) -> String {
 }
 
 fn local_today() -> Day {
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-    let local = rune::LocalTime::at(now.as_millis() as _);
-    Day::new(local.year, local.month, local.day).unwrap_or_else(demo::today)
+    xtstack_core::dates::day_at(xtstack_core::dates::now())
+}
+
+pub(crate) fn clock_of(at: i64) -> String {
+    let local = rune::LocalTime::at(at as _);
+    format!("{:02}:{:02}", local.hour, local.minute)
 }
 
 fn local_clock() -> String {
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-    let local = rune::LocalTime::at(now.as_millis() as _);
-    format!("{:02}:{:02}", local.hour, local.minute)
+    clock_of(xtstack_core::dates::now())
 }
 
 fn project_choices(known: &[Project], items: &[WorkItem], prs: &[PullRequest]) -> Vec<ProjectChoice> {
@@ -1933,10 +1934,10 @@ pub fn vote_label(vote: Vote) -> &'static str {
 
 pub fn short_time(iso: &str) -> String {
     let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let part = |from: usize, to: usize| iso.get(from..to);
-    match (part(5, 7).and_then(|m| m.parse::<usize>().ok()), part(8, 10), part(11, 16)) {
-        (Some(m @ 1..=12), Some(day), Some(time)) => format!("{day} {} {time}", months[m - 1]),
-        (Some(m @ 1..=12), Some(day), None) => format!("{day} {}", months[m - 1]),
-        _ => iso.to_owned(),
+    let Some(time) = xtstack_core::dates::local(iso) else { return iso.to_owned() };
+    let Some(month) = months.get(time.month.saturating_sub(1) as usize) else { return iso.to_owned() };
+    match iso.get(11..) {
+        Some(_) => format!("{:02} {month} {:02}:{:02}", time.day, time.hour, time.minute),
+        None => format!("{:02} {month}", time.day),
     }
 }

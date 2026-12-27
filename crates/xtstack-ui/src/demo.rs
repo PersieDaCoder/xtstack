@@ -519,6 +519,7 @@ fn access(org: &str, project: &str, account: &str) -> Access {
 
 pub fn book() -> Book {
     let mut book = Book::default();
+    let time = xtstack_core::dates::local(&xtstack_core::dates::iso(now())).map_or_else(|| "09:00".to_owned(), |t| format!("{:02}:{:02}", t.hour, t.minute));
     for (i, (org, project)) in ORGS.into_iter().enumerate() {
         for (account, name) in [(WORK_ACCOUNT, "Alex Demo"), (CODE_ACCOUNT, "Robin Demo")] {
             let holder = Holder {
@@ -527,7 +528,7 @@ pub fn book() -> Book {
                 display_name: name.into(),
                 expires: Some(today().plus(60 + 30 * i as i64).to_string()),
                 enabled: true,
-                checked: format!("{}T09:00", today()),
+                checked: format!("{}T{time}", today()),
                 listing: Finding::reads(),
                 access: vec![access(org, project, account)],
             };

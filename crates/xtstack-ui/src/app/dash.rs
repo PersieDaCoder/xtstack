@@ -129,18 +129,12 @@ impl App {
     }
 
     fn clock(&self) -> String {
-        let now = self.now();
-        if self.mode == Mode::Demo {
-            return xtstack_core::dates::iso(now).get(11..16).unwrap_or_default().to_owned();
-        }
-        clock_at(now)
+        clock_at(self.now())
     }
 
     fn day_start(&self) -> i64 {
         let now = self.now();
-        let local = rune::LocalTime::at(now as _);
-        let gone = if self.mode == Mode::Demo { now.rem_euclid(86_400_000) } else { i64::from(local.hour * 3600 + local.minute * 60 + local.second) * 1000 + now.rem_euclid(1000) };
-        now - gone
+        if self.mode == Mode::Demo { now - now.rem_euclid(86_400_000) } else { xtstack_core::dates::day_start(now) }
     }
 
     fn lens(&self) -> Lens {
@@ -224,7 +218,7 @@ impl App {
         let lens = self.lens();
         let first = look(&old, &Marks::default(), &Lens { now: lens.now - 3_600_000, ..lens.clone() });
         self.dash.marks = first.marks;
-        self.dash.since = Some("08:12".into());
+        self.dash.since = Some(clock_at(lens.now - 48 * 60_000));
         self.take_home(new);
     }
 
@@ -573,6 +567,5 @@ impl App {
 }
 
 fn clock_at(millis: i64) -> String {
-    let local = rune::LocalTime::at(millis as _);
-    format!("{:02}:{:02}", local.hour, local.minute)
+    super::clock_of(millis)
 }
