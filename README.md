@@ -112,7 +112,7 @@ PATs are kept only in the system credential store: Keychain, Windows Credential 
 ## Current limits
 
 > [!WARNING]
-> Version 0.1.3. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
+> Version 0.1.4. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
 
 - **Sync** (top bar, Cmd+R on macOS, Ctrl+R elsewhere, or F5) reads the newest data now: lists, Home and the open work item or pull request. It does not use kept replies.
 - Lists are read again every 2 minutes. A work item is read again when its revision changed, and in full at least every 10 minutes. So a renamed person or area can show the old name for that long.
