@@ -239,7 +239,11 @@ impl Context {
 
     pub fn confirm(&self, what: &str) -> Result<bool, String> {
         if self.options.dry_run {
-            self.format.line_always(&format!("Dry run: {what}"));
+            if self.format.json {
+                self.format.data(&serde_json::json!({"dry_run": true, "confirmation": what}))?;
+            } else {
+                self.format.line_always(&format!("Dry run: {what}"));
+            }
             return Ok(false);
         }
         if self.options.yes {

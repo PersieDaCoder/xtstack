@@ -29,6 +29,7 @@ lipo -create "${cli_bins[@]}" -output "$app/Contents/MacOS/xtstack"
 strip "$app/Contents/MacOS/xtstack-gui" "$app/Contents/MacOS/xtstack"
 minimum=$(otool -l "${bins[0]}" | awk '$1 == "minos" { print $2; exit }')
 cp packaging/icon/xtstack.icns "$app/Contents/Resources/xtstack.icns"
+install -m 755 packaging/macos/install.sh "$app/Contents/Resources/install-cli.sh"
 cp assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt THIRD-PARTY.md "$app/Contents/Resources/licenses/"
 sed -e "s/@VERSION@/$version/g" -e "s/@MINIMUM@/$minimum/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
 plutil -lint -s "$app/Contents/Info.plist"
@@ -65,6 +66,8 @@ cli_stage=$(mktemp -d)
 trap 'rm -rf "$stage" "$cli_stage"' EXIT
 mkdir -p "$cli_stage/xtstack-$version-macos-$arch"
 cp "$app/Contents/MacOS/xtstack" "$cli_stage/xtstack-$version-macos-$arch/xtstack"
+install -m 755 packaging/macos/install.sh "$cli_stage/xtstack-$version-macos-$arch/install.sh"
+install -m 644 packaging/macos/README.txt "$cli_stage/xtstack-$version-macos-$arch/README.txt"
 cli_tar="$dist/xtstack-$version-macos-$arch-cli.tar.gz"
 rm -f "$cli_tar"
 tar -C "$cli_stage" -czf "$cli_tar" "xtstack-$version-macos-$arch"

@@ -18,6 +18,7 @@ pub enum MetaCmd {
     Tags,
     /// People in the project (or organization)
     People {
+        /// Only people whose name contains this text
         #[arg(long)]
         wanted: Option<String>,
     },
@@ -29,10 +30,23 @@ pub fn run(command: MetaCmd, ctx: &Context) -> Result<(), String> {
         MetaCmd::Types => match ctx.read(&Read::Kinds(place))? {
             Data::Kinds(kinds) => {
                 if ctx.format.json {
-                    ctx.format.data(&kinds)?;
+                    let compact: Vec<serde_json::Value> = kinds
+                        .iter()
+                        .map(|k| {
+                            serde_json::json!({
+                                "name": k.name,
+                                "states": k.states.iter().map(|(name, category)| serde_json::json!({"name": name, "category": category})).collect::<Vec<_>>(),
+                            })
+                        })
+                        .collect();
+                    ctx.format.data(&compact)?;
                 } else {
                     let rows: Vec<Vec<String>> = kinds.iter().map(|k| vec![k.name.clone(), k.states.iter().map(|(s, c)| format!("{s} ({c})")).collect::<Vec<_>>().join(", ")]).collect();
-                    ctx.format.line_always(&text_columns(&rows, &["TYPE", "STATES"]));
+                    if rows.is_empty() {
+                        ctx.format.line("No work item types found.");
+                    } else {
+                        ctx.format.line_always(&text_columns(&rows, &["TYPE", "STATES"]));
+                    }
                 }
                 Ok(())
             }

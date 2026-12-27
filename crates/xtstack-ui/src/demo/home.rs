@@ -74,7 +74,18 @@ fn item(source: &WorkItem) -> ItemWatch {
 }
 
 pub fn home(app: &App) -> (HomeData, HomeData) {
-    let mut prs: Vec<PrWatch> = app.prs.iter().filter(|p| p.author == "Robin Demo").take(9).map(|p| watch(app, p)).collect();
+    let mut mine: Vec<PrWatch> = app.prs.iter().filter(|p| p.author == "Robin Demo").map(|p| watch(app, p)).collect();
+    // The older pull requests have nothing for this overview beyond being open: they count in
+    // "My pull requests" and match Inbox > Mine without pushing the attention rows off screen.
+    for watch in mine.iter_mut().skip(9) {
+        watch.auto_complete = true;
+        if let Some(checks) = &mut watch.checks {
+            for check in checks {
+                check.state = CheckState::Approved;
+            }
+        }
+    }
+    let mut prs = mine;
     prs.extend(app.prs.iter().filter(|p| p.author != "Robin Demo" && p.my_vote == Some(Vote::NoVote) && !p.draft).take(7).map(|p| watch(app, p)));
     let answered = app.prs.iter().find(|p| p.author != "Robin Demo" && p.my_vote == Some(Vote::Waiting) && p.open_threads > 0).map(|p| {
         let mut watch = watch(app, p);
@@ -105,7 +116,7 @@ pub fn home(app: &App) -> (HomeData, HomeData) {
             said(watch, name, count, when);
         }
     }
-    if let Some(ready) = prs.iter_mut().filter(|w| w.mine && !w.pr.conflicts && !w.pr.draft).last() {
+    if let Some(ready) = prs.iter_mut().take(9).filter(|w| w.mine && !w.pr.conflicts && !w.pr.draft).last() {
         pass(ready.checks.as_mut().map_or(&mut [], Vec::as_mut_slice));
     }
     if let Some(watch) = prs.last_mut() {

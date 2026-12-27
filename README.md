@@ -38,7 +38,7 @@ XTStack checks GitHub for the latest release when it starts. **Settings > Update
 
 ### Windows
 
-Run `xtstack-<version>-windows-x86_64-setup.exe`. It needs no administrator rights and adds a Start menu entry, a desktop shortcut and an uninstaller. A portable `.zip` is also available.
+Run `xtstack-<version>-windows-x86_64-setup.exe`. It needs no administrator rights and adds a Start menu entry, a desktop shortcut, an uninstaller, and the CLI folder to your user PATH. Open a new terminal to use `xtstack`. A portable `.zip` is also available; run `cli\xtstack.exe` from it.
 
 The files are not signed, so SmartScreen can stop the first start. Select **More info**, then **Run anyway**.
 
@@ -49,6 +49,14 @@ Open the `.dmg` and drag **XTStack** to **Applications**. The app is not notariz
 ```bash
 xattr -dr com.apple.quarantine "/Applications/XTStack.app"
 ```
+
+To put the CLI on PATH, run the installer inside the app (or in `xtstack-<version>-macos-<arch>-cli.tar.gz`):
+
+```bash
+/Applications/XTStack.app/Contents/Resources/install-cli.sh
+```
+
+It installs `xtstack` to `~/.local/bin` and adds that folder to your zsh, bash, fish or sh profile. Open a new terminal to use `xtstack`.
 
 ### Linux
 
@@ -83,7 +91,7 @@ chmod +x xtstack-*-linux-x86_64.AppImage
 ./xtstack-*-linux-x86_64.AppImage
 ```
 
-A `.tar.gz` with `install.sh` is also available. Linux needs glibc 2.35 or later (not RHEL 9), a Vulkan driver, and a Secret Service (GNOME Keyring or KWallet) to save your PATs.
+A `.tar.gz` with `install.sh` is also available; `install.sh` installs to `~/.local/bin` and adds it to your shell profile. Linux needs glibc 2.35 or later (not RHEL 9), a Vulkan driver, and a Secret Service (GNOME Keyring or KWallet) to save your PATs.
 
 ## First start
 
@@ -104,7 +112,7 @@ PATs are kept only in the system credential store: Keychain, Windows Credential 
 ## Current limits
 
 > [!WARNING]
-> Version 0.1.2. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
+> Version 0.1.3. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
 
 - **Sync** (top bar, Cmd+R on macOS, Ctrl+R elsewhere, or F5) reads the newest data now: lists, Home and the open work item or pull request. It does not use kept replies.
 - Lists are read again every 2 minutes. A work item is read again when its revision changed, and in full at least every 10 minutes. So a renamed person or area can show the old name for that long.
@@ -149,7 +157,7 @@ xtstack auth login --org varkeyeducation --project "Product Development - SXP" -
 xtstack auth list --json
 
 # Work items
-xtstack item list --mine --top 20
+xtstack item list --top 20
 xtstack item show 43731
 xtstack item update 43731 --state Active --field RemainingWork=4 --dry-run
 xtstack item update 43731 --state Active --field RemainingWork=4 --yes
@@ -190,9 +198,9 @@ An agent skill is included at `.agents/skills/xtstack/SKILL.md`. `.claude/skills
 
 The desktop packages include the CLI alongside the GUI:
 
-- Linux packages install `/usr/bin/xtstack` and `/usr/bin/xtstack-gui`.
-- macOS `XTStack.app/Contents/MacOS/xtstack` is the CLI; releases also include `xtstack-<version>-macos-<arch>-cli.tar.gz`.
-- Windows installs `xtstack.exe` in `%LOCALAPPDATA%\Programs\XTStack\cli`.
+- Linux packages install `/usr/bin/xtstack` and `/usr/bin/xtstack-gui`; `install.sh` in the `.tar.gz` installs to `~/.local/bin` and adds it to the shell profile.
+- macOS `XTStack.app/Contents/MacOS/xtstack` is the CLI. Run `/Applications/XTStack.app/Contents/Resources/install-cli.sh` or `install.sh` in `xtstack-<version>-macos-<arch>-cli.tar.gz` to install it to `~/.local/bin` and add it to the shell profile.
+- Windows installs `xtstack.exe` in `%LOCALAPPDATA%\Programs\XTStack\cli` and adds that folder to the user PATH.
 
 From source:
 

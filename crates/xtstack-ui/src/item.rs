@@ -19,8 +19,8 @@ fn nav(s: &App, k: &Kit, index: usize) -> El {
         pill(k, name, Look::Outline).help(help).disabled(!s.can_step(forward)).on_press(move |s: &mut App| s.step_item(forward)).build(k).key(key)
     };
     let place = match s.item_position() {
-        Some(at) => format!("{} of {}", at + 1, s.listed_len()),
-        None => "Not in the list".to_owned(),
+        Some(at) => format!("{} of {} \u{2014} {}", at + 1, s.listed_len(), s.list_scope()),
+        None => format!("Not in the list \u{2014} {}", s.list_scope()),
     };
     let mut bar = row().key("item-nav").w_full().h(44.0).px(16.0).gap(8.0).items_center().children(
         (!s.from_home).then(|| pill(k, "Back to list", Look::Outline).help("One step back (Esc)").on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx)).build(k).key("item-back")),

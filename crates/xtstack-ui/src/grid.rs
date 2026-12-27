@@ -73,10 +73,15 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool) -> Cell {
     let edited = s.is_edited(&key);
     let marked = s.marked.contains(&key);
     let adds = s.home == Screen::Sprint && item.kind != "Task" && s.selected.as_ref() == Some(&key);
-    let hours = |value: Option<xtstack_core::model::Hours>, name: &str| match value {
-        Some(value) => Cell::text(format!("{value} h")).mono(),
-        None if plan && missing_plan(item) => Cell::el(words("Missing", BODY, t.danger).label(format!("{name} is missing"))),
-        None => Cell::text(""),
+    let hours = |value: Option<xtstack_core::model::Hours>, name: &str| {
+        if s.home == Screen::Sprint && crate::app::is_done(&item.state) {
+            return Cell::text("");
+        }
+        match value {
+            Some(value) => Cell::text(format!("{value} h")).mono(),
+            None if plan && missing_plan(item) => Cell::el(words("Missing", BODY, t.danger).label(format!("{name} is missing"))),
+            None => Cell::text(""),
+        }
     };
     match column {
         "org" => Cell::text(item.org.clone()).muted(),

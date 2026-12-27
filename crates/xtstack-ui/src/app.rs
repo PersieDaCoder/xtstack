@@ -1009,6 +1009,28 @@ impl App {
         }
     }
 
+    pub fn list_scope(&self) -> String {
+        match self.home {
+            Screen::Sprint => self.board.current().map_or_else(|| "Sprint".to_owned(), |s| s.name.clone()),
+            Screen::Query => {
+                let name = self.queries.name.text.trim();
+                if name.is_empty() { "Query results".to_owned() } else { format!("query \u{201C}{name}\u{201D}") }
+            }
+            _ => {
+                let search = self.search.text.trim();
+                if !search.is_empty() {
+                    format!("search \u{2018}{search}\u{2019}")
+                } else if let Some(project) = self.current_project() {
+                    format!("{} / {}", project.org, project.project)
+                } else if self.is_filtered() {
+                    "filtered work items".to_owned()
+                } else {
+                    "All projects".to_owned()
+                }
+            }
+        }
+    }
+
     pub fn nested_row(&self, home: Screen, at: usize) -> Row {
         match home {
             Screen::Sprint => self.board.rows[at],

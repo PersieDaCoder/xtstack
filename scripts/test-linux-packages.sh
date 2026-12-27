@@ -20,3 +20,5 @@ run opensuse/tumbleweed "zypper -n --no-gpg-checks install /dist/$base.rpm >/dev
 if [ "$arch" = x86_64 ]; then
   run archlinux:latest "pacman -Syu --noconfirm --disable-sandbox >/dev/null && pacman -U --noconfirm --disable-sandbox /dist/$base.pkg.tar.zst >/dev/null && $check"
 fi
+tar_check='set -e; d=$(mktemp -d); tar -xzf /dist/'"$base"'.tar.gz -C "$d"; HOME="$d/home" SHELL=/bin/bash PREFIX="$d/home/.local" PATH=/usr/bin:/bin sh "$d/'"$base"'/install.sh" >/dev/null; test -x "$d/home/.local/bin/xtstack"; grep -Fq "# >>> xtstack PATH >>>" "$d/home/.bashrc"; test "$(env -i HOME="$d/home" PATH=/usr/bin:/bin bash --noprofile --norc -c '\''. "$HOME/.bashrc"; command -v xtstack'\'')" = "$d/home/.local/bin/xtstack"; HOME="$d/home" SHELL=/bin/bash PREFIX="$d/home/.local" PATH=/usr/bin:/bin sh "$d/'"$base"'/install.sh" --uninstall >/dev/null; test ! -e "$d/home/.local/bin/xtstack"; ! grep -Fq "# >>> xtstack PATH >>>" "$d/home/.bashrc"; echo ok'
+run ubuntu:24.04 "$tar_check"

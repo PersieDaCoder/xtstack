@@ -28,6 +28,8 @@ jobs:
         run: scripts/linux-docker.sh test
         env:
           CARGO_BUILD_JOBS: "4"
+      - name: Test install PATH registration
+        run: scripts/test-install-path.sh
       - name: Headless snapshot
         run: scripts/linux-docker.sh shell scripts/smoke-linux.sh
       - name: Package x86_64
@@ -74,12 +76,23 @@ jobs:
       - name: Install, start and uninstall
         shell: pwsh
         run: |
+          $beforeUserPath = [Environment]::GetEnvironmentVariable('Path','User')
           $setup = (Get-ChildItem dist\*-setup.exe).FullName
           Start-Process $setup -ArgumentList '/S' -Wait
           $exe = "$env:LOCALAPPDATA\Programs\XTStack\XTStack.exe"
           if (-not (Test-Path $exe)) { throw "not installed" }
           $cli = "$env:LOCALAPPDATA\Programs\XTStack\cli\xtstack.exe"
           if (-not (Test-Path $cli)) { throw "CLI not installed" }
+          $userPath = [Environment]::GetEnvironmentVariable('Path','User')
+          if ($userPath -notlike "*$env:LOCALAPPDATA\Programs\XTStack\cli*") { throw "CLI folder not added to user PATH" }
+          $oldPath = $env:Path
+          try {
+            $env:Path = "$env:LOCALAPPDATA\Programs\XTStack\cli;$env:Path"
+            $found = (Get-Command xtstack.exe).Source
+            if ($found -ne $cli) { throw "xtstack not found on temporary PATH: $found" }
+          } finally {
+            $env:Path = $oldPath
+          }
           $cliPaths = Start-Process $cli -ArgumentList '--json','paths' -PassThru -Wait
           if ($cliPaths.ExitCode -ne 0) { throw "CLI --paths failed with $($cliPaths.ExitCode)" }
           $paths = Start-Process $exe -ArgumentList '--paths' -PassThru
@@ -102,6 +115,9 @@ jobs:
           Start-Sleep 5
           if (Test-Path $exe) { throw "not removed" }
           if (Test-Path $cli) { throw "CLI not removed" }
+          $userPath = [Environment]::GetEnvironmentVariable('Path','User')
+          if ($userPath -like "*$env:LOCALAPPDATA\Programs\XTStack\cli*") { throw "CLI folder still on user PATH" }
+          if ($userPath -ne $beforeUserPath) { throw "user PATH was not restored: $userPath" }
       - uses: actions/upload-artifact@v4
         with:
           name: xtstack-windows
@@ -123,6 +139,19 @@ jobs:
         run: cargo test --workspace --locked
       - name: Package
         run: scripts/package-macos.sh
+      - name: Test CLI tarball and PATH setup
+        run: |
+          scripts/test-install-path.sh
+          cli=$(ls dist/*-cli.tar.gz | head -1)
+          d=$(mktemp -d)
+          tar -xzf "$cli" -C "$d"
+          HOME="$d/home" SHELL=/bin/zsh PREFIX="$d/home/.local" PATH=/usr/bin:/bin sh "$d"/xtstack-*/install.sh >/dev/null
+          test -x "$d/home/.local/bin/xtstack"
+          test "$(env -i HOME="$d/home" PATH=/usr/bin:/bin zsh -f -c '. "$HOME/.zshrc"; command -v xtstack')" = "$d/home/.local/bin/xtstack"
+          env -i HOME="$d/home" PATH="$d/home/.local/bin:/usr/bin:/bin" xtstack paths >/dev/null
+          HOME="$d/home" SHELL=/bin/zsh PREFIX="$d/home/.local" sh "$d"/xtstack-*/install.sh --uninstall >/dev/null
+          test ! -e "$d/home/.local/bin/xtstack"
+          ! grep -Fq '# >>> xtstack PATH >>>' "$d/home/.zshrc"
       - uses: actions/upload-artifact@v4
         with:
           name: xtstack-macos

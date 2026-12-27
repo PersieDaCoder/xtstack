@@ -1,6 +1,7 @@
 mod admin;
 mod auth;
 mod context;
+mod diff;
 mod home;
 mod items;
 mod meta;
@@ -116,11 +117,13 @@ pub enum Command {
     },
     /// Home summary
     Home {
+        /// Read every project and pull request instead of the short list
         #[arg(long)]
         deep: bool,
     },
     /// Local audit log
     Log {
+        /// Show this many newest log entries
         #[arg(long, default_value_t = 20)]
         count: usize,
     },
@@ -190,6 +193,7 @@ pub enum Command {
     Api(admin::ApiCmd),
     /// Generate shell completions
     Completions {
+        /// Shell to generate completions for
         #[arg(value_enum)]
         shell: clap_complete::Shell,
     },

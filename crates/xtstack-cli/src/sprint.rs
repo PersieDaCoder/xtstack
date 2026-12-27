@@ -43,7 +43,11 @@ pub fn run_sprint(command: SprintCmd, ctx: &Context) -> Result<(), String> {
                     .iter()
                     .map(|s| vec![s.id.clone(), s.name.clone(), s.path.clone(), s.start.clone().unwrap_or_default(), s.finish.clone().unwrap_or_default()])
                     .collect();
-                ctx.format.line_always(&text_columns(&rows, &["ID", "NAME", "PATH", "START", "FINISH"]));
+                if rows.is_empty() {
+                    ctx.format.line("No sprints found.");
+                } else {
+                    ctx.format.line_always(&text_columns(&rows, &["ID", "NAME", "PATH", "START", "FINISH"]));
+                }
                 for note in &plan.notes {
                     ctx.format.line(note);
                 }
@@ -78,12 +82,16 @@ pub fn run_sprint(command: SprintCmd, ctx: &Context) -> Result<(), String> {
                 ctx.format.data(&set)?;
             } else {
                 ctx.format.line(&format!("sprint: {} ({})", chosen.name, chosen.path));
-                let rows: Vec<Vec<String>> = set
-                    .items
-                    .iter()
-                    .map(|i| vec![i.id.to_string(), i.kind.clone(), i.state.clone(), i.assigned_to.clone(), i.title.clone(), i.remaining_work.map(|h| h.to_string()).unwrap_or_default()])
-                    .collect();
-                ctx.format.line_always(&text_columns(&rows, &["ID", "TYPE", "STATE", "ASSIGNEE", "TITLE", "REMAINING"]));
+                if set.items.is_empty() {
+                    ctx.format.line("No items in this sprint.");
+                } else {
+                    let rows: Vec<Vec<String>> = set
+                        .items
+                        .iter()
+                        .map(|i| vec![i.id.to_string(), i.kind.clone(), i.state.clone(), i.assigned_to.clone(), i.title.clone(), i.remaining_work.map(|h| h.to_string()).unwrap_or_default()])
+                        .collect();
+                    ctx.format.line_always(&text_columns(&rows, &["ID", "TYPE", "STATE", "ASSIGNEE", "TITLE", "REMAINING"]));
+                }
                 for note in &set.notes {
                     ctx.format.line(note);
                 }
@@ -109,7 +117,11 @@ pub fn run_board(command: BoardCmd, ctx: &Context) -> Result<(), String> {
                             b.name.clone(),
                             b.columns
                                 .iter()
-                                .map(|c| format!("{}({}){}", c.name, c.limit, if c.states.is_empty() { String::new() } else { format!(" [{}]", c.states.values().cloned().collect::<Vec<_>>().join("/")) }))
+                                .map(|c| {
+                                    let limit = if c.limit > 0 { format!(" (limit {})", c.limit) } else { String::new() };
+                                    let states = if c.states.is_empty() { String::new() } else { format!(" [{}]", c.states.values().cloned().collect::<Vec<_>>().join("/")) };
+                                    format!("{}{}{}", c.name, limit, states)
+                                })
                                 .collect::<Vec<_>>()
                                 .join(", "),
                         ]
@@ -128,6 +140,7 @@ pub enum BacklogCmd {
     List,
     /// List work items in a backlog
     Items {
+        /// Backlog ID
         #[arg(long)]
         id: String,
     },

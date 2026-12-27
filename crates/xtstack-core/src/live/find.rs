@@ -110,15 +110,21 @@ pub(super) fn quoted(text: &str) -> String {
 }
 
 pub fn search_items_with(transport: &dyn Transport, found: Import, place: &Project, words: &str) -> Result<ItemSet, String> {
-    let words = quoted(words.trim());
-    if words.is_empty() {
+    let raw = words.trim();
+    if raw.is_empty() {
         return Err("Enter a word to search for.".into());
     }
+    let quoted_words = quoted(raw);
+    let number = raw.bytes().all(|b| b.is_ascii_digit()).then(|| raw.parse::<u32>().ok()).flatten();
+    let by_id = number.map_or_else(String::new, |id| format!(" OR [System.Id] = {id}"));
     let query = format!(
-        "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND ([System.Title] CONTAINS WORDS '{words}' \
-         OR [System.Description] CONTAINS WORDS '{words}') ORDER BY [System.ChangedDate] DESC"
+        "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND ([System.Title] CONTAINS WORDS '{quoted_words}' \
+         OR [System.Description] CONTAINS WORDS '{quoted_words}'{by_id}) ORDER BY [System.ChangedDate] DESC"
     );
     let mut set = super::hub::run_query_with(transport, found, place, None, &query)?;
+    if set.items.is_empty() && let Some(id) = number {
+        set.notes.push(format!("No work item {id} was found in {}/{}; use `xtstack item show {id}` to open an ID in any project.", place.org, place.project));
+    }
     if set.rows.len() == SEARCH_CUT {
         set.notes.push(format!("Azure DevOps gave {SEARCH_CUT} results, so there can be more. Add a word."));
     }
