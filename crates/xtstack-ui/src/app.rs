@@ -762,6 +762,18 @@ impl App {
         self.mode == Mode::Demo || self.sends()
     }
 
+    /// True when the selected item is open on the item screen but its detail read
+    /// has not succeeded (loading or an error): its list row must not act like a
+    /// readable, editable item.
+    pub fn current_item_unready(&self) -> bool {
+        self.screen == Screen::Item
+            && self.selected.as_ref().is_some_and(|key| !self.details.contains_key(key) || self.item_errors.contains_key(key))
+    }
+
+    pub fn item_read_failed(&self, key: &str) -> bool {
+        self.item_errors.contains_key(key) && !self.details.contains_key(key)
+    }
+
     pub fn item_key(&self, index: usize) -> String {
         let item = &self.items[index];
         key_of(&item.org, item.id)
@@ -1324,7 +1336,7 @@ impl App {
     }
 
     pub fn can_review(&self) -> bool {
-        self.can_write() && self.draft.as_ref().is_some_and(|d| d.problem(self.today).is_none()) && !self.pending().is_empty()
+        self.can_write() && !self.current_item_unready() && self.draft.as_ref().is_some_and(|d| d.problem(self.today).is_none()) && !self.pending().is_empty()
     }
 
     pub fn open_review(&mut self) {
@@ -1449,7 +1461,7 @@ impl App {
     }
 
     pub fn open_delete(&mut self) {
-        if let (true, Some(item)) = (self.can_write(), self.selected.clone()) {
+        if let (true, Some(item)) = (self.can_write() && !self.current_item_unready(), self.selected.clone()) {
             self.out.snag = None;
             self.delete = Some(DeleteDialog { item, typed: TextEdit::new(""), opened: Instant::now() });
         }

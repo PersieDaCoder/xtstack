@@ -65,6 +65,7 @@ impl App {
         let Some((comment, version, text)) = self.talk().and_then(|t| t.edit.as_ref()).map(|(c, v, t)| (*c, *v, t.clone())) else { return };
         let html = export(&text);
         if is_blank(&html) {
+            self.notice = Some("Write a comment before saving.".into());
             return;
         }
         let old = self.comment(comment).map(|c| xtstack_core::html::to_text(&c.html)).unwrap_or_default();

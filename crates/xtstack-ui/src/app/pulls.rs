@@ -340,20 +340,34 @@ impl App {
         let (title, button, how) = if merge.auto { ("SET AUTO-COMPLETE", "Set auto-complete", Finish::AutoComplete { seen, options }) } else { ("COMPLETE PULL REQUEST", "Complete", Finish::Complete { seen, options }) };
         let branch = format!("{} into {}", overview.pr.source_branch, overview.pr.target_branch);
         let waiting: Vec<String> = overview.blockers().map(|c| format!("{} ({})", c.name, check_name(c.state).to_lowercase())).collect();
+        let conflicts = overview.merge == "conflicts";
+        let message_shown = if message.is_empty() { "Azure DevOps default" } else { message.as_str() };
         let mut plan = Plan::new(title, self.pr_line(), button.into(), Write::Finish { pr, how })
             .row("Merge", "", &branch)
             .row("Merge type", "", strategy_name(merge.strategy))
             .row("Delete source branch", "", yes(merge.delete_source))
             .row("Complete linked work items", "", yes(merge.close_items))
+            .row("Merge message", "", message_shown)
             .then(Then::Pr(key));
-        if !message.is_empty() {
-            plan = plan.text("Merge message", &message);
+        let mut warn = Vec::new();
+        if conflicts {
+            warn.push("Merge conflicts: this pull request cannot merge until they are resolved.".to_owned());
         }
-        plan = match (merge.auto, waiting.is_empty()) {
-            (true, false) => plan.warn(format!("Azure DevOps merges when these pass: {}.", waiting.join(", "))),
-            (true, true) => plan.warn("All policies pass now, so Azure DevOps can merge at once."),
-            (false, _) => plan.danger(),
-        };
+        if merge.auto {
+            if waiting.is_empty() {
+                if !conflicts {
+                    warn.push("All policies pass now, so Azure DevOps can merge at once.".into());
+                }
+            } else {
+                warn.push(format!("Azure DevOps merges when these pass: {}.", waiting.join(", ")));
+            }
+        }
+        if !warn.is_empty() {
+            plan = plan.warn(warn.join(" "));
+        }
+        if conflicts || !merge.auto {
+            plan = plan.danger();
+        }
         self.open_plan(plan);
     }
 

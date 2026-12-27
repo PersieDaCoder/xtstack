@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use rune::{Color, El, TextEdit, TextHighlight, Tx, col, el, icon, row};
 use rune_kit::{Combobox, ComboboxOption, Dialog, Kit, Menu, MenuItem, TextInput};
+use xtstack_core::model::ItemRef;
 
 use crate::app::{ALL_PROJECTS, App, Body, Change, DELETE_KEY, Extra, Facet, Field, Pane, SEARCH_KEY, Screen, Slot, is_long};
 use crate::icons;
@@ -610,7 +611,7 @@ pub fn id_button(s: &App, k: &Kit, index: usize, key: &'static str) -> El {
 
 fn extra(s: &App, k: &Kit, at: usize, extra: &Extra, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
-    let shown = |name: String, body: El| row().w_full().min_h(28.0).gap(12.0).items_center().child(col().w(96.0).child(label(name, t.second).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(body));
+    let shown = |name: String, body: El| row().w_full().min_h(28.0).gap(12.0).items_center().child(col().w(128.0).child(label(name, t.second).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(body));
     if !s.can_write() {
         return shown(extra.name.clone(), value(if extra.value.is_empty() { "Not set".to_owned() } else { extra.value.clone() }, BODY, t.ink));
     }
@@ -623,7 +624,35 @@ fn extra(s: &App, k: &Kit, at: usize, extra: &Extra, layer: &mut Vec<El>) -> El 
     shown(extra.name.clone(), field(k, edit.focused, input))
 }
 
-fn more_facts(s: &App, k: &Kit, index: usize, facts: El, layer: &mut Vec<El>) -> El {
+fn parent_fact(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>, preview: bool) -> Option<El> {
+    let t = tone(k.dark);
+    let key = s.item_key(index);
+    let target = s.details.get(&key).and_then(|d| d.parent.clone());
+    let open = |target: &ItemRef, label: String| {
+        let target = target.clone();
+        pill(k, "Open", Look::Outline)
+            .help(format!("Open parent {label}"))
+            .on_press(move |s: &mut App, _: &mut rune::Tx| s.follow(&target))
+            .build(k)
+            .key("parent")
+    };
+    if s.can_write() {
+        let mut control = row().w_full().gap(8.0).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(chooser(s, k, Slot::Parent, layer)));
+        if !preview && let Some(target) = target {
+            control = control.child(open(&target, format!("{} {}", target.id, target.title)));
+        }
+        Some(fact(k, "Parent", control))
+    } else {
+        let label = target.as_ref().map_or_else(|| "No parent".to_owned(), |p| format!("{} {}", p.id, p.title));
+        let mut control = row().w_full().gap(8.0).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(value(label.clone(), BODY, t.ink)));
+        if !preview && let Some(target) = target {
+            control = control.child(open(&target, label));
+        }
+        Some(fact(k, "Parent", control))
+    }
+}
+
+fn more_facts(s: &App, k: &Kit, index: usize, facts: El, layer: &mut Vec<El>, preview: bool) -> El {
     let t = tone(k.dark);
     let item = &s.items[index];
     let mut facts = facts;
@@ -631,15 +660,20 @@ fn more_facts(s: &App, k: &Kit, index: usize, facts: El, layer: &mut Vec<El>) ->
         let have = s.draft.as_ref().map(|d| d.tags.clone()).unwrap_or_default();
         facts = facts
             .child(fact(k, "Priority", chooser(s, k, Slot::Priority, layer)))
-            .child(fact(k, "Area", chooser(s, k, Slot::Area, layer)))
-            .child(fact(k, "Parent", chooser(s, k, Slot::Parent, layer)))
-            .child(fact(k, "Tags", tags(s, k, Slot::Tag, &have, layer)));
+            .child(fact(k, "Area", chooser(s, k, Slot::Area, layer)));
+        if let Some(parent) = parent_fact(s, k, index, layer, preview) {
+            facts = facts.child(parent);
+        }
+        facts = facts.child(fact(k, "Tags", tags(s, k, Slot::Tag, &have, layer)));
     } else {
         let or = |text: String| if text.is_empty() { "Not set".to_owned() } else { text };
         facts = facts
             .child(fact(k, "Priority", value(or(item.priority.map(|p| p.to_string()).unwrap_or_default()), BODY, t.ink)))
-            .child(fact(k, "Area", value(item.area.clone(), BODY, t.ink)))
-            .child(fact(k, "Tags", value(or(item.tags.clone()), BODY, t.ink)));
+            .child(fact(k, "Area", value(item.area.clone(), BODY, t.ink)));
+        if let Some(parent) = parent_fact(s, k, index, layer, preview) {
+            facts = facts.child(parent);
+        }
+        facts = facts.child(fact(k, "Tags", value(or(item.tags.clone()), BODY, t.ink)));
     }
     for (at, one) in s.extras(index).iter().enumerate() {
         facts = facts.child(extra(s, k, at, one, layer));
@@ -668,7 +702,7 @@ pub fn facts(s: &App, k: &Kit, index: usize, preview: bool, layer: &mut Vec<El>)
         .child(line(s, k, "Start date", "edit-start", Field::Start))
         .child(line(s, k, "Finish date", "edit-finish", Field::Finish));
     if !preview {
-        return more_facts(s, k, index, facts, layer);
+        return more_facts(s, k, index, facts, layer, preview);
     }
     facts.child(fact(k, "Children", value(children, BODY, t.ink)))
 }
@@ -711,9 +745,11 @@ pub fn more_menu(s: &App, k: &Kit, _with_open: bool, layer: &mut Vec<El>) -> El 
         s.open_menu = None;
         s.copy_link(tx);
     }))
-    .item(MenuItem::new("Delete").key("delete-item").danger(true).aria_disabled(!s.can_write()).on_select_tx(|s: &mut App, _: &mut Tx| {
+    .item(MenuItem::new("Delete").key("delete-item").danger(true).aria_disabled(!s.can_write() || s.current_item_unready()).on_select_tx(|s: &mut App, _: &mut Tx| {
         s.open_menu = None;
-        s.open_delete();
+        if !s.current_item_unready() {
+            s.open_delete();
+        }
     }))
     .build(k, layer)
 }

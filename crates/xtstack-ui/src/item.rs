@@ -65,6 +65,7 @@ fn title_edit(s: &App, k: &Kit) -> El {
 fn heading(s: &App, k: &Kit, index: usize) -> El {
     let t = tone(k.dark);
     let item = &s.items[index];
+    let ready = s.details.contains_key(&s.item_key(index)) && !s.item_errors.contains_key(&s.item_key(index));
     let state = s.draft.as_ref().map_or(item.state.as_str(), |d| d.state.as_str());
     let person = if item.assigned_to.is_empty() { "Nobody".to_owned() } else { item.assigned_to.clone() };
     let mut line = row()
@@ -76,7 +77,7 @@ fn heading(s: &App, k: &Kit, index: usize) -> El {
         .child(status(k, state))
         .child(person_avatar(s, k, &person, BODY, t.second, 26.0))
         .child(row().grow(1.0));
-    if !item.changed.is_empty() {
+    if ready && !item.changed.is_empty() {
         line = line.child(words(format!("Changed {} \u{00B7} rev {}", short_time(&item.changed), item.rev), BODY, t.second).truncate());
     }
     let title = if item.title.is_empty() { "No title".to_owned() } else { item.title.clone() };
@@ -87,7 +88,7 @@ fn heading(s: &App, k: &Kit, index: usize) -> El {
         .pt(4.0)
         .pb(14.0)
         .gap(8.0)
-        .child(if s.can_write() { title_edit(s, k) } else { words(title, SCREEN_TITLE, t.ink).key("item-title").role("heading").wrap().selectable(true) })
+        .child(if s.can_write() && ready { title_edit(s, k) } else { words(title, SCREEN_TITLE, t.ink).key("item-title").role("heading").wrap().selectable(true) })
         .child(line)
 }
 
@@ -146,8 +147,22 @@ fn reading(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
                 .child(pill(k, "Try again", Look::Outline).on_press(move |s: &mut App| s.load_item(index)).build(k).key("item-retry")),
         );
     }
-    if detail.is_none() && item.rev == 0 {
-        return page.child(if loading { note(k, "Reading the work item.").key("item-reading") } else { col() });
+    if detail.is_none() || (s.item_errors.contains_key(&key) && s.can_write()) {
+        if loading {
+            return page.child(note(k, "Reading the work item.").key("item-reading"));
+        }
+        if s.item_errors.contains_key(&key) {
+            page = page.child(note(k, "Only the list row is shown. The description, fields, comments, links and history stay hidden until the work item can be read.").key("item-error-note"));
+            if !s.can_write() {
+                return page
+                    .child(text::body(s, k, Body::Description, "description", &item.description_html, 40, layer))
+                    .child(text::body(s, k, Body::Criteria, "criteria", &item.acceptance_html, 40, layer));
+            }
+            return page;
+        }
+        if item.rev == 0 {
+            return page.child(col());
+        }
     }
     if let Some(repro) = s.draft.as_ref().and_then(|d| d.repro.as_ref()) {
         page = page.child(text::body(s, k, Body::Repro, "repro", repro.source(), 40, layer));
@@ -156,7 +171,7 @@ fn reading(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
         .child(text::body(s, k, Body::Description, "description", &item.description_html, 40, layer))
         .child(text::body(s, k, Body::Criteria, "criteria", &item.acceptance_html, 40, layer));
     let Some(detail) = detail else {
-        return if loading { page.child(note(k, "Reading comments, links and history.").key("item-reading")) } else { page };
+        return page;
     };
     for (i, error) in detail.errors.iter().enumerate() {
         page = page.child(words(error.clone(), BODY, t.danger).key(format!("item-part-error-{i}")).wrap());
@@ -208,8 +223,10 @@ fn comments(s: &App, k: &Kit, detail: &ItemDetail, layer: &mut Vec<El>) -> El {
         if let Some((_, _, edit)) = open {
             let pad = text::pad(s, k, Pad::OldComment, Pad::OldComment.tag(), "Comment", "", edit, (2, 14), layer);
             let cancel = pill(k, "Cancel", Look::Outline).on_press(|s: &mut App| if let Some(talk) = s.talk_mut() { talk.edit = None }).build(k).key("comment-cancel");
-            let save = pill(k, "Save comment", Look::Primary).on_press(|s: &mut App| s.plan_edit_comment()).build(k).key("comment-save");
-            out = out.child(shell(i, &comment.author.name, &comment.when, None).child(pad).child(row().w_full().gap(8.0).child(row().grow(1.0)).child(cancel).child(save)));
+            let blank = xtstack_core::html::is_blank(&crate::rich::export(edit));
+            let save = pill(k, "Save comment", Look::Primary).disabled(blank).on_press(|s: &mut App| s.plan_edit_comment()).build(k).key("comment-save");
+            let buttons = row().w_full().gap(8.0).items_center().children(blank.then(|| words("Write a comment before saving.", BODY, t.second).key("comment-edit-problem"))).child(row().grow(1.0)).child(cancel).child(save);
+            out = out.child(shell(i, &comment.author.name, &comment.when, None).child(pad).child(buttons));
             continue;
         }
         let buttons = (comment.mine && s.can_write()).then(|| {
@@ -396,16 +413,11 @@ fn new_links(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 fn family(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
-    let mut out = col().w_full().gap(12.0);
+    let out = col().w_full().gap(12.0);
     let key = s.item_key(index);
     let Some(detail) = s.details.get(&key) else {
-        return if s.item_loading.contains(&key) { out.child(note(k, "Reading parent, children and links.")) } else { out };
+        return if s.item_loading.contains(&key) { out.child(note(k, "Reading children and links.")) } else { out };
     };
-    let parent = section(k, "Parent".into(), "item-parent");
-    out = out.child(match &detail.parent {
-        Some(target) => parent.child(reference(k, "parent".into(), target, None)),
-        None => parent.child(note(k, "No parent.")),
-    });
     let left: f64 = detail.children.iter().filter_map(|c| c.remaining).map(|h| h.get()).sum();
     let mut title = counted("Children", detail.children.len());
     if detail.children.iter().any(|c| c.remaining.is_some()) {
@@ -434,7 +446,7 @@ fn family(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
             children = children.child(row().w_full().gap(8.0).child(add).child(split));
         }
     }
-    out.child(rule(k)).child(children).child(rule(k)).child(links)
+    out.child(children).child(rule(k)).child(links)
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
@@ -446,12 +458,15 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         col().key(key).h_full().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).role("region").label(name).px(16.0).py(16.0)
     };
     let main = pane(format!("item-main-{id}"), "Description, comments and history").child(reading(s, k, index, layer));
+    let ready = s.details.contains_key(&id) && !s.item_errors.contains_key(&id);
     let side = pane(format!("item-side-{id}"), "Fields, parent, children and links")
         .gap(12.0)
         .fill(t.panel)
-        .child(facts(s, k, index, false, layer))
-        .child(rule(k))
-        .child(family(s, k, index, layer));
+        .child(if ready {
+            col().w_full().gap(12.0).child(facts(s, k, index, false, layer)).child(rule(k)).child(family(s, k, index, layer))
+        } else {
+            col().w_full().gap(8.0).child(note(k, "Fields, parent, children and links stay hidden until the work item can be read.").key("item-unready-side"))
+        });
     let foot = row()
         .key("item-foot")
         .w_full()

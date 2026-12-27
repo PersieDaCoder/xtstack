@@ -5,7 +5,7 @@ use rune_kit::{Dialog, Kit, TextArea, TextInput};
 
 use crate::app::{App, PrPage, Target, check_name, short_time, strategy_name, vote_label};
 use crate::inbox::vote_mark;
-use crate::parts::{Look, Picker, avatar_at, chip, dot, fact, field, label, note, person_avatar, picker, pill, rule, words};
+use crate::parts::{Look, Picker, avatar_at, chip, dot, fact, field, label, note, person_avatar, picker, picker_combobox, pill, rule, words};
 use crate::theme::{BODY, BODY_LONG, DATA, tone};
 use crate::work::empty;
 
@@ -49,12 +49,13 @@ pub fn input(k: &Kit, key: &'static str, name: &'static str, hint: &'static str,
             hit
         })
         .build(k)
-        .key(key);
+        .key(key)
+        .label(name);
     field(k, edit.focused, input).clip_x()
 }
 
 pub fn area(k: &Kit, key: &'static str, name: &'static str, hint: &'static str, edit: &TextEdit, get: fn(&mut App) -> Option<&mut TextEdit>, rows: (usize, usize)) -> El {
-    let input = TextArea::new(edit).plain().width(None).auto_grow(rows.0, rows.1).return_inserts_newline(true).label(name).placeholder(hint).on_edit_opt(move |s: &mut App| get(s)).build(k).key(key);
+    let input = TextArea::new(edit).plain().width(None).auto_grow(rows.0, rows.1).return_inserts_newline(true).label(name).placeholder(hint).on_edit_opt(move |s: &mut App| get(s)).build(k).key(key).label(name);
     field(k, edit.focused, input)
 }
 
@@ -389,8 +390,9 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             }
         },
     };
-    let kind = picker(s, k, choose, layer);
+    let kind = picker_combobox(s, k, choose, layer);
     let waiting = o.blockers().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let conflicts = o.merge == "conflicts";
     let body = col()
         .key("merge-body")
         .w_full()
@@ -398,19 +400,26 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .pb(20.0)
         .gap(12.0)
         .child(words(format!("{} into {}", o.pr.source_branch, o.pr.target_branch), BODY_LONG, t.ink).wrap())
+        .children(conflicts.then(|| words("Merge conflicts: this pull request cannot merge until they are resolved.", BODY, t.danger).key("merge-conflicts").wrap()))
         .children((!waiting.is_empty()).then(|| words(format!("Not passed yet: {}.", waiting.join(", ")), BODY, t.second).wrap()))
         .child(fact(k, "Merge type", row().child(kind)))
-        .child(check_box(k, "merge-delete", "Delete the source branch", merge.delete_source, |s| {
+        .child(check_box(k, "merge-delete", "Delete source branch", merge.delete_source, |s| {
             if let Some(m) = &mut s.pulls.merge {
                 m.delete_source = !m.delete_source;
             }
         }))
-        .child(check_box(k, "merge-close", "Complete the linked work items", merge.close_items, |s| {
+        .child(check_box(k, "merge-close", "Complete linked work items", merge.close_items, |s| {
             if let Some(m) = &mut s.pulls.merge {
                 m.close_items = !m.close_items;
             }
         }))
-        .child(area(k, "merge-message", "Merge message", "Merge message: empty uses the one of Azure DevOps", &merge.message, |s| s.pulls.merge.as_mut().map(|m| &mut m.message), (2, 8)));
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(label("Merge message", t.second))
+                .child(area(k, "merge-message", "Merge message", "Empty uses the message of Azure DevOps", &merge.message, |s| s.pulls.merge.as_mut().map(|m| &mut m.message), (2, 8))),
+        );
     let foot = row()
         .w_full()
         .gap(8.0)

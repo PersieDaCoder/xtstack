@@ -415,7 +415,8 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .on_pick(|s: &mut App, i, _: &mut Tx| s.set_split(i == 1))
         .build(k);
     let narrow = window < 1360.0;
-    let title = col()
+    let conflicts = pr.conflicts || s.pulls.overview.as_ref().is_some_and(|o| o.merge == "conflicts");
+    let mut title = col()
         .w(0.0)
         .grow(1.0)
         .min_w(0.0)
@@ -423,6 +424,9 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .child(words(pr.title.clone(), ITEM_TITLE, t.ink).key("pr-title").truncate())
         .child(words(format!("{} / {} {}", pr.org, pr.repo, pr.id), DATA, t.second).truncate())
         .child(words(format!("{} \u{2190} {}", pr.target_branch, pr.source_branch), DATA, t.second).key("pr-branches").wrap_anywhere());
+    if conflicts {
+        title = title.child(row().key("pr-conflicts").gap(6.0).items_center().child(dot(t.danger)).child(words("Merge conflicts", BODY, t.danger)));
+    }
     let back = (!s.from_home).then(|| {
         icon_pill(k, &crate::icons::BACK, "Inbox", "One step back (Esc)")
             .key("back")
