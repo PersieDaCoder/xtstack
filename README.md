@@ -107,7 +107,7 @@ A `.tar.gz` with `install.sh` is also available; `install.sh` installs to `~/.lo
 | Identity | Read | The name of the account |
 | Project and Team | Read | The list of projects and teams |
 
-PATs are kept only in the system credential store: Keychain, Windows Credential Manager or Secret Service. To try the app without an account, start it with `--demo`.
+On macOS PATs are kept in a 0600 permission file in `~/.config/xtstack/secrets` so app updates do not prompt for the login keychain password. On Windows and Linux PATs stay in Windows Credential Manager or Secret Service. To try the app without an account, start it with `--demo`.
 
 ## Current limits
 
@@ -190,7 +190,7 @@ Global flags: `--org`, `--project`, `--account`, `--team`, `--json`, `--dry-run`
 
 Writes show a preview and ask before sending unless `--yes` is passed; `--dry-run` never sends. Deletes need a matching `--confirm` value. The CLI writes the same `audit.jsonl` as the app. For headless use without a keychain, set `XTSTACK_PAT` together with `--org` (and `--project`): the PAT is used for that process and not saved.
 
-The CLI accepts only personal access tokens (PATs), same as the desktop app. It shares the system credential store and the same config/data folders (`xtstack paths`). On Linux and Windows it reads PATs saved by older app builds and keeps the new entries readable by both.
+The CLI accepts only personal access tokens (PATs), same as the desktop app. It shares the credential store and the same config/data folders (`xtstack paths`). On Linux and Windows it reads PATs saved by older app builds and keeps the new entries readable by both.
 
 An agent skill is included at `.agents/skills/xtstack/SKILL.md`. `.claude/skills` links to `../.agents/skills`, so Claude Code and clients that read `.agents/skills` (Codex, Pi and others) use the same skill.
 

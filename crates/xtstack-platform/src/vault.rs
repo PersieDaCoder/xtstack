@@ -44,52 +44,83 @@ impl Keychain {
     }
 }
 
-/// Use the system `security` tool on macOS. Items created or read this way carry the tool's
-/// stable Apple identity instead of each ad-hoc signed XTStack build's changing cdhash, so an
-/// app update does not prompt for the login keychain password again.
 #[cfg(target_os = "macos")]
 impl Keychain {
-    fn read_entry(service: &str, name: &str) -> Result<Option<Secret>, String> {
+    fn secret_file(service: &str, name: &str) -> Result<std::path::PathBuf, String> {
+        let Some(folders) = crate::Folders::find() else {
+            return Err("the home folder is not known".into());
+        };
+        let hex = |text: &str| text.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        Ok(folders.config.join("secrets").join(format!("{}-{}", hex(service), hex(name))))
+    }
+
+    fn legacy_read(service: &str, name: &str) -> Option<Secret> {
         let out = std::process::Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", service, "-a", name, "-w"])
             .output()
-            .map_err(|error| format!("cannot read the macOS keychain: {error}"))?;
-        if out.status.code() == Some(44) {
-            return Ok(None);
-        }
+            .ok()?;
         if !out.status.success() {
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            return Err(if detail.is_empty() { "cannot read the macOS keychain".into() } else { detail });
+            return None;
         }
         let mut bytes = out.stdout;
         while bytes.last().is_some_and(|byte| matches!(byte, b'\n' | b'\r')) {
             bytes.pop();
         }
-        secret_text(bytes).map(Some)
+        secret_text(bytes).ok()
+    }
+
+    fn read_entry(service: &str, name: &str) -> Result<Option<Secret>, String> {
+        let path = Self::secret_file(service, name)?;
+        match std::fs::read(&path) {
+            Ok(bytes) => return secret_text(bytes).map(Some),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("cannot read the saved PAT: {error}")),
+        }
+        // Existing installs used the login keychain. Read once, move the PAT into the
+        // app-owned 0600 file, and never ask for keychain access again.
+        let Some(secret) = Self::legacy_read(service, name) else {
+            return Ok(None);
+        };
+        let _ = Self::write_entry(service, name, &secret);
+        Ok(Some(secret))
     }
 
     fn write_entry(service: &str, name: &str, secret: &Secret) -> Result<(), String> {
-        let out = std::process::Command::new("/usr/bin/security")
-            .args(["add-generic-password", "-U", "-s", service, "-a", name, "-w", secret.expose()])
-            .output()
-            .map_err(|error| format!("cannot save to the macOS keychain: {error}"))?;
-        if out.status.success() {
-            return Ok(());
+        use std::io::Write;
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        let path = Self::secret_file(service, name)?;
+        let dir = path.parent().ok_or("cannot find the PAT folder")?;
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
         }
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        Err(if detail.is_empty() { "cannot save to the macOS keychain".into() } else { detail })
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        let temp = dir.join(format!(".tmp-{}-{}", std::process::id(), path.file_name().and_then(|n| n.to_str()).unwrap_or("pat")));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|error| format!("cannot write {}: {error}", temp.display()))?;
+        file.write_all(secret.expose().as_bytes()).map_err(|error| format!("cannot write the PAT: {error}"))?;
+        file.sync_all().map_err(|error| format!("cannot save the PAT: {error}"))?;
+        drop(file);
+        std::fs::rename(&temp, &path).map_err(|error| format!("cannot save the PAT: {error}"))?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
     }
 
     fn delete_entry(service: &str, name: &str) -> Result<(), String> {
-        let out = std::process::Command::new("/usr/bin/security")
-            .args(["delete-generic-password", "-s", service, "-a", name])
-            .output()
-            .map_err(|error| format!("cannot delete from the macOS keychain: {error}"))?;
-        if out.status.success() || out.status.code() == Some(44) {
-            return Ok(());
+        let path = Self::secret_file(service, name)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot remove the saved PAT: {error}")),
         }
-        let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        Err(if detail.is_empty() { "cannot delete from the macOS keychain".into() } else { detail })
     }
 }
 

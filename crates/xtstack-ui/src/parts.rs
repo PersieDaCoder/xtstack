@@ -274,7 +274,7 @@ pub fn machine() -> &'static str {
 
 pub fn vault() -> &'static str {
     if cfg!(target_os = "macos") {
-        "macOS Keychain"
+        "credential file"
     } else if cfg!(windows) {
         "Windows Credential Manager"
     } else {
