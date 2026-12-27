@@ -7,6 +7,7 @@ pub enum Request {
     SprintItems { place: Project, team: Option<String>, sprint: Sprint },
     Queries { place: Project },
     Run { place: Project, team: Option<String>, text: String },
+    FilterTasks { places: Vec<Project>, filter: TaskFilter },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub fn answer_with(transport: &dyn Transport, found: Import, request: &Request) 
         Request::SprintItems { place, team, sprint } => load_sprint_items_with(transport, found, place, team.as_deref(), sprint).map(Reply::Items),
         Request::Queries { place } => load_queries_with(transport, found, place).map(Reply::Queries),
         Request::Run { place, team, text } => run_query_with(transport, found, place, team.as_deref(), text).map(Reply::Items),
+        Request::FilterTasks { places, filter } => load_filter_tasks_with(transport, found, places, filter).map(Reply::Items),
     }
 }
 
@@ -382,4 +384,65 @@ pub fn run_query_with(transport: &dyn Transport, found: Import, place: &Project,
             Err(notes(&errors).join("; "))
         }
     }
+}
+fn filter_wiql(project: &str, filter: &TaskFilter) -> String {
+    let quoted = |text: &str| text.replace('\'', "''");
+    let mut clauses = vec![format!("[System.TeamProject] = '{}'", quoted(project))];
+    for (field, value) in [
+        ("System.WorkItemType", &filter.kind),
+        ("System.State", &filter.state),
+        ("System.AssignedTo", &filter.assignee),
+        ("System.Tags", &filter.tag),
+        ("System.Title", &filter.text),
+    ] {
+        let value = value.trim();
+        if !value.is_empty() {
+            clauses.push(format!("[{field}] CONTAINS '{}'", quoted(value)));
+        }
+    }
+    format!("SELECT [System.Id] FROM WorkItems WHERE {} ORDER BY [System.ChangedDate] DESC", clauses.join(" AND "))
+}
+
+pub fn load_filter_tasks_with(transport: &dyn Transport, found: Import, places: &[Project], filter: &TaskFilter) -> Result<ItemSet, String> {
+    if filter.is_empty() {
+        return Err("Enter an assignee, tag, state, type or title word.".into());
+    }
+    let mut unique: Vec<&Project> = Vec::new();
+    for place in places {
+        if !unique.iter().any(|p| p.org.eq_ignore_ascii_case(&place.org) && p.project.eq_ignore_ascii_case(&place.project)) {
+            unique.push(place);
+        }
+    }
+    if unique.is_empty() {
+        return Err("No project is configured to search.".into());
+    }
+    let replies = par_map(&unique, |place| run_query_with(transport, found.clone(), place, None, &filter_wiql(&place.project, filter)));
+    let mut items = Vec::new();
+    let mut notes = Vec::new();
+    let mut seen = HashSet::new();
+    let mut any_ok = false;
+    for (place, reply) in unique.into_iter().zip(replies) {
+        match reply {
+            Ok(set) => {
+                any_ok = true;
+                notes.extend(set.notes);
+                for item in set.items {
+                    let key = (item.org.to_lowercase(), item.id);
+                    if seen.insert(key) {
+                        items.push(item);
+                    }
+                }
+            }
+            Err(error) => notes.push(format!("{} / {}: {error}", place.org, place.project)),
+        }
+    }
+    if !any_ok {
+        return Err(notes.join("; "));
+    }
+    items.sort_by(|a, b| b.changed.cmp(&a.changed));
+    if items.len() >= RESULT_LIMIT {
+        notes.push(format!("showing only the first {RESULT_LIMIT} results"));
+    }
+    let rows = items.iter().map(|item| (item.id, None)).collect();
+    Ok(ItemSet { rows, items, reader: String::new(), notes })
 }

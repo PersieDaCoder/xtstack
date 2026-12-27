@@ -329,7 +329,7 @@ impl App {
         if form.touched() {
             self.notice = Some(match &form.parent {
                 Some(_) => "The new task is not created. Its text is kept: use Add task on the same story.".into(),
-                None => "The new item is not created. Its text is kept: use New item.".into(),
+                None => "The new item is not created. Its text is kept until you close the app.".into(),
             });
             self.creations.insert(form.parent.clone().unwrap_or_default(), form);
         }

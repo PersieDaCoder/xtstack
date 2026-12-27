@@ -24,13 +24,13 @@ mod sync;
 
 pub use check::{Verdict, projects_with_pull_requests, verify_with};
 pub use hub::{
-    Reply, Request, answer_with, load_queries_with, load_sprint_items_with, load_sprints_with, run_query_with,
+    Reply, Request, answer_with, load_filter_tasks_with, load_queries_with, load_sprint_items_with, load_sprints_with, run_query_with,
 };
 pub use find::{
     Link, Matches, load_any_with, load_boards_with, load_changed_with, load_mentions_with, parse_link, search_items_with,
 };
 pub use form::{
-    load_areas_with, load_file_with, load_form_with, load_iterations_with, load_kind_with, load_kinds_with, load_people_with, load_tags_with,
+    load_areas_with, load_avatar_with, load_file_with, load_form_with, load_iterations_with, load_kind_with, load_kinds_with, load_people_with, load_tags_with,
 };
 pub use home::{HomeAsk, HomeLoad, load_home_with};
 pub use item::load_item_detail_with;
@@ -110,6 +110,34 @@ pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync)
     let mut done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     done.sort_by_key(|entry| entry.0);
     done.into_iter().map(|entry| entry.1).collect()
+}
+
+
+/// User-entered filter for finding work items across configured projects.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskFilter {
+    pub assignee: String,
+    pub tag: String,
+    pub state: String,
+    pub kind: String,
+    pub text: String,
+}
+
+impl TaskFilter {
+    pub fn is_empty(&self) -> bool {
+        [&self.assignee, &self.tag, &self.state, &self.kind, &self.text].iter().all(|v| v.trim().is_empty())
+    }
+
+    /// Local matching used by the demo data and tests.
+    pub fn matches(&self, item: &WorkItem) -> bool {
+        let has = |value: &str, wanted: &str| value.to_lowercase().contains(&wanted.trim().to_lowercase());
+        let tags = || item.tags.split(';').map(str::trim);
+        (self.assignee.trim().is_empty() || has(&item.assigned_to, &self.assignee))
+            && (self.tag.trim().is_empty() || tags().any(|t| has(t, &self.tag)))
+            && (self.state.trim().is_empty() || has(&item.state, &self.state))
+            && (self.kind.trim().is_empty() || has(&item.kind, &self.kind))
+            && (self.text.trim().is_empty() || has(&item.title, &self.text))
+    }
 }
 
 #[derive(Clone)]

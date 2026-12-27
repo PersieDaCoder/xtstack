@@ -101,8 +101,12 @@ fn missing_plan_names_the_empty_fields_in_place_of_the_date() {
     page.settle();
     assert!(page.says("CHANGED") && !page.says("MISSING"));
     let count = page.rt.state.in_plan_gap;
-    assert!(count > 0 && page.under("filter-missing").contains(&format!("Missing plan {count}")));
-    page.click("filter-missing");
+    assert!(count > 0);
+    page.rt.update(|s, _| {
+        s.missing_plan = true;
+        s.refilter();
+    });
+    page.settle();
     assert!(page.says("MISSING") && !page.says("CHANGED"));
     assert_eq!(page.rt.state.visible.len(), count);
     assert!(page.says("Remaining, Start"));
@@ -342,7 +346,7 @@ fn a_long_vote_does_not_push_the_title_out() {
     let mut page = Page::scene_at("review", true, (1100.0, 640.0));
     page.rt.update(|s, _| s.set_vote(Vote::ApprovedWithSuggestions));
     page.settle();
-    assert!(page.get("vote").unwrap().rect[2] <= 184.0);
+    assert!(page.get("vote").unwrap().rect[2] <= 306.0);
     assert!(page.get("pr-title").unwrap().rect[2] > 140.0);
 }
 

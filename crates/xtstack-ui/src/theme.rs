@@ -256,6 +256,7 @@ fn build(dark: bool) -> Kit {
         indicator_border_width: 0.0,
         active_ink: t.on_fill,
         inactive_ink: t.second,
+        hover_fill: t.second,
         ..SegmentedLook::flat(&k)
     });
     k.metrics.dialog = Some(DialogMetrics {

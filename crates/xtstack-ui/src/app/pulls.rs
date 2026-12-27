@@ -144,6 +144,7 @@ impl App {
         }
         self.pulls.overview = Some(overview);
         self.need_prose_pictures();
+        self.need_avatars();
     }
 
     pub fn is_new_push(&self) -> Option<(u32, u32)> {

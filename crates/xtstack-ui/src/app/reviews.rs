@@ -369,6 +369,7 @@ impl App {
         self.annotate();
         self.filter_files();
         self.need_prose_pictures();
+        self.need_avatars();
     }
 
     fn place_drafts(&mut self) {
@@ -847,15 +848,6 @@ impl App {
         self.open_menu = None;
     }
 
-    pub fn browse_pr(&mut self, tx: &mut Tx) {
-        let Some(pr) = &self.open_pr else { return };
-        if self.mode == Mode::Demo {
-            self.notice = Some("DEMO: this pull request is not in Azure DevOps, so no page opened.".into());
-        } else if tx.open_url(&super::pr_url(pr)).is_err() {
-            self.notice = Some("The browser did not open.".into());
-        }
-    }
-
     pub fn search_prs_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         match ev.key {
             Key::Down | Key::Enter if !ev.mods.cmd => {
@@ -898,7 +890,6 @@ impl App {
             "t" => self.next_thread(tx),
             "n" => self.step_pr(true, tx),
             "p" => self.step_pr(false, tx),
-            "o" => self.browse_pr(tx),
             _ => return false,
         }
         true

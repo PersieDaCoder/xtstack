@@ -116,7 +116,7 @@ fn a_description_with_a_table_is_read_only() {
     let page = Page::scene("work-table-text", true);
     let text = page.under("description");
     assert!(text.contains("Part read-only") && text.contains("Own rows only"), "{text}");
-    assert!(page.has("ado-description") && page.under("description-locked-1").contains("Own rows only"));
+    assert!(!page.has("ado-description") && page.under("description-locked-1").contains("Own rows only"));
     let page = Page::scene("work-formatted-text", true);
     assert!(page.has("description-edit") && !page.has("ado-description"));
     let page = Page::scene("work-selected", true);
@@ -155,13 +155,18 @@ fn an_id_in_several_orgs_shows_every_match() {
 #[test]
 fn filter_chips_narrow_the_list() {
     let mut page = Page::demo();
+    page.click("task-filter");
+    assert!(page.has("filter-panel"));
     page.click("filter-org");
     page.click("choice1");
     page.press(Key::Escape, Mods::default());
     assert!(page.rt.state.open_menu.is_none() && page.rt.state.visible.iter().all(|&i| page.rt.state.items[i].org == "river-demo"));
-    page.click("filter-missing");
+    let state_value = page.rt.state.choices(xtstack_ui::app::Facet::State)[0].clone();
+    page.click("filter-state");
+    page.click("choice0");
+    page.press(Key::Escape, Mods::default());
     let state = &page.rt.state;
-    assert!(!state.visible.is_empty() && state.visible.iter().all(|&i| xtstack_ui::app::missing_plan(&state.items[i])));
+    assert!(!state.visible.is_empty() && state.visible.iter().all(|&i| state.items[i].state == state_value));
     page.click("clear-filters");
     assert_eq!(page.rt.state.visible.len(), demo::ITEM_COUNT);
 }
@@ -426,7 +431,7 @@ fn enter_opens_the_item_screen_and_escape_returns_to_the_same_row() {
     }
     page.press(Key::Enter, Mods::default());
     assert_eq!((page.rt.state.screen, page.rt.state.selected_index()), (Screen::Item, Some(60)));
-    assert!(page.under("item-place").contains("61 of 10000"));
+    assert!(!page.has("item-place") && !page.has("item-previous") && !page.has("item-next"));
     page.press(Key::Text("j".into()), Mods::default());
     page.press(Key::Text("j".into()), Mods::default());
     page.press(Key::Text("k".into()), Mods::default());
@@ -462,8 +467,9 @@ fn the_item_screen_shows_the_family_links_comments_and_history() {
     assert!(!detail.children.is_empty() && page.under("item-children").contains(&detail.children[0].title));
     assert!(page.under("item-links").contains("Pull Request") && page.under("item-comments").contains("DEMO comment"));
     assert!(page.under("item-history").contains("State: New \u{2192} Active"));
+    let main = page.all().into_iter().find(|e| e.key.as_deref().is_some_and(|k| k.starts_with("item-main-"))).unwrap();
     let reading = page.get("description").unwrap().rect;
-    assert!(reading[2] <= 720.5, "{reading:?}");
+    assert!((reading[2] - (main.rect[2] - 32.0)).abs() <= 1.0, "item reading text leaves space unused: {reading:?} inside {:?}", main.rect);
 }
 
 #[test]

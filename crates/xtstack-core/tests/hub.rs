@@ -204,3 +204,42 @@ fn local_queries_survive_a_restart() {
     assert!(load_queries(&path).unwrap_err().contains("not valid JSON"));
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn filtered_tasks_use_the_assignee_tag_state_type_and_title_clauses() {
+    let fake = fake()
+        .on(Method::Post, "_apis/wit/wiql", ok(json!({"workItems": [{"id": 7}]})))
+        .on(Method::Post, "workitemsbatch", ok(json!({"value": [item(7, None)]})));
+    let filter = xtstack_core::live::TaskFilter {
+        assignee: "Huy Ly".into(),
+        tag: "sxp-int-graph-v2".into(),
+        state: "Testing".into(),
+        kind: "Task".into(),
+        text: "Graph".into(),
+    };
+    let places = [place(), place()];
+    let set = xtstack_core::live::load_filter_tasks_with(&fake, creds(), &places, &filter).unwrap();
+    assert_eq!(set.rows, [(7, None)]);
+    let sent: String = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == Method::Post && r.url.contains("wiql"))
+        .filter_map(|r| r.body.as_ref())
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    for clause in [
+        "[System.TeamProject] = 'Alpha One'",
+        "[System.WorkItemType] CONTAINS 'Task'",
+        "[System.State] CONTAINS 'Testing'",
+        "[System.AssignedTo] CONTAINS 'Huy Ly'",
+        "[System.Tags] CONTAINS 'sxp-int-graph-v2'",
+        "[System.Title] CONTAINS 'Graph'",
+    ] {
+        assert!(sent.contains(clause), "missing {clause}: {sent}");
+    }
+    assert_eq!(fake.seen.lock().unwrap().iter().filter(|r| r.method == Method::Post && r.url.contains("wiql")).count(), 1);
+    let empty = xtstack_core::live::TaskFilter::default();
+    assert!(xtstack_core::live::load_filter_tasks_with(&fake, creds(), &places, &empty).is_err());
+}

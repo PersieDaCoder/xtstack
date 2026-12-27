@@ -42,7 +42,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(name, BODY_LONG, t.ink).truncate()))
             .child(col().max_w(260.0).child(words(about, BODY, t.second).truncate()));
         if on {
-            line = line.fill(if k.dark { t.chosen } else { t.panel }).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
+            line = line.fill(if k.dark { t.chosen } else { t.panel }).a11y_selected(true);
         }
         list = list.child(line);
     }

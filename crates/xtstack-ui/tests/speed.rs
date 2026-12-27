@@ -377,7 +377,7 @@ fn a_thread_on_the_whole_pull_request_opens_and_takes_a_reply() {
 
 #[test]
 fn the_keys_are_listed_on_every_screen() {
-    for (scene, sign) in [("work", "New item"), ("item", "Next item"), ("sprint", "taskboard"), ("query", "Run the query"), ("inbox", "paste several URLs"), ("review", "next unread file")] {
+    for (scene, sign) in [("work", "Search"), ("item", "Next item"), ("sprint", "taskboard"), ("query", "Run the query"), ("inbox", "paste several URLs"), ("review", "next unread file")] {
         let mut page = Page::scene(scene, true);
         page.rt.update(|s, tx| s.focus_screen(tx));
         page.settle();

@@ -2,7 +2,7 @@ use rune::{El, Tx, col, row};
 use rune_kit::{Dialog, Kit};
 
 use crate::app::{App, Mode, Pen, Snag};
-use crate::parts::{Look, chip, dot, label, never_enter, pill, send_key, value, words};
+use crate::parts::{Look, avatar_at, chip, dot, label, never_enter, pill, send_key, value, words};
 use crate::theme::{BODY, BODY_LONG, tone};
 
 pub fn who(s: &App, k: &Kit, places: &[(String, String)], code: bool) -> El {
@@ -20,7 +20,11 @@ pub fn who(s: &App, k: &Kit, places: &[(String, String)], code: bool) -> El {
     }
     if !lines.is_empty() {
         let line = lines.iter().map(|(account, org)| format!("{account} to {org}")).collect::<Vec<_>>().join(", ");
-        out = out.child(words(format!("Writing as {line}"), BODY_LONG, t.ink).key("writing-as").wrap());
+        let mut writers = row().key("writing-as").gap(6.0).items_center();
+        for (account, _) in &lines {
+            writers = writers.child(avatar_at(s, k, account, 22.0));
+        }
+        out = out.child(writers.child(words(format!("Writing as {line}"), BODY_LONG, t.ink).w(0.0).grow(1.0).min_w(0.0).wrap()));
     }
     for (i, (org, project)) in places.iter().enumerate() {
         let what = if code { "pull requests" } else { "work items" };

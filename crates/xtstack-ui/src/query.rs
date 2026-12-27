@@ -5,7 +5,7 @@ use rune_kit::{Kit, Menu, MenuItem, SegmentedControl, TextArea, TextInput, Tree,
 use crate::app::{App, ClauseRow, Pane, QueryNode, Screen};
 use crate::grid::{self, Col, fit};
 use crate::panes;
-use crate::parts::{self, Look, chevron, dot, machine, note, pill, rule, send_key, words};
+use crate::parts::{self, Look, chevron, dot, label, machine, note, pill, rule, send_key, words};
 use crate::theme::{self, BODY, DATA, tone};
 use crate::work::{self, empty};
 
@@ -59,10 +59,6 @@ fn saved(s: &App, k: &Kit) -> El {
         })
         .on_open(|s: &mut App, id, _| s.open_saved(id))
         .style(style)
-        .row_el(move |s: &App, node, _, el| {
-            let on = node.wiql.is_some() && s.queries.name.text == node.name;
-            if on { el.border_sides([0.0, 0.0, 0.0, 2.0], t.marker) } else { el }
-        })
         .scroll_bar(true)
         .build(s, k)
         .grow(1.0)
@@ -251,7 +247,7 @@ fn column_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     menu.build(k, layer)
 }
 
-fn editor(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let q = &s.queries;
     let name = TextInput::new(&q.name)
@@ -292,7 +288,12 @@ fn editor(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("query-mode")
         .segment_key(0, "mode-rows")
         .segment_key(1, "mode-text")
-        .on_pick(|s: &mut App, i, _: &mut Tx| s.queries.show_text = i == 1)
+        .on_pick(|s: &mut App, i, _: &mut Tx| {
+            s.queries.show_text = i == 1;
+            if i == 0 {
+                s.queries.rows_open = true;
+            }
+        })
         .build(k);
     let shape = SegmentedControl::new(&["Flat list", "Tree"], Some(usize::from(q.as_tree)))
         .key("query-shape")
@@ -300,7 +301,42 @@ fn editor(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .segment_key(1, "shape-tree")
         .on_pick(|s: &mut App, i, _: &mut Tx| s.queries.set_tree(i == 1))
         .build(k);
-    let body = if q.show_text {
+    let collapsed = !q.show_text && q.text_only.is_none() && q.ran.is_some() && q.run_error.is_none() && !q.rows_open;
+    let body = if collapsed {
+        let parts: Vec<String> = q
+            .clauses
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let name = field(&c.field).map_or_else(|| c.field.clone(), |f| f.label.to_owned());
+                let value = c.value.text.trim();
+                let mut part = if c.op.takes_value() && !value.is_empty() {
+                    if matches!(c.op, Op::In | Op::NotIn) {
+                        let list: Vec<&str> = value.split(',').map(str::trim).filter(|v| !v.is_empty()).collect();
+                        if list.is_empty() { format!("{name} {}", c.op.label()) } else { format!("{name} {} {}", c.op.label(), list.join(", ")) }
+                    } else {
+                        format!("{name} {} {value}", c.op.label())
+                    }
+                } else {
+                    format!("{name} {}", c.op.label())
+                };
+                if i > 0 {
+                    part = format!("{} {part}", if c.or { "or" } else { "and" });
+                }
+                part
+            })
+            .collect();
+        let summary = if parts.is_empty() { "Every work item".to_owned() } else { parts.join(" ") };
+        row()
+            .key("query-summary")
+            .w_full()
+            .min_h(32.0)
+            .gap(8.0)
+            .items_center()
+            .child(label("Where", t.second))
+            .child(words(summary.clone(), BODY, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate().help(summary))
+            .child(pill(k, "Edit query", Look::Outline).on_press(|s: &mut App| s.queries.rows_open = true).build(k).key("query-edit"))
+    } else if q.show_text {
         let input = TextArea::new(&q.text)
             .plain()
             .width(None)
@@ -331,17 +367,43 @@ fn editor(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         }
         out
     };
-    let mut tools = row().key("query-tools").w_full().h(40.0).gap(8.0).items_center();
-    if !q.show_text && q.text_only.is_none() {
-        tools = tools.child(pill(k, "Add row", Look::Outline).on_press(|s: &mut App| s.queries.add_clause()).build(k).key("clause-add"));
-    }
-    if q.text_only.is_none() {
-        tools = tools.child(shape).child(column_menu(s, k, layer));
-    }
-    if wrong.is_some() {
-        tools = tools.child(words("Enter a value in each row.", BODY, t.danger).key("query-problem"));
-    }
-    let tools = tools.child(row().grow(1.0)).child(modes);
+    let tools = if collapsed {
+        let mut lead = row().gap(8.0).items_center();
+        if q.text_only.is_none() {
+            lead = lead.child(shape).child(column_menu(s, k, layer));
+        }
+        if width < 620.0 {
+            col()
+                .key("query-tools")
+                .w_full()
+                .gap(8.0)
+                .child(row().w_full().min_h(32.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)))
+                .child(row().w_full().min_h(28.0).items_center().child(row().grow(1.0)).child(modes))
+        } else {
+            row().key("query-tools").w_full().h(40.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)).child(modes)
+        }
+    } else {
+        let mut lead = row().gap(8.0).items_center();
+        if !q.show_text && q.text_only.is_none() {
+            lead = lead.child(pill(k, "Add row", Look::Outline).on_press(|s: &mut App| s.queries.add_clause()).build(k).key("clause-add"));
+        }
+        if q.text_only.is_none() {
+            lead = lead.child(shape).child(column_menu(s, k, layer));
+        }
+        if wrong.is_some() {
+            lead = lead.child(words("Enter a value in each row.", BODY, t.danger).key("query-problem"));
+        }
+        if width < 720.0 {
+            col()
+                .key("query-tools")
+                .w_full()
+                .gap(8.0)
+                .child(row().w_full().min_h(32.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)))
+                .child(row().w_full().min_h(28.0).items_center().child(row().grow(1.0)).child(modes))
+        } else {
+            row().key("query-tools").w_full().h(40.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)).child(modes)
+        }
+    };
     col()
         .key("query-editor")
         .w_full()
@@ -351,10 +413,10 @@ fn editor(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(tools)
 }
 
-fn foot(s: &App, k: &Kit, dropped: usize) -> El {
+fn foot(s: &App, k: &Kit, dropped: usize, room: f32) -> El {
     let t = tone(k.dark);
     let q = &s.queries;
-    let mut bar = row().key("query-foot").w_full().min_h(28.0).py(4.0).px(16.0).gap(16.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline).clip_x();
+    let mut bar = row().key("query-foot").w_full().min_h(28.0).py(4.0).px(16.0).gap(12.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline).clip_x();
     if q.ran.is_some() && q.run_error.is_none() && !q.running {
         bar = bar.child(words(format!("{} {}", q.found, if q.found == 1 { "item" } else { "items" }), DATA, t.ink).key("query-count"));
     }
@@ -362,14 +424,15 @@ fn foot(s: &App, k: &Kit, dropped: usize) -> El {
         bar = bar.child(row().key("query-stale").gap(6.0).items_center().child(dot(t.marker)).child(words("Changed since the last run", BODY, t.ink)));
     }
     if dropped > 0 {
-        bar = bar.child(words(format!("{dropped} {} at this width", if dropped == 1 { "column does not fit" } else { "columns do not fit" }), BODY, t.second).key("query-dropped"));
+        bar = bar.child(words(format!("{dropped} {} hidden", if dropped == 1 { "column" } else { "columns" }), BODY, t.second).key("query-dropped"));
     }
     if let Some(first) = q.notes.first() {
-        bar = bar.child(words(first.clone(), BODY, t.danger).key("query-notes").w(0.0).grow(1.0).min_w(0.0).wrap().help(q.notes.join("\n")));
+        bar = bar.child(words(first.clone(), BODY, t.danger).key("query-notes").w(0.0).grow(1.0).min_w(0.0).truncate().help(q.notes.join("\n")));
     } else {
         bar = bar.child(row().grow(1.0));
     }
-    if q.reader.is_empty() { bar } else { bar.child(words(format!("Read as {}", q.reader), BODY, t.second).key("query-reader")) }
+    let _ = room;
+    bar.child(crate::account_button(s, k))
 }
 
 fn results(s: &App, k: &Kit, room: f32) -> El {
@@ -389,9 +452,9 @@ fn results(s: &App, k: &Kit, room: f32) -> El {
     } else if q.rows.is_empty() {
         empty(k, "No items match", "Change a row and run it again.")
     } else {
-        grid::table(s, k, Screen::Query, cols)
+        grid::table(s, k, Screen::Query, cols, true)
     };
-    col().key("query-results").h_full().child(body).child(foot(s, k, dropped))
+    col().key("query-results").w_full().grow(1.0).min_h(0.0).child(body).child(foot(s, k, dropped, room))
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
@@ -408,6 +471,6 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     } else {
         results(s, k, main).w_full().grow(1.0).min_h(0.0)
     };
-    let work = col().key("query-main").h_full().child(editor(s, k, layer)).child(rule(k)).child(list);
+    let work = col().key("query-main").w_full().grow(1.0).min_h(0.0).h_full().child(editor(s, k, main, layer)).child(rule(k)).child(list);
     page.child(panes::split(s, k, Pane::Saved, window, span, work, saved(s, k)))
 }

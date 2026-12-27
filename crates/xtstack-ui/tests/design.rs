@@ -29,7 +29,7 @@ fn all_text_has_enough_contrast() {
                     .filter(|a| e.path == a.path || e.path.starts_with(&format!("{}/", a.path)))
                     .filter_map(|a| a.effective_fill)
                     .fold(tone(dark).canvas, |under, top| over(top, under));
-                let on_segment = ["/inbox-tabs/", "/diff-mode/", "/pr-page/", "/sprint-people/", "/sprint-view/", "/query-mode/", "/query-shape/"].iter().any(|k| e.path.contains(k)) && close(ink, tone(dark).on_fill);
+                let on_segment = ["/inbox-tabs/", "/diff-mode/", "/pr-page/", "/sprint-view/", "/query-mode/", "/query-shape/"].iter().any(|k| e.path.contains(k)) && close(ink, tone(dark).on_fill);
                 let back = if on_segment { tone(dark).fill } else { back };
                 let ratio = contrast(over(ink, back), back);
                 if ratio < 4.5 {

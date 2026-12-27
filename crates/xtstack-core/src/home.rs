@@ -412,8 +412,11 @@ impl PrWatch {
         if self.failed().next().is_some() {
             return Some("Checks failed");
         }
-        let waits = |c: &&Check| c.blocking && c.build.is_some() && matches!(c.state, crate::model::CheckState::Queued | crate::model::CheckState::Running);
-        self.checks.iter().flatten().any(|c| waits(&c)).then_some("Checks running")
+        let waits = |c: &&Check, state: crate::model::CheckState| c.blocking && c.build.is_some() && c.state == state;
+        if self.checks.iter().flatten().any(|c| waits(&c, crate::model::CheckState::Running)) {
+            return Some("Checks running");
+        }
+        self.checks.iter().flatten().any(|c| waits(&c, crate::model::CheckState::Queued)).then_some("Checks queued")
     }
 
     pub fn follow_up(&self) -> Option<&'static str> {

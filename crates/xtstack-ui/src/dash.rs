@@ -70,7 +70,7 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool, detail: bool) -> El {
     let done = !detail && matches!(entry.reason, Reason::Done(_));
     shell = shell.children(cells).children((!done).then_some(why)).child(row().w(facts::AGE_W).justify_end().child(words(when, DATA, t.second)));
     if chosen {
-        shell = shell.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
+        shell = shell.fill(t.chosen).a11y_selected(true);
     }
     let (open, pick) = (id.clone(), id);
     shell
@@ -119,7 +119,7 @@ fn foot(s: &App, k: &Kit) -> El {
         let since = s.dash.at.as_ref().map_or_else(|| "Not read".to_owned(), |at| format!("Not updated since {at}"));
         bar = bar.child(words(format!("{since}: {error}"), BODY, t.danger).key("home-error").truncate()).child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.read_home()).build(k).key("home-retry"));
     }
-    bar
+    bar.child(crate::account_button(s, k))
 }
 
 fn plural(count: usize, one: &str) -> String {

@@ -3,7 +3,7 @@ use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::app::{App, CREATE_TITLE, KINDS, NewItem, Pad, Slot};
 use crate::choose::{chooser, tags};
-use crate::parts::{Look, Picker, fact, field, label, never_enter, note, picker, pill, send_key, value, words};
+use crate::parts::{Look, Picker, avatar_at, fact, field, icon_pill, label, never_enter, note, picker, pill, send_key, value, words};
 use crate::send::{mark, snag, who};
 use crate::text;
 use crate::theme::{BODY, BODY_LONG, tone};
@@ -30,7 +30,12 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let mut menus = Vec::new();
     let mut body = col().key("create-body").w_full().px(20.0).pb(20.0).gap(12.0);
     body = body.child(match &form.place {
-        Some(place) => words(format!("Creating as {} in {} / {}", place.account, place.org, place.project), BODY_LONG, t.ink).key("creating-as").wrap(),
+        Some(place) => row()
+            .key("creating-as")
+            .gap(6.0)
+            .items_center()
+            .child(avatar_at(s, k, &place.account, 22.0))
+            .child(words(format!("Creating as {} in {} / {}", place.account, place.org, place.project), BODY_LONG, t.ink).w(0.0).grow(1.0).min_w(0.0).wrap()),
         None => words("Choose the project first. It sets the account.", BODY_LONG, t.ink).key("creating-as").wrap(),
     });
     let mut facts = col().w_full().gap(4.0);
@@ -136,7 +141,11 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
         .items_center()
         .child(mark(s, k))
         .child(row().grow(1.0))
-        .child(pill(k, "Back", Look::Outline).disabled(s.is_sending()).on_press(|s: &mut App| s.back_to_create()).build(k).key("create-back").autofocus())
+        .child({
+            let back = icon_pill(k, &crate::icons::BACK, "Back", "Go back to the item fields").key("create-back");
+            let back = if s.is_sending() { back.aria_disabled(true) } else { back.on_press(|s: &mut App| s.back_to_create()) };
+            back.autofocus()
+        })
         .child(never_enter(pill(k, &format!("{name} {}  {}", form.kind, send_key()), Look::Primary).disabled(!ready).on_press(|s: &mut App| s.confirm_create()).build(k).key("create-confirm")));
     Dialog::new("create-review", "REVIEW NEW ITEM").open(true).width(720.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.back_to_create()).build(k, layer);
 }

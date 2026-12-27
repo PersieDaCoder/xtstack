@@ -279,6 +279,7 @@ impl App {
             self.keyring.back = Some(self.screen);
         }
         self.show(Screen::Accounts, tx);
+        self.need_avatars();
     }
 
     pub fn add_account(&mut self, tx: &mut Tx) {

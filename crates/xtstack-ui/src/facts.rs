@@ -7,10 +7,10 @@ use rune_kit::Kit;
 use crate::app::{App, PrPage};
 use crate::dash::{LINE_H, age};
 use crate::glance::{CARD, card, pad};
-use crate::parts::{dot, words};
+use crate::parts::{avatar_at, dot, person_avatar, person_avatar_fit, words};
 use crate::theme::{BODY, BODY_SMALL, DATA, FIGURE_SMALL, HEADING, Tone, tone};
 
-pub const WHO_W: f32 = 116.0;
+pub const WHO_W: f32 = 150.0;
 pub const FACT_W: f32 = 56.0;
 pub const REASON_W: f32 = 176.0;
 pub const AGE_W: f32 = 32.0;
@@ -125,11 +125,16 @@ pub fn cells(s: &App, k: &Kit, entry: &HomeRow) -> Option<(El, String)> {
     let threads = if watch.threads.is_none() { "\u{2013}".to_owned() } else { format!("{open} open") };
     let spoken = format!("{who} {build} {threads} ");
     let cell = |text: String, ink: Color, width: f32, font: TextStyle| row().w(width).min_w(0.0).child(words(text, font, ink).truncate());
+    let author = if watch.mine {
+        cell(who.clone(), who_ink, WHO_W, BODY)
+    } else {
+        row().w(WHO_W).min_w(0.0).child(person_avatar_fit(s, k, &watch.pr.author, BODY, t.second, 22.0))
+    };
     Some((
         row()
             .gap(12.0)
             .items_center()
-            .child(cell(who, who_ink, WHO_W, BODY))
+            .child(author)
             .child(cell(build, build_ink, FACT_W, DATA))
             .child(cell(threads, if open > 0 { t.ink } else { t.second }, FACT_W, BODY)),
         spoken,
@@ -142,20 +147,51 @@ pub fn name(text: &str, width: f32, ink: Color) -> El {
     shell.gap(6.0).child(row().min_w(0.0).shrink().child(words(repo.to_owned(), DATA, ink).truncate())).child(row().child(words(id.to_owned(), DATA, ink)))
 }
 
-fn held_by(watch: &PrWatch) -> String {
+enum Held {
+    Person { name: String, text: String },
+    Status(&'static str),
+}
+
+fn held_by(watch: &PrWatch) -> Held {
     let mut quiet: Vec<_> = watch.reviewers.iter().filter(|r| !r.declined && r.vote == Vote::NoVote).collect();
     quiet.sort_by_key(|r| !r.required);
     if let Some(first) = quiet.first() {
         let more = if quiet.len() > 1 { format!(" +{}", quiet.len() - 1) } else { String::new() };
-        return format!("{}{more}", first.person.name);
+        return Held::Person { name: first.person.name.clone(), text: format!("{}{more}", first.person.name) };
     }
     if let Some(r) = watch.reviewers.iter().find(|r| matches!(r.vote, Vote::Waiting | Vote::Rejected)) {
-        return format!("{} wants changes", r.person.name);
+        return Held::Person { name: r.person.name.clone(), text: format!("{} wants changes", r.person.name) };
+    }
+    if watch.reviewers.is_empty() || watch.reviewers.iter().all(|r| r.declined) {
+        return Held::Status("No reviewer");
     }
     if let Some(text) = watch.check_state() {
-        return text.into();
+        return Held::Status(text);
     }
-    if watch.auto_complete { "Auto-complete is on".into() } else { "No reviewer".into() }
+    if watch.auto_complete {
+        return Held::Status("Auto-complete is on");
+    }
+    Held::Status("Waiting")
+}
+
+fn held_cell(s: &App, k: &Kit, held: Held) -> El {
+    let t = tone(k.dark);
+    match held {
+        Held::Person { name, text } => row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .child(avatar_at(s, k, &name, 22.0))
+            .child(words(text, BODY, t.second).w(0.0).grow(1.0).min_w(0.0).truncate()),
+        Held::Status(text) => row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .items_center()
+            .child(dot(t.outline))
+            .child(words(text, BODY, t.second).w(0.0).grow(1.0).min_w(0.0).truncate()),
+    }
 }
 
 pub fn waiting(s: &App, k: &Kit) -> Option<El> {
@@ -164,7 +200,12 @@ pub fn waiting(s: &App, k: &Kit) -> Option<El> {
     held.sort_by_key(|w| millis(&w.pr.created));
     let mut out = panel(k, "home-waiting", "Waiting for others", held.len());
     for watch in held.iter().take(6) {
-        let (name, who, since) = (format!("{} {}", watch.pr.repo, watch.pr.id), held_by(watch), age(s.now(), Some(&watch.pr.created)));
+        let held = held_by(watch);
+        let who = match &held {
+            Held::Person { text, .. } => text.clone(),
+            Held::Status(text) => (*text).to_owned(),
+        };
+        let (name, since) = (format!("{} {}", watch.pr.repo, watch.pr.id), age(s.now(), Some(&watch.pr.created)));
         let key = watch.pr.key();
         out = out.child(
             press(row().key(format!("waiting-{}-{}", watch.pr.org, watch.pr.id)), &t, format!("{name} {} {who} {since}", watch.pr.title), move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, None, PrPage::Overview, tx))
@@ -173,7 +214,7 @@ pub fn waiting(s: &App, k: &Kit) -> Option<El> {
                 .items_center()
                 .child(self::name(&name, 132.0, t.second))
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(watch.pr.title.clone(), BODY, t.ink).truncate()))
-                .child(row().max_w(130.0).min_w(0.0).child(words(who, BODY, t.second).truncate()))
+                .child(row().w(150.0).min_w(0.0).child(held_cell(s, k, held)))
                 .child(row().w(AGE_W).justify_end().child(words(since, DATA, t.second))),
         );
     }
@@ -194,7 +235,7 @@ pub fn talk(s: &App, k: &Kit) -> Option<El> {
     said.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     let mut out = panel(k, "home-talk", "Latest comments", 0);
     for (_, watch, thread, comment) in said.iter().take(5) {
-        let body: String = comment.body.split_whitespace().take(40).collect::<Vec<_>>().join(" ");
+        let body: String = s.name_mentions(&comment.body).split_whitespace().take(40).collect::<Vec<_>>().join(" ");
         let (name, since, who) = (format!("{} {}", watch.pr.repo, watch.pr.id), age(s.now(), Some(&comment.when)), comment.author.name.clone());
         let (key, id) = (watch.pr.key(), thread.id);
         out = out.child(
@@ -208,7 +249,7 @@ pub fn talk(s: &App, k: &Kit) -> Option<El> {
                         .gap(8.0)
                         .items_center()
                         .child(dot(if thread.is_open() { t.active_dot } else { t.outline }))
-                        .child(words(who, TextStyle { weight: 600.0, ..BODY }, t.ink))
+                        .child(person_avatar(s, k, &who, TextStyle { weight: 600.0, ..BODY }, t.ink, 24.0))
                         .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(name, DATA, t.second).truncate()))
                         .child(words(since, DATA, t.second)),
                 )

@@ -245,6 +245,11 @@ impl App {
     }
 
     fn take_home(&mut self, data: HomeData) {
+        self.library.learn(data.prs.iter().flat_map(|watch| {
+            watch.reviewers.iter().map(|reviewer| reviewer.person.clone()).chain(
+                watch.threads.iter().flatten().flat_map(|thread| thread.comments.iter().map(|comment| comment.author.clone())),
+            )
+        }));
         let seen = look(&data, &self.dash.marks, &self.lens());
         if !data.sources.iter().all(|s| matches!(s.state, SourceState::Failed(_))) || data.sources.is_empty() {
             self.dash.error = None;
@@ -264,6 +269,7 @@ impl App {
         }
         self.settle_row();
         self.relook_prs();
+        self.need_avatars();
     }
 
     pub(super) fn relook(&mut self) {

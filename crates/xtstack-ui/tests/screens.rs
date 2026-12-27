@@ -89,14 +89,13 @@ fn a_dragged_width_stays_for_the_session() {
 #[test]
 fn the_list_is_complete_at_the_smallest_size() {
     for scene in ["work-selected", "work-filtered", "work-edited"] {
-        let page = Page::scene_at(scene, true, SMALL);
+        let mut page = Page::scene_at(scene, true, SMALL);
         let list = page.get("work-list").unwrap().rect;
         let edge = list[0] + list[2] + 0.5;
-        for key in ["search", "filter-sprint", "filter-missing", "filter-state"] {
-            let Some(e) = page.get(key) else {
-                assert!(page.has("filter-more"), "{scene}: {key} is gone and there is no menu");
-                continue;
-            };
+        page.click("task-filter");
+        assert!(page.has("filter-panel"), "{scene}: no filter panel");
+        for key in ["search", "task-filter", "filter-sprint", "filter-state"] {
+            let e = page.get(key).unwrap_or_else(|| panic!("{scene}: no {key}"));
             assert!(e.rect[0] >= list[0] && e.rect[0] + e.rect[2] <= edge, "{scene}: {key} is cut {:?}", e.rect);
         }
         if scene == "work-filtered" {
@@ -123,10 +122,9 @@ fn the_sprint_screen_shows_the_current_sprint_and_its_totals() {
     assert!(page.under("sprint-picker").contains("Sprint 42"));
     assert_eq!(page.under("sprint-dates"), "14 Dec \u{2013} 01 Jan");
     assert!(page.under("sprint-left").contains("work days left"));
-    let mine = page.rt.state.board.totals.clone();
-    page.click("people-everyone");
+    assert!(!page.has("sprint-people") && !page.has("people-mine") && !page.has("people-everyone"));
     let state = &page.rt.state;
-    assert!(state.board.totals.items > mine.items);
+    assert!(state.board.everyone && state.board.totals.items > 20);
     let open: Vec<_> = state.board.rows.iter().map(|r| &state.items[r.index]).filter(|i| i.state != "Closed").collect();
     let hours: f64 = open.iter().filter_map(|i| i.remaining_work).map(|h| h.get()).sum();
     assert_eq!(state.board.totals.remaining, hours);
@@ -246,7 +244,7 @@ fn a_live_sprint_asks_for_sprints_then_items_and_shows_what_failed() {
     page.rt.update(|s, _| s.answer(ticket - 1, Ok(Reply::Items(ItemSet::default()))));
     let reply = demo::answer(&items, today, &request);
     page.rt.update(|s, _| s.answer(ticket, reply));
-    page.click("people-everyone");
+    page.settle();
     assert!(page.rt.state.board.rows.len() > 20);
     assert!(page.under("sprint-notes").contains("Project and Team (read)"));
     let index = page.rt.state.board.cards[0];
@@ -355,7 +353,8 @@ fn a_new_item_needs_a_title_and_a_description_and_sends_nothing() {
     let mut page = Page::scene("project-work", true);
     let place = page.rt.state.place().unwrap();
     let before = page.rt.state.items.clone();
-    page.click("new-item");
+    page.rt.update(|s, tx| s.start_new_item(tx));
+    page.settle();
     assert!(page.under("creating-as").contains(&place.account) && page.under("creating-as").contains(&place.project));
     assert!(page.rt.state.create.as_ref().unwrap().description.text.contains("Done when:"));
     page.cmd(Key::Enter);
@@ -379,7 +378,8 @@ fn a_new_item_needs_a_title_and_a_description_and_sends_nothing() {
     page.cmd(Key::Enter);
     assert!(page.rt.state.create.is_none() && page.under("notice").contains("nothing was sent"));
     assert_eq!(page.rt.state.items, before);
-    page.click("new-item");
+    page.rt.update(|s, tx| s.start_new_item(tx));
+    page.settle();
     assert_eq!(page.rt.state.create.as_ref().unwrap().title.text, "Add a button");
 }
 
@@ -440,7 +440,8 @@ fn a_live_create_stops_at_the_review() {
         },
         true,
     );
-    page.click("new-item");
+    page.rt.update(|s, tx| s.start_new_item(tx));
+    page.settle();
     page.typed("Add a button");
     page.rt.update(|s, _| s.create.as_mut().unwrap().description = TextEdit::new("Goal: test"));
     page.cmd(Key::Enter);

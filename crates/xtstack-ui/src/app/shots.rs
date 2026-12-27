@@ -14,13 +14,14 @@ pub const LOCAL: &str = "local:";
 pub struct Shots {
     cache: ImageCache,
     pictures: HashMap<String, Image>,
+    avatars_asked: std::collections::BTreeSet<String>,
     files: HashMap<String, Upload>,
     next: u32,
 }
 
 impl Default for Shots {
     fn default() -> Shots {
-        Shots { cache: ImageCache::new(Arc::new(|| {})), pictures: HashMap::new(), files: HashMap::new(), next: 0 }
+        Shots { cache: ImageCache::new(Arc::new(|| {})), pictures: HashMap::new(), avatars_asked: Default::default(), files: HashMap::new(), next: 0 }
     }
 }
 
@@ -99,6 +100,31 @@ fn texts(write: &mut Write) -> Vec<&mut String> {
 impl App {
     pub fn picture(&self, id: &str) -> Option<&Image> {
         self.shots.pictures.get(id).filter(|i| i.size().is_some())
+    }
+
+    pub fn avatar(&self, name: &str) -> Option<&Image> {
+        let key = format!("avatar:{}", name.trim().to_lowercase());
+        self.shots.pictures.get(&key).filter(|i| i.size().is_some())
+    }
+
+    pub(super) fn avatar_key(&self, name: &str) -> String {
+        name.trim().to_lowercase()
+    }
+
+    pub(super) fn avatar_asked(&self, key: &str) -> bool {
+        self.shots.avatars_asked.contains(key)
+    }
+
+    pub(super) fn mark_avatar_asked(&mut self, key: String) {
+        self.shots.avatars_asked.insert(key);
+    }
+
+    pub(super) fn keep_avatar(&mut self, name: &str, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        let image = self.shots.cache.load(bytes);
+        self.shots.pictures.insert(format!("avatar:{}", name.trim().to_lowercase()), image);
     }
 
     pub fn pictures(&self) -> HashMap<String, Image> {

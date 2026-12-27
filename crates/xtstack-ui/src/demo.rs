@@ -507,6 +507,16 @@ pub fn answer(items: &[WorkItem], today: Day, request: &Request) -> Result<Reply
         }
         Request::Queries { place: _ } => Ok(Reply::Queries(QueryTree { roots: saved_queries(), reader: WORK_ACCOUNT.into(), notes: Vec::new() })),
         Request::Run { place, text, .. } => run(items, place, today, text).map(Reply::Items),
+        Request::FilterTasks { places, filter } => {
+            let items: Vec<WorkItem> = items
+                .iter()
+                .filter(|item| places.is_empty() || places.iter().any(|p| p.org.eq_ignore_ascii_case(&item.org) && p.project.eq_ignore_ascii_case(&item.project)))
+                .filter(|item| filter.matches(item))
+                .cloned()
+                .collect();
+            let rows = items.iter().map(|item| (item.id, None)).collect();
+            Ok(Reply::Items(ItemSet { rows, items, reader: WORK_ACCOUNT.into(), notes: Vec::new() }))
+        }
     }
 }
 
