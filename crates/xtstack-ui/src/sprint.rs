@@ -1,19 +1,68 @@
 use rune::{El, PayloadHoverPhase, ScrollSpec, Tx, col, row};
-use rune_kit::{Kit, SegmentedControl};
+use rune_kit::{Kit, Menu, MenuItem, SegmentedControl};
 
 use crate::app::{App, Pane, Screen, is_done, missing_plan};
 use crate::grid::{self, Col, fit};
 use crate::panes;
-use crate::parts::{Look, Picker, dot, label, note, picker, pill, rule, state_color, words};
+use crate::parts::{Look, Picker, chevron, dot, label, note, person_avatar_fit, picker, pill, rule, status_mark, words};
 use crate::theme::{BODY, BODY_SMALL, DATA, tone};
 use crate::work::{self, empty, pending, review_button};
 
 #[derive(Clone)]
 struct CardKey(String);
 
+fn status_filter(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let columns = s.board_columns();
+    let selected = s.board.states.len();
+    let caption = if selected == 0 { "Status".to_owned() } else { format!("Status {selected}") };
+    let open = s.open_menu == Some("sprint-status");
+    let trigger = row()
+        .key("sprint-status")
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(2.0)
+        .border(1.0, if selected > 0 { t.ink } else { t.outline })
+        .hover_fill(t.ink.alpha(0.06))
+        .role("button")
+        .label(if selected == 0 { "Filter by status".to_owned() } else { format!("Filter by status: {selected} selected") })
+        .focusable(true)
+        .expanded(open)
+        .on_press(|s: &mut App| s.open_menu = if s.open_menu == Some("sprint-status") { None } else { Some("sprint-status") })
+        .child(words(caption, BODY, if selected > 0 { t.ink } else { t.second }))
+        .child(chevron(t.second));
+    let mut menu = Menu::new("sprint-status-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
+    if open {
+        menu = menu.item(
+            MenuItem::new("All active columns")
+                .key("status-all")
+                .checked(selected == 0)
+                .on_select_tx(|s: &mut App, _: &mut Tx| {
+                    s.board.states.clear();
+                    s.open_menu = None;
+                }),
+        );
+        for (i, state) in columns.into_iter().enumerate() {
+            let count = s.column_cards(&state).len();
+            let checked = s.board.states.contains(&state);
+            let key = state.clone();
+            menu = menu.item(
+                MenuItem::new(format!("{state} ({count})"))
+                    .key(format!("status-{i}"))
+                    .checked(checked)
+                    .close_on_select(false)
+                    .on_select_tx(move |s: &mut App, _: &mut Tx| s.toggle_board_state(&key)),
+            );
+        }
+    }
+    menu.build(k, layer)
+}
+
 fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut bar = row().key("sprint-head").w_full().h(44.0).px(16.0).gap(8.0).items_center().clip_x();
     let plan = &s.board.plan;
+    let mut left = row().gap(8.0).items_center();
     if plan.teams.len() > 1 {
         let caption = plan.team.clone().unwrap_or_else(|| "Team".into());
         let options = plan.teams.iter().map(|t| (t.name.clone(), Some(&t.name) == plan.team.as_ref())).collect();
@@ -22,23 +71,17 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.choose_team(team);
             }
         };
-        bar = bar.child(picker(s, k, Picker { key: "team-picker", name: "Team", caption, options, choose }, layer));
+        left = left.child(picker(s, k, Picker { key: "team-picker", name: "Team", caption, options, choose }, layer));
     }
     let step = |name: &'static str, key: &'static str, help: &'static str, forward: bool| {
         pill(k, name, Look::Outline).help(help).disabled(!s.can_step_sprint(forward)).on_press(move |s: &mut App| s.step_sprint(forward)).build(k).key(key)
     };
     let caption = s.board.current().map_or("No sprint".to_owned(), |s| s.name.clone());
     let options = plan.sprints.iter().enumerate().map(|(i, sprint)| (sprint.name.clone(), s.board.sprint == Some(i))).collect();
-    bar = bar
+    left = left
         .child(step("\u{2039}", "sprint-previous", "Previous sprint ([)", false))
         .child(picker(s, k, Picker { key: "sprint-picker", name: "Sprint", caption, options, choose: App::choose_sprint }, layer))
         .child(step("\u{203A}", "sprint-next", "Next sprint (])", true));
-    let people = SegmentedControl::new(&["Mine", "Everyone"], Some(usize::from(s.board.everyone)))
-        .key("sprint-people")
-        .segment_key(0, "people-mine")
-        .segment_key(1, "people-everyone")
-        .on_pick(|s: &mut App, i, _: &mut Tx| s.set_everyone(i == 1))
-        .build(k);
     let views = SegmentedControl::new(&["Backlog", "Taskboard"], Some(usize::from(s.board.taskboard)))
         .key("sprint-view")
         .segment_key(0, "view-backlog")
@@ -46,8 +89,19 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .as_tabs()
         .on_pick(|s: &mut App, i, _: &mut Tx| s.board.taskboard = i == 1)
         .build(k);
-    bar = bar.child(row().grow(1.0));
-    bar.child(people).child(views)
+    let right = row().gap(8.0).items_center().child(status_filter(s, k, layer)).child(views);
+    row()
+        .key("sprint-head")
+        .w_full()
+        .min_h(44.0)
+        .px(16.0)
+        .py(4.0)
+        .gap(8.0)
+        .items_center()
+        .flex_wrap()
+        .child(left)
+        .child(row().grow(1.0).min_w(0.0))
+        .child(right)
 }
 
 fn totals(s: &App, k: &Kit) -> El {
@@ -85,12 +139,8 @@ fn totals(s: &App, k: &Kit) -> El {
         )
 }
 
-fn columns(s: &App, room: f32) -> (Vec<Col>, usize) {
-    let mut wanted = vec!["System.Id", "System.Title", "System.State"];
-    if s.board.everyone {
-        wanted.push("System.AssignedTo");
-    }
-    wanted.extend(["Microsoft.VSTS.Scheduling.RemainingWork", "Microsoft.VSTS.Scheduling.OriginalEstimate", "Microsoft.VSTS.Scheduling.StartDate", "Microsoft.VSTS.Scheduling.FinishDate"]);
+fn columns(_s: &App, room: f32) -> (Vec<Col>, usize) {
+    let wanted = ["System.Id", "System.Title", "System.State", "System.AssignedTo", "Microsoft.VSTS.Scheduling.RemainingWork", "Microsoft.VSTS.Scheduling.OriginalEstimate", "Microsoft.VSTS.Scheduling.StartDate", "Microsoft.VSTS.Scheduling.FinishDate"];
     fit(wanted.into_iter().filter_map(Col::field).collect(), room)
 }
 
@@ -107,7 +157,7 @@ fn foot(s: &App, k: &Kit) -> El {
     if edited > 0 {
         bar = bar.child(words(format!("{edited} with unsent changes"), BODY, t.ink).key("sprint-unsent"));
     }
-    if s.board.reader.is_empty() { bar } else { bar.child(words(format!("Read as {}", s.board.reader), BODY, t.second).key("sprint-reader")) }
+    bar.child(crate::account_button(s, k))
 }
 
 fn nothing(s: &App, k: &Kit) -> El {
@@ -116,12 +166,7 @@ fn nothing(s: &App, k: &Kit) -> El {
             pill(k, "Show all items", Look::Outline).on_press(|s: &mut App| s.toggle_board_missing()).build(k).key("sprint-show-all"),
         );
     }
-    if s.board.everyone {
-        return empty(k, "No items in this sprint", "Choose another sprint or team.");
-    }
-    empty(k, "Nothing here is assigned to you", "Show the items of everyone, or choose another sprint.").child(
-        pill(k, "Show everyone", Look::Outline).on_press(|s: &mut App| s.set_everyone(true)).build(k).key("sprint-show-everyone"),
-    )
+    empty(k, "No items in this sprint", "Choose another sprint or team.")
 }
 
 fn card(s: &App, k: &Kit, index: usize) -> El {
@@ -146,6 +191,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
         .hover_fill(t.lift)
         .role("button")
         .focusable(true)
+        .no_press_on_return()
         .cursor(rune::Cursor::Pointer)
         .drag_payload(CardKey(key.clone()))
         .on_press(move |s: &mut App| s.select_item(index))
@@ -169,8 +215,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
             .gap(8.0)
             .items_center()
             .child(words(item.id.to_string(), DATA, t.second))
-            .child(words(person, BODY_SMALL, t.second).truncate())
-            .child(row().grow(1.0))
+            .child(row().w(0.0).grow(1.0).min_w(0.0).child(person_avatar_fit(s, k, &person, BODY_SMALL, t.second, 22.0)))
             .child(words(hours.clone(), BODY_SMALL, if hours == "No hours" { t.danger } else { t.ink })),
     );
     if edited {
@@ -182,7 +227,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
 fn taskboard(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
     let mut lanes = row().key("taskboard").w_full().grow(1.0).min_h(0.0).padding(12.0).gap(12.0);
-    for state in s.board_columns() {
+    for state in s.board_lanes() {
         let cards = s.column_cards(&state);
         let over = s.board.over.as_ref() == Some(&state);
         let (name, dropped, hovered) = (state.clone(), state.clone(), state.clone());
@@ -225,7 +270,7 @@ fn taskboard(s: &App, k: &Kit) -> El {
                         .gap(8.0)
                         .items_center()
                         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-                        .child(dot(state_color(&t, &name).0))
+                        .child(status_mark(k, &name, 13.0))
                         .child(label(name, t.ink))
                         .child(row().grow(1.0))
                         .child(words(cards.len().to_string(), DATA, t.second)),
@@ -287,7 +332,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let span = window - s.rail_w();
     let room = span - 1.0 - panes::shown(s, Pane::Preview, window, span);
     let (cols, _) = columns(s, room - 16.0);
-    let list = col().key("sprint-list").h_full().child(grid::table(s, k, Screen::Sprint, cols)).child(foot(s, k));
+    let list = col().key("sprint-list").h_full().child(grid::table(s, k, Screen::Sprint, cols, true)).child(foot(s, k));
     let pane = panes::shown(s, Pane::Preview, window, span);
     page.child(panes::split(s, k, Pane::Preview, window, span, list, work::detail(s, k, pane, layer)))
 }

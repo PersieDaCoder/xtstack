@@ -69,6 +69,19 @@ impl Page {
         self.rt.elements().into_iter().filter(|e| !e.exiting).collect()
     }
 
+    pub fn set_scale(&mut self, percent: u16) {
+        self.rt.update(|s, _| s.set_scale(percent));
+        self.settle();
+    }
+
+    pub fn overflows(&self) -> Vec<String> {
+        self.rt.overflow_warnings().into_iter().map(|w| w.message).filter(|m| !m.contains("-handle ")).collect()
+    }
+
+    pub fn focused(&self) -> Option<ElementInfo> {
+        self.all().into_iter().find(|e| e.focused)
+    }
+
     pub fn get(&self, key: &str) -> Option<ElementInfo> {
         self.all().into_iter().find(|e| e.key.as_deref() == Some(key))
     }

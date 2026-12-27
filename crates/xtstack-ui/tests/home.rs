@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use xtstack_core::home::{Event, HomeData, Marks};
 use xtstack_core::live::{HomeAsk, HomeLoad, Link, Matches, Read};
+use xtstack_core::model::{Check, CheckState};
 use xtstack_core::store::{Draft, Settings, Shelf};
 use xtstack_ui::app::{App, Keep, Mode, Notifier, PrPage, Screen, Stored, group_name, keep, row_id};
 use xtstack_ui::demo;
@@ -327,6 +328,24 @@ fn due_dates_comments_and_waiting_rows_open_their_subject() {
 }
 
 #[test]
+fn latest_comments_resolve_mentions_from_home_people() {
+    let mut page = Page::new(live, true);
+    let mut load = data().1;
+    let id = "8ec235d1-d48a-66ab-bcf1-913f9661c768";
+    let watch = load.prs.iter_mut().find(|watch| watch.pr.org == "north-demo" && watch.pr.project == "Orchard").expect("no home PR");
+    let reviewer = watch.reviewers.first_mut().expect("no reviewer");
+    reviewer.person.id = id.into();
+    let name = reviewer.person.name.clone();
+    let comment = watch.threads.iter_mut().flatten().flat_map(|thread| thread.comments.iter_mut()).find(|comment| !comment.mine).expect("no comment");
+    comment.body = format!("**Review** for @<{}> and {name}", id.to_uppercase());
+    comment.when = "2026-12-25T08:59:00Z".into();
+    reply(&mut page, load);
+    let talk = page.under("home-talk");
+    assert!(talk.contains(&format!("for @{name} and {name}")), "{talk}");
+    assert!(!talk.contains("@<") && !talk.contains(id) && !talk.contains(&id.to_uppercase()), "{talk}");
+}
+
+#[test]
 fn an_item_without_changes_for_days_is_marked() {
     let mut page = Page::new(live, true);
     let mut load = data().1;
@@ -357,4 +376,23 @@ fn cached_comments_drafts_and_merged_rows_show_no_empty_facts() {
     assert!(!page.rt.state.dash.view.waiting.contains(&waiting[0]));
     assert!(page.under("home-flow").contains("draft"));
     assert!(!page.under("home-done").contains(" of "), "{}", page.under("home-done"));
+}
+
+
+#[test]
+fn waiting_for_others_shows_reviewers_and_status_without_fake_avatars() {
+    let mut page = Page::new(live, true);
+    let mut load = data().1;
+    reply(&mut page, load.clone());
+    let key = page.all().into_iter().filter_map(|e| e.key).find(|k| k.starts_with("waiting-")).expect("waiting row");
+    let watch = load.prs.iter_mut().find(|w| format!("waiting-{}-{}", w.pr.org, w.pr.id) == key).expect("waiting PR");
+    watch.reviewers.clear();
+    watch.checks = Some(vec![Check { id: "p".into(), name: "Build".into(), state: CheckState::Queued, blocking: true, build: Some(7), url: None }]);
+    page.rt.update(|s, _| s.read_home());
+    reply(&mut page, load);
+    let root = page.get(&key).expect("waiting row").path;
+    let texts: Vec<String> = page.all().into_iter().filter(|e| e.path.starts_with(&root)).filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "No reviewer"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "NR" || t == "CR"), "status was drawn as an avatar: {texts:?}");
+    assert!(!page.says("Checks running"));
 }

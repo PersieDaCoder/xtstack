@@ -50,6 +50,7 @@ pub struct Queries {
     order: Vec<(String, bool)>,
     pub text: TextEdit,
     pub show_text: bool,
+    pub rows_open: bool,
     pub text_only: Option<String>,
     pub running: bool,
     pub run_error: Option<String>,
@@ -84,6 +85,7 @@ impl Default for Queries {
             order: Vec::new(),
             text: TextEdit::new(""),
             show_text: false,
+            rows_open: true,
             text_only: None,
             running: false,
             run_error: None,
@@ -133,6 +135,7 @@ impl Queries {
         self.columns = query.columns;
         self.order = query.order;
         self.text_only = None;
+        self.rows_open = true;
     }
 
     fn query(&self) -> Query {
@@ -340,12 +343,15 @@ impl App {
                         self.adopt(item);
                     }
                     self.leave_results();
+                    self.queries.rows_open = false;
+                    self.need_avatars();
                 }
                 Ok(_) => {}
                 Err(error) => {
                     self.queries.members.clear();
                     self.leave_results();
                     self.queries.run_error = Some(error);
+                    self.queries.rows_open = true;
                 }
             }
         }

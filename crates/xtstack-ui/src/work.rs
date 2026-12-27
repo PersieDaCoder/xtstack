@@ -1,39 +1,19 @@
-use rune::{Color, El, TextEdit, TextHighlight, Tx, col, el, row};
-use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput};
+use std::collections::{BTreeSet, HashMap};
 
-use crate::app::{ALL_PROJECTS, App, Body, Change, DELETE_KEY, Extra, FACETS, Facet, Field, Pane, SEARCH_KEY, Screen, Slot, is_long};
+use rune::{Color, El, TextEdit, TextHighlight, Tx, col, el, icon, row};
+use rune_kit::{Combobox, ComboboxOption, Dialog, Kit, Menu, MenuItem, TextInput};
+
+use crate::app::{ALL_PROJECTS, App, Body, Change, DELETE_KEY, Extra, Facet, Field, Pane, SEARCH_KEY, Screen, Slot, is_long};
+use crate::icons;
 use crate::changes::{self, Line};
 use crate::choose::{chooser, tags};
-use crate::grid::{self, Col, fit};
+use crate::grid::{self, Col};
 use crate::html::{self, Block};
 use crate::panes;
-use crate::parts::{Look, chevron, chip, copy_key, dot, fact, field, label, never_enter, note, pill, rule, send_key, status, value, words};
+use crate::parts::{Look, avatar_fallback, chevron, copy_key, dot, fact, field, hint_for, kind_chip, label, never_enter, note, person_avatar_fit, pill, rule, send_key, status, value, words};
 use crate::send::{mark, snag, who};
 use crate::text;
 use crate::theme::{BODY, BODY_LONG, DATA, ITEM_TITLE, diff_grounds, tone};
-
-fn chip_width(caption: &str, chevron: bool) -> f32 {
-    rune::text::measure(caption, &[], BODY, None).0.ceil() + if chevron { 36.0 } else { 18.0 }
-}
-
-fn chip_shell(k: &Kit, key: &'static str, caption: String, on: bool, open: bool) -> El {
-    let t = tone(k.dark);
-    row()
-        .key(key)
-        .h(28.0)
-        .px(8.0)
-        .gap(6.0)
-        .items_center()
-        .radius(2.0)
-        .border(1.0, if on { t.ink } else { t.outline })
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .focusable(true)
-        .expanded(open)
-        .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(key) { None } else { Some(key) })
-        .child(words(caption, BODY, if on { t.ink } else { t.second }))
-        .child(chevron(t.second))
-}
 
 fn facet_caption(s: &App, facet: Facet) -> String {
     match s.filters.get(&facet) {
@@ -62,103 +42,308 @@ fn facet_menu(s: &App, facet: Facet, trigger: El, open: bool) -> Menu {
     menu
 }
 
-fn filter_chip(s: &App, k: &Kit, facet: Facet, layer: &mut Vec<El>) -> El {
-    let caption = facet_caption(s, facet);
+fn panel_menu(s: &App, k: &Kit, facet: Facet, width: f32, layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let on = s.filters.contains_key(&facet);
     let open = s.open_menu == Some(facet.key());
-    let trigger = chip_shell(k, facet.key(), caption.clone(), s.filters.contains_key(&facet), open).label(format!("Filter by {caption}"));
+    let caption = facet_caption(s, facet);
+    let trigger = row()
+        .key(facet.key())
+        .h(30.0)
+        .w(width)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(2.0)
+        .border(1.0, if on || open { t.ink } else { t.outline })
+        .hover_fill(t.ink.alpha(0.06))
+        .role("button")
+        .label(format!("Filter by {caption}"))
+        .focusable(true)
+        .expanded(open)
+        .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(facet.key()) { None } else { Some(facet.key()) })
+        .child(words(caption, BODY, if on { t.ink } else { t.second }).w(0.0).grow(1.0).min_w(0.0).truncate())
+        .child(chevron(t.second));
     facet_menu(s, facet, trigger, open).build(k, layer)
 }
 
-fn more_chip(s: &App, k: &Kit, hidden: &[Facet], layer: &mut Vec<El>) -> El {
-    let set = hidden.iter().filter(|f| s.filters.contains_key(f)).count();
-    let caption = if set == 0 { "More".to_owned() } else { format!("More: {set}") };
-    let inside = hidden.iter().copied().find(|f| s.open_menu == Some(f.key()));
-    let open = inside.is_some() || s.open_menu == Some("filter-more");
-    let trigger = chip_shell(k, "filter-more", caption, set > 0, open).label("More filters");
-    if let Some(facet) = inside {
-        return facet_menu(s, facet, trigger, true).build(k, layer);
-    }
-    let mut menu = Menu::new("filter-more-menu").trigger(trigger).open(open).on_close(|s: &mut App| {
-        if s.open_menu == Some("filter-more") {
-            s.open_menu = None;
+fn panel_text_input(
+    k: &Kit,
+    name: &'static str,
+    key: &'static str,
+    hint: &'static str,
+    edit: &TextEdit,
+    get: fn(&mut App) -> Option<&mut TextEdit>,
+) -> El {
+    TextInput::new(edit)
+        .plain()
+        .width(None)
+        .label(name)
+        .placeholder(hint)
+        .on_edit_opt(get)
+        .on_submit(|s: &mut App, _: &mut Tx| s.apply_work_filter())
+        .on_key(App::on_confirm_key)
+        .build(k)
+        .key(key)
+}
+
+fn panel_input(
+    k: &Kit,
+    name: &'static str,
+    key: &'static str,
+    hint: &'static str,
+    edit: &TextEdit,
+    get: fn(&mut App) -> Option<&mut TextEdit>,
+    width: f32,
+) -> El {
+    let t = tone(k.dark);
+    let input = panel_text_input(k, name, key, hint, edit, get);
+    row()
+        .h(30.0)
+        .w(width)
+        .px(8.0)
+        .items_center()
+        .radius(2.0)
+        .border(1.0, if edit.focused { t.marker } else { t.outline })
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(input))
+}
+
+fn panel_combo(
+    s: &App,
+    k: &Kit,
+    name: &'static str,
+    key: &'static str,
+    hint: &'static str,
+    edit: &TextEdit,
+    get: fn(&mut App) -> Option<&mut TextEdit>,
+    width: f32,
+    menu_key: &'static str,
+    options: Vec<String>,
+    assignee: bool,
+    layer: &mut Vec<El>,
+) -> El {
+    let t = tone(k.dark);
+    let open = s.open_menu == Some(menu_key);
+    let input = panel_text_input(k, name, key, hint, edit, get);
+    let arrow = row()
+        .key(format!("{key}-options"))
+        .size(22.0, 26.0)
+        .center()
+        .radius(2.0)
+        .hover_fill(t.ink.alpha(0.08))
+        .role("button")
+        .label(format!("Choose {name}"))
+        .expanded(open)
+        .focusable(true)
+        .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(menu_key) { None } else { Some(menu_key) })
+        .child(chevron(t.second));
+    let mut menu = Menu::new(format!("{menu_key}-menu")).trigger(arrow).open(open).on_close(|s: &mut App| s.open_menu = None);
+    if open {
+        if options.is_empty() {
+            menu = menu.item(MenuItem::new("No loaded choices; type a value").key(format!("{menu_key}-none")).disabled(true));
         }
-    });
-    for &facet in hidden {
-        menu = menu.item(MenuItem::new(facet_caption(s, facet)).key(format!("more-{}", facet.label().to_lowercase())).on_select_tx(move |s: &mut App, _: &mut Tx| s.open_menu = Some(facet.key())));
+        for (i, value) in options.into_iter().enumerate() {
+            let pick = value.clone();
+            menu = menu.item(MenuItem::new(value).key(format!("{menu_key}-choice-{i}")).on_select_tx(move |s: &mut App, _: &mut Tx| {
+                if assignee {
+                    s.work_filter.assignee = TextEdit::new(pick.clone());
+                } else {
+                    s.work_filter.tag = TextEdit::new(pick.clone());
+                }
+                s.open_menu = None;
+                s.apply_work_filter();
+            }));
+        }
     }
-    menu.build(k, layer)
+    let arrow = menu.build(k, layer);
+    row()
+        .h(30.0)
+        .w(width)
+        .pl(8.0)
+        .pr(3.0)
+        .gap(4.0)
+        .items_center()
+        .radius(2.0)
+        .border(1.0, if edit.focused || open { t.marker } else { t.outline })
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(input))
+        .child(arrow)
 }
 
-fn plan_caption(s: &App) -> String {
-    if s.in_plan_gap == 0 { "Missing plan".into() } else { format!("Missing plan {}", s.in_plan_gap) }
+fn panel_people(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let state = &s.work_filter.assignee_pick;
+    let open = state.is_open();
+    let query = state.search().text.trim().to_owned();
+    let chosen = s.work_filter.assignee.text.trim().to_owned();
+    let caption = if chosen.is_empty() { "Assigned to".to_owned() } else { chosen.clone() };
+    let options: Vec<ComboboxOption> = s
+        .work_filter_people(&query)
+        .into_iter()
+        .map(|(name, detail)| {
+            let option = ComboboxOption::new(name.clone(), name);
+            if detail.is_empty() { option } else { option.detail(detail) }
+        })
+        .collect();
+    let trigger = row()
+        .key("task-assignee")
+        .h(30.0)
+        .w(184.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(2.0)
+        .border(1.0, if open { t.marker } else if !chosen.is_empty() { t.ink } else { t.outline })
+        .hover_fill(t.ink.alpha(0.06))
+        .role("button")
+        .focusable(true)
+        .label(format!("Filter by Assigned to: {caption}"))
+        .child(words(caption, BODY, if chosen.is_empty() { t.second } else { t.ink }).w(0.0).grow(1.0).min_w(0.0).truncate())
+        .child(chevron(t.second));
+    let avatars: HashMap<String, rune::Image> = s.pictures();
+    let kc = k.clone();
+    let combo = Combobox::new("task-assignee", state, &options, |s: &mut App| &mut s.work_filter.assignee_pick)
+        .label("Assigned to")
+        .external_filter(true)
+        .search_placeholder("Search people in this project")
+        .search_label("Search people")
+        .empty_message(s.work_filter_people_note(&query))
+        .current((!chosen.is_empty()).then_some(chosen.as_str()))
+        .trigger(trigger)
+        .menu_width(380.0)
+        .max_height(280.0)
+        .on_search_change(|s: &mut App, query: &str, _: &mut Tx| s.work_filter_people_changed(query))
+        .on_choose(|s: &mut App, id: &str, _: &mut Tx| {
+            s.work_filter.assignee = TextEdit::new(id.to_owned());
+            s.work_filter.assignee_pick.close();
+            s.apply_work_filter();
+        })
+        .option_leading(move |option| {
+            let label = option.label.as_str();
+            if label.is_empty() {
+                return None;
+            }
+            let key = format!("avatar:{}", label.trim().to_lowercase());
+            Some(if let Some(image) = avatars.get(&key) {
+                el().size(20.0, 20.0).radius(10.0).clip_rounded(10.0).a11y_hidden().pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
+            } else {
+                avatar_fallback(&kc, label, 20.0)
+            })
+        });
+    combo.build(k, layer)
 }
 
-const SEARCH_W: f32 = 250.0;
-const SEARCH_MIN: f32 = 130.0;
+fn active_filter_count(s: &App) -> usize {
+    s.filters.values().map(BTreeSet::len).sum::<usize>() + usize::from(s.missing_plan) + usize::from(s.work_filter.active.is_some())
+}
+
+fn filter_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let tags = s.choices(Facet::Tag);
+    let mut fields = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .flex_wrap()
+        .child(panel_people(s, k, layer))
+        .child(panel_menu(s, k, Facet::Kind, 164.0, layer))
+        .child(panel_menu(s, k, Facet::State, 146.0, layer))
+        .child(panel_menu(s, k, Facet::Sprint, 184.0, layer))
+        .child(panel_combo(s, k, "Tags", "task-tag", "Tags", &s.work_filter.tag, |s| Some(&mut s.work_filter.tag), 176.0, "task-tag", tags, false, layer))
+        .child(panel_input(k, "Title", "task-title", "Title contains", &s.work_filter.text, |s| Some(&mut s.work_filter.text), 176.0))
+        .child(panel_menu(s, k, Facet::Account, 146.0, layer));
+    if s.project.is_none() {
+        fields = fields.child(panel_menu(s, k, Facet::Org, 146.0, layer));
+    }
+    let mut panel = col()
+        .key("filter-panel")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .fill(t.panel)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(fields);
+    if s.work_filter.running {
+        panel = panel.child(words("Searching tasks in Azure DevOps.", BODY, t.second).key("task-filter-running"));
+    }
+    if let Some(error) = &s.work_filter.error {
+        panel = panel.child(words(error.clone(), BODY, t.danger).key("task-filter-error").wrap());
+    }
+    let hint = if s.work_filter.running {
+        "Searching configured projects.".to_owned()
+    } else {
+        "Assigned to, Tags and Title search every configured project.".to_owned()
+    };
+    let clear = pill(k, "Clear all", Look::Outline).disabled(!s.is_filtered()).on_press(|s: &mut App| s.clear_filters()).build(k).key("filter-clear");
+    let apply = pill(k, "Apply", Look::Primary).disabled(s.work_filter.running).on_press(|s: &mut App| s.apply_work_filter()).build(k).key("task-filter-apply");
+    panel.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(words(hint, BODY, t.second).w(0.0).grow(1.0).min_w(0.0).truncate())
+            .child(clear)
+            .child(apply),
+    )
+}
 
 fn filters(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
+    let count = active_filter_count(s);
+    let open = s.work_filter.open;
+    let clear_w = if s.is_filtered() { 70.0 } else { 0.0 };
+    let search_w = (width - 32.0 - 116.0 - clear_w - 24.0).clamp(110.0, 360.0);
+    let placeholder = hint_for(search_w, &["Title, person, ID or work item URL", "Title, person, ID or URL", "Title, ID or URL", "Search"]);
     let input = TextInput::new(&s.search)
         .plain()
         .width(None)
-        .placeholder("Title, person, ID or work item URL")
+        .placeholder(placeholder)
         .label("Search work items")
         .on_edit(|s: &mut App| &mut s.search)
         .on_change(|s: &mut App, _| s.refilter())
         .on_key_preview(|s: &mut App, ev, tx| s.search_key(ev, tx))
         .build(k)
         .key(SEARCH_KEY);
-    let mut shown: Vec<Facet> = FACETS.into_iter().filter(|f| *f != Facet::Org || s.project.is_none()).collect();
-    let clear = if s.is_filtered() { 78.0 } else { 0.0 };
-    let need = |shown: &[Facet], hidden: usize| {
-        let chips: f32 = shown.iter().map(|f| chip_width(&facet_caption(s, *f), true) + 8.0).sum();
-        let more = if hidden > 0 { chip_width("More: 2", true) + 8.0 } else { 0.0 };
-        chips + more + chip_width(&plan_caption(s), false) + 8.0 + clear
-    };
-    let room = width - 32.0;
-    let mut hidden = Vec::new();
-    for facet in [Facet::Person, Facet::Tag, Facet::Account, Facet::Org, Facet::Kind, Facet::State] {
-        if room - need(&shown, hidden.len()) >= SEARCH_MIN {
-            break;
-        }
-        if let Some(at) = shown.iter().position(|f| *f == facet) {
-            hidden.push(shown.remove(at));
-        }
-    }
-    let search_w = (room - need(&shown, hidden.len())).clamp(80.0, SEARCH_W);
     let search = field(k, s.search.focused, input).w(search_w).clip_x();
-    let mut bar = row().key("filters").w_full().h(44.0).px(16.0).gap(8.0).items_center().clip_x().child(search);
-    for facet in shown {
-        bar = bar.child(filter_chip(s, k, facet, layer));
-    }
-    let on = s.missing_plan;
-    bar = bar.child(
-        row()
-            .key("filter-missing")
-            .h(28.0)
-            .px(8.0)
-            .items_center()
-            .radius(2.0)
-            .border(1.0, if on { t.ink } else { t.outline })
-            .hover_fill(t.ink.alpha(0.06))
-            .role("checkbox")
-            .checked(on)
-            .label(plan_caption(s))
-            .help("No remaining work, estimate, start date or finish date")
-            .focusable(true)
-            .on_press(|s: &mut App| {
-                s.missing_plan = !s.missing_plan;
-                s.refilter();
-            })
-            .child(words(plan_caption(s), BODY, if on { t.ink } else { t.second })),
-    );
-    if !hidden.is_empty() {
-        bar = bar.child(more_chip(s, k, &hidden, layer));
-    }
+    let mut trailing = row().gap(8.0).items_center();
     if s.is_filtered() {
-        bar = bar.child(pill(k, "Clear", Look::Outline).on_press(|s: &mut App| s.clear_filters()).build(k).key("clear-filters"));
+        trailing = trailing.child(pill(k, "Clear", Look::Outline).on_press(|s: &mut App| s.clear_filters()).build(k).key("clear-filters"));
     }
-    bar
+    let label = if count == 0 { "Filter work items".to_owned() } else { format!("Filter work items, {count} active") };
+    let button = row()
+        .key("task-filter")
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .items_center()
+        .radius(2.0)
+        .border(1.0, if count > 0 || open { t.ink } else { t.outline })
+        .hover_fill(t.ink.alpha(0.06))
+        .role("button")
+        .label(label)
+        .help("Filter work items")
+        .focusable(true)
+        .expanded(open)
+        .on_press(|s: &mut App| s.toggle_work_filter())
+        .child(icon(&icons::FILTER, 14.0).color(if count > 0 || open { t.ink } else { t.second }))
+        .child(words(if count == 0 { "Filter".to_owned() } else { format!("Filter {count}") }, BODY, if count > 0 || open { t.ink } else { t.ink }));
+    trailing = trailing.child(button);
+    let bar = row()
+        .key("filter-bar")
+        .w_full()
+        .h(44.0)
+        .px(16.0)
+        .gap(8.0)
+        .items_center()
+        .clip_x()
+        .child(search)
+        .child(row().w(0.0).grow(1.0).min_w(0.0))
+        .child(trailing);
+    let mut out = col().key("filters").w_full().child(bar);
+    if open {
+        out = out.child(filter_panel(s, k, layer));
+    }
+    out
 }
 
 pub fn no_account(k: &Kit) -> El {
@@ -187,17 +372,25 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
         }
         return page.child(pill(k, "Search all projects", Look::Outline).on_press(|s: &mut App| s.choose_project(ALL_PROJECTS)).build(k).key("all-projects"));
     }
+    let room = width - 16.0;
+    let core = 56.0 + 124.0 + 172.0 + 140.0 + if s.project.is_none() { 104.0 } else { 0.0 };
+    let wide_missing = s.missing_plan && core + 236.0 <= room;
     let mut cols = vec![
-        Col::new("id", "ID", 64.0, 0),
-        Col::new("type", "TYPE", 92.0, 4),
+        Col::new("id", "ID", 56.0, 0),
+        Col::new("type", "TYPE", 124.0, 4),
         Col::new("title", "TITLE", 0.0, 0),
-        Col::new("state", "STATE", 104.0, 2),
-        if s.missing_plan { Col::new("missing", "MISSING", 236.0, 1) } else { Col::new("changed", "CHANGED", 112.0, 1) },
+        Col::new("assignee", "ASSIGNEE", 172.0, 3),
+        Col::new("state", "STATE", 88.0, 2),
+        if s.missing_plan {
+            Col::new("missing", "MISSING", if wide_missing { 236.0 } else { 84.0 }, 0)
+        } else {
+            Col::new("changed", "CHANGED", 112.0, 3)
+        },
     ];
     if s.project.is_none() {
-        cols.insert(0, Col::new("org", "ORG", 112.0, 3));
+        cols.insert(0, Col::new("org", "ORG", 104.0, 1));
     }
-    grid::table(s, k, Screen::Work, fit(cols, width - 16.0).0)
+    grid::table(s, k, Screen::Work, grid::fit_with(cols, room, 140.0).0, wide_missing)
 }
 
 pub fn empty(k: &Kit, title: &'static str, hint: &'static str) -> El {
@@ -243,6 +436,9 @@ fn sync(s: &App, k: &Kit, width: f32) -> El {
         bar = bar.child(row().gap(6.0).items_center().child(dot(t.active_dot)).child(words(s.loaded_line(&org), BODY, t.second)));
     }
     bar = bar.child(trouble_line(s, k).unwrap_or_else(|| row().grow(1.0)));
+    if let Some(active) = &s.work_filter.active {
+        bar = bar.child(words(format!("Filter: {active}"), BODY, t.ink).key("task-filter-summary").truncate());
+    }
     if s.ignores_filters() {
         bar = bar.child(words("Filters ignored for this ID", BODY, t.ink).key("filters-ignored"));
     }
@@ -309,15 +505,6 @@ pub fn blocks(s: &App, k: &Kit, source: &str) -> El {
         });
     }
     out
-}
-
-pub fn open_in_ado(k: &Kit, key: &'static str) -> El {
-    pill(k, "Open in ADO", Look::Outline)
-        .on_press(|s: &mut App, tx: &mut Tx| {
-            s.browse_item(tx);
-        })
-        .build(k)
-        .key(key)
 }
 
 fn line(s: &App, k: &Kit, name: &'static str, key: &'static str, which: Field) -> El {
@@ -473,7 +660,7 @@ pub fn facts(s: &App, k: &Kit, index: usize, preview: bool, layer: &mut Vec<El>)
     facts = if s.can_write() {
         facts.child(fact(k, "Assignee", chooser(s, k, Slot::Assignee, layer))).child(fact(k, "Sprint", chooser(s, k, Slot::Sprint, layer)))
     } else {
-        facts.child(fact(k, "Assignee", value(person, BODY, t.ink))).child(fact(k, "Sprint", value(item.iteration.clone(), BODY, t.ink)))
+        facts.child(fact(k, "Assignee", row().w_full().min_w(0.0).px(6.0).child(person_avatar_fit(s, k, &person, BODY, t.ink, 24.0)))).child(fact(k, "Sprint", value(item.iteration.clone(), BODY, t.ink)))
     };
     facts = facts
         .child(line(s, k, "Remaining", "edit-remaining", Field::Remaining))
@@ -483,7 +670,7 @@ pub fn facts(s: &App, k: &Kit, index: usize, preview: bool, layer: &mut Vec<El>)
     if !preview {
         return more_facts(s, k, index, facts, layer);
     }
-    facts.child(fact(k, "Children", value(children, BODY, t.ink))).child(fact(k, "Read as", value(item.account.clone(), BODY, t.ink)))
+    facts.child(fact(k, "Children", value(children, BODY, t.ink)))
 }
 
 pub fn pending(s: &App, k: &Kit) -> El {
@@ -500,14 +687,18 @@ pub fn pending(s: &App, k: &Kit) -> El {
 }
 
 pub fn review_button(s: &App, k: &Kit) -> El {
-    pill(k, "Review changes", Look::Primary).disabled(!s.can_review()).on_press(|s: &mut App| s.open_review()).build(k).key("review-changes")
+    review_button_named(s, k, "Review changes")
+}
+
+fn review_button_named(s: &App, k: &Kit, name: &str) -> El {
+    pill(k, name, Look::Primary).disabled(!s.can_review()).on_press(|s: &mut App| s.open_review()).build(k).key("review-changes")
 }
 
 pub fn delete_button(s: &App, k: &Kit) -> El {
     pill(k, "Delete", Look::Danger).disabled(!s.can_write()).on_press(|s: &mut App| s.open_delete()).build(k).key("delete-item")
 }
 
-pub fn more_menu(s: &App, k: &Kit, with_open: bool, layer: &mut Vec<El>) -> El {
+pub fn more_menu(s: &App, k: &Kit, _with_open: bool, layer: &mut Vec<El>) -> El {
     let open = s.open_menu == Some("more-actions");
     let trigger = pill(k, "More", Look::Outline)
         .help("More actions")
@@ -515,13 +706,7 @@ pub fn more_menu(s: &App, k: &Kit, with_open: bool, layer: &mut Vec<El>) -> El {
         .build(k)
         .key("more-actions")
         .expanded(open);
-    let mut menu = Menu::new("more-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
-    if with_open {
-        menu = menu.item(MenuItem::new("Open in ADO").key("ado-item").on_select_tx(|s: &mut App, tx: &mut Tx| {
-            s.open_menu = None;
-            s.browse_item(tx);
-        }));
-    }
+    let menu = Menu::new("more-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
     menu.item(MenuItem::new("Copy link").key("copy-link").shortcut(copy_key()).on_select_tx(|s: &mut App, tx: &mut Tx| {
         s.open_menu = None;
         s.copy_link(tx);
@@ -556,7 +741,7 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .items_center()
         .child(words(item.org.clone(), DATA, t.second).truncate())
         .child(id_button(s, k, index, "detail-id"))
-        .child(chip(k, item.kind.clone()))
+        .child(kind_chip(k, item.kind.clone()))
         .child(row().grow(1.0))
         .children((width >= 400.0).then(|| words(format!("rev {}", item.rev), DATA, t.second)))
         .child(open);
@@ -573,6 +758,15 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .gap(12.0)
         .child(head)
         .child(words(item.title.clone(), ITEM_TITLE, t.ink).key("detail-title").wrap().selectable(true))
+        .children((s.home == Screen::Sprint && item.kind != "Task").then(|| {
+            row().w_full().child(
+                pill(k, "Add task", Look::Outline)
+                    .help("Add a task to this story (A)")
+                    .on_press(|s: &mut App, tx: &mut Tx| s.start_new_item(tx))
+                    .build(k)
+                    .key("add-task"),
+            )
+        }))
         .child(facts(s, k, index, true, layer))
         .child(rule(k))
         .child(text::body(s, k, Body::Description, "description", &item.description_html, 12, layer))
@@ -587,8 +781,9 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
         .children(note)
         .child(pending(s, k));
-    let actions = row().w_full().gap(8.0).child(row().grow(1.0)).child(review_button(s, k));
-    let actions = if width >= 400.0 { actions.child(open_in_ado(k, "ado-item")).child(delete_button(s, k)) } else { actions.child(more_menu(s, k, true, layer)) };
+    let review = if width < 310.0 { review_button_named(s, k, "Review") } else { review_button(s, k) };
+    let actions = row().w_full().gap(8.0).child(row().grow(1.0)).child(review);
+    let actions = if width >= 400.0 { actions.child(delete_button(s, k)) } else { actions.child(more_menu(s, k, true, layer)) };
     pane.child(body).child(foot.child(actions))
 }
 
@@ -598,7 +793,18 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let left = col().key("work-list").h_full().child(filters(s, k, width, layer)).child(rule(k)).child(list(s, k, width)).child(sync(s, k, width));
     let pane = panes::shown(s, Pane::Preview, window, span);
     let body = panes::split(s, k, Pane::Preview, window, span, left, detail(s, k, pane, layer));
-    col().key("work").w_full().grow(1.0).min_h(0.0).child(body)
+    let t = tone(k.dark);
+    let foot = row()
+        .key("work-foot")
+        .w_full()
+        .h(28.0)
+        .px(16.0)
+        .items_center()
+        .fill(t.panel)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+        .child(row().grow(1.0))
+        .child(crate::account_button(s, k));
+    col().key("work").w_full().grow(1.0).min_h(0.0).child(body).child(foot)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -812,7 +1018,7 @@ pub fn delete_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             col()
                 .w_full()
                 .child(fact(k, "ID", value(id.clone(), DATA, t.ink)))
-                .child(fact(k, "Type", value(item.kind.clone(), BODY, t.ink)))
+                .child(fact(k, "Type", row().w_full().min_w(0.0).px(6.0).child(kind_chip(k, item.kind.clone()))))
                 .child(fact(k, "Title", value(item.title.clone(), BODY, t.ink)))
                 .child(fact(k, "Children", value(children, BODY, t.ink))),
         )

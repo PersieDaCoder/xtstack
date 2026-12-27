@@ -109,7 +109,7 @@ fn hero(s: &App, tight: bool) -> El {
     let mut side = col().w(0.0).grow(1.0).h_full();
     if marks.is_empty() {
         let text = if rows.is_empty() { "All clear. No pull request waits for you." } else { "" };
-        side = side.justify_end().items_end().child(words(text, BODY, pale));
+        side = side.justify_end().items_end().child(words(text, BODY, pale).w_full().wrap());
     } else {
         let ticks = [("2d", SPAN), ("8h", 480.0), ("1h", 60.0), ("now", 0.0)];
         let mut scale = row().w_full().h(16.0).a11y_hidden();
@@ -118,11 +118,11 @@ fn hero(s: &App, tight: bool) -> El {
             scale = scale.child(if share > 0.0 { row().w(0.0).grow(share).child(words(*name, DATA, pale)) } else { row().child(words(*name, DATA, pale)) });
         }
         side = side
+            .child(row().w_full().justify_end().child(words("Time waited", BODY_SMALL, pale)))
             .child(strands(marks).w_full().h(0.0).grow(1.0).min_h(0.0).label("How long each item has waited, up to 2 days"))
-            .child(scale)
-            .child(row().absolute(0.0, 0.0).w_full().justify_end().child(words("Time waited", BODY_SMALL, pale)));
+            .child(scale);
     }
-    let mut causes = row().w_full().gap(8.0).items_center();
+    let mut causes = row().w_full().gap(8.0).items_center().flex_wrap();
     for (i, (one, many)) in CAUSES.iter().enumerate() {
         let mine: Vec<&&HomeRow> = rows.iter().filter(|r| cause(&r.reason) == Some(i)).collect();
         let Some(first) = mine.first() else { continue };
@@ -232,7 +232,7 @@ fn flow(s: &App, k: &Kit, tight: bool) -> El {
         }
         shape
     });
-    let mut heads = row().w_full();
+    let mut heads = row().w_full().gap(4.0);
     for (i, step) in steps.into_iter().enumerate() {
         let Step { name, count, first, .. } = step;
         let ink = if count == 0 { t.second } else { t.ink };
@@ -257,12 +257,19 @@ fn flow(s: &App, k: &Kit, tight: bool) -> El {
         .gap(10.0)
         .role("group")
         .label("My open pull requests")
-        .child(row().w_full().items_center().child(words("My pull requests", HEADING, t.ink).truncate().role("heading")).child(row().grow(1.0)).child(words(total, BODY, t.second)))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(words(if tight { "Pull requests" } else { "My pull requests" }, HEADING, t.ink).truncate().role("heading"))
+                .child(row().grow(1.0))
+                .child(words(total, BODY, t.second)),
+        )
         .child(heads)
         .child(chart.w_full().h(0.0).grow(1.0).min_h(0.0).a11y_hidden())
 }
 
 pub fn strip(s: &App, k: &Kit, window: (f32, f32)) -> El {
     let tight = window.0 < 1200.0 || window.1 < 760.0;
-    row().key("home-strip").w_full().h(if tight { 188.0 } else { 256.0 }).gap(GAP).child(hero(s, tight)).child(flow(s, k, tight)).child(facts::due(s, k, tight))
+    row().key("home-strip").w_full().h(if tight { 216.0 } else { 256.0 }).gap(GAP).child(hero(s, tight)).child(flow(s, k, tight)).child(facts::due(s, k, tight))
 }

@@ -9,7 +9,7 @@ use crate::choose::chooser;
 use crate::html;
 use crate::parts::{Look, chip, field, label, note, pill, words};
 use crate::theme::{BODY, BODY_LONG, tone};
-use crate::work::{blocks, open_in_ado};
+use crate::work::blocks;
 
 fn tool(k: &Kit, key: String, face: &'static str, name: &'static str, on: bool, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     let t = tone(k.dark);
@@ -125,27 +125,36 @@ pub fn body(s: &App, k: &Kit, which: Body, key: &'static str, source: &str, rows
     let markdown = s.selected_index().and_then(|i| s.form_of(i)).is_some_and(|f| f.is_markdown(which.field()));
     let rich = s.draft.as_ref().and_then(|d| d.body(which)).filter(|_| s.can_write() && !markdown);
     let head = row().w_full().min_h(28.0).items_center().gap(8.0).child(label(which.name(), t.second)).child(row().grow(1.0));
-    let ado = if which == Body::Description { "ado-description" } else { "ado-criteria" };
     let out = col().key(key).w_full().gap(6.0);
+    let empty_source = source.trim().is_empty() || (!markdown && html::blocks(source).is_empty());
     let Some(rich) = rich else {
-        let shown = if source.trim().is_empty() {
-            note(k, "No text.")
-        } else if markdown {
+        if empty_source {
+            return row()
+                .key(key)
+                .w_full()
+                .min_h(28.0)
+                .gap(8.0)
+                .items_center()
+                .child(label(which.name(), t.second))
+                .child(note(k, "No text."));
+        }
+        let shown = if markdown {
             prose(s, k, source, BODY_LONG)
-        } else if html::blocks(source).is_empty() {
-            note(k, "No text.")
         } else {
             blocks(s, k, source)
         };
         if !markdown {
             return out.child(head).child(shown);
         }
-        return out.child(head.child(chip(k, "Read-only")).child(open_in_ado(k, ado))).child(note(k, "This text is stored as Markdown. Edit it in Azure DevOps.")).child(shown);
+        let note_line = note(k, "This text is stored as Markdown. Edit it in Azure DevOps.").w_full();
+        return out.child(head.child(chip(k, "Read-only"))).child(note_line).child(shown);
     };
     let locked = rich.is_locked();
-    let mut out = out.child(if locked { head.child(chip(k, "Part read-only")).child(open_in_ado(k, ado)) } else { head });
+    let blank = rich.pieces.iter().all(|p| p.edit.as_ref().is_some_and(|e| e.text.trim().is_empty() && e.pills().next().is_none()));
+    let out = if blank { col().key(key).w_full().gap(2.0) } else { out };
+    let mut out = out.child(if locked { head.child(chip(k, "Part read-only")) } else { head });
     if locked {
-        out = out.child(note(k, "The marked parts have formatting that this app cannot keep, so they stay as they are. You can edit the text around them."));
+        out = out.child(note(k, "The marked parts have formatting that this app cannot keep, so they stay as they are. You can edit the text around them.").w_full());
     }
     let mut first = true;
     for (i, piece) in rich.pieces.iter().enumerate() {
@@ -153,7 +162,8 @@ pub fn body(s: &App, k: &Kit, which: Body, key: &'static str, source: &str, rows
             Some(edit) => {
                 let name = if first { format!("{key}-edit") } else { format!("{key}-edit-{i}") };
                 first = false;
-                out = out.child(pad(s, k, Pad::Body(which, i), name, which.name(), "No text", edit, (2, rows), layer));
+                let min_rows = if blank { 1 } else { 2 };
+                out = out.child(pad(s, k, Pad::Body(which, i), name, which.name(), "No text", edit, (min_rows, rows), layer));
             }
             None if is_blank(piece.source()) => {}
             None => out = out.child(col().key(format!("{key}-locked-{i}")).w_full().pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], t.outline).child(blocks(s, k, piece.source()))),

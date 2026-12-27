@@ -5,36 +5,30 @@ use rune_kit::{Kit, TextArea, TextAreaMetrics, TextInput};
 
 use crate::app::{App, Body, Field, Mode, Pad, Pane, RELS, link_name, rel_name, repo_url, short_time, size_text};
 use crate::panes;
-use crate::parts::{Look, Picker, chip, combo, dot, field, label, note, picker, picture, pill, rule, status, words};
+use crate::parts::{Look, Picker, combo, dot, field, icon_pill, kind_chip, label, note, person_avatar, person_avatar_fit, picker, picture, pill, rule, status, words};
 use crate::theme::{BODY, DATA, SCREEN_TITLE, tone};
-use crate::work::{blocks, facts, id_button, more_menu, open_in_ado, pending, review_button};
+use crate::work::{blocks, facts, id_button, more_menu, pending, review_button};
 use crate::text;
-
-const READING_W: f32 = 720.0;
 
 fn nav(s: &App, k: &Kit, index: usize) -> El {
     let t = tone(k.dark);
     let item = &s.items[index];
-    let step = |name: &'static str, key: &'static str, help: &'static str, forward: bool| {
-        pill(k, name, Look::Outline).help(help).disabled(!s.can_step(forward)).on_press(move |s: &mut App| s.step_item(forward)).build(k).key(key)
-    };
-    let place = match s.item_position() {
-        Some(at) => format!("{} of {} \u{2014} {}", at + 1, s.listed_len(), s.list_scope()),
-        None => format!("Not in the list \u{2014} {}", s.list_scope()),
-    };
-    let mut bar = row().key("item-nav").w_full().h(44.0).px(16.0).gap(8.0).items_center().children(
-        (!s.from_home).then(|| pill(k, "Back to list", Look::Outline).help("One step back (Esc)").on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx)).build(k).key("item-back")),
-    );
-    if let Some(from) = s.trail.last().and_then(|key| s.index_of(key)).map(|i| &s.items[i]) {
+    let mut bar = row().key("item-nav").w_full().h(44.0).px(16.0).gap(8.0).items_center();
+    if !s.from_home {
         bar = bar.child(
-            pill(k, &format!("Back to {}", from.id), Look::Outline).help(format!("Back to the item you came from ({})", combo("["))).on_press(|s: &mut App| s.follow_back()).build(k).key("item-trail"),
+            icon_pill(k, &crate::icons::BACK, "Back to list", "One step back (Esc)")
+                .key("item-back")
+                .on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx)),
         );
     }
-    bar.child(words(format!("{} / {}", item.org, item.project), DATA, t.second).truncate())
-        .child(row().grow(1.0))
-        .child(words(place, DATA, t.second).key("item-place"))
-        .child(step("Previous", "item-previous", "Previous item in the list (K)", false))
-        .child(step("Next", "item-next", "Next item in the list (J)", true))
+    if let Some(from) = s.trail.last().and_then(|key| s.index_of(key)).map(|i| &s.items[i]) {
+        bar = bar.child(
+            icon_pill(k, &crate::icons::BACK, format!("Back to {}", from.id), format!("Back to the item you came from ({})", combo("[")))
+                .key("item-trail")
+                .on_press(|s: &mut App| s.follow_back()),
+        );
+    }
+    bar.child(words(format!("{} / {}", item.org, item.project), DATA, t.second).truncate()).child(row().grow(1.0))
 }
 
 fn title_edit(s: &App, k: &Kit) -> El {
@@ -78,11 +72,12 @@ fn heading(s: &App, k: &Kit, index: usize) -> El {
         .gap(12.0)
         .items_center()
         .child(id_button(s, k, index, "item-id"))
-        .child(chip(k, item.kind.clone()))
+        .child(kind_chip(k, item.kind.clone()))
         .child(status(k, state))
-        .child(words(person, BODY, t.second));
+        .child(person_avatar(s, k, &person, BODY, t.second, 26.0))
+        .child(row().grow(1.0));
     if !item.changed.is_empty() {
-        line = line.child(words(format!("Changed {} \u{00B7} rev {}", short_time(&item.changed), item.rev), BODY, t.second));
+        line = line.child(words(format!("Changed {} \u{00B7} rev {}", short_time(&item.changed), item.rev), BODY, t.second).truncate());
     }
     let title = if item.title.is_empty() { "No title".to_owned() } else { item.title.clone() };
     col()
@@ -114,7 +109,7 @@ fn change_line(field: &str, old: &str, new: &str) -> String {
     }
 }
 
-fn history(k: &Kit, entries: &[HistoryEntry]) -> El {
+fn history(s: &App, k: &Kit, entries: &[HistoryEntry]) -> El {
     let t = tone(k.dark);
     let mut out = section(k, "History".into(), "item-history");
     if entries.is_empty() {
@@ -126,7 +121,7 @@ fn history(k: &Kit, entries: &[HistoryEntry]) -> El {
             row()
                 .w_full()
                 .gap(12.0)
-                .child(col().w(176.0).child(words(entry.author.clone(), BODY, t.second).truncate()).child(words(short_time(&entry.when), DATA, t.second)))
+                .child(col().w(196.0).child(person_avatar_fit(s, k, &entry.author, BODY, t.second, 22.0)).child(words(short_time(&entry.when), DATA, t.second)))
                 .child(col().w(0.0).grow(1.0).min_w(0.0).gap(2.0).children(changes)),
         );
     }
@@ -139,7 +134,7 @@ fn reading(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
     let key = s.item_key(index);
     let detail = s.details.get(&key);
     let loading = s.item_loading.contains(&key);
-    let mut page = col().w_full().max_w(READING_W).gap(24.0);
+    let mut page = col().w_full().gap(24.0);
     if let Some(error) = s.item_errors.get(&key) {
         page = page.child(
             col()
@@ -166,7 +161,7 @@ fn reading(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
     for (i, error) in detail.errors.iter().enumerate() {
         page = page.child(words(error.clone(), BODY, t.danger).key(format!("item-part-error-{i}")).wrap());
     }
-    page.child(comments(s, k, detail, layer)).child(files(s, k, index)).child(history(k, &detail.history))
+    page.child(comments(s, k, detail, layer)).child(files(s, k, index)).child(history(s, k, &detail.history))
 }
 
 fn small(k: &Kit, name: &str, key: String, spoken: String, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
@@ -202,7 +197,7 @@ fn comments(s: &App, k: &Kit, detail: &ItemDetail, layer: &mut Vec<El>) -> El {
         out = out.child(note(k, "No comments."));
     }
     let shell = |i: usize, author: &str, when: &str, buttons: Option<El>| {
-        let head = row().w_full().min_h(24.0).gap(8.0).items_center().child(words(author.to_owned(), rune::TextStyle { weight: 600.0, ..BODY }, t.ink)).child(words(short_time(when), DATA, t.second)).child(row().grow(1.0)).children(buttons);
+        let head = row().w_full().min_h(28.0).gap(8.0).items_center().child(person_avatar(s, k, author, rune::TextStyle { weight: 600.0, ..BODY }, t.ink, 24.0)).child(words(short_time(when), DATA, t.second)).child(row().grow(1.0)).children(buttons);
         col().key(format!("comment-{i}")).w_full().pl(12.0).pb(8.0).gap(4.0).border_sides([0.0, 0.0, 0.0, 1.0], t.outline).child(head)
     };
     let Some(form) = form else {
@@ -232,10 +227,25 @@ fn comments(s: &App, k: &Kit, detail: &ItemDetail, layer: &mut Vec<El>) -> El {
 fn files(s: &App, k: &Kit, index: usize) -> El {
     let t = tone(k.dark);
     let Some(form) = s.form_of(index) else { return col() };
-    let mut out = section(k, counted("Files", form.files.len()), "item-files");
     if form.files.is_empty() {
-        out = out.child(note(k, "No files."));
+        let mut line = row()
+            .key("item-files")
+            .w_full()
+            .min_h(28.0)
+            .gap(8.0)
+            .flex_wrap()
+            .items_center()
+            .child(label(counted("Files", form.files.len()), t.second))
+            .child(note(k, "No files."))
+            .child(row().grow(1.0));
+        if s.can_write() {
+            let paste = pill(k, "Paste a screenshot", Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.paste_file(tx)).build(k).key("file-paste");
+            let attach = pill(k, "Attach files", Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.choose_files(tx)).build(k).key("file-attach");
+            line = line.child(attach).child(paste);
+        }
+        return line.on_drop_files(|s: &mut App, paths, _| s.attach_paths(paths));
     }
+    let mut out = section(k, counted("Files", form.files.len()), "item-files");
     for (i, file) in form.files.iter().enumerate() {
         let gone = s.is_removing(&file.url);
         let (url, name, open) = (file.url.clone(), file.name.clone(), file.url.clone());
@@ -453,9 +463,8 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
         .child(pending(s, k))
         .child(row().grow(1.0))
-        .child(words(format!("Read as {}", s.items[index].account), BODY, t.second).key("item-reader").truncate())
+        .child(crate::account_button(s, k))
         .child(more_menu(s, k, false, layer))
-        .child(open_in_ado(k, "ado-item"))
         .child(review_button(s, k));
     page.child(nav(s, k, index)).child(heading(s, k, index)).child(rule(k)).child(panes::split(s, k, Pane::Side, window, window - s.rail_w(), main, side)).child(foot)
 }

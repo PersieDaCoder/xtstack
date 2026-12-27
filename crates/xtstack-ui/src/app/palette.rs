@@ -7,7 +7,6 @@ pub const PALETTE_KEY: &str = "palette-text";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
-    NewItem,
     NewPull,
     Refresh,
     Switch,
@@ -18,7 +17,6 @@ pub enum Command {
     ChangeMarked,
     BreakDown,
     CopyLink,
-    Browse,
     Accounts,
     Settings,
     Theme,
@@ -28,7 +26,6 @@ pub enum Command {
 impl Command {
     pub fn name(self) -> &'static str {
         match self {
-            Command::NewItem => "New item",
             Command::NewPull => "New pull request",
             Command::Refresh => "Sync now",
             Command::Switch => "Switch project",
@@ -39,7 +36,6 @@ impl Command {
             Command::ChangeMarked => "Change the marked items",
             Command::BreakDown => "Break down the open item into tasks",
             Command::CopyLink => "Copy the link",
-            Command::Browse => "Open in Azure DevOps",
             Command::Accounts => "Accounts, PATs and projects",
             Command::Settings => "Settings",
             Command::Theme => "Change the theme",
@@ -133,7 +129,7 @@ impl App {
     }
 
     fn commands(&self) -> Vec<Command> {
-        let mut out = vec![Command::NewItem];
+        let mut out = Vec::new();
         if self.can_write() {
             out.push(Command::NewPull);
         }
@@ -156,7 +152,7 @@ impl App {
             out.push(Command::BreakDown);
         }
         if self.selected.is_some() || self.screen == Screen::Review {
-            out.extend([Command::CopyLink, Command::Browse]);
+            out.push(Command::CopyLink);
         }
         out.extend([Command::Refresh, Command::Switch, Command::Accounts, Command::Settings, Command::Theme, Command::Keys]);
         out
@@ -253,10 +249,6 @@ impl App {
 
     fn run_command(&mut self, command: Command, tx: &mut Tx) {
         match command {
-            Command::NewItem => {
-                self.open_new_item();
-                tx.focus_when_shown(CREATE_TITLE, true);
-            }
             Command::NewPull => {
                 self.show(Screen::Inbox, tx);
                 self.start_pull(tx);
@@ -274,8 +266,6 @@ impl App {
             Command::ChangeMarked => self.open_many(),
             Command::BreakDown => self.open_split(tx),
             Command::CopyLink => self.copy_link(tx),
-            Command::Browse if self.screen == Screen::Review => self.browse_pr(tx),
-            Command::Browse => self.browse_item(tx),
             Command::Accounts => self.open_accounts(tx),
             Command::Settings => self.open_settings(tx),
             Command::Theme => self.flip_theme(tx),

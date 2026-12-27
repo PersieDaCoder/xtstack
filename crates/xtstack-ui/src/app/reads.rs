@@ -20,6 +20,7 @@ pub enum Want {
     Sprints(At),
     Tags(At),
     People(At, String),
+    Avatar { org: String, query: String, name: String },
     Overview(String),
     Compare(String, u32, u32),
     Builds(String),
@@ -67,7 +68,7 @@ impl Library {
             Want::People(at, words) => self.found.contains_key(&(at.clone(), words.clone())),
             Want::Repos(at) => self.repos.contains_key(at),
             Want::Branches(at, repo, words) => self.branches.contains_key(&(at.clone(), repo.clone(), words.clone())),
-            Want::File(_) | Want::Save(..) | Want::Open(_) | Want::Queue(_) | Want::Search(_) | Want::Form(_) | Want::Overview(_) | Want::Compare(..) | Want::Builds(_) => false,
+            Want::File(_) | Want::Save(..) | Want::Open(_) | Want::Queue(_) | Want::Search(_) | Want::Form(_) | Want::Overview(_) | Want::Compare(..) | Want::Builds(_) | Want::Avatar { .. } => false,
         }
     }
 
@@ -158,6 +159,7 @@ impl App {
             }
             (Want::Save(_, path), Data::File(bytes)) => self.write_file(&path, &bytes),
             (Want::File(url), Data::File(bytes)) => self.keep_picture(url, bytes),
+            (Want::Avatar { name, .. }, Data::File(bytes)) => self.keep_avatar(&name, bytes),
             (Want::Open(typed), Data::Any(found)) => self.found_any(&typed, Ok(found)),
             (Want::Queue(name), Data::Any(found)) => self.take_queued(name, found),
             (Want::Search(typed), Data::Items(set)) => self.found_words(&typed, Ok(set)),
@@ -181,6 +183,7 @@ impl App {
         }
         self.forms.insert(key.to_owned(), form);
         self.need_pictures(key);
+        self.need_avatars();
     }
 
     pub fn need_kinds(&mut self, org: &str, project: &str, account: &str) {
@@ -247,6 +250,119 @@ impl App {
     pub fn need_people(&mut self, place: &Project, words: &str) {
         let words = words.trim().to_lowercase();
         self.want(Want::People(at(&place.org, &place.project), words.clone()), Read::People { place: place.clone(), wanted: words });
+    }
+
+    pub fn need_avatar(&mut self, org: &str, name: &str, query: &str) {
+        if self.mode != Mode::Live || self.library.reader.is_none() {
+            return;
+        }
+        let name = name.trim();
+        let query = query.trim();
+        if org.trim().is_empty() || name.is_empty() || query.is_empty() {
+            return;
+        }
+        let key = self.avatar_key(name);
+        if self.avatar(name).is_some() || self.avatar_asked(&key) {
+            return;
+        }
+        self.mark_avatar_asked(key);
+        self.want(
+            Want::Avatar { org: org.to_lowercase(), query: query.to_lowercase(), name: name.to_owned() },
+            Read::Avatar { org: org.to_owned(), wanted: query.to_owned() },
+        );
+    }
+
+    pub fn need_avatars(&mut self) {
+        if self.mode != Mode::Live || self.library.reader.is_none() {
+            return;
+        }
+        let mut names: Vec<(String, String, String)> = Vec::new();
+        let mut add = |org: &str, name: &str, query: &str| {
+            let name = name.trim();
+            let query = query.trim();
+            if org.trim().is_empty() || name.is_empty() || matches!(name.to_lowercase().as_str(), "nobody" | "unassigned") {
+                return;
+            }
+            if !names.iter().any(|(o, n, _)| o.eq_ignore_ascii_case(org) && n.eq_ignore_ascii_case(name)) {
+                names.push((org.to_owned(), name.to_owned(), if query.is_empty() { name.to_owned() } else { query.to_owned() }));
+            }
+        };
+        for item in &self.items[..self.listed.min(self.items.len())] {
+            add(&item.org, &item.assigned_to, &item.assigned_to);
+        }
+        for (key, detail) in &self.details {
+            let org = key.rsplit_once('/').map_or("", |(org, _)| org);
+            add(org, &detail.item.assigned_to, &detail.item.assigned_to);
+            for comment in &detail.comments {
+                add(org, &comment.author, &comment.author);
+            }
+            for entry in &detail.history {
+                add(org, &entry.author, &entry.author);
+            }
+        }
+        for (key, form) in &self.forms {
+            let org = key.rsplit_once('/').map_or("", |(org, _)| org);
+            if let Some(person) = &form.assignee {
+                add(org, &person.name, if person.unique.is_empty() { &person.name } else { &person.unique });
+            }
+            for comment in &form.comments {
+                add(org, &comment.author.name, if comment.author.unique.is_empty() { &comment.author.name } else { &comment.author.unique });
+            }
+        }
+        if let Some(data) = &self.dash.data {
+            for me in &data.me {
+                add(&me.org, &me.account, &me.account);
+            }
+            for watch in &data.prs {
+                add(&watch.pr.org, &watch.pr.author, &watch.pr.author);
+                for reviewer in &watch.reviewers {
+                    add(&watch.pr.org, &reviewer.person.name, if reviewer.person.unique.is_empty() { &reviewer.person.name } else { &reviewer.person.unique });
+                }
+                for thread in watch.threads.iter().flatten() {
+                    for comment in &thread.comments {
+                        add(&watch.pr.org, &comment.author.name, if comment.author.unique.is_empty() { &comment.author.name } else { &comment.author.unique });
+                    }
+                }
+            }
+            for watch in &data.items {
+                add(&watch.item.org, &watch.item.assigned_to, &watch.item.assigned_to);
+            }
+            for sprint in &data.sprints {
+                for item in &self.items {
+                    if item.org.eq_ignore_ascii_case(&sprint.place.org) && item.project.eq_ignore_ascii_case(&sprint.place.project) {
+                        add(&item.org, &item.assigned_to, &item.assigned_to);
+                    }
+                }
+            }
+        }
+        if let Some(pr) = &self.open_pr {
+            add(&pr.org, &pr.author, &pr.author);
+        }
+        if let Some(overview) = &self.pulls.overview {
+            add(&overview.pr.org, &overview.creator.name, if overview.creator.unique.is_empty() { &overview.creator.name } else { &overview.creator.unique });
+            for reviewer in &overview.reviewers {
+                add(&overview.pr.org, &reviewer.person.name, if reviewer.person.unique.is_empty() { &reviewer.person.name } else { &reviewer.person.unique });
+            }
+            for push in &overview.iterations {
+                add(&overview.pr.org, &push.author.name, if push.author.unique.is_empty() { &push.author.name } else { &push.author.unique });
+            }
+            for commit in &overview.commits {
+                add(&overview.pr.org, &commit.author, &commit.email);
+            }
+        }
+        if let Some(pr) = &self.open_pr {
+            for thread in &self.threads {
+                for comment in &thread.comments {
+                    add(&pr.org, &comment.author, &comment.author);
+                }
+            }
+        }
+        for holder in &self.keyring.book.holders {
+            add(&holder.org, &holder.account, &holder.account);
+        }
+        for (org, name, query) in names {
+            self.need_avatar(&org, &name, &query);
+        }
     }
 
     pub fn kind_info(&self, org: &str, project: &str, kind: &str) -> Option<&KindInfo> {

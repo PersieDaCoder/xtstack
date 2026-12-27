@@ -45,7 +45,7 @@ fn a_running_sync_is_not_started_again() {
     let (mut page, log) = wired();
     page.click("sync-now");
     assert!(page.disabled("sync-now"));
-    assert!(page.under("sync-now").to_uppercase().contains("SYNCING"));
+    assert_eq!(page.get("sync-now").unwrap().label.as_deref(), Some("Syncing"));
     page.press(Key::Function(5), Mods::default());
     assert_eq!(*log.lock().unwrap(), ["forget", "lists"]);
 }

@@ -232,6 +232,7 @@ fn a_pull_request_names_its_check_state() {
     assert_eq!(state(Some(vec![build(CheckState::Approved, true), build(CheckState::Rejected, false)])), None);
     assert_eq!(state(Some(vec![check(CheckState::Running, true)])), None);
     assert_eq!(state(Some(vec![build(CheckState::Running, true)])), Some("Checks running"));
+    assert_eq!(state(Some(vec![build(CheckState::Queued, true)])), Some("Checks queued"));
     assert_eq!(state(Some(vec![build(CheckState::Running, true), build(CheckState::Broken, true)])), Some("Checks failed"));
 }
 

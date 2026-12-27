@@ -56,14 +56,15 @@ pub const ALL: &[Scene] = &[
         s.missing_plan = true;
         s.refilter();
     }),
-    ("work-filter-menu", |s| s.open_menu = Some(Facet::State.key())),
+    ("work-filter-menu", |s| {
+        s.open_work_filter();
+        s.open_menu = Some(Facet::State.key());
+    }),
     ("work-filter-two", |s| {
         s.toggle_filter(Facet::State, "Active");
         s.toggle_filter(Facet::State, "New");
-        if let Some(tag) = s.choices(Facet::Tag).first().cloned() {
-            s.toggle_filter(Facet::Tag, &tag);
-        }
-        s.open_menu = Some(Facet::Tag.key());
+        s.open_work_filter();
+        s.open_menu = Some(Facet::State.key());
     }),
     ("work-missing", |s| {
         s.missing_plan = true;

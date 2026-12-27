@@ -6,7 +6,7 @@ use rune_kit::{Cell, Kit, SegmentedControl, SortDir, Table, TableColumn, TextInp
 
 use crate::app::{App, PR_SEARCH_KEY, TABS, Tab, short_time, vote_label};
 use crate::grid::{Col, fit};
-use crate::parts::{Look, chip, dot, field, pill, rule, words};
+use crate::parts::{Look, chip, dot, field, hint_for, person_avatar_fit, pill, rule, words};
 use crate::theme::{BODY, DATA, table_style, tone};
 use crate::work::{empty, no_account, trouble_line};
 
@@ -41,19 +41,19 @@ fn age(s: &App, created: &str) -> String {
 }
 
 const COLUMNS: [(&str, &str, f32, u8); 9] = [
-    ("org", "ORG", 112.0, 2),
+    ("org", "ORG", 112.0, 3),
     ("repo", "REPO", 104.0, 0),
     ("id", "ID", 60.0, 0),
     ("title", "TITLE", 0.0, 0),
     ("flags", "FLAGS", 212.0, 0),
-    ("author", "AUTHOR", 112.0, 1),
-    ("vote", "MY VOTE", 176.0, 0),
-    ("threads", "THREADS", 88.0, 0),
+    ("author", "AUTHOR", 148.0, 4),
+    ("vote", "MY VOTE", 176.0, 1),
+    ("threads", "THREADS", 88.0, 2),
     ("age", "AGE", 64.0, 0),
 ];
 
 fn columns(s: &App, room: f32) -> Vec<TableColumn> {
-    let hidden = |id: &str| id == "vote" && s.tab == Tab::ToReview && s.pr_search.text.trim().is_empty();
+    let hidden = |id: &str| id == "vote" && (s.tab == Tab::Mine || (s.tab == Tab::ToReview && s.pr_search.text.trim().is_empty()));
     let cols = COLUMNS.into_iter().filter(|c| !hidden(c.0)).map(|(id, title, width, drop)| Col::new(id, title, width, drop)).collect();
     fit(cols, room).0.into_iter().map(|col| {
         let made = col.column();
@@ -63,6 +63,15 @@ fn columns(s: &App, room: f32) -> Vec<TableColumn> {
 
 pub fn view(s: &App, k: &Kit, window: f32) -> El {
     let t = tone(k.dark);
+    let span = window - s.rail_w();
+    let narrow = span < 1040.0;
+    let create_w = if s.can_write() { 172.0 } else { 0.0 };
+    let tabs_w = if narrow {
+        let gaps = if s.can_write() { 36.0 } else { 24.0 };
+        ((span - 32.0) - create_w - 125.0 - gaps).clamp(270.0, 390.0)
+    } else {
+        390.0
+    };
     let names: Vec<String> = [("To review", Tab::ToReview), ("Follow-up", Tab::FollowUp), ("Mine", Tab::Mine)].iter().map(|(n, tab)| format!("{n} {}", s.tab_count(*tab))).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let current = TABS.iter().position(|tab| *tab == s.tab);
@@ -72,7 +81,7 @@ pub fn view(s: &App, k: &Kit, window: f32) -> El {
         .segment_key(1, "tab-follow")
         .segment_key(2, "tab-mine")
         .as_tabs()
-        .width(Some(390.0))
+        .width(Some(tabs_w))
         .on_pick(|s: &mut App, i, _: &mut Tx| s.set_tab(TABS[i]))
         .build(k);
     let hint = match s.tab {
@@ -92,18 +101,47 @@ pub fn view(s: &App, k: &Kit, window: f32) -> El {
         .build(k)
         .key("open-review");
     let create = s.can_write().then(|| pill(k, "New pull request", Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.start_pull(tx)).build(k).key("new-pull"));
+    let search_space = if narrow {
+        span - 32.0
+    } else {
+        let free = (span - 32.0 - 390.0 - 64.0 - 125.0 - create_w).max(0.0);
+        (free * 0.8).clamp(160.0, 420.0)
+    };
+    let placeholder = hint_for(search_space, &["Title, repo, author, ID or URLs", "Title, repo, ID or URL", "Title, repo or ID", "Search"]);
     let input = TextInput::new(&s.pr_search)
         .plain()
         .width(None)
-        .placeholder("Title, repo, author, ID or URLs")
+        .placeholder(placeholder)
         .label("Search pull requests")
         .on_edit(|s: &mut App| &mut s.pr_search)
         .on_change(|s: &mut App, _| s.seek_prs())
         .on_key_preview(|s: &mut App, ev, tx| s.search_prs_key(ev, tx))
         .build(k)
         .key(PR_SEARCH_KEY);
-    let search = field(k, s.pr_search.focused, input).w(0.0).grow(1.0).min_w(160.0).max_w(420.0).clip_x();
-    let bar = row().w_full().h(52.0).px(16.0).gap(16.0).items_center().child(tabs).child(search).child(row().grow(1.0)).children(create).child(open);
+    let search = field(k, s.pr_search.focused, input);
+    let bar = if narrow {
+        col()
+            .key("inbox-bar")
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(8.0)
+            .child(row().w_full().h(36.0).gap(12.0).items_center().child(tabs).child(row().grow(1.0)).children(create).child(open))
+            .child(search.w_full().clip_x())
+    } else {
+        row()
+            .key("inbox-bar")
+            .w_full()
+            .h(52.0)
+            .px(16.0)
+            .gap(16.0)
+            .items_center()
+            .child(tabs)
+            .child(search.w(0.0).grow(4.0).min_w(160.0).max_w(420.0).clip_x())
+            .child(row().grow(1.0).min_w(0.0))
+            .children(create)
+            .child(open)
+    };
     let searching = !s.pr_search.text.trim().is_empty();
     let hint = if searching { "Searching all loaded pull requests, in every tab." } else { hint };
     let kc = k.clone();
@@ -126,15 +164,13 @@ pub fn view(s: &App, k: &Kit, window: f32) -> El {
                     "id" => Cell::text(pr.id.to_string()).mono(),
                     "title" => Cell::text(pr.title.clone()),
                     "flags" => Cell::el(flags(&kc, pr, s.unsent_in(&s.pr_key(s.pr_visible[i])), if s.tab == Tab::FollowUp { s.pr_news(pr) } else { None }, s.check_state(pr))),
-                    "author" => Cell::text(pr.author.clone()).muted(),
+                    "author" => Cell::el(person_avatar_fit(s, &kc, &pr.author, BODY, t.second, 22.0)),
                     "vote" => Cell::el(vote_mark(&kc, pr.my_vote)),
                     "threads" => Cell::text(pr.open_threads.to_string()).mono(),
                     _ => Cell::el(row().w_full().justify_end().help(format!("Created {}", short_time(&pr.created))).child(words(age(s, &pr.created), DATA, t.second))),
                 }
             })
-            .row(move |s: &App, i, el| {
-                if s.pr_table.is_selected(&s.pr_key(s.pr_visible[i])) { el.border_sides([0.0, 0.0, 0.0, 2.0], t.marker) } else { el }
-            })
+            .row(|_: &App, _, el| el)
             .on_open(|s: &mut App, key, tx| {
                 s.open_pr_key(key);
                 s.focus_screen(tx);
@@ -161,6 +197,7 @@ pub fn view(s: &App, k: &Kit, window: f32) -> El {
         .child(words(hint, BODY, t.second).key("inbox-hint").truncate())
         .children((!s.pr_missing.is_empty()).then(|| words(format!("{}: {}", if s.is_reading_queue() { "Reading" } else { "Not loaded" }, s.pr_missing.join(", ")), BODY, if s.is_reading_queue() { t.second } else { t.danger }).key("pr-missing").truncate()))
         .child(trouble_line(s, k).unwrap_or_else(|| row().grow(1.0)))
+        .child(crate::account_button(s, k))
         .child(words(format!("{} of {}", s.pr_visible.len(), s.prs_in_scope()), DATA, t.second));
     col().key("inbox").w_full().grow(1.0).min_h(0.0).child(bar).child(rule(k)).child(list).child(foot)
 }

@@ -15,7 +15,6 @@ pub struct Totals {
     pub missing: usize,
 }
 
-#[derive(Default)]
 pub struct Board {
     pub place: Option<Project>,
     pub plan: SprintPlan,
@@ -27,6 +26,7 @@ pub struct Board {
     pub taskboard: bool,
     pub everyone: bool,
     pub missing: bool,
+    pub states: BTreeSet<String>,
     pub totals: Totals,
     pub rows: Vec<Row>,
     pub cards: Vec<usize>,
@@ -35,6 +35,32 @@ pub struct Board {
     members: Vec<(String, Option<String>)>,
     closed: BTreeSet<String>,
     wait: Option<u32>,
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        Board {
+            place: None,
+            plan: SprintPlan::default(),
+            sprint: None,
+            loading: false,
+            error: None,
+            notes: Vec::new(),
+            reader: String::new(),
+            taskboard: false,
+            everyone: true,
+            missing: false,
+            states: BTreeSet::new(),
+            totals: Totals::default(),
+            rows: Vec::new(),
+            cards: Vec::new(),
+            over: None,
+            table: TableState::new(),
+            members: Vec::new(),
+            closed: BTreeSet::new(),
+            wait: None,
+        }
+    }
 }
 
 impl Board {
@@ -88,7 +114,7 @@ impl App {
 
     pub(super) fn reset_board(&mut self) {
         let old = std::mem::take(&mut self.board);
-        self.board = Board { taskboard: old.taskboard, everyone: old.everyone, ..Board::default() };
+        self.board = Board { taskboard: old.taskboard, ..Board::default() };
         if self.home == super::Screen::Sprint {
             self.open_board();
         }
@@ -174,6 +200,7 @@ impl App {
                     self.adopt(item);
                 }
                 self.rebuild_board();
+                self.need_avatars();
             }
             Ok(Reply::Queries(_)) => {}
             Err(error) => self.board.error = Some(error),
@@ -202,7 +229,6 @@ impl App {
         let wanted = |index: usize| {
             let item = &self.items[index];
             path.as_ref().is_none_or(|p| item.iteration.is_empty() || *p == item.iteration)
-                && (self.board.everyone || self.is_me(&item.assigned_to))
                 && (!self.board.missing || !is_done(&item.state) && missing_plan(item))
         };
         let mut totals = Totals::default();
@@ -270,9 +296,24 @@ impl App {
         self.rebuild_board();
     }
 
-    pub fn set_everyone(&mut self, everyone: bool) {
-        self.board.everyone = everyone;
+    pub fn set_everyone(&mut self, _everyone: bool) {
+        self.board.everyone = true;
         self.rebuild_board();
+    }
+
+    pub fn toggle_board_state(&mut self, state: &str) {
+        if !self.board.states.remove(state) {
+            self.board.states.insert(state.to_owned());
+        }
+    }
+
+    pub fn board_lanes(&self) -> Vec<String> {
+        let all = self.board_columns();
+        if self.board.states.is_empty() {
+            all.into_iter().filter(|state| !self.column_cards(state).is_empty()).collect()
+        } else {
+            all.into_iter().filter(|state| self.board.states.contains(state)).collect()
+        }
     }
 
     pub fn toggle_board_missing(&mut self) {
@@ -409,7 +450,6 @@ impl App {
                 self.focus_screen(tx);
             }
             Key::Text(t) if t == "a" => self.start_new_item(tx),
-            Key::Text(t) if t == "m" => self.set_everyone(!self.board.everyone),
             Key::Enter if self.board.taskboard => {
                 if let Some(index) = self.selected_index() {
                     self.open_item(index);

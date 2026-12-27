@@ -1,12 +1,12 @@
 use std::borrow::Cow;
 
 use xtstack_core::wiql;
-use rune::{Align, El, Tx, col, row};
+use rune::{Align, El, col, row};
 use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableRowNesting};
 
 use crate::app::{App, Screen, missing_plan, plan_gaps, short_time};
-use crate::parts::{combo, dot, status, words};
-use crate::theme::{BODY, BUTTON, table_style, tone};
+use crate::parts::{combo, dot, kind_chip, person_avatar_fit, status, words};
+use crate::theme::{BODY, table_style, tone};
 
 pub struct Col {
     pub id: String,
@@ -31,8 +31,8 @@ impl Col {
             "System.Id" => (64.0, 0),
             "System.Title" => (0.0, 0),
             "System.State" => (104.0, 1),
-            "System.WorkItemType" => (92.0, 4),
-            "System.AssignedTo" => (124.0, 5),
+            "System.WorkItemType" => (124.0, 4),
+            "System.AssignedTo" => (148.0, 5),
             "Microsoft.VSTS.Scheduling.RemainingWork" => (92.0, 2),
             "Microsoft.VSTS.Scheduling.OriginalEstimate" => (92.0, 3),
             "Microsoft.VSTS.Common.Priority" => (80.0, 6),
@@ -47,8 +47,12 @@ impl Col {
 
 const TITLE_MIN: f32 = 200.0;
 
-pub fn fit(mut cols: Vec<Col>, room: f32) -> (Vec<Col>, usize) {
-    let need = |cols: &[Col]| cols.iter().map(|c| if c.width == 0.0 { TITLE_MIN } else { c.width }).sum::<f32>();
+pub fn fit(cols: Vec<Col>, room: f32) -> (Vec<Col>, usize) {
+    fit_with(cols, room, TITLE_MIN)
+}
+
+pub fn fit_with(mut cols: Vec<Col>, room: f32, title_min: f32) -> (Vec<Col>, usize) {
+    let need = |cols: &[Col]| cols.iter().map(|c| if c.width == 0.0 { title_min } else { c.width }).sum::<f32>();
     let mut dropped = 0;
     while need(&cols) > room {
         let Some((at, _)) = cols.iter().enumerate().filter(|(_, c)| c.drop > 0).max_by_key(|(_, c)| c.drop) else { break };
@@ -66,13 +70,12 @@ fn last_part(path: &str) -> String {
     path.rsplit('\\').next().unwrap_or_default().to_owned()
 }
 
-fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool) -> Cell {
+fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names: bool) -> Cell {
     let t = tone(k.dark);
     let item = &s.items[index];
     let key = s.item_key(index);
     let edited = s.is_edited(&key);
     let marked = s.marked.contains(&key);
-    let adds = s.home == Screen::Sprint && item.kind != "Task" && s.selected.as_ref() == Some(&key);
     let hours = |value: Option<xtstack_core::model::Hours>, name: &str| {
         if s.home == Screen::Sprint && crate::app::is_done(&item.state) {
             return Cell::text("");
@@ -86,8 +89,8 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool) -> Cell {
     match column {
         "org" => Cell::text(item.org.clone()).muted(),
         "id" | "System.Id" => Cell::text(item.id.to_string()).mono(),
-        "type" | "System.WorkItemType" => Cell::text(item.kind.clone()).muted(),
-        "title" | "System.Title" if edited || adds || marked => {
+        "type" | "System.WorkItemType" => Cell::el(kind_chip(k, item.kind.clone())),
+        "title" | "System.Title" if edited || marked => {
             let mut line = row().w_full().min_w(0.0).gap(6.0).items_center();
             if marked {
                 line = line.child(words("\u{2713}", BODY, t.ink).key("marked").label("Marked"));
@@ -96,34 +99,29 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool) -> Cell {
                 line = line.child(dot(t.marker).key("unsent").label("Unsent changes"));
             }
             line = line.child(words(item.title.clone(), BODY, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate());
-            if adds {
-                line = line.child(
-                    row()
-                        .key("add-task")
-                        .h(24.0)
-                        .px(8.0)
-                        .items_center()
-                        .radius(12.0)
-                        .border(1.0, t.outline)
-                        .hover_fill(t.ink.alpha(0.08))
-                        .role("button")
-                        .label("Add task")
-                        .help("Add a task to this story (A)")
-                        .focusable(true)
-                        .on_press(|s: &mut App, tx: &mut Tx| s.start_new_item(tx))
-                        .child(words("Add task", BUTTON, t.ink).text_case(rune::text::TextCase::Uppercase)),
-                );
-            }
             Cell::el(line).label(if edited { format!("{} (unsent changes)", item.title) } else { item.title.clone() })
         }
         "title" | "System.Title" => Cell::text(item.title.clone()),
         "state" | "System.State" => Cell::el(status(k, s.shown_state(index))),
-        "System.AssignedTo" => Cell::text(if item.assigned_to.is_empty() { "Nobody".to_owned() } else { item.assigned_to.clone() }).muted(),
+        "assignee" | "System.AssignedTo" => {
+            let name = if item.assigned_to.is_empty() { "Nobody" } else { item.assigned_to.as_str() };
+            Cell::el(person_avatar_fit(s, k, name, BODY, t.second, 22.0))
+        }
         "Microsoft.VSTS.Scheduling.RemainingWork" => hours(item.remaining_work, "Remaining"),
         "Microsoft.VSTS.Scheduling.OriginalEstimate" => hours(item.original_estimate, "Estimate"),
         "System.IterationPath" => Cell::text(last_part(&item.iteration)).muted(),
         "System.AreaPath" => Cell::text(last_part(&item.area)).muted(),
-        "missing" => Cell::text(plan_gaps(item).join(", ")).muted(),
+        "missing" => {
+            let gaps = plan_gaps(item);
+            let full = format!("Missing {}", gaps.join(", "));
+            if missing_names {
+                Cell::text(gaps.join(", ")).muted()
+            } else {
+                let count = gaps.len();
+                let short = format!("{count} {}", if count == 1 { "gap" } else { "gaps" });
+                Cell::el(words(short, BODY, t.second).label(full.clone()).help(full))
+            }
+        }
         "changed" => Cell::text(short_time(&item.changed)).mono().muted(),
         "System.ChangedDate" => Cell::text(short_time(&item.changed)).mono().muted(),
         "System.CreatedDate" => Cell::text(short_time(&item.created)).mono().muted(),
@@ -139,8 +137,7 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool) -> Cell {
     }
 }
 
-pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>) -> El {
-    let t = tone(k.dark);
+pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool) -> El {
     let kc = k.clone();
     let plan = home == Screen::Sprint;
     let sortable = home != Screen::Sprint;
@@ -151,8 +148,8 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>) -> El {
             Screen::Query => "Query results",
             _ => "Work items",
         })
-        .cell(move |s: &App, i, column| cell(s, &kc, s.row_in(home, i), column, plan && !crate::app::is_done(&s.items[s.row_in(home, i)].state)))
-        .row(move |s: &App, i, el| if s.selected_index() == Some(s.row_in(home, i)) { el.border_sides([0.0, 0.0, 0.0, 2.0], t.marker) } else { el })
+        .cell(move |s: &App, i, column| cell(s, &kc, s.row_in(home, i), column, plan && !crate::app::is_done(&s.items[s.row_in(home, i)].state), missing_names))
+        .row(|_: &App, _, el| el)
         .on_select(|s: &mut App, key, _| s.select_key(key))
         .on_open(|s: &mut App, key, tx| {
             s.open_item_key(key);
@@ -192,7 +189,7 @@ pub fn choose_project(s: &App, k: &Kit, why: &'static str) -> El {
     for (i, choice) in s.projects.iter().take(10).enumerate() {
         let id = choice.id();
         list = list.child(
-            crate::parts::pill(k, &format!("{} / {}", choice.org, choice.project), crate::parts::Look::Outline)
+            crate::parts::pill_exact(k, &format!("{} / {}", choice.org, choice.project), crate::parts::Look::Outline)
                 .on_press(move |s: &mut App, tx: &mut rune::Tx| {
                     s.choose_project(&id);
                     s.focus_screen(tx);

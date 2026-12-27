@@ -2,7 +2,8 @@ use rune::{El, Tx, col, row};
 use rune_kit::{Combobox, ComboboxOption, ComboboxState, Kit};
 
 use crate::app::{App, Slot};
-use crate::parts::{chevron, words};
+use crate::parts::{avatar_at, avatar_fallback, chevron, words};
+use std::collections::HashMap;
 use crate::theme::{BODY, tone};
 
 pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
@@ -13,13 +14,20 @@ pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
     let (id, caption) = s.chosen(slot);
     let small = matches!(slot, Slot::Mention(_));
     let name = s.slot_name(slot);
-    let mut trigger = row().items_center().gap(6.0).role("button").focusable(true).hover_fill(t.ink.alpha(0.06)).label(format!("{name}: {caption}"));
+    let person = slot.is_person();
+    let has_person = person && !caption.is_empty() && caption != "Nobody" && caption != "Not set";
+    let mut trigger = row().key(slot.key()).items_center().gap(6.0).role("button").focusable(true).hover_fill(t.ink.alpha(0.06)).label(format!("{name}: {caption}"));
     trigger = if small {
         trigger.h(24.0).min_w(24.0).justify_center().radius(2.0).label("Mention a person").help("Mention a person").child(words(caption, BODY, t.second))
     } else {
-        trigger.w_full().h(28.0).px(6.0).border_sides([0.0, 0.0, 1.0, 0.0], t.outline).child(col().w(0.0).grow(1.0).min_w(0.0).child(words(caption, BODY, t.ink).truncate())).child(chevron(t.second))
+        let mut trigger = trigger.w_full().h(28.0).px(6.0).border_sides([0.0, 0.0, 1.0, 0.0], t.outline);
+        if has_person {
+            trigger = trigger.child(avatar_at(s, k, &caption, 22.0));
+        }
+        trigger.child(col().w(0.0).grow(1.0).min_w(0.0).child(words(caption, BODY, t.ink).truncate())).child(chevron(t.second))
     };
-    Combobox::new(slot.key(), state, &options, move |s: &mut App| s.choosers.entry(slot).or_default())
+    let leading_k = k.clone();
+    let mut combo = Combobox::new(slot.key(), state, &options, move |s: &mut App| s.choosers.entry(slot).or_default())
         .label(name)
         .external_filter(true)
         .search_placeholder(slot.hint())
@@ -29,8 +37,23 @@ pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
         .menu_width(380.0)
         .max_height(280.0)
         .on_search_change(move |s: &mut App, _, _: &mut Tx| s.seek_choice(slot))
-        .on_choose(move |s: &mut App, id, tx: &mut Tx| s.choose(slot, id, tx))
-        .build(k, layer)
+        .on_choose(move |s: &mut App, id, tx: &mut Tx| s.choose(slot, id, tx));
+    if person {
+        let avatars: HashMap<String, rune::Image> = s.pictures();
+        combo = combo.option_leading(move |option| {
+            let label = option.label.as_str();
+            if label.is_empty() || label == "Nobody" || label == "Not set" {
+                return None;
+            }
+            let key = format!("avatar:{}", label.trim().to_lowercase());
+            Some(if let Some(image) = avatars.get(&key) {
+                rune::el().size(18.0, 18.0).radius(9.0).clip_rounded(9.0).a11y_hidden().pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
+            } else {
+                avatar_fallback(&leading_k, label, 18.0)
+            })
+        });
+    }
+    combo.build(k, layer)
 }
 
 pub fn tags(s: &App, k: &Kit, slot: Slot, have: &[String], layer: &mut Vec<El>) -> El {

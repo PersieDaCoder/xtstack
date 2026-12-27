@@ -8,7 +8,7 @@ use crate::app::{App, COMPOSE_KEY, Compose, DraftComment, FileMark, Pane, Submit
 use crate::panes;
 use crate::pull;
 use crate::send::{mark, snag, who};
-use crate::parts::{Look, Picker, chevron, chip, dot, field, label, never_enter, note, picker, pill, rule, send_key, words};
+use crate::parts::{Look, Picker, chevron, chip, dot, field, icon_pill, label, never_enter, note, person_avatar, picker, pill, rule, send_key, words};
 use crate::theme::{self, BODY, BODY_SMALL, CODE, DATA, ITEM_TITLE, diff_look, tone};
 use crate::work::empty;
 
@@ -81,12 +81,12 @@ fn status_row(s: &App, k: &Kit, thread: &Thread) -> El {
     if !s.can_write() {
         return row().w_full().child(name);
     }
-    let mut out = row().w_full().gap(6.0).items_center().child(name).child(row().grow(1.0));
+    let mut out = row().w_full().gap(6.0).items_center().flex_wrap().child(name);
     if s.status_for == Some(id) {
         for status in STATUSES.into_iter().filter(|st| *st != thread.status) {
             out = out.child(pill(k, thread_name(status), Look::Outline).on_press(move |s: &mut App| s.plan_thread(id, status)).build(k).key(format!("thread-{}", thread_name(status).to_lowercase().replace([' ', '\''], "-"))));
         }
-        return out.flex_wrap();
+        return out;
     }
     let quick = if live { ThreadStatus::Fixed } else { ThreadStatus::Active };
     out.child(pill(k, if live { "Resolve" } else { "Reactivate" }, Look::Outline).on_press(move |s: &mut App| s.plan_thread(id, quick)).build(k).key("thread-quick"))
@@ -102,7 +102,7 @@ fn thread_card(s: &App, k: &Kit, thread: &Thread) -> El {
             col()
                 .w_full()
                 .gap(2.0)
-                .child(row().gap(8.0).items_center().child(words(comment.author.clone(), rune::TextStyle { weight: 500.0, ..BODY }, t.ink)).child(words(short_time(&comment.when), DATA, t.second)))
+                .child(row().gap(8.0).items_center().child(person_avatar(s, k, &comment.author, rune::TextStyle { weight: 500.0, ..BODY }, t.ink, 24.0)).child(words(short_time(&comment.when), DATA, t.second)))
                 .child(crate::text::prose(s, k, &comment.body, BODY)),
         );
     }
@@ -153,8 +153,7 @@ fn tree(s: &App, k: &Kit, width: f32) -> El {
         .style(style)
         .row_el(move |s: &App, n, _, el| {
             let new = n.data.is_some_and(|mark| s.since.contains(&mark.index) && !s.reviewed.contains(&mark.index));
-            let el = if new { el.label(format!("{} NEW", n.name)) } else { el };
-            if n.data.is_some() && s.tree.is_selected(&n.path) { el.border_sides([0.0, 0.0, 0.0, 2.0], t.marker) } else { el }
+            if new { el.label(format!("{} NEW", n.name)) } else { el }
         })
         .scroll_bar(true)
         .build(s, k)
@@ -203,7 +202,14 @@ fn thread_line(s: &App, k: &Kit, thread: &Thread) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .child(row().w_full().gap(6.0).items_center().child(dot(if live { t.active_dot } else { t.second })).child(words(thread_name(thread.status), BODY, if live { t.active } else { t.second })).child(row().grow(1.0)).child(words(place.clone(), DATA, t.second).truncate()));
     if let Some(first) = thread.comments.first() {
-        card = card.child(words(format!("{}: {}", first.author, s.name_mentions(&first.body)), BODY, t.ink).wrap());
+        card = card.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(person_avatar(s, k, &first.author, BODY, t.ink, 22.0))
+                .child(words(format!(": {}", s.name_mentions(&first.body)), BODY, t.ink).w(0.0).grow(1.0).min_w(0.0).wrap()),
+        );
     }
     if thread.comments.len() > 1 {
         let more = thread.comments.len() - 1;
@@ -247,11 +253,36 @@ fn threads(s: &App, k: &Kit) -> El {
         list = list.child(col().padding(12.0).child(note(k, "No comments yet.")));
     }
     let open = s.threads.iter().filter(|t| is_open(t.status)).count();
+    let comment = row()
+        .key("comment-pr")
+        .h(24.0)
+        .px(6.0)
+        .items_center()
+        .radius(2.0)
+        .border(1.0, t.outline)
+        .hover_fill(t.ink.alpha(0.08))
+        .role("button")
+        .label("Comment")
+        .help("Comment on the whole pull request")
+        .focusable(true)
+        .on_press(|s: &mut App, tx: &mut Tx| s.start_compose(Target::Pr, tx))
+        .child(words("Comment", BODY_SMALL, t.ink));
     col()
         .key("thread-pane")
         .h_full()
         .fill(t.panel)
-        .child(row().w_full().h(32.0).px(12.0).items_center().gap(8.0).child(label("Threads", t.second)).child(row().grow(1.0)).child(words(format!("{open} open"), DATA, t.second)).children(s.can_write().then(|| pill(k, "Comment", Look::Outline).help("Comment on the whole pull request").on_press(|s: &mut App, tx: &mut Tx| s.start_compose(Target::Pr, tx)).build(k).key("comment-pr"))).child(panes::hide(k, Pane::Threads)))
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .items_center()
+                .gap(6.0)
+                .child(col().w(0.0).grow(1.0).min_w(0.0).child(label("Threads", t.second).truncate()))
+                .child(words(format!("{open} open"), DATA, t.second))
+                .children(s.can_write().then_some(comment))
+                .child(panes::hide(k, Pane::Threads)),
+        )
         .child(list)
 }
 
@@ -383,34 +414,55 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .width(Some(if window < 1280.0 { 148.0 } else { 232.0 }))
         .on_pick(|s: &mut App, i, _: &mut Tx| s.set_split(i == 1))
         .build(k);
-    let head = row()
-        .w_full()
-        .min_h(56.0)
-        .px(16.0)
-        .py(8.0)
-        .gap(12.0)
-        .items_center()
-        .children((!s.from_home).then(|| pill(k, "Inbox", Look::Outline).help("One step back (Esc)").on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx)).build(k).key("back")))
-        .child(
-            col()
-                .w(0.0).grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(words(pr.title.clone(), ITEM_TITLE, t.ink).key("pr-title").truncate())
-                .child(words(format!("{} / {} {}  {} \u{2190} {}", pr.org, pr.repo, pr.id, pr.target_branch, pr.source_branch), DATA, t.second).truncate()),
-        )
-        .child(
-            pill(k, "Open in ADO", Look::Outline)
-                .help("Open in the browser (O)")
-                .on_press(|s: &mut App, tx: &mut Tx| s.browse_pr(tx))
-                .build(k)
-                .key("ado-pr"),
-        )
-        .child(pages)
-        .children((!overview && s.widths.hides(Pane::Files, window)).then(|| panes::show(k, Pane::Files, format!("{} files", s.diff.files().len()))))
-        .children((!overview && s.widths.hides(Pane::Threads, window)).then(|| panes::show(k, Pane::Threads, format!("{} open", s.threads.iter().filter(|t| is_open(t.status)).count()))))
-        .children((!overview).then_some(modes))
-        .child(vote_menu(s, k, if window < 1280.0 { 180.0 } else { 290.0 }, layer));
+    let narrow = window < 1360.0;
+    let title = col()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(words(pr.title.clone(), ITEM_TITLE, t.ink).key("pr-title").truncate())
+        .child(words(format!("{} / {} {}", pr.org, pr.repo, pr.id), DATA, t.second).truncate())
+        .child(words(format!("{} \u{2190} {}", pr.target_branch, pr.source_branch), DATA, t.second).key("pr-branches").wrap_anywhere());
+    let back = (!s.from_home).then(|| {
+        icon_pill(k, &crate::icons::BACK, "Inbox", "One step back (Esc)")
+            .key("back")
+            .on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx))
+    });
+    let show_files = (!overview && s.widths.hides(Pane::Files, window)).then(|| panes::show(k, Pane::Files, format!("{} files", s.diff.files().len())));
+    let show_threads = (!overview && s.widths.hides(Pane::Threads, window)).then(|| panes::show(k, Pane::Threads, format!("{} open", s.threads.iter().filter(|t| is_open(t.status)).count())));
+    let mode_switch = (!overview).then_some(modes);
+    let vote = vote_menu(s, k, 300.0, layer);
+    let head = if narrow {
+        let main = row()
+            .w_full()
+            .px(16.0)
+            .pt(8.0)
+            .pb(4.0)
+            .gap(12.0)
+            .items_center()
+            .children(back)
+            .child(title);
+        let main = main.child(vote);
+        let mut tools = row().w_full().min_h(28.0).flex_wrap().px(16.0).pt(4.0).pb(8.0).gap(8.0).items_center().child(pages);
+        tools = tools.children(show_files).children(show_threads).child(row().grow(1.0));
+        tools = tools.children(mode_switch);
+        col().key("review-head").w_full().child(main).child(tools)
+    } else {
+        let mut line = row()
+            .key("review-head")
+            .w_full()
+            .min_h(56.0)
+            .px(16.0)
+            .py(8.0)
+            .gap(12.0)
+            .items_center()
+            .children(back)
+            .child(title)
+            .child(pages);
+        line = line.children(show_files).children(show_threads);
+        line = line.children(mode_switch).child(vote);
+        line
+    };
     let body = if overview {
         pull::overview(s, k, layer)
     } else if s.pr_loading {
@@ -433,28 +485,27 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .key("draft-bar")
         .w_full()
         .h(48.0)
-        .px(16.0)
-        .gap(12.0)
+        .px(if narrow { 12.0 } else { 16.0 })
+        .gap(if narrow { 8.0 } else { 12.0 })
         .items_center()
         .fill(t.panel)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
-        .child(words(summary, BODY, t.ink).key("draft-summary"))
-        .child(words(format!("Reviewing as {}", s.writes_as(&pr.org, &pr.project, true).unwrap_or_else(|| pr.account.clone())), BODY, t.second).key("acting-as").truncate());
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(summary, BODY, t.ink).key("draft-summary").truncate()));
     if !s.since.is_empty() {
         let count = s.since.len();
         foot = foot.child(chip(k, format!("Changed since your review: {count} {}", if count == 1 { "file" } else { "files" })).key("since"));
     }
+    foot = foot.child(crate::account_button_limit(s, k, if narrow { 150.0 } else { 300.0 }));
     let next = s.near_pr(true).filter(|_| s.submitted.is_some() && s.submitted == s.open_key());
     if next.is_none() && window >= 1300.0 {
         foot = foot.child(words("V read, ] file, T thread, N next, ? keys", BODY, t.second).key("review-hint"));
     }
-    foot = foot.child(row().grow(1.0));
     if !s.since.is_empty() {
         foot = foot.child(pill(k, "Show all files", Look::Outline).on_press(|s: &mut App| s.show_every_file()).build(k).key("show-all"));
     }
     if let Some(index) = next {
         let title: String = s.prs[index].title.chars().take(36).collect();
-        foot = foot.child(pill(k, &format!("Next: {title}"), Look::Outline).help("Open the next pull request of the list (N)").on_press(|s: &mut App, tx: &mut Tx| s.step_pr(true, tx)).build(k).key("next-pr"));
+        foot = foot.child(crate::parts::pill_exact(k, &format!("Next: {title}"), Look::Outline).help("Open the next pull request of the list (N)").on_press(|s: &mut App, tx: &mut Tx| s.step_pr(true, tx)).build(k).key("next-pr"));
     }
     let foot = if s.can_write() { foot } else { foot.child(words("This window cannot write.", BODY, t.second)) };
     let foot = foot.child(pill(k, &format!("Submit review  {}", send_key()), Look::Primary).disabled(!s.can_write() || !s.has_review()).on_press(|s: &mut App| s.open_submit()).build(k).key("submit-review"));

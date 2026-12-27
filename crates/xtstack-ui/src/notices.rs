@@ -18,7 +18,6 @@ const EVERYWHERE: &[Line] = &[
     (&["\u{2318}", "0"], "All projects"),
     (&["\u{2318}", "R"], "Sync now (also F5)"),
     (&["\u{21E7}", "\u{2318}", "C"], "Copy the link"),
-    (&["O"], "Open in Azure DevOps"),
     (&["?"], "Show these keys"),
 ];
 
@@ -31,7 +30,6 @@ fn here(screen: Screen) -> (&'static str, &'static [Line]) {
                 (&["Tab"], "Next group"),
                 (&["\u{23CE}"], "Do what the row needs"),
                 (&["X"], "Hide the row until it changes"),
-                (&["\u{2318}", "N"], "New item"),
             ],
         ),
         Screen::Work => (
@@ -40,7 +38,6 @@ fn here(screen: Screen) -> (&'static str, &'static [Line]) {
                 (&["/"], "Search. Enter opens the only match, Down goes to the list"),
                 (&["\u{2191}", "\u{2193}"], "Previous and next row"),
                 (&["\u{23CE}"], "Open the item"),
-                (&["\u{2318}", "N"], "New item"),
                 (&["X"], "Mark the row, to change several items at once"),
                 (&["\u{2318}", "\u{23CE}"], "Review changes, then update"),
             ],
@@ -62,7 +59,6 @@ fn here(screen: Screen) -> (&'static str, &'static [Line]) {
                 (&["["], "Previous sprint"),
                 (&["]"], "Next sprint"),
                 (&["B"], "Backlog or taskboard"),
-                (&["M"], "Mine or everyone"),
                 (&["A"], "Add a task to the story"),
                 (&["\u{21E7}", "\u{2190}"], "Move the card to the state on the left"),
                 (&["\u{21E7}", "\u{2192}"], "Move the card to the state on the right"),

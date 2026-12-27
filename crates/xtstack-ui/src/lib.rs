@@ -33,7 +33,7 @@ use rune::{AppSpec, Cx, El, Tx, col, icon, row};
 use rune_kit::{Combobox, ComboboxOption};
 
 use app::{ADD_PLACE, ALL_PROJECTS, App, PROJECT_KEY, ProjectChoice, Screen, left_text};
-use parts::{Look, chevron, combo, dot, label, pill, rule, words};
+use parts::{Look, chevron, combo, label, pill, rule, words};
 use theme::{BODY, tone};
 
 pub const SIZE: (f32, f32) = (1440.0, 900.0);
@@ -67,7 +67,7 @@ fn rail(s: &App, k: &rune_kit::Kit) -> El {
             .hover_fill(t.ink.alpha(0.06))
             .on_press(move |s: &mut App, tx: &mut Tx| s.show(screen, tx));
         if on {
-            cell = cell.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
+            cell = cell.fill(t.chosen).a11y_selected(true);
         }
         out = out.child(cell.child(icon(glyph, 20.0).color(ink)).children(open.then(|| label(name, ink))));
     }
@@ -119,6 +119,7 @@ fn project_switch(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let caption = chosen.map_or("All projects".to_owned(), |p| format!("{} / {}", p.org, p.project));
     let id = chosen.map_or(ALL_PROJECTS.to_owned(), ProjectChoice::id);
     let trigger = row()
+        .key(PROJECT_KEY)
         .h(28.0)
         .max_w(320.0)
         .px(8.0)
@@ -131,6 +132,7 @@ fn project_switch(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .label(format!("Project: {caption}"))
         .help(format!("Switch project ({}). All projects: {}", combo("P"), combo("0")))
         .focusable(true)
+        .focus_ring(2.0, 1.0, t.marker)
         .child(words(caption, BODY, t.ink).truncate())
         .child(chevron(t.second));
     Combobox::new(PROJECT_KEY, &s.switcher, &options, |s: &mut App| &mut s.switcher)
@@ -153,12 +155,12 @@ fn project_switch(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .build(k, layer)
 }
 
-fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
-    let t = tone(k.dark);
+fn account_info(s: &App) -> (String, Option<String>, Option<String>, String) {
     let account = match s.screen {
         Screen::Work | Screen::Item | Screen::Sprint | Screen::Query => s.selected_index().map(|i| (s.items[i].account.clone(), s.items[i].org.clone())),
         _ => s.open_pr.as_ref().filter(|_| s.screen == Screen::Review).map(|p| (p.account.clone(), p.org.clone())),
     };
+    let avatar = account.as_ref().map(|(account, _)| account.clone());
     let who = match account {
         Some((account, org)) => format!("{account} on {org}"),
         None => match s.accounts.len() {
@@ -167,17 +169,31 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
             n => format!("{n} accounts"),
         },
     };
-    let new_item = matches!(s.screen, Screen::Work | Screen::Home).then(|| pill(k, "New item", Look::Outline).help(format!("Create a work item ({})", combo("N"))).on_press(|s: &mut App, tx: &mut Tx| s.start_new_item(tx)).build(k).key("new-item"));
     let expiring = s.expiring();
     let warning = expiring.first().map(|(_, days)| match expiring.len() {
         1 => format!("PAT {}", left_text(*days)),
         n => format!("{n} PATs: first {}", left_text(*days)),
     });
     let spoken = warning.as_ref().map(|w| format!(", {w}")).unwrap_or_default();
-    let account = row()
+    (who, avatar, warning, spoken)
+}
+
+pub(crate) fn account_button(s: &App, k: &rune_kit::Kit) -> El {
+    account_button_limit(s, k, 300.0)
+}
+
+pub(crate) fn account_button_limit(s: &App, k: &rune_kit::Kit, max_w: f32) -> El {
+    let t = tone(k.dark);
+    let (who, avatar, warning, spoken) = account_info(s);
+    let text_w = rune::text::measure(&who, &[], BODY, None).0.ceil();
+    let warn_w = warning.as_ref().map_or(0.0, |w| rune::text::measure(w, &[], BODY, None).0.ceil() + 6.0);
+    let lead_w = if avatar.is_some() { 24.0 } else { 18.0 };
+    let width = (lead_w + text_w + warn_w + 12.0).min(max_w);
+    let mut button = row()
         .key("account")
-        .h(28.0)
-        .px(8.0)
+        .h(24.0)
+        .w(width)
+        .px(6.0)
         .gap(6.0)
         .min_w(0.0)
         .items_center()
@@ -187,10 +203,17 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .label(format!("Accounts: {who}{spoken}"))
         .help("Accounts, PATs and projects")
         .focusable(true)
-        .on_press(|s: &mut App, tx: &mut Tx| s.open_accounts(tx))
-        .child(dot(if warning.is_some() { t.danger } else if s.accounts.is_empty() { t.second } else { t.active_dot }))
-        .child(words(who, BODY, t.second).truncate())
-        .children(warning.map(|w| words(w, BODY, t.danger).key("pat-warning")));
+        .on_press(|s: &mut App, tx: &mut Tx| s.open_accounts(tx));
+    button = match avatar {
+        Some(name) => button.child(parts::avatar_at(s, k, &name, 22.0)),
+        None => button.child(parts::dot(t.second)),
+    };
+    button
+        .child(words(who, BODY, t.second).w(0.0).grow(1.0).min_w(0.0).truncate())
+        .children(warning.map(|w| words(w, BODY, t.danger).key("pat-warning").truncate()))
+}
+
+fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let update = s.update.available_version().map(|version| {
         pill(k, &format!("Update {version}"), Look::Outline)
             .help(format!("XTStack {version} is available. Open the release page to download it"))
@@ -199,12 +222,15 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
             .key("update-available")
     });
     let busy = s.refreshing || s.loading;
-    let sync = pill(k, if busy { "Syncing" } else { "Sync" }, Look::Outline)
-        .disabled(busy)
-        .help(format!("Read the newest data from Azure DevOps ({} or F5)", combo("R")))
-        .on_press(|s: &mut App| s.sync_now())
-        .build(k)
-        .key("sync-now");
+    let sync = parts::icon_pill(
+        k,
+        &icons::SYNC,
+        if busy { "Syncing" } else { "Sync" },
+        format!("Read the newest data from Azure DevOps ({} or F5)", combo("R")),
+    )
+    .key("sync-now")
+    .aria_disabled(busy);
+    let sync = if busy { sync } else { sync.on_press(|s: &mut App| s.sync_now()) };
     row()
         .key("top")
         .w_full()
@@ -216,12 +242,14 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .child(row().grow(1.0))
         .children(update)
         .child(sync)
-        .child(account)
-        .children(new_item)
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.zoom(f32::from(s.scale()) / 100.0);
+    cx.press_cursor(rune::Cursor::Pointer);
+    if !s.has_dialog() {
+        cx.press_on_return();
+    }
     let dark = s.theme.unwrap_or_else(|| cx.system_dark());
     let k = theme::kit(dark);
     let t = tone(dark);

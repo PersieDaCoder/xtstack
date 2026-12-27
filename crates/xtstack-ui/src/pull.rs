@@ -5,11 +5,9 @@ use rune_kit::{Dialog, Kit, TextArea, TextInput};
 
 use crate::app::{App, PrPage, Target, check_name, short_time, strategy_name, vote_label};
 use crate::inbox::vote_mark;
-use crate::parts::{Look, Picker, chip, dot, fact, field, label, note, picker, pill, rule, words};
+use crate::parts::{Look, Picker, avatar_at, chip, dot, fact, field, label, note, person_avatar, picker, pill, rule, words};
 use crate::theme::{BODY, BODY_LONG, DATA, tone};
 use crate::work::empty;
-
-const READ_W: f32 = 760.0;
 
 fn section(k: &Kit, title: String, key: &'static str, tools: Vec<El>) -> El {
     col().key(key).w_full().gap(8.0).child(row().w_full().min_h(28.0).gap(8.0).items_center().child(label(title, tone(k.dark).second)).child(row().grow(1.0)).children(tools))
@@ -84,7 +82,18 @@ fn state_line(s: &App, k: &Kit, o: &PrOverview) -> El {
     let bad = o.status == PrStatus::Active && (o.merge == "conflicts" || o.checks.iter().any(|c| c.blocking && c.failed()));
     let mut out = row().key("pr-state").w_full().gap(8.0).items_center().child(words(text, BODY_LONG, if bad { t.danger } else { t.ink }).key("pr-status"));
     if let Some(person) = &o.auto_complete {
-        out = out.child(chip(k, format!("Auto-complete: {}", person.name)).key("pr-auto"));
+        out = out.child(
+            row()
+                .key("pr-auto")
+                .h(20.0)
+                .px(6.0)
+                .gap(4.0)
+                .items_center()
+                .radius(2.0)
+                .border(1.0, t.outline)
+                .child(avatar_at(s, k, &person.name, 24.0))
+                .child(label(format!("Auto-complete: {}", person.name), t.ink)),
+        );
     }
     out = out.child(row().grow(1.0));
     if !s.can_write() {
@@ -127,10 +136,22 @@ fn text(s: &App, k: &Kit, o: &PrOverview) -> El {
             );
     }
     let edit = (s.can_write() && o.status == PrStatus::Active).then(|| pill(k, "Edit", Look::Outline).on_press(|s: &mut App| s.edit_words()).build(k).key("pr-words"));
-    let out = section(k, "Description".into(), "pr-text", edit.into_iter().collect());
     if o.description.trim().is_empty() {
-        return out.child(note(k, "No text."));
+        let mut line = row()
+            .key("pr-text")
+            .w_full()
+            .min_h(28.0)
+            .gap(8.0)
+            .items_center()
+            .child(label("Description", t.second))
+            .child(note(k, "No text."))
+            .child(row().grow(1.0));
+        if let Some(edit) = edit {
+            line = line.child(edit);
+        }
+        return line;
     }
+    let out = section(k, "Description".into(), "pr-text", edit.into_iter().collect());
     out.child(crate::text::prose(s, k, &o.description, BODY_LONG).key("pr-description"))
 }
 
@@ -143,7 +164,17 @@ fn reviewers(s: &App, k: &Kit, o: &PrOverview) -> El {
     }
     for (i, reviewer) in o.reviewers.iter().enumerate() {
         let person = reviewer.person.clone();
-        let mut entry = line(k, format!("reviewer-{i}")).child(col().w(0.0).grow(1.0).min_w(0.0).child(words(if reviewer.me { format!("{} (you)", person.name) } else { person.name.clone() }, BODY, t.ink).truncate()));
+        let shown = if reviewer.me { format!("{} (you)", person.name) } else { person.name.clone() };
+        let mut entry = line(k, format!("reviewer-{i}")).child(
+            row()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .items_center()
+                .child(avatar_at(s, k, &person.name, 20.0))
+                .child(words(shown, BODY, t.ink).min_w(0.0).truncate()),
+        );
         if reviewer.required {
             entry = entry.child(chip(k, "Required"));
         }
@@ -168,7 +199,16 @@ fn reviewers(s: &App, k: &Kit, o: &PrOverview) -> El {
             let (must, may) = (person.clone(), person.clone());
             out = out.child(
                 line(k, format!("reviewer-hit-{i}"))
-                    .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(person.name.clone(), BODY, t.ink).truncate()).child(words(person.unique, BODY, t.second).truncate()))
+                    .child(
+                        row()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .items_center()
+                            .child(avatar_at(s, k, &person.name, 22.0))
+                            .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(person.name.clone(), BODY, t.ink).truncate()).child(words(person.unique, BODY, t.second).truncate())),
+                    )
                     .child(pill(k, "Add as optional", Look::Outline).on_press(move |s: &mut App| s.plan_reviewer(may.clone(), false)).build(k).key("add-optional"))
                     .child(pill(k, "Add as required", Look::Outline).on_press(move |s: &mut App| s.plan_reviewer(must.clone(), true)).build(k).key("add-required")),
             );
@@ -246,14 +286,14 @@ fn items(s: &App, k: &Kit, o: &PrOverview) -> El {
     out
 }
 
-fn commits(k: &Kit, o: &PrOverview) -> El {
+fn commits(s: &App, k: &Kit, o: &PrOverview) -> El {
     let t = tone(k.dark);
     let mut out = section(k, format!("Commits {}", o.commits.len()), "pr-commits", Vec::new());
     for (i, commit) in o.commits.iter().take(40).enumerate() {
         out = out.child(
             line(k, format!("commit-{i}"))
                 .child(words(commit.sha.get(..8).unwrap_or(&commit.sha).to_owned(), DATA, t.second))
-                .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(commit.message.lines().next().unwrap_or_default().to_owned(), BODY, t.ink).truncate()).child(words(commit.author.clone(), BODY, t.second).truncate()))
+                .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(commit.message.lines().next().unwrap_or_default().to_owned(), BODY, t.ink).truncate()).child(person_avatar(s, k, &commit.author, BODY, t.second, 22.0)))
                 .child(words(short_time(&commit.when), DATA, t.second)),
         );
     }
@@ -266,7 +306,7 @@ fn pushes(s: &App, k: &Kit, o: &PrOverview) -> El {
     let mut out = section(k, format!("Pushes {}", o.iterations.len()), "pr-pushes", Vec::new());
     for push in o.iterations.iter().rev().take(20) {
         let id = push.id;
-        let mut entry = line(k, format!("push-{id}")).child(words(format!("Push {id}"), BODY, t.ink)).child(col().w(0.0).grow(1.0).min_w(0.0).child(words(push.author.name.clone(), BODY, t.second).truncate()));
+        let mut entry = line(k, format!("push-{id}")).child(words(format!("Push {id}"), BODY, t.ink)).child(col().w(0.0).grow(1.0).min_w(0.0).child(person_avatar(s, k, &push.author.name, BODY, t.second, 22.0)));
         if o.reviewed == Some(id) {
             entry = entry.child(chip(k, "Your last comment"));
         }
@@ -318,7 +358,6 @@ pub fn overview(s: &App, k: &Kit, _: &mut Vec<El>) -> El {
     let notes = o.notes.iter().enumerate().map(|(i, n)| words(n.clone(), BODY, t.danger).key(format!("overview-note-{i}")).wrap());
     let body = col()
         .w_full()
-        .max_w(READ_W)
         .gap(24.0)
         .child(state_line(s, k, o))
         .children(notes)
@@ -328,7 +367,7 @@ pub fn overview(s: &App, k: &Kit, _: &mut Vec<El>) -> El {
         .child(items(s, k, o))
         .child(talk)
         .child(pushes(s, k, o))
-        .child(commits(k, o));
+        .child(commits(s, k, o));
     col().key("pr-overview").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).role("region").label("Overview").px(16.0).py(16.0).child(body)
 }
 
@@ -441,7 +480,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key(format!("pull-person-{i}"))
                 .gap(8.0)
                 .items_center()
-                .child(words(person.name.clone(), BODY, t.ink))
+                .child(person_avatar(s, k, &person.name, BODY, t.ink, 24.0))
                 .child(pill(k, if *required { "Required" } else { "Optional" }, Look::Outline).on_press(move |s: &mut App| {
                     if let Some(r) = s.pulls.new.as_mut().and_then(|n| n.reviewers.get_mut(i)) {
                         r.1 = !r.1;
@@ -463,7 +502,23 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }
         for (i, person) in hits.into_iter().enumerate() {
             let name = format!("{} ({})", person.name, person.unique);
-            people = people.child(row().key(format!("pull-hit-{i}")).w_full().h(28.0).px(6.0).items_center().hover_fill(t.ink.alpha(0.06)).role("button").label(name.clone()).focusable(true).on_press(move |s: &mut App| s.add_pull_person(person.clone())).child(words(name, BODY, t.ink).truncate()));
+            let face = avatar_at(s, k, &person.name, 22.0);
+            people = people.child(
+                row()
+                    .key(format!("pull-hit-{i}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(6.0)
+                    .gap(6.0)
+                    .items_center()
+                    .hover_fill(t.ink.alpha(0.06))
+                    .role("button")
+                    .label(name.clone())
+                    .focusable(true)
+                    .on_press(move |s: &mut App| s.add_pull_person(person.clone()))
+                    .child(face)
+                    .child(words(name, BODY, t.ink).truncate()),
+            );
         }
     }
     body = body.child(fact(k, "Reviewers", people)).child(check_box(k, "pull-draft", "Create as draft", new.draft, |s| {

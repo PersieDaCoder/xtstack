@@ -19,6 +19,7 @@ mod board;
 mod create;
 mod dash;
 mod edits;
+mod filter;
 mod links;
 mod many;
 mod palette;
@@ -41,6 +42,7 @@ pub use board::{Board, Totals, is_done};
 pub use create::{CREATE_TITLE, KINDS, NewItem, template};
 pub use dash::{Dash, HomeLoader, Keep, Keeper, Notifier, Stored, act_name, group_name, keep, row_id};
 pub use edits::{BODIES, Body, Change, Draft, Field, Line, Pick, RELS, differences, is_long, link_name, person_edit, put, rel_name, tags_of};
+pub use filter::WorkFilter;
 use edits::plain_hours;
 pub use links::{Linker, size_text};
 pub use many::{Many, Split, SplitRow, side_tag};
@@ -113,11 +115,11 @@ impl Facet {
         match self {
             Facet::Account => "Account",
             Facet::Org => "Org",
-            Facet::Kind => "Type",
+            Facet::Kind => "Work item type",
             Facet::State => "State",
-            Facet::Sprint => "Sprint",
-            Facet::Person => "Assignee",
-            Facet::Tag => "Tag",
+            Facet::Sprint => "Iteration",
+            Facet::Person => "Assigned to",
+            Facet::Tag => "Tags",
         }
     }
 
@@ -300,6 +302,7 @@ pub struct App {
     pub window: f32,
     pub board: Board,
     pub queries: Queries,
+    pub work_filter: WorkFilter,
     pub asker: Option<Asker>,
     ticket: u32,
     pub review: Option<WriteReview>,
@@ -432,6 +435,7 @@ impl App {
             window: 1440.0,
             board: Board::default(),
             queries: Queries::default(),
+            work_filter: WorkFilter::default(),
             asker: None,
             ticket: 0,
             review: None,
@@ -583,6 +587,7 @@ impl App {
 
     pub fn receive(&mut self, snapshot: Snapshot) {
         self.refreshing = false;
+        self.work_filter.reset_results();
         self.learn_health(&snapshot);
         if snapshot.work_items.is_empty() && snapshot.pull_requests.is_empty() && !snapshot.errors.is_empty() && self.items.iter().any(|i| self.has_account_on(&i.org, &i.account)) {
             self.errors = snapshot.errors;
@@ -655,6 +660,9 @@ impl App {
         self.place_kept();
         self.relook();
         self.reread_if_changed();
+        if self.screen != Screen::Home {
+            self.need_avatars();
+        }
     }
 
     pub fn adopt(&mut self, item: WorkItem) -> String {
@@ -693,6 +701,8 @@ impl App {
     pub fn answer(&mut self, ticket: u32, reply: Result<Reply, String>) {
         if self.board.waits_for(ticket) {
             self.receive_board(reply);
+        } else if self.work_filter.wait == Some(ticket) {
+            self.receive_work_filter(reply);
         } else {
             self.receive_query(ticket, reply);
         }
@@ -830,7 +840,13 @@ impl App {
         let query = self.search.text.trim().to_lowercase();
         let target = parse_target(&query);
         let old = std::mem::take(&mut self.visible);
-        let scope: Vec<usize> = (0..self.listed).filter(|&i| self.item_in_scope(i)).collect();
+        let scope: Vec<usize> = if let Some(keys) = &self.work_filter.keys {
+            (0..self.items.len())
+                .filter(|&i| !self.deleted.contains(&self.item_key(i)) && keys.contains(&self.item_key(i)) && self.in_project(&self.items[i].org, &self.items[i].project))
+                .collect()
+        } else {
+            (0..self.listed).filter(|&i| self.item_in_scope(i)).collect()
+        };
         self.in_scope = scope.len();
         let edited = if self.only_edited { self.edited_keys() } else { BTreeSet::new() };
         self.only_edited &= !edited.is_empty();
@@ -933,6 +949,7 @@ impl App {
                 "type" => a.kind.cmp(&b.kind),
                 "title" => a.title.cmp(&b.title),
                 "state" => a.state.cmp(&b.state),
+                "assignee" => a.assigned_to.cmp(&b.assigned_to),
                 "missing" => plan_gaps(a).len().cmp(&plan_gaps(b).len()),
                 _ => a.changed.cmp(&b.changed),
             };
@@ -946,7 +963,7 @@ impl App {
     }
 
     pub fn choices(&self, facet: Facet) -> Vec<String> {
-        self.items[..self.listed].iter().filter(|i| self.in_project(&i.org, &i.project)).flat_map(|i| facet.of(i)).collect::<BTreeSet<_>>().into_iter().map(str::to_owned).collect()
+        self.items.iter().filter(|i| self.in_project(&i.org, &i.project)).flat_map(|i| facet.of(i)).collect::<BTreeSet<_>>().into_iter().map(str::to_owned).collect()
     }
 
     pub fn set_filter(&mut self, facet: Facet, value: Option<String>) {
@@ -974,11 +991,13 @@ impl App {
         self.missing_plan = false;
         self.only_edited = false;
         self.search = TextEdit::new("");
+        self.work_filter.reset_results();
+        self.clear_work_filter_inputs();
         self.refilter();
     }
 
     pub fn is_filtered(&self) -> bool {
-        !self.filters.is_empty() || self.missing_plan || self.only_edited || !self.search.text.is_empty()
+        !self.filters.is_empty() || self.missing_plan || self.only_edited || !self.search.text.is_empty() || self.work_filter.active.is_some()
     }
 
     pub fn grid(&self, home: Screen) -> &TableState {
@@ -1066,6 +1085,7 @@ impl App {
         if self.can_write() {
             self.need_item_choices(index);
         }
+        self.need_avatars();
     }
 
     fn park(&mut self) {
@@ -1177,6 +1197,7 @@ impl App {
             Ok(detail) => {
                 self.adopt(detail.item.clone());
                 self.details.insert(key, detail);
+                self.need_avatars();
             }
             Err(error) => {
                 self.item_errors.insert(key, error);
@@ -1199,15 +1220,6 @@ impl App {
     pub fn select_key(&mut self, key: &str) {
         if let Some(index) = self.index_of(key) {
             self.select_item(index);
-        }
-    }
-
-    pub fn browse_item(&mut self, tx: &mut Tx) {
-        let Some(index) = self.selected_index() else { return };
-        if self.mode == Mode::Demo {
-            self.notice = Some("DEMO: this item is not in Azure DevOps, so no page opened.".into());
-        } else if tx.open_url(&item_url(&self.items[index])).is_err() {
-            self.notice = Some("The browser did not open.".into());
         }
     }
 
@@ -1542,10 +1554,21 @@ impl App {
 
     pub fn show(&mut self, screen: Screen, tx: &mut Tx) {
         self.go(screen);
+        if matches!(self.screen, Screen::Work | Screen::Query | Screen::Sprint) {
+            self.need_avatars();
+        }
         self.focus_screen(tx);
     }
 
     pub fn focus_screen(&mut self, tx: &mut Tx) {
+        if matches!(self.screen, Screen::Sprint | Screen::Query) && self.project.is_none() {
+            if self.projects.is_empty() {
+                tx.focus(PROJECT_KEY, true);
+            } else {
+                tx.focus("choose-project-0", true);
+            }
+            return;
+        }
         match self.screen {
             Screen::Work | Screen::Sprint | Screen::Query => {
                 if self.selected.is_none()
@@ -1553,7 +1576,14 @@ impl App {
                 {
                     self.select_item(index);
                 }
-                let Some(index) = self.selected_index() else { return };
+                let Some(index) = self.selected_index() else {
+                    match self.screen {
+                        Screen::Query => tx.focus("query-run", true),
+                        Screen::Sprint => tx.focus("sprint-picker", true),
+                        _ => {}
+                    }
+                    return;
+                };
                 let key = self.item_key(index);
                 if self.screen == Screen::Sprint && self.board.taskboard {
                     tx.focus(format!("card-{key}"), true);
@@ -1673,6 +1703,10 @@ impl App {
         if self.has_dialog() {
             return false;
         }
+        if self.work_filter.open && ev.key == Key::Escape && self.open_menu.is_none() && !self.work_filter.assignee_pick.is_open() {
+            self.close_work_filter();
+            return true;
+        }
         if ev.is_command('p') && !ev.mods.shift {
             self.open_switcher(tx);
             return true;
@@ -1700,18 +1734,10 @@ impl App {
                 return true;
             }
         }
-        if ev.is_command('n') && matches!(self.screen, Screen::Home | Screen::Work | Screen::Sprint) {
-            self.start_new_item(tx);
-            return true;
-        }
         let plain = !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !tx.text_focused();
         if plain && ev.key == Key::Text("?".into()) {
             self.open_menu = None;
             self.show_keys = true;
-            return true;
-        }
-        if plain && ev.key == Key::Text("o".into()) && matches!(self.screen, Screen::Work | Screen::Item | Screen::Sprint | Screen::Query) {
-            self.browse_item(tx);
             return true;
         }
         if plain && ev.key == Key::Text("x".into()) && self.can_write() && matches!(self.screen, Screen::Work | Screen::Sprint | Screen::Query) {
@@ -1787,6 +1813,7 @@ impl App {
 
     pub fn tick(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.tick_choosers();
+        self.tick_work_people();
         self.tick_shots(tx);
         self.tick_home(tx);
         self.tick_drafts(now, tx);
