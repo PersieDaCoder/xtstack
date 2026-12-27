@@ -36,13 +36,13 @@ Get the files from the [Releases page](https://github.com/PersieDaCoder/xtstack/
 
 XTStack checks GitHub for the latest release when it starts. **Settings > Updates** shows the current version, checks again and opens the release page.
 
-### Windows 10 and 11 (64-bit)
+### Windows
 
 Run `xtstack-<version>-windows-x86_64-setup.exe`. It needs no administrator rights and adds a Start menu entry, a desktop shortcut and an uninstaller. A portable `.zip` is also available.
 
 The files are not signed, so SmartScreen can stop the first start. Select **More info**, then **Run anyway**.
 
-### macOS 13 or later
+### macOS
 
 Open the `.dmg` and drag **XTStack** to **Applications**. The app is not notarized by Apple, so macOS stops the first start. Open **System Settings > Privacy & Security** and select **Open Anyway**, or run:
 
@@ -50,7 +50,7 @@ Open the `.dmg` and drag **XTStack** to **Applications**. The app is not notariz
 xattr -dr com.apple.quarantine "/Applications/XTStack.app"
 ```
 
-### Linux (x86_64 and arm64)
+### Linux
 
 Debian 12, Ubuntu 22.04 or later:
 
@@ -136,7 +136,7 @@ cargo test -p xtstack-core --test eval --test reuse --test calls --test traffic 
 ![Pull request review](screenshots/review-split.png)
 ![Sprint taskboard](screenshots/sprint-taskboard.png)
 
-The screenshots show demo data.
+***The screenshots show demo data***
 
 
 ## Command-line tool
