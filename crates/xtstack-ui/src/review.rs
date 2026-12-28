@@ -510,7 +510,8 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         foot = foot.child(crate::parts::pill_exact(k, &format!("Next: {title}"), Look::Outline).help("Open the next pull request of the list (N)").on_press(|s: &mut App, tx: &mut Tx| s.step_pr(true, tx)).build(k).key("next-pr"));
     }
     let foot = if s.can_write() { foot } else { foot.child(words("This window cannot write.", BODY, t.second)) };
-    let foot = foot.child(pill(k, &format!("Submit review  {}", send_key()), Look::Primary).disabled(!s.can_write() || !s.has_review()).on_press(|s: &mut App| s.open_submit()).build(k).key("submit-review"));
+    let submit = if narrow { "Submit review".to_owned() } else { format!("Submit review  {}", send_key()) };
+    let foot = foot.child(pill(k, &submit, Look::Primary).help(format!("Submit your review ({})", send_key())).disabled(!s.can_write() || !s.has_review()).on_press(|s: &mut App| s.open_submit()).build(k).key("submit-review"));
     page.child(head).child(rule(k)).child(body).child(foot)
 }
 

@@ -261,6 +261,7 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .key(NAME_KEY);
     let local = q.local_of(&q.name.text);
     let empty_name = q.name.text.trim().is_empty();
+    let compact = width < 780.0;
     let mut head = row()
         .key("query-head")
         .w_full()
@@ -275,15 +276,22 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let wrong = q.empty_value();
     let head = head
         .child(
-            pill(k, &if local.is_some() { "Save".to_owned() } else { format!("Save on {}", machine()) }, Look::Outline)
+            pill(k, &if local.is_some() || compact { "Save".to_owned() } else { format!("Save on {}", machine()) }, Look::Outline)
                 .help(format!("Keeps the query on {}. Azure DevOps is not changed.", machine()))
                 .disabled(empty_name)
                 .on_press(|s: &mut App| s.save_query())
                 .build(k)
                 .key("query-save"),
         )
-        .child(pill(k, "New query", Look::Outline).on_press(|s: &mut App| s.new_query()).build(k).key("query-new"))
-        .child(pill(k, &format!("Run  {}", send_key()), Look::Primary).disabled(q.running || wrong.is_some()).on_press(|s: &mut App| s.run_query()).build(k).key("query-run"));
+        .child(pill(k, if compact { "New" } else { "New query" }, Look::Outline).help("Start a new query").on_press(|s: &mut App| s.new_query()).build(k).key("query-new"))
+        .child(
+            pill(k, &if compact { "Run".to_owned() } else { format!("Run  {}", send_key()) }, Look::Primary)
+                .disabled(q.running || wrong.is_some())
+                .help(format!("Run this query ({})", send_key()))
+                .on_press(|s: &mut App| s.run_query())
+                .build(k)
+                .key("query-run"),
+        );
     let modes = SegmentedControl::new(&["Rows", "WIQL text"], Some(usize::from(q.show_text)))
         .key("query-mode")
         .segment_key(0, "mode-rows")
