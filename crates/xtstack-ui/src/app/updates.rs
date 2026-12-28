@@ -39,6 +39,7 @@ impl App {
         if self.update.checking() {
             return;
         }
+        self.update_open_error = None;
         let Some(loader) = self.update_loader.clone() else {
             self.update = UpdateState::Failed("update checks need the live app".into());
             return;
@@ -48,6 +49,7 @@ impl App {
     }
 
     pub fn receive_update(&mut self, result: Result<Report, String>) {
+        self.update_open_error = None;
         self.update = match result {
             Ok(report) if report.newer => UpdateState::Newer { version: report.latest.version, url: report.latest.url },
             Ok(report) => UpdateState::Latest { version: report.latest.version, url: report.latest.url },
@@ -57,16 +59,30 @@ impl App {
             && self.settings.is_none()
             && self.notice.is_none()
         {
-            self.notice = Some(format!("XTStack {version} is available. Open Settings to download."));
+            self.notice = Some(format!("XTStack {version} is available. Open Settings for the release page."));
         }
     }
 
     pub fn open_update(&mut self, tx: &mut Tx) {
         let Some(url) = self.update.url().map(str::to_owned) else { return };
+        self.update_open_error = None;
         if self.mode == Mode::Demo {
             self.notice = Some(format!("DEMO: this would open {url}"));
-        } else if tx.open_url(&url).is_err() {
-            self.notice = Some(format!("The browser did not open. Go to {url}"));
+            return;
         }
+        let fallback = url.clone();
+        if let Err(error) = tx.open_url_then(&url, move |s: &mut App, result, _: &mut Tx| {
+            if let Err(error) = result {
+                s.update_open_failed(&fallback, &error.to_string());
+            }
+        }) {
+            self.update_open_failed(&url, &error.to_string());
+        }
+    }
+
+    pub fn update_open_failed(&mut self, url: &str, error: &str) {
+        let message = format!("The browser did not open ({error}). Go to {url}");
+        self.update_open_error = Some(message.clone());
+        self.notice = Some(message);
     }
 }

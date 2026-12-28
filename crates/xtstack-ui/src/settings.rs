@@ -46,7 +46,11 @@ fn update_block(s: &App, k: &Kit) -> El {
             pill(k, "Open release", Look::Outline).help("Open the release page in the browser").on_press(|s: &mut App, tx: &mut Tx| s.open_update(tx)).build(k).key("update-open"),
         );
     }
-    col().key("settings-updates").w_full().gap(8.0).child(label("Updates", t.second)).child(head).child(status)
+    let block = col().key("settings-updates").w_full().gap(8.0).child(label("Updates", t.second)).child(head).child(status);
+    match &s.update_open_error {
+        Some(error) => block.child(words(error.clone(), BODY, t.danger).key("update-open-error").wrap()),
+        None => block,
+    }
 }
 
 pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
