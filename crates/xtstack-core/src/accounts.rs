@@ -73,7 +73,7 @@ pub fn parse_address(text: &str) -> Result<Address, &'static str> {
     Ok(Address { org, project })
 }
 
-fn decode(part: &str) -> String {
+pub(crate) fn decode(part: &str) -> String {
     let bytes = part.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;

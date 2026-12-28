@@ -28,7 +28,7 @@ pub use hub::{
     Reply, Request, answer_with, load_filter_tasks_with, load_queries_with, load_sprint_items_with, load_sprints_with, run_query_with,
 };
 pub use find::{
-    Link, Matches, load_any_with, load_boards_with, load_changed_with, load_mentions_with, parse_link, search_items_with,
+    Link, Matches, Remote, branch_item, load_any_with, load_boards_with, load_changed_with, load_mentions_with, parse_link, parse_remote, search_items_with,
 };
 pub use form::{
     load_areas_with, load_avatar_with, load_file_with, load_form_with, load_iterations_with, load_kind_with, load_kinds_with, load_people_with, load_tags_with,
