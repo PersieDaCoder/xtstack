@@ -78,6 +78,39 @@ fn a_new_release_does_not_replace_another_notice() {
 }
 
 #[test]
+fn the_update_action_says_it_opens_the_release_page() {
+    let mut page = Page::new(|| App::empty(Mode::Live), true);
+    page.rt.update(|s, _| s.receive_update(Ok(report("0.2.0", true))));
+    page.settle();
+    let button = page.under("update-available");
+    assert!(button.contains("Get 0.2.0"), "update button says {button:?}");
+    page.click("update-available");
+    let opened = page.rt.take_url_requests();
+    assert_eq!(opened, vec!["https://github.com/PersieDaCoder/xtstack/releases/tag/v0.2.0".to_owned()]);
+    assert!(page.rt.state.update_open_error.is_none());
+}
+
+#[test]
+fn a_browser_that_did_not_open_is_reported_in_settings_and_the_notice() {
+    let mut page = Page::new(|| App::empty(Mode::Live), true);
+    page.rt.update(|s, tx| {
+        s.receive_update(Ok(report("0.2.0", true)));
+        s.open_settings(tx);
+    });
+    page.settle();
+    let url = "https://github.com/PersieDaCoder/xtstack/releases/tag/v0.2.0";
+    page.rt.update(|s, _| s.update_open_failed(url, "no app opened it"));
+    page.settle();
+    let shown = page.under("update-open-error");
+    assert!(shown.contains("The browser did not open") && shown.contains("no app opened it") && shown.contains(url), "{shown}");
+    assert!(page.under("notice").contains("no app opened it"));
+    page.rt.update(|s, _| s.receive_update(Ok(report("0.2.0", true))));
+    page.settle();
+    assert!(page.rt.state.update_open_error.is_none());
+    assert!(!page.has("update-open-error"));
+}
+
+#[test]
 fn the_demo_does_not_contact_github() {
     let mut page = Page::demo();
     page.click("settings-open");
