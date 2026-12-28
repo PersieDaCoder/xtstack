@@ -1220,7 +1220,8 @@ impl App {
         match result {
             Ok(detail) => {
                 self.adopt(detail.item.clone());
-                self.details.insert(key, detail);
+                self.details.insert(key.clone(), detail);
+                self.need_detail_pictures(&key);
                 self.need_avatars();
             }
             Err(error) => {

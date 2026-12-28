@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use xtstack_core::client::{AdoError, ErrorKind};
 use xtstack_core::html::mention;
-use xtstack_core::live::Read;
+use xtstack_core::live::{Data, Read};
 use xtstack_core::model::{FileRef, Hours, KindInfo, Person, Project, WorkItem};
 use xtstack_core::write::{FieldEdit, FieldValue, ItemRel, LinkEdit, Receipt, Row, Spot, Upload, Write, WriteError, field};
 use xtstack_ui::app::{App, Mode, Pad, Screen};
@@ -335,6 +335,49 @@ fn a_pasted_picture_is_uploaded_first_and_only_once() {
     page.click("plan-confirm");
     assert_eq!(sent().iter().filter(|w| matches!(w, Write::UploadFile { .. })).count(), 1);
     assert_eq!(sent().len(), 3);
+}
+
+#[test]
+fn a_comment_picture_is_read_and_shown_in_the_item() {
+    let mut page = page();
+    let at = page.rt.state.items.iter().position(|i| demo::item_detail(&demo::snapshot().work_items, i).comments.len() == 3).unwrap();
+    page.rt.update(|s, _| s.open_item(at));
+    let item = page.rt.state.items[at].clone();
+    let detail = demo::item_detail(&demo::snapshot().work_items, &item);
+    page.rt.update(|s, _| s.receive_item(&item.org, item.id, Ok(detail)));
+    page.settle();
+    let id = "0f0f0f0f-0000-1111-2222-333333333333";
+    let placeholder = format!("<p>Evidence:</p><img src=\"\u{0006}/{id}?fileName=shot.png\" alt=\"Evidence screenshot\">");
+    let body = xtstack_core::html::resolve_attachments(&placeholder, &item.org, &item.project);
+    let url = format!("https://dev.azure.com/{}/{}/_apis/wit/attachments/{id}?fileName=shot.png", item.org, item.project);
+    let asked: Vec<(u32, Read)> = ASKED.with(|a| a.lock().unwrap().drain(..).collect());
+    for (ticket, read) in asked {
+        page.rt.update(|s, tx| {
+            let mut data = demo::read(s, &read);
+            if let Ok(Data::Form(form)) = &mut data {
+                form.comments[0].html.clone_from(&body);
+            }
+            s.receive_read(ticket, data, tx);
+        });
+    }
+    page.settle();
+    let asked: Vec<(u32, Read)> = ASKED.with(|a| a.lock().unwrap().clone());
+    assert!(
+        asked.iter().any(|(_, r)| matches!(r, Read::File { place, url: u, .. } if u == &url && place.org == item.org)),
+        "the comment picture is read: {asked:?}"
+    );
+    feed(&mut page);
+    for _ in 0..200 {
+        page.settle();
+        if page.rt.state.picture(&url).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(page.rt.state.picture(&url).is_some(), "the comment picture is decoded");
+    reach(&mut page, "comment-0");
+    assert!(page.all().iter().any(|e| e.role == "img" && e.label.as_deref() == Some("Evidence screenshot")), "the comment picture is shown");
+    assert!(!page.says("Picture"), "the missing-picture fallback is gone");
 }
 
 #[test]

@@ -70,6 +70,30 @@ fn comments() -> Value {
     ]})
 }
 
+#[test]
+fn rendered_comment_pictures_use_work_item_attachment_urls() {
+    const ID: &str = "0f0f0f0f-0000-1111-2222-333333333333";
+    let rendered = format!("<p>Evidence:</p><img src=\"\u{0006}/{ID}?fileName=shot.png\">");
+    let fake = Fake::default()
+        .on(Method::Get, "connectionData as tok-work", identity("id-work", "work@example.com", "Work"))
+        .on(Method::Get, "connectionData as tok-code", identity("id-code", "code@example.com", "Code"))
+        .on(
+            Method::Get,
+            "/workItems/7/comments",
+            ok(json!({"comments": [
+                {"id": 1, "text": "<p>Evidence:</p>", "renderedText": rendered, "createdBy": {"displayName": "A"}, "createdDate": "2026-02-02T00:00:00Z"}
+            ]})),
+        )
+        .on(Method::Get, "/workItems/7/updates", ok(json!({"value": []})))
+        .on(Method::Post, "_apis/wit/workitemsbatch", ok(json!({"value": []})))
+        .on(Method::Get, "/workitems/7?", ok(full_item()));
+    let detail = load_item_detail_with(&fake, parse(CREDS).unwrap(), &wanted("work@example.com")).unwrap();
+    assert_eq!(
+        detail.comments[0].body,
+        format!("<p>Evidence:</p><img src=\"https://dev.azure.com/contoso/Alpha%20One/_apis/wit/attachments/{ID}?fileName=shot.png\">")
+    );
+}
+
 fn updates() -> Value {
     json!({"value": [
         {"id": 1, "revisedBy": {"displayName": "A"}, "revisedDate": "2026-02-01T00:00:00Z", "fields": {

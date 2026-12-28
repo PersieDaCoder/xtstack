@@ -451,6 +451,22 @@ fn comments_are_added_edited_and_deleted_by_their_author_only() {
     assert_eq!(one(&fake).0, Method::Delete);
 }
 
+#[test]
+fn a_saved_comment_returns_absolute_picture_urls() {
+    const ID: &str = "0f0f0f0f-0000-1111-2222-333333333333";
+    let rendered = format!("<p>Evidence:</p><img src=\"\u{0006}/{ID}?fileName=shot.png\">");
+    let fake = signed().on(
+        Method::Post,
+        "/comments?",
+        reply(json!({"id": 8, "version": 2, "text": "<p>Evidence:</p>", "renderedText": rendered, "format": "html", "createdBy": {"id": "id-a"}})),
+    );
+    let Receipt::Comment(saved) = go(&fake, &Write::Comment { spot: spot(), html: "<p>Evidence:</p>".into() }).unwrap() else { panic!() };
+    assert_eq!(
+        saved.html,
+        format!("<p>Evidence:</p><img src=\"https://dev.azure.com/contoso/Alpha/_apis/wit/attachments/{ID}?fileName=shot.png\">")
+    );
+}
+
 fn upload(name: &str) -> Upload {
     Upload { name: name.into(), bytes: vec![1, 2, 3].into(), url: None }
 }

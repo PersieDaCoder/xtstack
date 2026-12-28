@@ -317,12 +317,12 @@ fn comment_url(pen: &Session, spot: &Spot, comment: Option<u32>) -> String {
 pub(super) fn comment(pen: &Session, spot: &Spot, html: &str) -> Result<Receipt, WriteError> {
     check_text(html)?;
     let saved = pen.client.write(Method::Post, &comment_url(pen, spot, None), Payload::Json(json!({ "text": html })), "add comment", WRITE)?;
-    Ok(Receipt::Comment(item_comment(&saved, &pen.identity.id)))
+    Ok(Receipt::Comment(item_comment(&saved, &pen.identity.id, &pen.connection.org, &spot.place.project)))
 }
 
 fn my_comment(pen: &Session, spot: &Spot, id: u32) -> Result<(Value, ItemComment), WriteError> {
     let value = pen.client.get_json(&comment_url(pen, spot, Some(id)), "read comment", WORK)?;
-    let old = item_comment(&value, &pen.identity.id);
+    let old = item_comment(&value, &pen.identity.id, &pen.connection.org, &spot.place.project);
     if !old.mine {
         return Err(PlanError::NotYours.into());
     }
@@ -342,7 +342,7 @@ pub(super) fn edit_comment(pen: &Session, spot: &Spot, id: u32, version: u32, ht
         return Err(PlanError::Lossy("the comment".into()).into());
     }
     let saved = pen.client.write(Method::Patch, &comment_url(pen, spot, Some(id)), Payload::Json(json!({ "text": html })), "edit comment", WRITE)?;
-    Ok(Receipt::Comment(item_comment(&saved, &pen.identity.id)))
+    Ok(Receipt::Comment(item_comment(&saved, &pen.identity.id, &pen.connection.org, &spot.place.project)))
 }
 
 pub(super) fn delete_comment(pen: &Session, spot: &Spot, id: u32) -> Result<Receipt, WriteError> {

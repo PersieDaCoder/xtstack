@@ -1,4 +1,4 @@
-use xtstack_core::html::{round_trip_issues, round_trip_safe, sanitize, to_text};
+use xtstack_core::html::{resolve_attachments, round_trip_issues, round_trip_safe, sanitize, to_text};
 
 #[test]
 fn sanitize_drops_script_handlers_and_foreign_images() {
@@ -13,6 +13,19 @@ fn sanitize_drops_script_handlers_and_foreign_images() {
     }
     assert!(clean.contains("dev.azure.com/contoso/_apis/wit/attachments/abc"));
     assert!(clean.contains("<td>c</td>"));
+}
+
+#[test]
+fn comment_attachment_placeholders_become_absolute_urls() {
+    const ID: &str = "0f0f0f0f-0000-1111-2222-333333333333";
+    let rendered = format!("<p>Evidence:</p><img src=\"\u{0006}/{ID}?fileName=shot.png\">");
+    let resolved = resolve_attachments(&rendered, "contoso", "Alpha One");
+    assert_eq!(
+        resolved,
+        format!("<p>Evidence:</p><img src=\"https://dev.azure.com/contoso/Alpha%20One/_apis/wit/attachments/{ID}?fileName=shot.png\">")
+    );
+    let absolute = format!("<img src=\"https://dev.azure.com/contoso/Alpha/_apis/wit/attachments/{ID}?fileName=shot.png\">");
+    assert_eq!(resolve_attachments(&absolute, "contoso", "Alpha"), absolute);
 }
 
 #[test]
