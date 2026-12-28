@@ -374,24 +374,26 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
         return page.child(pill(k, "Search all projects", Look::Outline).on_press(|s: &mut App| s.choose_project(ALL_PROJECTS)).build(k).key("all-projects"));
     }
     let room = width - 16.0;
-    let core = 56.0 + 124.0 + 172.0 + 140.0 + if s.project.is_none() { 104.0 } else { 0.0 };
+    let tight = room < 460.0;
+    let (org_w, id_w, type_w, title_min, assignee_w, state_w) = if tight { (84.0, 44.0, 110.0, 120.0, 150.0, 72.0) } else { (104.0, 56.0, 124.0, 140.0, 172.0, 88.0) };
+    let core = id_w + type_w + assignee_w + title_min + if s.project.is_none() { org_w } else { 0.0 };
     let wide_missing = s.missing_plan && core + 236.0 <= room;
     let mut cols = vec![
-        Col::new("id", "ID", 56.0, 0),
-        Col::new("type", "TYPE", 124.0, 4),
+        Col::new("id", "ID", id_w, 0),
+        Col::new("type", "TYPE", type_w, 4),
         Col::new("title", "TITLE", 0.0, 0),
-        Col::new("assignee", "ASSIGNEE", 172.0, 3),
-        Col::new("state", "STATE", 88.0, 2),
+        Col::new("assignee", "ASSIGNEE", assignee_w, 3),
+        Col::new("state", "STATE", state_w, 2),
         if s.missing_plan {
-            Col::new("missing", "MISSING", if wide_missing { 236.0 } else { 84.0 }, 0)
+            Col::new("missing", "MISSING", if wide_missing { 236.0 } else if tight { 68.0 } else { 84.0 }, 0)
         } else {
-            Col::new("changed", "CHANGED", 112.0, 3)
+            Col::new("changed", "CHANGED", if tight { 96.0 } else { 112.0 }, if tight { 3 } else { 1 })
         },
     ];
     if s.project.is_none() {
-        cols.insert(0, Col::new("org", "ORG", 104.0, 1));
+        cols.insert(0, Col::new("org", "ORG", org_w, 1));
     }
-    grid::table(s, k, Screen::Work, grid::fit_with(cols, room, 140.0).0, wide_missing)
+    grid::table(s, k, Screen::Work, grid::fit_with(cols, room, title_min).0, wide_missing)
 }
 
 pub fn empty(k: &Kit, title: &'static str, hint: &'static str) -> El {

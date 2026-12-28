@@ -173,7 +173,7 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
             }));
         }
     }
-    let mut line = row().key(format!("clause-{i}")).w_full().gap(8.0).items_center().child(lead).child(group).child(fields.build(k, layer)).child(ops.build(k, layer));
+    let mut line = row().key(format!("clause-{i}")).w_full().gap(6.0).items_center().child(lead).child(group).child(fields.build(k, layer)).child(ops.build(k, layer));
     if clause.op.takes_value() {
         let input = TextInput::new(&clause.value)
             .plain()

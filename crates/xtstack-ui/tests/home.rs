@@ -123,7 +123,7 @@ fn arrows_tab_and_enter_work_on_home() {
     assert!(page.all().iter().any(|e| e.focused && e.key.as_deref() == Some(&format!("row-{first}"))), "{:?}", page.all().iter().filter(|e| e.focused).map(|e| e.key.clone()).collect::<Vec<_>>());
     page.press(Key::Enter, Mods::default());
     let state = &page.rt.state;
-    assert_eq!((state.screen, state.pulls.page), (Screen::Review, PrPage::Files));
+    assert_eq!((state.screen, state.pulls.page), (Screen::Review, PrPage::Overview));
     assert!(first.ends_with(&format!("/{}", state.open_pr.as_ref().unwrap().id)));
     page.press(Key::Escape, Mods::default());
     assert_eq!(page.rt.state.screen, Screen::Home, "Esc goes back to Home");
@@ -264,10 +264,10 @@ fn an_opened_pull_request_stays_after_a_refresh() {
     page.rt.update(|s, tx| s.run_hit(0, tx));
     page.settle();
     assert_eq!(page.rt.state.open_pr.as_ref().unwrap().id, 9001);
-    let mine = page.rt.state.tab_count(xtstack_ui::app::Tab::ToReview);
+    let active = page.rt.state.tab_count(xtstack_ui::app::Tab::Active);
     page.rt.update(|s, _| s.receive(demo::snapshot()));
     assert!(page.rt.state.prs.iter().any(|p| p.id == 9001));
-    assert_eq!(page.rt.state.tab_count(xtstack_ui::app::Tab::ToReview), mine, "a pull request that was only opened is not in the tabs");
+    assert_eq!(page.rt.state.tab_count(xtstack_ui::app::Tab::Active), active, "a pull request that was only opened is not in the tabs");
 }
 
 #[test]
@@ -324,7 +324,7 @@ fn due_dates_comments_and_waiting_rows_open_their_subject() {
     page.press(Key::Escape, Mods::default());
     let talk = key(&page, "talk-");
     page.click(&talk);
-    assert_eq!((page.rt.state.screen, page.rt.state.pulls.page), (Screen::Review, PrPage::Files));
+    assert_eq!((page.rt.state.screen, page.rt.state.pulls.page), (Screen::Review, PrPage::Overview));
 }
 
 #[test]

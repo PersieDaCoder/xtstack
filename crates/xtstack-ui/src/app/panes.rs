@@ -9,15 +9,13 @@ pub enum Pane {
     Preview,
     Side,
     Files,
-    Threads,
     Saved,
     Home,
 }
 
-const PANES: [Pane; 6] = [Pane::Preview, Pane::Side, Pane::Files, Pane::Threads, Pane::Saved, Pane::Home];
+const PANES: [Pane; 5] = [Pane::Preview, Pane::Side, Pane::Files, Pane::Saved, Pane::Home];
 
 const NARROW: f32 = 1300.0;
-const THREADS_FROM: f32 = 1280.0;
 
 impl Pane {
     fn defaults(self) -> (f32, f32) {
@@ -25,8 +23,7 @@ impl Pane {
             Pane::Preview => (420.0, 340.0),
             Pane::Side => (380.0, 320.0),
             Pane::Files => (272.0, 220.0),
-            Pane::Threads => (272.0, 232.0),
-            Pane::Saved => (240.0, 200.0),
+            Pane::Saved => (240.0, 160.0),
             Pane::Home => (440.0, 400.0),
         }
     }
@@ -35,7 +32,7 @@ impl Pane {
         match self {
             Pane::Preview => (300.0, 760.0),
             Pane::Side => (280.0, 640.0),
-            Pane::Files | Pane::Threads => (180.0, 560.0),
+            Pane::Files => (180.0, 560.0),
             Pane::Saved => (160.0, 420.0),
             Pane::Home => (320.0, 800.0),
         }
@@ -44,7 +41,7 @@ impl Pane {
     pub fn main_min(self) -> f32 {
         match self {
             Pane::Preview | Pane::Side => 420.0,
-            Pane::Files | Pane::Threads => 360.0,
+            Pane::Files => 360.0,
             Pane::Saved => 560.0,
             Pane::Home => 480.0,
         }
@@ -59,7 +56,6 @@ impl Pane {
             Pane::Preview => "split-preview",
             Pane::Side => "split-side",
             Pane::Files => "split-files",
-            Pane::Threads => "split-threads",
             Pane::Saved => "split-saved",
             Pane::Home => "split-home",
         }
@@ -74,7 +70,6 @@ impl Pane {
             Pane::Preview => "Resize the list and the preview",
             Pane::Side => "Resize the text and the fields",
             Pane::Files => "Resize the file list and the diff",
-            Pane::Threads => "Resize the diff and the threads",
             Pane::Saved => "Resize the saved queries",
             Pane::Home => "Resize the pull requests and the work items",
         }
@@ -102,6 +97,9 @@ impl Widths {
     }
 
     pub fn get(&self, pane: Pane, window: f32) -> f32 {
+        if pane == Pane::Preview && self.set[pane as usize].is_none() && window < 1400.0 {
+            return 340.0;
+        }
         let (wide, narrow) = pane.defaults();
         self.set[pane as usize].unwrap_or(if window < NARROW { narrow } else { wide })
     }
@@ -116,7 +114,8 @@ impl Widths {
     }
 
     pub fn hides(&self, pane: Pane, window: f32) -> bool {
-        self.folds[pane as usize].unwrap_or(pane == Pane::Threads && window < THREADS_FROM)
+        let _ = window;
+        self.folds[pane as usize].unwrap_or(false)
     }
 }
 

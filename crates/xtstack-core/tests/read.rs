@@ -283,6 +283,10 @@ fn drafts_settings_and_the_cache_live_in_the_given_folder() {
     assert_eq!(shelf.drafts().unwrap(), [draft("two")]);
     shelf.drop_draft(&draft("two").key()).unwrap();
     assert!(shelf.drafts().unwrap().is_empty());
+    let fresh = Settings::default();
+    assert!(fresh.sidebar_open && fresh.dark.is_none() && fresh.scale.is_none());
+    let old: Settings = serde_json::from_str("{}").unwrap();
+    assert!(old.sidebar_open && old.dark.is_none(), "older settings open the sidebar and keep following the system theme");
     let settings = Settings { emails: vec![("a@x.com".into(), "dev@mail.com".into())], ..Settings::default() };
     shelf.save_settings(&settings).unwrap();
     assert_eq!(shelf.settings().unwrap(), settings);

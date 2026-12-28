@@ -271,5 +271,5 @@ fn flow(s: &App, k: &Kit, tight: bool) -> El {
 
 pub fn strip(s: &App, k: &Kit, window: (f32, f32)) -> El {
     let tight = window.0 < 1200.0 || window.1 < 760.0;
-    row().key("home-strip").w_full().h(if tight { 216.0 } else { 256.0 }).gap(GAP).child(hero(s, tight)).child(flow(s, k, tight)).child(facts::due(s, k, tight))
+    row().key("home-strip").w_full().h(256.0).gap(GAP).child(hero(s, tight)).child(flow(s, k, tight)).child(facts::due(s, k, tight))
 }

@@ -99,11 +99,19 @@ pub struct PullRequest {
     pub source_branch: String,
     pub target_branch: String,
     pub created: String,
+    #[serde(default)]
+    pub updated: String,
+    #[serde(default)]
+    pub status: PrStatus,
     pub draft: bool,
+    #[serde(default)]
+    pub auto_complete: bool,
     pub my_vote: Option<Vote>,
     pub required: bool,
     pub conflicts: bool,
     pub open_threads: u32,
+    #[serde(default)]
+    pub threads_loaded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,14 +435,19 @@ impl PrKey {
 }
 
 impl PullRequest {
+    pub fn last_updated(&self) -> &str {
+        if self.updated.is_empty() { &self.created } else { &self.updated }
+    }
+
     pub fn key(&self) -> PrKey {
         let place = Project { org: self.org.clone(), project: self.project.clone(), account: self.account.clone() };
         PrKey { place, repo: self.repo.clone(), id: self.id }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrStatus {
+    #[default]
     Active,
     Completed,
     Abandoned,

@@ -239,7 +239,7 @@ pub fn talk(s: &App, k: &Kit) -> Option<El> {
         let (name, since, who) = (format!("{} {}", watch.pr.repo, watch.pr.id), age(s.now(), Some(&comment.when)), comment.author.name.clone());
         let (key, id) = (watch.pr.key(), thread.id);
         out = out.child(
-            press(col().key(format!("talk-{}-{}-{id}", watch.pr.org, watch.pr.id)), &t, format!("{who} {name} {since} {body}"), move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, Some(id), PrPage::Files, tx))
+            press(col().key(format!("talk-{}-{}-{id}", watch.pr.org, watch.pr.id)), &t, format!("{who} {name} {since} {body}"), move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, Some(id), PrPage::Overview, tx))
                 .h(48.0)
                 .justify_center()
                 .gap(2.0)

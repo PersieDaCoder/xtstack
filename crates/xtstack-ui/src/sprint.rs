@@ -194,8 +194,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
         .no_press_on_return()
         .cursor(rune::Cursor::Pointer)
         .drag_payload(CardKey(key.clone()))
-        .on_press(move |s: &mut App| s.select_item(index))
-        .on_double_press(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             s.open_item(index);
             s.focus_screen(tx);
         });

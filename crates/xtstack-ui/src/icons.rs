@@ -101,3 +101,7 @@ pub static STATUS_REMOVED: Icon = glyph(
     "xt-status-removed",
     r#"<circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 5.5L10.5 10.5M10.5 5.5L5.5 10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
 );
+pub static COMMENT: Icon = glyph(
+    "xt-comment",
+    r#"<path d="M2.5 3.5H13.5V10.5H7L4 13V10.5H2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
+);

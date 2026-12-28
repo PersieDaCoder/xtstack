@@ -309,20 +309,20 @@ fn a_picture_in_a_review_comment_is_uploaded_before_the_review() {
 }
 
 #[test]
-fn a_new_push_brings_a_pull_request_back_to_follow_up() {
+fn a_new_push_marks_an_active_pull_request_as_having_news() {
     let mut page = page();
     let (at, key) = {
         let s = &page.rt.state;
-        let at = s.prs.iter().position(|p| p.my_vote.is_some_and(|v| v != Vote::NoVote) && !s.is_mine(p)).unwrap();
+        let at = s.prs.iter().position(|p| p.status == xtstack_core::model::PrStatus::Active && p.my_vote.is_some_and(|v| v != Vote::NoVote) && !s.is_mine(p)).unwrap();
         (at, s.pr_key(at))
     };
     page.rt.update(|s, _| {
         s.prs[at].open_threads = 0;
         s.go(Screen::Inbox);
-        s.set_tab(Tab::FollowUp);
+        s.set_tab(Tab::Active);
     });
     page.settle();
-    assert!(!page.rt.state.pr_visible.contains(&at));
+    assert!(page.rt.state.pr_visible.contains(&at));
     let pr = page.rt.state.prs[at].clone();
     page.rt.update(|s, _| {
         let (_, mut data) = demo::home(s);
@@ -338,7 +338,10 @@ fn a_new_push_brings_a_pull_request_back_to_follow_up() {
         s.receive_home(Ok(xtstack_core::live::HomeLoad { data, retry_after: None }));
     });
     page.settle();
-    assert!(page.rt.state.pr_visible.contains(&at) && page.under(&key).contains("New push"), "{}", page.under(&key));
+    let row = page.get(&key).unwrap_or_else(|| panic!("no pull request row {key}"));
+    assert!(page.rt.state.pr_visible.contains(&at));
+    assert!(row.label.as_deref().is_some_and(|label| label.contains("New push")), "{:?}", row.label);
+    assert!(!page.under(&key).contains("New push"), "status tags must stay off the row: {}", page.under(&key));
 }
 
 #[test]
@@ -379,11 +382,9 @@ fn a_comment_shows_its_markdown_its_names_and_reads_its_pictures() {
         s.library.learn([Person { id: id.into(), name: "Kim Example".into(), unique: "kim.mention@example.com".into() }]);
         let mut detail = demo::detail(s.open_pr.as_ref().unwrap());
         detail.threads[0].comments[0].body = format!("**Important** for @<{}>\n- first point\n![shot]({url})", id.to_uppercase());
-        let thread = detail.threads[0].id;
         let key = s.open_key().unwrap();
         s.receive_detail(&key, Ok(detail));
-        s.show_page(PrPage::Files);
-        s.open_thread = Some(thread);
+        s.show_page(PrPage::Overview);
     });
     page.settle();
     let all: String = page.all().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join("\n");
@@ -415,7 +416,7 @@ fn a_pull_request_with_my_commit_is_mine_and_shows_its_checks() {
     let mut page = page();
     let at = {
         let s = &page.rt.state;
-        s.prs.iter().position(|p| p.my_vote == Some(Vote::NoVote) && !s.is_mine(p)).unwrap()
+        s.prs.iter().position(|p| p.status == xtstack_core::model::PrStatus::Active && p.my_vote == Some(Vote::NoVote) && !s.is_mine(p)).unwrap()
     };
     let (key, pr) = (page.rt.state.pr_key(at), page.rt.state.prs[at].clone());
     page.rt.update(|s, _| {
@@ -430,11 +431,14 @@ fn a_pull_request_with_my_commit_is_mine_and_shows_its_checks() {
         s.read_home();
         s.receive_home(Ok(xtstack_core::live::HomeLoad { data, retry_after: None }));
         s.go(Screen::Inbox);
-        s.set_tab(Tab::ToReview);
+        s.set_tab(Tab::Active);
     });
     page.settle();
-    assert!(!page.rt.state.pr_visible.contains(&at));
+    let row = page.get(&key).unwrap_or_else(|| panic!("no pull request row {key}"));
+    assert!(page.rt.state.pr_visible.contains(&at));
+    assert!(row.label.as_deref().is_some_and(|label| label.contains("Checks failed")), "{:?}", row.label);
+    assert!(!page.under(&key).contains("Checks failed"), "status tags must stay off the row: {}", page.under(&key));
     page.rt.update(|s, _| s.set_tab(Tab::Mine));
     page.settle();
-    assert!(page.rt.state.pr_visible.contains(&at) && page.under(&key).contains("Checks failed"), "{}", page.under(&key));
+    assert!(page.rt.state.pr_visible.contains(&at));
 }

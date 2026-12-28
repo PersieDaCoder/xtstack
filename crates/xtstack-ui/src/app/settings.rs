@@ -11,7 +11,7 @@ pub struct SettingsForm {
 }
 
 pub const SCALES: [u16; 6] = [70, 80, 90, 100, 110, 125];
-const DEFAULT_SCALE: u16 = 80;
+const DEFAULT_SCALE: u16 = 100;
 const SIDEBAR_CLOSED: f32 = 48.0;
 const SIDEBAR_OPEN: f32 = 144.0;
 

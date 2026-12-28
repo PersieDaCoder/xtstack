@@ -36,7 +36,6 @@ fn home_needs_you_chips_stay_inside_the_hero_at_every_text_size() {
         }
         let mut page = Page::sized(App::demo, true, SMALL);
         page.set_scale(scale);
-        page.click("sidebar-toggle");
         page.cmd(Key::Command('1'));
         let hero = page.get("home-hero").unwrap().rect;
         for e in page.all() {
@@ -51,7 +50,7 @@ fn home_needs_you_chips_stay_inside_the_hero_at_every_text_size() {
 
 #[test]
 fn inbox_toolbar_and_search_hint_fit_with_large_text() {
-    for scene in ["inbox", "inbox-mine", "inbox-follow-up", "inbox-search"] {
+    for scene in ["inbox", "inbox-mine", "inbox-active", "inbox-completed", "inbox-search"] {
         for scale in [100, 110, 125] {
             let page = scene_at_scale(scene, SMALL, scale);
             let root = page.get("kit-root").unwrap().rect;
@@ -116,10 +115,12 @@ fn accounts_and_add_account_fit_with_large_text() {
 fn review_actions_and_thread_buttons_fit_at_large_text() {
     let mut page = scene_at_scale("review-thread", (1280.0, 800.0), 100);
     assert!(page.overflows().is_empty(), "{:?}", page.overflows());
-    let pane = page.get("thread-pane").unwrap().rect;
-    for key in ["comment-pr", "hide-threads", "thread-status", "thread-quick"] {
-        let e = page.get(key).unwrap_or_else(|| panic!("no {key}"));
-        assert!(inside(pane, e.rect), "{key} {:?} outside threads pane {pane:?}", e.rect);
+    assert!(!page.has("thread-pane"), "threads moved out of Files");
+    let comments = page.get("pr-comments").unwrap().rect;
+    let id = page.rt.state.threads.iter().find(|t| t.line.is_none()).unwrap().id;
+    for key in ["overview-comment".to_owned(), format!("thread-status-{id}"), format!("thread-quick-{id}"), format!("reply-{id}")] {
+        let e = page.get(&key).unwrap_or_else(|| panic!("no {key}"));
+        assert!(inside(comments, e.rect), "{key} {:?} outside comments {comments:?}", e.rect);
     }
     for scale in [110, 125] {
         for scene in ["review", "review-draft", "review-panes-hidden", "review-new-push-file"] {
@@ -142,7 +143,8 @@ fn a_vote_keeps_both_branches_visible() {
     page.click("vote1");
     let branch = page.get("pr-branches").expect("no branch line");
     let text = branch.text.clone().unwrap_or_default();
-    assert!(text.contains("feature/fix-search-index-for-shared-rooms") && text.contains("develop"), "{text}");
+    let pr = page.rt.state.open_pr.as_ref().unwrap();
+    assert!(text.contains(&pr.source_branch) && text.contains(&pr.target_branch), "{text}");
     let head = page.get("review-head").unwrap().rect;
     assert!(inside(head, branch.rect), "{:?} outside {head:?}", branch.rect);
     assert!(page.overflows().is_empty(), "{:?}", page.overflows());
@@ -242,11 +244,15 @@ fn wide_windows_use_the_room_and_empty_item_sections_are_compact() {
 
     let page = Page::scene_at("pr-overview", true, (1710.0, 1112.0));
     let pane = page.get("pr-overview").unwrap().rect;
-    let inside_pane = pane[2] - 32.0;
+    let main = page.get("pr-main").unwrap().rect;
     let overview = page.get("pr-description").unwrap().rect;
-    assert!((overview[2] - inside_pane).abs() <= 1.0, "PR overview text leaves space unused: {overview:?} inside {pane:?}");
+    assert!((overview[2] - main[2]).abs() <= 1.0, "PR overview text leaves space unused: {overview:?} inside {main:?}");
+    let sidebar = page.get("pr-sidebar").unwrap().rect;
+    assert!(sidebar[2] >= 200.0 && sidebar[2] <= 260.0, "reviewer sidebar is not slim: {sidebar:?}");
     let reviewers = page.get("pr-reviewers").unwrap().rect;
-    assert!((reviewers[2] - inside_pane).abs() <= 1.0, "PR overview rows leave space unused: {reviewers:?} inside {pane:?}");
+    assert!((reviewers[2] - sidebar[2]).abs() <= 1.0, "reviewers do not fill the sidebar: {reviewers:?} inside {sidebar:?}");
+    assert!(main[0] + main[2] <= sidebar[0], "main text runs under the reviewer sidebar: {main:?} {sidebar:?}");
+    assert!(inside(pane, sidebar), "reviewer sidebar leaves the overview: {sidebar:?} inside {pane:?}");
 
     let mut page = Page::scene("item", true);
     page.rt.update(|s, _| {
@@ -296,19 +302,18 @@ fn home_fresh_count_never_overlaps_the_wrapped_chips() {
 }
 
 #[test]
-fn inbox_keeps_age_visible_and_preserves_the_search_hint() {
+fn inbox_keeps_the_updated_column_visible_and_preserves_the_search_hint() {
     let page = scene_at_scale("inbox", SMALL, 100);
     assert!(page.get("inbox-bar").unwrap().rect[3] <= 56.0, "100% toolbar should stay on one row: {:?}", page.get("inbox-bar").unwrap().rect);
     assert!(page.get("pr-search").unwrap().rect[2] >= 200.0, "search gets too little room: {:?}", page.get("pr-search").unwrap().rect);
     for scale in [110, 125] {
-        for scene in ["inbox", "inbox-mine", "inbox-follow-up"] {
+        for scene in ["inbox", "inbox-mine", "inbox-active", "inbox-completed"] {
             let page = scene_at_scale(scene, SMALL, scale);
             let root = page.get("kit-root").unwrap().rect;
-            let age = page.get("age").unwrap_or_else(|| panic!("{scene} {scale}%: no AGE column"));
-            assert!(inside(root, age.rect), "{scene} {scale}%: AGE {:?} outside {root:?}", age.rect);
-            for e in page.all().into_iter().filter(|e| e.role == "columnheader") {
-                assert!(inside(root, e.rect), "{scene} {scale}%: column {} {:?} outside window", e.key.as_deref().unwrap_or("?"), e.rect);
-            }
+            let updated = page.get("updated").unwrap_or_else(|| panic!("{scene} {scale}%: no updated"));
+            assert!(inside(root, updated.rect), "{scene} {scale}%: updated {:?} outside {root:?}", updated.rect);
+            let bar = page.get("inbox-bar").unwrap();
+            assert!(inside(root, bar.rect), "{scene} {scale}%: bar {:?} outside {root:?}", bar.rect);
             assert!(page.overflows().is_empty(), "{scene} {scale}%: {:?}", page.overflows());
         }
     }
@@ -415,11 +420,11 @@ fn user_typed_project_names_keep_their_case() {
 }
 
 #[test]
-fn inbox_follow_up_keeps_the_vote_column_while_it_fits() {
+fn inbox_active_keeps_the_vote_while_it_fits() {
     for scale in [100, 110, 125] {
-        let page = scene_at_scale("inbox-follow-up", SMALL, scale);
+        let page = scene_at_scale("inbox-active", SMALL, scale);
         let root = page.get("kit-root").unwrap().rect;
-        let vote = page.get("vote").unwrap_or_else(|| panic!("{scale}%: Follow-up dropped the vote column"));
+        let vote = page.get("vote").unwrap_or_else(|| panic!("{scale}%: Active dropped the vote"));
         assert!(inside(root, vote.rect), "{scale}%: vote {:?} outside {root:?}", vote.rect);
         assert!(page.overflows().is_empty(), "{scale}%: {:?}", page.overflows());
     }
@@ -447,9 +452,8 @@ fn read_only_detail_headings_never_push_open_in_ado_out() {
 
 #[test]
 fn expanded_sidebar_keeps_inbox_and_query_toolbars_inside_the_window() {
-    for scene in ["inbox", "inbox-follow-up", "item", "work", "sprint", "query-results", "query-text", "query-group"] {
-        let mut page = scene_at_scale(scene, SMALL, 125);
-        page.click("sidebar-toggle");
+    for scene in ["inbox", "inbox-active", "inbox-completed", "item", "work", "sprint", "query-results", "query-text", "query-group"] {
+        let page = scene_at_scale(scene, SMALL, 125);
         let root = page.get("kit-root").unwrap().rect;
         for key in ["open-review", "new-pull", "pr-search", "query-mode", "query-columns", "mode-text", "more-actions", "review-changes", "open-item"] {
             if let Some(e) = page.get(key) {

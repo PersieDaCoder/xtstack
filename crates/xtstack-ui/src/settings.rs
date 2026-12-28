@@ -61,12 +61,27 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         sizes = sizes.child(pill(k, &format!("{percent}%"), look).on_press(move |s: &mut App, _: &mut Tx| s.set_scale(percent)).build(k).key(format!("scale-{percent}")).a11y_selected(on));
     }
     let size = col().w_full().gap(8.0).child(label("Text size", t.second)).child(sizes);
+    let mut themes = row().w_full().gap(8.0);
+    for (dark, name, key) in [(true, "Dark", "theme-dark"), (false, "Light", "theme-light")] {
+        let on = k.dark == dark;
+        let look = if on { Look::Primary } else { Look::Outline };
+        let mode = if dark { "Dark mode" } else { "Light mode" };
+        themes = themes.child(
+            pill(k, name, look)
+                .help(mode)
+                .on_press(move |s: &mut App, tx: &mut Tx| s.set_theme(dark, tx))
+                .build(k)
+                .key(key)
+                .a11y_selected(on),
+        );
+    }
+    let theme = col().w_full().gap(8.0).child(label("Theme", t.second)).child(themes);
     let on = s.dash.settings.switches;
     let states = [on.comments, on.checks, on.merged, on.review, on.answered];
     let mut tell = col().w_full().gap(2.0).child(label("Notifications", t.second));
     for (i, (name, on)) in SWITCHES.iter().zip(states).enumerate() {
         tell = tell.child(check_line(k, format!("switch-{i}"), name, on, move |s: &mut App, _: &mut Tx| s.flip_switch(i)));
     }
-    let body = col().key("settings-body").w_full().px(20.0).pb(20.0).gap(16.0).child(size).child(tell).child(rule(k)).child(update_block(s, k));
+    let body = col().key("settings-body").w_full().px(20.0).pb(20.0).gap(16.0).child(theme).child(size).child(tell).child(rule(k)).child(update_block(s, k));
     Dialog::new("settings", "SETTINGS").open(true).width(480.0).fit().body_scrollable(true).child(body).on_close_tx(|s: &mut App, tx: &mut Tx| s.close_settings(tx)).build(k, layer);
 }

@@ -9,7 +9,8 @@ use crate::accounts::Place;
 use crate::client::{AdoError, Client, ErrorKind, Transport, segment};
 use crate::credentials::{Connection, Import};
 use crate::model::{
-    Account, Area, ChangedFile, Comment, Fault, Hours, PrDetail, Project, PullRequest, Side, Snapshot, Thread, ThreadStatus, Vote, WorkItem,
+    Account, Area, ChangedFile, Comment, Fault, Hours, PrDetail, PrStatus, Project, PullRequest, Side, Snapshot, Thread, ThreadStatus, Vote,
+    WorkItem,
 };
 
 mod check;
@@ -449,12 +450,26 @@ fn pull_requests_in(session: &Session, project: Option<&str>, id: &str, role: &s
     Ok(found)
 }
 
-fn my_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
+fn completed_pull_requests_in(session: &Session, project: Option<&str>, id: &str, role: &str) -> Result<Vec<Value>, AdoError> {
+    let scope = project.map(|p| format!("/{}", segment(p))).unwrap_or_default();
+    let url = format!(
+        "{BASE}/{}{scope}/_apis/git/pullrequests?searchCriteria.status=completed&searchCriteria.{role}={}\
+         &$top=100&api-version=7.1",
+        session.connection.org,
+        segment(id)
+    );
+    let reply = session.client.get_json(&url, "list completed pull requests", CODE)?;
+    Ok(list(&reply, "value").to_vec())
+}
+
+type PrRead = fn(&Session, Option<&str>, &str, &str) -> Result<Vec<Value>, AdoError>;
+
+fn gather_pull_requests(session: &Session, ids: &[&str], only: &[String], read: PrRead) -> (Vec<Value>, Vec<AdoError>) {
     // One list of the organization answers for every project. Ask project by project only if it is refused.
     if only.len() != 1 {
         let asks: Vec<(Option<&str>, &str, &str)> =
             ids.iter().flat_map(|id| ["reviewerId", "creatorId"].map(|role| (None, *id, role))).collect();
-        let replies = par_map(&asks, |(target, id, role)| pull_requests_in(session, *target, id, role));
+        let replies = par_map(&asks, |(target, id, role)| read(session, *target, id, role));
         if replies.iter().all(Result::is_ok) {
             let mut found: Vec<Value> = replies.into_iter().flat_map(|reply| reply.unwrap_or_default()).collect();
             let wanted = |v: &Value| only.iter().any(|p| text(v, "/repository/project/name").eq_ignore_ascii_case(p));
@@ -469,7 +484,7 @@ fn my_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Va
         .iter()
         .flat_map(|target| ids.iter().flat_map(move |id| ["reviewerId", "creatorId"].map(|role| (*target, *id, role))))
         .collect();
-    let mut replies = par_map(&asks, |(target, id, role)| pull_requests_in(session, *target, id, role)).into_iter();
+    let mut replies = par_map(&asks, |(target, id, role)| read(session, *target, id, role)).into_iter();
     let mut found = Vec::new();
     let mut errors = Vec::new();
     for target in &targets {
@@ -486,6 +501,14 @@ fn my_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Va
     (found, errors)
 }
 
+fn my_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
+    gather_pull_requests(session, ids, only, pull_requests_in)
+}
+
+fn my_completed_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
+    gather_pull_requests(session, ids, only, completed_pull_requests_in)
+}
+
 pub(crate) fn vote(value: i64) -> Vote {
     match value {
         10 => Vote::Approved,
@@ -493,6 +516,20 @@ pub(crate) fn vote(value: i64) -> Vote {
         -5 => Vote::Waiting,
         -10 => Vote::Rejected,
         _ => Vote::NoVote,
+    }
+}
+
+fn keep_later(latest: &mut String, candidate: &str) {
+    if candidate.is_empty() {
+        return;
+    }
+    let newer = match (crate::dates::millis(latest), crate::dates::millis(candidate)) {
+        (Some(have), Some(want)) => want > have,
+        (None, Some(_)) => true,
+        _ => latest.is_empty(),
+    };
+    if newer {
+        *latest = candidate.to_owned();
     }
 }
 
@@ -511,6 +548,12 @@ fn pull_request(value: &Value, sessions: &[&Session], finder: &Session) -> Optio
         let name = text(value, path);
         name.strip_prefix("refs/heads/").map(str::to_string).unwrap_or(name)
     };
+    let created = text(value, "/creationDate");
+    let mut updated = String::new();
+    for path in ["/lastUpdatedDate", "/closedDate"] {
+        keep_later(&mut updated, &text(value, path));
+    }
+    keep_later(&mut updated, &created);
     Some(PullRequest {
         org: finder.connection.org.clone(),
         project: text(value, "/repository/project/name"),
@@ -521,12 +564,16 @@ fn pull_request(value: &Value, sessions: &[&Session], finder: &Session) -> Optio
         author: text(value, "/createdBy/displayName"),
         source_branch: branch("/sourceRefName"),
         target_branch: branch("/targetRefName"),
-        created: text(value, "/creationDate"),
+        created,
+        updated,
+        status: pr_status(value),
         draft: value.get("isDraft").and_then(Value::as_bool).unwrap_or_default(),
+        auto_complete: value.get("autoCompleteSetBy").is_some_and(Value::is_object),
         my_vote: reviewer.map(|r| vote(r.1.get("vote").and_then(Value::as_i64).unwrap_or_default())),
         required: reviewer.and_then(|r| r.1.get("isRequired")?.as_bool()).unwrap_or_default(),
         conflicts: text(value, "/mergeStatus") == "conflicts",
         open_threads: 0,
+        threads_loaded: false,
     })
 }
 
@@ -579,9 +626,25 @@ fn open_threads(threads: &[Thread]) -> u32 {
     threads.iter().filter(|t| matches!(t.status, ThreadStatus::Active | ThreadStatus::Pending)).count() as u32
 }
 
-fn threads(client: &Client, url: &str) -> Result<Vec<Thread>, AdoError> {
+fn threads_with_activity(client: &Client, url: &str) -> Result<(Vec<Thread>, String), AdoError> {
     let reply = client.get_json(url, "read pull request threads", CODE)?;
-    Ok(list(&reply, "value").iter().filter_map(thread).collect())
+    let deleted = |value: &Value| value.get("isDeleted").and_then(Value::as_bool).unwrap_or_default();
+    let values = list(&reply, "value");
+    let mut latest = String::new();
+    for value in values {
+        if deleted(value) {
+            continue;
+        }
+        for path in ["/lastUpdatedDate", "/publishedDate"] {
+            keep_later(&mut latest, &text(value, path));
+        }
+        for comment in list(value, "comments") {
+            if !deleted(comment) {
+                keep_later(&mut latest, &text(comment, "/publishedDate"));
+            }
+        }
+    }
+    Ok((values.iter().filter_map(thread).collect(), latest))
 }
 
 pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot, Vec<AdoError>) {
@@ -642,7 +705,11 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
         ids.sort_unstable();
         ids.dedup();
         let only: Vec<String> = if found.routes.is_empty() { Vec::new() } else { chosen(session).iter().map(|s| s.connection.project.clone()).collect() };
-        my_pull_requests(session, &ids, &only)
+        let (mut values, mut failed) = my_pull_requests(session, &ids, &only);
+        let (done, done_failed) = my_completed_pull_requests(session, &ids, &only);
+        values.extend(done);
+        failed.extend(done_failed);
+        (values, failed)
     });
     let mut listed = HashSet::new();
     let mut pending: Vec<(PullRequest, String, &Session)> = Vec::new();
@@ -658,6 +725,9 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
         }
     }
     let counts = par_map(&pending, |(pr, repo_id, session)| {
+        if pr.status != PrStatus::Active {
+            return Ok((0, String::new()));
+        }
         let repo = if repo_id.is_empty() { &pr.repo } else { repo_id };
         // The same address as Home uses, so that one read serves both. A name needs the project.
         let base = if repo_id.is_empty() {
@@ -666,11 +736,15 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
             format!("{BASE}/{}/_apis/git/repositories/{}", pr.org, segment(repo))
         };
         let url = format!("{base}/pullRequests/{}/threads?api-version=7.1", pr.id);
-        threads(&session.client, &url).map(|t| open_threads(&t))
+        threads_with_activity(&session.client, &url).map(|(threads, latest)| (open_threads(&threads), latest))
     });
     for ((mut pr, _, _), count) in pending.into_iter().zip(counts) {
         match count {
-            Ok(count) => pr.open_threads = count,
+            Ok((count, latest)) => {
+                pr.open_threads = count;
+                pr.threads_loaded = true;
+                keep_later(&mut pr.updated, &latest);
+            }
             Err(error) => errors.push(AdoError { target: format!("PR {}", pr.id).into(), ..error }),
         }
         snapshot.pull_requests.push(pr);
@@ -838,15 +912,19 @@ fn detail(session: &Session, pr: &PullRequest, range: Option<(u32, u32)>, limits
         "{base}/pullRequests/{}/threads?api-version=7.1&$iteration={last}&$baseIteration={from}",
         pr.id
     );
-    let threads = match threads(client, &url) {
-        Ok(threads) => threads,
+    let mut pr = pr.clone();
+    let (threads, latest) = match threads_with_activity(client, &url) {
+        Ok((threads, latest)) => {
+            pr.threads_loaded = true;
+            (threads, latest)
+        }
         Err(error) => {
             notes.push(error.to_string());
-            Vec::new()
+            (Vec::new(), String::new())
         }
     };
-    let mut pr = pr.clone();
     pr.open_threads = open_threads(&threads);
+    keep_later(&mut pr.updated, &latest);
     Ok(PrDetail { pr, files, threads, errors: notes, from, seen: last })
 }
 

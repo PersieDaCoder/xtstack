@@ -2,7 +2,7 @@ mod support;
 
 use rune::{Key, Mods, TextEdit};
 use support::Page;
-use xtstack_ui::app::{PrPage, Slot};
+use xtstack_ui::app::{PrPage, Screen, Slot};
 
 fn reach(page: &mut Page, key: &str) {
     page.rt.update(|_, tx| tx.scroll_into_view(key.to_owned()));
@@ -223,12 +223,12 @@ fn create_names_every_missing_required_field_with_inline_markers() {
 }
 
 #[test]
-fn review_header_shows_merge_conflicts_on_files_and_overview() {
+fn review_header_shows_merge_conflicts_on_overview_and_files() {
     let mut page = Page::demo();
     open_conflict_pr(&mut page);
-    assert_eq!(page.rt.state.pulls.page, PrPage::Files);
+    assert_eq!(page.rt.state.pulls.page, PrPage::Overview);
     assert!(page.has("pr-conflicts") && page.under("review-head").contains("Merge conflicts"));
-    page.rt.update(|s, _| s.show_page(PrPage::Overview));
+    page.rt.update(|s, _| s.show_page(PrPage::Files));
     page.settle();
     assert!(page.has("pr-conflicts") && page.under("review-head").contains("Merge conflicts"));
 }
@@ -257,4 +257,88 @@ fn plan_row_labels_do_not_overlap_their_values() {
         let (label, value) = label_and_value(&page, "plan-row-3", "Complete linked work items", "No");
         assert!(label[0] + label[2] <= value[0], "label {label:?} overlaps value {value:?}");
     }
+}
+
+#[test]
+fn a_single_click_opens_the_detail_from_list_rows() {
+    let mut work = Page::scene("work", true);
+    let item = work.rt.state.item_key(0);
+    work.click(&item);
+    assert_eq!(work.rt.state.screen, Screen::Item);
+
+    let mut inbox = Page::scene("inbox", true);
+    let pr = inbox.rt.state.pr_key(inbox.rt.state.pr_visible[0]);
+    inbox.click(&pr);
+    assert_eq!(inbox.rt.state.screen, Screen::Review);
+
+    let mut home = Page::scene("home", true);
+    let row = home.rt.state.home_rows().first().map(|r| format!("row-{}", xtstack_ui::app::row_id(r))).unwrap();
+    home.click(&row);
+    assert_ne!(home.rt.state.screen, Screen::Home);
+
+    let mut sprint = Page::scene("sprint", true);
+    let item = sprint.rt.state.item_key(sprint.rt.state.board.rows[0].index);
+    sprint.click(&item);
+    assert_eq!(sprint.rt.state.screen, Screen::Item);
+
+    let mut board = Page::scene("sprint-taskboard", true);
+    let index = board.rt.state.column_cards("New")[0];
+    let card = format!("card-{}", board.rt.state.item_key(index));
+    board.click(&card);
+    assert_eq!(board.rt.state.screen, Screen::Item);
+}
+
+#[test]
+fn table_rows_are_tall_enough_to_click_easily() {
+    let work = Page::scene("work", true);
+    let key = work.rt.state.item_key(0);
+    assert!(work.get(&key).unwrap().rect[3] >= xtstack_ui::theme::ROW_H, "work row is too short");
+
+    let query = Page::scene("query-results", true);
+    let index = query.rt.state.row_in(Screen::Query, 0);
+    let key = query.rt.state.item_key(index);
+    assert!(query.get(&key).unwrap().rect[3] >= xtstack_ui::theme::ROW_H, "query row is too short");
+
+    let sprint = Page::scene("sprint", true);
+    let index = sprint.rt.state.board.rows[0].index;
+    let key = sprint.rt.state.item_key(index);
+    assert!(sprint.get(&key).unwrap().rect[3] >= xtstack_ui::theme::ROW_H, "sprint row is too short");
+
+    let inbox = Page::scene("inbox", true);
+    let key = inbox.rt.state.pr_key(inbox.rt.state.pr_visible[0]);
+    assert!(inbox.get(&key).unwrap().rect[3] >= 64.0, "pull request row is too short");
+}
+
+#[test]
+fn pull_request_list_is_ado_like_and_has_no_abandoned_tab() {
+    let mut page = Page::scene("inbox", true);
+    assert!(page.has("inbox-head") && page.under("inbox-head").contains("Pull requests"));
+    assert!(page.has("inbox-tabs") && page.has("pr-board") && page.has("pr-group"));
+    for name in ["Mine", "Active", "Completed"] {
+        assert!(page.says(name), "missing tab {name}");
+    }
+    assert!(!page.says("To review") && !page.says("Follow-up"));
+    assert!(!page.says("Abandoned"), "the Abandoned tab must stay out of the pull request screen");
+    for key in ["tab-mine", "tab-active", "tab-completed"] {
+        let tab = page.get(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert_eq!(tab.role, "tab");
+    }
+    page.click("tab-active");
+    assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Active));
+    page.click("tab-completed");
+    assert!(!page.rt.state.pr_visible.is_empty());
+    assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Completed));
+    page.click("tab-mine");
+    assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.holds_mine(&page.rt.state.prs[i])));
+    assert!(!page.all().iter().any(|e| e.role == "columnheader"), "the dense table header should be gone");
+
+    let state = &page.rt.state;
+    let index = state.pr_visible[0];
+    let pr = &state.prs[index];
+    let key = state.pr_key(index);
+    let row = page.get(&key).unwrap_or_else(|| panic!("no row {key}"));
+    assert_eq!(row.role, "option");
+    assert!(row.rect[3] >= 64.0, "the row is not comfortable to click: {:?}", row.rect);
+    let text = page.under(&key);
+    assert!(text.contains(&pr.title) && text.contains(&pr.author) && text.contains("into develop"), "{text}");
 }

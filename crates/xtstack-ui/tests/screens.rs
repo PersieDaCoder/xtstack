@@ -39,10 +39,10 @@ fn middle(page: &Page, key: &str) -> (f32, f32) {
 #[test]
 fn the_rail_has_only_screens_that_work() {
     let mut page = Page::demo();
-    assert_eq!(page.under("rail"), "");
-    page.click("sidebar-toggle");
     let rail = page.under("rail").to_lowercase();
     assert_eq!(rail.lines().collect::<Vec<_>>(), ["home", "work", "prs", "sprint", "query", "collapse", "settings"]);
+    page.click("sidebar-toggle");
+    assert_eq!(page.under("rail"), "");
     assert!(!page.says("Not in this prototype"));
 }
 
@@ -52,7 +52,6 @@ fn dividers_drag_step_by_key_and_reset() {
         ("work-selected", "split-preview-handle", "detail", -1.0),
         ("item", "split-side-handle", "item-side-summit-demo/1001", -1.0),
         ("review", "split-files-handle", "tree-pane", 1.0),
-        ("review", "split-threads-handle", "thread-pane", -1.0),
         ("query", "split-saved-handle", "query-saved", 1.0),
     ] {
         let mut page = Page::scene(scene, true);
@@ -482,8 +481,8 @@ fn an_empty_remaining_takes_the_estimate_with_tab() {
 }
 
 #[test]
-fn the_size_starts_at_80_percent_and_the_gear_changes_it() {
-    assert_eq!(xtstack_ui::app::App::demo().scale(), 80);
+fn the_size_starts_at_100_percent_and_the_gear_changes_it() {
+    assert_eq!(xtstack_ui::app::App::demo().scale(), 100);
     let mut page = support::Page::demo();
     page.click("settings-open");
     page.click("scale-125");

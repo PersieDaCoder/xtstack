@@ -131,29 +131,35 @@ fn missing_plan_sorts_by_the_number_of_gaps() {
 }
 
 #[test]
-fn the_inbox_puts_ready_before_draft_then_required_then_oldest() {
+fn the_inbox_is_sorted_by_creation_time_oldest_first() {
     let mut page = Page::demo();
     page.rt.update(|s, _| s.go(Screen::Inbox));
     page.settle();
     let state = &page.rt.state;
-    let order: Vec<(bool, bool, &str)> = state.pr_visible.iter().map(|&i| &state.prs[i]).map(|p| (p.draft, !p.required, p.created.as_str())).collect();
-    assert!(order.is_sorted(), "{order:?}");
-    assert!(order.iter().any(|o| o.0) && order.iter().any(|o| !o.0));
+    let order: Vec<i64> = state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&state.prs[i].created).unwrap()).collect();
+    assert!(order.windows(2).all(|pair| pair[0] <= pair[1]), "{order:?}");
+    assert!(state.pr_visible.iter().any(|&i| state.prs[i].draft) && state.pr_visible.iter().any(|&i| !state.prs[i].draft));
 }
 
 #[test]
-fn to_review_has_no_vote_column_and_shows_the_age() {
+fn pr_tabs_are_mine_active_and_completed() {
     let mut page = Page::demo();
     page.rt.update(|s, _| s.go(Screen::Inbox));
     page.settle();
-    assert!(page.says("THREADS") && page.says("AGE") && !page.says("MY VOTE") && !page.says("CREATED"));
+    let tabs: Vec<String> = ["tab-mine", "tab-active", "tab-completed"].into_iter().map(|key| page.under(key)).collect();
+    assert_eq!(tabs.iter().map(|s| s.split_whitespace().next().unwrap_or_default()).collect::<Vec<_>>(), ["Mine", "Active", "Completed"]);
+    assert!(page.says("Pull requests") && page.has("inbox-tabs") && !page.says("Abandoned"));
+    assert!(!page.says("To review") && !page.says("Follow-up"));
     let state = &page.rt.state;
-    let pr = &state.prs[state.pr_visible[0]];
-    let days = state.today.since(xtstack_core::dates::Day::from_iso(&pr.created).unwrap());
-    assert!(days > 0 && page.says(&format!("{days} d")));
-    page.rt.update(|s, _| s.set_tab(Tab::FollowUp));
-    page.settle();
-    assert!(page.says("MY VOTE"));
+    let key = state.pr_key(state.pr_visible[0]);
+    assert!(page.under(&key).contains("Updated"));
+    assert!(page.under("pr-filters").contains("All repositories") && !page.has("pr-creator"), "Mine has no creator filter");
+    page.click("tab-active");
+    assert!(page.under("pr-filters").contains("All repositories") && page.under("pr-filters").contains("All creators"));
+    assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Active));
+    page.click("tab-completed");
+    assert!(!page.rt.state.pr_visible.is_empty());
+    assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Completed));
 }
 
 #[test]
@@ -161,25 +167,24 @@ fn the_inbox_fits_a_narrow_window() {
     let mut page = Page::sized(App::demo, true, (1100.0, 640.0));
     page.rt.update(|s, _| s.go(Screen::Inbox));
     page.settle();
-    for name in ["THREADS", "AGE"] {
-        let head = page.all().into_iter().find(|e| e.text.as_deref() == Some(name)).unwrap();
-        assert!(head.rect[0] + head.rect[2] <= 1100.0, "{name} {:?}", head.rect);
+    for key in ["inbox-head", "inbox-tabs", "pr-search", "pr-filters", "updated"] {
+        let e = page.get(key).unwrap_or_else(|| panic!("no {key}"));
+        assert!(e.rect[0] >= 0.0 && e.rect[0] + e.rect[2] <= 1100.0, "{key} {:?}", e.rect);
     }
 }
 
 #[test]
-fn a_click_on_a_heading_sorts_the_inbox() {
+fn the_inbox_keeps_creation_order_after_refiltering_and_changing_tabs() {
     let mut page = Page::demo();
     page.rt.update(|s, _| s.go(Screen::Inbox));
-    page.rt.update(|s, _| s.sort_prs("threads", true));
     page.settle();
-    let threads: Vec<u32> = page.rt.state.pr_visible.iter().map(|&i| page.rt.state.prs[i].open_threads).collect();
-    assert!(threads.is_sorted_by(|a, b| a >= b) && threads[0] > *threads.last().unwrap());
+    let created: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&page.rt.state.prs[i].created).unwrap()).collect();
     page.rt.update(|s, _| s.refilter_prs());
-    let again: Vec<u32> = page.rt.state.pr_visible.iter().map(|&i| page.rt.state.prs[i].open_threads).collect();
-    assert_eq!(threads, again);
-    page.rt.update(|s, _| s.set_tab(Tab::ToReview));
-    assert!(page.rt.state.pr_sort.is_none());
+    let again: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&page.rt.state.prs[i].created).unwrap()).collect();
+    assert_eq!(created, again);
+    page.rt.update(|s, _| s.set_tab(Tab::Active));
+    let active: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&page.rt.state.prs[i].created).unwrap()).collect();
+    assert!(active.windows(2).all(|pair| pair[0] <= pair[1]), "{active:?}");
 }
 
 #[test]
@@ -299,9 +304,9 @@ fn in_the_changed_mode_v_goes_through_the_new_files_only() {
 }
 
 #[test]
-fn each_side_pane_hides_with_one_key_and_one_button() {
+fn the_files_tree_hides_with_one_key_and_one_button() {
     let mut page = Page::scene("review", true);
-    assert!(page.has("tree-pane") && page.has("thread-pane"));
+    assert!(page.has("tree-pane") && !page.has("thread-pane"));
     page.click("hide-files");
     assert!(!page.has("tree-pane") && page.has("show-files"));
     page.click("show-files");
@@ -309,26 +314,17 @@ fn each_side_pane_hides_with_one_key_and_one_button() {
     page.press(Key::Text("f".into()), Mods::default());
     assert!(!page.has("tree-pane"));
     page.press(Key::Text("f".into()), Mods::default());
-    let shift = Mods { shift: true, ..Mods::default() };
-    page.press(Key::Text("T".into()), shift);
-    assert!(page.has("tree-pane") && !page.has("thread-pane"));
-    let open = page.rt.state.threads.iter().filter(|t| xtstack_ui::app::is_open(t.status)).count();
-    assert!(page.under("show-threads").contains(&open.to_string()));
-    page.click("show-threads");
-    assert!(page.has("thread-pane"));
-    page.click("hide-threads");
-    assert!(!page.has("thread-pane"));
+    assert!(page.has("tree-pane") && !page.has("thread-pane") && !page.has("show-threads"));
 }
 
 #[test]
-fn a_narrow_window_starts_without_the_threads() {
+fn comments_open_in_the_overview_not_in_files() {
     let mut page = Page::scene_at("review", true, (1100.0, 640.0));
-    assert!(page.has("tree-pane") && !page.has("thread-pane") && page.has("show-threads"));
+    assert!(page.has("tree-pane") && !page.has("thread-pane") && !page.has("show-threads"));
     page.rt.update(|s, tx| s.start_compose(xtstack_ui::app::Target::Pr, tx));
     page.settle();
-    assert!(page.has("thread-pane") && page.has("compose-pr"));
-    let wide = Page::scene_at("review", true, (1300.0, 800.0));
-    assert!(wide.has("thread-pane"));
+    assert_eq!(page.rt.state.pulls.page, xtstack_ui::app::PrPage::Overview);
+    assert!(page.has("pr-comments") && page.has("compose-pr") && !page.has("thread-pane"));
 }
 
 #[test]

@@ -7,8 +7,9 @@ use super::*;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrPage {
     #[default]
-    Files,
     Overview,
+    Files,
+    Activity,
 }
 
 pub struct Merge {
@@ -97,7 +98,7 @@ impl App {
     pub fn show_page(&mut self, page: PrPage) {
         self.pulls.page = page;
         self.open_menu = None;
-        if page == PrPage::Overview && self.pulls.overview.is_none() {
+        if matches!(page, PrPage::Overview | PrPage::Activity) && self.pulls.overview.is_none() {
             self.need_overview();
         }
     }
@@ -135,12 +136,23 @@ impl App {
             }
             self.threads.sort_by_key(|t| !is_open(t.status));
             self.annotate();
+        } else {
+            self.threads = overview.threads.iter().map(plain_thread).collect();
+            self.threads.sort_by_key(|t| !is_open(t.status));
         }
         let open = overview.threads.iter().filter(|t| t.is_open()).count() as u32;
         for pr in self.open_pr.iter_mut().chain(self.prs.iter_mut().filter(|p| (&p.org, &p.repo, p.id) == (&overview.pr.org, &overview.pr.repo, overview.pr.id))) {
             pr.open_threads = open;
+            if overview.pr.threads_loaded {
+                pr.threads_loaded = true;
+            }
+            pr.status = overview.status;
             pr.title.clone_from(&overview.pr.title);
             pr.draft = overview.pr.draft;
+            pr.auto_complete = overview.auto_complete.is_some();
+            if !overview.pr.updated.is_empty() {
+                pr.updated.clone_from(&overview.pr.updated);
+            }
         }
         self.pulls.overview = Some(overview);
         self.need_prose_pictures();
@@ -395,6 +407,11 @@ impl App {
             overview.pr.draft = state.draft;
             overview.auto_complete.clone_from(&state.auto_complete);
         }
+        for pr in self.open_pr.iter_mut().chain(self.prs.iter_mut().filter(|p| same(p))) {
+            pr.status = state.status;
+            pr.draft = state.draft;
+            pr.auto_complete = state.auto_complete.is_some() && state.status == PrStatus::Active;
+        }
         self.pulls.merge = None;
         self.pulls.words = None;
     }
@@ -615,6 +632,7 @@ impl App {
     pub(super) fn pull_created(&mut self, state: &PrState, title: String, source: String, target: String) {
         self.pulls.new = None;
         let me = self.keyring.book.holders.iter().find(|h| h.account.eq_ignore_ascii_case(&state.place.account)).map_or_else(|| state.place.account.clone(), |h| h.display_name.clone());
+        let created = xtstack_core::dates::utc(SystemTime::now());
         self.prs.push(PullRequest {
             org: state.place.org.clone(),
             project: state.place.project.clone(),
@@ -625,12 +643,16 @@ impl App {
             author: me,
             source_branch: source,
             target_branch: target,
-            created: xtstack_core::dates::utc(SystemTime::now()),
+            created: created.clone(),
+            updated: created,
+            status: xtstack_core::model::PrStatus::Active,
             draft: state.draft,
+            auto_complete: state.auto_complete.is_some(),
             my_vote: None,
             required: false,
             conflicts: state.merge == "conflicts",
             open_threads: 0,
+            threads_loaded: true,
         });
         self.refilter_prs();
         let key = self.pr_key(self.prs.len() - 1);
