@@ -484,6 +484,6 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .children((!s.pr_missing.is_empty()).then(|| words(format!("{}: {}", if s.is_reading_queue() { "Reading" } else { "Not loaded" }, s.pr_missing.join(", ")), BODY, if s.is_reading_queue() { t.second } else { t.danger }).key("pr-missing").truncate()))
         .child(trouble_line(s, k).unwrap_or_else(|| row().grow(1.0)))
         .child(crate::account_button(s, k))
-        .child(words(format!("{} of {}", s.pr_visible.len(), s.prs_in_scope()), DATA, t.second));
+        .child(words(format!("{} of {}", s.pr_visible.len(), s.prs_searched()), DATA, t.second).key("pr-count"));
     col().key("inbox").w_full().grow(1.0).min_h(0.0).child(head).child(bar).child(rule(k)).child(body).child(foot)
 }

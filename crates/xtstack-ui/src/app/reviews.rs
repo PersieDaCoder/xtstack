@@ -137,8 +137,13 @@ impl App {
         self.prs.iter().filter(|p| self.in_tab(p, tab)).count()
     }
 
-    pub fn prs_in_scope(&self) -> usize {
-        self.prs.iter().filter(|p| self.in_project(&p.org, &p.project)).count()
+    /// What the list count is out of: the open tab, or every loaded pull request while searching.
+    pub fn prs_searched(&self) -> usize {
+        if self.pr_search.text.trim().is_empty() {
+            self.tab_count(self.tab)
+        } else {
+            self.prs.iter().filter(|p| self.in_project(&p.org, &p.project)).count()
+        }
     }
 
     fn pr_matches_filters(&self, pr: &PullRequest) -> bool {

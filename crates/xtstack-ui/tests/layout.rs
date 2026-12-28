@@ -414,7 +414,7 @@ fn a_required_field_of_the_project_is_asked_for_and_sent() {
         form.description = rune::TextEdit::new("DEMO text").rich();
     });
     page.settle();
-    assert!(page.under("create-problem").contains("Delivery team needs a value") && page.disabled("create-review-open"));
+    assert!(page.under("create-problem").contains("2 required fields need a value") && page.disabled("create-review-open"));
     assert!(!page.under("create-body").contains("Known"));
     page.rt.update(|s, tx| s.choose(xtstack_ui::app::Slot::NewExtra(0), "Blue", tx));
     page.settle();
