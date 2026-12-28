@@ -25,6 +25,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let typed = palette.text.text.trim();
     let local = hits.iter().any(|(hit, ..)| matches!(hit, Hit::Item(_) | Hit::Pr(_) | Hit::FoundItem(_) | Hit::FoundPr(_)));
     let no_local = parse_link(typed).is_some() && !local && !palette.waiting && palette.answered.as_deref() != Some(typed);
+    let empty = hits.is_empty() && !palette.waiting;
     for (i, (_, name, about)) in hits.into_iter().enumerate() {
         let on = i == palette.at;
         let mut line = row()
@@ -45,6 +46,18 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             line = line.fill(if k.dark { t.chosen } else { t.panel }).a11y_selected(true);
         }
         list = list.child(line);
+    }
+    if empty {
+        list = list.child(
+            col()
+                .key("palette-empty")
+                .w_full()
+                .px(12.0)
+                .py(12.0)
+                .gap(4.0)
+                .child(words("No results", BODY_LONG, t.ink))
+                .child(note(k, "No matches found. Try an ID, a URL, or search titles and descriptions.")),
+        );
     }
     let mut body = col().key("palette-body").w_full().pb(12.0).gap(8.0).child(col().w_full().px(20.0).child(field(k, palette.text.focused, input))).child(list);
     if no_local {

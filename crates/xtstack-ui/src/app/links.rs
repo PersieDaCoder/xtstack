@@ -39,9 +39,14 @@ impl App {
             None => Err("Enter an ID, a work item URL, a pull request URL or a web address."),
         };
         let known = |id: u32| self.details.get(&self.item_key(index)).is_some_and(|d| d.children.iter().any(|c| c.id == id && rel == ItemRel::Child) || d.links.iter().any(|l| matches!(&l.target, LinkTarget::Item(i) if i.id == id)));
+        let loaded = |id: u32| {
+            let key = key_of(&org, id);
+            self.index_of(&key).is_some() || self.details.contains_key(&key) || self.forms.contains_key(&key)
+        };
         let problem = match &link {
             Err(problem) => Some((*problem).to_owned()),
             Ok(LinkEdit::Item { id, .. }) if *id == own => Some("An item cannot link to itself.".into()),
+            Ok(LinkEdit::Item { id, .. }) if !loaded(*id) => Some(format!("Work item {id} was not found in the loaded items. Check the ID or open it first.")),
             Ok(LinkEdit::Item { id, .. }) if known(*id) => Some(format!("{id} is already linked.")),
             _ => None,
         };

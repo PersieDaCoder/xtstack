@@ -308,6 +308,7 @@ pub fn load_overview_with(transport: &dyn Transport, found: Import, key: &PrKey)
             T::default()
         })
     }
+    let threads_loaded = talk.is_ok();
     let talk = keep(talk, &mut problems);
     let turns = keep(turns, &mut problems);
     let mut checks = keep(policies, &mut problems);
@@ -315,6 +316,7 @@ pub fn load_overview_with(transport: &dyn Transport, found: Import, key: &PrKey)
     let ids = keep(items, &mut problems);
     let items = linked_items(&readers, &pr, &ids, &mut problems);
     pr.open_threads = talk.threads.iter().filter(|t| t.is_open()).count() as u32;
+    pr.threads_loaded = threads_loaded;
     let last = talk.my_last.as_deref().and_then(millis);
     let reviewed = last.and_then(|last| turns.iter().filter(|t| millis(&t.when).is_some_and(|at| at <= last)).map(|t| t.id).max());
     if !session.identity.sign_in_name.eq_ignore_ascii_case(&key.place.account) {

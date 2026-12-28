@@ -93,7 +93,7 @@ pub fn plan_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 true => value(shown(new), BODY, t.ink),
                 false => value(format!("{} \u{2192} {}", shown(old), shown(new)), BODY, t.ink),
             };
-            table = table.child(row().key(format!("plan-row-{i}")).w_full().gap(12.0).py(6.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(row().w(112.0).child(words(name.clone(), BODY, t.second).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(line)));
+            table = table.child(row().key(format!("plan-row-{i}")).w_full().gap(12.0).py(6.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(row().w(190.0).min_w(190.0).child(words(name.clone(), BODY, t.second).w(190.0).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(line)));
         }
         body = body.child(table);
     }

@@ -288,8 +288,9 @@ fn own_file(org: &str, address: &str) -> Option<String> {
     let low: Vec<&str> = low.iter().map(String::as_str).collect();
     match low.as_slice() {
         ["wit", "attachments", file] if id(file) => Some(format!("{BASE}/{org}/_apis/wit/attachments/{file}?api-version=7.1")),
-        ["git", "repositories", repo, "pullrequests", pr, "attachments", _] if id(repo) && pr.bytes().all(|b| b.is_ascii_digit()) => {
-            Some(format!("{BASE}/{org}/_apis/git/repositories/{repo}/pullRequests/{pr}/attachments/{}?api-version=7.1", route[5]))
+        ["git", "repositories", repo, "pullrequests", pr, "attachments", file] if id(repo) && pr.bytes().all(|b| b.is_ascii_digit()) && !file.is_empty() && *file != "." && *file != ".." => {
+            let file = route[6];
+            Some(format!("{BASE}/{org}/_apis/git/repositories/{repo}/pullRequests/{pr}/attachments/{file}?api-version=7.1"))
         }
         _ => None,
     }

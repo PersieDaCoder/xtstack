@@ -42,6 +42,11 @@ impl Day {
         matches!((self.0 + 4).rem_euclid(7), 0 | 6)
     }
 
+    /// Sunday is 0, Monday is 1.
+    pub fn weekday(self) -> u8 {
+        (self.0 + 4).rem_euclid(7) as u8
+    }
+
     pub fn work_days_to(self, last: Day) -> usize {
         (self.0..=last.0).filter(|&d| !Day(d).is_weekend()).count()
     }

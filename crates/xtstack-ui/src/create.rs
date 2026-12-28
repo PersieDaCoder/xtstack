@@ -6,7 +6,7 @@ use crate::choose::{chooser, tags};
 use crate::parts::{Look, Picker, avatar_at, fact, field, icon_pill, label, never_enter, note, picker, pill, send_key, value, words};
 use crate::send::{mark, snag, who};
 use crate::text;
-use crate::theme::{BODY, BODY_LONG, tone};
+use crate::theme::{BODY, BODY_LONG, BODY_SMALL, tone};
 
 fn area(s: &App, k: &Kit, name: &'static str, key: &str, edit: &rune::TextEdit, which: Pad, layer: &mut Vec<El>) -> El {
     col().w_full().gap(6.0).child(label(name, tone(k.dark).second)).child(text::pad(s, k, which, key.into(), name, "", edit, (4, 14), layer))
@@ -59,6 +59,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         facts = facts.child(fact(k, "Tags", tags(s, k, Slot::NewTag, &form.tags, &mut menus)));
     }
     for (at, rule) in s.needed_fields().into_iter().enumerate() {
+        let missing = form.more.get(&rule.field).is_none_or(|e| e.text.trim().is_empty());
         let entry = if rule.allowed.is_empty() {
             let (field_name, empty) = (rule.field.clone(), rune::TextEdit::new(""));
             let edit = form.more.get(&rule.field).unwrap_or(&empty);
@@ -66,14 +67,25 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .plain()
                 .width(None)
                 .label(rule.name.clone())
-                .placeholder("Required in this project")
+                .placeholder("Required field")
+                .invalid(missing)
                 .on_edit_opt(move |s: &mut App| s.create.as_mut().map(|c| c.more.entry(field_name.clone()).or_insert_with(|| rune::TextEdit::new(""))))
                 .on_key(App::on_confirm_key)
                 .build(k)
                 .key(format!("create-more-{at}"));
-            field(k, edit.focused, input)
+            let input = field(k, edit.focused, input);
+            if missing {
+                col().w_full().gap(2.0).child(input).child(words("Required: enter a value.", BODY_SMALL, t.danger).key(format!("create-more-{at}-problem")))
+            } else {
+                input
+            }
         } else {
-            chooser(s, k, Slot::NewExtra(at), &mut menus)
+            let chooser = chooser(s, k, Slot::NewExtra(at), &mut menus);
+            if missing {
+                col().w_full().gap(2.0).child(chooser).child(words("Required: choose a value.", BODY_SMALL, t.danger).key(format!("create-extra-{at}-problem")))
+            } else {
+                chooser
+            }
         };
         facts = facts.child(fact(k, rule.name, entry));
     }

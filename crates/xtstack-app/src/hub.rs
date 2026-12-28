@@ -367,7 +367,9 @@ mod tests {
         (room.rt.state.dash.loader.clone().unwrap())(HomeAsk { deep: true, ..HomeAsk::default() });
         (room.rt.state.refresher.clone().unwrap())();
         let asked = |part: &str| room.web.urls().iter().filter(|url| url.contains(part)).count();
-        assert_eq!((asked("connectionData"), asked("searchCriteria.creatorId")), (1, 1));
+        assert_eq!(asked("connectionData"), 1);
+        assert_eq!(asked("status=active&searchCriteria.creatorId"), 1);
+        assert_eq!(asked("status=completed&searchCriteria.creatorId"), 1);
     }
 
     #[test]

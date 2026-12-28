@@ -1,13 +1,13 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use xtstack_core::live::Link;
-use xtstack_core::model::{ChangedFile, PrDetail, PullRequest, ThreadStatus, Vote};
+use xtstack_core::model::{ChangedFile, PrDetail, PrStatus, PullRequest, ThreadStatus, Vote};
 use xtstack_core::write::{Note, NoteTarget, Receipt, Review, ReviewReport, Row as Sent, Write, WriteError};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use rune_kit::diff::{Annotation, DiffMode, DiffState, FileDiff, LineRef, Side};
 use rune_kit::{FileTree, TableState};
 
-use super::{App, COMPOSE_KEY, Pulls, Compose, DraftComment, FileMark, Job, Mode, Pane, Screen, Snag, Submit, Tab, Target, encode, vote_label};
+use super::{App, COMPOSE_KEY, PrPage, Pulls, Compose, DraftComment, FileMark, Job, Mode, Pane, Screen, Snag, Submit, Tab, Target, encode, vote_label};
 use std::time::Instant;
 use crate::demo;
 
@@ -95,9 +95,9 @@ impl App {
             return false;
         }
         match tab {
-            Tab::Mine => self.holds_mine(pr),
-            Tab::ToReview => !self.holds_mine(pr) && pr.my_vote == Some(Vote::NoVote),
-            Tab::FollowUp => !self.holds_mine(pr) && pr.my_vote.is_some_and(|v| v != Vote::NoVote) && (pr.open_threads > 0 || self.pr_news(pr).is_some()),
+            Tab::Mine => pr.status == PrStatus::Active && self.holds_mine(pr),
+            Tab::Active => pr.status == PrStatus::Active,
+            Tab::Completed => pr.status == PrStatus::Completed,
         }
     }
 
@@ -141,6 +141,80 @@ impl App {
         self.prs.iter().filter(|p| self.in_project(&p.org, &p.project)).count()
     }
 
+    fn pr_matches_filters(&self, pr: &PullRequest) -> bool {
+        let same = |want: &Option<String>, have: &str| want.as_ref().is_none_or(|w| w.eq_ignore_ascii_case(have));
+        same(&self.pr_repo, &pr.repo) && same(&self.pr_creator, &pr.author)
+    }
+
+    pub fn pr_repo_choices(&self) -> Vec<String> {
+        let mut found = BTreeMap::new();
+        for pr in &self.prs {
+            if self.in_project(&pr.org, &pr.project) && !pr.repo.trim().is_empty() {
+                found.entry(pr.repo.to_lowercase()).or_insert_with(|| pr.repo.clone());
+            }
+        }
+        found.into_values().collect()
+    }
+
+    pub fn pr_creator_choices(&self) -> Vec<String> {
+        let mut found = BTreeMap::new();
+        for pr in &self.prs {
+            if self.in_project(&pr.org, &pr.project) && !pr.author.trim().is_empty() {
+                found.entry(pr.author.to_lowercase()).or_insert_with(|| pr.author.clone());
+            }
+        }
+        found.into_values().collect()
+    }
+
+    pub fn pr_filtered(&self) -> bool {
+        self.pr_repo.is_some() || self.pr_creator.is_some()
+    }
+
+    pub fn set_pr_repo(&mut self, repo: Option<String>) {
+        self.pr_repo = repo.filter(|name| !name.trim().is_empty());
+        self.open_menu = None;
+        self.pr_repo_pick.close();
+        self.refilter_prs();
+    }
+
+    pub fn set_pr_creator(&mut self, creator: Option<String>) {
+        self.pr_creator = creator.filter(|name| !name.trim().is_empty());
+        self.open_menu = None;
+        self.pr_creator_pick.close();
+        self.refilter_prs();
+    }
+
+    pub fn pick_pr_repo(&mut self, choice: usize) {
+        let repo = if choice == 0 { None } else { self.pr_repo_choices().get(choice - 1).cloned() };
+        self.set_pr_repo(repo);
+    }
+
+    pub fn pick_pr_creator(&mut self, choice: usize) {
+        let creator = if choice == 0 { None } else { self.pr_creator_choices().get(choice - 1).cloned() };
+        self.set_pr_creator(creator);
+    }
+
+    pub fn clear_pr_filters(&mut self) {
+        self.pr_repo = None;
+        self.pr_creator = None;
+        self.open_menu = None;
+        self.pr_repo_pick.close();
+        self.pr_creator_pick.close();
+        self.refilter_prs();
+    }
+
+    pub(super) fn keep_pr_filters(&mut self) {
+        let known = |chosen: &Option<String>, values: &[String]| chosen.as_ref().is_none_or(|want| values.iter().any(|have| have.eq_ignore_ascii_case(want)));
+        let repos = self.pr_repo_choices();
+        if !known(&self.pr_repo, &repos) {
+            self.pr_repo = None;
+        }
+        let creators = self.pr_creator_choices();
+        if !known(&self.pr_creator, &creators) {
+            self.pr_creator = None;
+        }
+    }
+
     pub fn refilter_prs(&mut self) {
         let old: Vec<String> = self.pr_visible.iter().filter(|&&i| i < self.prs.len()).map(|&i| self.pr_key(i)).collect();
         let picked = self.picked_pr();
@@ -161,18 +235,27 @@ impl App {
                     }
                 }
             }
+            return self.pr_selection(old, picked);
         } else {
             let hit = |pr: &PullRequest| {
                 if text.is_empty() {
-                    return self.in_tab(pr, self.tab);
+                    return self.in_tab(pr, self.tab) && self.pr_matches_filters(pr);
                 }
-                self.in_project(&pr.org, &pr.project) && format!("{} {} {} {}", pr.title, pr.repo, pr.author, pr.id).to_lowercase().contains(&text)
+                self.in_project(&pr.org, &pr.project)
+                    && self.pr_matches_filters(pr)
+                    && format!("{} {} {} {}", pr.title, pr.repo, pr.author, pr.id).to_lowercase().contains(&text)
             };
             self.pr_visible = (0..self.prs.len()).filter(|&i| hit(&self.prs[i])).collect();
             let prs = &self.prs;
-            self.pr_visible.sort_by(|&a, &b| (prs[a].draft, !prs[a].required, &prs[a].created).cmp(&(prs[b].draft, !prs[b].required, &prs[b].created)));
+            self.pr_visible.sort_by(|&a, &b| {
+                let when = |pr: &PullRequest| xtstack_core::dates::millis(&pr.created).unwrap_or(i64::MAX);
+                when(&prs[a]).cmp(&when(&prs[b])).then_with(|| prs[a].created.cmp(&prs[b].created)).then_with(|| prs[a].id.cmp(&prs[b].id))
+            });
         }
-        self.resort_prs();
+        self.pr_selection(old, picked);
+    }
+
+    fn pr_selection(&mut self, old: Vec<String>, picked: Option<String>) {
         self.pr_table.reset_selection();
         if let Some(key) = picked {
             let now: Vec<String> = self.pr_visible.iter().map(|&i| self.pr_key(i)).collect();
@@ -189,41 +272,53 @@ impl App {
         }
     }
 
-    fn resort_prs(&mut self) {
-        let Some((column, down)) = self.pr_sort.clone() else { return };
-        let (tab, reviews) = (self.pr_visible.clone(), &self.prs);
-        let mut order = tab;
-        order.sort_by(|&a, &b| {
-            let (a, b) = (&reviews[a], &reviews[b]);
-            let order = match column.as_str() {
-                "org" => a.org.cmp(&b.org),
-                "repo" => a.repo.cmp(&b.repo),
-                "id" => a.id.cmp(&b.id),
-                "title" => a.title.cmp(&b.title),
-                "flags" => (a.required, a.conflicts, a.draft).cmp(&(b.required, b.conflicts, b.draft)),
-                "author" => a.author.cmp(&b.author),
-                "vote" => a.my_vote.map(vote_label).cmp(&b.my_vote.map(vote_label)),
-                "threads" => a.open_threads.cmp(&b.open_threads),
-                _ => b.created.cmp(&a.created),
-            };
-            if down { order.reverse() } else { order }
-        });
-        self.pr_visible = order;
-    }
-
-    pub fn sort_prs(&mut self, column: &str, down: bool) {
-        self.pr_sort = Some((column.to_owned(), down));
-        self.resort_prs();
-    }
-
     pub fn picked_pr(&self) -> Option<String> {
         self.pr_table.selected().next().map(str::to_owned)
+    }
+
+    fn step_pr_selection(&mut self, forward: bool, tx: &mut Tx) {
+        let Some(len) = (!self.pr_visible.is_empty()).then_some(self.pr_visible.len()) else { return };
+        let at = self.picked_pr().and_then(|key| self.pr_visible.iter().position(|&i| self.pr_key(i) == key));
+        let next = match (at, forward) {
+            (None, _) => 0,
+            (Some(at), true) => (at + 1).min(len - 1),
+            (Some(at), false) => at.saturating_sub(1),
+        };
+        let key = self.pr_key(self.pr_visible[next]);
+        self.pr_table.select(&key);
+        tx.scroll_into_view(key);
+    }
+
+    pub fn pr_list_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || tx.text_focused() {
+            return false;
+        }
+        match ev.key {
+            Key::Down => {
+                self.step_pr_selection(true, tx);
+                true
+            }
+            Key::Up => {
+                self.step_pr_selection(false, tx);
+                true
+            }
+            Key::Enter => {
+                let Some(key) = self.picked_pr().or_else(|| self.pr_visible.first().map(|&i| self.pr_key(i))) else { return false };
+                self.open_pr_key(&key);
+                self.focus_screen(tx);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.pr_search = TextEdit::new("");
-        self.pr_sort = None;
+        if tab == Tab::Mine {
+            self.pr_creator = None;
+            self.pr_creator_pick.close();
+        }
         self.pr_table = TableState::new();
         self.refilter_prs();
     }
@@ -307,7 +402,7 @@ impl App {
         self.waiting_read = parked.read;
         self.waiting_pushed = parked.pushed;
         self.open_pr = Some(pr.clone());
-        self.pulls = Pulls { new: self.pulls.new.take(), page: self.pulls.page, open: self.pulls.open, ..Pulls::default() };
+        self.pulls = Pulls { new: self.pulls.new.take(), page: PrPage::Overview, open: self.pulls.open, ..Pulls::default() };
         self.load_pr(pr);
         self.need_overview();
         self.saw_pr();
@@ -365,6 +460,15 @@ impl App {
         self.threads = std::mem::take(&mut detail.threads);
         self.threads.sort_by_key(|t| !is_open(t.status));
         self.detail = Some(detail);
+        if let Some(fresh) = self.detail.as_ref().map(|d| d.pr.clone()) {
+            for pr in self.open_pr.iter_mut().chain(self.prs.iter_mut().filter(|p| p.id == fresh.id && p.org == fresh.org && p.repo == fresh.repo)) {
+                pr.open_threads = fresh.open_threads;
+                pr.threads_loaded = fresh.threads_loaded;
+                if !fresh.updated.is_empty() {
+                    pr.updated.clone_from(&fresh.updated);
+                }
+            }
+        }
         self.place_drafts();
         self.annotate();
         self.filter_files();
@@ -458,8 +562,11 @@ impl App {
 
     pub fn start_compose(&mut self, target: Target, tx: &mut Tx) {
         self.keep_compose();
-        if target == Target::Pr {
-            self.show_pane(Pane::Threads);
+        if self.pulls.page != PrPage::Overview {
+            self.pulls.page = PrPage::Overview;
+            if self.pulls.overview.is_none() {
+                self.need_overview();
+            }
         }
         self.compose = Some(Compose { target, body: TextEdit::new(""), editing: None });
         self.annotate();
@@ -815,17 +922,17 @@ impl App {
 
     pub fn show_thread(&mut self, id: u32, tx: &mut Tx) {
         self.thread_at = Some(id);
-        let Some(thread) = self.threads.iter().find(|t| t.id == id) else { return };
-        let file = thread.path.as_deref().and_then(|p| self.file_of(p));
-        if let (Some(line), Some(file)) = (thread.line, file) {
-            let side = if thread.side == xtstack_core::model::Side::Old { Side::Old } else { Side::New };
-            self.open_thread = None;
-            self.diff.set_collapsed(file, false);
-            self.diff.scroll_to_line(file, LineRef::new(side, line), tx);
-        } else {
-            self.show_pane(Pane::Threads);
-            self.open_thread = if self.open_thread == Some(id) { None } else { Some(id) };
+        if !self.threads.iter().any(|t| t.id == id) {
+            return;
         }
+        if self.pulls.page != PrPage::Overview {
+            self.pulls.page = PrPage::Overview;
+        }
+        if self.pulls.overview.is_none() {
+            self.need_overview();
+        }
+        self.open_thread = Some(id);
+        tx.scroll_into_view(format!("thread-{id}"));
     }
 
     pub fn next_thread(&mut self, tx: &mut Tx) {
@@ -835,7 +942,6 @@ impl App {
             return;
         }
         let at = self.thread_at.and_then(|id| open.iter().position(|t| *t == id)).map_or(0, |at| (at + 1) % open.len());
-        self.open_thread = None;
         self.show_thread(open[at], tx);
     }
 
@@ -885,7 +991,6 @@ impl App {
                     self.read_on(file, tx);
                 }
             }
-            "t" if ev.mods.shift || text == "T" => self.toggle_pane(Pane::Threads, tx),
             "f" => self.toggle_pane(Pane::Files, tx),
             "t" => self.next_thread(tx),
             "n" => self.step_pr(true, tx),

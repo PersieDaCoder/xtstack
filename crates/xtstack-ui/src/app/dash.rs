@@ -159,6 +159,10 @@ impl App {
         self.dash.since = self.dash.marks.visited.as_deref().and_then(xtstack_core::dates::millis).map(clock_at);
         self.widths.load(&stored.settings.widths);
         self.dash.settings = stored.settings;
+        self.theme = self.dash.settings.dark;
+        if let Some(dark) = self.theme {
+            self.was_dark = dark;
+        }
         if let Some(cached) = stored.snapshot
             && self.items.is_empty()
         {
@@ -355,8 +359,7 @@ impl App {
                     Reason::Comments { thread, .. } | Reason::AuthorAnswered { thread } => *thread,
                     _ => None,
                 };
-                let page = if matches!(row.reason, Reason::CheckFailed { .. } | Reason::Conflict | Reason::Ready) { PrPage::Overview } else { PrPage::Files };
-                self.open_watched(key, thread, page, tx);
+                self.open_watched(key, thread, PrPage::Overview, tx);
             }
             Subject::Item(item) => {
                 self.open_reference(item, tx);
@@ -410,7 +413,7 @@ impl App {
 
     pub fn open_event(&mut self, key: &PrKey, thread: Option<u32>, tx: &mut Tx) {
         if !self.has_dialog() {
-            self.open_watched(key, thread, PrPage::Files, tx);
+            self.open_watched(key, thread, PrPage::Overview, tx);
         }
     }
 

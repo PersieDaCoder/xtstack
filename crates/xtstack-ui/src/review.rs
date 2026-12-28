@@ -1,6 +1,6 @@
 use xtstack_core::model::{Thread, ThreadStatus, Vote};
-use rune::{El, ScrollSpec, Tx, col, row};
-use rune_kit::diff::{Annotation, DiffMode, DiffView};
+use rune::{El, Tx, col, row};
+use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Dialog, FileNode, Kit, Menu, MenuItem, SegmentedControl, TextArea, Tree, TreeItem, TreeStyle};
 
@@ -8,7 +8,7 @@ use crate::app::{App, COMPOSE_KEY, Compose, DraftComment, FileMark, Pane, Submit
 use crate::panes;
 use crate::pull;
 use crate::send::{mark, snag, who};
-use crate::parts::{Look, Picker, chevron, chip, dot, field, icon_pill, label, never_enter, note, person_avatar, picker, pill, rule, send_key, words};
+use crate::parts::{Look, Picker, avatar_at, chevron, chip, dot, field, icon_pill, label, never_enter, note, person_avatar, picker, pill, rule, send_key, words};
 use crate::theme::{self, BODY, BODY_SMALL, CODE, DATA, ITEM_TITLE, diff_look, tone};
 use crate::work::empty;
 
@@ -65,8 +65,8 @@ fn draft_card(k: &Kit, draft: &DraftComment) -> El {
                 .child(chip(k, "Draft"))
                 .child(words(if draft.lost { "The line changed: check the text" } else { "Not sent" }, BODY_SMALL, if draft.lost { t.danger } else { t.second }).key("draft-place"))
                 .child(row().grow(1.0))
-                .child(pill(k, "Edit", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.edit_draft(id, tx)).build(k).key("edit-draft"))
-                .child(pill(k, "Remove", Look::Outline).on_press(move |s: &mut App| s.drop_draft(id)).build(k).key("remove-draft")),
+                .child(pill(k, "Edit", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.edit_draft(id, tx)).build(k).key(format!("edit-draft-{id}")))
+                .child(pill(k, "Remove", Look::Outline).on_press(move |s: &mut App| s.drop_draft(id)).build(k).key(format!("remove-draft-{id}"))),
         )
         .child(words(draft.body.clone(), BODY, t.ink).wrap().selectable(true))
 }
@@ -84,13 +84,13 @@ fn status_row(s: &App, k: &Kit, thread: &Thread) -> El {
     let mut out = row().w_full().gap(6.0).items_center().flex_wrap().child(name);
     if s.status_for == Some(id) {
         for status in STATUSES.into_iter().filter(|st| *st != thread.status) {
-            out = out.child(pill(k, thread_name(status), Look::Outline).on_press(move |s: &mut App| s.plan_thread(id, status)).build(k).key(format!("thread-{}", thread_name(status).to_lowercase().replace([' ', '\''], "-"))));
+            out = out.child(pill(k, thread_name(status), Look::Outline).on_press(move |s: &mut App| s.plan_thread(id, status)).build(k).key(format!("thread-{id}-{}", thread_name(status).to_lowercase().replace([' ', '\''], "-"))));
         }
         return out;
     }
     let quick = if live { ThreadStatus::Fixed } else { ThreadStatus::Active };
-    out.child(pill(k, if live { "Resolve" } else { "Reactivate" }, Look::Outline).on_press(move |s: &mut App| s.plan_thread(id, quick)).build(k).key("thread-quick"))
-        .child(pill(k, "Status", Look::Outline).help("Choose another status").on_press(move |s: &mut App| s.status_for = Some(id)).build(k).key("thread-status"))
+    out.child(pill(k, if live { "Resolve" } else { "Reactivate" }, Look::Outline).on_press(move |s: &mut App| s.plan_thread(id, quick)).build(k).key(format!("thread-quick-{id}")))
+        .child(pill(k, "Status", Look::Outline).help("Choose another status").on_press(move |s: &mut App| s.status_for = Some(id)).build(k).key(format!("thread-status-{id}")))
 }
 
 fn thread_card(s: &App, k: &Kit, thread: &Thread) -> El {
@@ -111,20 +111,8 @@ fn thread_card(s: &App, k: &Kit, thread: &Thread) -> El {
     }
     match &s.compose {
         Some(compose) if compose.target == Target::Reply(id) => card.child(composer(k, compose)),
-        _ => card.child(row().child(pill(k, "Reply", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.start_compose(Target::Reply(id), tx)).build(k).key("reply"))),
+        _ => card.child(row().child(pill(k, "Reply", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.start_compose(Target::Reply(id), tx)).build(k).key(format!("reply-{id}")))),
     }
-}
-
-fn inline(s: &App, k: &Kit, mark: &Annotation) -> El {
-    let t = tone(k.dark);
-    let number = mark.id.get(1..).and_then(|n| n.parse::<u32>().ok());
-    let body = match (&mark.id[..1], number) {
-        ("t", Some(id)) => s.threads.iter().find(|t| t.id == id).map(|t| thread_card(s, k, t)),
-        ("d", Some(id)) => s.drafts.iter().find(|d| d.id == id).map(|d| draft_card(k, d)),
-        _ => s.compose.as_ref().map(|c| composer(k, c)),
-    };
-    let card = col().w_full().padding(12.0).fill(t.panel).border(1.0, t.outline).children(body);
-    col().w_full().px(12.0).py(8.0).fill(t.canvas).child(card.key(format!("inline-{}", mark.id)))
 }
 
 fn tree(s: &App, k: &Kit, width: f32) -> El {
@@ -185,105 +173,99 @@ fn tree(s: &App, k: &Kit, width: f32) -> El {
         .child(tree)
 }
 
-fn thread_line(s: &App, k: &Kit, thread: &Thread) -> El {
-    let t = tone(k.dark);
-    let live = is_open(thread.status);
-    let place = match (&thread.path, thread.line) {
+fn thread_place(thread: &Thread) -> String {
+    match (&thread.path, thread.line) {
         (Some(path), Some(line)) => format!("{}:{line}", file_name(path)),
         (Some(path), None) => file_name(path).to_owned(),
         _ => "Whole pull request".into(),
-    };
-    let mut card = col()
-        .key(format!("thread-{}", thread.id))
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(4.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .child(row().w_full().gap(6.0).items_center().child(dot(if live { t.active_dot } else { t.second })).child(words(thread_name(thread.status), BODY, if live { t.active } else { t.second })).child(row().grow(1.0)).child(words(place.clone(), DATA, t.second).truncate()));
-    if let Some(first) = thread.comments.first() {
-        card = card.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(person_avatar(s, k, &first.author, BODY, t.ink, 22.0))
-                .child(words(format!(": {}", s.name_mentions(&first.body)), BODY, t.ink).w(0.0).grow(1.0).min_w(0.0).wrap()),
-        );
     }
-    if thread.comments.len() > 1 {
-        let more = thread.comments.len() - 1;
-        card = card.child(words(format!("{more} {}", if more == 1 { "reply" } else { "replies" }), BODY_SMALL, t.second));
-    }
-    let id = thread.id;
-    let button = card.focusable(true).role("button").hover_fill(t.ink.alpha(0.06)).on_press(move |s: &mut App, tx: &mut Tx| s.show_thread(id, tx));
-    if s.open_thread != Some(id) {
-        return button;
-    }
-    col().w_full().child(button.expanded(true)).child(
-        col().key("open-thread").w_full().padding(12.0).fill(t.canvas).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(thread_card(s, k, thread)),
-    )
 }
 
-fn threads(s: &App, k: &Kit) -> El {
+fn draft_place(draft: &DraftComment) -> String {
+    match &draft.target {
+        Target::Pr => "Whole pull request".into(),
+        Target::Reply(id) => format!("Reply to thread {id}"),
+        Target::Lines(_) if draft.path.is_empty() => "Line comment".into(),
+        Target::Lines(_) => draft.line.map_or_else(|| file_name(&draft.path).to_owned(), |line| format!("{}:{line}", file_name(&draft.path))),
+    }
+}
+
+fn compose_place(s: &App, compose: &Compose) -> String {
+    match &compose.target {
+        Target::Pr => "Whole pull request".into(),
+        Target::Reply(id) => format!("Reply to thread {id}"),
+        Target::Lines(range) => {
+            let path = s.detail.as_ref().and_then(|d| d.files.get(range.file)).map(|f| file_name(&f.path).to_owned()).unwrap_or_else(|| "Line".into());
+            format!("{path}:{}", range.end.line)
+        }
+    }
+}
+
+fn thread_block(s: &App, k: &Kit, thread: &Thread) -> El {
     let t = tone(k.dark);
-    let mut list = col().key("thread-list").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).role("region").label("Threads and drafts");
-    for (i, error) in s.detail.iter().flat_map(|d| &d.errors).enumerate() {
-        list = list.child(col().key(format!("pr-error-{i}")).w_full().px(12.0).py(8.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(words(error.clone(), BODY, t.danger).wrap()));
+    col()
+        .key(format!("thread-{}", thread.id))
+        .w_full()
+        .gap(6.0)
+        .py(10.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(words(thread_place(thread), DATA, t.second).truncate())
+        .child(thread_card(s, k, thread))
+}
+
+pub(crate) fn comments(s: &App, k: &Kit, _layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let open = s.threads.iter().filter(|t| is_open(t.status)).count();
+    let mut out = col().key("pr-comments").w_full().gap(8.0).child(
+        row()
+            .key("pr-comments-head")
+            .w_full()
+            .min_h(28.0)
+            .gap(8.0)
+            .items_center()
+            .child(label("Comments", t.second))
+            .child(words(format!("{} threads, {} open", s.threads.len(), open), DATA, t.second).key("pr-comments-count"))
+            .child(row().grow(1.0))
+            .children(
+                s.can_write().then(|| {
+                    pill(k, "Comment on pull request", Look::Outline)
+                        .on_press(|s: &mut App, tx: &mut Tx| s.start_compose(Target::Pr, tx))
+                        .build(k)
+                        .key("overview-comment")
+                }),
+            ),
+    );
+    if let Some(compose) = s.compose.as_ref().filter(|c| !matches!(c.target, Target::Reply(_))) {
+        out = out.child(
+            col()
+                .key("compose-pr")
+                .w_full()
+                .gap(6.0)
+                .py(8.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+                .child(words(compose_place(s, compose), DATA, t.second))
+                .child(composer(k, compose)),
+        );
     }
-    if let Some(compose) = s.compose.as_ref().filter(|c| c.target == Target::Pr) {
-        list = list.child(col().key("compose-pr").w_full().padding(12.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(composer(k, compose)));
-    }
-    for draft in &s.drafts {
-        let place = draft.line.map_or_else(|| "Whole pull request".to_owned(), |line| format!("{}:{line}", file_name(&draft.path)));
-        list = list.child(
+    for draft in s.drafts.iter().filter(|d| !matches!(d.target, Target::Reply(_))) {
+        out = out.child(
             col()
                 .key(format!("draft-{}", draft.id))
                 .w_full()
-                .px(12.0)
-                .py(8.0)
                 .gap(4.0)
+                .py(8.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-                .child(row().w_full().gap(6.0).items_center().child(chip(k, "Draft")).child(row().grow(1.0)).child(words(place, DATA, t.second).truncate()))
-                .child(words(draft.body.clone(), BODY, t.ink).wrap()),
+                .child(words(draft_place(draft), DATA, t.second))
+                .child(draft_card(k, draft)),
         );
     }
-    list = list.children(s.threads.iter().map(|thread| thread_line(s, k, thread)));
-    if s.threads.is_empty() && s.drafts.is_empty() {
-        list = list.child(col().padding(12.0).child(note(k, "No comments yet.")));
+    for thread in &s.threads {
+        out = out.child(thread_block(s, k, thread));
     }
-    let open = s.threads.iter().filter(|t| is_open(t.status)).count();
-    let comment = row()
-        .key("comment-pr")
-        .h(24.0)
-        .px(6.0)
-        .items_center()
-        .radius(2.0)
-        .border(1.0, t.outline)
-        .hover_fill(t.ink.alpha(0.08))
-        .role("button")
-        .label("Comment")
-        .help("Comment on the whole pull request")
-        .focusable(true)
-        .on_press(|s: &mut App, tx: &mut Tx| s.start_compose(Target::Pr, tx))
-        .child(words("Comment", BODY_SMALL, t.ink));
-    col()
-        .key("thread-pane")
-        .h_full()
-        .fill(t.panel)
-        .child(
-            row()
-                .w_full()
-                .h(32.0)
-                .px(8.0)
-                .items_center()
-                .gap(6.0)
-                .child(col().w(0.0).grow(1.0).min_w(0.0).child(label("Threads", t.second).truncate()))
-                .child(words(format!("{open} open"), DATA, t.second))
-                .children(s.can_write().then_some(comment))
-                .child(panes::hide(k, Pane::Threads)),
-        )
-        .child(list)
+    if s.threads.is_empty() && s.drafts.is_empty() && s.compose.is_none() {
+        out = out.child(note(k, "No comments yet."));
+    }
+    out
 }
 
 pub fn syntax(dark: bool) -> SyntaxTheme {
@@ -309,9 +291,8 @@ pub fn syntax(dark: bool) -> SyntaxTheme {
 }
 
 fn diff(s: &App, k: &Kit) -> El {
-    let (marks, heads) = (k.clone(), k.clone());
+    let heads = k.clone();
     let view = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
-        .annotation(move |s: &App, mark| inline(s, &marks, mark))
         .on_comment(|s: &mut App, range, tx| s.start_compose(Target::Lines(range), tx))
         .on_visible_file(|s: &mut App, index| {
             if let Some(path) = s.diff.files().get(index).map(|f| f.path().to_owned()) {
@@ -398,13 +379,19 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let Some(pr) = &s.open_pr else {
         return page.child(empty(k, "No pull request open", "Open one from the inbox."));
     };
-    let overview = s.pulls.page == PrPage::Overview;
-    let pages = SegmentedControl::new(&["Overview", "Files"], Some(usize::from(!overview)))
+    let files = s.pulls.page == PrPage::Files;
+    let current = match s.pulls.page {
+        PrPage::Overview => 0,
+        PrPage::Files => 1,
+        PrPage::Activity => 2,
+    };
+    let pages = SegmentedControl::new(&["Overview", "Files", "Activity"], Some(current))
         .key("pr-page")
         .segment_key(0, "page-overview")
         .segment_key(1, "page-files")
-        .width(Some(if window < 1280.0 { 172.0 } else { 232.0 }))
-        .on_pick(|s: &mut App, i, _: &mut Tx| s.show_page(if i == 0 { PrPage::Overview } else { PrPage::Files }))
+        .segment_key(2, "page-activity")
+        .width(Some(if window < 1280.0 { 224.0 } else { 324.0 }))
+        .on_pick(|s: &mut App, i, _: &mut Tx| s.show_page(match i { 0 => PrPage::Overview, 1 => PrPage::Files, _ => PrPage::Activity }))
         .build(k);
     let split = s.diff.mode() == DiffMode::Split;
     let modes = SegmentedControl::new(&["Unified", "Split"], Some(usize::from(split)))
@@ -415,22 +402,33 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .on_pick(|s: &mut App, i, _: &mut Tx| s.set_split(i == 1))
         .build(k);
     let narrow = window < 1360.0;
-    let title = col()
+    let conflicts = pr.conflicts || s.pulls.overview.as_ref().is_some_and(|o| o.merge == "conflicts");
+    let creator = s.pulls.overview.as_ref().map(|o| o.creator.name.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| pr.author.clone());
+    let meta = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .child(avatar_at(s, k, &creator, 18.0))
+        .child(words(format!("{creator} \u{00B7} {} / {} {}", pr.org, pr.repo, pr.id), DATA, t.second).truncate().key("pr-meta"));
+    let mut title = col()
         .w(0.0)
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
         .child(words(pr.title.clone(), ITEM_TITLE, t.ink).key("pr-title").truncate())
-        .child(words(format!("{} / {} {}", pr.org, pr.repo, pr.id), DATA, t.second).truncate())
+        .child(meta)
         .child(words(format!("{} \u{2190} {}", pr.target_branch, pr.source_branch), DATA, t.second).key("pr-branches").wrap_anywhere());
+    if conflicts {
+        title = title.child(row().key("pr-conflicts").gap(6.0).items_center().child(dot(t.danger)).child(words("Merge conflicts", BODY, t.danger)));
+    }
     let back = (!s.from_home).then(|| {
         icon_pill(k, &crate::icons::BACK, "Inbox", "One step back (Esc)")
             .key("back")
             .on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx))
     });
-    let show_files = (!overview && s.widths.hides(Pane::Files, window)).then(|| panes::show(k, Pane::Files, format!("{} files", s.diff.files().len())));
-    let show_threads = (!overview && s.widths.hides(Pane::Threads, window)).then(|| panes::show(k, Pane::Threads, format!("{} open", s.threads.iter().filter(|t| is_open(t.status)).count())));
-    let mode_switch = (!overview).then_some(modes);
+    let show_files = (files && s.widths.hides(Pane::Files, window)).then(|| panes::show(k, Pane::Files, format!("{} files", s.diff.files().len())));
+    let mode_switch = files.then_some(modes);
     let vote = vote_menu(s, k, 300.0, layer);
     let head = if narrow {
         let main = row()
@@ -444,7 +442,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
             .child(title);
         let main = main.child(vote);
         let mut tools = row().w_full().min_h(28.0).flex_wrap().px(16.0).pt(4.0).pb(8.0).gap(8.0).items_center().child(pages);
-        tools = tools.children(show_files).children(show_threads).child(row().grow(1.0));
+        tools = tools.children(show_files).child(row().grow(1.0));
         tools = tools.children(mode_switch);
         col().key("review-head").w_full().child(main).child(tools)
     } else {
@@ -459,23 +457,26 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
             .children(back)
             .child(title)
             .child(pages);
-        line = line.children(show_files).children(show_threads);
+        line = line.children(show_files);
         line = line.children(mode_switch).child(vote);
         line
     };
-    let body = if overview {
-        pull::overview(s, k, layer)
-    } else if s.pr_loading {
-        empty(k, "Reading the changes", "Large pull requests take longer.")
-    } else if let Some(error) = &s.pr_error {
-        col().w_full().grow(1.0).items_center().justify_center().gap(8.0).child(words("The changes did not load", ITEM_TITLE, t.ink)).child(words(error.clone(), BODY, t.danger).wrap()).child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.retry_pr()).build(k).key("pr-retry"))
-    } else {
-        let span = window - s.rail_w();
-        let rest = span - 1.0 - panes::shown(s, Pane::Files, window, span);
-        let inner = panes::split(s, k, Pane::Threads, window, rest, diff(s, k), threads(s, k));
-        panes::split(s, k, Pane::Files, window, span, inner, tree(s, k, panes::shown(s, Pane::Files, window, span)))
+    let body = match s.pulls.page {
+        PrPage::Overview => pull::overview(s, k, layer),
+        PrPage::Activity => pull::activity(s, k, layer),
+        PrPage::Files if s.pr_loading => empty(k, "Reading the changes", "Large pull requests take longer."),
+        PrPage::Files if s.pr_error.is_some() => {
+            let error = s.pr_error.as_deref().unwrap_or_default();
+            col().w_full().grow(1.0).items_center().justify_center().gap(8.0).child(words("The changes did not load", ITEM_TITLE, t.ink)).child(words(error.to_owned(), BODY, t.danger).wrap()).child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.retry_pr()).build(k).key("pr-retry"))
+        }
+        PrPage::Files => {
+            let span = window - s.rail_w();
+            let notes = s.detail.iter().flat_map(|d| &d.errors).enumerate().map(|(i, error)| words(error.clone(), BODY, t.danger).key(format!("pr-error-{i}")).wrap());
+            let split = panes::split(s, k, Pane::Files, window, span, diff(s, k), tree(s, k, panes::shown(s, Pane::Files, window, span)));
+            col().key("files-view").w_full().grow(1.0).min_h(0.0).children(notes).child(split)
+        }
     };
-    let body = match compare_bar(s, k, layer).filter(|_| !overview) {
+    let body = match compare_bar(s, k, layer).filter(|_| files) {
         Some(bar) => col().w_full().grow(1.0).min_h(0.0).child(bar).child(rule(k)).child(body),
         None => body,
     };
@@ -493,7 +494,8 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(summary, BODY, t.ink).key("draft-summary").truncate()));
     if !s.since.is_empty() {
         let count = s.since.len();
-        foot = foot.child(chip(k, format!("Changed since your review: {count} {}", if count == 1 { "file" } else { "files" })).key("since"));
+        let full = format!("Changed since your review: {count} {}", if count == 1 { "file" } else { "files" });
+        foot = foot.child(chip(k, if narrow { format!("{count} changed") } else { full.clone() }).key("since").help(full));
     }
     foot = foot.child(crate::account_button_limit(s, k, if narrow { 150.0 } else { 300.0 }));
     let next = s.near_pr(true).filter(|_| s.submitted.is_some() && s.submitted == s.open_key());

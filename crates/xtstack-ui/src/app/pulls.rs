@@ -7,8 +7,9 @@ use super::*;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrPage {
     #[default]
-    Files,
     Overview,
+    Files,
+    Activity,
 }
 
 pub struct Merge {
@@ -97,7 +98,7 @@ impl App {
     pub fn show_page(&mut self, page: PrPage) {
         self.pulls.page = page;
         self.open_menu = None;
-        if page == PrPage::Overview && self.pulls.overview.is_none() {
+        if matches!(page, PrPage::Overview | PrPage::Activity) && self.pulls.overview.is_none() {
             self.need_overview();
         }
     }
@@ -135,12 +136,23 @@ impl App {
             }
             self.threads.sort_by_key(|t| !is_open(t.status));
             self.annotate();
+        } else {
+            self.threads = overview.threads.iter().map(plain_thread).collect();
+            self.threads.sort_by_key(|t| !is_open(t.status));
         }
         let open = overview.threads.iter().filter(|t| t.is_open()).count() as u32;
         for pr in self.open_pr.iter_mut().chain(self.prs.iter_mut().filter(|p| (&p.org, &p.repo, p.id) == (&overview.pr.org, &overview.pr.repo, overview.pr.id))) {
             pr.open_threads = open;
+            if overview.pr.threads_loaded {
+                pr.threads_loaded = true;
+            }
+            pr.status = overview.status;
             pr.title.clone_from(&overview.pr.title);
             pr.draft = overview.pr.draft;
+            pr.auto_complete = overview.auto_complete.is_some();
+            if !overview.pr.updated.is_empty() {
+                pr.updated.clone_from(&overview.pr.updated);
+            }
         }
         self.pulls.overview = Some(overview);
         self.need_prose_pictures();
@@ -340,20 +352,34 @@ impl App {
         let (title, button, how) = if merge.auto { ("SET AUTO-COMPLETE", "Set auto-complete", Finish::AutoComplete { seen, options }) } else { ("COMPLETE PULL REQUEST", "Complete", Finish::Complete { seen, options }) };
         let branch = format!("{} into {}", overview.pr.source_branch, overview.pr.target_branch);
         let waiting: Vec<String> = overview.blockers().map(|c| format!("{} ({})", c.name, check_name(c.state).to_lowercase())).collect();
+        let conflicts = overview.merge == "conflicts";
+        let message_shown = if message.is_empty() { "Azure DevOps default" } else { message.as_str() };
         let mut plan = Plan::new(title, self.pr_line(), button.into(), Write::Finish { pr, how })
             .row("Merge", "", &branch)
             .row("Merge type", "", strategy_name(merge.strategy))
             .row("Delete source branch", "", yes(merge.delete_source))
             .row("Complete linked work items", "", yes(merge.close_items))
+            .row("Merge message", "", message_shown)
             .then(Then::Pr(key));
-        if !message.is_empty() {
-            plan = plan.text("Merge message", &message);
+        let mut warn = Vec::new();
+        if conflicts {
+            warn.push("Merge conflicts: this pull request cannot merge until they are resolved.".to_owned());
         }
-        plan = match (merge.auto, waiting.is_empty()) {
-            (true, false) => plan.warn(format!("Azure DevOps merges when these pass: {}.", waiting.join(", "))),
-            (true, true) => plan.warn("All policies pass now, so Azure DevOps can merge at once."),
-            (false, _) => plan.danger(),
-        };
+        if merge.auto {
+            if waiting.is_empty() {
+                if !conflicts {
+                    warn.push("All policies pass now, so Azure DevOps can merge at once.".into());
+                }
+            } else {
+                warn.push(format!("Azure DevOps merges when these pass: {}.", waiting.join(", ")));
+            }
+        }
+        if !warn.is_empty() {
+            plan = plan.warn(warn.join(" "));
+        }
+        if conflicts || !merge.auto {
+            plan = plan.danger();
+        }
         self.open_plan(plan);
     }
 
@@ -380,6 +406,11 @@ impl App {
             overview.status = state.status;
             overview.pr.draft = state.draft;
             overview.auto_complete.clone_from(&state.auto_complete);
+        }
+        for pr in self.open_pr.iter_mut().chain(self.prs.iter_mut().filter(|p| same(p))) {
+            pr.status = state.status;
+            pr.draft = state.draft;
+            pr.auto_complete = state.auto_complete.is_some() && state.status == PrStatus::Active;
         }
         self.pulls.merge = None;
         self.pulls.words = None;
@@ -601,6 +632,7 @@ impl App {
     pub(super) fn pull_created(&mut self, state: &PrState, title: String, source: String, target: String) {
         self.pulls.new = None;
         let me = self.keyring.book.holders.iter().find(|h| h.account.eq_ignore_ascii_case(&state.place.account)).map_or_else(|| state.place.account.clone(), |h| h.display_name.clone());
+        let created = xtstack_core::dates::utc(SystemTime::now());
         self.prs.push(PullRequest {
             org: state.place.org.clone(),
             project: state.place.project.clone(),
@@ -611,12 +643,16 @@ impl App {
             author: me,
             source_branch: source,
             target_branch: target,
-            created: xtstack_core::dates::utc(SystemTime::now()),
+            created: created.clone(),
+            updated: created,
+            status: xtstack_core::model::PrStatus::Active,
             draft: state.draft,
+            auto_complete: state.auto_complete.is_some(),
             my_vote: None,
             required: false,
             conflicts: state.merge == "conflicts",
             open_threads: 0,
+            threads_loaded: true,
         });
         self.refilter_prs();
         let key = self.pr_key(self.prs.len() - 1);

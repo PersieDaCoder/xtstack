@@ -11,7 +11,7 @@ const CELL_W: f32 = 132.0;
 const CONFIRM_W: f32 = 90.0;
 const REMOVE_W: f32 = 84.0;
 const PLACE_GAP: f32 = 8.0;
-const PROJECT_SHARE: f32 = 0.9;
+const PROJECT_SHARE: f32 = 0.45;
 
 pub fn view(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let page = col().key("accounts").w_full().grow(1.0).min_h(0.0);

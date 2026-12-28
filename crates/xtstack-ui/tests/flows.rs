@@ -197,6 +197,7 @@ fn a_comment_goes_into_the_local_draft_by_keyboard() {
     page.press(Key::Enter, Mods::default());
     assert_eq!(page.rt.state.screen, Screen::Review);
     assert!(page.disabled("submit-review"));
+    page.click("page-files");
     let mut tries = 0;
     while page.rt.state.compose.is_none() && tries < 60 {
         page.press(Key::Tab, Mods::default());
@@ -214,7 +215,8 @@ fn a_comment_goes_into_the_local_draft_by_keyboard() {
     assert_eq!(drafts[0].body, "Check this");
     assert!(drafts[0].line.is_some() && !drafts[0].path.is_empty());
     assert!(page.under("draft-summary").starts_with("1 draft comment"));
-    assert!(page.under("thread-pane").contains("Check this"));
+    assert_eq!(page.rt.state.pulls.page, xtstack_ui::app::PrPage::Overview);
+    assert!(page.under("pr-comments").contains("Check this"));
 }
 
 #[test]
@@ -225,7 +227,8 @@ fn submit_names_the_account_and_sends_nothing() {
     assert_eq!(page.rt.state.vote, Vote::Waiting);
     page.cmd(Key::Enter);
     let text = page.under("submit-dialog");
-    assert!(text.contains("Writing as robin.demo@example.com to north-demo"), "{text}");
+    let org = page.rt.state.open_pr.as_ref().unwrap().org.clone();
+    assert!(text.contains(&format!("Writing as robin.demo@example.com to {org}")), "{text}");
     assert!(text.contains("No vote to Waiting for author") && text.contains("DEMO: is this limit right?"), "{text}");
     assert_eq!(page.rt.state.drafts.len(), 2);
     page.click("submit-confirm");
@@ -246,15 +249,16 @@ fn a_new_push_stops_the_submit_and_keeps_the_draft() {
 }
 
 #[test]
-fn threads_show_under_their_lines_and_a_reply_joins_the_draft() {
+fn comments_show_in_the_overview_and_a_reply_joins_the_draft() {
     let mut page = Page::scene("review", true);
-    page.click("thread-1");
-    assert!(page.under("inline-t1").contains("I will move it"));
-    page.click("reply");
+    assert!(!page.has("thread-pane"));
+    page.click("page-overview");
+    assert!(page.has("thread-1") && page.under("thread-1").contains("I will move it"));
+    page.click("reply-1");
     page.typed("Thanks");
     page.click("compose-add");
     assert_eq!(page.rt.state.drafts.len(), 1);
-    assert!(page.under("inline-t1").contains("Thanks"));
+    assert!(page.under("thread-1").contains("Thanks"));
 }
 
 #[test]
@@ -275,7 +279,7 @@ fn several_errors_keep_the_row_count_in_view_and_open_as_a_list() {
 #[test]
 fn a_partly_loaded_pull_request_says_so() {
     let page = Page::scene("review-partial", true);
-    assert!(page.under("thread-pane").contains("2 binary files are not shown"));
+    assert!(page.under("files-view").contains("2 binary files are not shown"));
     assert!(!page.disabled("mark-read"));
 }
 
@@ -293,13 +297,15 @@ fn a_file_can_be_marked_read_and_the_tree_opens_files() {
 #[test]
 fn inbox_tabs_hold_different_pull_requests() {
     let mut page = Page::scene("inbox", true);
-    let first = page.rt.state.pr_visible.clone();
-    assert!(page.rt.state.prs[first[0]].required);
-    page.click("tab-mine");
-    let state = &page.rt.state;
-    assert!(!state.pr_visible.is_empty() && state.pr_visible.iter().all(|&i| state.prs[i].author == "Robin Demo"));
-    page.click("tab-follow");
-    assert!(page.rt.state.pr_visible.iter().all(|i| !first.contains(i)));
+    let mine = page.rt.state.pr_visible.clone();
+    assert!(!mine.is_empty() && mine.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Active && page.rt.state.holds_mine(&page.rt.state.prs[i])));
+    page.click("tab-active");
+    let active = page.rt.state.pr_visible.clone();
+    assert!(active.len() > mine.len() && active.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Active));
+    page.click("tab-completed");
+    assert!(!page.rt.state.pr_visible.is_empty());
+    assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Completed));
+    assert!(page.rt.state.pr_visible.iter().all(|i| !active.contains(i)));
 }
 
 #[test]
@@ -317,8 +323,11 @@ fn keys_switch_screens_and_find() {
 #[test]
 fn the_list_and_dialogs_work_from_the_keyboard() {
     let mut page = Page::demo();
-    let first = page.rt.state.item_key(0);
-    page.click(&first);
+    page.rt.update(|s, tx| {
+        s.select_item(0);
+        s.focus_screen(tx);
+    });
+    page.settle();
     page.press(Key::Down, Mods::default());
     assert_eq!(page.rt.state.selected_index(), Some(1));
     page.click("delete-item");
@@ -424,8 +433,11 @@ fn a_project_without_a_match_offers_all_projects() {
 #[test]
 fn enter_opens_the_item_screen_and_escape_returns_to_the_same_row() {
     let mut page = Page::demo();
-    let first = page.rt.state.item_key(0);
-    page.click(&first);
+    page.rt.update(|s, tx| {
+        s.select_item(0);
+        s.focus_screen(tx);
+    });
+    page.settle();
     for _ in 0..60 {
         page.press(Key::Down, Mods::default());
     }
@@ -445,12 +457,10 @@ fn enter_opens_the_item_screen_and_escape_returns_to_the_same_row() {
 }
 
 #[test]
-fn a_double_click_and_the_open_button_open_the_item_screen() {
+fn a_single_click_and_the_open_button_open_the_item_screen() {
     let mut page = Page::demo();
     let key = page.rt.state.item_key(3);
-    page.rt.click(&key);
-    page.rt.click(&key);
-    page.settle();
+    page.click(&key);
     assert_eq!((page.rt.state.screen, page.rt.state.selected_index()), (Screen::Item, Some(3)));
     page.click("item-back");
     assert_eq!(page.rt.state.screen, Screen::Work);

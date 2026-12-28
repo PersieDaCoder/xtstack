@@ -134,11 +134,21 @@ fn trees_tags_and_people() {
 #[test]
 fn files_come_only_from_the_organization_in_azure_devops() {
     const ID: &str = "0f0f0f0f-0000-1111-2222-333333333333";
-    let fake = signed().on(Method::Get, "/contoso/_apis/wit/attachments/", bytes(b"png"));
+    const REPO: &str = "11111111-2222-3333-4444-555555555555";
+    let fake = signed()
+        .on(Method::Get, "/contoso/_apis/wit/attachments/", bytes(b"png"))
+        .on(Method::Get, "/contoso/_apis/git/repositories/", bytes(b"shot"));
     let good = format!("https://dev.azure.com/contoso/guid/_apis/wit/attachments/{ID}?fileName=a.png");
     let read = |url: &str| load_file_with(&fake, found(), &place(), url, 100);
     assert_eq!(read(&good).unwrap(), b"png");
     assert_eq!(read(&format!("https://contoso.visualstudio.com/guid/_apis/wit/attachments/{ID}")).unwrap(), b"png");
+    let shot = format!("https://dev.azure.com/contoso/guid/_apis/git/repositories/{REPO}/pullRequests/7/attachments/shot.png");
+    assert_eq!(read(&shot).unwrap(), b"shot");
+    assert!(
+        fake.urls().iter().any(|u| u == &format!("https://dev.azure.com/contoso/_apis/git/repositories/{REPO}/pullRequests/7/attachments/shot.png?api-version=7.1")),
+        "git attachment URL: {:?}",
+        fake.urls()
+    );
     let count = fake.urls().len();
     for bad in [
         format!("https://dev.azure.com/other/_apis/wit/attachments/{ID}"),
@@ -273,6 +283,10 @@ fn drafts_settings_and_the_cache_live_in_the_given_folder() {
     assert_eq!(shelf.drafts().unwrap(), [draft("two")]);
     shelf.drop_draft(&draft("two").key()).unwrap();
     assert!(shelf.drafts().unwrap().is_empty());
+    let fresh = Settings::default();
+    assert!(fresh.sidebar_open && fresh.dark.is_none() && fresh.scale.is_none());
+    let old: Settings = serde_json::from_str("{}").unwrap();
+    assert!(old.sidebar_open && old.dark.is_none(), "older settings open the sidebar and keep following the system theme");
     let settings = Settings { emails: vec![("a@x.com".into(), "dev@mail.com".into())], ..Settings::default() };
     shelf.save_settings(&settings).unwrap();
     assert_eq!(shelf.settings().unwrap(), settings);

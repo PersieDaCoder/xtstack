@@ -203,7 +203,13 @@ impl App {
                 self.need_avatars();
             }
             Ok(Reply::Queries(_)) => {}
-            Err(error) => self.board.error = Some(error),
+            Err(error) => {
+                self.board.error = Some(error);
+                self.board.totals = Totals::default();
+                self.board.rows.clear();
+                self.board.cards.clear();
+                self.board.over = None;
+            }
         }
     }
 

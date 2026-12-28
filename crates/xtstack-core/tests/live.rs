@@ -30,6 +30,7 @@ fn pr(id: u32, creator: &str, reviewers: Value) -> Value {
         "createdBy": {"id": creator, "displayName": "Someone"},
         "sourceRefName": "refs/heads/feature/x", "targetRefName": "refs/heads/develop",
         "creationDate": format!("2026-02-0{}T00:00:00Z", id % 9 + 1), "isDraft": false,
+        "autoCompleteSetBy": {"id": "someone"},
         "mergeStatus": "conflicts", "reviewers": reviewers,
         "repository": {"id": "repo-guid", "name": "Web App", "project": {"name": "Alpha"}}
     })
@@ -37,7 +38,7 @@ fn pr(id: u32, creator: &str, reviewers: Value) -> Value {
 
 fn threads() -> Value {
     json!({"value": [
-        {"id": 1, "status": "active",
+        {"id": 1, "status": "active", "lastUpdatedDate": "2026-02-09T12:00:00Z",
          "threadContext": {"filePath": "/src/a.ts", "rightFileStart": {"line": 3, "offset": 1}},
          "comments": [{"author": {"displayName": "R"}, "content": "why", "publishedDate": "2026-02-02", "commentType": "text"}]},
         {"id": 2, "status": "fixed",
@@ -92,6 +93,9 @@ fn snapshot_merges_accounts_dedupes_and_isolates_failures() {
     assert_eq!((review.my_vote, review.required, review.conflicts), (Some(Vote::Waiting), true, true));
     assert_eq!((review.source_branch.as_str(), review.target_branch.as_str()), ("feature/x", "develop"));
     assert_eq!((review.repo.as_str(), review.open_threads), ("Web App", 2));
+    assert_eq!(review.updated, "2026-02-09T12:00:00Z");
+    assert!(review.threads_loaded);
+    assert!(review.auto_complete);
     assert_eq!(snapshot.pull_requests[1].account, "work@example.com");
     assert_eq!(snapshot.pull_requests[1].my_vote, None);
 
@@ -121,11 +125,15 @@ fn target(account: &str) -> PullRequest {
         source_branch: "feature/x".into(),
         target_branch: "develop".into(),
         created: "2026-02-01".into(),
+        updated: "2026-02-01".into(),
+        status: xtstack_core::model::PrStatus::Active,
         draft: false,
+        auto_complete: false,
         my_vote: None,
         required: false,
         conflicts: false,
         open_threads: 0,
+        threads_loaded: false,
     }
 }
 
@@ -192,6 +200,8 @@ fn detail_reads_files_and_threads_with_the_pr_account_first() {
         ]
     );
     assert_eq!(detail.pr.open_threads, 2);
+    assert_eq!(detail.pr.updated, "2026-02-09T12:00:00Z");
+    assert!(detail.pr.threads_loaded);
     let seen = fake.seen.lock().unwrap();
     let first_read = seen.iter().find(|r| r.url.contains("/iterations?")).unwrap();
     assert!(first_read.url.contains("/repositories/Web%20App/"));
@@ -216,4 +226,13 @@ fn detail_fails_with_account_and_org_when_nothing_can_read() {
     let other = PullRequest { org: "unknown".into(), ..target("code@example.com") };
     let error = load_pr_detail_with(&fake, parse(CREDS).unwrap(), &other, Limits::default()).unwrap_err();
     assert!(error.contains("unknown"));
+}
+
+#[test]
+fn old_pull_requests_fall_back_to_their_creation_date_for_last_updated() {
+    let mut value = serde_json::to_value(target("code@example.com")).unwrap();
+    value.as_object_mut().unwrap().remove("updated");
+    let old: PullRequest = serde_json::from_value(value).unwrap();
+    assert_eq!(old.updated, "");
+    assert_eq!(old.last_updated(), old.created);
 }

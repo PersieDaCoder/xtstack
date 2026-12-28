@@ -261,7 +261,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         Screen::Item => item::view(s, k, window, &mut layer),
         Screen::Sprint => sprint::view(s, k, window, &mut layer),
         Screen::Query => query::view(s, k, window, &mut layer),
-        Screen::Inbox => inbox::view(s, k, window),
+        Screen::Inbox => inbox::view(s, k, window, &mut layer),
         Screen::Review => review::view(s, k, window, &mut layer),
         Screen::Accounts => accounts::view(s, k, &mut layer),
     };

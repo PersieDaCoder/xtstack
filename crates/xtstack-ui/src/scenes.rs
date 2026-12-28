@@ -315,6 +315,10 @@ pub const ALL: &[Scene] = &[
         s.refilter_prs();
     }),
     ("pr-overview", overview),
+    ("pr-activity", |s| {
+        overview(s);
+        s.show_page(PrPage::Activity);
+    }),
     ("pr-merge", |s| {
         overview(s);
         s.start_merge(true);
@@ -338,10 +342,10 @@ pub const ALL: &[Scene] = &[
     ("review-panes-hidden", |s| {
         open(s);
         s.widths.fold(Pane::Files, Some(true));
-        s.widths.fold(Pane::Threads, Some(true));
     }),
     ("review-thread", |s| {
         open(s);
+        s.show_page(PrPage::Overview);
         s.open_thread = s.threads.iter().find(|t| t.line.is_none()).map(|t| t.id);
     }),
     ("review-sent", |s| {
@@ -389,13 +393,46 @@ pub const ALL: &[Scene] = &[
         s.confirm_review();
     }),
     ("inbox", |s| s.go(Screen::Inbox)),
-    ("inbox-follow-up", |s| {
-        s.go(Screen::Inbox);
-        s.set_tab(Tab::FollowUp);
-    }),
     ("inbox-mine", |s| {
         s.go(Screen::Inbox);
         s.set_tab(Tab::Mine);
+    }),
+    ("inbox-active", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Active);
+    }),
+    ("inbox-completed", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Completed);
+    }),
+    ("inbox-repo", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Active);
+        if let Some(repo) = s.pr_repo_choices().first().cloned() {
+            s.set_pr_repo(Some(repo));
+        }
+    }),
+    ("inbox-creator", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Active);
+        if let Some(creator) = s.pr_creator_choices().first().cloned() {
+            s.set_pr_creator(Some(creator));
+        }
+    }),
+    ("inbox-filtered", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Active);
+        if let Some(repo) = s.pr_repo_choices().first().cloned() {
+            let creator = s.prs.iter().find(|pr| pr.repo == repo && s.in_tab(pr, Tab::Active)).map(|pr| pr.author.clone());
+            s.set_pr_repo(Some(repo));
+            if let Some(creator) = creator {
+                s.set_pr_creator(Some(creator));
+            }
+        }
+    }),
+    ("inbox-follow-up", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Active);
     }),
     ("review", open),
     ("review-split", |s| {
@@ -404,6 +441,7 @@ pub const ALL: &[Scene] = &[
     }),
     ("review-compose", |s| {
         open(s);
+        s.show_page(PrPage::Overview);
         s.compose = Some(Compose { target: line(0, 20), body: TextEdit::new("DEMO: is this limit right?"), editing: None });
         s.annotate();
     }),
@@ -742,6 +780,7 @@ fn open(s: &mut App) {
     if let Some(&index) = s.pr_visible.first() {
         let key = s.pr_key(index);
         s.open_pr_key(&key);
+        s.show_page(PrPage::Files);
     }
 }
 

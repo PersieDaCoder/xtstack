@@ -36,7 +36,7 @@ fn status_filter(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut menu = Menu::new("sprint-status-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
     if open {
         menu = menu.item(
-            MenuItem::new("All active columns")
+            MenuItem::new("All statuses")
                 .key("status-all")
                 .checked(selected == 0)
                 .on_select_tx(|s: &mut App, _: &mut Tx| {
@@ -194,8 +194,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
         .no_press_on_return()
         .cursor(rune::Cursor::Pointer)
         .drag_payload(CardKey(key.clone()))
-        .on_press(move |s: &mut App| s.select_item(index))
-        .on_double_press(move |s: &mut App, tx: &mut Tx| {
+        .on_press(move |s: &mut App, tx: &mut Tx| {
             s.open_item(index);
             s.focus_screen(tx);
         });
@@ -309,7 +308,6 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     if s.project.is_none() {
         return page.child(grid::choose_project(s, k, "A sprint belongs to one project."));
     }
-    let page = page.child(head(s, k, layer)).child(rule(k)).child(totals(s, k)).child(rule(k));
     if let Some(error) = &s.board.error {
         return page.child(
             empty(k, "The sprint did not load", "The reason is below.")
@@ -317,6 +315,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
                 .child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.reload_board()).build(k).key("sprint-retry")),
         );
     }
+    let page = page.child(head(s, k, layer)).child(rule(k)).child(totals(s, k)).child(rule(k));
     if s.board.loading && s.board.rows.is_empty() {
         return page.child(empty(k, "Reading the sprint", "The items show when Azure DevOps answers."));
     }

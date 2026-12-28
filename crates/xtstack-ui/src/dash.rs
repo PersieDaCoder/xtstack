@@ -72,12 +72,8 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool, detail: bool) -> El {
     if chosen {
         shell = shell.fill(t.chosen).a11y_selected(true);
     }
-    let (open, pick) = (id.clone(), id);
     shell
-        .on_press(move |s: &mut App, tx: &mut Tx| {
-            if tx.press_clicks() == 0 { s.open_row(&pick, tx) } else { s.choose_row(&pick) }
-        })
-        .on_double_press(move |s: &mut App, tx: &mut Tx| s.open_row(&open, tx))
+        .on_press(move |s: &mut App, tx: &mut Tx| s.open_row(&id, tx))
 }
 
 fn group(s: &App, k: &Kit, group: &HomeGroup, wide: bool) -> El {

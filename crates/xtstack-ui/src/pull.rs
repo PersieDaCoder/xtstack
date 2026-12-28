@@ -3,9 +3,9 @@ use xtstack_core::write::Finish;
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row};
 use rune_kit::{Dialog, Kit, TextArea, TextInput};
 
-use crate::app::{App, PrPage, Target, check_name, short_time, strategy_name, vote_label};
+use crate::app::{App, PrPage, check_name, short_time, strategy_name, vote_label};
 use crate::inbox::vote_mark;
-use crate::parts::{Look, Picker, avatar_at, chip, dot, fact, field, label, note, person_avatar, picker, pill, rule, words};
+use crate::parts::{Look, Picker, avatar_at, chip, dot, fact, field, label, note, person_avatar, picker, picker_combobox, pill, rule, words};
 use crate::theme::{BODY, BODY_LONG, DATA, tone};
 use crate::work::empty;
 
@@ -49,12 +49,13 @@ pub fn input(k: &Kit, key: &'static str, name: &'static str, hint: &'static str,
             hit
         })
         .build(k)
-        .key(key);
+        .key(key)
+        .label(name);
     field(k, edit.focused, input).clip_x()
 }
 
 pub fn area(k: &Kit, key: &'static str, name: &'static str, hint: &'static str, edit: &TextEdit, get: fn(&mut App) -> Option<&mut TextEdit>, rows: (usize, usize)) -> El {
-    let input = TextArea::new(edit).plain().width(None).auto_grow(rows.0, rows.1).return_inserts_newline(true).label(name).placeholder(hint).on_edit_opt(move |s: &mut App| get(s)).build(k).key(key);
+    let input = TextArea::new(edit).plain().width(None).auto_grow(rows.0, rows.1).return_inserts_newline(true).label(name).placeholder(hint).on_edit_opt(move |s: &mut App| get(s)).build(k).key(key).label(name);
     field(k, edit.focused, input)
 }
 
@@ -80,7 +81,7 @@ fn state_line(s: &App, k: &Kit, o: &PrOverview) -> El {
         PrStatus::Active => "Ready to complete".to_owned(),
     };
     let bad = o.status == PrStatus::Active && (o.merge == "conflicts" || o.checks.iter().any(|c| c.blocking && c.failed()));
-    let mut out = row().key("pr-state").w_full().gap(8.0).items_center().child(words(text, BODY_LONG, if bad { t.danger } else { t.ink }).key("pr-status"));
+    let mut out = row().key("pr-state").w_full().gap(8.0).items_center().flex_wrap().child(words(text, BODY_LONG, if bad { t.danger } else { t.ink }).key("pr-status"));
     if let Some(person) = &o.auto_complete {
         out = out.child(
             row()
@@ -165,29 +166,28 @@ fn reviewers(s: &App, k: &Kit, o: &PrOverview) -> El {
     for (i, reviewer) in o.reviewers.iter().enumerate() {
         let person = reviewer.person.clone();
         let shown = if reviewer.me { format!("{} (you)", person.name) } else { person.name.clone() };
-        let mut entry = line(k, format!("reviewer-{i}")).child(
-            row()
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(6.0)
-                .items_center()
-                .child(avatar_at(s, k, &person.name, 20.0))
-                .child(words(shown, BODY, t.ink).min_w(0.0).truncate()),
-        );
-        if reviewer.required {
-            entry = entry.child(chip(k, "Required"));
-        }
-        entry = entry.child(row().w(190.0).child(if reviewer.declined { words("Declined", BODY, t.second) } else if reviewer.vote == Vote::NoVote { words(vote_label(reviewer.vote), BODY, t.second) } else { vote_mark(k, Some(reviewer.vote)) }));
+        let mut top = row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(avatar_at(s, k, &person.name, 22.0))
+            .child(words(shown, BODY, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate());
         if open {
-            entry = entry.child(pill(k, "Remove", Look::Outline).on_press(move |s: &mut App| s.plan_remove_reviewer(person.clone())).build(k).key("reviewer-remove"));
+            top = top.child(pill(k, "Remove", Look::Outline).on_press(move |s: &mut App| s.plan_remove_reviewer(person.clone())).build(k).key("reviewer-remove"));
         }
+        let mut entry = col().key(format!("reviewer-{i}")).w_full().gap(4.0).py(8.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(top);
+        let mut vote = row().w_full().gap(6.0).items_center();
+        if reviewer.required {
+            vote = vote.child(chip(k, "Required"));
+        }
+        vote = vote.child(if reviewer.declined { words("Declined", BODY, t.second) } else if reviewer.vote == Vote::NoVote { words(vote_label(reviewer.vote), BODY, t.second) } else { vote_mark(k, Some(reviewer.vote)) });
+        entry = entry.child(vote);
         out = out.child(entry);
     }
     if !open {
         return out;
     }
-    out = out.child(input(k, "reviewer-search", "Add a reviewer", "Add a reviewer: type a name", &s.pulls.person, |s| Some(&mut s.pulls.person), App::seek_reviewer, |_| ()));
+    out = out.child(input(k, "reviewer-search", "Add a reviewer", "Type a name", &s.pulls.person, |s| Some(&mut s.pulls.person), App::seek_reviewer, |_| ()));
     let typed = s.pulls.person.text.trim();
     if typed.chars().count() >= 2 {
         let place = o.pr.key().place;
@@ -198,19 +198,29 @@ fn reviewers(s: &App, k: &Kit, o: &PrOverview) -> El {
         for (i, person) in hits.into_iter().filter(|p| !p.id.is_empty() && !o.reviewers.iter().any(|r| r.person.id == p.id)).take(6).enumerate() {
             let (must, may) = (person.clone(), person.clone());
             out = out.child(
-                line(k, format!("reviewer-hit-{i}"))
+                col()
+                    .key(format!("reviewer-hit-{i}"))
+                    .w_full()
+                    .gap(6.0)
+                    .py(8.0)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                     .child(
                         row()
-                            .w(0.0)
-                            .grow(1.0)
-                            .min_w(0.0)
+                            .w_full()
                             .gap(6.0)
                             .items_center()
                             .child(avatar_at(s, k, &person.name, 22.0))
                             .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(person.name.clone(), BODY, t.ink).truncate()).child(words(person.unique, BODY, t.second).truncate())),
                     )
-                    .child(pill(k, "Add as optional", Look::Outline).on_press(move |s: &mut App| s.plan_reviewer(may.clone(), false)).build(k).key("add-optional"))
-                    .child(pill(k, "Add as required", Look::Outline).on_press(move |s: &mut App| s.plan_reviewer(must.clone(), true)).build(k).key("add-required")),
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .items_center()
+                            .flex_wrap()
+                            .child(pill(k, "Add optional", Look::Outline).on_press(move |s: &mut App| s.plan_reviewer(may.clone(), false)).build(k).key("add-optional"))
+                            .child(pill(k, "Add required", Look::Outline).on_press(move |s: &mut App| s.plan_reviewer(must.clone(), true)).build(k).key("add-required")),
+                    ),
             );
         }
     }
@@ -219,11 +229,13 @@ fn reviewers(s: &App, k: &Kit, o: &PrOverview) -> El {
 
 fn checks(s: &App, k: &Kit, o: &PrOverview) -> El {
     let t = tone(k.dark);
-    let mut out = section(k, format!("Policies and builds {}", o.checks.len()), "pr-checks", Vec::new());
-    if o.checks.is_empty() {
-        out = out.child(note(k, "No policies."));
+    let builds: Vec<_> = o.checks.iter().filter(|c| c.build.is_some()).collect();
+    let extra = s.pulls.builds.iter().filter(|b| builds.iter().all(|c| c.build != Some(b.id))).count();
+    let mut out = section(k, format!("Builds {}", builds.len() + extra), "pr-checks", Vec::new());
+    if builds.is_empty() && extra == 0 {
+        out = out.child(note(k, "No builds."));
     }
-    let mut order: Vec<_> = o.checks.iter().collect();
+    let mut order = builds.clone();
     order.sort_by_key(|c| (!c.failed(), c.passes(), !c.blocking));
     for (i, check) in order.into_iter().enumerate() {
         let (mark, ink) = check_color(k, check.state);
@@ -238,7 +250,7 @@ fn checks(s: &App, k: &Kit, o: &PrOverview) -> El {
         out = out.child(entry);
     }
     for build in &s.pulls.builds {
-        if o.checks.iter().any(|c| c.build == Some(build.id)) {
+        if builds.iter().any(|c| c.build == Some(build.id)) {
             continue;
         }
         let bad = build.result == "failed";
@@ -327,10 +339,12 @@ fn pushes(s: &App, k: &Kit, o: &PrOverview) -> El {
     out
 }
 
-pub fn overview(s: &App, k: &Kit, _: &mut Vec<El>) -> El {
+fn overview_missing(s: &App, k: &Kit) -> Option<El> {
     let t = tone(k.dark);
-    let Some(o) = &s.pulls.overview else {
-        return match &s.pulls.error {
+    if s.pulls.overview.is_some() {
+        return None;
+    }
+    Some(match &s.pulls.error {
             Some(error) => col()
                 .key("overview-error")
                 .w_full()
@@ -342,33 +356,55 @@ pub fn overview(s: &App, k: &Kit, _: &mut Vec<El>) -> El {
                 .child(words(error.clone(), BODY, t.danger).wrap())
                 .child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.need_overview()).build(k).key("overview-retry")),
             None => empty(k, "Reading the pull request", "Reviewers, policies and commits show here."),
-        };
-    };
-    let talk = section(k, "Comments".into(), "pr-talk", s.can_write().then(|| {
-        pill(k, "Comment on the pull request", Look::Outline)
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                s.show_page(PrPage::Files);
-                s.start_compose(Target::Pr, tx);
-            })
-            .build(k)
-            .key("overview-comment")
-    }).into_iter().collect());
-    let open = s.threads.iter().filter(|t| crate::app::is_open(t.status)).count();
-    let talk = talk.child(note(k, format!("{} threads, {open} open. Read and answer them in Files.", s.threads.len())));
+        })
+}
+
+pub fn overview(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+    if let Some(missing) = overview_missing(s, k) {
+        return missing;
+    }
+    let t = tone(k.dark);
+    let o = s.pulls.overview.as_ref().expect("overview checked above");
     let notes = o.notes.iter().enumerate().map(|(i, n)| words(n.clone(), BODY, t.danger).key(format!("overview-note-{i}")).wrap());
+    let sidebar = if s.window >= 1250.0 { 252.0 } else { 220.0 };
+    let main = col()
+        .key("pr-main")
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(24.0)
+        .child(text(s, k, o))
+        .child(items(s, k, o))
+        .child(crate::review::comments(s, k, layer));
+    let columns = row()
+        .key("pr-columns")
+        .w_full()
+        .gap(24.0)
+        .items_start()
+        .child(main)
+        .child(col().key("pr-sidebar").w(sidebar).child(reviewers(s, k, o)));
+    let body = col()
+        .key("pr-overview-body")
+        .w_full()
+        .gap(20.0)
+        .child(state_line(s, k, o))
+        .children(notes)
+        .child(columns);
+    col().key("pr-overview").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).role("document").label("Pull request overview").focusable(true).px(16.0).py(16.0).child(body)
+}
+
+pub fn activity(s: &App, k: &Kit, _: &mut Vec<El>) -> El {
+    if let Some(missing) = overview_missing(s, k) {
+        return missing;
+    }
+    let o = s.pulls.overview.as_ref().expect("overview checked above");
     let body = col()
         .w_full()
         .gap(24.0)
-        .child(state_line(s, k, o))
-        .children(notes)
-        .child(text(s, k, o))
-        .child(reviewers(s, k, o))
         .child(checks(s, k, o))
-        .child(items(s, k, o))
-        .child(talk)
         .child(pushes(s, k, o))
         .child(commits(s, k, o));
-    col().key("pr-overview").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).role("region").label("Overview").px(16.0).py(16.0).child(body)
+    col().key("pr-activity").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).role("document").label("Pull request activity").focusable(true).px(16.0).py(16.0).child(body)
 }
 
 pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
@@ -389,8 +425,9 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             }
         },
     };
-    let kind = picker(s, k, choose, layer);
+    let kind = picker_combobox(s, k, choose, layer);
     let waiting = o.blockers().map(|c| c.name.clone()).collect::<Vec<_>>();
+    let conflicts = o.merge == "conflicts";
     let body = col()
         .key("merge-body")
         .w_full()
@@ -398,19 +435,26 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .pb(20.0)
         .gap(12.0)
         .child(words(format!("{} into {}", o.pr.source_branch, o.pr.target_branch), BODY_LONG, t.ink).wrap())
+        .children(conflicts.then(|| words("Merge conflicts: this pull request cannot merge until they are resolved.", BODY, t.danger).key("merge-conflicts").wrap()))
         .children((!waiting.is_empty()).then(|| words(format!("Not passed yet: {}.", waiting.join(", ")), BODY, t.second).wrap()))
         .child(fact(k, "Merge type", row().child(kind)))
-        .child(check_box(k, "merge-delete", "Delete the source branch", merge.delete_source, |s| {
+        .child(check_box(k, "merge-delete", "Delete source branch", merge.delete_source, |s| {
             if let Some(m) = &mut s.pulls.merge {
                 m.delete_source = !m.delete_source;
             }
         }))
-        .child(check_box(k, "merge-close", "Complete the linked work items", merge.close_items, |s| {
+        .child(check_box(k, "merge-close", "Complete linked work items", merge.close_items, |s| {
             if let Some(m) = &mut s.pulls.merge {
                 m.close_items = !m.close_items;
             }
         }))
-        .child(area(k, "merge-message", "Merge message", "Merge message: empty uses the one of Azure DevOps", &merge.message, |s| s.pulls.merge.as_mut().map(|m| &mut m.message), (2, 8)));
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(label("Merge message", t.second))
+                .child(area(k, "merge-message", "Merge message", "Empty uses the message of Azure DevOps", &merge.message, |s| s.pulls.merge.as_mut().map(|m| &mut m.message), (2, 8))),
+        );
     let foot = row()
         .w_full()
         .gap(8.0)

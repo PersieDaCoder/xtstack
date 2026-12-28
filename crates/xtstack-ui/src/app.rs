@@ -88,14 +88,15 @@ pub enum Screen {
     Accounts,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tab {
-    ToReview,
-    FollowUp,
+    #[default]
     Mine,
+    Active,
+    Completed,
 }
 
-pub const TABS: [Tab; 3] = [Tab::ToReview, Tab::FollowUp, Tab::Mine];
+pub const TABS: [Tab; 3] = [Tab::Mine, Tab::Active, Tab::Completed];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Facet {
@@ -313,9 +314,12 @@ pub struct App {
     pub skew: Duration,
     pub prs: Vec<PullRequest>,
     pub tab: Tab,
+    pub pr_repo: Option<String>,
+    pub pr_creator: Option<String>,
+    pub pr_repo_pick: ComboboxState,
+    pub pr_creator_pick: ComboboxState,
     pub pr_visible: Vec<usize>,
     pub pr_table: TableState,
-    pub pr_sort: Option<(String, bool)>,
     pub open_pr: Option<PullRequest>,
     pub pr_loading: bool,
     pub pr_error: Option<String>,
@@ -445,10 +449,13 @@ impl App {
             notice: None,
             skew: Duration::ZERO,
             prs: Vec::new(),
-            tab: Tab::ToReview,
+            tab: Tab::Mine,
+            pr_repo: None,
+            pr_creator: None,
+            pr_repo_pick: ComboboxState::default(),
+            pr_creator_pick: ComboboxState::default(),
             pr_visible: Vec::new(),
             pr_table: TableState::new(),
-            pr_sort: None,
             open_pr: None,
             pr_loading: false,
             pr_error: None,
@@ -636,6 +643,7 @@ impl App {
         let listed = &self.prs;
         self.guests.retain(|g| !listed.iter().any(|p| p.id == g.id && p.org.eq_ignore_ascii_case(&g.org)));
         self.prs.extend(self.guests.iter().cloned());
+        self.keep_pr_filters();
         if let Some(open) = &mut self.open_pr
             && let Some(fresh) = self.prs.iter().find(|p| p.id == open.id && p.org == open.org && p.repo == open.repo)
         {
@@ -762,6 +770,18 @@ impl App {
         self.mode == Mode::Demo || self.sends()
     }
 
+    /// True when the selected item is open on the item screen but its detail read
+    /// has not succeeded (loading or an error): its list row must not act like a
+    /// readable, editable item.
+    pub fn current_item_unready(&self) -> bool {
+        self.screen == Screen::Item
+            && self.selected.as_ref().is_some_and(|key| !self.details.contains_key(key) || self.item_errors.contains_key(key))
+    }
+
+    pub fn item_read_failed(&self, key: &str) -> bool {
+        self.item_errors.contains_key(key) && !self.details.contains_key(key)
+    }
+
     pub fn item_key(&self, index: usize) -> String {
         let item = &self.items[index];
         key_of(&item.org, item.id)
@@ -816,6 +836,10 @@ impl App {
         if self.screen == Screen::Review && self.open_pr.as_ref().is_some_and(|p| !self.in_project(&p.org, &p.project)) {
             self.go(Screen::Inbox);
         }
+        self.pr_repo = None;
+        self.pr_creator = None;
+        self.pr_repo_pick.close();
+        self.pr_creator_pick.close();
         self.refilter();
         self.refilter_prs();
         self.reset_board();
@@ -1324,7 +1348,7 @@ impl App {
     }
 
     pub fn can_review(&self) -> bool {
-        self.can_write() && self.draft.as_ref().is_some_and(|d| d.problem(self.today).is_none()) && !self.pending().is_empty()
+        self.can_write() && !self.current_item_unready() && self.draft.as_ref().is_some_and(|d| d.problem(self.today).is_none()) && !self.pending().is_empty()
     }
 
     pub fn open_review(&mut self) {
@@ -1449,7 +1473,7 @@ impl App {
     }
 
     pub fn open_delete(&mut self) {
-        if let (true, Some(item)) = (self.can_write(), self.selected.clone()) {
+        if let (true, Some(item)) = (self.can_write() && !self.current_item_unready(), self.selected.clone()) {
             self.out.snag = None;
             self.delete = Some(DeleteDialog { item, typed: TextEdit::new(""), opened: Instant::now() });
         }
@@ -1596,15 +1620,28 @@ impl App {
                 tx.focus("table", true);
             }
             Screen::Inbox => {
-                let key = self.pr_table.selected().next().map(str::to_owned).or_else(|| self.pr_visible.first().map(|&i| self.pr_key(i)));
+                let key = self
+                    .pr_table
+                    .selected()
+                    .next()
+                    .map(str::to_owned)
+                    .filter(|key| self.pr_visible.iter().any(|&i| self.pr_key(i) == *key))
+                    .or_else(|| self.pr_visible.first().map(|&i| self.pr_key(i)));
                 if let Some(key) = key {
                     self.pr_table.select(&key);
-                    self.pr_table.reveal(key, tx);
+                    tx.scroll_into_view(key);
                     tx.focus("table", true);
                 }
             }
             Screen::Home => self.focus_home(tx),
-            Screen::Review => tx.focus("diff", false),
+            Screen::Review => tx.focus(
+                match self.pulls.page {
+                    PrPage::Overview => "pr-overview",
+                    PrPage::Files => "diff",
+                    PrPage::Activity => "pr-activity",
+                },
+                false,
+            ),
             Screen::Accounts => self.focus_accounts(tx),
             Screen::Item => {}
         }
@@ -1621,7 +1658,7 @@ impl App {
 
     pub fn flip_theme(&mut self, tx: &mut Tx) {
         let dark = self.theme.unwrap_or(self.was_dark);
-        self.toggle_theme(dark, tx);
+        self.set_theme(!dark, tx);
     }
 
     pub fn open_switcher(&mut self, tx: &mut Tx) {
@@ -1635,9 +1672,15 @@ impl App {
     }
 
     pub fn toggle_theme(&mut self, was_dark: bool, tx: &mut Tx) {
-        self.was_dark = !was_dark;
-        self.theme = Some(!was_dark);
-        tx.set_color_scheme(if was_dark { ColorScheme::Light } else { ColorScheme::Dark });
+        self.set_theme(!was_dark, tx);
+    }
+
+    pub fn set_theme(&mut self, dark: bool, tx: &mut Tx) {
+        self.theme = Some(dark);
+        self.was_dark = dark;
+        self.dash.settings.dark = Some(dark);
+        tx.set_color_scheme(if dark { ColorScheme::Dark } else { ColorScheme::Light });
+        self.keep_settings();
     }
 
     pub fn on_confirm_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {

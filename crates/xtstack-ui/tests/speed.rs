@@ -3,7 +3,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use xtstack_core::model::Vote;
-use xtstack_ui::app::{App, Facet, Mode, Screen, Target};
+use xtstack_ui::app::{App, Facet, Mode, PrPage, Screen, Target};
 use xtstack_ui::demo;
 use rune::{Key, Mods, TextEdit};
 use rune_kit::diff::{LineRange, LineRef, Side};
@@ -62,16 +62,20 @@ fn another_pull_request_never_deletes_the_review_draft() {
     page.press(Key::Escape, Mods::default());
     assert_eq!(page.rt.state.screen, Screen::Inbox);
     assert_eq!(page.rt.state.unsent_in(&first), 3);
-    assert!(page.says("Unsent 3"));
-    page.rt.update(move |s, _| s.open_pr_key(&first));
+    let row = page.get(&first).unwrap_or_else(|| panic!("no pull request row {first}"));
+    assert!(row.label.as_deref().is_some_and(|label| label.contains("Unsent 3")), "{:?}", row.label);
+    assert!(!page.under(&first).contains("Unsent 3"), "unsent counts stay off the row: {}", page.under(&first));
+    page.rt.update(move |s, _| {
+        s.open_pr_key(&first);
+        s.show_page(PrPage::Overview);
+    });
     page.settle();
     let state = &page.rt.state;
     assert_eq!(state.drafts, marks);
     assert_eq!(state.compose.as_ref().map(|c| c.body.text.as_str()), Some("Still typing"));
     assert_eq!((state.vote, state.reviewed.iter().copied().collect::<Vec<_>>()), (Vote::ApprovedWithSuggestions, vec![2]));
-    page.rt.update(|s, tx| s.diff.scroll_to_line(1, LineRef::new(Side::New, 20), tx));
-    page.settle();
-    assert!(page.has(&format!("inline-d{}", marks[0].id)));
+    assert!(page.under("pr-comments").contains("Is this limit right?"));
+    assert!(page.under("compose-pr").contains("Still typing"));
 }
 
 #[test]
@@ -94,7 +98,11 @@ fn keys_work_right_after_each_screen_change() {
     page.press(Key::Down, Mods::default());
     let row = page.rt.state.picked_pr();
     page.press(Key::Enter, Mods::default());
-    assert_eq!((page.rt.state.screen, focused(&page).as_deref()), (Screen::Review, Some("diff")));
+    assert_eq!((page.rt.state.screen, focused(&page).as_deref()), (Screen::Review, Some("pr-overview")));
+    page.click("page-files");
+    page.rt.update(|_, tx| tx.focus("diff", false));
+    page.settle();
+    assert_eq!(focused(&page).as_deref(), Some("diff"));
     text(&mut page, "]");
     assert_eq!(page.rt.state.diff.visible_file(), 1);
     page.press(Key::Escape, Mods::default());
@@ -196,6 +204,10 @@ fn a_sent_review_offers_the_next_one() {
     assert!(page.has("next-pr") && page.under("notice").contains("nothing was sent"));
     text(&mut page, "n");
     assert_eq!(page.rt.state.open_key(), Some(second));
+    assert_eq!(page.rt.state.pulls.page, PrPage::Overview);
+    page.click("page-files");
+    page.rt.update(|_, tx| tx.focus("diff", false));
+    page.settle();
     text(&mut page, "]");
     assert_eq!(page.rt.state.diff.visible_file(), 1);
 }
@@ -318,7 +330,7 @@ fn a_failed_refresh_keeps_the_old_list() {
 #[test]
 fn the_inbox_search_looks_in_every_tab_and_takes_several_urls() {
     let mut page = Page::scene("inbox", true);
-    let hidden = (0..page.rt.state.prs.len()).find(|&i| [xtstack_ui::app::Tab::ToReview, xtstack_ui::app::Tab::FollowUp, xtstack_ui::app::Tab::Mine].iter().all(|t| !page.rt.state.in_tab(&page.rt.state.prs[i], *t))).unwrap();
+    let hidden = (0..page.rt.state.prs.len()).find(|&i| !page.rt.state.in_tab(&page.rt.state.prs[i], page.rt.state.tab)).unwrap();
     let id = page.rt.state.prs[hidden].id.to_string();
     text(&mut page, "/");
     page.typed(&id);
@@ -365,14 +377,16 @@ fn a_thread_on_the_whole_pull_request_opens_and_takes_a_reply() {
     let id = page.rt.state.threads.iter().find(|t| t.line.is_none()).unwrap().id;
     let open: Vec<bool> = page.rt.state.threads.iter().map(|t| xtstack_ui::app::is_open(t.status)).collect();
     assert!(open.windows(2).all(|w| w[0] >= w[1]), "open threads are not first");
-    page.click(&format!("thread-{id}"));
-    assert!(page.has("open-thread"));
+    page.click("page-overview");
+    assert!(page.has(&format!("thread-{id}")) && !page.has("thread-pane"));
     page.rt.update(move |s, tx| s.start_compose(Target::Reply(id), tx));
     page.settle();
     page.typed("Done");
+    page.rt.update(|_, tx| tx.scroll_into_view("compose-add".to_owned()));
+    page.settle();
     page.click("compose-add");
     assert_eq!(page.rt.state.drafts[0].target, Target::Reply(id));
-    assert!(page.under("open-thread").contains("Done"));
+    assert!(page.under(&format!("thread-{id}")).contains("Done"));
 }
 
 #[test]

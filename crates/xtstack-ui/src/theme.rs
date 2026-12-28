@@ -83,7 +83,7 @@ pub const FIGURE: TextStyle = host(60.0, 300.0, 58.0).tracking(-2.0);
 pub const FIGURE_SMALL: TextStyle = host(26.0, 300.0, 30.0).tracking(-0.5);
 
 pub const HAIRLINE: f32 = 1.0;
-pub const ROW_H: f32 = 28.0;
+pub const ROW_H: f32 = 36.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingFont {

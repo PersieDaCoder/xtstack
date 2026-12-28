@@ -4,7 +4,7 @@ use xtstack_core::accounts::{Access, Book, Done, Finding, Holder, Order, Place, 
 use xtstack_core::dates::Day;
 use xtstack_core::live::{Reply, Request, Verdict};
 use xtstack_core::model::{
-    Account, ChangedFile, Comment, FieldChange, HistoryEntry, Hours, ItemDetail, ItemLink, ItemSet, KindStates, LinkTarget, PrDetail,
+    Account, ChangedFile, Comment, FieldChange, HistoryEntry, Hours, ItemDetail, ItemLink, ItemSet, KindStates, LinkTarget, PrDetail, PrStatus,
     Project, PullRequest, QueryTree, SavedQuery, Side, Snapshot, Sprint, SprintPlan, Team, Thread, ThreadStatus, Vote, WorkItem,
 };
 use xtstack_core::wiql::{self, Context, Query};
@@ -197,12 +197,14 @@ pub fn item_detail(items: &[WorkItem], item: &WorkItem) -> ItemDetail {
 pub fn pull_requests() -> Vec<PullRequest> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let votes = [Some(Vote::NoVote), Some(Vote::Waiting), None, Some(Vote::Approved), Some(Vote::NoVote), Some(Vote::ApprovedWithSuggestions)];
-    (0..63)
+    let mut all: Vec<PullRequest> = (0..63)
         .map(|i| {
             let (org, project) = ORGS[i % ORGS.len()];
             let author = if i % 4 == 3 { "Robin Demo" } else { ["Sam Sample", "Kim Example", "Jo Placeholder"][rng.below(3)] };
             let title = format!("{} {} {}", rng.pick(&VERBS), rng.pick(&THINGS), rng.pick(&PLACES));
             let branch = title.to_lowercase().replace(' ', "-");
+            let created = stamp(i * 190);
+            let updated = stamp((i * 190).saturating_sub([30, 280, 900, 1500, 2100, 3100, 5000][i % 7]));
             PullRequest {
                 org: org.into(),
                 project: project.into(),
@@ -213,15 +215,50 @@ pub fn pull_requests() -> Vec<PullRequest> {
                 author: author.into(),
                 source_branch: format!("feature/{branch}"),
                 target_branch: "develop".into(),
-                created: stamp(i * 190),
+                created,
+                updated,
+                status: PrStatus::Active,
                 draft: i % 11 == 5,
+                auto_complete: i % 13 == 7 && i % 11 != 5,
                 my_vote: if author == "Robin Demo" { None } else { votes[i % votes.len()] },
                 required: i % 3 == 0,
                 conflicts: i % 9 == 4,
                 open_threads: (i % 5) as u32,
+                threads_loaded: true,
             }
         })
-        .collect()
+        .collect();
+    let mut done = Rng(0xD1B5_4A32_9C7E_2F01);
+    all.extend((0..14).map(|i| {
+        let (org, project) = ORGS[i % ORGS.len()];
+        let author = if i % 3 == 0 { "Robin Demo" } else { ["Sam Sample", "Kim Example", "Jo Placeholder"][done.below(3)] };
+        let title = format!("{} {} {}", done.pick(&VERBS), done.pick(&THINGS), done.pick(&PLACES));
+        let branch = title.to_lowercase().replace(' ', "-");
+        let created = stamp((63 + i) * 190);
+        let updated = stamp(((63 + i) * 190).saturating_sub(1200 + i * 240));
+        PullRequest {
+            org: org.into(),
+            project: project.into(),
+            repo: ["web-demo", "api-demo", "agent-demo"][done.below(3)].into(),
+            account: CODE_ACCOUNT.into(),
+            id: 600 + i as u32,
+            title,
+            author: author.into(),
+            source_branch: format!("feature/{branch}"),
+            target_branch: "develop".into(),
+            created,
+            updated,
+            status: PrStatus::Completed,
+            draft: false,
+            auto_complete: false,
+            my_vote: if author == "Robin Demo" { None } else { Some(Vote::Approved) },
+            required: false,
+            conflicts: false,
+            open_threads: done.below(3) as u32,
+            threads_loaded: true,
+        }
+    }));
+    all
 }
 
 pub fn write_log() -> Vec<xtstack_core::store::WriteLog> {

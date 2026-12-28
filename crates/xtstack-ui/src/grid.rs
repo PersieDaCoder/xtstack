@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use xtstack_core::wiql;
-use rune::{Align, El, col, row};
+use rune::{Align, El, Tx, col, row};
 use rune_kit::{Cell, Kit, SortDir, Table, TableColumn, TableRowNesting};
 
 use crate::app::{App, Screen, missing_plan, plan_gaps, short_time};
@@ -149,7 +149,13 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
             _ => "Work items",
         })
         .cell(move |s: &App, i, column| cell(s, &kc, s.row_in(home, i), column, plan && !crate::app::is_done(&s.items[s.row_in(home, i)].state), missing_names))
-        .row(|_: &App, _, el| el)
+        .row(move |s: &App, i, el| {
+            let key = s.item_key(s.row_in(home, i));
+            el.on_press(move |s: &mut App, tx: &mut Tx| {
+                s.open_item_key(&key);
+                s.focus_screen(tx);
+            })
+        })
         .on_select(|s: &mut App, key, _| s.select_key(key))
         .on_open(|s: &mut App, key, tx| {
             s.open_item_key(key);

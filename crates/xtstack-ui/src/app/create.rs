@@ -73,18 +73,27 @@ impl NewItem {
     }
 
     pub fn problem(&self) -> Option<&'static str> {
+        self.problems().into_iter().next()
+    }
+
+    /// Every problem of the base fields at once, so the dialog can name all of them.
+    pub fn problems(&self) -> Vec<&'static str> {
         let blank = |edit: &TextEdit, start: &str| edit.text.trim().is_empty() || edit.text.trim() == start.trim();
+        let mut out = Vec::new();
         if self.place.is_none() {
-            Some("Choose a project.")
-        } else if self.title.text.trim().is_empty() {
-            Some("Enter a title.")
-        } else if blank(&self.description, template(self.kind).0) {
-            Some("Write the description.")
-        } else if !self.estimate.text.trim().is_empty() && Hours::parse(&self.estimate.text).is_none() {
-            Some("Enter the estimate in hours, for example 6 or 1.5.")
+            out.push("Choose a project.");
         } else {
-            None
+            if self.title.text.trim().is_empty() {
+                out.push("Enter a title.");
+            }
+            if blank(&self.description, template(self.kind).0) {
+                out.push("Write the description.");
+            }
+            if !self.estimate.text.trim().is_empty() && Hours::parse(&self.estimate.text).is_none() {
+                out.push("Enter the estimate in hours, for example 6 or 1.5.");
+            }
         }
+        out
     }
 }
 
@@ -169,11 +178,14 @@ impl App {
 
     pub fn create_problem(&self) -> Option<String> {
         let form = self.create.as_ref()?;
-        if let Some(problem) = form.problem() {
-            return Some(problem.to_owned());
-        }
+        let mut problems: Vec<String> = form.problems().into_iter().map(str::to_owned).collect();
         let text = |name: &str| form.more.get(name).map(|e| e.text.trim()).unwrap_or_default();
-        self.needed_fields().iter().find(|r| text(&r.field).is_empty()).map(|r| format!("{} needs a value.", r.name))
+        for rule in self.needed_fields() {
+            if text(&rule.field).is_empty() {
+                problems.push(format!("{} needs a value.", rule.name));
+            }
+        }
+        (!problems.is_empty()).then(|| problems.join(" "))
     }
 
     pub fn open_new_item(&mut self) {

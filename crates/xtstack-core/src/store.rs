@@ -125,7 +125,7 @@ impl Draft {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub emails: Vec<(String, String)>,
@@ -133,6 +133,20 @@ pub struct Settings {
     pub widths: BTreeMap<String, f32>,
     pub scale: Option<u16>,
     pub sidebar_open: bool,
+    pub dark: Option<bool>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            emails: Vec::new(),
+            switches: Switches::default(),
+            widths: BTreeMap::new(),
+            scale: None,
+            sidebar_open: true,
+            dark: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

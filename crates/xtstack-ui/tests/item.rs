@@ -174,9 +174,24 @@ fn a_sign_in_name_works_when_the_people_search_is_refused() {
 fn a_new_parent_and_links_go_out_with_the_update() {
     let mut page = page();
     let item = open(&mut page, mine);
+    let key = page.rt.state.selected.clone().unwrap();
+    let known = page
+        .rt
+        .state
+        .items
+        .iter()
+        .map(|i| i.id)
+        .find(|id| {
+            *id != item.id
+                && !page.rt.state.details[&key]
+                    .links
+                    .iter()
+                    .any(|l| matches!(&l.target, xtstack_core::model::LinkTarget::Item(t) if t.id == *id))
+        })
+        .expect("no known item to link");
     pick(&mut page, "pick-parent", "987654");
     reach(&mut page, "link-add");
-    page.typed("987655");
+    page.typed(&known.to_string());
     page.press(Key::Enter, Mods::default());
     reach(&mut page, "link-add");
     page.typed("https://example.com/notes");
@@ -187,7 +202,7 @@ fn a_new_parent_and_links_go_out_with_the_update() {
     let patch = send_changes(&mut page);
     assert_eq!((patch.id, patch.edits.len()), (item.id, 0));
     assert_eq!(patch.links[0], LinkEdit::Parent(Some(987_654)));
-    assert!(patch.links.contains(&LinkEdit::Item { rel: ItemRel::Related, id: 987_655 }));
+    assert!(patch.links.contains(&LinkEdit::Item { rel: ItemRel::Related, id: known }));
     assert!(patch.links.contains(&LinkEdit::Web { url: "https://example.com/notes".into(), comment: String::new() }));
     assert!(patch.links.iter().any(|l| matches!(l, LinkEdit::Remove { .. })) && patch.links.len() == 4, "{:?}", patch.links);
 }

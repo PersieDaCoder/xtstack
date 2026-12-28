@@ -249,7 +249,7 @@ pub fn hint_for(width: f32, options: &[&'static str]) -> &'static str {
 }
 
 pub fn fact(k: &Kit, name: impl IntoTextStr, value: El) -> El {
-    row().w_full().min_h(28.0).gap(12.0).items_center().child(col().w(96.0).child(label(name, tone(k.dark).second).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(value))
+    row().w_full().min_h(28.0).gap(12.0).items_center().child(col().w(128.0).child(label(name, tone(k.dark).second).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(value))
 }
 
 pub fn note(k: &Kit, content: impl IntoTextStr) -> El {
@@ -305,6 +305,16 @@ pub struct Picker {
 }
 
 pub fn picker(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>) -> El {
+    picker_with_role(s, k, picker, layer, "button")
+}
+
+/// A picker exposed as a combobox (used by dialogs that describe their option
+/// controls as inputs). The trigger still opens the same menu.
+pub fn picker_combobox(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>) -> El {
+    picker_with_role(s, k, picker, layer, "combobox")
+}
+
+fn picker_with_role(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, role: &'static str) -> El {
     let t = tone(k.dark);
     let Picker { key, name, caption, options, choose } = picker;
     let open = s.open_menu == Some(key);
@@ -318,7 +328,7 @@ pub fn picker(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>) -> El {
         .radius(2.0)
         .border(1.0, t.outline)
         .hover_fill(t.ink.alpha(0.06))
-        .role("button")
+        .role(role)
         .label(format!("{name}: {caption}"))
         .focusable(true)
         .expanded(open)

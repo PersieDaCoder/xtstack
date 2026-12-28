@@ -66,7 +66,7 @@ fn an_idle_hour_stays_within_its_request_budget() {
     assert!(hour.requests() <= 1092, "{} requests", hour.requests());
     assert!(hour.identity_reads() <= 12, "{} identity reads", hour.identity_reads());
     // Without reuse, the other merged request cuts still apply.
-    assert_eq!(world::idle_hour(false).2.requests(), 1368);
+    assert_eq!(world::idle_hour(false).2.requests(), 1416);
 }
 
 #[test]
