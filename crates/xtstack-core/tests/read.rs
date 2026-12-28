@@ -96,6 +96,38 @@ fn a_form_holds_the_assignee_identity_all_fields_and_comments() {
 }
 
 #[test]
+fn rendered_comment_pictures_use_work_item_attachment_urls() {
+    const ID: &str = "0f0f0f0f-0000-1111-2222-333333333333";
+    let rendered = format!("<p>Evidence:</p><img src=\"\u{0006}/{ID}?fileName=shot.png\">");
+    let item = json!({"id": 5, "rev": 3, "fields": {"System.TeamProject": "Alpha"}});
+    let fake = signed()
+        .on(Method::Get, "/wit/workitems/5?$expand=all", reply(item))
+        .on(
+            Method::Get,
+            "/comments?",
+            reply(json!({"comments": [
+                {"id": 1, "version": 2, "text": "<p>Evidence:</p>", "renderedText": rendered, "format": "html", "createdBy": {"id": "id-a"}}
+            ]})),
+        );
+    let wanted = ItemRef {
+        org: "contoso".into(),
+        project: "Alpha".into(),
+        account: "a@x.com".into(),
+        id: 5,
+        kind: String::new(),
+        title: String::new(),
+        state: String::new(),
+        assigned_to: String::new(),
+        remaining: None,
+    };
+    let form = load_form_with(&fake, found(), &wanted).unwrap();
+    assert_eq!(
+        form.comments[0].html,
+        format!("<p>Evidence:</p><img src=\"https://dev.azure.com/contoso/Alpha/_apis/wit/attachments/{ID}?fileName=shot.png\">")
+    );
+}
+
+#[test]
 fn type_rules_give_transitions_required_and_allowed_values() {
     let fake = signed()
         .on(Method::Get, "/workitemtypes/User%20Story/fields?", values(json!([{"referenceName": "System.State", "name": "State", "alwaysRequired": true, "allowedValues": ["New", "Active"], "defaultValue": "New"}])))

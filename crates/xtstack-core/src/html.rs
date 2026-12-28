@@ -617,6 +617,22 @@ fn is_ado_image(src: &str) -> bool {
     })
 }
 
+/// Azure DevOps renders work item comment pictures with a `\u{0006}/` placeholder
+/// instead of the attachment URL. Put back the organization and project path so
+/// the image can be fetched like any other work item attachment.
+pub fn resolve_attachments(html: &str, org: &str, project: &str) -> String {
+    const PLACEHOLDER: &str = "\u{0006}/";
+    if !html.contains(PLACEHOLDER) {
+        return html.to_owned();
+    }
+    let base = format!(
+        "https://dev.azure.com/{}/{}/_apis/wit/attachments/",
+        crate::client::segment(org),
+        crate::client::segment(project)
+    );
+    html.replace(PLACEHOLDER, &base)
+}
+
 pub fn sanitize(html: &str) -> String {
     ammonia::Builder::default()
         .url_schemes(["http", "https", "mailto"].into_iter().collect())

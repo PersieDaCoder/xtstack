@@ -60,16 +60,17 @@ fn files(value: &Value) -> Vec<FileRef> {
         .collect()
 }
 
-pub(crate) fn item_comment(value: &Value, me: &str) -> ItemComment {
+pub(crate) fn item_comment(value: &Value, me: &str, org: &str, project: &str) -> ItemComment {
     let (source, rendered) = (text(value, "/text"), text(value, "/renderedText"));
     let markdown = text(value, "/format").eq_ignore_ascii_case("markdown");
     let author = value.get("createdBy").map(person).unwrap_or_default();
+    let html = if rendered.is_empty() { source.clone() } else { rendered };
     ItemComment {
         id: number(value, "/id").or_else(|| number(value, "/commentId")).unwrap_or_default(),
         version: number(value, "/version").unwrap_or_default(),
         mine: author.id.eq_ignore_ascii_case(me),
         author,
-        html: if rendered.is_empty() { source.clone() } else { rendered },
+        html: crate::html::resolve_attachments(&html, org, project),
         source: (!markdown && can_write(&source)).then_some(source),
         when: text(value, "/createdDate"),
     }
@@ -85,7 +86,7 @@ pub(super) fn item_comments(session: &Session, project: &str, id: u32) -> Result
     Ok(list(&reply, "comments")
         .iter()
         .filter(|c| !c.get("isDeleted").and_then(Value::as_bool).unwrap_or_default())
-        .map(|c| item_comment(c, &session.identity.id))
+        .map(|c| item_comment(c, &session.identity.id, &session.connection.org, project))
         .collect())
 }
 

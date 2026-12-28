@@ -161,16 +161,28 @@ impl App {
         }
     }
 
+    fn need_picture_urls(&mut self, place: &Project, mut urls: Vec<String>) {
+        urls.truncate(PICTURES);
+        for url in urls {
+            self.need_picture(place, &url);
+        }
+    }
+
     pub(super) fn need_pictures(&mut self, key: &str) {
         let Some(form) = self.forms.get(key) else { return };
         let place = Project { org: form.item.org.clone(), project: form.item.project.clone(), account: form.item.account.clone() };
         let mut urls: Vec<String> = form.files.iter().filter(|f| is_picture(&f.name) && f.size <= PICTURE_LIMIT).map(|f| f.url.clone()).collect();
         let html = form.fields.values().chain(form.comments.iter().map(|c| &c.html));
         urls.extend(html.flat_map(|h| crate::html::images(h)).map(|(src, _)| src).filter(|src| src.contains("/_apis/")));
-        urls.truncate(PICTURES);
-        for url in urls {
-            self.need_picture(&place, &url);
-        }
+        self.need_picture_urls(&place, urls);
+    }
+
+    pub(super) fn need_detail_pictures(&mut self, key: &str) {
+        let Some(detail) = self.details.get(key) else { return };
+        let place = Project { org: detail.item.org.clone(), project: detail.item.project.clone(), account: detail.item.account.clone() };
+        let html = [detail.item.description_html.as_str(), detail.item.acceptance_html.as_str()].into_iter().chain(detail.comments.iter().map(|c| c.body.as_str()));
+        let urls = html.flat_map(|h| crate::html::images(h)).map(|(src, _)| src).filter(|src| src.contains("/_apis/")).collect();
+        self.need_picture_urls(&place, urls);
     }
 
     pub(super) fn need_prose_pictures(&mut self) {

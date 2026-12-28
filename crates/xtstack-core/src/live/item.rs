@@ -73,7 +73,7 @@ fn item_detail(session: &Session, id: u32) -> Result<ItemDetail, AdoError> {
     let (mut refs, mut comments, mut history) = (Ok(HashMap::new()), Ok(Vec::new()), Ok(Vec::new()));
     std::thread::scope(|scope| {
         scope.spawn(|| refs = references(session, &ids));
-        scope.spawn(|| comments = read_comments(session, &base));
+        scope.spawn(|| comments = read_comments(session, &base, &item.project));
         scope.spawn(|| history = read_history(session, &base));
     });
     let mut errors = Vec::new();
@@ -163,7 +163,7 @@ pub(super) fn references(session: &Session, ids: &[u32]) -> Result<HashMap<u32, 
     Ok(values.iter().filter_map(|v| work_item(session, v)).map(|w| (w.id, w.reference())).collect())
 }
 
-fn read_comments(session: &Session, base: &str) -> Result<Vec<Comment>, AdoError> {
+fn read_comments(session: &Session, base: &str, project: &str) -> Result<Vec<Comment>, AdoError> {
     let url = format!("{base}/comments?$top={COMMENTS}&$expand=renderedText&order=desc&api-version=7.1-preview.4");
     let reply = session.client.get_json(&url, "read comments", WORK)?;
     let mut comments: Vec<Comment> = list(&reply, "comments")
@@ -171,9 +171,10 @@ fn read_comments(session: &Session, base: &str) -> Result<Vec<Comment>, AdoError
         .filter(|c| !c.get("isDeleted").and_then(Value::as_bool).unwrap_or_default())
         .map(|c| {
             let rendered = text(c, "/renderedText");
+            let body = if rendered.is_empty() { text(c, "/text") } else { rendered };
             Comment {
                 author: text(c, "/createdBy/displayName"),
-                body: if rendered.is_empty() { text(c, "/text") } else { rendered },
+                body: crate::html::resolve_attachments(&body, &session.connection.org, project),
                 when: text(c, "/createdDate"),
             }
         })
