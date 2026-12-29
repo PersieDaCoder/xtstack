@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use xtstack_core::live::{Data, Link, Matches, Read};
-use xtstack_core::model::{Branch, BuildInfo, Check, CheckState, CommitInfo, Iteration, MergeStrategy, PrComment, PrOverview, PrStatus, PrThread, PullRequest, Repo, Reviewer, Vote, FieldRule, FileRef, ItemComment, ItemForm, KindInfo, LinkTarget, Person, Project, Relation, TreeNode, WorkItem};
+use xtstack_core::model::{Branch, BuildInfo, Check, CheckState, CommitInfo, Iteration, MergeStrategy, PrComment, PrConflict, PrConflicts, PrOverview, PrStatus, PrThread, PullRequest, Repo, Reviewer, Vote, FieldRule, FileRef, ItemComment, ItemForm, KindInfo, LinkTarget, Person, Project, Relation, TreeNode, WorkItem};
 use xtstack_core::write::field;
 
 use super::{CODE_ACCOUNT, detail, NEW_ACCOUNT, PEOPLE, WORK_ACCOUNT, item_detail, next_states};
@@ -113,6 +113,27 @@ fn builds(id: u32) -> Vec<BuildInfo> {
         .collect()
 }
 
+fn conflicts(pr: &PullRequest) -> PrConflicts {
+    if !pr.conflicts {
+        return PrConflicts::default();
+    }
+    let files: Vec<PrConflict> = [
+        ("web/src/routes/reports.tsx", "editEdit"),
+        ("web/src/components/ExportMenu.tsx", "addAdd"),
+        ("web/src/lib/date-range.ts", "editEdit"),
+        ("api/Controllers/AttendanceController.cs", "editEdit"),
+        ("api/Models/AttendanceSummary.cs", "renameRename"),
+        ("api/Migrations/20261224_AddExport.cs", "addAdd"),
+        ("api/Services/AttendanceService.cs", "editDelete"),
+        ("agent/src/workflows/export.py", "editEdit"),
+        ("agent/tests/test_export.py", "deleteRename"),
+    ]
+    .into_iter()
+    .map(|(path, kind)| PrConflict { path: path.into(), kind: kind.into() })
+    .collect();
+    PrConflicts { total: files.len() as u32, files }
+}
+
 pub fn overview(app: &App, pr: &PullRequest) -> PrOverview {
     let author = person(&pr.author);
     let iterations: Vec<Iteration> = (1..=3u32).map(|id| Iteration { id, author: author.clone(), when: format!("2026-12-2{}T0{}:15:00Z", 1 + id, 6 + id), commit: format!("{id}").repeat(40) }).collect();
@@ -145,9 +166,24 @@ pub fn overview(app: &App, pr: &PullRequest) -> PrOverview {
             comments: t.comments.into_iter().enumerate().map(|(i, c)| PrComment { id: i as u32 + 1, parent: u32::from(i > 0), author: person(&c.author), body: c.body, when: c.when, mine: c.author == "Robin Demo" }).collect(),
         })
         .collect();
+    let main_author = if pr.main_contributor.trim().is_empty() { pr.author.clone() } else { pr.main_contributor.clone() };
+    let mut others = ["Sam Sample", "Kim Example", "Jo Placeholder", "Alex Demo"].into_iter().filter(|n| *n != main_author.as_str());
+    let other = others.next().unwrap_or("Sam Sample");
+    let extra = others.next().unwrap_or("Kim Example");
+    let commits: Vec<CommitInfo> = [main_author.clone(), other.to_owned(), main_author.clone(), extra.to_owned(), main_author]
+        .into_iter()
+        .enumerate()
+        .map(|(i, who)| CommitInfo {
+            sha: format!("{i}abcdef{i}").repeat(5),
+            author: who.clone(),
+            email: person(&who).unique,
+            message: format!("DEMO commit {}", 5 - i),
+            when: format!("2026-12-2{}T08:00:00Z", 4 - i),
+        })
+        .collect();
     PrOverview {
         pr: pr.clone(),
-        status: PrStatus::Active,
+        status: pr.status,
         description: format!("DEMO text. {}.\n\n- The change is small.\n- The tests are new.", pr.title),
         creator: author.clone(),
         url: crate::app::pr_url(pr),
@@ -155,10 +191,11 @@ pub fn overview(app: &App, pr: &PullRequest) -> PrOverview {
         project_id: "demo-project".into(),
         head: "3".repeat(40),
         merge: if pr.conflicts { "conflicts" } else { "succeeded" }.into(),
-        auto_complete: None,
+        conflicts: conflicts(pr),
+        auto_complete: (pr.status == PrStatus::Active && pr.auto_complete).then(|| person("Robin Demo")),
         reviewers,
         checks,
-        commits: (0..4).map(|i| CommitInfo { sha: format!("{i}abcdef{i}").repeat(5), author: pr.author.clone(), email: author.unique.clone(), message: format!("DEMO commit {}", 4 - i), when: format!("2026-12-2{}T08:00:00Z", 4 - i) }).collect(),
+        commits,
         iterations,
         items: app.items[..app.listed].iter().filter(|i| i.org == pr.org).take(2).map(WorkItem::reference).collect(),
         strategies: vec![MergeStrategy::NoFastForward, MergeStrategy::Squash],
@@ -187,6 +224,18 @@ pub fn read(app: &App, read: &Read) -> Result<Data, String> {
         }
         Read::Overview(key) => Data::Overview(Box::new(overview(app, find(app, key)?))),
         Read::Builds(key) => Data::Builds(builds(key.id)),
+        Read::Contributors(keys) => Data::Contributors(
+            keys.iter()
+                .map(|key| {
+                    let result = app
+                        .prs
+                        .iter()
+                        .find(|pr| pr.id == key.id && pr.org == key.place.org && pr.repo == key.repo)
+                        .map(|pr| (crate::demo::demo_contributor(pr.id, &pr.author), 3));
+                    (key.clone(), Ok(result))
+                })
+                .collect(),
+        ),
         Read::Compare { pr, from, to } => {
             let mut detail = detail(pr);
             detail.files = detail.files.into_iter().step_by(9).collect();

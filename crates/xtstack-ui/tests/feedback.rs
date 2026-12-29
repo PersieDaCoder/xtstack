@@ -1,7 +1,17 @@
 mod support;
 
-use rune::{Key, TextEdit};
+use rune::{Key, Mods};
 use support::Page;
+
+fn click_option(page: &mut Page, name: &str) {
+    let option = page
+        .all()
+        .into_iter()
+        .find(|e| e.role == "option" && e.label.as_deref() == Some(name) && !e.disabled)
+        .unwrap_or_else(|| panic!("no option {name:?}"));
+    let key = option.key.expect("option has no key");
+    page.click(&key);
+}
 
 #[test]
 fn new_item_buttons_and_shortcut_are_gone_everywhere() {
@@ -25,7 +35,7 @@ fn work_filter_finds_tasks_by_assignee_and_tag() {
         s.items[0].tags = "sxp-int-graph-v2".into();
         s.items[0].title = "Graph v2 | Notices".into();
         s.open_work_filter();
-        s.work_filter.assignee = TextEdit::new("Huy Ly");
+        s.work_filter.assignees = vec!["Huy Ly".into()];
     });
     page.settle();
     assert!(page.has("filter-panel") && page.has("task-assignee") && page.has("task-tag") && page.has("filter-state"));
@@ -43,8 +53,8 @@ fn work_filter_finds_tasks_by_assignee_and_tag() {
 
     page.rt.update(|s, _| {
         s.open_work_filter();
-        s.work_filter.assignee = TextEdit::new("");
-        s.work_filter.tag = TextEdit::new("sxp-int-graph-v2");
+        s.work_filter.assignees.clear();
+        s.work_filter.tags = vec!["sxp-int-graph-v2".into()];
     });
     page.settle();
     page.click("task-filter-apply");
@@ -108,6 +118,115 @@ fn assigned_to_searches_people_as_you_type() {
         .expect("typing did not show the matching person");
     let key = option.key.expect("matching option has no key");
     page.click(&key);
-    assert_eq!(page.rt.state.work_filter.assignee.text, "Alex Demo");
+    assert_eq!(page.rt.state.work_filter.assignees, vec!["Alex Demo".to_owned()]);
+    assert!(page.rt.state.work_filter.assignee_pick.is_open(), "choosing a person closed the multi-select picker");
+    assert!(page.rt.state.work_filter.active.is_none(), "choosing a person applied before Apply");
+    assert!(page.under("task-assignee").contains("Assigned to: Alex Demo"), "{}", page.under("task-assignee"));
+    page.click("task-filter-apply");
     assert!(page.rt.state.work_filter.active.as_deref().is_some_and(|a| a.contains("Alex Demo")));
+}
+
+#[test]
+fn work_filter_selects_two_people_and_two_tags_at_once() {
+    let mut page = Page::demo();
+    page.rt.update(|s, _| {
+        s.items[0].assigned_to = "Alex Demo".into();
+        s.items[0].tags = "alpha-tag".into();
+        s.items[0].title = "Multi filter Alpha".into();
+        s.items[1].assigned_to = "Robin Demo".into();
+        s.items[1].tags = "beta-tag".into();
+        s.items[1].title = "Multi filter Beta".into();
+        s.open_work_filter();
+    });
+    page.settle();
+
+    page.click("task-assignee");
+    page.typed("Alex");
+    click_option(&mut page, "Alex Demo");
+    assert_eq!(page.rt.state.work_filter.assignees, vec!["Alex Demo".to_owned()]);
+    assert!(page.rt.state.work_filter.assignee_pick.is_open());
+    for _ in 0..4 {
+        page.press(Key::Backspace, Mods::default());
+    }
+    page.typed("Robin");
+    click_option(&mut page, "Robin Demo");
+    assert_eq!(page.rt.state.work_filter.assignees, vec!["Alex Demo".to_owned(), "Robin Demo".to_owned()]);
+    assert!(page.rt.state.work_filter.assignee_pick.is_open());
+    assert!(page.under("task-assignee").contains("Assigned to: 2"), "{}", page.under("task-assignee"));
+    page.press(Key::Escape, Mods::default());
+    assert!(!page.rt.state.work_filter.assignee_pick.is_open());
+    assert!(page.rt.state.work_filter.open, "Escape closed the filter panel instead of the people picker");
+
+    page.click("task-tag");
+    page.typed("alpha");
+    click_option(&mut page, "alpha-tag");
+    assert_eq!(page.rt.state.work_filter.tags, vec!["alpha-tag".to_owned()]);
+    assert!(page.rt.state.work_filter.tag_pick.is_open());
+    for _ in 0..5 {
+        page.press(Key::Backspace, Mods::default());
+    }
+    page.typed("beta");
+    click_option(&mut page, "beta-tag");
+    assert_eq!(page.rt.state.work_filter.tags, vec!["alpha-tag".to_owned(), "beta-tag".to_owned()]);
+    assert!(page.rt.state.work_filter.tag_pick.is_open());
+    assert!(page.under("task-tag").contains("Tags: 2"), "{}", page.under("task-tag"));
+
+    // Apply works in one click while the tag picker is still open.
+    page.click("task-filter-apply");
+    let state = &page.rt.state;
+    assert!(!state.work_filter.running);
+    let visible: Vec<&str> = state.visible.iter().map(|&i| state.items[i].title.as_str()).collect();
+    assert!(visible.contains(&"Multi filter Alpha") && visible.contains(&"Multi filter Beta"), "{visible:?}");
+    assert!(
+        state.visible.iter().all(|&i| {
+            let item = &state.items[i];
+            matches!(item.assigned_to.as_str(), "Alex Demo" | "Robin Demo") && (item.tags.contains("alpha-tag") || item.tags.contains("beta-tag"))
+        }),
+        "an item outside both OR groups survived"
+    );
+    let summary = page.under("task-filter-summary");
+    assert!(summary.contains("Assigned to Alex Demo, Robin Demo"), "{summary}");
+    assert!(summary.contains("Tags alpha-tag, beta-tag"), "{summary}");
+
+    page.click("clear-filters");
+    assert!(page.rt.state.work_filter.assignees.is_empty() && page.rt.state.work_filter.tags.is_empty());
+    assert!(page.rt.state.work_filter.active.is_none());
+}
+
+#[test]
+fn work_filter_multi_select_toggles_options_and_clear_all_resets() {
+    let mut page = Page::demo();
+    page.click("task-filter");
+    page.click("task-assignee");
+    click_option(&mut page, "Alex Demo");
+    assert_eq!(page.rt.state.work_filter.assignees, vec!["Alex Demo".to_owned()]);
+    click_option(&mut page, "Alex Demo");
+    assert!(page.rt.state.work_filter.assignees.is_empty(), "clicking a selected person did not deselect them");
+    assert!(page.rt.state.work_filter.assignee_pick.is_open());
+    click_option(&mut page, "Alex Demo");
+    click_option(&mut page, "Robin Demo");
+    assert_eq!(page.rt.state.work_filter.assignees.len(), 2);
+    assert!(page.under("task-assignee").contains("Assigned to: 2"));
+    page.press(Key::Escape, Mods::default());
+
+    page.click("task-tag");
+    click_option(&mut page, "BE");
+    click_option(&mut page, "BE");
+    assert!(page.rt.state.work_filter.tags.is_empty(), "clicking a selected tag did not deselect it");
+    assert!(page.rt.state.work_filter.tag_pick.is_open());
+    click_option(&mut page, "BE");
+    click_option(&mut page, "FE");
+    assert_eq!(page.rt.state.work_filter.tags, vec!["BE".to_owned(), "FE".to_owned()]);
+    assert!(page.under("task-tag").contains("Tags: 2"));
+    page.press(Key::Escape, Mods::default());
+    assert!(!page.rt.state.work_filter.tag_pick.is_open());
+    assert!(page.rt.state.work_filter.open, "Escape closed the filter panel instead of the tag picker");
+
+    page.click("task-tag");
+    page.click("filter-clear");
+    assert!(page.rt.state.work_filter.assignees.is_empty());
+    assert!(page.rt.state.work_filter.tags.is_empty());
+    assert!(!page.rt.state.work_filter.assignee_pick.is_open() && !page.rt.state.work_filter.tag_pick.is_open());
+    assert!(page.under("task-assignee").contains("Assigned to") && !page.under("task-assignee").contains("Assigned to:"));
+    assert!(page.under("task-tag").contains("Tags") && !page.under("task-tag").contains("Tags:"));
 }

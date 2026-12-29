@@ -4,12 +4,14 @@ use super::item::references;
 use super::*;
 use crate::dates::millis;
 use crate::model::{
-    Branch, BuildInfo, Check, CheckState, CommitInfo, ItemRef, Iteration, MergeStrategy, PrComment, PrKey, PrOverview, PrStatus, PrThread, Repo, Reviewer,
+    Branch, BuildInfo, Check, CheckState, CommitInfo, ItemRef, Iteration, MergeStrategy, PrComment, PrConflict, PrConflicts, PrKey, PrOverview, PrStatus,
+    PrThread, Repo, Reviewer, main_contributor,
 };
 
 const MERGE_POLICY: &str = "fa4e907d-c16b-4a4c-9dfa-4916e5d171ab";
 const BUILD: &str = "Build (read)";
 const COMMITS: usize = 1000;
+const CONFLICTS: usize = 500;
 
 pub(crate) fn status_name(status: ThreadStatus) -> &'static str {
     match status {
@@ -41,6 +43,30 @@ pub(crate) fn raw_pr(session: &Session, id: u32) -> Result<Value, AdoError> {
         return Err(session.client.error(ErrorKind::Unexpected, "read pull request", "the reply has no pull request".into()));
     }
     Ok(value)
+}
+
+fn conflict(value: &Value) -> Option<PrConflict> {
+    let path = ["/conflictPath", "/originalPath"]
+        .into_iter()
+        .map(|field| text(value, field))
+        .find(|path| !path.trim_matches('/').is_empty())?;
+    Some(PrConflict { path: path.trim_start_matches('/').to_string(), kind: text(value, "/conflictType") })
+}
+
+fn conflicts_of(session: &Session, url: &str) -> Result<PrConflicts, AdoError> {
+    let reply = session.client.get_json(url, "read pull request conflicts", CODE)?;
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for value in list(&reply, "value") {
+        let Some(conflict) = conflict(value) else { continue };
+        if seen.insert(conflict.path.clone()) {
+            files.push(conflict);
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.truncate(CONFLICTS);
+    let total = number(&reply, "/count").unwrap_or(files.len() as u32).max(files.len() as u32);
+    Ok(PrConflicts { total, files })
 }
 
 pub(crate) fn iterations(session: &Session, root: &str) -> Result<Vec<Iteration>, AdoError> {
@@ -290,8 +316,16 @@ pub fn load_overview_with(transport: &dyn Transport, found: Import, key: &PrKey)
     let Some(mut pr) = pull_request(&value, &all, session) else { return Err(format!("the reply has no pull request {}", key.id)) };
     let root = pr_root(&session.connection.org, &value);
     let project_id = text(&value, "/repository/project/id");
+    let has_conflicts = text(&value, "/mergeStatus") == "conflicts";
+    let conflicts_url = format!(
+        "{BASE}/{}/_apis/git/repositories/{}/pullRequests/{}/conflicts?api-version=7.1",
+        session.connection.org,
+        segment(&text(&value, "/repository/id")),
+        key.id
+    );
     let (mut policies, mut status, mut changes, mut turns, mut items, mut merge, mut talk) =
         (Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new()), Ok(Talk::default()));
+    let mut conflicts = Ok::<PrConflicts, AdoError>(PrConflicts::default());
     std::thread::scope(|scope| {
         scope.spawn(|| policies = checks(session, &project_id, key.id));
         scope.spawn(|| status = statuses(session, &root));
@@ -300,6 +334,9 @@ pub fn load_overview_with(transport: &dyn Transport, found: Import, key: &PrKey)
         scope.spawn(|| items = work_item_ids(session, &root));
         scope.spawn(|| merge = strategies(session, &value));
         scope.spawn(|| talk = threads_of(session, &root, &mine));
+        if has_conflicts {
+            scope.spawn(|| conflicts = conflicts_of(session, &conflicts_url));
+        }
     });
     let mut problems = Vec::new();
     fn keep<T: Default>(result: Result<T, AdoError>, problems: &mut Vec<String>) -> T {
@@ -311,6 +348,15 @@ pub fn load_overview_with(transport: &dyn Transport, found: Import, key: &PrKey)
     let threads_loaded = talk.is_ok();
     let talk = keep(talk, &mut problems);
     let turns = keep(turns, &mut problems);
+    let contributors_loaded = changes.is_ok();
+    let all_commits = keep(changes, &mut problems);
+    if contributors_loaded {
+        pr.contributors_loaded = true;
+        if let Some((name, count)) = main_contributor(&all_commits) {
+            pr.main_contributor = name;
+            pr.main_contributor_commits = count;
+        }
+    }
     let mut checks = keep(policies, &mut problems);
     checks.extend(keep(status, &mut problems));
     let ids = keep(items, &mut problems);
@@ -334,11 +380,12 @@ pub fn load_overview_with(transport: &dyn Transport, found: Import, key: &PrKey)
         auto_complete: value.get("autoCompleteSetBy").filter(|v| v.is_object()).map(person),
         reviewers: reviewers(&value, &mine),
         checks,
-        commits: keep(changes, &mut problems),
+        commits: all_commits,
         iterations: turns,
         items,
         strategies: keep(merge, &mut problems),
         threads: talk.threads,
+        conflicts: keep(conflicts, &mut problems),
         my_last: talk.my_last,
         reviewed,
         reader: session.identity.sign_in_name.clone(),
@@ -361,6 +408,20 @@ pub fn load_compare_with(transport: &dyn Transport, found: Import, pr: &PullRequ
 fn read_code<T>(transport: &dyn Transport, found: &Import, place: &Project, read: impl Fn(&Session) -> Result<T, AdoError>) -> Result<T, String> {
     let readers = Readers::open(transport, found, place)?;
     readers.first(read).map(|r| r.0).map_err(|failed| notes(&failed).join("; "))
+}
+
+/// Reads the main contributor for a batch of pull requests, one commit read per pull request.
+/// Each entry is independent: one failed read leaves only that pull request unloaded for now.
+pub fn load_contributors_with(transport: &dyn Transport, found: Import, keys: &[PrKey]) -> Vec<(PrKey, Result<Option<(String, u32)>, String>)> {
+    par_map(keys, |key| {
+        let read = || -> Result<Option<(String, u32)>, String> {
+            let readers = Readers::open(transport, &found, &key.place)?;
+            let root = format!("{}/pullRequests/{}", pr_url(&key.place.org, &key.place.project, &key.repo), key.id);
+            let (all, _) = readers.first(|s| commits(s, &root)).map_err(|failed| notes(&failed).join("; "))?;
+            Ok(main_contributor(&all))
+        };
+        (key.clone(), read())
+    })
 }
 
 pub fn load_repos_with(transport: &dyn Transport, found: Import, place: &Project) -> Result<Vec<Repo>, String> {

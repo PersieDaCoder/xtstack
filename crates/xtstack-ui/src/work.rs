@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 
-use rune::{Color, El, TextEdit, TextHighlight, Tx, col, el, icon, row};
-use rune_kit::{Combobox, ComboboxOption, Dialog, Kit, Menu, MenuItem, TextInput};
+use rune::{Color, El, IntoTextStr, TextEdit, TextHighlight, Tx, col, el, icon, row};
+use rune_kit::{Combobox, ComboboxOption, Dialog, Kit, Menu, MenuItem, TextArea, TextAreaMetrics, TextInput};
 use xtstack_core::model::ItemRef;
 
 use crate::app::{ALL_PROJECTS, App, Body, Change, DELETE_KEY, Extra, Facet, Field, Pane, SEARCH_KEY, Screen, Slot, is_long};
@@ -11,10 +11,10 @@ use crate::choose::{chooser, tags};
 use crate::grid::{self, Col};
 use crate::html::{self, Block};
 use crate::panes;
-use crate::parts::{Look, avatar_fallback, chevron, copy_key, dot, fact, field, hint_for, kind_chip, label, never_enter, note, person_avatar_fit, pill, rule, send_key, status, value, words};
+use crate::parts::{Look, avatar_fallback, chevron, copy_key, dot, fact, field, hint_for, kind_chip, label, never_enter, note, person_avatar_fit, pill, rule, screen_title, section_title, send_key, status, value, words};
 use crate::send::{mark, snag, who};
 use crate::text;
-use crate::theme::{BODY, BODY_LONG, DATA, ITEM_TITLE, diff_grounds, tone};
+use crate::theme::{BODY, BODY_LONG, DATA, ITEM_TITLE, MICRO, diff_grounds, tone};
 
 fn facet_caption(s: &App, facet: Facet) -> String {
     match s.filters.get(&facet) {
@@ -22,6 +22,60 @@ fn facet_caption(s: &App, facet: Facet) -> String {
         Some(want) => format!("{}: {}", facet.label(), want.len()),
         None => facet.label().to_owned(),
     }
+}
+
+/// A compact quiet text action for tight rows (the preview head and the sync strip). Host
+/// Grotesk sentence case, no outline, a soft cell tint on hover: the quiet look without the
+/// pill's wide side padding.
+fn quiet_action(k: &Kit, name: impl Into<String>) -> El {
+    let t = tone(k.dark);
+    let name = name.into();
+    let spoken = name.clone();
+    row()
+        .h(24.0)
+        .px(6.0)
+        .gap(4.0)
+        .items_center()
+        .radius(999.0)
+        .hover_fill(t.ink.alpha(0.06))
+        .role("button")
+        .label(spoken)
+        .focusable(true)
+        .child(words(name, rune::TextStyle { weight: 500.0, ..BODY }, t.second))
+}
+
+/// An underline-only trigger for the filter panel: one hairline under the field (ink when a
+/// value is chosen, 2px marker while its menu is open), no box around it.
+fn flat_trigger(k: &Kit, key: &'static str, width: f32, a11y: String, active: bool, open: bool) -> El {
+    let t = tone(k.dark);
+    row()
+        .key(key)
+        .h(30.0)
+        .w(width)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(2.0)
+        .border_sides([0.0, 0.0, if open { 2.0 } else { 1.0 }, 0.0], if open { t.marker } else if active { t.ink } else { t.outline })
+        .hover_fill(t.ink.alpha(0.04))
+        .role("button")
+        .label(a11y)
+        .focusable(true)
+        .expanded(open)
+}
+
+/// A calm field row in the preview and the item sidebar: mono label, Host prose value, one
+/// hairline under the row. The row's rule becomes the 2px marker while its control has focus.
+fn fact_row(k: &Kit, name: impl IntoTextStr, value: El, active: bool) -> El {
+    let t = tone(k.dark);
+    row()
+        .w_full()
+        .min_h(28.0)
+        .gap(12.0)
+        .items_center()
+        .border_sides([0.0, 0.0, if active { 2.0 } else { 1.0 }, 0.0], if active { t.marker } else { t.hairline })
+        .child(col().w(128.0).child(label(name, t.second).wrap()))
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(value))
 }
 
 fn facet_menu(s: &App, facet: Facet, trigger: El, open: bool) -> Menu {
@@ -48,23 +102,10 @@ fn panel_menu(s: &App, k: &Kit, facet: Facet, width: f32, layer: &mut Vec<El>) -
     let on = s.filters.contains_key(&facet);
     let open = s.open_menu == Some(facet.key());
     let caption = facet_caption(s, facet);
-    let trigger = row()
-        .key(facet.key())
-        .h(30.0)
-        .w(width)
-        .px(8.0)
-        .gap(6.0)
-        .items_center()
-        .radius(2.0)
-        .border(1.0, if on || open { t.ink } else { t.outline })
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(format!("Filter by {caption}"))
-        .focusable(true)
-        .expanded(open)
+    let trigger = flat_trigger(k, facet.key(), width, format!("Filter by {caption}"), on, open)
         .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(facet.key()) { None } else { Some(facet.key()) })
         .child(words(caption, BODY, if on { t.ink } else { t.second }).w(0.0).grow(1.0).min_w(0.0).truncate())
-        .child(chevron(t.second));
+        .child(chevron(if open { t.ink } else { t.second }));
     facet_menu(s, facet, trigger, open).build(k, layer)
 }
 
@@ -97,77 +138,42 @@ fn panel_input(
     get: fn(&mut App) -> Option<&mut TextEdit>,
     width: f32,
 ) -> El {
-    let t = tone(k.dark);
     let input = panel_text_input(k, name, key, hint, edit, get);
     row()
         .h(30.0)
         .w(width)
         .px(8.0)
         .items_center()
-        .radius(2.0)
-        .border(1.0, if edit.focused { t.marker } else { t.outline })
-        .child(col().w(0.0).grow(1.0).min_w(0.0).child(input))
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(field(k, edit.focused, input)))
 }
 
-fn panel_combo(
-    s: &App,
-    k: &Kit,
-    name: &'static str,
-    key: &'static str,
-    hint: &'static str,
-    edit: &TextEdit,
-    get: fn(&mut App) -> Option<&mut TextEdit>,
-    width: f32,
-    menu_key: &'static str,
-    options: Vec<String>,
-    assignee: bool,
-    layer: &mut Vec<El>,
-) -> El {
+fn panel_tags(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
-    let open = s.open_menu == Some(menu_key);
-    let input = panel_text_input(k, name, key, hint, edit, get);
-    let arrow = row()
-        .key(format!("{key}-options"))
-        .size(22.0, 26.0)
-        .center()
-        .radius(2.0)
-        .hover_fill(t.ink.alpha(0.08))
-        .role("button")
-        .label(format!("Choose {name}"))
-        .expanded(open)
-        .focusable(true)
-        .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(menu_key) { None } else { Some(menu_key) })
-        .child(chevron(t.second));
-    let mut menu = Menu::new(format!("{menu_key}-menu")).trigger(arrow).open(open).on_close(|s: &mut App| s.open_menu = None);
-    if open {
-        if options.is_empty() {
-            menu = menu.item(MenuItem::new("No loaded choices; type a value").key(format!("{menu_key}-none")).disabled(true));
-        }
-        for (i, value) in options.into_iter().enumerate() {
-            let pick = value.clone();
-            menu = menu.item(MenuItem::new(value).key(format!("{menu_key}-choice-{i}")).on_select_tx(move |s: &mut App, _: &mut Tx| {
-                if assignee {
-                    s.work_filter.assignee = TextEdit::new(pick.clone());
-                } else {
-                    s.work_filter.tag = TextEdit::new(pick.clone());
-                }
-                s.open_menu = None;
-                s.apply_work_filter();
-            }));
-        }
-    }
-    let arrow = menu.build(k, layer);
-    row()
-        .h(30.0)
-        .w(width)
-        .pl(8.0)
-        .pr(3.0)
-        .gap(4.0)
-        .items_center()
-        .radius(2.0)
-        .border(1.0, if edit.focused || open { t.marker } else { t.outline })
-        .child(col().w(0.0).grow(1.0).min_w(0.0).child(input))
-        .child(arrow)
+    let state = &s.work_filter.tag_pick;
+    let open = state.is_open();
+    let chosen = &s.work_filter.tags;
+    let caption = match chosen.as_slice() {
+        [] => "Tags".to_owned(),
+        [one] => format!("Tags: {one}"),
+        many => format!("Tags: {}", many.len()),
+    };
+    let options: Vec<ComboboxOption> = s.choices(Facet::Tag).into_iter().map(|tag| ComboboxOption::new(tag.clone(), tag)).collect();
+    let trigger = flat_trigger(k, "task-tag", 176.0, format!("Filter by {caption}"), !chosen.is_empty(), open)
+        .child(words(caption, BODY, if chosen.is_empty() { t.second } else { t.ink }).w(0.0).grow(1.0).min_w(0.0).truncate())
+        .child(chevron(if open { t.ink } else { t.second }));
+    Combobox::new("task-tag", state, &options, |s: &mut App| &mut s.work_filter.tag_pick)
+        .label("Tags")
+        .multiple(true)
+        .selected(&s.work_filter.tags)
+        .search_placeholder("Search tags")
+        .search_label("Search tags")
+        .empty_message("No tag matches")
+        .trigger(trigger)
+        .menu_width(260.0)
+        .max_height(280.0)
+        .on_choose(|s: &mut App, id: &str, _: &mut Tx| s.toggle_work_tag(id))
+        .on_remove(|s: &mut App, id: &str, _: &mut Tx| s.toggle_work_tag(id))
+        .build(k, layer)
 }
 
 fn panel_people(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -175,8 +181,12 @@ fn panel_people(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let state = &s.work_filter.assignee_pick;
     let open = state.is_open();
     let query = state.search().text.trim().to_owned();
-    let chosen = s.work_filter.assignee.text.trim().to_owned();
-    let caption = if chosen.is_empty() { "Assigned to".to_owned() } else { chosen.clone() };
+    let chosen = &s.work_filter.assignees;
+    let caption = match chosen.as_slice() {
+        [] => "Assigned to".to_owned(),
+        [one] => format!("Assigned to: {one}"),
+        many => format!("Assigned to: {}", many.len()),
+    };
     let options: Vec<ComboboxOption> = s
         .work_filter_people(&query)
         .into_iter()
@@ -185,39 +195,25 @@ fn panel_people(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             if detail.is_empty() { option } else { option.detail(detail) }
         })
         .collect();
-    let trigger = row()
-        .key("task-assignee")
-        .h(30.0)
-        .w(184.0)
-        .px(8.0)
-        .gap(6.0)
-        .items_center()
-        .radius(2.0)
-        .border(1.0, if open { t.marker } else if !chosen.is_empty() { t.ink } else { t.outline })
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .focusable(true)
-        .label(format!("Filter by Assigned to: {caption}"))
-        .child(words(caption, BODY, if chosen.is_empty() { t.second } else { t.ink }).w(0.0).grow(1.0).min_w(0.0).truncate())
-        .child(chevron(t.second));
+    let trigger = flat_trigger(k, "task-assignee", 184.0, format!("Filter by {caption}"), !chosen.is_empty(), open)
+        .child(words(caption.clone(), BODY, if chosen.is_empty() { t.second } else { t.ink }).w(0.0).grow(1.0).min_w(0.0).truncate())
+        .child(chevron(if open { t.ink } else { t.second }));
     let avatars: HashMap<String, rune::Image> = s.pictures();
     let kc = k.clone();
     let combo = Combobox::new("task-assignee", state, &options, |s: &mut App| &mut s.work_filter.assignee_pick)
         .label("Assigned to")
+        .multiple(true)
+        .selected(&s.work_filter.assignees)
         .external_filter(true)
         .search_placeholder("Search people in this project")
         .search_label("Search people")
         .empty_message(s.work_filter_people_note(&query))
-        .current((!chosen.is_empty()).then_some(chosen.as_str()))
         .trigger(trigger)
         .menu_width(380.0)
         .max_height(280.0)
         .on_search_change(|s: &mut App, query: &str, _: &mut Tx| s.work_filter_people_changed(query))
-        .on_choose(|s: &mut App, id: &str, _: &mut Tx| {
-            s.work_filter.assignee = TextEdit::new(id.to_owned());
-            s.work_filter.assignee_pick.close();
-            s.apply_work_filter();
-        })
+        .on_choose(|s: &mut App, id: &str, _: &mut Tx| s.toggle_work_assignee(id))
+        .on_remove(|s: &mut App, id: &str, _: &mut Tx| s.toggle_work_assignee(id))
         .option_leading(move |option| {
             let label = option.label.as_str();
             if label.is_empty() {
@@ -239,7 +235,6 @@ fn active_filter_count(s: &App) -> usize {
 
 fn filter_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
-    let tags = s.choices(Facet::Tag);
     let mut fields = row()
         .w_full()
         .gap(8.0)
@@ -249,7 +244,7 @@ fn filter_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(panel_menu(s, k, Facet::Kind, 164.0, layer))
         .child(panel_menu(s, k, Facet::State, 146.0, layer))
         .child(panel_menu(s, k, Facet::Sprint, 184.0, layer))
-        .child(panel_combo(s, k, "Tags", "task-tag", "Tags", &s.work_filter.tag, |s| Some(&mut s.work_filter.tag), 176.0, "task-tag", tags, false, layer))
+        .child(panel_tags(s, k, layer))
         .child(panel_input(k, "Title", "task-title", "Title contains", &s.work_filter.text, |s| Some(&mut s.work_filter.text), 176.0))
         .child(panel_menu(s, k, Facet::Account, 146.0, layer));
     if s.project.is_none() {
@@ -262,7 +257,6 @@ fn filter_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .py(10.0)
         .gap(8.0)
         .fill(t.panel)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .child(fields);
     if s.work_filter.running {
         panel = panel.child(words("Searching tasks in Azure DevOps.", BODY, t.second).key("task-filter-running"));
@@ -275,8 +269,18 @@ fn filter_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     } else {
         "Assigned to, Tags and Title search every configured project.".to_owned()
     };
-    let clear = pill(k, "Clear all", Look::Outline).disabled(!s.is_filtered()).on_press(|s: &mut App| s.clear_filters()).build(k).key("filter-clear");
-    let apply = pill(k, "Apply", Look::Primary).disabled(s.work_filter.running).on_press(|s: &mut App| s.apply_work_filter()).build(k).key("task-filter-apply");
+    let pending = !s.work_filter.assignees.is_empty()
+        || !s.work_filter.tags.is_empty()
+        || !s.work_filter.states.is_empty()
+        || !s.work_filter.kinds.is_empty()
+        || !s.work_filter.text.text.trim().is_empty();
+    let clear = pill(k, "Clear all", Look::Quiet).disabled(!s.is_filtered() && !pending).on_press(|s: &mut App| s.clear_filters()).build(k).key("filter-clear");
+    let apply = if s.work_filter.running {
+        pill(k, "Apply", Look::Outline).disabled(true)
+    } else {
+        pill(k, "Apply", Look::Primary)
+    };
+    let apply = apply.on_press(|s: &mut App| s.apply_work_filter()).build(k).key("task-filter-apply");
     panel.child(
         row()
             .w_full()
@@ -308,8 +312,9 @@ fn filters(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let search = field(k, s.search.focused, input).w(search_w).clip_x();
     let mut trailing = row().gap(8.0).items_center();
     if s.is_filtered() {
-        trailing = trailing.child(pill(k, "Clear", Look::Outline).on_press(|s: &mut App| s.clear_filters()).build(k).key("clear-filters"));
+        trailing = trailing.child(pill(k, "Clear", Look::Quiet).on_press(|s: &mut App| s.clear_filters()).build(k).key("clear-filters"));
     }
+    let caption = if count == 0 { "Filter".to_owned() } else { format!("Filter {count}") };
     let label = if count == 0 { "Filter work items".to_owned() } else { format!("Filter work items, {count} active") };
     let button = row()
         .key("task-filter")
@@ -317,17 +322,17 @@ fn filters(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .px(10.0)
         .gap(6.0)
         .items_center()
-        .radius(2.0)
-        .border(1.0, if count > 0 || open { t.ink } else { t.outline })
+        .radius(999.0)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(label)
         .help("Filter work items")
         .focusable(true)
+        .focus_ring(2.0, 1.0, t.marker)
         .expanded(open)
         .on_press(|s: &mut App| s.toggle_work_filter())
         .child(icon(&icons::FILTER, 14.0).color(if count > 0 || open { t.ink } else { t.second }))
-        .child(words(if count == 0 { "Filter".to_owned() } else { format!("Filter {count}") }, BODY, if count > 0 || open { t.ink } else { t.ink }));
+        .child(words(caption, rune::TextStyle { weight: 500.0, ..BODY }, if count > 0 || open { t.ink } else { t.second }));
     trailing = trailing.child(button);
     let bar = row()
         .key("filter-bar")
@@ -347,9 +352,62 @@ fn filters(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     out
 }
 
+/// The multi-select comboboxes keep their popover open while people toggle options. Their
+/// blocking outside-press scrim would otherwise swallow the first click on Apply, Clear all, or
+/// the other picker's trigger. Observe the press first so those controls act in one click.
+fn picker_press(s: &mut App, _button: rune::PointerButton, p: rune::PointerEvent, tx: &mut Tx) {
+    if !s.work_filter.assignee_pick.is_open() && !s.work_filter.tag_pick.is_open() {
+        return;
+    }
+    tx.elements_at::<App>(p.window_x, p.window_y, |s, stack, tx| {
+        let has_key = |key: &str| stack.iter().any(|picked| picked.key() == Some(key));
+        let in_picker = |key: &str| {
+            stack.iter().any(|picked| {
+                picked.key() == Some(key)
+                    || picked.path().split('/').any(|seg| seg == key || seg == format!("{key}-trigger") || seg == format!("{key}-content"))
+            })
+        };
+        let on_trigger = |key: &str| {
+            has_key(key) || stack.iter().any(|picked| picked.path().split('/').any(|seg| seg == format!("{key}-trigger")))
+        };
+        let people_open = s.work_filter.assignee_pick.is_open();
+        let tags_open = s.work_filter.tag_pick.is_open();
+        let in_people = in_picker("task-assignee");
+        let in_tags = in_picker("task-tag");
+        if (people_open && in_people) || (tags_open && in_tags) {
+            return;
+        }
+        if people_open {
+            s.work_filter.assignee_pick.close();
+            s.work_filter.people_open = false;
+            s.work_filter.people_query.clear();
+        }
+        if tags_open {
+            s.work_filter.tag_pick.close();
+        }
+        if has_key("task-filter-apply") {
+            s.apply_work_filter();
+        } else if has_key("filter-clear") || has_key("clear-filters") {
+            s.clear_filters();
+        } else if has_key("task-filter") {
+            s.toggle_work_filter();
+        } else if on_trigger("task-tag") {
+            let cleared = rune_kit::headless::toggle_combobox(&mut s.work_filter.tag_pick, None, "task-tag", tx);
+            if cleared {
+                s.work_filter.tag_pick.search_mut().text.clear();
+            }
+        } else if on_trigger("task-assignee") {
+            let cleared = rune_kit::headless::toggle_combobox(&mut s.work_filter.assignee_pick, None, "task-assignee", tx);
+            if cleared {
+                s.work_filter_people_changed("");
+            }
+        }
+    });
+}
+
 pub fn no_account(k: &Kit) -> El {
     empty(k, "No account is on", "Add an Azure DevOps account, or enable a saved one.")
-        .child(pill(k, "Open accounts", Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.open_accounts(tx)).build(k).key("open-accounts"))
+        .child(pill(k, "Open accounts", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.open_accounts(tx)).build(k).key("open-accounts"))
 }
 
 fn list(s: &App, k: &Kit, width: f32) -> El {
@@ -371,7 +429,7 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
         if s.project.is_none() || s.is_lookup() {
             return page;
         }
-        return page.child(pill(k, "Search all projects", Look::Outline).on_press(|s: &mut App| s.choose_project(ALL_PROJECTS)).build(k).key("all-projects"));
+        return page.child(pill(k, "Search all projects", Look::Quiet).on_press(|s: &mut App| s.choose_project(ALL_PROJECTS)).build(k).key("all-projects"));
     }
     let room = width - 16.0;
     let tight = room < 460.0;
@@ -429,21 +487,26 @@ pub fn trouble_line(s: &App, k: &Kit) -> Option<El> {
 
 fn sync(s: &App, k: &Kit, width: f32) -> El {
     let t = tone(k.dark);
-    let mut bar = row().key("sync").w_full().h(28.0).px(16.0).gap(16.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
+    let mut bar = row().key("sync").w_full().h(32.0).px(16.0).gap(14.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
     let mut orgs = s.choices(Facet::Org);
     if width < 760.0 && orgs.len() > 1 {
-        bar = bar.child(row().gap(6.0).items_center().child(dot(t.active_dot)).child(words(format!("{} orgs loaded", orgs.len()), BODY, t.second)));
+        bar = bar.child(row().gap(5.0).items_center().child(dot(t.active_dot)).child(words(format!("{} orgs loaded", orgs.len()), DATA, t.second)));
         orgs.clear();
     }
     for org in orgs {
-        bar = bar.child(row().gap(6.0).items_center().child(dot(t.active_dot)).child(words(s.loaded_line(&org), BODY, t.second)));
+        bar = bar.child(row().gap(5.0).items_center().child(dot(t.active_dot)).child(words(s.loaded_line(&org), DATA, t.second)));
     }
     bar = bar.child(trouble_line(s, k).unwrap_or_else(|| row().grow(1.0)));
+    if !s.troubles().is_empty() {
+        let retry = quiet_action(k, if s.refreshing { "Reading" } else { "Retry" }).help("Read the work items again").key("sync-retry");
+        let retry = if s.refreshing { retry } else { retry.on_press(|s: &mut App| s.sync_now()) };
+        bar = bar.child(retry);
+    }
     if let Some(active) = &s.work_filter.active {
-        bar = bar.child(words(format!("Filter: {active}"), BODY, t.ink).key("task-filter-summary").truncate());
+        bar = bar.child(words(format!("Filter: {active}"), DATA, t.ink).key("task-filter-summary").truncate());
     }
     if s.ignores_filters() {
-        bar = bar.child(words("Filters ignored for this ID", BODY, t.ink).key("filters-ignored"));
+        bar = bar.child(words("Filters ignored for this ID", DATA, t.ink).key("filters-ignored"));
     }
     let edited = s.edited_keys().len();
     if edited > 0 {
@@ -456,7 +519,7 @@ fn sync(s: &App, k: &Kit, width: f32) -> El {
                 .gap(6.0)
                 .items_center()
                 .radius(2.0)
-                .border(1.0, if s.only_edited { t.ink } else { Color::TRANSPARENT })
+                .border_sides([0.0, 0.0, 1.0, 0.0], if s.only_edited { t.marker } else { Color::TRANSPARENT })
                 .hover_fill(t.ink.alpha(0.06))
                 .role("checkbox")
                 .checked(s.only_edited)
@@ -476,7 +539,7 @@ fn sync(s: &App, k: &Kit, width: f32) -> El {
             (None, false) => None,
         };
         if let Some(line) = line {
-            bar = bar.child(words(line, BODY, if s.stale_at.is_some() { t.ink } else { t.second }).key("synced"));
+            bar = bar.child(words(line, DATA, if s.stale_at.is_some() { t.ink } else { t.second }).key("synced"));
         }
     }
     bar.child(words(format!("{} of {}", s.visible.len(), s.in_scope), DATA, t.second))
@@ -484,10 +547,10 @@ fn sync(s: &App, k: &Kit, width: f32) -> El {
 
 pub fn blocks(s: &App, k: &Kit, source: &str) -> El {
     let t = tone(k.dark);
-    let mut out = col().w_full().gap(6.0);
+    let mut out = col().w_full().gap(10.0);
     for block in html::blocks(source) {
         out = out.child(match block {
-            Block::Heading(content) => words(content, rune::TextStyle { weight: 600.0, ..BODY_LONG }, t.ink).wrap().selectable(true),
+            Block::Heading(content) => section_title(content, t.ink).wrap().selectable(true),
             Block::Paragraph(content) => words(content, BODY_LONG, t.ink).wrap().selectable(true),
             Block::Bullet(content) => row()
                 .w_full()
@@ -499,7 +562,7 @@ pub fn blocks(s: &App, k: &Kit, source: &str) -> El {
                 None => note(k, format!("Picture{}{alt}", if alt.is_empty() { "" } else { ": " })),
             },
             Block::Row(cells) => {
-                let mut line = row().w_full().border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).py(4.0).gap(8.0);
+                let mut line = row().w_full().border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).py(6.0).gap(10.0);
                 for cell in cells {
                     line = line.child(col().w(0.0).grow(1.0).min_w(0.0).child(words(cell, BODY, t.ink).wrap()));
                 }
@@ -515,7 +578,7 @@ fn line(s: &App, k: &Kit, name: &'static str, key: &'static str, which: Field) -
     let edit = draft.field(which);
     if !s.can_write() {
         let shown = if edit.text.is_empty() { "Not set".to_owned() } else { edit.text.clone() };
-        return fact(k, name, value(shown, BODY, tone(k.dark).ink));
+        return fact_row(k, name, value(shown, BODY, tone(k.dark).ink), false);
     }
     let problem = draft.problem_in(which, s.today);
     let hint = s.suggested_remaining().filter(|_| which == Field::Remaining).map_or("Not set".to_owned(), |hours| format!("{hours}: Tab uses the estimate"));
@@ -537,11 +600,11 @@ fn line(s: &App, k: &Kit, name: &'static str, key: &'static str, which: Field) -
         .on_key(App::on_confirm_key)
         .build(k)
         .key(key);
-    let mut control = col().w_full().gap(2.0).child(field(k, edit.focused, input));
+    let mut control = col().w_full().gap(2.0).child(input);
     if let Some(problem) = problem {
         control = control.child(col().w_full().px(6.0).child(words(problem, BODY, tone(k.dark).danger).key(format!("{key}-problem")).w_full().wrap()));
     }
-    fact(k, name, control)
+    fact_row(k, name, control, edit.focused)
 }
 
 fn state_menu(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
@@ -558,7 +621,6 @@ fn state_menu(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
         .px(6.0)
         .gap(6.0)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.outline)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("State: {}", draft.state))
@@ -612,18 +674,17 @@ pub fn id_button(s: &App, k: &Kit, index: usize, key: &'static str) -> El {
 }
 
 fn extra(s: &App, k: &Kit, at: usize, extra: &Extra, layer: &mut Vec<El>) -> El {
-    let t = tone(k.dark);
-    let shown = |name: String, body: El| row().w_full().min_h(28.0).gap(12.0).items_center().child(col().w(128.0).child(label(name, t.second).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(body));
     if !s.can_write() {
-        return shown(extra.name.clone(), value(if extra.value.is_empty() { "Not set".to_owned() } else { extra.value.clone() }, BODY, t.ink));
+        return fact_row(k, extra.name.clone(), value(if extra.value.is_empty() { "Not set".to_owned() } else { extra.value.clone() }, BODY, tone(k.dark).ink), false);
     }
     if !extra.allowed.is_empty() {
-        return shown(extra.name.clone(), chooser(s, k, Slot::Extra(at), layer));
+        let open = s.choosers.get(&Slot::Extra(at)).is_some_and(|c| c.is_open());
+        return fact_row(k, extra.name.clone(), chooser(s, k, Slot::Extra(at), layer), open);
     }
     let blank = TextEdit::new(extra.value.clone());
     let edit = s.draft.as_ref().and_then(|d| d.lines.get(&extra.field)).map_or(&blank, |l| &l.edit);
     let input = TextInput::new(edit).plain().width(None).label(extra.name.clone()).placeholder("Not set").on_edit_opt(move |s: &mut App| s.extra_edit(at)).on_key(App::on_confirm_key).build(k).key(format!("extra-{at}"));
-    shown(extra.name.clone(), field(k, edit.focused, input))
+    fact_row(k, extra.name.clone(), col().w_full().child(input), edit.focused)
 }
 
 fn parent_fact(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>, preview: bool) -> Option<El> {
@@ -632,25 +693,26 @@ fn parent_fact(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>, preview: boo
     let target = s.details.get(&key).and_then(|d| d.parent.clone());
     let open = |target: &ItemRef, label: String| {
         let target = target.clone();
-        pill(k, "Open", Look::Outline)
+        pill(k, "Open", Look::Quiet)
             .help(format!("Open parent {label}"))
             .on_press(move |s: &mut App, _: &mut rune::Tx| s.follow(&target))
             .build(k)
             .key("parent")
     };
+    let active = s.choosers.get(&Slot::Parent).is_some_and(|c| c.is_open());
     if s.can_write() {
         let mut control = row().w_full().gap(8.0).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(chooser(s, k, Slot::Parent, layer)));
         if !preview && let Some(target) = target {
             control = control.child(open(&target, format!("{} {}", target.id, target.title)));
         }
-        Some(fact(k, "Parent", control))
+        Some(fact_row(k, "Parent", control, active))
     } else {
         let label = target.as_ref().map_or_else(|| "No parent".to_owned(), |p| format!("{} {}", p.id, p.title));
         let mut control = row().w_full().gap(8.0).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(value(label.clone(), BODY, t.ink)));
         if !preview && let Some(target) = target {
             control = control.child(open(&target, label));
         }
-        Some(fact(k, "Parent", control))
+        Some(fact_row(k, "Parent", control, false))
     }
 }
 
@@ -658,24 +720,25 @@ fn more_facts(s: &App, k: &Kit, index: usize, facts: El, layer: &mut Vec<El>, pr
     let t = tone(k.dark);
     let item = &s.items[index];
     let mut facts = facts;
+    let open = |slot: Slot| s.choosers.get(&slot).is_some_and(|c| c.is_open());
     if s.can_write() {
         let have = s.draft.as_ref().map(|d| d.tags.clone()).unwrap_or_default();
         facts = facts
-            .child(fact(k, "Priority", chooser(s, k, Slot::Priority, layer)))
-            .child(fact(k, "Area", chooser(s, k, Slot::Area, layer)));
+            .child(fact_row(k, "Priority", chooser(s, k, Slot::Priority, layer), open(Slot::Priority)))
+            .child(fact_row(k, "Area", chooser(s, k, Slot::Area, layer), open(Slot::Area)));
         if let Some(parent) = parent_fact(s, k, index, layer, preview) {
             facts = facts.child(parent);
         }
-        facts = facts.child(fact(k, "Tags", tags(s, k, Slot::Tag, &have, layer)));
+        facts = facts.child(fact_row(k, "Tags", tags(s, k, Slot::Tag, &have, layer), open(Slot::Tag)));
     } else {
         let or = |text: String| if text.is_empty() { "Not set".to_owned() } else { text };
         facts = facts
-            .child(fact(k, "Priority", value(or(item.priority.map(|p| p.to_string()).unwrap_or_default()), BODY, t.ink)))
-            .child(fact(k, "Area", value(item.area.clone(), BODY, t.ink)));
+            .child(fact_row(k, "Priority", value(or(item.priority.map(|p| p.to_string()).unwrap_or_default()), BODY, t.ink), false))
+            .child(fact_row(k, "Area", value(item.area.clone(), BODY, t.ink), false));
         if let Some(parent) = parent_fact(s, k, index, layer, preview) {
             facts = facts.child(parent);
         }
-        facts = facts.child(fact(k, "Tags", value(or(item.tags.clone()), BODY, t.ink)));
+        facts = facts.child(fact_row(k, "Tags", value(or(item.tags.clone()), BODY, t.ink), false));
     }
     for (at, one) in s.extras(index).iter().enumerate() {
         facts = facts.child(extra(s, k, at, one, layer));
@@ -688,15 +751,17 @@ pub fn facts(s: &App, k: &Kit, index: usize, preview: bool, layer: &mut Vec<El>)
     let item = &s.items[index];
     let children = s.child_count(index).map_or("Not loaded".to_owned(), |n| n.to_string());
     let person = if item.assigned_to.is_empty() { "Nobody".to_owned() } else { item.assigned_to.clone() };
+    let open = |slot: Slot| s.choosers.get(&slot).is_some_and(|c| c.is_open());
     let mut facts = col().w_full();
-    if preview && s.can_write() {
-        facts = facts.child(line(s, k, "Title", "edit-title", Field::Title));
-    }
-    facts = facts.child(fact(k, "State", state_menu(s, k, index, layer)));
+    facts = facts.child(fact_row(k, "State", state_menu(s, k, index, layer), s.open_menu == Some("state")));
     facts = if s.can_write() {
-        facts.child(fact(k, "Assignee", chooser(s, k, Slot::Assignee, layer))).child(fact(k, "Sprint", chooser(s, k, Slot::Sprint, layer)))
+        facts
+            .child(fact_row(k, "Assignee", chooser(s, k, Slot::Assignee, layer), open(Slot::Assignee)))
+            .child(fact_row(k, "Sprint", chooser(s, k, Slot::Sprint, layer), open(Slot::Sprint)))
     } else {
-        facts.child(fact(k, "Assignee", row().w_full().min_w(0.0).px(6.0).child(person_avatar_fit(s, k, &person, BODY, t.ink, 24.0)))).child(fact(k, "Sprint", value(item.iteration.clone(), BODY, t.ink)))
+        facts
+            .child(fact_row(k, "Assignee", row().w_full().min_w(0.0).px(6.0).child(person_avatar_fit(s, k, &person, BODY, t.ink, 24.0)), false))
+            .child(fact_row(k, "Sprint", value(item.iteration.clone(), BODY, t.ink), false))
     };
     facts = facts
         .child(line(s, k, "Remaining", "edit-remaining", Field::Remaining))
@@ -706,7 +771,7 @@ pub fn facts(s: &App, k: &Kit, index: usize, preview: bool, layer: &mut Vec<El>)
     if !preview {
         return more_facts(s, k, index, facts, layer, preview);
     }
-    facts.child(fact(k, "Children", value(children, BODY, t.ink)))
+    facts.child(fact_row(k, "Children", value(children, BODY, t.ink), false))
 }
 
 pub fn pending(s: &App, k: &Kit) -> El {
@@ -727,16 +792,18 @@ pub fn review_button(s: &App, k: &Kit) -> El {
 }
 
 fn review_button_named(s: &App, k: &Kit, name: &str) -> El {
-    pill(k, name, Look::Primary).disabled(!s.can_review()).on_press(|s: &mut App| s.open_review()).build(k).key("review-changes")
+    let ready = s.can_review();
+    let look = if ready { Look::Primary } else { Look::Outline };
+    pill(k, name, look).disabled(!ready).on_press(|s: &mut App| s.open_review()).build(k).key("review-changes")
 }
 
 pub fn delete_button(s: &App, k: &Kit) -> El {
-    pill(k, "Delete", Look::Danger).disabled(!s.can_write()).on_press(|s: &mut App| s.open_delete()).build(k).key("delete-item")
+    pill(k, "Delete", Look::Quiet).disabled(!s.can_write()).on_press(|s: &mut App| s.open_delete()).build(k).key("delete-item")
 }
 
 pub fn more_menu(s: &App, k: &Kit, _with_open: bool, layer: &mut Vec<El>) -> El {
     let open = s.open_menu == Some("more-actions");
-    let trigger = pill(k, "More", Look::Outline)
+    let trigger = pill(k, "More", Look::Quiet)
         .help("More actions")
         .on_press(|s: &mut App| s.open_menu = if s.open_menu == Some("more-actions") { None } else { Some("more-actions") })
         .build(k)
@@ -756,6 +823,45 @@ pub fn more_menu(s: &App, k: &Kit, _with_open: bool, layer: &mut Vec<El>) -> El 
     .build(k, layer)
 }
 
+/// The preview's title: one Saira field, editable in place like the Item screen. The title is
+/// never repeated as a separate fact row.
+fn title_field(s: &App, k: &Kit, index: usize) -> El {
+    let t = tone(k.dark);
+    let item = &s.items[index];
+    let shown = |content: String| words(content, ITEM_TITLE, t.ink).key("detail-title").role("heading").wrap().selectable(true);
+    let Some(draft) = &s.draft else { return shown(item.title.clone()) };
+    if !s.can_write() {
+        return shown(item.title.clone());
+    }
+    let edit = &draft.title;
+    let mut large = k.clone();
+    large.metrics.text_area = Some(TextAreaMetrics { style: ITEM_TITLE, padding: 0.0 });
+    let input = TextArea::new(edit)
+        .plain()
+        .width(None)
+        .auto_grow(1, 3)
+        .label("Title")
+        .placeholder("Enter a title")
+        .on_edit_opt(|s: &mut App| s.draft.as_mut().map(|d| &mut d.title))
+        .on_change(|s: &mut App, _| {
+            if let Some(draft) = &mut s.draft
+                && draft.title.text.contains('\n')
+            {
+                let line = draft.title.text.replace('\n', " ");
+                draft.title.amend_text(line);
+            }
+        })
+        .on_key_preview(|_: &mut App, ev, _: &mut Tx| ev.key == rune::Key::Enter && !ev.mods.cmd)
+        .on_key(App::on_confirm_key)
+        .build(&large)
+        .key("edit-title");
+    let mut out = col().key("detail-title").w_full().gap(2.0).child(field(k, edit.focused, input));
+    if let Some(problem) = draft.problem_in(Field::Title, s.today) {
+        out = out.child(words(problem, BODY, t.danger).key("edit-title-problem"));
+    }
+    out
+}
+
 pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let pane = col().key("detail").h_full().fill(t.panel);
@@ -763,7 +869,7 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         return pane.child(empty(k, "No item selected", "Select a row to read it. Press Enter to open it."));
     };
     let item = &s.items[index];
-    let open = pill(k, "Open", Look::Outline)
+    let open = quiet_action(k, "Open")
         .help("Open on its own screen (Enter)")
         .on_press(|s: &mut App, tx: &mut Tx| {
             if let Some(index) = s.selected_index() {
@@ -771,17 +877,21 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
                 s.focus_screen(tx);
             }
         })
-        .build(k)
         .key("open-item");
+    // Quiet mono metadata row: org at the left when there is room, then the item's own
+    // identity and status, ending with the way out to its own screen.
     let head = row()
+        .key("detail-head")
         .w_full()
-        .gap(8.0)
+        .min_w(0.0)
+        .gap(5.0)
         .items_center()
-        .child(words(item.org.clone(), DATA, t.second).truncate())
+        .children((width >= 400.0).then(|| words(item.org.clone(), MICRO, t.second).w(0.0).grow(1.0).min_w(0.0).truncate()))
+        .children((width < 400.0).then(|| row().grow(1.0)))
         .child(id_button(s, k, index, "detail-id"))
-        .child(kind_chip(k, item.kind.clone()))
-        .child(row().grow(1.0))
-        .children((width >= 400.0).then(|| words(format!("rev {}", item.rev), DATA, t.second)))
+        .children((width >= 340.0).then(|| kind_chip(k, item.kind.clone())))
+        .child(status(k, s.shown_state(index)))
+        .children((width >= 360.0).then(|| words(format!("rev {}", item.rev), MICRO, t.second)))
         .child(open);
     let body = col()
         .key(format!("detail-body-{}", s.item_key(index)))
@@ -793,12 +903,12 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .label("Work item detail")
         .px(16.0)
         .py(12.0)
-        .gap(12.0)
+        .gap(16.0)
         .child(head)
-        .child(words(item.title.clone(), ITEM_TITLE, t.ink).key("detail-title").wrap().selectable(true))
+        .child(title_field(s, k, index))
         .children((s.home == Screen::Sprint && item.kind != "Task").then(|| {
             row().w_full().child(
-                pill(k, "Add task", Look::Outline)
+                pill(k, "Add task", Look::Quiet)
                     .help("Add a task to this story (A)")
                     .on_press(|s: &mut App, tx: &mut Tx| s.start_new_item(tx))
                     .build(k)
@@ -811,18 +921,46 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .child(rule(k))
         .child(text::body(s, k, Body::Criteria, "criteria", &item.acceptance_html, 12, layer));
     let note = s.is_outside().then(|| row().key("not-in-filter").gap(6.0).items_center().child(dot(t.marker)).child(words("Not in this filter", BODY, t.ink)));
+    // The footer only speaks when it has something to say: a read-only data set, a field
+    // problem, or unsent changes. A clean editable item keeps just the action bar.
+    let show_pending = !s.can_write() || s.draft.as_ref().and_then(|d| d.problem(s.today)).is_some() || !s.pending().is_empty();
+    let review = if width < 310.0 { review_button_named(s, k, "Review") } else { review_button(s, k) };
+    let actions = row().w_full().gap(6.0).items_center().child(row().grow(1.0));
+    let actions = if width >= 400.0 { actions.child(delete_button(s, k)) } else { actions.child(more_menu(s, k, true, layer)) };
+    let actions = actions.child(review);
     let foot = col()
         .w_full()
         .px(16.0)
-        .py(10.0)
-        .gap(8.0)
+        .py(12.0)
+        .gap(10.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
         .children(note)
-        .child(pending(s, k));
-    let review = if width < 310.0 { review_button_named(s, k, "Review") } else { review_button(s, k) };
-    let actions = row().w_full().gap(8.0).child(row().grow(1.0)).child(review);
-    let actions = if width >= 400.0 { actions.child(delete_button(s, k)) } else { actions.child(more_menu(s, k, true, layer)) };
-    pane.child(body).child(foot.child(actions))
+        .children(show_pending.then(|| pending(s, k)))
+        .child(actions);
+    pane.child(body).child(foot)
+}
+
+/// The page's own title row: Saira "My work" with a mono count/scope line. It spans the list
+/// and the preview so the screen reads as one bench. (Syncing stays on the top bar's one icon.)
+fn page_head(s: &App, k: &Kit) -> El {
+    let t = tone(k.dark);
+    let scope = s.current_project().map_or_else(|| "All projects".to_owned(), |p| format!("{} / {}", p.org, p.project));
+    let count = format!("{} of {} items", s.visible.len(), s.in_scope);
+    let filters = active_filter_count(s);
+    let mut meta = format!("{count}  \u{00B7}  {scope}");
+    if filters > 0 {
+        meta.push_str(&format!("  \u{00B7}  {filters} {}", if filters == 1 { "filter" } else { "filters" }));
+    }
+    row()
+        .key("screen-head")
+        .w_full()
+        .h(56.0)
+        .px(16.0)
+        .gap(12.0)
+        .items_center()
+        .clip_x()
+        .child(screen_title("My work", t.ink).key("screen-title").role("heading"))
+        .child(words(meta, DATA, t.second).key("work-meta").w(0.0).grow(1.0).min_w(0.0).truncate())
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
@@ -831,18 +969,19 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let left = col().key("work-list").h_full().child(filters(s, k, width, layer)).child(rule(k)).child(list(s, k, width)).child(sync(s, k, width));
     let pane = panes::shown(s, Pane::Preview, window, span);
     let body = panes::split(s, k, Pane::Preview, window, span, left, detail(s, k, pane, layer));
+    let head = page_head(s, k);
     let t = tone(k.dark);
     let foot = row()
         .key("work-foot")
         .w_full()
-        .h(28.0)
+        .h(32.0)
         .px(16.0)
         .items_center()
         .fill(t.panel)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
         .child(row().grow(1.0))
         .child(crate::account_button(s, k));
-    col().key("work").w_full().grow(1.0).min_h(0.0).child(body).child(foot)
+    col().key("work").w_full().grow(1.0).min_h(0.0).child(head).child(rule(k)).child(body).child(foot).on_any_press(picker_press)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -863,21 +1002,18 @@ fn marked(k: &Kit, content: &str, mark: Mark, ranges: &[std::ops::Range<usize>])
     if mark == Mark::Removed { line.strikes(ranges.iter().map(|r| (r.start, r.end, Some(t.danger)))) } else { line }
 }
 
-fn cell(content: El) -> El {
-    col().w(0.0).grow(1.0).min_w(0.0).child(content)
-}
-
 fn text_changes(k: &Kit, old: &str, new: &str) -> El {
     let t = tone(k.dark);
     let mut out = col().w_full();
     for line in changes::lines(old, new) {
-        let base = row().w_full().px(8.0).py(3.0).gap(8.0);
-        let sign = |mark: &'static str, ink| row().w(10.0).child(words(mark, DATA, ink));
+        let base = row().w_full().items_stretch().border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
+        let sign = |mark: &'static str, ink| row().w(24.0).px(8.0).py(3.0).border_sides([0.0, 1.0, 0.0, 0.0], t.hairline).child(words(mark, DATA, ink));
+        let content = |body: El| col().w(0.0).grow(1.0).min_w(0.0).px(8.0).py(3.0).child(body);
         out = out.child(match line {
-            Line::Folded(count) => base.fill(t.panel).child(sign(" ", t.second)).child(words(format!("{count} lines without a change"), BODY, t.second)),
-            Line::Same(text) => base.child(sign(" ", t.second)).child(cell(words(text, BODY, t.second).wrap())),
-            Line::Removed(text, ranges) => base.fill(ground(k, Mark::Removed, false)).child(sign("\u{2212}", t.ink)).child(cell(marked(k, &text, Mark::Removed, &ranges))),
-            Line::Added(text, ranges) => base.fill(ground(k, Mark::Added, false)).child(sign("+", t.ink)).child(cell(marked(k, &text, Mark::Added, &ranges))),
+            Line::Folded(count) => base.fill(t.lift).child(sign(" ", t.second)).child(content(words(format!("{count} lines without a change"), BODY, t.second))),
+            Line::Same(text) => base.child(sign(" ", t.second)).child(content(words(text, BODY, t.second).wrap())),
+            Line::Removed(text, ranges) => base.fill(ground(k, Mark::Removed, false)).child(sign("\u{2212}", t.ink)).child(content(marked(k, &text, Mark::Removed, &ranges))),
+            Line::Added(text, ranges) => base.fill(ground(k, Mark::Added, false)).child(sign("+", t.ink)).child(content(marked(k, &text, Mark::Added, &ranges))),
         });
     }
     out
@@ -889,35 +1025,62 @@ fn change_key(change: &Change) -> String {
     format!("change-{}", change.field.to_lowercase().replace(' ', "-"))
 }
 
-fn name_cell(k: &Kit, change: &Change) -> El {
+fn field_name(k: &Kit, change: &Change) -> El {
     let t = tone(k.dark);
-    let name = col().w(FIELD_W).gap(4.0).items_start().child(words(change.field.clone(), BODY, t.ink));
+    let name = col().gap(3.0).items_start().child(words(change.field.clone(), BODY, t.ink));
     if change.server.is_some() && change.mine { name.child(words("Both changed", BODY, t.danger).key("both")) } else { name }
+}
+
+fn field_cell(k: &Kit, change: &Change) -> El {
+    let t = tone(k.dark);
+    col().w(FIELD_W).px(8.0).py(8.0).border_sides([0.0, 1.0, 0.0, 0.0], t.hairline).child(field_name(k, change))
+}
+
+fn value_cell(k: &Kit, content: El, tint: Option<Color>, rule: bool) -> El {
+    let t = tone(k.dark);
+    let mut c = col().w(0.0).grow(1.0).min_w(0.0).px(8.0).py(8.0).child(content);
+    if rule {
+        c = c.border_sides([0.0, 1.0, 0.0, 0.0], t.hairline);
+    }
+    if let Some(tint) = tint { c = c.fill(tint); }
+    c
 }
 
 fn short_change(k: &Kit, change: &Change, conflict: bool) -> El {
     let t = tone(k.dark);
     let (gone, added) = changes::words(&change.old, &change.new);
-    let after = |new: &str, ranges: &[std::ops::Range<usize>]| {
-        if new.is_empty() { cell(words("Empty", BODY, t.ink)) } else { cell(marked(k, new, Mark::Added, ranges)) }
-    };
-    let quiet = || cell(words("\u{2013}", BODY, t.second).label("No change"));
+    let empty = |ink| col().w_full().child(words("Empty", BODY, ink));
+    let no_change = || col().w_full().child(words("\u{2013}", BODY, t.second).label("No change"));
     let before = if change.old.is_empty() {
-        cell(words("Empty", BODY, t.second))
+        value_cell(k, empty(t.second), None, true)
     } else if conflict {
-        cell(words(change.old.clone(), BODY, t.second).wrap())
+        value_cell(k, words(change.old.clone(), BODY, t.second).wrap(), Some(ground(k, Mark::Removed, false)), true)
     } else {
-        cell(marked(k, &change.old, Mark::Removed, &gone))
+        value_cell(k, marked(k, &change.old, Mark::Removed, &gone), Some(ground(k, Mark::Removed, false)), true)
     };
-    let mut line = row().key(change_key(change)).w_full().py(8.0).gap(12.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(name_cell(k, change)).child(before);
+    let mut line = row().key(change_key(change)).w_full().items_start().border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(field_cell(k, change)).child(before);
     if conflict {
         line = line.child(match &change.server {
-            Some(server) => after(server, &changes::words(&change.old, server).1),
-            None => quiet(),
+            Some(server) if !server.is_empty() => {
+                value_cell(k, marked(k, server, Mark::Added, &changes::words(&change.old, server).1), Some(ground(k, Mark::Added, false)), true)
+            }
+            Some(_) => value_cell(k, empty(t.ink), None, true),
+            None => value_cell(k, no_change(), None, true),
         });
     }
-    let line = line.child(if change.mine { after(&change.new, &added) } else { quiet() });
-    if conflict { line } else { line.child(drop_button(k, change)) }
+    let after = if !change.mine {
+        value_cell(k, no_change(), None, !conflict)
+    } else if change.new.is_empty() {
+        value_cell(k, empty(t.ink), None, !conflict)
+    } else {
+        value_cell(k, marked(k, &change.new, Mark::Added, &added), Some(ground(k, Mark::Added, false)), !conflict)
+    };
+    let line = line.child(after);
+    if conflict {
+        line
+    } else {
+        line.child(col().w(28.0).py(8.0).items_center().child(drop_button(k, change)))
+    }
 }
 
 fn drop_button(k: &Kit, change: &Change) -> El {
@@ -940,11 +1103,15 @@ fn drop_button(k: &Kit, change: &Change) -> El {
 
 fn long_change(k: &Kit, change: &Change) -> El {
     let t = tone(k.dark);
-    let mut out = col().key(change_key(change)).w_full().py(8.0).gap(6.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(if change.server.is_none() { row().w_full().child(name_cell(k, change).grow(1.0)).child(drop_button(k, change)) } else { name_cell(k, change).w_full() });
+    let mut head = row().w_full().items_start().gap(8.0).child(col().w(0.0).grow(1.0).min_w(0.0).items_start().child(field_name(k, change)));
+    if change.server.is_none() {
+        head = head.child(drop_button(k, change));
+    }
+    let mut out = col().key(change_key(change)).w_full().py(8.0).gap(6.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(head);
     if let Some(server) = &change.server {
-        out = out.child(words("On server", BODY, t.second)).child(text_changes(k, &change.old, server));
+        out = out.child(row().w_full().pl(8.0).child(label("On server", t.second))).child(text_changes(k, &change.old, server));
         if change.mine {
-            out = out.child(words("Your draft", BODY, t.second));
+            out = out.child(row().w_full().pl(8.0).child(label("Your draft", t.ink)));
         }
     }
     if change.mine && change.old == change.new {
@@ -959,12 +1126,21 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let Some(item) = s.index_of(&review.item).map(|i| &s.items[i]) else { return };
     let expired = s.review_expired();
     let conflict = review.conflict.is_some();
-    let heading = |content: &'static str| col().w(0.0).grow(1.0).child(label(content, t.second));
-    let mut head = row().w_full().gap(12.0).h(24.0).items_center().border_sides([0.0, 0.0, 1.0, 0.0], t.outline).child(row().w(FIELD_W).child(label("Field", t.second))).child(heading("Old"));
+    let heading = |content: &'static str, rule: bool| {
+        let h = row().w(0.0).grow(1.0).min_w(0.0).h(28.0).px(8.0).items_center();
+        let h = if rule { h.border_sides([0.0, 1.0, 0.0, 0.0], t.hairline) } else { h };
+        h.child(label(content, t.second))
+    };
+    let mut head = row()
+        .w_full()
+        .items_stretch()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+        .child(row().w(FIELD_W).h(28.0).px(8.0).items_center().border_sides([0.0, 1.0, 0.0, 0.0], t.hairline).child(label("Field", t.second)))
+        .child(heading("Old", true));
     if conflict {
-        head = head.child(heading("On server"));
+        head = head.child(heading("On server", true));
     }
-    let head = head.child(heading(if conflict { "Your draft" } else { "New" })).children((!conflict).then(|| row().w(24.0)));
+    let head = head.child(heading(if conflict { "Your draft" } else { "New" }, !conflict)).children((!conflict).then(|| row().w(28.0)));
     let (long, short): (Vec<&Change>, Vec<&Change>) = review.changes.iter().partition(|c| is_long(&c.field));
     let mut body = col()
         .key("review-body")
@@ -993,7 +1169,9 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         pill(k, "Build review again", Look::Primary).on_press(|s: &mut App| s.open_review()).build(k).key("review-rebuild")
     } else {
         let name = if s.out.unsure.is_some() { "Check and send" } else { "Update" };
-        never_enter(pill(k, &format!("{name} {}  {}", item.id, send_key()), Look::Primary).disabled(!s.may_send(&item.org, &item.project, false)).on_press(|s: &mut App, tx: &mut Tx| s.send_review(tx)).build(k).key("review-confirm"))
+        let ready = s.may_send(&item.org, &item.project, false);
+        let look = if ready { Look::Primary } else { Look::Outline };
+        never_enter(pill(k, &format!("{name} {}  {}", item.id, send_key()), look).disabled(!ready).on_press(|s: &mut App, tx: &mut Tx| s.send_review(tx)).build(k).key("review-confirm"))
     };
     let foot = row().w_full().gap(8.0).items_center().child(mark(s, k)).child(row().grow(1.0)).child(cancel).child(send);
     Dialog::new("review", "REVIEW CHANGES").open(true).width(if conflict { 880.0 } else { 720.0 }).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.close_review()).build(k, layer);
@@ -1010,9 +1188,9 @@ pub fn errors_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let mut head = row().w_full().gap(8.0).items_center().child(dot(if trouble.red { t.danger } else { t.second })).child(words(trouble.line, BODY, ink).w(0.0).grow(1.0).min_w(0.0).wrap().selectable(true));
         if !trouble.org.is_empty() {
             let org = trouble.org.clone();
-            head = head.child(pill(k, "Open token page", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.browse_tokens(&org, tx)).build(k).key(format!("error-token-{i}")));
+            head = head.child(pill(k, "Open token page", Look::Quiet).on_press(move |s: &mut App, tx: &mut Tx| s.browse_tokens(&org, tx)).build(k).key(format!("error-token-{i}")));
         }
-        head = head.child(pill(k, if s.refreshing { "Reading" } else { "Retry" }, Look::Outline).disabled(s.refreshing).on_press(|s: &mut App| s.sync_now()).build(k).key(format!("error-retry-{i}")));
+        head = head.child(pill(k, if s.refreshing { "Reading" } else { "Retry" }, Look::Quiet).disabled(s.refreshing).on_press(|s: &mut App| s.sync_now()).build(k).key(format!("error-retry-{i}")));
         let mut entry = col().key(format!("error-{i}")).w_full().py(8.0).gap(4.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(head);
         if !trouble.org.is_empty() {
             let last = s.last_read(&trouble.org).map_or("No complete read yet.".to_owned(), |at| format!("Last complete read: {at}."));

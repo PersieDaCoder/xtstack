@@ -1,10 +1,10 @@
 use xtstack_core::accounts::{Finding, Holder, Place, Reach, SCOPES};
 use rune::{El, Tx, col, row, secret_input};
-use rune_kit::{Checkbox, Dialog, Kit, Menu, MenuItem, TextInput};
+use rune_kit::{Dialog, Kit, Menu, MenuItem, TextInput};
 
 use crate::app::{App, Flow, Goal, Mode, Step, Wait, days_left, left_text, WARN_DAYS};
-use crate::parts::{Look, avatar_at, chevron, chip, dot, field, label, machine, never_enter, note, pill, rule, send_key, vault, words};
-use crate::theme::{BODY, BODY_LONG, DATA, ITEM_TITLE, tone};
+use crate::parts::{Look, avatar_at, chevron, chip, dot, field, label, machine, never_enter, note, pill, rule, screen_title, section_title, send_key, vault, words};
+use crate::theme::{BODY, BODY_LONG, BODY_SMALL, DATA, HEADING, ITEM_TITLE, tone};
 
 const NAME_W: f32 = 200.0;
 const CELL_W: f32 = 132.0;
@@ -37,6 +37,53 @@ fn busy(s: &App) -> bool {
     s.keyring.waiting.is_some()
 }
 
+/// A quiet text action in danger ink. Used for Remove so it stays readable without an outline.
+fn quiet_danger(k: &Kit, name: &'static str, key: String, title: String, disabled: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let t = tone(k.dark);
+    let text = rune::TextStyle { weight: 500.0, ..BODY };
+    let ink = if disabled { t.third } else { t.danger };
+    let button = row()
+        .key(key)
+        .h(28.0)
+        .px(12.0)
+        .items_center()
+        .justify_center()
+        .radius(999.0)
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .aria_disabled(disabled)
+        .child(words(name.to_owned(), text, ink));
+    if disabled { button } else { button.hover_fill(t.danger.alpha(if k.dark { 0.08 } else { 0.06 })).on_press(press) }
+}
+
+/// A flat square checkbox row: a hairline square at rest, a marker square and tick when on.
+fn check_row(k: &Kit, key: String, name: String, on: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let t = tone(k.dark);
+    row()
+        .key(key)
+        .w_full()
+        .min_h(30.0)
+        .gap(8.0)
+        .items_center()
+        .hover_fill(t.ink.alpha(0.04))
+        .role("checkbox")
+        .label(name.clone())
+        .checked(on)
+        .focusable(true)
+        .on_press(press)
+        .child(
+            row()
+                .size(16.0, 16.0)
+                .items_center()
+                .justify_center()
+                .radius(2.0)
+                .border(1.0, if on { t.marker } else { t.hairline })
+                .children(on.then(|| words("\u{2713}", BODY, t.marker))),
+        )
+        .child(words(name, BODY, t.ink))
+}
+
 fn reach(k: &Kit, finding: &Finding) -> El {
     let t = tone(k.dark);
     let (name, mark, ink) = match finding.reach {
@@ -60,21 +107,23 @@ fn trouble(s: &App, k: &Kit) -> Option<El> {
         row()
             .key("accounts-trouble")
             .w_full()
-            .px(12.0).py(12.0)
+            .px(12.0)
+            .py(10.0)
             .gap(12.0)
             .items_start()
-            .radius(2.0)
-            .border(1.0, t.danger)
+            .fill(t.panel)
+            .border_sides([0.0, 0.0, 0.0, 2.0], t.danger)
             .child(
                 col()
                     .w(0.0)
                     .grow(1.0)
                     .min_w(0.0)
                     .gap(4.0)
+                    .child(words("Could not check the account", ITEM_TITLE, t.ink))
                     .child(words(trouble.cause.clone(), BODY_LONG, t.danger).wrap())
                     .child(words(trouble.fix.clone(), BODY_LONG, t.ink).wrap()),
             )
-            .child(pill(k, "Close", Look::Outline).on_press(|s: &mut App| s.keyring.trouble = None).build(k).key("accounts-trouble-close")),
+            .child(pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.keyring.trouble = None).build(k).key("accounts-trouble-close")),
     )
 }
 
@@ -84,17 +133,41 @@ fn list_bar(s: &App, k: &Kit) -> El {
     let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
     let mut orgs: Vec<&str> = book.holders.iter().map(|h| h.org.as_str()).collect();
     orgs.dedup();
-    let mut bar = row().w_full().h(52.0).px(16.0).gap(12.0).items_center();
     let state = match s.keyring.waiting {
         Some((_, wait)) => wait.text().to_owned(),
         None => format!("{}, {}, {}", plural(book.holders.len(), "PAT"), plural(orgs.len(), "organization"), plural(book.places.len(), "project")),
     };
-    bar = bar.child(words(state, BODY, t.second).key("accounts-state")).child(row().grow(1.0));
+    let mut actions = row().gap(4.0).items_center();
     if s.keyring.can_import {
-        bar = bar.child(pill(k, "Import old PATs", Look::Outline).disabled(busy(s)).help("Read ~/.config/xp-kb/ado-credentials.json once. The file is not changed.").on_press(|s: &mut App, tx: &mut Tx| s.import_old(tx)).build(k).key("accounts-import"));
+        actions = actions.child(
+            pill(k, "Import old PATs", Look::Quiet)
+                .disabled(busy(s))
+                .help("Read ~/.config/xp-kb/ado-credentials.json once. The file is not changed.")
+                .on_press(|s: &mut App, tx: &mut Tx| s.import_old(tx))
+                .build(k)
+                .key("accounts-import"),
+        );
     }
-    bar = bar.child(pill(k, "Settings", Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.open_settings(tx)).build(k).key("accounts-settings"));
-    bar.child(pill(k, "Add account or project", Look::Primary).disabled(busy(s)).on_press(|s: &mut App, tx: &mut Tx| s.add_account(tx)).build(k).key("accounts-add"))
+    actions = actions.child(pill(k, "Settings", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.open_settings(tx)).build(k).key("accounts-settings"));
+    let add_look = if busy(s) { Look::Outline } else { Look::Primary };
+    actions = actions.child(
+        pill(k, "Add account or project", add_look)
+            .disabled(busy(s))
+            .on_press(|s: &mut App, tx: &mut Tx| s.add_account(tx))
+            .build(k)
+            .key("accounts-add"),
+    );
+    row()
+        .key("screen-head")
+        .w_full()
+        .px(16.0)
+        .pt(8.0)
+        .pb(6.0)
+        .gap(10.0)
+        .items_center()
+        .child(screen_title("Accounts", t.ink).key("screen-title").role("heading"))
+        .child(words(state, BODY_SMALL, t.second).key("accounts-state").w(0.0).grow(1.0).min_w(0.0).truncate())
+        .child(actions)
 }
 
 fn heads(k: &Kit, names: &[(&'static str, f32)]) -> El {
@@ -169,47 +242,75 @@ fn card(s: &App, k: &Kit, holder: &Holder) -> El {
     let t = tone(k.dark);
     let id = format!("{}/{}", holder.org, holder.account);
     let on = holder.enabled;
-    let act = |name: &'static str, key: &str, look: Look, off: bool, run: Act| {
+    let title = format!("{} on {}", holder.account, holder.org);
+    let act = |name: &'static str, key: &str, off: bool, run: Act| {
         let (org, account) = (holder.org.clone(), holder.account.clone());
-        pill(k, name, look).disabled(off || busy(s)).on_press(move |s: &mut App, tx: &mut Tx| run(s, &org, &account, tx)).build(k).key(format!("{key}-{id}")).label(format!("{name}: {} on {}", holder.account, holder.org))
+        pill(k, name, Look::Quiet)
+            .disabled(off || busy(s))
+            .on_press(move |s: &mut App, tx: &mut Tx| run(s, &org, &account, tx))
+            .build(k)
+            .key(format!("{key}-{id}"))
+            .label(format!("{name}: {} on {}", holder.account, holder.org))
     };
+    let (org, account) = (holder.org.clone(), holder.account.clone());
+    let remove = quiet_danger(
+        k,
+        "Remove",
+        format!("remove-{id}"),
+        format!("Remove: {} on {}", holder.account, holder.org),
+        busy(s),
+        move |s: &mut App, _: &mut Tx| s.keyring.removing = Some((org.clone(), account.clone())),
+    );
     let head = row()
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .items_center()
-                .child(avatar_at(s, k, &holder.account, 28.0))
-                .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(format!("{} on {}", holder.account, holder.org), BODY_LONG, t.ink).truncate()))
-                .children((!on).then(|| chip(k, "Off"))),
-        );
+        .child(avatar_at(s, k, &holder.account, 28.0))
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(title, HEADING, t.ink).truncate()))
+        .children((!on).then(|| chip(k, "Off")));
     let actions = row()
         .w_full()
-        .gap(8.0)
+        .gap(2.0)
         .items_center()
         .flex_wrap()
-        .child(act("Check again", "check", Look::Outline, !on, |s, org, account, tx| s.check_access(org, account, tx)))
-        .child(act("Replace PAT", "replace", Look::Outline, false, |s, org, account, tx| s.replace_pat(org, account, tx)))
-        .child(act("Add project", "more", Look::Outline, !on, |s, org, account, tx| s.add_project(org, account, tx)))
+        .child(act("Check again", "check", !on, |s, org, account, tx| s.check_access(org, account, tx)))
+        .child(act("Replace PAT", "replace", false, |s, org, account, tx| s.replace_pat(org, account, tx)))
+        .child(act("Add project", "more", !on, |s, org, account, tx| s.add_project(org, account, tx)))
         .child(if on {
-            act("Disable", "toggle", Look::Outline, false, |s, org, account, tx| s.enable_account(org, account, false, tx))
+            act("Disable", "toggle", false, |s, org, account, tx| s.enable_account(org, account, false, tx))
         } else {
-            act("Enable", "toggle", Look::Outline, false, |s, org, account, tx| s.enable_account(org, account, true, tx))
+            act("Enable", "toggle", false, |s, org, account, tx| s.enable_account(org, account, true, tx))
         })
-        .child(act("Remove", "remove", Look::Danger, false, |s, org, account, _| s.keyring.removing = Some((org.to_owned(), account.to_owned()))));
-    let head = col().w_full().gap(8.0).child(head).child(actions);
-    let line = row()
+        .child(remove);
+    let meta = row()
         .w_full()
         .gap(16.0)
         .items_center()
         .flex_wrap()
         .child(expiry_text(s, k, holder))
-        .child(words(format!("Last check {}", when(&holder.checked)), BODY, t.second))
-        .child(row().gap(6.0).items_center().child(words("Project list", BODY, t.second)).child(reach(k, &holder.listing)));
-    col().key(format!("account-{id}")).w_full().px(12.0).py(6.0).gap(5.0).radius(2.0).border(1.0, t.hairline).child(head).child(line).child(access_rows(k, holder))
+        .child(words(format!("Last check {}", when(&holder.checked)), DATA, t.second))
+        .child(row().gap(6.0).items_center().child(words("Project list", DATA, t.second)).child(reach(k, &holder.listing)));
+    col()
+        .key(format!("account-{id}"))
+        .w_full()
+        .gap(0.0)
+        .child(col().w_full().px(12.0).pt(10.0).pb(6.0).gap(6.0).child(head).child(actions))
+        .child(col().w_full().px(12.0).pb(9.0).child(meta))
+        .child(rule(k))
+        .child(col().w_full().px(12.0).pt(8.0).pb(10.0).child(access_rows(k, holder)))
+}
+
+/// One flat Night Band ledger: hairline-divided account records, not stacked cards.
+fn ledger(s: &App, k: &Kit, holders: &[Holder]) -> El {
+    let t = tone(k.dark);
+    let mut out = col().key("accounts-ledger").w_full().gap(0.0).fill(t.panel).border_sides([1.0, 0.0, 1.0, 0.0], t.hairline);
+    for (i, holder) in holders.iter().enumerate() {
+        if i > 0 {
+            out = out.child(rule(k));
+        }
+        out = out.child(card(s, k, holder));
+    }
+    out
 }
 
 fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>) -> El {
@@ -222,21 +323,20 @@ fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>
     let press = key.clone();
     let trigger = row()
         .key(key.clone())
-        .h(28.0)
+        .h(30.0)
         .w_full()
         .min_w(0.0)
-        .px(6.0)
-        .gap(4.0)
+        .px(4.0)
+        .gap(6.0)
         .items_center()
-        .radius(2.0)
-        .border(1.0, t.outline)
+        .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline })
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("{kind} of {}: {caption}", place.project))
         .focusable(true)
         .expanded(open)
         .on_press(move |s: &mut App| s.keyring.menu = if s.keyring.menu.as_ref() == Some(&press) { None } else { Some(press.clone()) })
-        .children(now.as_ref().map(|account| avatar_at(s, k, account, 22.0)))
+        .children(now.as_ref().map(|account| avatar_at(s, k, account, 20.0)))
         .child(row().w(0.0).grow(1.0).min_w(0.0).child(words(caption, BODY, t.ink).truncate()))
         .child(chevron(t.second));
     let mut menu = Menu::new(format!("{key}-menu")).trigger(trigger).open(open).on_close(|s: &mut App| s.keyring.menu = None);
@@ -258,13 +358,15 @@ fn places(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut out = col()
         .key("places")
         .w_full()
-        .px(12.0).py(12.0)
-        .radius(2.0)
-        .border(1.0, t.hairline)
+        .px(12.0)
+        .py(6.0)
+        .gap(0.0)
+        .fill(t.panel)
+        .border_sides([1.0, 0.0, 1.0, 0.0], t.hairline)
         .child(note(k, "My work, Sprint and Query use the work account. Pull requests use the code account. If that account cannot read, another account of the same organization reads, and the page says so."))
-        .child(row().h(6.0));
+        .child(row().h(2.0));
     if s.keyring.book.places.iter().any(|p| !p.confirmed) {
-        out = out.child(words("The app suggested some of these accounts. Correct them if needed, then press Confirm.", BODY, t.ink).key("places-suggested").wrap()).child(row().h(6.0));
+        out = out.child(words("The app suggested some of these accounts. Correct them if needed, then press Confirm.", BODY, t.ink).key("places-suggested").wrap()).child(row().h(2.0));
     }
     let with_confirm = s.keyring.book.places.iter().any(|p| !p.confirmed);
     let mut header = row()
@@ -294,14 +396,19 @@ fn places(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         if with_confirm {
             line = line.child(
                 row().w(CONFIRM_W).justify_end().children((!place.confirmed).then(|| {
-                    pill(k, "Confirm", Look::Outline).disabled(busy(s)).help("The app suggested these accounts").on_press(move |s: &mut App, tx: &mut Tx| s.route(same.clone(), tx)).build(k).key(format!("confirm-{id}")).label(format!("Confirm the accounts of {}", place.project))
+                    pill(k, "Confirm", Look::Quiet).disabled(busy(s)).help("The app suggested these accounts").on_press(move |s: &mut App, tx: &mut Tx| s.route(same.clone(), tx)).build(k).key(format!("confirm-{id}")).label(format!("Confirm the accounts of {}", place.project))
                 })),
             );
         }
         let line = line.child(
-            row().w(REMOVE_W).justify_end().child(
-                pill(k, "Remove", Look::Outline).disabled(busy(s)).on_press(move |s: &mut App, tx: &mut Tx| s.drop_place(&org, &project, tx)).build(k).key(format!("drop-{id}")).label(format!("Remove project {}", place.project)),
-            ),
+            row().w(REMOVE_W).justify_end().child(quiet_danger(
+                k,
+                "Remove",
+                format!("drop-{id}"),
+                format!("Remove project {}", place.project),
+                busy(s),
+                move |s: &mut App, tx: &mut Tx| s.drop_place(&org, &project, tx),
+            )),
         );
         out = out.child(rule(k)).child(line);
     }
@@ -312,22 +419,41 @@ fn list(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let mut body = col().w_full().px(16.0).py(7.0).gap(8.0).children(trouble(s, k));
     if !s.keyring.notes.is_empty() {
-        let mut notes = col().key("accounts-notes").w_full().px(12.0).py(12.0).gap(6.0).radius(2.0).border(1.0, t.outline);
+        let mut notes = col()
+            .key("accounts-notes")
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .fill(t.panel)
+            .border_sides([1.0, 0.0, 1.0, 0.0], t.hairline)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(section_title("Import notes", t.ink).role("heading"))
+                    .child(row().grow(1.0))
+                    .child(pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.keyring.notes.clear()).build(k).key("accounts-notes-close")),
+            );
         for line in &s.keyring.notes {
             notes = notes.child(words(line.clone(), BODY, t.ink).wrap());
         }
-        let close = pill(k, "Close", Look::Outline).on_press(|s: &mut App| s.keyring.notes.clear()).build(k).key("accounts-notes-close");
-        body = body.child(notes.child(row().child(close)));
+        body = body.child(notes);
     }
     let holders = &s.keyring.book.holders;
     if holders.is_empty() {
-        body = body.child(words("No account is saved.", ITEM_TITLE, t.ink)).child(note(k, "Add an account to read your work items and pull requests."));
+        if busy(s) {
+            body = body.child(words("Reading the saved accounts", ITEM_TITLE, t.ink).key("accounts-loading")).child(note(k, "The accounts show when the credential store answers."));
+        } else {
+            body = body.child(words("No account is saved.", ITEM_TITLE, t.ink)).child(note(k, "Add an account to read your work items and pull requests."));
+        }
     }
     if !s.keyring.book.places.is_empty() {
-        body = body.child(label("Projects", t.second)).child(places(s, k, layer));
+        body = body.child(section_title("Projects", t.ink).role("heading")).child(places(s, k, layer));
     }
     if !holders.is_empty() {
-        body = body.child(label("Accounts and PATs", t.second)).children(holders.iter().map(|h| card(s, k, h)));
+        body = body.child(section_title("Accounts and PATs", t.ink).role("heading")).child(ledger(s, k, holders));
         body = body.child(note(k, format!("Write scopes are not tested, because a test needs a write. PATs are in the {} only.", vault())));
     }
     col().key("accounts-list").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(body)
@@ -336,12 +462,12 @@ fn list(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 fn step_list(k: &Kit, flow: &Flow) -> El {
     let t = tone(k.dark);
     let now = flow.at();
-    let mut out = col().key("flow-steps").w(220.0).h_full().px(16.0).py(16.0).gap(4.0).border_sides([0.0, 1.0, 0.0, 0.0], t.hairline);
+    let mut out = col().key("flow-steps").w(220.0).h_full().px(16.0).py(16.0).gap(2.0).border_sides([0.0, 1.0, 0.0, 0.0], t.hairline);
     for (i, step) in flow.steps().iter().enumerate() {
         let ink = if i == now { t.ink } else { t.second };
-        let mut line = row().w_full().h(28.0).px(8.0).gap(10.0).items_center().child(words(format!("{}", i + 1), DATA, ink)).child(words(step.name(), BODY, ink));
+        let mut line = row().w_full().h(30.0).px(8.0).gap(10.0).items_center().child(words(format!("{}", i + 1), DATA, if i == now { t.ink } else { t.second })).child(words(step.name(), BODY, ink));
         if i == now {
-            line = line.fill(t.chosen);
+            line = line.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker);
         }
         if i < now {
             line = line.child(row().grow(1.0)).child(words("Done", BODY, t.active));
@@ -382,6 +508,11 @@ fn flow_view(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
         Step::Summary => "Save",
         _ => "Next",
     };
+    let progress = match blocked {
+        Some(text) if busy(s) => row().gap(6.0).items_center().child(dot(t.marker)).child(words(text, BODY, t.second).key("flow-blocked").truncate()),
+        Some(text) => row().child(words(text, BODY, t.second).key("flow-blocked").truncate()),
+        None => row(),
+    };
     let foot = row()
         .w_full()
         .h(52.0)
@@ -389,13 +520,19 @@ fn flow_view(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
         .gap(8.0)
         .items_center()
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
-        .child(row().w(0.0).grow(1.0).min_w(0.0).children(blocked.map(|b| words(b, BODY, t.second).key("flow-blocked").truncate())))
-        .child(pill(k, "Cancel", Look::Outline).disabled(locked).on_press(|s: &mut App, tx: &mut Tx| s.cancel_flow(tx)).build(k).key("flow-cancel"))
+        .child(row().w(0.0).grow(1.0).min_w(0.0).items_center().child(progress))
+        .child(pill(k, "Cancel", Look::Quiet).disabled(locked).on_press(|s: &mut App, tx: &mut Tx| s.cancel_flow(tx)).build(k).key("flow-cancel"))
         .children((flow.at() > 0).then(|| {
             let back = crate::parts::icon_pill(k, &crate::icons::BACK, "Back", "Previous step").key("flow-back").aria_disabled(locked);
             if locked { back } else { back.on_press(|s: &mut App, tx: &mut Tx| s.flow_back(tx)) }
         }))
-        .child(never_enter(pill(k, &format!("{next}  {}", send_key()), Look::Primary).disabled(blocked.is_some()).on_press(|s: &mut App, tx: &mut Tx| s.flow_next(tx)).build(k).key("flow-next")));
+        .child(never_enter(
+            pill(k, &format!("{next}  {}", send_key()), if blocked.is_some() { Look::Outline } else { Look::Primary })
+                .disabled(blocked.is_some())
+                .on_press(|s: &mut App, tx: &mut Tx| s.flow_next(tx))
+                .build(k)
+                .key("flow-next"),
+        ));
     col().key("flow").w_full().grow(1.0).min_h(0.0).child(page).child(foot)
 }
 
@@ -430,12 +567,13 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                 let open = s.keyring.menu.as_deref() == Some("flow-account");
                 let trigger = row()
                     .key("flow-account")
-                    .h(28.0)
-                    .px(8.0)
+                    .h(30.0)
+                    .w_full()
+                    .max_w(420.0)
+                    .px(4.0)
                     .gap(6.0)
                     .items_center()
-                    .radius(2.0)
-                    .border(1.0, t.outline)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline })
                     .hover_fill(t.ink.alpha(0.06))
                     .role("button")
                     .label(format!("Account: {caption}"))
@@ -451,7 +589,7 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                         menu = menu.item(MenuItem::new(name).key(format!("flow-account-{i}")).checked(option == flow.account).on_select_tx(move |s: &mut App, _: &mut Tx| s.choose_flow_account(option.clone())));
                     }
                 }
-                out = out.child(label("Account", t.second)).child(row().child(menu.build(k, layer)));
+                out = out.child(label("Account", t.second)).child(row().w_full().child(menu.build(k, layer)));
             }
         }
     }
@@ -460,7 +598,7 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
             k,
             "The app reads ~/.config/xp-kb/ado-credentials.json once, tests each PAT with read-only calls and saves it in the credential store of the system. It does not change the file.",
         ));
-        out = out.child(row().child(pill(k, "Import old PATs", Look::Outline).disabled(busy(s)).on_press(|s: &mut App, tx: &mut Tx| s.import_old(tx)).build(k).key("flow-import")));
+        out = out.child(row().child(pill(k, "Import old PATs", Look::Quiet).disabled(busy(s)).on_press(|s: &mut App, tx: &mut Tx| s.import_old(tx)).build(k).key("flow-import")));
     }
     out
 }
@@ -498,7 +636,7 @@ fn scopes(k: &Kit, flow: &Flow) -> El {
         .child(words(format!("{who}Create a PAT for the organization {} only. Do not select \"All accessible organizations\".", flow.org), BODY_LONG, t.ink).wrap())
         .child(table)
         .child(note(k, "A PAT for work items only does not need Code and Build. A PAT for reviews only can have Work Items (read)."))
-        .child(row().gap(12.0).items_center().child(pill(k, "Open token page", Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.open_token_page(tx)).build(k).key("flow-open-page")))
+        .child(row().gap(12.0).items_center().child(pill(k, "Open token page", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.open_token_page(tx)).build(k).key("flow-open-page")))
         .child(words(xtstack_core::accounts::token_page(&flow.org), BODY, t.second).key("flow-page").wrap())
 }
 
@@ -538,7 +676,7 @@ fn token(s: &App, k: &Kit, flow: &Flow) -> El {
         .child(label("Expiry date, optional", t.second))
         .child(field(k, flow.expires.focused, expires))
         .child(read.key("flow-expiry").wrap())
-        .child(row().child(pill(k, "Open token page", Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.open_token_page(tx)).build(k).key("flow-open-page")))
+        .child(row().child(pill(k, "Open token page", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.open_token_page(tx)).build(k).key("flow-open-page")))
 }
 
 fn access(s: &App, k: &Kit, flow: &Flow) -> El {
@@ -559,7 +697,7 @@ fn access(s: &App, k: &Kit, flow: &Flow) -> El {
         .child(note(k, format!("{} on {}. If this is the wrong account, go back and paste another PAT.", verdict.display_name, verdict.org)));
     let mut table = col().key("flow-access").w_full().child(heads(k, &[("Scope", 260.0), ("Result", CELL_W)]));
     let mut line = |name: String, finding: &Finding| {
-        let mut block = col().w_full().py(5.0).gap(4.0).child(row().w_full().h(18.0).gap(12.0).items_center().child(cell(words(name, BODY, t.ink).truncate(), 260.0)).child(cell(reach(k, finding), CELL_W)));
+        let mut block = col().w_full().py(8.0).gap(6.0).child(row().w_full().h(20.0).gap(12.0).items_center().child(cell(words(name, BODY, t.ink).truncate(), 260.0)).child(cell(reach(k, finding), CELL_W)));
         if !finding.note.is_empty() {
             block = block.child(words(finding.note.clone(), BODY, t.second).wrap());
         }
@@ -607,7 +745,7 @@ fn projects(s: &App, k: &Kit, flow: &Flow) -> El {
         out = out.child(words("The PAT cannot list the projects. Type each project name.", BODY_LONG, t.ink).key("flow-no-list").wrap()).child(note(k, verdict.listing.note.clone()));
     }
     if let Some(name) = s.typed_project() {
-        out = out.child(row().child(crate::parts::pill_exact(k, &format!("Add {name}"), Look::Outline).on_press(|s: &mut App| s.add_typed_project()).build(k).key("flow-add-typed")));
+        out = out.child(row().child(crate::parts::pill_exact(k, &format!("Add {name}"), Look::Quiet).on_press(|s: &mut App| s.add_typed_project()).build(k).key("flow-add-typed")));
     }
     let mut rows = col().key("flow-projects").w_full();
     let saved = flow.account.as_ref().and_then(|a| s.keyring.book.holder(&flow.org, a));
@@ -616,7 +754,7 @@ fn projects(s: &App, k: &Kit, flow: &Flow) -> El {
         let pick = name.clone();
         let there = saved.is_some_and(|h| h.on(name).is_some());
         let caption = if there { format!("{name} (already added)") } else { name.clone() };
-        rows = rows.child(rule(k)).child(row().w_full().h(32.0).items_center().child(Checkbox::new(chosen).label(caption).on_toggle(move |s: &mut App| s.pick_project(&pick)).build(k).key(format!("pick-{name}"))));
+        rows = rows.child(rule(k)).child(check_row(k, format!("pick-{name}"), caption, chosen, move |s: &mut App, _: &mut Tx| s.pick_project(&pick)));
     }
     out.child(rows)
 }
@@ -629,7 +767,7 @@ fn summary(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
         (false, Ok(Some(day))) => day.to_string(),
         _ => "Not set".to_owned(),
     };
-    let fact = |name: &'static str, value: String| row().w_full().min_h(28.0).gap(12.0).items_center().child(row().w(120.0).child(label(name, t.second))).child(row().w(0.0).grow(1.0).min_w(0.0).child(words(value, BODY, t.ink).wrap()));
+    let fact = |name: &'static str, value: String| row().w_full().min_h(32.0).gap(14.0).items_center().child(row().w(120.0).child(label(name, t.second))).child(row().w(0.0).grow(1.0).min_w(0.0).child(words(value, BODY, t.ink).wrap()));
     let mut out = col()
         .key("flow-summary")
         .w_full()
@@ -640,8 +778,8 @@ fn summary(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                 .child(
                     row()
                         .w_full()
-                        .min_h(28.0)
-                        .gap(12.0)
+                        .min_h(32.0)
+                        .gap(14.0)
                         .items_center()
                         .child(row().w(120.0).child(label("Account", t.second)))
                         .child(
@@ -705,7 +843,7 @@ pub fn remove_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .gap(8.0)
                 .items_center()
                 .child(avatar_at(s, k, account, 28.0))
-                .child(words(format!("{account} on {org}"), BODY_LONG, t.ink).w(0.0).grow(1.0).min_w(0.0).wrap()),
+                .child(words(format!("{account} on {org}"), HEADING, t.ink).w(0.0).grow(1.0).min_w(0.0).wrap()),
         )
         .child(note(k, format!("This deletes the PAT that this app saved in the {}, and the account in this app. Other accounts stay.", vault())))
         .child(note(k, "The PAT still works in Azure DevOps. Revoke it on the token page if you do not need it."));
@@ -713,7 +851,7 @@ pub fn remove_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .gap(8.0)
         .child(row().grow(1.0))
-        .child(never_enter(pill(k, "Keep", Look::Outline).on_press(|s: &mut App| s.keyring.removing = None).build(k).key("remove-keep")).autofocus())
+        .child(never_enter(pill(k, "Keep", Look::Quiet).on_press(|s: &mut App| s.keyring.removing = None).build(k).key("remove-keep")).autofocus())
         .child(never_enter(pill(k, "Remove account", Look::Danger).on_press(|s: &mut App, tx: &mut Tx| s.confirm_remove(tx)).build(k).key("remove-confirm")));
     Dialog::new("remove", "REMOVE ACCOUNT").open(true).width(520.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.keyring.removing = None).build(k, layer);
 }

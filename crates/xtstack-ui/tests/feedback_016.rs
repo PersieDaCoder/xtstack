@@ -1,6 +1,6 @@
 mod support;
 
-use rune::TextEdit;
+use rune::{Key, Mods, TextEdit};
 use support::Page;
 use xtstack_ui::app::{App, Mode, PrPage, Screen, Stored, Tab};
 
@@ -23,7 +23,10 @@ fn pull_requests_can_be_filtered_by_repository_and_creator() {
         .unwrap_or_else(|| panic!("typing {stub:?} did not show repository {repo:?}"));
     let key = option.key.expect("matching repository has no key");
     page.click(&key);
-    assert_eq!(page.rt.state.pr_repo.as_deref(), Some(repo.as_str()));
+    assert!(page.rt.state.pr_repos.contains(repo.as_str()));
+    assert!(page.rt.state.pr_repo_pick.is_open(), "multi-select should stay open for another repository");
+    page.press(Key::Escape, Mods::default());
+    assert!(!page.rt.state.pr_repo_pick.is_open());
     assert!(!page.rt.state.pr_visible.is_empty());
     assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.prs[i].repo == repo));
     assert!(page.under("pr-filters").contains(&repo));
@@ -48,7 +51,9 @@ fn pull_requests_can_be_filtered_by_repository_and_creator() {
         .unwrap_or_else(|| panic!("typing {stub:?} did not show creator {creator:?}"));
     let key = option.key.expect("matching creator has no key");
     page.click(&key);
-    assert_eq!(page.rt.state.pr_creator.as_deref(), Some(creator.as_str()));
+    assert!(page.rt.state.pr_creators.contains(creator.as_str()));
+    assert!(page.rt.state.pr_creator_pick.is_open(), "multi-select should stay open for another creator");
+    page.press(Key::Escape, Mods::default());
     assert!(!page.rt.state.pr_visible.is_empty());
     assert!(page.rt.state.pr_visible.iter().all(|&i| {
         let pr = &page.rt.state.prs[i];
@@ -63,17 +68,21 @@ fn pull_requests_can_be_filtered_by_repository_and_creator() {
     page.settle();
     assert!(page.says("No pull requests match"));
     assert!(page.rt.state.pr_visible.is_empty());
+    let clear = page.get("pr-clear-filters").expect("filters should stay clearable");
+    assert_eq!(clear.role, "button");
+    assert_eq!(clear.label.as_deref(), Some("Clear filters"));
+    assert_eq!(page.under("pr-clear-filters").trim(), "", "Clear filters should be an icon, not a text button");
     page.click("pr-clear-filters");
-    assert!(page.rt.state.pr_repo.is_none() && page.rt.state.pr_creator.is_none() && !page.rt.state.pr_filtered());
+    assert!(page.rt.state.pr_repos.is_empty() && page.rt.state.pr_creators.is_empty() && !page.rt.state.pr_filtered());
     assert!(!page.has("pr-clear-filters"));
 }
 
 #[test]
-fn pull_requests_are_sorted_by_creation_and_show_last_updated() {
+fn pull_requests_are_sorted_by_latest_update_and_show_last_updated() {
     let mut page = Page::scene("inbox-active", true);
     let state = &page.rt.state;
-    let created: Vec<i64> = state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&state.prs[i].created).unwrap()).collect();
-    assert!(created.windows(2).all(|pair| pair[0] <= pair[1]), "{created:?}");
+    let updated: Vec<i64> = state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(state.prs[i].last_updated()).unwrap()).collect();
+    assert!(updated.windows(2).all(|pair| pair[0] >= pair[1]), "PRs are not newest-updated first: {updated:?}");
     let at = state.pr_visible.iter().copied().find(|&i| state.prs[i].required || state.prs[i].conflicts).expect("no demo pull request with a flag");
     let key = state.pr_key(at);
     let row = page.under(&key);
@@ -155,14 +164,14 @@ fn mine_hides_the_creator_filter_and_switching_tabs_clears_it() {
     assert!(page.get("pr-search").unwrap().path.starts_with(&page.get("pr-controls").unwrap().path));
     page.rt.update(|s, _| s.set_pr_creator(Some("Sam Sample".into())));
     page.settle();
-    assert_eq!(page.rt.state.pr_creator.as_deref(), Some("Sam Sample"));
+    assert!(page.rt.state.pr_creators.contains("Sam Sample"));
     page.click("tab-mine");
     assert!(!page.has("pr-creator"));
-    assert!(page.rt.state.pr_creator.is_none(), "a hidden creator filter must not keep filtering Mine");
+    assert!(page.rt.state.pr_creators.is_empty(), "a hidden creator filter must not keep filtering Mine");
 }
 
 #[test]
-fn pull_request_statuses_tint_the_row_without_rendering_tags() {
+fn pull_request_statuses_tint_the_row_and_show_a_status_badge() {
     let mut page = Page::scene("inbox-active", true);
     let state = &page.rt.state;
     let draft = state.pr_visible.iter().copied().find(|&i| state.prs[i].draft).expect("no draft pull request");
@@ -170,11 +179,12 @@ fn pull_request_statuses_tint_the_row_without_rendering_tags() {
     let normal = state.pr_visible.iter().copied().find(|&i| !state.prs[i].draft && !state.prs[i].auto_complete).expect("no ordinary pull request");
     let (draft, auto, normal) = (state.pr_key(draft), state.pr_key(auto), state.pr_key(normal));
     let plain_fill = page.get(&normal).unwrap().fill.hex();
-    for (key, status, help) in [(&draft, "Draft", "Draft pull request"), (&auto, "Auto-complete", "Auto-complete pull request")] {
+    assert!(page.under(&normal).to_uppercase().contains("ACTIVE"), "the ordinary row needs a visible ACTIVE badge: {}", page.under(&normal));
+    for (key, status, help, badge) in [(&draft, "Draft", "Draft pull request", "DRAFT"), (&auto, "Auto-complete", "Auto-complete pull request", "AUTO-COMPLETE")] {
         let row = page.get(key).unwrap();
         assert_ne!(row.fill.hex(), plain_fill, "{status} must slightly tint its row");
         assert_eq!(row.help.as_deref(), Some(help));
-        assert!(!page.under(key).lines().any(|line| line == status), "{status} is still shown as a tag: {}", page.under(key));
+        assert!(page.under(key).to_uppercase().contains(badge), "{status} needs a visible status badge: {}", page.under(key));
     }
     assert_ne!(page.get(&draft).unwrap().fill.hex(), page.get(&auto).unwrap().fill.hex());
 
@@ -184,7 +194,7 @@ fn pull_request_statuses_tint_the_row_without_rendering_tags() {
     let row = page.get(&key).unwrap();
     assert_eq!(row.help.as_deref(), Some("Completed pull request"));
     assert_ne!(row.fill.hex(), plain_fill);
-    assert!(!page.under(&key).lines().any(|line| line == "Completed"), "Completed is still shown as a tag: {}", page.under(&key));
+    assert!(page.under(&key).to_uppercase().contains("COMPLETED"), "Completed needs a visible status badge: {}", page.under(&key));
 }
 
 #[test]

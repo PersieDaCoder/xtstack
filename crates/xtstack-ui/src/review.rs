@@ -1,5 +1,5 @@
-use xtstack_core::model::{Thread, ThreadStatus, Vote};
-use rune::{El, Tx, col, row};
+use xtstack_core::model::{Comment, PrStatus, Thread, ThreadStatus, Vote};
+use rune::{El, Tx, col, el, icon, row};
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{Dialog, FileNode, Kit, Menu, MenuItem, SegmentedControl, TextArea, Tree, TreeItem, TreeStyle};
@@ -8,14 +8,63 @@ use crate::app::{App, COMPOSE_KEY, Compose, DraftComment, FileMark, Pane, Submit
 use crate::panes;
 use crate::pull;
 use crate::send::{mark, snag, who};
-use crate::parts::{Look, Picker, avatar_at, chevron, chip, dot, field, icon_pill, label, never_enter, note, person_avatar, picker, pill, rule, send_key, words};
-use crate::theme::{self, BODY, BODY_SMALL, CODE, DATA, ITEM_TITLE, diff_look, tone};
+use crate::parts::{Look, Picker, PrPhase, avatar_at, chevron, chip, dot, field, icon_pill, label, never_enter, note, page_tab, person_avatar, picker, pill, pr_badge, rule, section_title, send_key, words};
+use crate::theme::{self, BODY, BODY_SMALL, CODE, DATA, ITEM_TITLE, PR_ROUTE, PR_ROUTE_NARROW, PR_TITLE, PR_TITLE_NARROW, diff_look, tone};
 use crate::work::empty;
 
 const VOTES: [Vote; 5] = [Vote::Approved, Vote::ApprovedWithSuggestions, Vote::NoVote, Vote::Waiting, Vote::Rejected];
 
 fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A secondary text action with no pill padding: Host Grotesk sentence case, a cell tint on
+/// hover, and a 28px row so the touch target stays comfortable while the ink lines up with the
+/// column edge. Decision pills (Resolve, Comment, Submit, Complete) keep their pill outline.
+pub(crate) fn quiet(k: &Kit, key: impl Into<String>, name: &str, help: &str, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    let t = tone(k.dark);
+    let action = row()
+        .key(key.into())
+        .min_w(28.0)
+        .h(28.0)
+        .px(4.0)
+        .items_center()
+        .radius(2.0)
+        .hover_fill(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }))
+        .role("button")
+        .label(name.to_owned())
+        .focusable(true)
+        .on_press(act)
+        .child(words(name.to_owned(), rune::TextStyle { weight: 500.0, ..BODY }, t.second));
+    if help.is_empty() { action } else { action.help(help) }
+}
+
+/// A quiet action that may be unavailable; an unavailable action takes no focus and no press.
+pub(crate) fn quiet_if(k: &Kit, key: impl Into<String>, name: &str, help: &str, enabled: bool, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+    if enabled {
+        quiet(k, key, name, help, act)
+    } else {
+        let t = tone(k.dark);
+        let action = row()
+            .key(key.into())
+            .min_w(28.0)
+            .h(28.0)
+            .px(4.0)
+            .items_center()
+            .radius(2.0)
+            .role("button")
+            .label(name.to_owned())
+            .disabled(true)
+            .child(words(name.to_owned(), rune::TextStyle { weight: 500.0, ..BODY }, t.second));
+        if help.is_empty() { action } else { action.help(help) }
+    }
+}
+
+/// A filled Primary pill while it can act; when unavailable it becomes an outline pill with
+/// readable Dim ink instead of a 45%-opacity wash, so a disabled action never looks like a
+/// smudged button. Keys, labels and press behaviour stay the same.
+pub(crate) fn primary_or_outline(k: &Kit, name: &str, enabled: bool) -> rune_kit::Button {
+    pill(k, name, if enabled { Look::Primary } else { Look::Outline })
 }
 
 fn composer(k: &Kit, compose: &Compose) -> El {
@@ -46,8 +95,8 @@ fn composer(k: &Kit, compose: &Compose) -> El {
         .child(
             row()
                 .gap(8.0)
-                .child(pill(k, if compose.editing.is_some() { "Save draft" } else { "Add to draft" }, Look::Primary).disabled(compose.body.text.trim().is_empty()).on_press(|s: &mut App| s.add_to_draft()).build(k).key("compose-add"))
-                .child(pill(k, if compose.editing.is_some() { "Undo edit" } else { "Discard" }, Look::Outline).help("Esc keeps the text as a draft").on_press(|s: &mut App| s.cancel_compose()).build(k).key("compose-cancel")),
+                .child(primary_or_outline(k, if compose.editing.is_some() { "Save draft" } else { "Add to draft" }, !compose.body.text.trim().is_empty()).disabled(compose.body.text.trim().is_empty()).on_press(|s: &mut App| s.add_to_draft()).build(k).key("compose-add"))
+                .child(quiet(k, "compose-cancel", if compose.editing.is_some() { "Undo edit" } else { "Discard" }, "Esc keeps the text as a draft", |s, _| s.cancel_compose())),
         )
 }
 
@@ -65,8 +114,8 @@ fn draft_card(k: &Kit, draft: &DraftComment) -> El {
                 .child(chip(k, "Draft"))
                 .child(words(if draft.lost { "The line changed: check the text" } else { "Not sent" }, BODY_SMALL, if draft.lost { t.danger } else { t.second }).key("draft-place"))
                 .child(row().grow(1.0))
-                .child(pill(k, "Edit", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.edit_draft(id, tx)).build(k).key(format!("edit-draft-{id}")))
-                .child(pill(k, "Remove", Look::Outline).on_press(move |s: &mut App| s.drop_draft(id)).build(k).key(format!("remove-draft-{id}"))),
+                .child(quiet(k, format!("edit-draft-{id}"), "Edit", "", move |s, tx| s.edit_draft(id, tx)))
+                .child(quiet(k, format!("remove-draft-{id}"), "Remove", "", move |s, _| s.drop_draft(id))),
         )
         .child(words(draft.body.clone(), BODY, t.ink).wrap().selectable(true))
 }
@@ -79,9 +128,9 @@ fn status_row(s: &App, k: &Kit, thread: &Thread) -> El {
     let live = is_open(thread.status);
     let name = row().gap(6.0).items_center().child(dot(if live { t.active_dot } else { t.second })).child(words(thread_name(thread.status), BODY, if live { t.active } else { t.second }));
     if !s.can_write() {
-        return row().w_full().child(name);
+        return name;
     }
-    let mut out = row().w_full().gap(6.0).items_center().flex_wrap().child(name);
+    let mut out = row().gap(6.0).items_center().flex_wrap().child(name);
     if s.status_for == Some(id) {
         for status in STATUSES.into_iter().filter(|st| *st != thread.status) {
             out = out.child(pill(k, thread_name(status), Look::Outline).on_press(move |s: &mut App| s.plan_thread(id, status)).build(k).key(format!("thread-{id}-{}", thread_name(status).to_lowercase().replace([' ', '\''], "-"))));
@@ -90,29 +139,116 @@ fn status_row(s: &App, k: &Kit, thread: &Thread) -> El {
     }
     let quick = if live { ThreadStatus::Fixed } else { ThreadStatus::Active };
     out.child(pill(k, if live { "Resolve" } else { "Reactivate" }, Look::Outline).on_press(move |s: &mut App| s.plan_thread(id, quick)).build(k).key(format!("thread-quick-{id}")))
-        .child(pill(k, "Status", Look::Outline).help("Choose another status").on_press(move |s: &mut App| s.status_for = Some(id)).build(k).key(format!("thread-status-{id}")))
+        .child(quiet(k, format!("thread-status-{id}"), "Status", "Choose another status", move |s, _| s.status_for = Some(id)))
+}
+
+fn comment_head(s: &App, k: &Kit, author: &str, verb: &str, when: &str) -> El {
+    let t = tone(k.dark);
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .items_center()
+        .child(person_avatar(s, k, author, rune::TextStyle { weight: 600.0, ..BODY }, t.ink, 24.0))
+        .child(words(verb.to_owned(), BODY_SMALL, t.second))
+        .child(row().grow(1.0))
+        .child(words(short_time(when), DATA, t.second))
+}
+
+fn root_comment(s: &App, k: &Kit, thread_id: u32, comment: &Comment) -> El {
+    col()
+        .key(format!("thread-{thread_id}-root"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(comment_head(s, k, &comment.author, "opened this thread", &comment.when))
+        .child(crate::text::prose(s, k, &comment.body, BODY))
+}
+
+fn reply_comment(s: &App, k: &Kit, thread_id: u32, index: usize, comment: &Comment) -> El {
+    col()
+        .key(format!("thread-{thread_id}-reply-{index}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(comment_head(s, k, &comment.author, "replied", &comment.when))
+        .child(crate::text::prose(s, k, &comment.body, BODY))
+}
+
+/// The replies of one thread, nested in a tinted block with a left thread rule so a reply never
+/// reads as another top-level comment. The group header and rule only appear when the thread has
+/// replies, a reply draft, or a reply composer.
+fn replies(s: &App, k: &Kit, thread: &Thread) -> Option<El> {
+    let t = tone(k.dark);
+    let id = thread.id;
+    let count = thread.comments.len().saturating_sub(1);
+    let drafts: Vec<&DraftComment> = s.drafts.iter().filter(|d| d.target == Target::Reply(id)).collect();
+    let composing = s.compose.as_ref().is_some_and(|c| c.target == Target::Reply(id));
+    if count == 0 && drafts.is_empty() && !composing {
+        return None;
+    }
+    let mut group = col()
+        .key(format!("thread-{id}-replies"))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .pl(12.0)
+        .pr(8.0)
+        .py(8.0)
+        .radius(2.0)
+        .fill(t.ink.alpha(0.035))
+        .border_sides([0.0, 0.0, 0.0, 2.0], t.outline);
+    if count > 0 {
+        let name = if count == 1 { "1 reply".to_owned() } else { format!("{count} replies") };
+        group = group.child(row().key(format!("thread-{id}-replies-head")).w_full().gap(6.0).items_center().child(label(name, t.second)));
+    }
+    for (index, comment) in thread.comments.iter().enumerate().skip(1) {
+        group = group.child(reply_comment(s, k, id, index, comment));
+    }
+    for draft in drafts {
+        group = group.child(draft_card(k, draft).key(format!("reply-{}", draft.id)));
+    }
+    if let Some(compose) = s.compose.as_ref().filter(|c| c.target == Target::Reply(id)) {
+        group = group.child(composer(k, compose));
+    }
+    Some(group)
 }
 
 fn thread_card(s: &App, k: &Kit, thread: &Thread) -> El {
     let t = tone(k.dark);
     let id = thread.id;
-    let mut card = col().w_full().gap(8.0).child(status_row(s, k, thread));
-    for comment in &thread.comments {
-        card = card.child(
-            col()
+    let composing = s.compose.as_ref().is_some_and(|c| c.target == Target::Reply(id));
+    let mut card = col()
+        .key(format!("thread-{id}-card"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(12.0)
+        .py(8.0)
+        .radius(2.0)
+        .fill(t.panel)
+        .border(1.0, t.hairline)
+        .child(
+            row()
                 .w_full()
-                .gap(2.0)
-                .child(row().gap(8.0).items_center().child(person_avatar(s, k, &comment.author, rune::TextStyle { weight: 500.0, ..BODY }, t.ink, 24.0)).child(words(short_time(&comment.when), DATA, t.second)))
-                .child(crate::text::prose(s, k, &comment.body, BODY)),
+                .min_w(0.0)
+                .gap(10.0)
+                .items_center()
+                .flex_wrap()
+                .child(words(thread_place(thread), DATA, t.second).truncate().key(format!("thread-{id}-place")))
+                .child(row().grow(1.0))
+                .child(status_row(s, k, thread)),
         );
+    if let Some(root) = thread.comments.first() {
+        card = card.child(root_comment(s, k, id, root));
     }
-    for draft in s.drafts.iter().filter(|d| d.target == Target::Reply(id)) {
-        card = card.child(draft_card(k, draft).key(format!("reply-{}", draft.id)));
+    if let Some(group) = replies(s, k, thread) {
+        card = card.child(group);
     }
-    match &s.compose {
-        Some(compose) if compose.target == Target::Reply(id) => card.child(composer(k, compose)),
-        _ => card.child(row().child(pill(k, "Reply", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.start_compose(Target::Reply(id), tx)).build(k).key(format!("reply-{id}")))),
+    if !composing {
+        card = card.child(row().w_full().child(quiet(k, format!("reply-{id}"), "Reply", "", move |s, tx| s.start_compose(Target::Reply(id), tx))));
     }
+    card
 }
 
 fn tree(s: &App, k: &Kit, width: f32) -> El {
@@ -122,13 +258,14 @@ fn tree(s: &App, k: &Kit, width: f32) -> El {
     let mut style = TreeStyle::from_kit(k);
     style.selected = t.chosen;
     style.row_height = theme::ROW_H;
+    style = style.hover(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }));
     let tree = Tree::new(|s: &App| &s.tree, |s: &mut App| &mut s.tree, |n: &FileNode<FileMark>| n.name.as_str())
         .name("Changed files")
         .row(move |n, r| {
             let item = TreeItem::file(n, r);
             match n.data {
-                Some(mark) if read.contains(&mark.index) => item.label_color(t.second).trailing(words("Read", BODY_SMALL, t.second).key("read")),
-                Some(mark) if new.contains(&mark.index) => item.trailing(words("NEW", BODY_SMALL, t.active).key("new")),
+                Some(mark) if read.contains(&mark.index) => item.label_color(t.second).trailing(words("Read", DATA, t.second).key("read")),
+                Some(mark) if new.contains(&mark.index) => item.trailing(words("NEW", DATA, t.marker).key("new")),
                 Some(mark) => item.changes(mark.added as u32, mark.removed as u32),
                 None => item,
             }
@@ -139,36 +276,82 @@ fn tree(s: &App, k: &Kit, width: f32) -> El {
             s.diff.scroll_to_file(index, tx);
         })
         .style(style)
-        .row_el(move |s: &App, n, _, el| {
+        .row_el(move |s: &App, n, r, el| {
             let new = n.data.is_some_and(|mark| s.since.contains(&mark.index) && !s.reviewed.contains(&mark.index));
-            if new { el.label(format!("{} NEW", n.name)) } else { el }
+            let mut el = if new { el.label(format!("{} NEW", n.name)) } else { el };
+            if r.selected {
+                // The selected file carries the same 2px marker rule as the active tab and row.
+                el = el.border_sides([0.0, 0.0, 0.0, 2.0], t.marker);
+            }
+            el
         })
         .scroll_bar(true)
         .build(s, k)
         .grow(1.0)
         .min_h(0.0);
     let total = s.diff.files().len();
+    // The header must stay on one row inside the narrow (220pt) tree at 125% text. Measure the
+    // candidates and drop the count wording, then the Unread label, before anything can overflow;
+    // the keys (`read-count`, `unread-only`, `hide-files`) and their behaviour stay the same.
+    // Zoom lays the view out in fewer (or more) points rather than scaling the point sizes, so
+    // the header fit is decided from the 1x text measure and the layout width the tree receives.
+    let measure = |text: &str, style: rune::TextStyle| rune::text::measure(text, &[], style, None).0;
+    let inner = (width - 24.0).max(0.0);
+    let gap = 5.0;
+    let hide_w = 24.0;
+    let read_full = format!("{} of {} read", s.reviewed.len(), total);
+    let read_compact = format!("{}/{total}", s.reviewed.len());
+    let read_full_w = measure(&read_full, DATA);
+    let read_compact_w = measure(&read_compact, DATA);
+    let title_w = measure("Files", theme::SECTION_TITLE);
+    let unread_w = |name: &str| 12.0 + 5.0 + measure(name, BODY_SMALL) + 4.0;
+    let fits = |read_w: f32, unread: f32| title_w + read_w + unread + hide_w + gap * 4.0 + 1.5 <= inner;
+    let (read_text, unread_label, unread_icon_only) = if fits(read_full_w, unread_w("Unread only")) {
+        (read_full, "Unread only", false)
+    } else if fits(read_full_w, unread_w("Unread")) {
+        (read_full, "Unread", false)
+    } else if fits(read_compact_w, unread_w("Unread")) {
+        (read_compact, "Unread", false)
+    } else {
+        (read_compact, "Unread", true)
+    };
+    let unread_mark = row().size(12.0, 12.0).items_center().justify_center().radius(2.0).border(1.0, if s.unread_only { t.marker } else { t.outline }).children(s.unread_only.then(|| el().size(6.0, 6.0).fill(t.marker)));
     col()
         .key("tree-pane")
         .h_full()
+        .min_w(0.0)
         .fill(t.panel)
         .child(
-            row().w_full().h(32.0).px(12.0).gap(8.0).items_center().child(label("Files", t.second)).child(row().grow(1.0)).child(words(if width >= 264.0 { format!("{} of {total} read", s.reviewed.len()) } else { format!("{}/{total}", s.reviewed.len()) }, DATA, t.second).key("read-count")).child(
-                row()
-                    .key("unread-only")
-                    .h(24.0)
-                    .px(6.0)
-                    .items_center()
-                    .radius(2.0)
-                    .border(1.0, if s.unread_only { t.ink } else { t.outline })
-                    .hover_fill(t.ink.alpha(0.06))
-                    .role("checkbox")
-                    .checked(s.unread_only)
-                    .label("Unread only")
-                    .focusable(true)
-                    .on_press(|s: &mut App| s.set_unread_only(!s.unread_only))
-                    .child(words(if width >= 296.0 { "Unread only" } else { "Unread" }, BODY_SMALL, if s.unread_only { t.ink } else { t.second })),
-            ).child(panes::hide(k, Pane::Files)),
+            row()
+                .w_full()
+                .h(34.0)
+                .px(12.0)
+                .gap(gap)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+                .child(section_title("Files", t.ink))
+                .child(row().grow(1.0))
+                .child(words(read_text, DATA, t.second).key("read-count"))
+                .child(
+                    row()
+                        .key("unread-only")
+                        .h(28.0)
+                        .min_w(28.0)
+                        .px(4.0)
+                        .gap(5.0)
+                        .items_center()
+                        .radius(2.0)
+                        .hover_fill(t.ink.alpha(0.05))
+                        .role("checkbox")
+                        .checked(s.unread_only)
+                        .label("Unread only")
+                        .help("Show unread files only")
+                        .focusable(true)
+                        .on_press(|s: &mut App| s.set_unread_only(!s.unread_only))
+                        .child(unread_mark)
+                        .children((!unread_icon_only).then(|| words(unread_label.to_owned(), BODY_SMALL, if s.unread_only { t.ink } else { t.second }))),
+                )
+                .child(panes::hide(k, Pane::Files)),
         )
         .child(tree)
 }
@@ -202,28 +385,27 @@ fn compose_place(s: &App, compose: &Compose) -> String {
 }
 
 fn thread_block(s: &App, k: &Kit, thread: &Thread) -> El {
-    let t = tone(k.dark);
     col()
         .key(format!("thread-{}", thread.id))
         .w_full()
-        .gap(6.0)
-        .py(10.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .child(words(thread_place(thread), DATA, t.second).truncate())
+        .min_w(0.0)
+        .pt(0.0)
+        .pb(6.0)
         .child(thread_card(s, k, thread))
 }
 
 pub(crate) fn comments(s: &App, k: &Kit, _layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let open = s.threads.iter().filter(|t| is_open(t.status)).count();
-    let mut out = col().key("pr-comments").w_full().gap(8.0).child(
+    let mut out = col().key("pr-comments").w_full().gap(6.0).child(
         row()
             .key("pr-comments-head")
             .w_full()
             .min_h(28.0)
             .gap(8.0)
             .items_center()
-            .child(label("Comments", t.second))
+            .flex_wrap()
+            .child(section_title("Comments", t.ink))
             .child(words(format!("{} threads, {} open", s.threads.len(), open), DATA, t.second).key("pr-comments-count"))
             .child(row().grow(1.0))
             .children(
@@ -366,11 +548,28 @@ fn compare_bar(s: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     if let Some((seen, latest)) = s.is_new_push() {
         bar = bar
             .child(words(format!("{} newer not shown.", if latest - seen == 1 { "1 push is".to_owned() } else { format!("{} pushes are", latest - seen) }), BODY, t.danger).key("behind"))
-            .child(pill(k, "Show the new changes", Look::Outline).on_press(move |s: &mut App| s.compare(seen, latest)).build(k).key("show-new"));
+            .child(quiet(k, "show-new", "Show the new changes", "", move |s, _| s.compare(seen, latest)));
     } else if let Some(reviewed) = s.pulls.overview.as_ref().and_then(|o| o.reviewed).filter(|r| *r < latest && *r != detail.from) {
-        bar = bar.child(pill(k, "Changes since my last comment", Look::Outline).on_press(move |s: &mut App| s.compare(reviewed, latest)).build(k).key("since-mine"));
+        bar = bar.child(quiet(k, "since-mine", "Changes since my last comment", "", move |s, _| s.compare(reviewed, latest)));
     }
     Some(bar)
+}
+
+/// Underline tabs for the pull request pages. The keys stay `pr-page` and `page-*`; each tab is
+/// a real focusable `tab` with `aria-selected`, so keyboard and assistive tech keep working.
+fn page_tabs(s: &App, k: &Kit) -> El {
+    let pages = [
+        (PrPage::Overview, "Overview", "page-overview", None),
+        (PrPage::Files, "Files", "page-files", s.detail.as_ref().map(|d| d.files.len())),
+        (PrPage::Activity, "Activity", "page-activity", s.pulls.overview.as_ref().map(|o| o.iterations.len())),
+    ];
+    let mut out = row().key("pr-page").role("tablist").h(30.0).gap(22.0).items_end();
+    for (page, name, key, count) in pages {
+        let on = s.pulls.page == page;
+        let count = count.filter(|n| *n > 0);
+        out = out.child(page_tab(k, key, name, count, on).on_press(move |s: &mut App, _: &mut Tx| s.show_page(page)));
+    }
+    out
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
@@ -380,19 +579,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         return page.child(empty(k, "No pull request open", "Open one from the inbox."));
     };
     let files = s.pulls.page == PrPage::Files;
-    let current = match s.pulls.page {
-        PrPage::Overview => 0,
-        PrPage::Files => 1,
-        PrPage::Activity => 2,
-    };
-    let pages = SegmentedControl::new(&["Overview", "Files", "Activity"], Some(current))
-        .key("pr-page")
-        .segment_key(0, "page-overview")
-        .segment_key(1, "page-files")
-        .segment_key(2, "page-activity")
-        .width(Some(if window < 1280.0 { 224.0 } else { 324.0 }))
-        .on_pick(|s: &mut App, i, _: &mut Tx| s.show_page(match i { 0 => PrPage::Overview, 1 => PrPage::Files, _ => PrPage::Activity }))
-        .build(k);
+    let pages = page_tabs(s, k);
     let split = s.diff.mode() == DiffMode::Split;
     let modes = SegmentedControl::new(&["Unified", "Split"], Some(usize::from(split)))
         .key("diff-mode")
@@ -402,25 +589,53 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .on_pick(|s: &mut App, i, _: &mut Tx| s.set_split(i == 1))
         .build(k);
     let narrow = window < 1360.0;
-    let conflicts = pr.conflicts || s.pulls.overview.as_ref().is_some_and(|o| o.merge == "conflicts");
+    let conflicts = pr.status == PrStatus::Active
+        && match s.pulls.overview.as_ref() {
+            Some(o) if !o.merge.is_empty() => o.merge == "conflicts",
+            Some(o) => o.pr.conflicts || pr.conflicts,
+            None => pr.conflicts,
+        };
+    let conflict_files = s.pulls.overview.as_ref().map_or(0, |o| o.conflicts.total.max(o.conflicts.files.len() as u32));
+    let conflict_words = match conflict_files {
+        0 => "Merge conflicts".to_owned(),
+        1 => "Merge conflicts \u{00B7} 1 file".to_owned(),
+        n => format!("Merge conflicts \u{00B7} {n} files"),
+    };
     let creator = s.pulls.overview.as_ref().map(|o| o.creator.name.clone()).filter(|name| !name.is_empty()).unwrap_or_else(|| pr.author.clone());
+    let phase = s
+        .pulls
+        .overview
+        .as_ref()
+        .map_or_else(|| PrPhase::of(pr.status, pr.draft, pr.auto_complete), |o| PrPhase::of(o.status, o.pr.draft, o.auto_complete.is_some()));
     let meta = row()
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(8.0)
         .items_center()
+        .child(pr_badge(k, phase).key("pr-badge"))
         .child(avatar_at(s, k, &creator, 18.0))
-        .child(words(format!("{creator} \u{00B7} {} / {} {}", pr.org, pr.repo, pr.id), DATA, t.second).truncate().key("pr-meta"));
+        .child(words(format!("{creator} \u{00B7} {} / {}", pr.org, pr.repo), DATA, t.second).key("pr-meta").w(0.0).grow(1.0).min_w(0.0).truncate());
+    // Saira 125% carries the PR route tag and title; the title stays mixed case and one line.
+    let compact_title = window < 1300.0;
+    let route_style = if compact_title { PR_ROUTE_NARROW } else { PR_ROUTE };
+    let title_style = if compact_title { PR_TITLE_NARROW } else { PR_TITLE };
+    let heading = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_baseline()
+        .child(words(format!("#{}", pr.id), route_style, t.marker).key("pr-route").shrink_by(0.0))
+        .child(words(pr.title.clone(), title_style, t.ink).key("pr-title").w(0.0).grow(1.0).min_w(0.0).truncate().help(pr.title.clone()));
     let mut title = col()
         .w(0.0)
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(words(pr.title.clone(), ITEM_TITLE, t.ink).key("pr-title").truncate())
+        .child(heading)
         .child(meta)
         .child(words(format!("{} \u{2190} {}", pr.target_branch, pr.source_branch), DATA, t.second).key("pr-branches").wrap_anywhere());
     if conflicts {
-        title = title.child(row().key("pr-conflicts").gap(6.0).items_center().child(dot(t.danger)).child(words("Merge conflicts", BODY, t.danger)));
+        title = title.child(row().key("pr-conflicts").gap(6.0).items_center().child(icon(&crate::icons::WARNING, 13.0).color(t.danger)).child(words(conflict_words, BODY, t.danger)));
     }
     let back = (!s.from_home).then(|| {
         icon_pill(k, &crate::icons::BACK, "Inbox", "One step back (Esc)")
@@ -429,38 +644,20 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     });
     let show_files = (files && s.widths.hides(Pane::Files, window)).then(|| panes::show(k, Pane::Files, format!("{} files", s.diff.files().len())));
     let mode_switch = files.then_some(modes);
-    let vote = vote_menu(s, k, 300.0, layer);
-    let head = if narrow {
-        let main = row()
-            .w_full()
-            .px(16.0)
-            .pt(8.0)
-            .pb(4.0)
-            .gap(12.0)
-            .items_center()
-            .children(back)
-            .child(title);
-        let main = main.child(vote);
-        let mut tools = row().w_full().min_h(28.0).flex_wrap().px(16.0).pt(4.0).pb(8.0).gap(8.0).items_center().child(pages);
-        tools = tools.children(show_files).child(row().grow(1.0));
-        tools = tools.children(mode_switch);
-        col().key("review-head").w_full().child(main).child(tools)
-    } else {
-        let mut line = row()
-            .key("review-head")
-            .w_full()
-            .min_h(56.0)
-            .px(16.0)
-            .py(8.0)
-            .gap(12.0)
-            .items_center()
-            .children(back)
-            .child(title)
-            .child(pages);
-        line = line.children(show_files);
-        line = line.children(mode_switch).child(vote);
-        line
-    };
+    let vote = vote_menu(s, k, 280.0, layer);
+    let first = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .items_start()
+        .children(back.map(|b| row().pt(6.0).child(b)))
+        .child(title);
+    // The tab underline sits flush with the header rule; the pills beside it keep 4px of air
+    // above that rule so Vote and Unified/Split never read as touching the hairline.
+    let controls = row().gap(8.0).items_center().pb(4.0).children(show_files).children(mode_switch).child(vote);
+    let mut second = row().w_full().min_h(30.0).flex_wrap().gap(8.0).items_end().child(pages);
+    second = second.child(row().grow(1.0)).child(controls);
+    let head = col().key("review-head").w_full().gap(3.0).px(16.0).pt(7.0).pb(0.0).child(first).child(second);
     let body = match s.pulls.page {
         PrPage::Overview => pull::overview(s, k, layer),
         PrPage::Activity => pull::activity(s, k, layer),
@@ -503,7 +700,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         foot = foot.child(words("V read, ] file, T thread, N next, ? keys", BODY, t.second).key("review-hint"));
     }
     if !s.since.is_empty() {
-        foot = foot.child(pill(k, "Show all files", Look::Outline).on_press(|s: &mut App| s.show_every_file()).build(k).key("show-all"));
+        foot = foot.child(quiet(k, "show-all", "Show all files", "", |s, _| s.show_every_file()));
     }
     if let Some(index) = next {
         let title: String = s.prs[index].title.chars().take(36).collect();
@@ -511,7 +708,8 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     }
     let foot = if s.can_write() { foot } else { foot.child(words("This window cannot write.", BODY, t.second)) };
     let submit = if narrow { "Submit review".to_owned() } else { format!("Submit review  {}", send_key()) };
-    let foot = foot.child(pill(k, &submit, Look::Primary).help(format!("Submit your review ({})", send_key())).disabled(!s.can_write() || !s.has_review()).on_press(|s: &mut App| s.open_submit()).build(k).key("submit-review"));
+    let can_submit = s.can_write() && s.has_review();
+    let foot = foot.child(primary_or_outline(k, &submit, can_submit).help(format!("Submit your review ({})", send_key())).disabled(!can_submit).on_press(|s: &mut App| s.open_submit()).build(k).key("submit-review"));
     page.child(head).child(rule(k)).child(body).child(foot)
 }
 
@@ -567,7 +765,7 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .items_center()
         .child(mark(s, k))
         .child(row().grow(1.0))
-        .child(pill(k, if blocked { "Keep draft" } else { "Cancel" }, Look::Outline).disabled(s.is_sending()).on_press(|s: &mut App| s.close_submit()).build(k).key("submit-cancel").autofocus());
+        .child(quiet_if(k, "submit-cancel", if blocked { "Keep draft" } else { "Cancel" }, "", !s.is_sending(), |s, _| s.close_submit()).autofocus());
     if s.is_behind().is_some() {
         foot = foot.child(pill(k, "Read the new changes", Look::Primary).on_press(|s: &mut App| s.read_new_push()).build(k).key("submit-read"));
     } else if matches!(submit, Submit::NewPush(_)) {
@@ -576,7 +774,7 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         foot = foot.child(pill(k, "Check again", Look::Primary).on_press(|s: &mut App| s.renew_submit()).build(k).key("submit-renew"));
     } else if !blocked {
         let ready = s.may_send(&pr.org, &pr.project, true);
-        foot = foot.child(never_enter(pill(k, &format!("{}  {}", s.submit_name(), send_key()), Look::Primary).disabled(!ready).on_press(|s: &mut App| s.confirm_submit()).build(k).key("submit-confirm")));
+        foot = foot.child(never_enter(primary_or_outline(k, &format!("{}  {}", s.submit_name(), send_key()), ready).disabled(!ready).on_press(|s: &mut App| s.confirm_submit()).build(k).key("submit-confirm")));
     }
     Dialog::new("submit", if blocked { "NEW PUSH" } else { "SUBMIT REVIEW" }).open(true).width(640.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.close_submit()).build(k, layer);
 }

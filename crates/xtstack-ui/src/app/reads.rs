@@ -5,7 +5,7 @@ use xtstack_core::live::{Data, Link, Read};
 use xtstack_core::model::{Branch, ItemForm, KindInfo, Person, Project, Repo};
 use rune::Tx;
 
-use super::{App, Mode, key_of};
+use super::{App, Mode, Screen, key_of};
 use crate::demo;
 
 pub type Reader = Arc<dyn Fn(u32, Read) + Send + Sync>;
@@ -24,6 +24,7 @@ pub enum Want {
     Overview(String),
     Compare(String, u32, u32),
     Builds(String),
+    Contributors(Vec<String>),
     Repos(At),
     Branches(At, String, String),
     Open(String),
@@ -68,7 +69,8 @@ impl Library {
             Want::People(at, words) => self.found.contains_key(&(at.clone(), words.clone())),
             Want::Repos(at) => self.repos.contains_key(at),
             Want::Branches(at, repo, words) => self.branches.contains_key(&(at.clone(), repo.clone(), words.clone())),
-            Want::File(_) | Want::Save(..) | Want::Open(_) | Want::Queue(_) | Want::Search(_) | Want::Form(_) | Want::Overview(_) | Want::Compare(..) | Want::Builds(_) | Want::Avatar { .. } => false,
+            Want::File(_) | Want::Save(..) | Want::Open(_) | Want::Queue(_) | Want::Search(_) | Want::Form(_) | Want::Overview(_) | Want::Compare(..) | Want::Builds(_)
+            | Want::Contributors(_) | Want::Avatar { .. } => false,
         }
     }
 
@@ -121,6 +123,11 @@ impl App {
                     Want::Overview(key) => self.take_overview(key, Err(error)),
                     Want::Compare(key, ..) => self.receive_detail(key, Err(error)),
                     Want::Open(typed) | Want::Search(typed) => self.found_any(typed, Err(error)),
+                    Want::Contributors(keys) => {
+                        for key in keys {
+                            self.contributors_failed.insert(key.clone());
+                        }
+                    }
                     Want::Save(..) => self.notice = Some(format!("The file was not read: {error}")),
                     _ => {
                         self.library.failed.insert(want, error);
@@ -157,6 +164,7 @@ impl App {
                     self.pulls.builds = builds;
                 }
             }
+            (Want::Contributors(_), Data::Contributors(results)) => self.take_contributors(results),
             (Want::Save(_, path), Data::File(bytes)) => self.write_file(&path, &bytes),
             (Want::File(url), Data::File(bytes)) => self.keep_picture(url, bytes),
             (Want::Avatar { name, .. }, Data::File(bytes)) => self.keep_avatar(&name, bytes),
@@ -335,8 +343,19 @@ impl App {
                 }
             }
         }
+        if matches!(self.screen, Screen::Inbox | Screen::Review) {
+            for pr in self.prs.iter().chain(self.open_pr.iter()) {
+                add(&pr.org, &pr.author, &pr.author);
+                if pr.contributors_loaded {
+                    add(&pr.org, &pr.main_contributor, &pr.main_contributor);
+                }
+            }
+        }
         if let Some(pr) = &self.open_pr {
             add(&pr.org, &pr.author, &pr.author);
+            if pr.contributors_loaded {
+                add(&pr.org, &pr.main_contributor, &pr.main_contributor);
+            }
         }
         if let Some(overview) = &self.pulls.overview {
             add(&overview.pr.org, &overview.creator.name, if overview.creator.unique.is_empty() { &overview.creator.name } else { &overview.creator.unique });

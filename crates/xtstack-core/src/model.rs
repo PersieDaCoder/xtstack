@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
+
+use crate::dates::millis;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -112,6 +114,12 @@ pub struct PullRequest {
     pub open_threads: u32,
     #[serde(default)]
     pub threads_loaded: bool,
+    #[serde(default)]
+    pub main_contributor: String,
+    #[serde(default)]
+    pub main_contributor_commits: u32,
+    #[serde(default)]
+    pub contributors_loaded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +509,59 @@ pub struct CommitInfo {
     pub when: String,
 }
 
+/// Picks the author with the most commits in a pull request.
+///
+/// Commits are grouped by trimmed lowercase email, falling back to the trimmed
+/// lowercase author name when the email is empty. Commits with neither are
+/// ignored, and repeated non-empty commit shas count once. The display name is
+/// the author name on the newest commit for that identity. Ties go to the
+/// identity whose newest commit is later, then to the alphabetically first
+/// display name (case-insensitive).
+pub fn main_contributor(commits: &[CommitInfo]) -> Option<(String, u32)> {
+    struct Group {
+        name: String,
+        count: u32,
+        newest: Option<i64>,
+        key: String,
+    }
+
+    let mut seen = HashSet::new();
+    let mut groups: HashMap<String, Group> = HashMap::new();
+    for commit in commits {
+        let sha = commit.sha.trim();
+        if !sha.is_empty() && !seen.insert(sha.to_string()) {
+            continue;
+        }
+        let email = commit.email.trim().to_lowercase();
+        let name = commit.author.trim();
+        let key = if !email.is_empty() {
+            format!("email:{email}")
+        } else if !name.is_empty() {
+            format!("name:{}", name.to_lowercase())
+        } else {
+            continue;
+        };
+        let at = millis(&commit.when);
+        let group = groups.entry(key.clone()).or_insert_with(|| Group { name: name.to_string(), count: 0, newest: None, key });
+        group.count += 1;
+        if group.count == 1 || at > group.newest {
+            group.newest = at;
+            group.name = name.to_string();
+        }
+    }
+
+    groups
+        .into_values()
+        .max_by(|a, b| {
+            a.count
+                .cmp(&b.count)
+                .then_with(|| a.newest.cmp(&b.newest))
+                .then_with(|| b.name.to_lowercase().cmp(&a.name.to_lowercase()))
+                .then_with(|| b.key.cmp(&a.key))
+        })
+        .map(|group| (group.name, group.count))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Iteration {
     pub id: u32,
@@ -545,6 +606,18 @@ impl PrThread {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrConflict {
+    pub path: String,
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrConflicts {
+    pub total: u32,
+    pub files: Vec<PrConflict>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrOverview {
     pub pr: PullRequest,
@@ -564,6 +637,8 @@ pub struct PrOverview {
     pub items: Vec<ItemRef>,
     pub strategies: Vec<MergeStrategy>,
     pub threads: Vec<PrThread>,
+    #[serde(default)]
+    pub conflicts: PrConflicts,
     pub my_last: Option<String>,
     pub reviewed: Option<u32>,
     pub reader: String,

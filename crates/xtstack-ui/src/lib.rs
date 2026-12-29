@@ -29,7 +29,7 @@ mod text;
 pub mod theme;
 mod work;
 
-use rune::{AppSpec, Cx, El, Tx, col, icon, row};
+use rune::{AppSpec, Cx, El, Tx, col, el, icon, row};
 use rune_kit::{Combobox, ComboboxOption};
 
 use app::{ADD_PLACE, ALL_PROJECTS, App, PROJECT_KEY, ProjectChoice, Screen, left_text};
@@ -43,6 +43,10 @@ fn rail(s: &App, k: &rune_kit::Kit) -> El {
     let t = tone(k.dark);
     let open = s.dash.settings.sidebar_open;
     let mut out = col().key("rail").w(s.rail_w()).h_full().fill(t.panel).border_sides([0.0, 1.0, 0.0, 0.0], t.hairline).role("navigation").label("Screens");
+    // The XT mark is the brand anchor: decorative, never focusable, no text.
+    let brand = row().key("brand").h(44.0).w_full().items_center().a11y_hidden();
+    let brand = if open { brand.px(14.0).child(icon(&icons::XT_MARK, 34.0).color(t.ink)) } else { brand.justify_center().child(icon(&icons::XT_MARK, 28.0).color(t.ink)) };
+    out = out.child(brand);
     let entries = [
         ("rail-home", &icons::HOME, "Home", "Home", "1", Screen::Home),
         ("rail-work", &icons::WORK, "Work", "My work", "2", Screen::Work),
@@ -67,7 +71,8 @@ fn rail(s: &App, k: &rune_kit::Kit) -> El {
             .hover_fill(t.ink.alpha(0.06))
             .on_press(move |s: &mut App, tx: &mut Tx| s.show(screen, tx));
         if on {
-            cell = cell.fill(t.chosen).a11y_selected(true);
+            // 2px route rule at the rail edge: amber on night, Brand Navy on daylight.
+            cell = cell.a11y_selected(true).child(el().w(2.0).h(22.0).fill(t.marker).absolute(0.0, 9.0).a11y_hidden());
         }
         out = out.child(cell.child(icon(glyph, 20.0).color(ink)).children(open.then(|| label(name, ink))));
     }
@@ -120,20 +125,20 @@ fn project_switch(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let id = chosen.map_or(ALL_PROJECTS.to_owned(), ProjectChoice::id);
     let trigger = row()
         .key(PROJECT_KEY)
-        .h(28.0)
+        .h(32.0)
         .max_w(320.0)
         .px(8.0)
-        .gap(6.0)
+        .gap(8.0)
         .items_center()
         .radius(2.0)
-        .border(1.0, if chosen.is_some() { t.ink } else { t.outline })
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("Project: {caption}"))
         .help(format!("Switch project ({}). All projects: {}", combo("P"), combo("0")))
         .focusable(true)
         .focus_ring(2.0, 1.0, t.marker)
-        .child(words(caption, BODY, t.ink).truncate())
+        .child(label("PROJECT", t.third))
+        .child(words(caption, BODY, if chosen.is_some() { t.ink } else { t.second }).truncate())
         .child(chevron(t.second));
     Combobox::new(PROJECT_KEY, &s.switcher, &options, |s: &mut App| &mut s.switcher)
         .label("Project")
@@ -215,7 +220,7 @@ pub(crate) fn account_button_limit(s: &App, k: &rune_kit::Kit, max_w: f32) -> El
 
 fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let update = s.update.available_version().map(|version| {
-        pill(k, &format!("Update {version}"), Look::Outline)
+        pill(k, &format!("Update {version}"), Look::Quiet)
             .help(format!("XTStack {version} is available. Open the release page to download it"))
             .on_press(|s: &mut App, tx: &mut Tx| s.open_update(tx))
             .build(k)

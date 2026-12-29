@@ -3,13 +3,13 @@ use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::app::{App, CREATE_TITLE, KINDS, NewItem, Pad, Slot};
 use crate::choose::{chooser, tags};
-use crate::parts::{Look, Picker, avatar_at, fact, field, icon_pill, label, never_enter, note, picker, pill, send_key, value, words};
+use crate::parts::{Look, Picker, avatar_at, fact, field, icon_pill, never_enter, note, picker, pill, rule, section_title, send_key, value, words};
 use crate::send::{mark, snag, who};
 use crate::text;
 use crate::theme::{BODY, BODY_LONG, BODY_SMALL, tone};
 
 fn area(s: &App, k: &Kit, name: &'static str, key: &str, edit: &rune::TextEdit, which: Pad, layer: &mut Vec<El>) -> El {
-    col().w_full().gap(6.0).child(label(name, tone(k.dark).second)).child(text::pad(s, k, which, key.into(), name, "", edit, (4, 14), layer))
+    col().w_full().gap(6.0).child(section_title(name, tone(k.dark).ink)).child(text::pad(s, k, which, key.into(), name, "", edit, (4, 14), layer))
 }
 
 fn line(k: &Kit, name: &'static str, key: &'static str, hint: &'static str, edit: &rune::TextEdit, of: fn(&mut NewItem) -> &mut rune::TextEdit, first: bool) -> El {
@@ -101,8 +101,14 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     }
     let foot = foot
         .child(row().grow(1.0))
-        .child(pill(k, "Discard", Look::Outline).on_press(|s: &mut App| s.discard_create()).build(k).key("create-discard"))
-        .child(pill(k, &format!("Review  {}", send_key()), Look::Primary).disabled(problem.is_some()).on_press(|s: &mut App| s.review_create()).build(k).key("create-review-open"));
+        .child(pill(k, "Discard", Look::Quiet).on_press(|s: &mut App| s.discard_create()).build(k).key("create-discard"))
+        .child(
+            pill(k, &format!("Review  {}", send_key()), if problem.is_some() { Look::Outline } else { Look::Primary })
+                .disabled(problem.is_some())
+                .on_press(|s: &mut App| s.review_create())
+                .build(k)
+                .key("create-review-open"),
+        );
     let title = if form.parent.is_some() { "ADD TASK" } else { "NEW ITEM" };
     Dialog::new("create", title).open(true).width(720.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.close_create()).build(k, layer);
     layer.append(&mut menus);
@@ -138,7 +144,12 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
         .child(fact(k, "Estimate", value(hours.clone(), BODY, t.ink)))
         .child(fact(k, "Remaining", value(hours, BODY, t.ink)));
     let text = |name: &'static str, content: &str| {
-        col().w_full().gap(6.0).child(label(name, t.second)).children(content.trim_end().lines().map(|l| words(if l.is_empty() { " ".to_owned() } else { l.to_owned() }, BODY_LONG, t.ink).wrap()))
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(rule(k))
+            .child(section_title(name, t.ink))
+            .child(col().w_full().gap(2.0).children(content.trim_end().lines().map(|l| words(if l.is_empty() { " ".to_owned() } else { l.to_owned() }, BODY_LONG, t.ink).wrap())))
     };
     body = body.child(facts).child(text("Description", &form.description.text));
     if form.has_criteria() {
@@ -147,6 +158,7 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
     let body = if s.sends() { body } else { body.child(note(k, "The button sends nothing to Azure DevOps. The text is kept.").key("create-note")) };
     let ready = s.may_send(&place.org, &place.project, false) && !s.create_expired();
     let name = if form.before.is_empty() { "Create" } else { "Check and create" };
+    let look = if ready { Look::Primary } else { Look::Outline };
     let foot = row()
         .w_full()
         .gap(8.0)
@@ -158,6 +170,6 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
             let back = if s.is_sending() { back.aria_disabled(true) } else { back.on_press(|s: &mut App| s.back_to_create()) };
             back.autofocus()
         })
-        .child(never_enter(pill(k, &format!("{name} {}  {}", form.kind, send_key()), Look::Primary).disabled(!ready).on_press(|s: &mut App| s.confirm_create()).build(k).key("create-confirm")));
+        .child(never_enter(pill(k, &format!("{name} {}  {}", form.kind, send_key()), look).disabled(!ready).on_press(|s: &mut App| s.confirm_create()).build(k).key("create-confirm")));
     Dialog::new("create-review", "REVIEW NEW ITEM").open(true).width(720.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.back_to_create()).build(k, layer);
 }

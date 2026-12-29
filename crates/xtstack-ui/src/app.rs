@@ -52,7 +52,7 @@ pub use pick::{Choice, Extra, Slot};
 pub use pulls::{Merge, NewPull, PrPage, Pulls, check_name, strategy_name, thread_name};
 pub use query::{ClauseRow, QueryNode, Queries, Saver};
 pub use reads::{Library, Reader, Want, at};
-pub use reviews::{ParkedReview, is_open};
+pub use reviews::{PR_STATUS_OPTIONS, ParkedReview, is_open, pr_has_status, pr_status_allowed, pr_status_choices};
 pub use settings::{Auditor, SCALES, SettingsForm};
 pub use shelf::Shelved;
 pub use shots::{Shots, is_picture};
@@ -314,10 +314,13 @@ pub struct App {
     pub skew: Duration,
     pub prs: Vec<PullRequest>,
     pub tab: Tab,
-    pub pr_repo: Option<String>,
-    pub pr_creator: Option<String>,
+    pub pr_repos: BTreeSet<String>,
+    pub pr_creators: BTreeSet<String>,
+    pub pr_contributors: BTreeSet<String>,
+    pub pr_statuses: BTreeSet<String>,
     pub pr_repo_pick: ComboboxState,
     pub pr_creator_pick: ComboboxState,
+    pub pr_contributor_pick: ComboboxState,
     pub pr_visible: Vec<usize>,
     pub pr_table: TableState,
     pub open_pr: Option<PullRequest>,
@@ -349,6 +352,7 @@ pub struct App {
     pub queue: Vec<String>,
     pub pr_search: TextEdit,
     pub pr_missing: Vec<String>,
+    contributors_failed: BTreeSet<String>,
     pub only_edited: bool,
     pub show_keys: bool,
     pub leaving: bool,
@@ -450,10 +454,13 @@ impl App {
             skew: Duration::ZERO,
             prs: Vec::new(),
             tab: Tab::Mine,
-            pr_repo: None,
-            pr_creator: None,
+            pr_repos: BTreeSet::new(),
+            pr_creators: BTreeSet::new(),
+            pr_contributors: BTreeSet::new(),
+            pr_statuses: BTreeSet::new(),
             pr_repo_pick: ComboboxState::default(),
             pr_creator_pick: ComboboxState::default(),
+            pr_contributor_pick: ComboboxState::default(),
             pr_visible: Vec::new(),
             pr_table: TableState::new(),
             open_pr: None,
@@ -485,6 +492,7 @@ impl App {
             queue: Vec::new(),
             pr_search: TextEdit::new(""),
             pr_missing: Vec::new(),
+            contributors_failed: BTreeSet::new(),
             only_edited: false,
             show_keys: false,
             leaving: false,
@@ -639,7 +647,26 @@ impl App {
             self.draft = Some(Draft::new(&self.items[index]));
         }
         self.errors = snapshot.errors;
+        let old_contributors: HashMap<String, (String, u32, String)> = self
+            .prs
+            .iter()
+            .filter(|pr| pr.contributors_loaded)
+            .map(|pr| (format!("{}/{}/{}", pr.org, pr.repo, pr.id), (pr.main_contributor.clone(), pr.main_contributor_commits, pr.updated.clone())))
+            .collect();
+        self.contributors_failed.clear();
         self.prs = snapshot.pull_requests;
+        for pr in &mut self.prs {
+            if pr.contributors_loaded {
+                continue;
+            }
+            if let Some((name, count, updated)) = old_contributors.get(&format!("{}/{}/{}", pr.org, pr.repo, pr.id))
+                && (updated.is_empty() || *updated == pr.updated)
+            {
+                pr.main_contributor.clone_from(name);
+                pr.main_contributor_commits = *count;
+                pr.contributors_loaded = true;
+            }
+        }
         let listed = &self.prs;
         self.guests.retain(|g| !listed.iter().any(|p| p.id == g.id && p.org.eq_ignore_ascii_case(&g.org)));
         self.prs.extend(self.guests.iter().cloned());
@@ -652,6 +679,7 @@ impl App {
             }
             *open = fresh.clone();
         }
+        self.sync_contributors();
         let me = self.accounts.iter().map(|a| Person { id: String::new(), name: a.display_name.clone(), unique: a.sign_in_name.clone() }).collect::<Vec<_>>();
         self.library.learn(me);
         self.projects = project_choices(&snapshot.projects, &self.items, &self.prs);
@@ -836,10 +864,13 @@ impl App {
         if self.screen == Screen::Review && self.open_pr.as_ref().is_some_and(|p| !self.in_project(&p.org, &p.project)) {
             self.go(Screen::Inbox);
         }
-        self.pr_repo = None;
-        self.pr_creator = None;
+        self.pr_repos.clear();
+        self.pr_creators.clear();
+        self.pr_contributors.clear();
+        self.pr_statuses.clear();
         self.pr_repo_pick.close();
         self.pr_creator_pick.close();
+        self.pr_contributor_pick.close();
         self.refilter();
         self.refilter_prs();
         self.reset_board();
@@ -963,7 +994,8 @@ impl App {
     }
 
     fn resort(&mut self) {
-        let Some((column, down)) = self.sort.clone() else { return };
+        // Default to the latest update first until the user picks another column sort.
+        let (column, down) = self.sort.clone().unwrap_or_else(|| ("changed".to_owned(), true));
         let items = &self.items;
         self.visible.sort_by(|&a, &b| {
             let (a, b) = (&items[a], &items[b]);
@@ -975,7 +1007,10 @@ impl App {
                 "state" => a.state.cmp(&b.state),
                 "assignee" => a.assigned_to.cmp(&b.assigned_to),
                 "missing" => plan_gaps(a).len().cmp(&plan_gaps(b).len()),
-                _ => a.changed.cmp(&b.changed),
+                _ => xtstack_core::dates::millis(&a.changed)
+                    .cmp(&xtstack_core::dates::millis(&b.changed))
+                    .then_with(|| a.id.cmp(&b.id))
+                    .then_with(|| a.org.cmp(&b.org)),
             };
             if down { order.reverse() } else { order }
         });
@@ -1579,18 +1614,25 @@ impl App {
 
     pub fn show(&mut self, screen: Screen, tx: &mut Tx) {
         self.go(screen);
-        if matches!(self.screen, Screen::Work | Screen::Query | Screen::Sprint) {
+        if matches!(self.screen, Screen::Work | Screen::Query | Screen::Sprint | Screen::Inbox) {
             self.need_avatars();
         }
         self.focus_screen(tx);
     }
 
     pub fn focus_screen(&mut self, tx: &mut Tx) {
+        // Opening a screen moves keyboard focus there so arrows and Enter work at once. In
+        // handlers reachable from both pointer and keyboard, `tx.by_keys()` keeps a pointer
+        // click on the rail, a row, a Home chip or a choice from painting Rune's focus ring
+        // around the whole table, list or first row, while keyboard opens (Cmd+1..6, Enter,
+        // `/`, Esc) still show it. Programmatic and background opens pass `false` and stay
+        // ringless.
+        let ring = tx.by_keys();
         if matches!(self.screen, Screen::Sprint | Screen::Query) && self.project.is_none() {
             if self.projects.is_empty() {
-                tx.focus(PROJECT_KEY, true);
+                tx.focus(PROJECT_KEY, ring);
             } else {
-                tx.focus("choose-project-0", true);
+                tx.focus("choose-project-0", ring);
             }
             return;
         }
@@ -1603,22 +1645,22 @@ impl App {
                 }
                 let Some(index) = self.selected_index() else {
                     match self.screen {
-                        Screen::Query => tx.focus("query-run", true),
-                        Screen::Sprint => tx.focus("sprint-picker", true),
+                        Screen::Query => tx.focus("query-run", ring),
+                        Screen::Sprint => tx.focus("sprint-picker", ring),
                         _ => {}
                     }
                     return;
                 };
                 let key = self.item_key(index);
                 if self.screen == Screen::Sprint && self.board.taskboard {
-                    tx.focus(format!("card-{key}"), true);
+                    tx.focus(format!("card-{key}"), ring);
                     return;
                 }
                 let home = self.home;
                 if self.listed_position(index).is_some() {
                     self.grid_mut(home).reveal(key, tx);
                 }
-                tx.focus("table", true);
+                tx.focus("table", ring);
             }
             Screen::Inbox => {
                 let key = self
@@ -1631,10 +1673,12 @@ impl App {
                 if let Some(key) = key {
                     self.pr_table.select(&key);
                     tx.scroll_into_view(key);
-                    tx.focus("table", true);
+                    tx.focus("table", ring);
                 }
             }
             Screen::Home => self.focus_home(tx),
+            // The review targets are scrollable documents (`pr-overview`, `diff`, `pr-activity`):
+            // a ring around one would frame the whole pane, so focus never shows one there.
             Screen::Review => tx.focus(
                 match self.pulls.page {
                     PrPage::Overview => "pr-overview",
@@ -1747,7 +1791,12 @@ impl App {
         if self.has_dialog() {
             return false;
         }
-        if self.work_filter.open && ev.key == Key::Escape && self.open_menu.is_none() && !self.work_filter.assignee_pick.is_open() {
+        if self.work_filter.open
+            && ev.key == Key::Escape
+            && self.open_menu.is_none()
+            && !self.work_filter.assignee_pick.is_open()
+            && !self.work_filter.tag_pick.is_open()
+        {
             self.close_work_filter();
             return true;
         }
@@ -1857,6 +1906,7 @@ impl App {
 
     pub fn tick(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.tick_choosers();
+        self.tick_pr_contributors();
         self.tick_work_people();
         self.tick_shots(tx);
         self.tick_home(tx);

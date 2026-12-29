@@ -34,6 +34,9 @@ xtstack auth whoami --org <org> --account <account> --json
 ```bash
 xtstack item list --top 20 --json
 xtstack item list --all --state Active --type Task --json
+# Multiple values: repeat the flag or comma-separate. OR within one filter, AND across filters.
+xtstack item list --state Active,Resolved --type Task,Bug --json
+xtstack item list --assignee alice@example.com,bob@example.com --tags backend,api --all --json
 xtstack item search "words" --top 20 --json
 xtstack item show 123 --json
 xtstack item history 123 --json
@@ -54,6 +57,8 @@ xtstack item restore 123 --yes
 xtstack item attach 123 --file evidence.png --yes
 xtstack item download 123 --name evidence.png --out evidence.png
 ```
+
+`item list` filters `--state`, `--type`, `--assignee`, `--iteration` and `--tags` are repeatable or comma-separated: OR within one filter, AND across filters. By default only open items assigned to you are listed; `--all` drops those defaults, `--open` keeps the open-only default, and explicit `--state`/`--assignee` replace the matching default.
 
 Useful `--field` aliases: `title`, `state`, `assignee`, `description`, `acceptance`, `repro`, `priority`, `severity`, `estimate`, `remaining`, `completed`, `start`, `finish`, `tags`, `area`, `iteration`. Full `System.*` references also work. Plain text for HTML fields is wrapped into paragraphs; HTML beginning with `<` is kept as HTML.
 
@@ -80,6 +85,11 @@ xtstack meta people --wanted "name" --json
 ```bash
 xtstack pr list --mine --json
 xtstack pr list --to-review --json
+# Filters combine with AND; repeat a filter or comma-separate values for OR.
+xtstack pr list --repo TMRW-Graph --contributor "Veronica" --status merge-conflicts --json
+xtstack pr list --status draft,auto-complete --json
+xtstack pr list --creator "Sam" --status completed --top 20 --json
+xtstack pr list --reviewer "Dana" --status all --search rebase --json
 xtstack pr show 123 --json
 xtstack pr diff 123 --from 2 --to 3 --file src/app.ts --json
 xtstack pr threads 123 --json
@@ -102,6 +112,7 @@ xtstack pr checks 123 --json
 ```
 
 Vote values: `approve`, `approve-with-suggestions`, `no-vote`, `waiting`, `reject`. Thread status: `active`, `fixed`, `wontfix`, `closed`, `bydesign`, `pending`.
+PR list filters: `--repo`/`--repository`, `--creator`, `--contributor`/`--main-contributor`, `--reviewer`, `--status` (active, draft, auto-complete, merge-conflicts, completed, abandoned, all), `--all`, `--search`, `--mine`, `--to-review`, `--top`. Repeated values of one filter are OR; different filters are AND. JSON rows include `main_contributor`, `main_contributor_commits` and status flags. Closed-status queries read closed PRs on demand.
 
 ## Admin and any REST endpoint
 
