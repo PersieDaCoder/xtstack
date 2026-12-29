@@ -220,7 +220,7 @@ pub(crate) fn account_button_limit(s: &App, k: &rune_kit::Kit, max_w: f32) -> El
 
 fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let update = s.update.available_version().map(|version| {
-        pill(k, &format!("Update {version}"), Look::Quiet)
+        pill(k, &format!("Get {version}"), Look::Quiet)
             .help(format!("XTStack {version} is available. Open the release page to download it"))
             .on_press(|s: &mut App, tx: &mut Tx| s.open_update(tx))
             .build(k)
