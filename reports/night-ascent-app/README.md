@@ -1,12 +1,12 @@
 # Night Ascent, instrumented — the whole-app XTStack redesign
 
-**Date:** 29 Dec 2026 · **Branch:** `fix/comment-pictures` (uncommitted, as before) · **Design source of truth:** [DESIGN.md](../../DESIGN.md) · **Earlier passes:** [PR 8803 redesign](../pr-8803-redesign/README.md), [Rune Phase 1](../rune-phase-1/README.md)
+**Date:** 29 Dec 2026 · **Branch:** `feat/night-ascent-app` (PR to `main`) · **Design source of truth:** [DESIGN.md](../../DESIGN.md) · **Earlier passes:** [PR 8803 redesign](../pr-8803-redesign/README.md), [Rune Phase 1](../rune-phase-1/README.md)
 
 After the user approved the Night Ascent PR screen ("It looks perfect"), this pass wrote the app-wide design system and applied it to every XTStack screen and overlay: Home, Work, Work item detail and prose, PR inbox, PR review (Overview, Files, Activity, threads, composer), Sprint backlog and taskboard, Query, Accounts, Settings, the command palette, and the create / send / bulk / breakdown / delete / leave / keys / remove / notices surfaces. Workflows, write safety, keyboard maps and pane behaviour are preserved; the order contracts were deliberately updated when the user asked for newest-updated-first sorting system-wide.
 
 Night Ascent is the working instrument of XionTech's brand: flat Night / Night Band fields, 1px hairlines, Saira at 125% width for structure and figures, Host Grotesk for human words, Martian Mono for machine data, and a rationed amber for **you / now / new / current**. The mountain stays in the mark, the survey marks and the typography — never in wallpaper behind the data. [DESIGN.md](../../DESIGN.md) now states that grammar, its components, screen patterns, UX rules, voice, accessibility, exceptions and test gates.
 
-The final full workspace run after the review and follow-ups is **556 passed, 0 failed** across 55 test targets and 3 doc-test targets ([tests.log](tests.log)).
+The final full workspace run after the review and follow-ups is **558 passed, 0 failed** across 55 test targets and 3 doc-test targets ([tests.log](tests.log)).
 
 ---
 
@@ -34,7 +34,7 @@ After that review the lead also fixed Opus's three "Now" notes — Home title wi
 
 ### Post-review user follow-ups
 
-Five changes were made after Opus's final review at the user's request; they are covered by the final 556-test run and the refreshed screenshots, but were not part of Opus's reviewed snapshot:
+Five changes were made after Opus's final review at the user's request; they are covered by the final 558-test run and the refreshed screenshots, but were not part of Opus's reviewed snapshot:
 
 1. **Inbox place label on top:** `org / repo !id into target` moved from the trailing subtitle to a small mono label at the top of each row, with the title in the middle and author · main contributor below. Repository/branch casing is untouched, the source → target tooltip stays, and the row still carries every existing key and label.
 2. **Newest-updated ordering, system-wide (§5.7):** every PR and work-item list now sorts by the subject's latest update descending — Inbox tabs/filters/search/typed IDs, Home PR and item groups plus `Waiting for others`, the Work list default, Sprint backlog (roots and siblings, children kept under their parent) and taskboard lanes, and Query results. Manual column sorts on Work/Query still override while active; semantic lists (due dates, threads, files, reviewers, comments) keep their purpose-built order. Three old creation-order tests and the typed-URL order assertion were updated, and a new `ordering.rs` suite locks in the rule across PRs, Work, Sprint, Query and Home.
@@ -149,7 +149,7 @@ The complete final set is in [`after/`](after/) (88 captures) beside the matchin
 CARGO_INCREMENTAL=0 cargo test --workspace --no-fail-fast
 ```
 
-**Exit 0 — 556 passed, 0 failed** across 55 test targets + 3 doc-test targets. Full log: [tests.log](tests.log).
+**Exit 0 — 558 passed, 0 failed** across 55 test targets + 3 doc-test targets. Full log: [tests.log](tests.log).
 
 | Suite | Result | Covers |
 |---|---|---|
@@ -169,7 +169,7 @@ CARGO_INCREMENTAL=0 cargo test --workspace --no-fail-fast
 
 The first full run after the pause had **5 failures** — four in the PR Files tree header (overflow at 100/110/125% that also pushed the hide-files control out of its hit area) and one Accounts drop-button row outside its list at 125%. Both root causes were fixed and re-verified. The ordering follow-up surfaced two expectation changes (a core Home tie-break test and the typed-URL order in `speed.rs`) and the spacing pass pushed two below-the-fold controls out of click range until those tests scrolled them into view; all were fixed before the final green run above.
 
-**Test changes are limited to the user-requested follow-ups:** the redesign pass itself changed no tests (548 tests; `night_ascent.rs` was already present from the Phase-1 pass). The ordering follow-up updated the order-specific assertions in `layout.rs`, `feedback_016.rs` and `speed.rs` and added `ordering.rs` (5 tests), moving the suite to 553 across 55 targets. The readability pass added `scroll_into_view` before the now-below-the-fold clicks in `home.rs` and `item.rs`; `layout_014` and `design` passed unchanged after the spacing increase. The status/auto-complete follow-up deliberately inverted `feedback_016`'s old "no status tags" assertion to require the visible pill, extended the `pulls.rs` auto-complete and abandon tests with On/Off and status-badge checks, added completed and draft state tests there, extended the review-header layout test with the badge, and added a status/auto-complete fit test — moving the suite to 556 across 55 targets.
+**Test changes are limited to the user-requested follow-ups:** the redesign pass itself changed no tests (548 tests; `night_ascent.rs` was already present from the Phase-1 pass). The ordering follow-up updated the order-specific assertions in `layout.rs`, `feedback_016.rs` and `speed.rs` and added `ordering.rs` (5 tests), moving the suite to 553 across 55 targets. The readability pass added `scroll_into_view` before the now-below-the-fold clicks in `home.rs` and `item.rs`; `layout_014` and `design` passed unchanged after the spacing increase. The status/auto-complete follow-up deliberately inverted `feedback_016`'s old "no status tags" assertion to require the visible pill, extended the `pulls.rs` auto-complete and abandon tests with On/Off and status-badge checks, added completed and draft state tests there, extended the review-header layout test with the badge, and added a status/auto-complete fit test — moving the suite to 556 across 55 targets (558 after merging `main`'s two update-action tests).
 
 ### Screenshot capture
 
