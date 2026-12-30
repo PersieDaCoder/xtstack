@@ -256,6 +256,8 @@ fn comments_show_in_the_overview_and_a_reply_joins_the_draft() {
     assert!(page.has("thread-1") && page.under("thread-1").contains("I will move it"));
     page.click("reply-1");
     page.typed("Thanks");
+    page.rt.update(|_, tx| tx.scroll_into_view("compose-add".to_owned()));
+    page.settle();
     page.click("compose-add");
     assert_eq!(page.rt.state.drafts.len(), 1);
     assert!(page.under("thread-1").contains("Thanks"));

@@ -6,11 +6,11 @@ use crate::app::{App, Pane, act_name, group_name, row_id};
 use crate::facts;
 use crate::glance::{self, CARD, GAP, card};
 use crate::panes;
-use crate::parts::{Look, dot, note, pill, words};
-use crate::theme::{BODY, BODY_LONG, DATA, HEADING, ITEM_TITLE, tone};
+use crate::parts::{Look, dot, note, pill, section_title, words};
+use crate::theme::{BODY, BODY_LONG, DATA, ITEM_TITLE, tone};
 use crate::work::no_account;
 
-pub const LINE_H: f32 = 32.0;
+pub const LINE_H: f32 = 40.0;
 const LEFT: [GroupKind; 2] = [GroupKind::MyPrs, GroupKind::ToReview];
 
 fn key_of_group(kind: GroupKind) -> &'static str {
@@ -34,18 +34,23 @@ pub fn age(now: i64, when: Option<&str>) -> String {
     }
 }
 
-fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool, detail: bool) -> El {
+fn line(s: &App, k: &Kit, entry: &HomeRow, _wide: bool, detail: bool) -> El {
     let t = tone(k.dark);
     let id = row_id(entry);
     let chosen = s.dash.chosen.as_ref() == Some(&id);
+    let blocked = matches!(entry.reason, Reason::CheckFailed { .. } | Reason::Conflict);
     let (mark, ink) = match entry.reason.tone() {
-        Tone::Alert => (t.danger, t.danger),
-        Tone::Info => (t.active_dot, t.active),
+        Tone::Alert if blocked => (t.danger, t.danger),
+        // Missing plan data is not "failed" and not a new personal event: keep it neutral
+        // here; Sprint already marks the missing cells themselves in Error.
+        Tone::Alert if matches!(entry.reason, Reason::Gaps(_)) => (t.second, t.second),
+        Tone::Alert => (t.marker, t.ink),
+        Tone::Info => (t.active_dot, t.ink),
         Tone::Quiet => (t.second, t.second),
     };
     let reason = if entry.more > 0 { format!("{} +{}", entry.reason.text(), entry.more) } else { entry.reason.text() };
-    let when = age(s.now(), entry.when.as_deref());
-    let name_w = if matches!(entry.target, Target::Pr(_)) { if wide { 132.0 } else { 120.0 } } else { 44.0 };
+    let when = age(s.now(), entry.updated.as_deref().or(entry.when.as_deref()));
+    let name_w = if matches!(entry.target, Target::Pr(_)) { 112.0 } else { 44.0 };
     let title = TextStyle { weight: if entry.fresh { 600.0 } else { 400.0 }, ..BODY };
     let bare = matches!(&entry.reason, Reason::StillOpen { no_screenshot: true, .. });
     let (cells, facts) = if detail { facts::cells(s, k, entry) } else { None }.unzip();
@@ -61,6 +66,7 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool, detail: bool) -> El {
         .label(format!("{}{} {} {}{}{reason}{}", if entry.fresh { "New: " } else { "" }, entry.name, entry.title, facts.unwrap_or_default(), if bare { "No screenshot " } else { "" }, if when.is_empty() { String::new() } else { format!(" {when} ago") }))
         .focusable(true)
         .hover_fill(t.ink.alpha(0.04))
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .child(facts::name(&entry.name, name_w, t.second))
         .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(entry.title.clone(), title, t.ink).truncate()));
     let mut why = row().gap(6.0).max_w(220.0).min_w(0.0).items_center().child(dot(mark)).child(words(if bare { "No screenshot".to_owned() } else { reason }, BODY, ink).truncate());
@@ -70,7 +76,7 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, wide: bool, detail: bool) -> El {
     let done = !detail && matches!(entry.reason, Reason::Done(_));
     shell = shell.children(cells).children((!done).then_some(why)).child(row().w(facts::AGE_W).justify_end().child(words(when, DATA, t.second)));
     if chosen {
-        shell = shell.fill(t.chosen).a11y_selected(true);
+        shell = shell.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
     }
     shell
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_row(&id, tx))
@@ -81,10 +87,10 @@ fn group(s: &App, k: &Kit, group: &HomeGroup, wide: bool) -> El {
     let kind = group.kind;
     let total = group.rows.len();
     let shown = s.shown_in(kind).min(total);
-    let mut head = row().w_full().h(36.0).px(12.0).gap(8.0).items_center().child(words(group_name(kind), HEADING, t.ink).role("heading")).child(words(total.to_string(), BODY, t.second)).child(row().grow(1.0));
+    let mut head = row().w_full().h(40.0).px(12.0).gap(10.0).items_center().child(section_title(group_name(kind), t.ink).role("heading")).child(words(total.to_string(), DATA, t.second)).child(row().grow(1.0));
     let all = (total > kind.limit()).then(|| {
         let name = if shown < total { format!("Show all {total}") } else { "Show fewer".into() };
-        pill(k, &name, Look::Outline).on_press(move |s: &mut App| s.toggle_group(kind)).build(k).key(format!("{}-all", key_of_group(kind)))
+        pill(k, &name, Look::Quiet).on_press(move |s: &mut App| s.toggle_group(kind)).build(k).key(format!("{}-all", key_of_group(kind)))
     });
     let detail = wide && LEFT.contains(&kind);
     head = if detail {
@@ -92,13 +98,13 @@ fn group(s: &App, k: &Kit, group: &HomeGroup, wide: bool) -> El {
     } else {
         head.children(all)
     };
-    let out = card(k).key(key_of_group(kind)).w_full().role("group").label(group_name(kind)).px(6.0).pt(4.0).pb(8.0).child(head);
+    let out = card(k).key(key_of_group(kind)).w_full().role("group").label(group_name(kind)).border(1.0, t.hairline).child(head);
     out.children(group.rows.iter().take(shown).map(|r| line(s, k, r, wide, detail)))
 }
 
 fn foot(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
-    let mut bar = row().key("home-foot").w_full().h(28.0).px(16.0).gap(16.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
+    let mut bar = row().key("home-foot").w_full().h(32.0).px(16.0).gap(16.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
     for (i, source) in s.dash.data.iter().flat_map(|d| &d.sources).enumerate() {
         let (mark, text, ink) = match &source.state {
             SourceState::Ok => (t.active_dot, source.org.clone(), t.second),

@@ -7,7 +7,7 @@ use xtstack_core::model::{CheckState, FileRef, MergeStrategy, Person, PrKey, PrS
 use xtstack_core::write::{Finish, MergeOptions, NewPr, PrEdit, PrState, Receipt, Row, Spot, Swap, Upload, Write, WriteError};
 use xtstack_ui::app::{App, Mode, PrPage, Screen, Tab, Target};
 use xtstack_ui::demo;
-use rune::TextEdit;
+use rune::{Key, Mods, TextEdit};
 use support::Page;
 
 type Sent = Arc<Mutex<Vec<(u32, Write)>>>;
@@ -98,7 +98,7 @@ fn state(pr: &PrKey, status: PrStatus, auto_complete: Option<Person>) -> PrState
 }
 
 fn calm(pr: &PullRequest) -> bool {
-    !pr.draft && !pr.conflicts && !pr.id.is_multiple_of(3)
+    !pr.draft && !pr.conflicts && !pr.auto_complete && !pr.id.is_multiple_of(3)
 }
 
 #[test]
@@ -188,6 +188,10 @@ fn auto_complete_names_the_open_policies_and_can_be_cancelled() {
     let mut page = page();
     let pr = overview(&mut page, calm);
     assert!(page.disabled("pr-complete"));
+    assert!(page.under("pr-badge").to_uppercase().contains("ACTIVE"), "{:?}", page.under("pr-badge"));
+    assert!(page.under("pr-auto-state").to_uppercase().contains("OFF"), "{:?}", page.under("pr-auto-state"));
+    assert!(page.has("pr-auto-set") && !page.has("pr-auto-cancel"), "an active PR with auto-complete off must offer Turn on");
+    assert!(page.under("pr-auto").to_lowercase().contains("turn on"), "{:?}", page.under("pr-auto"));
     page.click("pr-auto-set");
     page.click("merge-close");
     page.click("merge-review");
@@ -197,9 +201,17 @@ fn auto_complete_names_the_open_policies_and_can_be_cancelled() {
     let robin = Person { id: "robin".into(), name: "Robin Demo".into(), unique: "robin.demo@example.com".into() };
     answer(&mut page, Ok(Receipt::Pr(state(&pr, PrStatus::Active, Some(robin)))));
     assert!(page.under("pr-auto").contains("Robin Demo"));
+    assert!(page.under("pr-badge").to_uppercase().contains("AUTO-COMPLETE"), "{:?}", page.under("pr-badge"));
+    assert!(page.under("pr-auto-state").to_uppercase().contains("ON"), "{:?}", page.under("pr-auto-state"));
+    assert!(page.has("pr-auto-cancel") && !page.has("pr-auto-set"), "auto-complete on must offer Turn off");
+    assert!(page.under("pr-auto").to_lowercase().contains("turn off"), "{:?}", page.under("pr-auto"));
     page.click("pr-auto-cancel");
     confirm(&mut page, &["CANCEL AUTO-COMPLETE"]);
-    assert_eq!(last(), Write::Finish { pr, how: Finish::CancelAutoComplete });
+    assert_eq!(last(), Write::Finish { pr: pr.clone(), how: Finish::CancelAutoComplete });
+    answer(&mut page, Ok(Receipt::Pr(state(&pr, PrStatus::Active, None))));
+    assert!(page.under("pr-badge").to_uppercase().contains("ACTIVE"), "{:?}", page.under("pr-badge"));
+    assert!(page.under("pr-auto-state").to_uppercase().contains("OFF"), "{:?}", page.under("pr-auto-state"));
+    assert!(page.has("pr-auto-set") && !page.has("pr-auto-cancel"));
 }
 
 #[test]
@@ -235,6 +247,8 @@ fn complete_needs_passed_policies_and_a_new_push_stops_it() {
 fn a_pull_request_is_abandoned_and_reactivated() {
     let mut page = page();
     let pr = overview(&mut page, calm);
+    assert!(page.under("pr-badge").to_uppercase().contains("ACTIVE"), "{:?}", page.under("pr-badge"));
+    assert!(page.has("pr-abandon"), "an active PR must expose Abandon");
     page.click("pr-abandon");
     page.press(rune::Key::Enter, rune::Mods::default());
     assert!(sent().is_empty(), "Enter never sends");
@@ -245,9 +259,50 @@ fn a_pull_request_is_abandoned_and_reactivated() {
     assert_eq!(last(), Write::Finish { pr: pr.clone(), how: Finish::Abandon });
     answer(&mut page, Ok(Receipt::Pr(state(&pr, PrStatus::Abandoned, None))));
     assert!(!page.rt.state.prs.iter().any(|p| p.id == pr.id && p.org == pr.place.org));
+    assert!(page.under("pr-badge").to_uppercase().contains("ABANDONED"), "{:?}", page.under("pr-badge"));
+    assert!(page.under("pr-status").trim() == "Abandoned", "{:?}", page.under("pr-status"));
+    assert!(page.under("pr-auto-state").to_uppercase().contains("NOT AVAILABLE"), "{:?}", page.under("pr-auto-state"));
+    assert!(page.under("pr-auto").to_lowercase().contains("reactivate"), "{:?}", page.under("pr-auto"));
+    assert!(page.has("pr-reactivate"), "an abandoned PR must expose Reactivate");
+    for key in ["pr-auto-set", "pr-auto-cancel", "pr-complete", "pr-abandon"] {
+        assert!(!page.has(key), "abandoned PR still offers {key}");
+    }
     page.click("pr-reactivate");
     confirm(&mut page, &["REACTIVATE"]);
-    assert_eq!(last(), Write::Finish { pr, how: Finish::Reactivate });
+    assert_eq!(last(), Write::Finish { pr: pr.clone(), how: Finish::Reactivate });
+    answer(&mut page, Ok(Receipt::Pr(state(&pr, PrStatus::Active, None))));
+    assert!(page.under("pr-badge").to_uppercase().contains("ACTIVE"), "{:?}", page.under("pr-badge"));
+    assert!(page.under("pr-auto-state").to_uppercase().contains("OFF"), "{:?}", page.under("pr-auto-state"));
+    assert!(page.has("pr-auto-set") && page.has("pr-abandon"));
+}
+
+#[test]
+fn completed_pull_request_shows_completed_and_explains_unavailable_controls() {
+    let mut page = page();
+    let _pr = overview(&mut page, |pr| pr.status == PrStatus::Completed);
+    assert_eq!(page.rt.state.pulls.overview.as_ref().unwrap().status, PrStatus::Completed);
+    assert!(page.under("pr-badge").to_uppercase().contains("COMPLETED"), "{:?}", page.under("pr-badge"));
+    assert_eq!(page.under("pr-status").trim(), "Completed");
+    assert!(page.under("pr-auto-state").to_uppercase().contains("NOT AVAILABLE"), "{:?}", page.under("pr-auto-state"));
+    let auto = page.under("pr-auto").to_lowercase();
+    assert!(auto.contains("completed") && auto.contains("auto-completed") && auto.contains("abandoned"), "{auto}");
+    for key in ["pr-auto-set", "pr-auto-cancel", "pr-complete", "pr-abandon", "pr-reactivate"] {
+        assert!(!page.has(key), "completed PR still offers {key}");
+    }
+}
+
+#[test]
+fn draft_pull_request_shows_draft_and_auto_complete_needs_publishing() {
+    let mut page = page();
+    let pr = overview(&mut page, |pr| pr.draft && !pr.conflicts && !pr.auto_complete);
+    assert_eq!(page.rt.state.open_pr.as_ref().unwrap().id, pr.id);
+    assert!(page.under("pr-badge").to_uppercase().contains("DRAFT"), "{:?}", page.under("pr-badge"));
+    assert_eq!(page.under("pr-status").trim(), "Draft");
+    assert!(page.under("pr-auto-state").to_uppercase().contains("OFF"), "{:?}", page.under("pr-auto-state"));
+    assert!(page.disabled("pr-auto-set"), "a draft must not allow auto-complete before publishing");
+    assert!(!page.has("pr-auto-cancel"));
+    assert!(page.under("pr-auto").to_lowercase().contains("publish"), "{:?}", page.under("pr-auto"));
+    assert!(page.has("pr-draft") && page.has("pr-abandon") && !page.has("pr-complete"));
 }
 
 #[test]
@@ -255,7 +310,11 @@ fn a_new_pull_request_sends_the_whole_form_and_is_kept_when_it_fails() {
     let mut page = page();
     page.rt.update(|s, _| s.choose_project("north-demo/Orchard"));
     page.settle();
-    page.click("new-pull");
+    page.cmd(Key::Command('k'));
+    page.typed("new pull request");
+    page.press(Key::Enter, Mods::default());
+    page.settle();
+    assert!(page.rt.state.pulls.new.is_some(), "the palette should still open the new pull request form");
     feed(&mut page);
     let repo = page.rt.state.pull_repos()[0].name.clone();
     page.rt.update(|s, _| s.set_pull_repo(&repo));

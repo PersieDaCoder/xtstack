@@ -84,3 +84,80 @@ fn completions_are_generated() {
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("_xtstack"));
 }
+
+#[test]
+fn pr_list_help_lists_the_query_filters() {
+    let root = temp("pr-help");
+    let (code, stdout, stderr) = run(&root, &["pr", "list", "--help"]);
+    assert_eq!(code, 0, "{stderr}");
+    for flag in ["--repo", "--creator", "--contributor", "--main-contributor", "--reviewer", "--status", "--all", "--search", "--top"] {
+        assert!(stdout.contains(flag), "pr list help misses {flag}: {stdout}");
+    }
+    assert!(stdout.contains("merge-conflicts") && stdout.contains("abandoned"), "{stdout}");
+}
+
+#[test]
+fn pr_list_rejects_unknown_statuses_before_reading_credentials() {
+    let root = temp("pr-status");
+    let (code, stdout, stderr) = run(&root, &["pr", "list", "--status", "bogus", "--json"]);
+    assert_ne!(code, 0);
+    let message = format!("{stdout}{stderr}");
+    assert!(message.contains("unknown pull request status") && message.contains("merge-conflicts"), "{message}");
+}
+
+#[test]
+fn item_list_help_lists_the_repeatable_filters() {
+    let root = temp("item-help");
+    let (code, stdout, stderr) = run(&root, &["item", "list", "--help"]);
+    assert_eq!(code, 0, "{stderr}");
+    for flag in ["--state", "--type", "--assignee", "--iteration", "--tags", "--open", "--all", "--query", "--search", "--top", "--mine"] {
+        assert!(stdout.contains(flag), "item list help misses {flag}: {stdout}");
+    }
+    assert_eq!(stdout.matches("repeatable or comma-separated").count(), 5, "{stdout}");
+    for phrase in ["any state matches", "any type matches", "any assignee matches", "short names or full paths", "any of these tags"] {
+        assert!(stdout.contains(phrase), "item list help misses {phrase:?}: {stdout}");
+    }
+    assert!(stdout.contains("Filters combine with AND; repeated or comma-separated values of the same filter combine with OR."), "{stdout}");
+    assert!(stdout.contains("--state Active --state Resolved"), "{stdout}");
+    assert!(stdout.contains("--assignee alice@example.com,bob@example.com"), "{stdout}");
+}
+
+#[test]
+fn item_list_accepts_repeated_and_comma_separated_filters() {
+    let root = temp("item-repeat");
+    let (code, stdout, stderr) = run(
+        &root,
+        &[
+            "item",
+            "list",
+            "--state",
+            "Active",
+            "--state",
+            "Resolved,Closed",
+            "--type",
+            "Task",
+            "--type",
+            "Bug",
+            "--assignee",
+            "Alice",
+            "--assignee",
+            "Bob",
+            "--iteration",
+            "Sprint 1",
+            "--iteration",
+            "Sprint 2",
+            "--tags",
+            "backend",
+            "--tags",
+            "api",
+            "--org",
+            "contoso",
+            "--project",
+            "Alpha",
+            "--json",
+        ],
+    );
+    assert_ne!(code, 0);
+    let message = format!("{stdout}{stderr}");
+    assert!(message.contains("no account has a PAT for contoso/Alpha"), "every repeated/comma filter value should parse, then fail on credentials: {message}");
+}

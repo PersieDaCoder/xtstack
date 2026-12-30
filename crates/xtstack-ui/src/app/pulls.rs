@@ -44,6 +44,7 @@ pub struct Pulls {
     pub person: TextEdit,
     pub link: TextEdit,
     pub words: Option<(TextEdit, TextEdit)>,
+    pub conflicts_open: bool,
     pub merge: Option<Merge>,
     pub new: Option<NewPull>,
     pub open: bool,
@@ -150,6 +151,12 @@ impl App {
             pr.title.clone_from(&overview.pr.title);
             pr.draft = overview.pr.draft;
             pr.auto_complete = overview.auto_complete.is_some();
+            pr.conflicts = if overview.merge.is_empty() { overview.pr.conflicts } else { overview.merge == "conflicts" };
+            if overview.pr.contributors_loaded {
+                pr.main_contributor.clone_from(&overview.pr.main_contributor);
+                pr.main_contributor_commits = overview.pr.main_contributor_commits;
+                pr.contributors_loaded = true;
+            }
             if !overview.pr.updated.is_empty() {
                 pr.updated.clone_from(&overview.pr.updated);
             }
@@ -405,12 +412,19 @@ impl App {
         if let Some(overview) = self.pulls.overview.as_mut().filter(|o| same(&o.pr)) {
             overview.status = state.status;
             overview.pr.draft = state.draft;
+            if !state.merge.is_empty() {
+                overview.pr.conflicts = state.merge == "conflicts";
+                overview.merge.clone_from(&state.merge);
+            }
             overview.auto_complete.clone_from(&state.auto_complete);
         }
         for pr in self.open_pr.iter_mut().chain(self.prs.iter_mut().filter(|p| same(p))) {
             pr.status = state.status;
             pr.draft = state.draft;
             pr.auto_complete = state.auto_complete.is_some() && state.status == PrStatus::Active;
+            if !state.merge.is_empty() {
+                pr.conflicts = state.merge == "conflicts";
+            }
         }
         self.pulls.merge = None;
         self.pulls.words = None;
@@ -653,6 +667,9 @@ impl App {
             conflicts: state.merge == "conflicts",
             open_threads: 0,
             threads_loaded: true,
+            main_contributor: String::new(),
+            main_contributor_commits: 0,
+            contributors_loaded: false,
         });
         self.refilter_prs();
         let key = self.pr_key(self.prs.len() - 1);

@@ -278,6 +278,8 @@ pub struct HomeRow {
     pub reason: Reason,
     pub more: usize,
     pub when: Option<String>,
+    /// The subject's latest change: PR `updated` or work-item `changed`. Primary sort key.
+    pub updated: Option<String>,
     pub fresh: bool,
     pub url: String,
     stamp: String,
@@ -672,6 +674,7 @@ pub fn view(data: &HomeData, marks: &Marks, lens: &Lens) -> HomeView {
             reason,
             more,
             when,
+            updated: Some(watch.pr.last_updated().to_owned()),
             stamp,
         };
         put(&mut groups, kind, row);
@@ -700,6 +703,7 @@ pub fn view(data: &HomeData, marks: &Marks, lens: &Lens) -> HomeView {
             reason,
             more,
             when,
+            updated: Some(watch.item.changed.clone()),
             stamp,
         };
         put(&mut groups, kind, row);
@@ -707,6 +711,10 @@ pub fn view(data: &HomeData, marks: &Marks, lens: &Lens) -> HomeView {
     for (kind, rows) in &mut groups {
         sort(*kind, rows, data);
     }
+    out.waiting.sort_by(|a, b| {
+        let newest = |key: &PrKey| data.prs.iter().find(|watch| watch.pr.key() == *key).and_then(|watch| millis(watch.pr.last_updated())).unwrap_or_default();
+        newest(b).cmp(&newest(a)).then_with(|| a.id.cmp(&b.id))
+    });
     out.need_you = groups.iter().flat_map(|g| &g.1).filter(|r| r.reason.needs_me()).count();
     out.fresh = groups.iter().flat_map(|g| &g.1).filter(|r| r.fresh).count();
     out.groups = groups
@@ -728,6 +736,9 @@ fn put(groups: &mut [(GroupKind, Vec<HomeRow>)], kind: GroupKind, row: HomeRow) 
     }
 }
 
+/// Every Home group orders by the subject's latest update, newest first. Only when two rows
+/// were updated at the same time do the old group-specific rules (reason rank, active work,
+/// reason timestamp) break the tie.
 fn sort(kind: GroupKind, rows: &mut [HomeRow], data: &HomeData) {
     let rank = |reason: &Reason| match reason {
         Reason::Comments { .. } | Reason::AuthorAnswered { .. } => 0,
@@ -739,12 +750,19 @@ fn sort(kind: GroupKind, rows: &mut [HomeRow], data: &HomeData) {
         let Target::Item(item) = &row.target else { return false };
         data.items.iter().any(|w| w.key() == mark_key(&item.org, item.id) && w.category.eq_ignore_ascii_case("InProgress"))
     };
-    match kind {
-        GroupKind::MyPrs => rows.sort_by_key(|r| (rank(&r.reason), -at(&r.when))),
-        GroupKind::ToReview => rows.sort_by_key(|r| (rank(&r.reason), at(&r.when))),
-        GroupKind::PlanGaps => rows.sort_by_key(|r| !active(r)),
-        _ => rows.sort_by_key(|r| -at(&r.when)),
-    }
+    rows.sort_by(|a, b| {
+        let newest = |row: &HomeRow| row.updated.as_deref().and_then(millis).unwrap_or_default();
+        let by_update = newest(b).cmp(&newest(a));
+        if by_update != std::cmp::Ordering::Equal {
+            return by_update;
+        }
+        match kind {
+            GroupKind::MyPrs => (rank(&a.reason), -at(&a.when)).cmp(&(rank(&b.reason), -at(&b.when))),
+            GroupKind::ToReview => (rank(&a.reason), at(&a.when)).cmp(&(rank(&b.reason), at(&b.when))),
+            GroupKind::PlanGaps => (!active(a)).cmp(&(!active(b))),
+            _ => (-at(&a.when)).cmp(&(-at(&b.when))),
+        }
+    });
 }
 
 fn sprint_note(current: &CurrentSprint, data: &HomeData, lens: &Lens) -> Option<SprintNote> {

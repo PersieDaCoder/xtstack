@@ -2,7 +2,7 @@ use rune::{El, Tx, col, row};
 use rune_kit::{Dialog, Keybind, Kit};
 
 use crate::app::{App, Screen};
-use crate::parts::{Look, label, never_enter, note, pill, words};
+use crate::parts::{Look, never_enter, note, pill, section_title, words};
 use crate::theme::{BODY, BODY_LONG, tone};
 
 type Line = (&'static [&'static str], &'static str);
@@ -116,7 +116,7 @@ fn shown(keys: &[&'static str]) -> Vec<&'static str> {
 
 fn table(k: &Kit, title: &'static str, lines: &[Line]) -> El {
     let t = tone(k.dark);
-    let mut out = col().w(0.0).grow(1.0).min_w(0.0).gap(6.0).child(label(title, t.second));
+    let mut out = col().w(0.0).grow(1.0).min_w(0.0).gap(6.0).child(section_title(title, t.ink));
     for (keys, what) in lines {
         out = out.child(row().w_full().gap(12.0).items_center().child(row().w(96.0).child(Keybind::new(&shown(keys)).build(k))).child(col().w(0.0).grow(1.0).min_w(0.0).child(words(*what, BODY, t.ink).wrap())));
     }
@@ -129,7 +129,7 @@ pub fn keys_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     }
     let (title, lines) = here(s.screen);
     let body = row().key("keys-body").w_full().px(20.0).pb(20.0).gap(24.0).items_start().child(table(k, title, lines)).child(table(k, "Everywhere", EVERYWHERE));
-    let foot = row().w_full().child(row().grow(1.0)).child(pill(k, "Close", Look::Outline).on_press(|s: &mut App| s.show_keys = false).build(k).key("keys-close").autofocus());
+    let foot = row().w_full().child(row().grow(1.0)).child(pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.show_keys = false).build(k).key("keys-close").autofocus());
     Dialog::new("keys", "KEYS").open(true).width(760.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.show_keys = false).build(k, layer);
 }
 
@@ -147,7 +147,7 @@ pub fn leave_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .gap(8.0)
         .child(row().grow(1.0))
-        .child(pill(k, "Keep working", Look::Outline).on_press(|s: &mut App| s.leaving = false).build(k).key("leave-cancel").autofocus())
+        .child(pill(k, "Keep working", Look::Quiet).on_press(|s: &mut App| s.leaving = false).build(k).key("leave-cancel").autofocus())
         .child(never_enter(pill(k, if s.dash.keeper.is_some() { "Quit" } else { "Quit and lose them" }, Look::Danger).on_press(|_: &mut App, tx: &mut Tx| tx.quit()).build(k).key("leave-confirm")));
     Dialog::new("leave", "UNSENT CHANGES").open(true).width(520.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.leaving = false).build(k, layer);
 }
@@ -165,19 +165,19 @@ pub fn notice(s: &App, k: &Kit) -> Option<El> {
             .py(6.0)
             .gap(12.0)
             .items_center()
-            .radius(2.0)
-            .fill(t.lift)
-            .border(1.0, t.outline)
+            .radius(0.0)
+            .fill(t.panel)
+            .border(1.0, t.hairline)
             .role("status")
             .child(col().min_w(0.0).shrink().child(words(notice.clone(), BODY, t.ink).wrap()))
-            .children(s.notice_act().map(|act| pill(k, &act.name(), Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.run_act(tx)).build(k).key("notice-act")))
+            .children(s.notice_act().map(|act| pill(k, &act.name(), Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.run_act(tx)).build(k).key("notice-act")))
             .child(
                 row()
                     .key("notice-close")
                     .size(24.0, 24.0)
                     .items_center()
                     .justify_center()
-                    .radius(2.0)
+                    .radius(0.0)
                     .hover_fill(t.ink.alpha(0.08))
                     .role("button")
                     .label("Close the message")

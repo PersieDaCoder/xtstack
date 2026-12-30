@@ -1,11 +1,12 @@
 use xtstack_core::wiql::{FIELDS, Op, field};
-use rune::{El, ScrollSpec, Tx, col, row};
-use rune_kit::{Kit, Menu, MenuItem, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeSelectCause, TreeStyle};
+use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row};
+use rune_kit::{Kit, Menu, MenuItem, SegmentedControl, TextArea, TextInput, Tree, TreeItem, TreeRow, TreeSelectCause, TreeStyle};
 
 use crate::app::{App, ClauseRow, Pane, QueryNode, Screen};
 use crate::grid::{self, Col, fit};
+use crate::icons;
 use crate::panes;
-use crate::parts::{self, Look, chevron, dot, label, machine, note, pill, rule, send_key, words};
+use crate::parts::{self, Look, chevron, dot, icon_pill, label, machine, note, pill, rule, screen_title, section_title, send_key, words};
 use crate::theme::{self, BODY, DATA, tone};
 use crate::work::{self, empty};
 
@@ -15,23 +16,23 @@ fn toggle(name: &'static str) -> impl Fn(&mut App) {
     move |s: &mut App| s.open_menu = if s.open_menu == Some(name) { None } else { Some(name) }
 }
 
-fn button(k: &Kit, key: String, caption: String, about: String, open: bool) -> El {
+/// A quiet underline trigger for a menu: the caption sits on one hairline, with a chevron.
+fn quiet_trigger(k: &Kit, key: String, caption: String, about: String, open: bool, width: f32) -> El {
     let t = tone(k.dark);
     row()
         .key(key)
-        .h(28.0)
-        .px(8.0)
+        .w(width)
+        .h(32.0)
+        .px(6.0)
         .gap(6.0)
         .items_center()
-        .radius(2.0)
-        .border(1.0, t.outline)
-        .hover_fill(t.ink.alpha(0.06))
+        .border_sides([0.0, 0.0, if open { 2.0 } else { 1.0 }, 0.0], if open { t.marker } else { t.hairline })
+        .hover_fill(t.ink.alpha(0.04))
         .role("button")
         .label(about)
         .focusable(true)
         .expanded(open)
-        .child(words(caption, BODY, t.ink).truncate())
-        .child(row().grow(1.0))
+        .child(words(caption, BODY, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate())
         .child(chevron(t.second))
 }
 
@@ -49,9 +50,16 @@ fn saved(s: &App, k: &Kit) -> El {
     let mut style = TreeStyle::from_kit(k);
     style.selected = t.chosen;
     style.row_height = theme::ROW_H;
+    style.indent = 14.0;
+    style.padding = 10.0;
+    style.guides = true;
+    style.guide = t.hairline;
+    let style = style.radius(0.0).label(BODY, t.ink, t.ink);
+    let marker = t.marker;
     let tree = Tree::new(|s: &App| &s.queries.tree, |s: &mut App| &mut s.queries.tree, QueryNode::label)
         .name("Saved queries")
         .row(|node, _| TreeItem::new(node.name.clone()))
+        .row_el(move |_: &App, _: &QueryNode, row: &TreeRow<'_>, el: El| if row.selected { el.border_sides([0.0, 0.0, 0.0, 2.0], marker) } else { el })
         .on_select_with(|s: &mut App, id, cause, _| {
             if cause == TreeSelectCause::Pointer {
                 s.open_saved(id);
@@ -67,22 +75,43 @@ fn saved(s: &App, k: &Kit) -> El {
         .key("query-saved")
         .h_full()
         .fill(t.panel)
-        .child(row().w_full().h(44.0).px(12.0).items_center().child(parts::field(k, s.queries.search.focused, input)))
+        .child(
+            col()
+                .w_full()
+                .px(12.0)
+                .pt(10.0)
+                .pb(8.0)
+                .gap(6.0)
+                .child(row().w_full().items_center().child(section_title("Saved queries", t.ink)))
+                .child(parts::field(k, s.queries.search.focused, input)),
+        )
+        .child(rule(k))
         .child(tree);
     if s.queries.loading {
-        pane = pane.child(col().padding(12.0).child(note(k, "Reading the saved queries.")));
+        pane = pane.child(col().px(12.0).py(8.0).child(note(k, "Reading the saved queries.")));
     }
     if let Some(error) = &s.queries.error {
-        pane = pane.child(col().key("query-tree-error").w_full().padding(12.0).gap(8.0).items_start().child(words(error.clone(), BODY, t.danger).wrap()).child(
-            pill(k, "Try again", Look::Outline)
-                .on_press(|s: &mut App| {
-                    if let Some(place) = s.queries.place.clone() {
-                        s.load_queries(place);
-                    }
-                })
-                .build(k)
-                .key("query-tree-retry"),
-        ));
+        pane = pane.child(
+            col()
+                .key("query-tree-error")
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .px(12.0)
+                .py(10.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+                .child(words(error.clone(), BODY, t.danger).wrap())
+                .child(
+                    pill(k, "Try again", Look::Outline)
+                        .on_press(|s: &mut App| {
+                            if let Some(place) = s.queries.place.clone() {
+                                s.load_queries(place);
+                            }
+                        })
+                        .build(k)
+                        .key("query-tree-retry"),
+                ),
+        );
     }
     pane
 }
@@ -101,24 +130,21 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
     let menu_key = |kind: usize| FIELD_MENUS.get(kind * MENU_ROWS + i).copied().filter(|_| i < MENU_ROWS);
     let is_open = |key: Option<&'static str>| key.is_some() && s.open_menu == key;
     let lead = if i == 0 {
-        row().w(48.0).child(words("Where", BODY, t.second))
+        row().w(48.0).child(label("Where", t.second))
     } else {
         let word = if clause.or { "Or" } else { "And" };
         row()
             .key(format!("clause-join-{i}"))
             .w(48.0)
-            .h(28.0)
-            .items_center()
-            .justify_center()
-            .radius(2.0)
-            .border(1.0, t.outline)
+            .h(32.0)
+            .center()
             .hover_fill(t.ink.alpha(0.06))
             .role("button")
             .label(format!("{word}, row {}", i + 1))
             .help("Switch between And and Or")
             .focusable(true)
             .on_press(move |s: &mut App| s.queries.toggle_or(i))
-            .child(words(word, BODY, t.ink))
+            .child(words(word, TextStyle { weight: 500.0, ..BODY }, if clause.or { t.ink } else { t.second }))
     };
     let group = if i == 0 {
         row().w(28.0)
@@ -126,10 +152,7 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
         row()
             .key(format!("clause-group-{i}"))
             .size(28.0, 28.0)
-            .items_center()
-            .justify_center()
-            .radius(2.0)
-            .border(1.0, if clause.grouped { t.ink } else { t.outline })
+            .center()
             .hover_fill(t.ink.alpha(0.06))
             .role("checkbox")
             .checked(clause.grouped)
@@ -142,8 +165,8 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
     let field_key = menu_key(0);
     let mut fields = Menu::new(format!("clause-fields-{i}"))
         .trigger(match field_key {
-            Some(key) => button(k, key.to_owned(), name.clone(), format!("Field: {name}"), is_open(field_key)).w(132.0).on_press(toggle(key)),
-            None => button(k, format!("clause-field-{i}"), name.clone(), format!("Field: {name}"), false).w(132.0).aria_disabled(true),
+            Some(key) => quiet_trigger(k, key.to_owned(), name.clone(), format!("Field: {name}"), is_open(field_key), 124.0).on_press(toggle(key)),
+            None => quiet_trigger(k, format!("clause-field-{i}"), name.clone(), format!("Field: {name}"), false, 124.0).aria_disabled(true),
         })
         .open(is_open(field_key))
         .on_close(|s: &mut App| s.open_menu = None);
@@ -159,8 +182,8 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
     let op_key = menu_key(1);
     let mut ops = Menu::new(format!("clause-ops-{i}"))
         .trigger(match op_key {
-            Some(key) => button(k, key.to_owned(), clause.op.label().into(), format!("Operator: {}", clause.op.label()), is_open(op_key)).w(136.0).on_press(toggle(key)),
-            None => button(k, format!("clause-op-{i}"), clause.op.label().into(), format!("Operator: {}", clause.op.label()), false).w(136.0).aria_disabled(true),
+            Some(key) => quiet_trigger(k, key.to_owned(), clause.op.label().into(), format!("Operator: {}", clause.op.label()), is_open(op_key), 108.0).on_press(toggle(key)),
+            None => quiet_trigger(k, format!("clause-op-{i}"), clause.op.label().into(), format!("Operator: {}", clause.op.label()), false, 108.0).aria_disabled(true),
         })
         .open(is_open(op_key))
         .on_close(|s: &mut App| s.open_menu = None);
@@ -186,25 +209,24 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
             .on_key(App::on_confirm_key)
             .build(k)
             .key(format!("clause-value-{i}"));
-        line = line.child(col().w(0.0).grow(1.0).min_w(80.0).max_w(420.0).child(parts::field(k, clause.value.focused, input)));
+        line = line.child(col().w(0.0).grow(1.0).min_w(70.0).max_w(420.0).child(parts::field(k, clause.value.focused, input)));
         let choices = if is_open(menu_key(2)) { s.value_choices(&clause.field) } else { Vec::new() };
         if let Some(key) = menu_key(2) {
+            let open = is_open(Some(key));
             let trigger = row()
                 .key(key)
                 .size(28.0, 28.0)
-                .items_center()
-                .justify_center()
-                .radius(2.0)
-                .border(1.0, t.outline)
-                .hover_fill(t.ink.alpha(0.06))
+                .center()
+                .border_sides([0.0, 0.0, if open { 2.0 } else { 1.0 }, 0.0], if open { t.marker } else { t.hairline })
+                .hover_fill(t.ink.alpha(0.04))
                 .role("button")
                 .label(format!("Choose a value for {name}"))
                 .focusable(true)
-                .expanded(is_open(Some(key)))
+                .expanded(open)
                 .on_press(toggle(key))
                 .child(chevron(t.second));
-            let mut menu = Menu::new(format!("clause-picks-{i}")).trigger(trigger).open(is_open(Some(key))).on_close(|s: &mut App| s.open_menu = None);
-            if choices.is_empty() && is_open(Some(key)) {
+            let mut menu = Menu::new(format!("clause-picks-{i}")).trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
+            if choices.is_empty() && open {
                 menu = menu.item(MenuItem::new("Type a value").key("none").aria_disabled(true));
             }
             let list = matches!(clause.op, Op::In | Op::NotIn);
@@ -220,15 +242,20 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
             line = line.child(menu.build(k, layer));
         }
     }
-    line = line.child(pill(k, "\u{00D7}", Look::Outline).help("Remove this row").on_press(move |s: &mut App| s.queries.remove_clause(i)).build(k).key(format!("clause-remove-{i}")));
+    line = line.child(
+        icon_pill(k, &icons::CLOSE, "Remove this row", "Remove this row")
+            .key(format!("clause-remove-{i}"))
+            .on_press(move |s: &mut App| s.queries.remove_clause(i)),
+    );
     let next = s.queries.clauses.get(i + 1).is_some_and(|c| c.grouped);
-    let shell = row().w_full().py(2.0).child(line);
-    if clause.grouped || next { shell.pl(8.0).border_sides([0.0, 0.0, 0.0, 2.0], t.marker) } else { shell.pl(10.0) }
+    let accent = clause.grouped || next;
+    row().w_full().py(4.0).pl(if accent { 8.0 } else { 10.0 }).border_sides([0.0, 0.0, 0.0, if accent { 2.0 } else { 0.0 }], t.marker).child(line)
 }
 
 fn column_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let open = s.open_menu == Some("query-columns");
-    let trigger = button(k, "query-columns".into(), format!("Columns {}", s.queries.columns.len()), format!("Columns {}, choose the columns", s.queries.columns.len()), open).on_press(toggle("query-columns"));
+    let caption = format!("Columns {}", s.queries.columns.len());
+    let trigger = quiet_trigger(k, "query-columns".into(), caption, format!("Columns {}, choose the columns", s.queries.columns.len()), open, 128.0).on_press(toggle("query-columns"));
     let mut menu = Menu::new("query-columns-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
     if open {
         for def in &FIELDS {
@@ -262,36 +289,45 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let local = q.local_of(&q.name.text);
     let empty_name = q.name.text.trim().is_empty();
     let compact = width < 780.0;
+    // The Saira page title shares the toolbar row, so the collapsed editor never grows a tall band
+    // and the results keep their room at 1100x640 with 125% text.
     let mut head = row()
         .key("query-head")
         .w_full()
         .h(44.0)
         .gap(8.0)
         .items_center()
+        .child(screen_title("Query", t.ink).key("screen-title").role("heading"))
+        .child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
         .child(col().w(0.0).grow(1.0).min_w(120.0).max_w(360.0).child(parts::field(k, q.name.focused, name)))
         .child(row().grow(1.0));
     if local.is_some() {
-        head = head.child(pill(k, "Remove", Look::Outline).help(format!("Remove this query from {}", machine())).on_press(|s: &mut App| s.forget_query()).build(k).key("query-remove"));
+        head = head.child(pill(k, "Remove", Look::Quiet).help(format!("Remove this query from {}", machine())).on_press(|s: &mut App| s.forget_query()).build(k).key("query-remove"));
     }
     let wrong = q.empty_value();
+    let save = if local.is_some() || compact { "Save".to_owned() } else { format!("Save on {}", machine()) };
+    let run_blocked = q.running || wrong.is_some();
+    let run_look = if run_blocked { Look::Outline } else { Look::Primary };
     let head = head
         .child(
-            pill(k, &if local.is_some() || compact { "Save".to_owned() } else { format!("Save on {}", machine()) }, Look::Outline)
+            pill(k, &save, Look::Quiet)
                 .help(format!("Keeps the query on {}. Azure DevOps is not changed.", machine()))
                 .disabled(empty_name)
                 .on_press(|s: &mut App| s.save_query())
                 .build(k)
                 .key("query-save"),
         )
-        .child(pill(k, if compact { "New" } else { "New query" }, Look::Outline).help("Start a new query").on_press(|s: &mut App| s.new_query()).build(k).key("query-new"))
+        .child(pill(k, if compact { "New" } else { "New query" }, Look::Quiet).help("Start a new query").on_press(|s: &mut App| s.new_query()).build(k).key("query-new"))
         .child(
-            pill(k, &if compact { "Run".to_owned() } else { format!("Run  {}", send_key()) }, Look::Primary)
-                .disabled(q.running || wrong.is_some())
+            pill(k, &if compact { "Run".to_owned() } else { format!("Run  {}", send_key()) }, run_look)
+                .disabled(run_blocked)
                 .help(format!("Run this query ({})", send_key()))
                 .on_press(|s: &mut App| s.run_query())
                 .build(k)
                 .key("query-run"),
         );
+    // Rows/WIQL and Flat/Tree are view toggles, so they stay compact pill segmented controls;
+    // page-level Backlog/Taskboard in Sprint are the underline tabs.
     let modes = SegmentedControl::new(&["Rows", "WIQL text"], Some(usize::from(q.show_text)))
         .key("query-mode")
         .segment_key(0, "mode-rows")
@@ -342,8 +378,8 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
             .gap(8.0)
             .items_center()
             .child(label("Where", t.second))
-            .child(words(summary.clone(), BODY, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate().help(summary))
-            .child(pill(k, "Edit query", Look::Outline).on_press(|s: &mut App| s.queries.rows_open = true).build(k).key("query-edit"))
+            .child(words(summary.clone(), DATA, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate().help(summary))
+            .child(pill(k, "Edit query", Look::Quiet).on_press(|s: &mut App| s.queries.rows_open = true).build(k).key("query-edit"))
     } else if q.show_text {
         let input = TextArea::new(&q.text)
             .plain()
@@ -356,22 +392,31 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
             .on_key(App::on_confirm_key)
             .build(k)
             .key("query-text");
-        let mut out = col().w_full().gap(6.0).child(parts::field(k, q.text.focused, input));
+        let mut out = col().w_full().gap(6.0).py(6.0).child(parts::field(k, q.text.focused, input));
         if let Some(reason) = &q.text_only {
             out = out.child(words(format!("The rows cannot show this text. {reason} It can still run."), BODY, t.second).key("query-text-only").wrap());
         }
         out
     } else if let Some(reason) = &q.text_only {
-        col().key("query-text-only").w_full().gap(8.0).items_start().child(words(format!("The rows cannot show this query. {reason}"), BODY, t.ink).wrap()).child(
-            pill(k, "Show the WIQL text", Look::Outline).on_press(|s: &mut App| s.queries.show_text = true).build(k).key("query-show-text"),
-        )
+        col()
+            .key("query-text-only")
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .px(10.0)
+            .py(8.0)
+            .child(words(format!("The rows cannot show this query. {reason}"), BODY, t.ink).wrap())
+            .child(pill(k, "Show the WIQL text", Look::Quiet).on_press(|s: &mut App| s.queries.show_text = true).build(k).key("query-show-text"))
     } else {
         let mut out = col().key("query-clauses").w_full();
         for (i, row) in q.clauses.iter().enumerate() {
             out = out.child(clause(s, k, i, row, layer));
+            if i + 1 < q.clauses.len() {
+                out = out.child(rule(k));
+            }
         }
         if q.clauses.is_empty() {
-            out = out.child(note(k, "No rows: the query returns every item."));
+            out = out.child(col().px(10.0).py(8.0).child(note(k, "No rows: the query returns every item.")));
         }
         out
     };
@@ -384,16 +429,27 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
             col()
                 .key("query-tools")
                 .w_full()
-                .gap(8.0)
-                .child(row().w_full().min_h(32.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)))
+                .gap(4.0)
+                .py(2.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+                .child(row().w_full().min_h(28.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)))
                 .child(row().w_full().min_h(28.0).items_center().child(row().grow(1.0)).child(modes))
         } else {
-            row().key("query-tools").w_full().h(40.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)).child(modes)
+            row()
+                .key("query-tools")
+                .w_full()
+                .h(42.0)
+                .gap(12.0)
+                .items_center()
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+                .child(lead)
+                .child(row().grow(1.0))
+                .child(modes)
         }
     } else {
         let mut lead = row().gap(8.0).items_center();
         if !q.show_text && q.text_only.is_none() {
-            lead = lead.child(pill(k, "Add row", Look::Outline).on_press(|s: &mut App| s.queries.add_clause()).build(k).key("clause-add"));
+            lead = lead.child(pill(k, "Add row", Look::Quiet).on_press(|s: &mut App| s.queries.add_clause()).build(k).key("clause-add"));
         }
         if q.text_only.is_none() {
             lead = lead.child(shape).child(column_menu(s, k, layer));
@@ -405,18 +461,30 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
             col()
                 .key("query-tools")
                 .w_full()
-                .gap(8.0)
-                .child(row().w_full().min_h(32.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)))
+                .gap(4.0)
+                .py(2.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+                .child(row().w_full().min_h(28.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)))
                 .child(row().w_full().min_h(28.0).items_center().child(row().grow(1.0)).child(modes))
         } else {
-            row().key("query-tools").w_full().h(40.0).gap(8.0).items_center().child(lead).child(row().grow(1.0)).child(modes)
+            row()
+                .key("query-tools")
+                .w_full()
+                .h(42.0)
+                .gap(12.0)
+                .items_center()
+                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
+                .child(lead)
+                .child(row().grow(1.0))
+                .child(modes)
         }
     };
     col()
         .key("query-editor")
         .w_full()
         .px(16.0)
-        .child(head)
+        .child(col().key("screen-head").w_full().child(head))
+        .child(rule(k))
         .child(col().key("query-body").w_full().max_h(224.0).scroll(ScrollSpec { stick_bottom: false }).child(body))
         .child(tools)
 }
@@ -424,7 +492,7 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
 fn foot(s: &App, k: &Kit, dropped: usize, room: f32) -> El {
     let t = tone(k.dark);
     let q = &s.queries;
-    let mut bar = row().key("query-foot").w_full().min_h(28.0).py(4.0).px(16.0).gap(12.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline).clip_x();
+    let mut bar = row().key("query-foot").w_full().min_h(32.0).py(6.0).px(16.0).gap(12.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline).clip_x();
     if q.ran.is_some() && q.run_error.is_none() && !q.running {
         bar = bar.child(words(format!("{} {}", q.found, if q.found == 1 { "item" } else { "items" }), DATA, t.ink).key("query-count"));
     }

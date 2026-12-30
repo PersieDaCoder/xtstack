@@ -421,6 +421,8 @@ fn a_file_is_removed_with_the_update() {
     let mut page = page();
     let item = open(&mut page, mine);
     let url = page.rt.state.forms[&page.rt.state.selected.clone().unwrap()].files[0].url.clone();
+    page.rt.update(|_, tx| tx.scroll_into_view("file-remove-0".to_owned()));
+    page.settle();
     page.click("file-remove-0");
     let patch = send_changes(&mut page);
     assert_eq!((patch.id, patch.links), (item.id, vec![LinkEdit::Remove { rel: "AttachedFile".into(), url }]));

@@ -448,14 +448,15 @@ impl App {
                 _ => tops.push(index),
             }
         }
-        if let Some((column, down)) = &self.queries.sort {
-            let order = |a: &usize, b: &usize| {
-                let order = wiql::compare(&self.items[*a], &self.items[*b], column);
-                if *down { order.reverse() } else { order }
-            };
-            tops.sort_by(order);
-            below.values_mut().for_each(|children| children.sort_by(order));
-        }
+        // Results default to the newest Changed date first; a table-column sort can override it.
+        let (column, down) = self.queries.sort.clone().unwrap_or_else(|| ("System.ChangedDate".to_owned(), true));
+        let items = &self.items;
+        let order = |a: &usize, b: &usize| {
+            let order = wiql::compare(&items[*a], &items[*b], &column).then_with(|| items[*a].id.cmp(&items[*b].id));
+            if down { order.reverse() } else { order }
+        };
+        tops.sort_by(order);
+        below.values_mut().for_each(|children| children.sort_by(order));
         let mut rows = Vec::new();
         for top in tops {
             self.result_rows(top, 0, &below, &mut rows);

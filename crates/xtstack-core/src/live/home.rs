@@ -5,7 +5,7 @@ use super::item::artifact;
 use super::pull::{commits, iterations, open_checks, pr_root, pr_status, raw_pr, reviewers};
 use super::*;
 use crate::home::{CurrentSprint, HomeData, ItemWatch, LinkedPr, Marks, Me, PrWatch, Said, Source, SourceState};
-use crate::model::{ItemComment, LinkTarget, PrStatus, Sprint};
+use crate::model::{ItemComment, LinkTarget, PrStatus, Sprint, main_contributor};
 
 const DONE_LIMIT: usize = 100;
 const DONE: &str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.AssignedTo] = @Me \
@@ -20,6 +20,8 @@ pub struct HomeAsk {
     pub deep: bool,
     /// Only the pull requests: no work items and no sprints.
     pub prs_only: bool,
+    /// Include closed pull requests (active, completed and abandoned) in the pull request read.
+    pub include_closed: bool,
     pub marks: Marks,
     pub before: Option<Box<HomeData>>,
 }
@@ -185,11 +187,16 @@ fn pull_requests(org: &Org, found: &Import, ask: &HomeAsk, me: &[Me], trouble: &
             org.sessions.iter().filter(|s| s.connection.token == session.connection.token).map(|s| s.connection.project.clone()).collect();
         projects.dedup();
         let only = if found.routes.is_empty() { &[][..] } else { &projects[..] };
-        let (mine, failed) = my_pull_requests(session, &ids, only);
+        let (mine, failed) = if ask.include_closed {
+            all_pull_requests(session, &ids, only)
+        } else {
+            my_pull_requests(session, &ids, only)
+        };
         read |= failed.is_empty() || !mine.is_empty();
         values.extend(mine.into_iter().map(|v| (v, *session)));
         failures.extend(failed.into_iter().map(|e| (e, codes(session))));
-        if ask.since.is_empty() || !codes(session) {
+        // Closed pull requests already came back with the open ones.
+        if ask.include_closed || ask.since.is_empty() || !codes(session) {
             continue;
         }
         // As for the open ones: one list of the organization, and project by project if it is refused.
@@ -235,11 +242,35 @@ fn watch(org: &Org, session: &Session, value: &Value, ask: &HomeAsk, me: &[Me], 
     let old = ask.before.iter().flat_map(|b| &b.prs).find(|w| w.pr.id == pr.id && w.pr.org.eq_ignore_ascii_case(&pr.org));
     let root = pr_root(&session.connection.org, value);
     let emails: Vec<&String> = me.iter().filter(|m| m.org.eq_ignore_ascii_case(&org.name)).flat_map(|m| &m.emails).collect();
-    let mine = match old.filter(|o| o.head == head && !head.is_empty()) {
-        Some(old) => Some(old.mine),
-        None => trouble.keep(org.first(|s| commits(s, &root))).map(|all| all.iter().any(|c| emails.iter().any(|e| **e == c.email))),
+    let same = old.filter(|o| o.head == head && !head.is_empty());
+    let mine = match same.filter(|o| o.pr.contributors_loaded) {
+        Some(old) => {
+            pr.main_contributor = old.pr.main_contributor.clone();
+            pr.main_contributor_commits = old.pr.main_contributor_commits;
+            pr.contributors_loaded = true;
+            old.mine
+        }
+        None => {
+            // Reuse this read for the main contributor; an old cache without contributors refills once.
+            match trouble.keep(org.first(|s| commits(s, &root))) {
+                Some(all) => {
+                    if let Some((name, count)) = main_contributor(&all) {
+                        pr.main_contributor = name;
+                        pr.main_contributor_commits = count;
+                    }
+                    pr.contributors_loaded = true;
+                    all.iter().any(|c| emails.iter().any(|e| **e == c.email))
+                }
+                None => {
+                    if let Some(old) = old {
+                        pr.main_contributor = old.pr.main_contributor.clone();
+                        pr.main_contributor_commits = old.pr.main_contributor_commits;
+                    }
+                    old.is_some_and(|o| o.mine)
+                }
+            }
+        }
     };
-    let mine = mine.or(old.map(|o| o.mine)).unwrap_or_default();
     let mut watch = PrWatch {
         status,
         creator: text(value, "/createdBy/id"),

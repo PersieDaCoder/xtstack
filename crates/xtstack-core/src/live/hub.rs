@@ -388,18 +388,24 @@ pub fn run_query_with(transport: &dyn Transport, found: Import, place: &Project,
 fn filter_wiql(project: &str, filter: &TaskFilter) -> String {
     let quoted = |text: &str| text.replace('\'', "''");
     let mut clauses = vec![format!("[System.TeamProject] = '{}'", quoted(project))];
-    for (field, value) in [
-        ("System.WorkItemType", &filter.kind),
-        ("System.State", &filter.state),
-        ("System.AssignedTo", &filter.assignee),
-        ("System.Tags", &filter.tag),
-        ("System.Title", &filter.text),
-    ] {
-        let value = value.trim();
-        if !value.is_empty() {
-            clauses.push(format!("[{field}] CONTAINS '{}'", quoted(value)));
+    let mut add = |field: &str, values: Vec<&str>| {
+        let parts: Vec<String> = values
+            .into_iter()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("[{field}] CONTAINS '{}'", quoted(value)))
+            .collect();
+        match parts.len() {
+            0 => {}
+            1 => clauses.extend(parts),
+            _ => clauses.push(format!("({})", parts.join(" OR "))),
         }
-    }
+    };
+    add("System.WorkItemType", filter.kinds.iter().map(String::as_str).collect());
+    add("System.State", filter.states.iter().map(String::as_str).collect());
+    add("System.AssignedTo", filter.assignees.iter().map(String::as_str).collect());
+    add("System.Tags", filter.tags.iter().flat_map(|tag| tag.split(';')).collect());
+    add("System.Title", vec![filter.text.as_str()]);
     format!("SELECT [System.Id] FROM WorkItems WHERE {} ORDER BY [System.ChangedDate] DESC", clauses.join(" AND "))
 }
 

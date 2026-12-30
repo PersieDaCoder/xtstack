@@ -323,6 +323,8 @@ fn due_dates_comments_and_waiting_rows_open_their_subject() {
     assert_eq!((page.rt.state.screen, page.rt.state.pulls.page), (Screen::Review, PrPage::Overview), "{focused:?}");
     page.press(Key::Escape, Mods::default());
     let talk = key(&page, "talk-");
+    page.rt.update(|_, tx| tx.scroll_into_view(talk.clone()));
+    page.settle();
     page.click(&talk);
     assert_eq!((page.rt.state.screen, page.rt.state.pulls.page), (Screen::Review, PrPage::Overview));
 }

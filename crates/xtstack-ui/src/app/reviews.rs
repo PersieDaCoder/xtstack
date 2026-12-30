@@ -1,15 +1,25 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use xtstack_core::live::Link;
-use xtstack_core::model::{ChangedFile, PrDetail, PrStatus, PullRequest, ThreadStatus, Vote};
+use xtstack_core::live::{Link, Read};
+use xtstack_core::model::{ChangedFile, PrDetail, PrKey, PrStatus, PullRequest, ThreadStatus, Vote};
 use xtstack_core::write::{Note, NoteTarget, Receipt, Review, ReviewReport, Row as Sent, Write, WriteError};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use rune_kit::diff::{Annotation, DiffMode, DiffState, FileDiff, LineRef, Side};
 use rune_kit::{FileTree, TableState};
 
-use super::{App, COMPOSE_KEY, PrPage, Pulls, Compose, DraftComment, FileMark, Job, Mode, Pane, Screen, Snag, Submit, Tab, Target, encode, vote_label};
+use super::{App, COMPOSE_KEY, PrPage, Pulls, Compose, DraftComment, FileMark, Job, Mode, Pane, Screen, Snag, Submit, Tab, Target, Want, encode, vote_label};
 use std::time::Instant;
 use crate::demo;
+
+/// Newest updated PR first, everywhere a PR list is ordered. Stable ties by id then org/repo.
+fn by_latest_update(prs: &[PullRequest], a: usize, b: usize) -> std::cmp::Ordering {
+    let newest = |index: usize| xtstack_core::dates::millis(prs[index].last_updated()).unwrap_or_default();
+    newest(b)
+        .cmp(&newest(a))
+        .then_with(|| prs[a].id.cmp(&prs[b].id))
+        .then_with(|| prs[a].org.cmp(&prs[b].org))
+        .then_with(|| prs[a].repo.cmp(&prs[b].repo))
+}
 
 #[derive(Default)]
 pub struct ParkedReview {
@@ -68,6 +78,57 @@ fn key_for(pr: &PullRequest) -> String {
     format!("{}/{}/{}", pr.org, pr.repo, pr.id)
 }
 
+/// The pull-request status flags that can be filtered in the inbox.
+pub const PR_STATUS_OPTIONS: [&str; 5] = ["Draft", "Auto-complete", "Merge conflicts", "Completed", "Abandoned"];
+const ACTIVE_STATUS_OPTIONS: [&str; 3] = ["Draft", "Auto-complete", "Merge conflicts"];
+const COMPLETED_STATUS_OPTIONS: [&str; 1] = ["Completed"];
+
+pub fn pr_status_choices(tab: Tab) -> &'static [&'static str] {
+    match tab {
+        Tab::Mine | Tab::Active => &ACTIVE_STATUS_OPTIONS,
+        Tab::Completed => &COMPLETED_STATUS_OPTIONS,
+    }
+}
+
+pub fn pr_status_allowed(tab: Tab, status: &str) -> bool {
+    pr_status_choices(tab).contains(&status)
+}
+
+fn any_value(want: &BTreeSet<String>, have: &str) -> bool {
+    want.is_empty() || want.iter().any(|value| value.eq_ignore_ascii_case(have))
+}
+
+fn replace_one(set: &mut BTreeSet<String>, value: Option<String>) {
+    set.clear();
+    if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+        set.insert(value);
+    }
+}
+
+fn toggle_one(set: &mut BTreeSet<String>, value: &str, choices: &[String]) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    if let Some(existing) = set.iter().find(|have| have.eq_ignore_ascii_case(value)).cloned() {
+        set.remove(&existing);
+        return;
+    }
+    let value = choices.iter().find(|have| have.eq_ignore_ascii_case(value)).cloned().unwrap_or_else(|| value.to_owned());
+    set.insert(value);
+}
+
+pub fn pr_has_status(pr: &PullRequest, status: &str) -> bool {
+    match status {
+        "Draft" => pr.status == PrStatus::Active && pr.draft,
+        "Auto-complete" => pr.status == PrStatus::Active && pr.auto_complete,
+        "Merge conflicts" => pr.status == PrStatus::Active && pr.conflicts,
+        "Completed" => pr.status == PrStatus::Completed,
+        "Abandoned" => pr.status == PrStatus::Abandoned,
+        _ => false,
+    }
+}
+
 pub fn is_open(status: ThreadStatus) -> bool {
     matches!(status, ThreadStatus::Active | ThreadStatus::Pending)
 }
@@ -109,13 +170,94 @@ impl App {
         self.dash.checks.get(&key_for(pr)).copied()
     }
 
+    pub(super) fn sync_contributors(&mut self) -> bool {
+        let from_home: HashMap<String, (String, u32)> = self
+            .dash
+            .data
+            .iter()
+            .flat_map(|d| &d.prs)
+            .filter(|w| w.pr.contributors_loaded)
+            .map(|w| (key_for(&w.pr), (w.pr.main_contributor.clone(), w.pr.main_contributor_commits)))
+            .collect();
+        if from_home.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for pr in self.prs.iter_mut().chain(self.open_pr.iter_mut()) {
+            let Some((name, count)) = from_home.get(&key_for(pr)) else { continue };
+            if pr.contributors_loaded && pr.main_contributor == *name && pr.main_contributor_commits == *count {
+                continue;
+            }
+            pr.main_contributor.clone_from(name);
+            pr.main_contributor_commits = *count;
+            pr.contributors_loaded = true;
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn take_contributors(&mut self, results: Vec<(PrKey, Result<Option<(String, u32)>, String>)>) {
+        for (key, result) in results {
+            let name = format!("{}/{}/{}", key.place.org, key.repo, key.id);
+            match result {
+                Ok(found) => {
+                    self.contributors_failed.remove(&name);
+                    let (contributor, commits) = found.unwrap_or_default();
+                    for pr in self.prs.iter_mut().chain(self.open_pr.iter_mut()) {
+                        if pr.contributors_loaded || pr.id != key.id || pr.org != key.place.org || pr.repo != key.repo {
+                            continue;
+                        }
+                        pr.main_contributor.clone_from(&contributor);
+                        pr.main_contributor_commits = commits;
+                        pr.contributors_loaded = true;
+                    }
+                }
+                Err(_) => {
+                    self.contributors_failed.insert(name);
+                }
+            }
+        }
+        self.keep_pr_filters();
+        self.refilter_prs();
+        self.need_avatars();
+    }
+
+    pub(super) fn tick_pr_contributors(&mut self) {
+        if self.screen != Screen::Inbox || (self.dash.data.is_none() && self.dash.error.is_none()) {
+            return;
+        }
+        let searching = !self.pr_search.text.trim().is_empty();
+        let keys: Vec<(String, PrKey)> = self
+            .prs
+            .iter()
+            .filter_map(|pr| {
+                if pr.contributors_loaded || self.contributors_failed.contains(&key_for(pr)) {
+                    return None;
+                }
+                let in_scope = if searching { self.in_project(&pr.org, &pr.project) } else { self.in_tab(pr, self.tab) };
+                (in_scope && self.pr_matches_without_contributor(pr)).then(|| (key_for(pr), pr.key()))
+            })
+            .take(32)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let want = Want::Contributors(keys.iter().map(|(key, _)| key.clone()).collect());
+        if self.library.is_reading(&want) {
+            return;
+        }
+        let read = Read::Contributors(keys.into_iter().map(|(_, key)| key).collect());
+        self.want(want, read);
+    }
+
     pub(super) fn relook_prs(&mut self) {
+        let contributors = self.sync_contributors();
         let watched = || self.dash.data.iter().flat_map(|d| &d.prs);
         let news = watched().filter_map(|w| Some((key_for(&w.pr), w.follow_up()?))).collect();
         let checks = watched().filter_map(|w| Some((key_for(&w.pr), w.check_state()?))).collect();
         let holds = watched().filter(|w| w.mine).map(|w| key_for(&w.pr)).collect();
         self.dash.checks = checks;
-        if (&self.dash.news, &self.dash.holds) != (&news, &holds) {
+        if contributors || (&self.dash.news, &self.dash.holds) != (&news, &holds) {
             (self.dash.news, self.dash.holds) = (news, holds);
             self.refilter_prs();
         }
@@ -141,9 +283,31 @@ impl App {
         self.prs.iter().filter(|p| self.in_project(&p.org, &p.project)).count()
     }
 
+    fn pr_matches_person_filters(&self, pr: &PullRequest) -> bool {
+        any_value(&self.pr_repos, &pr.repo)
+            && any_value(&self.pr_creators, &pr.author)
+            && any_value(&self.pr_contributors, &pr.main_contributor)
+    }
+
+    fn pr_matches_without_contributor(&self, pr: &PullRequest) -> bool {
+        any_value(&self.pr_repos, &pr.repo)
+            && any_value(&self.pr_creators, &pr.author)
+            && (self.pr_statuses.is_empty() || self.pr_statuses.iter().any(|status| pr_has_status(pr, status)))
+    }
+
     fn pr_matches_filters(&self, pr: &PullRequest) -> bool {
-        let same = |want: &Option<String>, have: &str| want.as_ref().is_none_or(|w| w.eq_ignore_ascii_case(have));
-        same(&self.pr_repo, &pr.repo) && same(&self.pr_creator, &pr.author)
+        self.pr_matches_person_filters(pr) && (self.pr_statuses.is_empty() || self.pr_statuses.iter().any(|status| pr_has_status(pr, status)))
+    }
+
+    pub fn pr_status_choices(&self) -> &'static [&'static str] {
+        pr_status_choices(self.tab)
+    }
+
+    pub fn pr_status_count(&self, status: &str) -> usize {
+        self.prs
+            .iter()
+            .filter(|pr| self.in_tab(pr, self.tab) && self.in_project(&pr.org, &pr.project) && self.pr_matches_person_filters(pr) && pr_has_status(pr, status))
+            .count()
     }
 
     pub fn pr_repo_choices(&self) -> Vec<String> {
@@ -166,21 +330,102 @@ impl App {
         found.into_values().collect()
     }
 
+    pub fn pr_contributor_choices(&self) -> Vec<String> {
+        let mut found = BTreeMap::new();
+        for pr in &self.prs {
+            if self.in_tab(pr, self.tab) && self.in_project(&pr.org, &pr.project) && pr.contributors_loaded && !pr.main_contributor.trim().is_empty() {
+                found.entry(pr.main_contributor.to_lowercase()).or_insert_with(|| pr.main_contributor.clone());
+            }
+        }
+        found.into_values().collect()
+    }
+
     pub fn pr_filtered(&self) -> bool {
-        self.pr_repo.is_some() || self.pr_creator.is_some()
+        !self.pr_repos.is_empty() || !self.pr_creators.is_empty() || !self.pr_contributors.is_empty() || !self.pr_statuses.is_empty()
     }
 
     pub fn set_pr_repo(&mut self, repo: Option<String>) {
-        self.pr_repo = repo.filter(|name| !name.trim().is_empty());
+        replace_one(&mut self.pr_repos, repo);
         self.open_menu = None;
         self.pr_repo_pick.close();
         self.refilter_prs();
     }
 
     pub fn set_pr_creator(&mut self, creator: Option<String>) {
-        self.pr_creator = creator.filter(|name| !name.trim().is_empty());
+        replace_one(&mut self.pr_creators, creator);
         self.open_menu = None;
         self.pr_creator_pick.close();
+        self.refilter_prs();
+    }
+
+    pub fn set_pr_contributor(&mut self, contributor: Option<String>) {
+        replace_one(&mut self.pr_contributors, contributor);
+        self.open_menu = None;
+        self.pr_contributor_pick.close();
+        self.refilter_prs();
+    }
+
+    pub fn toggle_pr_repo(&mut self, repo: &str) {
+        let choices = self.pr_repo_choices();
+        toggle_one(&mut self.pr_repos, repo, &choices);
+        self.open_menu = None;
+        self.refilter_prs();
+    }
+
+    pub fn toggle_pr_creator(&mut self, creator: &str) {
+        let choices = self.pr_creator_choices();
+        toggle_one(&mut self.pr_creators, creator, &choices);
+        self.open_menu = None;
+        self.refilter_prs();
+    }
+
+    pub fn toggle_pr_contributor(&mut self, contributor: &str) {
+        let choices = self.pr_contributor_choices();
+        toggle_one(&mut self.pr_contributors, contributor, &choices);
+        self.open_menu = None;
+        self.refilter_prs();
+    }
+
+    pub fn clear_pr_repos(&mut self) {
+        self.pr_repos.clear();
+        self.open_menu = None;
+        self.refilter_prs();
+    }
+
+    pub fn clear_pr_creators(&mut self) {
+        self.pr_creators.clear();
+        self.open_menu = None;
+        self.refilter_prs();
+    }
+
+    pub fn clear_pr_contributors(&mut self) {
+        self.pr_contributors.clear();
+        self.open_menu = None;
+        self.refilter_prs();
+    }
+
+    pub fn pick_pr_contributor(&mut self, choice: usize) {
+        let contributor = if choice == 0 { None } else { self.pr_contributor_choices().get(choice - 1).cloned() };
+        self.set_pr_contributor(contributor);
+    }
+
+    pub fn toggle_pr_status(&mut self, status: &str) {
+        if !pr_status_allowed(self.tab, status) {
+            return;
+        }
+        let status = status.to_owned();
+        if !self.pr_statuses.remove(&status) {
+            self.pr_statuses.insert(status);
+        }
+        self.refilter_prs();
+    }
+
+    pub fn set_pr_status(&mut self, status: Option<String>) {
+        self.pr_statuses.clear();
+        if let Some(status) = status.filter(|status| pr_status_allowed(self.tab, status)) {
+            self.pr_statuses.insert(status);
+        }
+        self.open_menu = None;
         self.refilter_prs();
     }
 
@@ -195,24 +440,27 @@ impl App {
     }
 
     pub fn clear_pr_filters(&mut self) {
-        self.pr_repo = None;
-        self.pr_creator = None;
+        self.pr_repos.clear();
+        self.pr_creators.clear();
+        self.pr_contributors.clear();
+        self.pr_statuses.clear();
         self.open_menu = None;
         self.pr_repo_pick.close();
         self.pr_creator_pick.close();
+        self.pr_contributor_pick.close();
         self.refilter_prs();
     }
 
     pub(super) fn keep_pr_filters(&mut self) {
-        let known = |chosen: &Option<String>, values: &[String]| chosen.as_ref().is_none_or(|want| values.iter().any(|have| have.eq_ignore_ascii_case(want)));
         let repos = self.pr_repo_choices();
-        if !known(&self.pr_repo, &repos) {
-            self.pr_repo = None;
-        }
+        self.pr_repos.retain(|want| repos.iter().any(|have| have.eq_ignore_ascii_case(want)));
         let creators = self.pr_creator_choices();
-        if !known(&self.pr_creator, &creators) {
-            self.pr_creator = None;
+        self.pr_creators.retain(|want| creators.iter().any(|have| have.eq_ignore_ascii_case(want)));
+        let contributors = self.pr_contributor_choices();
+        if !contributors.is_empty() {
+            self.pr_contributors.retain(|want| contributors.iter().any(|have| have.eq_ignore_ascii_case(want)));
         }
+        self.pr_statuses.retain(|status| pr_status_allowed(self.tab, status));
     }
 
     pub fn refilter_prs(&mut self) {
@@ -235,6 +483,8 @@ impl App {
                     }
                 }
             }
+            let prs = &self.prs;
+            self.pr_visible.sort_by(|&a, &b| by_latest_update(prs, a, b));
             return self.pr_selection(old, picked);
         } else {
             let hit = |pr: &PullRequest| {
@@ -243,14 +493,11 @@ impl App {
                 }
                 self.in_project(&pr.org, &pr.project)
                     && self.pr_matches_filters(pr)
-                    && format!("{} {} {} {}", pr.title, pr.repo, pr.author, pr.id).to_lowercase().contains(&text)
+                    && format!("{} {} {} {} {}", pr.title, pr.repo, pr.author, pr.main_contributor, pr.id).to_lowercase().contains(&text)
             };
             self.pr_visible = (0..self.prs.len()).filter(|&i| hit(&self.prs[i])).collect();
             let prs = &self.prs;
-            self.pr_visible.sort_by(|&a, &b| {
-                let when = |pr: &PullRequest| xtstack_core::dates::millis(&pr.created).unwrap_or(i64::MAX);
-                when(&prs[a]).cmp(&when(&prs[b])).then_with(|| prs[a].created.cmp(&prs[b].created)).then_with(|| prs[a].id.cmp(&prs[b].id))
-            });
+            self.pr_visible.sort_by(|&a, &b| by_latest_update(prs, a, b));
         }
         self.pr_selection(old, picked);
     }
@@ -316,9 +563,16 @@ impl App {
         self.tab = tab;
         self.pr_search = TextEdit::new("");
         if tab == Tab::Mine {
-            self.pr_creator = None;
+            self.pr_creators.clear();
             self.pr_creator_pick.close();
         }
+        let contributors = self.pr_contributor_choices();
+        let before = self.pr_contributors.len();
+        self.pr_contributors.retain(|want| contributors.iter().any(|have| have.eq_ignore_ascii_case(want)));
+        if self.pr_contributors.len() != before {
+            self.pr_contributor_pick.close();
+        }
+        self.pr_statuses.retain(|status| pr_status_allowed(self.tab, status));
         self.pr_table = TableState::new();
         self.refilter_prs();
     }

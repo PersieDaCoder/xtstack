@@ -313,7 +313,9 @@ fn table_rows_are_tall_enough_to_click_easily() {
 fn pull_request_list_is_ado_like_and_has_no_abandoned_tab() {
     let mut page = Page::scene("inbox", true);
     assert!(page.has("inbox-head") && page.under("inbox-head").contains("Pull requests"));
-    assert!(page.has("inbox-tabs") && page.has("pr-board") && page.has("pr-group"));
+    assert!(page.has("inbox-tabs") && page.has("pr-board"));
+    assert!(!page.has("pr-group") && !page.says("Created by me"), "the tab already groups the list; the duplicate group row must be gone");
+    assert!(!page.has("new-pull") && !page.has("open-review"), "the PR list header has no text action buttons");
     for name in ["Mine", "Active", "Completed"] {
         assert!(page.says(name), "missing tab {name}");
     }

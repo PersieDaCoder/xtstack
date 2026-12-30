@@ -210,6 +210,7 @@ impl App {
             since: xtstack_core::dates::iso(self.day_start()),
             deep: due == Due::Deep,
             prs_only: false,
+            include_closed: false,
             marks: self.dash.marks.clone(),
             before: self.dash.data.clone().map(Box::new),
         };
@@ -446,7 +447,7 @@ impl App {
         let at = self.dash.chosen.as_ref().and_then(|c| ids.iter().position(|id| id == c)).unwrap_or_default() as isize;
         if let Some(id) = ids.get((at + by).clamp(0, ids.len().saturating_sub(1) as isize) as usize) {
             self.dash.chosen = Some(id.clone());
-            tx.focus(format!("row-{id}"), true);
+            tx.focus(format!("row-{id}"), tx.by_keys());
             tx.scroll_into_view(format!("row-{id}"));
         }
     }
@@ -462,7 +463,7 @@ impl App {
         };
         let Some(id) = firsts.get(next) else { return false };
         self.dash.chosen = Some(id.clone());
-        tx.focus(format!("row-{id}"), true);
+        tx.focus(format!("row-{id}"), tx.by_keys());
         tx.scroll_into_view(format!("row-{id}"));
         true
     }
@@ -470,7 +471,7 @@ impl App {
     pub fn jump_group(&mut self, kind: GroupKind, tx: &mut Tx) {
         if let Some(id) = self.dash.view.groups.iter().find(|g| g.kind == kind).and_then(|g| g.rows.first()).map(row_id) {
             self.dash.chosen = Some(id.clone());
-            tx.focus(format!("row-{id}"), true);
+            tx.focus(format!("row-{id}"), tx.by_keys());
             tx.scroll_into_view(format!("row-{id}"));
         }
     }
@@ -482,7 +483,9 @@ impl App {
             self.dash.opened.insert(kind as u8);
         }
         self.dash.chosen = Some(id.to_owned());
-        tx.focus(format!("row-{id}"), true);
+        // Reachable from a pointer click on the Home glance strip and from the keyboard; only
+        // the keyboard should light the row.
+        tx.focus(format!("row-{id}"), tx.by_keys());
         tx.scroll_into_view(format!("row-{id}"));
     }
 
@@ -497,7 +500,7 @@ impl App {
     pub(super) fn focus_home(&mut self, tx: &mut Tx) {
         self.settle_row();
         if let Some(id) = &self.dash.chosen {
-            tx.focus(format!("row-{id}"), true);
+            tx.focus(format!("row-{id}"), tx.by_keys());
         }
     }
 

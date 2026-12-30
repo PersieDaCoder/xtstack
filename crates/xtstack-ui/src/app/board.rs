@@ -231,6 +231,17 @@ impl App {
                 None => tops.push(index),
             }
         }
+        // Newest changed first at every nesting level; children stay under their parent.
+        let items = &self.items;
+        let newest = |a: &usize, b: &usize| {
+            let at = |index: usize| xtstack_core::dates::millis(&items[index].changed).unwrap_or_default();
+            at(*b)
+                .cmp(&at(*a))
+                .then_with(|| items[*a].id.cmp(&items[*b].id))
+                .then_with(|| items[*a].org.cmp(&items[*b].org))
+        };
+        tops.sort_by(newest);
+        below.values_mut().for_each(|children| children.sort_by(newest));
         let path = self.board.current().map(|s| s.path.clone());
         let wanted = |index: usize| {
             let item = &self.items[index];
@@ -251,6 +262,8 @@ impl App {
                 totals.missing += usize::from(missing_plan(item));
             }
         }
+        // The board's column cards are ordered by their own latest change as well.
+        cards.sort_by(newest);
         self.board.totals = totals;
         self.board.rows = rows;
         self.board.cards = cards;

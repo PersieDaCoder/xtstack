@@ -10,21 +10,24 @@ pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let shut = ComboboxState::default();
     let state = s.choosers.get(&slot).unwrap_or(&shut);
-    let options: Vec<ComboboxOption> = if state.is_open() { s.options_for(slot).into_iter().map(|c| ComboboxOption::new(c.id, c.name).detail(c.about)).collect() } else { Vec::new() };
+    let open = state.is_open();
+    let options: Vec<ComboboxOption> = if open { s.options_for(slot).into_iter().map(|c| ComboboxOption::new(c.id, c.name).detail(c.about)).collect() } else { Vec::new() };
     let (id, caption) = s.chosen(slot);
     let small = matches!(slot, Slot::Mention(_));
     let name = s.slot_name(slot);
     let person = slot.is_person();
     let has_person = person && !caption.is_empty() && caption != "Nobody" && caption != "Not set";
+    // A quiet field-style trigger: one bottom hairline (marker while its list is open), a soft
+    // hover tint, and a square avatar for people. No box, no outline.
     let mut trigger = row().key(slot.key()).items_center().gap(6.0).role("button").focusable(true).hover_fill(t.ink.alpha(0.06)).label(format!("{name}: {caption}"));
     trigger = if small {
         trigger.h(24.0).min_w(24.0).justify_center().radius(2.0).label("Mention a person").help("Mention a person").child(words(caption, BODY, t.second))
     } else {
-        let mut trigger = trigger.w_full().h(28.0).px(6.0).border_sides([0.0, 0.0, 1.0, 0.0], t.outline);
+        let mut trigger = trigger.w_full().h(28.0).px(6.0).border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline });
         if has_person {
             trigger = trigger.child(avatar_at(s, k, &caption, 22.0));
         }
-        trigger.child(col().w(0.0).grow(1.0).min_w(0.0).child(words(caption, BODY, t.ink).truncate())).child(chevron(t.second))
+        trigger.child(col().w(0.0).grow(1.0).min_w(0.0).child(words(caption, BODY, t.ink).truncate())).child(chevron(if open { t.ink } else { t.second }))
     };
     let leading_k = k.clone();
     let mut combo = Combobox::new(slot.key(), state, &options, move |s: &mut App| s.choosers.entry(slot).or_default())
@@ -47,7 +50,7 @@ pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
             }
             let key = format!("avatar:{}", label.trim().to_lowercase());
             Some(if let Some(image) = avatars.get(&key) {
-                rune::el().size(18.0, 18.0).radius(9.0).clip_rounded(9.0).a11y_hidden().pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
+                rune::el().size(18.0, 18.0).radius(0.0).clip_rounded(0.0).a11y_hidden().pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
             } else {
                 avatar_fallback(&leading_k, label, 18.0)
             })
@@ -69,7 +72,7 @@ pub fn tags(s: &App, k: &Kit, slot: Slot, have: &[String], layer: &mut Vec<El>) 
                 .gap(6.0)
                 .items_center()
                 .radius(2.0)
-                .border(1.0, t.outline)
+                .border(1.0, t.hairline)
                 .hover_fill(t.ink.alpha(0.06))
                 .role("button")
                 .label(format!("Remove the tag {tag}"))

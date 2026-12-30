@@ -9,10 +9,10 @@ use super::{App, Screen, Want, at};
 
 pub struct WorkFilter {
     pub open: bool,
-    pub assignee: TextEdit,
-    pub tag: TextEdit,
-    pub state: TextEdit,
-    pub kind: TextEdit,
+    pub assignees: Vec<String>,
+    pub tags: Vec<String>,
+    pub states: Vec<String>,
+    pub kinds: Vec<String>,
     pub text: TextEdit,
     pub running: bool,
     pub error: Option<String>,
@@ -21,6 +21,7 @@ pub struct WorkFilter {
     pub wait: Option<u32>,
     pending: Option<String>,
     pub assignee_pick: ComboboxState,
+    pub tag_pick: ComboboxState,
     pub people_open: bool,
     pub people_query: String,
 }
@@ -29,10 +30,10 @@ impl Default for WorkFilter {
     fn default() -> Self {
         WorkFilter {
             open: false,
-            assignee: TextEdit::new(""),
-            tag: TextEdit::new(""),
-            state: TextEdit::new(""),
-            kind: TextEdit::new(""),
+            assignees: Vec::new(),
+            tags: Vec::new(),
+            states: Vec::new(),
+            kinds: Vec::new(),
             text: TextEdit::new(""),
             running: false,
             error: None,
@@ -41,6 +42,7 @@ impl Default for WorkFilter {
             wait: None,
             pending: None,
             assignee_pick: ComboboxState::default(),
+            tag_pick: ComboboxState::default(),
             people_open: false,
             people_query: String::new(),
         }
@@ -56,12 +58,34 @@ impl WorkFilter {
         self.wait = None;
         self.pending = None;
         self.assignee_pick.close();
+        self.tag_pick.close();
         self.people_open = false;
         self.people_query.clear();
     }
 }
 
+fn toggle_value(values: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    if let Some(at) = values.iter().position(|entry| entry.trim() == value) {
+        values.remove(at);
+    } else {
+        values.push(value.to_owned());
+    }
+}
+
 impl App {
+    /// Toggles one person or tag in a multi-select picker; blank entries are ignored.
+    pub fn toggle_work_assignee(&mut self, name: &str) {
+        toggle_value(&mut self.work_filter.assignees, name);
+    }
+
+    pub fn toggle_work_tag(&mut self, tag: &str) {
+        toggle_value(&mut self.work_filter.tags, tag);
+    }
+
     pub fn open_work_filter(&mut self) {
         self.work_filter.open = true;
         self.work_filter.error = None;
@@ -74,6 +98,7 @@ impl App {
         self.open_menu = None;
         if !self.work_filter.open {
             self.work_filter.assignee_pick.close();
+            self.work_filter.tag_pick.close();
             self.work_filter.people_open = false;
             self.work_filter.people_query.clear();
         }
@@ -83,18 +108,20 @@ impl App {
         self.work_filter.open = false;
         self.work_filter.error = None;
         self.work_filter.assignee_pick.close();
+        self.work_filter.tag_pick.close();
         self.work_filter.people_open = false;
         self.work_filter.people_query.clear();
     }
 
     pub fn clear_work_filter_inputs(&mut self) {
-        self.work_filter.assignee = TextEdit::new("");
-        self.work_filter.tag = TextEdit::new("");
-        self.work_filter.state = TextEdit::new("");
-        self.work_filter.kind = TextEdit::new("");
+        self.work_filter.assignees.clear();
+        self.work_filter.tags.clear();
+        self.work_filter.states.clear();
+        self.work_filter.kinds.clear();
         self.work_filter.text = TextEdit::new("");
         self.work_filter.error = None;
         self.work_filter.assignee_pick = ComboboxState::default();
+        self.work_filter.tag_pick = ComboboxState::default();
         self.work_filter.people_open = false;
         self.work_filter.people_query.clear();
     }
@@ -220,11 +247,14 @@ impl App {
     }
 
     pub fn apply_work_filter(&mut self) {
+        let clean = |values: &[String]| -> Vec<String> {
+            values.iter().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()).collect()
+        };
         let filter = TaskFilter {
-            assignee: self.work_filter.assignee.text.trim().to_owned(),
-            tag: self.work_filter.tag.text.trim().to_owned(),
-            state: self.work_filter.state.text.trim().to_owned(),
-            kind: self.work_filter.kind.text.trim().to_owned(),
+            assignees: clean(&self.work_filter.assignees),
+            tags: clean(&self.work_filter.tags),
+            states: clean(&self.work_filter.states),
+            kinds: clean(&self.work_filter.kinds),
             text: self.work_filter.text.text.trim().to_owned(),
         };
         if filter.is_empty() {
@@ -241,10 +271,13 @@ impl App {
             return;
         }
         let mut parts = Vec::new();
-        for (name, value) in [("Assigned to", &filter.assignee), ("Tags", &filter.tag), ("State", &filter.state), ("Work item type", &filter.kind), ("Title", &filter.text)] {
-            if !value.is_empty() {
-                parts.push(format!("{name} {value}"));
+        for (name, values) in [("Assigned to", &filter.assignees), ("Tags", &filter.tags), ("State", &filter.states), ("Work item type", &filter.kinds)] {
+            if !values.is_empty() {
+                parts.push(format!("{name} {}", values.join(", ")));
             }
+        }
+        if !filter.text.is_empty() {
+            parts.push(format!("Title {}", filter.text));
         }
         self.work_filter.pending = Some(parts.join(" \u{00B7} "));
         self.work_filter.error = None;
@@ -268,6 +301,10 @@ impl App {
                 self.work_filter.keys = Some(keys);
                 self.work_filter.active = self.work_filter.pending.take();
                 self.work_filter.open = false;
+                self.work_filter.assignee_pick.close();
+                self.work_filter.tag_pick.close();
+                self.work_filter.people_open = false;
+                self.work_filter.people_query.clear();
                 self.work_filter.error = None;
                 if !set.notes.is_empty() {
                     self.notice = Some(set.notes.join(" "));

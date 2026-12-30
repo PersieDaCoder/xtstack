@@ -22,6 +22,7 @@ pub enum Read {
     Repos(Project),
     Branches { place: Project, repo: String, wanted: String },
     Builds(PrKey),
+    Contributors(Vec<PrKey>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub enum Data {
     Repos(Vec<Repo>),
     Branches(Vec<Branch>),
     Builds(Vec<BuildInfo>),
+    Contributors(Vec<(PrKey, Result<Option<(String, u32)>, String>)>),
 }
 
 pub fn read_with(transport: &dyn Transport, found: Import, read: &Read) -> Result<Data, String> {
@@ -65,5 +67,6 @@ pub fn read_with(transport: &dyn Transport, found: Import, read: &Read) -> Resul
         Read::Repos(place) => load_repos_with(transport, found, place).map(Data::Repos),
         Read::Branches { place, repo, wanted } => load_branches_with(transport, found, place, repo, wanted).map(Data::Branches),
         Read::Builds(key) => load_builds_with(transport, found, key).map(Data::Builds),
+        Read::Contributors(keys) => Ok(Data::Contributors(load_contributors_with(transport, found, keys))),
     }
 }
