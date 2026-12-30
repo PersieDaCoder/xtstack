@@ -58,7 +58,7 @@ pub use shelf::Shelved;
 pub use shots::{Shots, is_picture};
 pub use talk::Talk;
 pub use troubles::{Known, OrgTrouble};
-pub use updates::{UpdateLoader, UpdateState};
+pub use updates::{InstallState, UpdateDownloader, UpdateLoader, UpdateRestarter, UpdateState};
 pub use writes::{Act, Job, Outbox, Pen, Plan, Snag, Then, Writer};
 
 pub const REVIEW_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -381,7 +381,11 @@ pub struct App {
     pub settings: Option<SettingsForm>,
     pub update: UpdateState,
     pub update_loader: Option<UpdateLoader>,
+    pub update_downloader: Option<UpdateDownloader>,
+    pub update_restarter: Option<UpdateRestarter>,
+    pub install: InstallState,
     pub update_open_error: Option<String>,
+    pub update_restart_error: Option<String>,
     pub shelved: Shelved,
     pub comments: HashMap<String, Talk>,
     pub guests: Vec<PullRequest>,
@@ -520,7 +524,11 @@ impl App {
             settings: None,
             update: UpdateState::Idle,
             update_loader: None,
+            update_downloader: None,
+            update_restarter: None,
+            install: InstallState::Idle,
             update_open_error: None,
+            update_restart_error: None,
             shelved: Shelved::default(),
             comments: HashMap::new(),
             guests: Vec::new(),

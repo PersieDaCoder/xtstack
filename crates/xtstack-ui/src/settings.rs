@@ -1,7 +1,7 @@
 use rune::{El, Tx, col, row};
 use rune_kit::{Dialog, Kit};
 
-use crate::app::{App, SCALES, UpdateState};
+use crate::app::{App, InstallState, SCALES, UpdateState};
 use crate::parts::{Look, pill, rule, section_title, words};
 use crate::theme::{BODY, DATA, tone};
 
@@ -56,7 +56,56 @@ fn update_block(s: &App, k: &Kit) -> El {
             pill(k, "Open release", Look::Quiet).help("Open the release page in the browser").on_press(|s: &mut App, tx: &mut Tx| s.open_update(tx)).build(k).key("update-open"),
         );
     }
-    let block = col().key("settings-updates").w_full().gap(6.0).child(section_title("Updates", t.ink)).child(head).child(status);
+    let mut block = col().key("settings-updates").w_full().gap(6.0).child(section_title("Updates", t.ink)).child(head).child(status);
+    let newer = s.update.available_version();
+    match &s.install {
+        InstallState::Idle => {
+            if let Some(version) = newer {
+                block = block.child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_center()
+                        .child(row().grow(1.0))
+                        .child(pill(k, &format!("Update to {version}"), Look::Primary).help("Download and install this version").on_press(|s: &mut App, _: &mut Tx| s.install_update()).build(k).key("update-install")),
+                );
+            }
+        }
+        InstallState::Downloading { version } => {
+            block = block.child(words(format!("Downloading XTStack {version}..."), BODY, t.second).key("update-install-status").wrap());
+        }
+        InstallState::Ready { version, .. } => {
+            block = block
+                .child(words(format!("XTStack {version} is ready. Restart and update."), BODY, t.ink).key("update-install-status").wrap())
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_center()
+                        .child(row().grow(1.0))
+                        .child(pill(k, "Restart and update", Look::Primary).on_press(|s: &mut App, tx: &mut Tx| s.restart_update(tx)).build(k).key("update-restart")),
+                );
+            if let Some(error) = &s.update_restart_error {
+                block = block.child(words(error.clone(), BODY, t.danger).key("update-restart-error").wrap());
+            }
+        }
+        InstallState::Installing { version } => {
+            block = block.child(words(format!("Installing XTStack {version}. The app will restart."), BODY, t.second).key("update-install-status").wrap());
+        }
+        InstallState::Failed { version, error } => {
+            block = block.child(words(format!("The update to {version} did not finish: {error}"), BODY, t.danger).key("update-install-error").wrap());
+            if let Some(version) = newer {
+                block = block.child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_center()
+                        .child(row().grow(1.0))
+                        .child(pill(k, &format!("Try update to {version} again"), Look::Outline).on_press(|s: &mut App, _: &mut Tx| s.install_update()).build(k).key("update-install")),
+                );
+            }
+        }
+    }
     match &s.update_open_error {
         Some(error) => block.child(words(error.clone(), BODY, t.danger).key("update-open-error").wrap()),
         None => block,

@@ -34,6 +34,7 @@ pub struct Hub {
     pub desk: Arc<Desk>,
     pub shelf: Arc<Shelf>,
     pub queries: PathBuf,
+    pub data: PathBuf,
     pub post: Post,
     pub spawn: Spawn,
     pub chores: Sender<Chore>,
@@ -208,6 +209,14 @@ impl Hub {
                 Some(Box::new(move |s, _| s.receive_update(result)))
             });
         }));
+        let hub = self.clone();
+        s.update_downloader = Some(Arc::new(move |version: String, assets: Vec<xtstack_core::update::Asset>| {
+            hub.run("xtstack-update-download", move |hub| {
+                let result = xtstack_platform::updater::stage_download(&hub.data, &version, &assets);
+                Some(Box::new(move |s, _| s.receive_update_staged(&version, result)))
+            });
+        }));
+        s.update_restarter = Some(Arc::new(|staged: &std::path::Path, version: &str| xtstack_platform::updater::restart(staged, version)));
     }
 
     fn install_writes(&self, s: &mut State, shared: Arc<Shared>) {
@@ -317,7 +326,7 @@ mod tests {
         let (chores, work) = channel();
         let (house, teller) = (shelf.clone(), post.clone());
         std::thread::spawn(move || keep_house(&house, &teller, work));
-        let hub = Hub { desk, shelf, queries: folder.0.join("config").join("queries.json"), post, spawn: |_, work| work(), chores };
+        let hub = Hub { desk, shelf, queries: folder.0.join("config").join("queries.json"), data: folder.0.join("data"), post, spawn: |_, work| work(), chores };
         let rt = Runtime::new(State::empty(Mode::Live), xtstack_ui::view, xtstack_ui::SIZE, Env::new(true, 1.0));
         let mut room = Room { folder, web, vault, hub, changes, rt };
         let hub = room.hub.clone();
