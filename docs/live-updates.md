@@ -31,7 +31,7 @@ Drawing is not the main cause: 2 to 32 ms for each frame on the saved lists (38 
 | Threads of 12 other watched PRs, in turns | 8 s | 12 |
 
 - The window has focus: the times above. Another window has focus: 5 s (PR lists 8 s) for 10 min, then 30 s. On return to the window: at once.
-- Each PAT on each organization has its own `since` and its own waits. After an error it waits 10 s, after a refusal 5 min, or longer if `Retry-After` says so. The others go on. A return to the window ends only the 10 s wait. While `Retry-After` runs, the automatic full refresh and Home reads wait too.
+- Each PAT on each organization has its own `since` and its own waits. After an error it waits 10 s, after a refusal 5 min, or longer if `Retry-After` says so. The others go on. A return to the window ends only the 10 s wait. While `Retry-After` runs, the automatic full refresh and Home reads wait too. The item lists of that PAT are read when the wait ends.
 - A look is not sent again and does not sleep. `Retry-After` on a good reply counts too.
 - The time runs from the end of one look to the start of the next. Only one look runs at a time.
 - The WIQL uses `timePrecision=true` and `ChangedDate >= since`. `since` is the newest change seen, by the clock of the server, minus 10 s. Until the first change it stays at 5 min before the first look. A repeat is dropped by its revision, and an item is never replaced by an older revision.
@@ -87,7 +87,7 @@ cargo run --release -p xtstack-app --example ui_perf              # frame times,
 
 ## Tests
 
-`cargo test --workspace`: 594 passed, 0 failed. New: `core/tests/pulse.rs`, `ui/tests/live.rs`, `ui/tests/early.rs` and one test in `core/tests/calls.rs`.
+`cargo test --workspace`: 595 passed, 0 failed. New: `core/tests/pulse.rs`, `ui/tests/live.rs`, `ui/tests/early.rs` and one test in `core/tests/calls.rs`.
 
 ## Other options
 
@@ -113,3 +113,4 @@ cargo run --release -p xtstack-app --example ui_perf              # frame times,
 10. A WIQL costs about 0.004 to 0.006 TSTU. Git replies carry no cost header, so the cost of the PR part is not known. A full day was not tried.
 11. `feat/in-app-update` also changes `app.rs` and `dash.rs`, so expect small merge conflicts.
 12. The app does not know if you are at the computer. In focus, it keeps the full pace while you are away.
+13. While one organization asks to wait, the automatic full refresh and Home reads wait for all organizations, for at most 1 h. The small looks at the others go on.
