@@ -1,23 +1,51 @@
 use std::time::Duration;
 
-use xtstack_core::accounts::{Finding, Place, Reach, Trouble};
-use xtstack_core::model::{Area, Fault, FieldRule, Hours, PrStatus, Vote};
-use xtstack_core::write::{Finish, Upload};
 use rune::TextEdit;
 use rune_kit::diff::{LineRange, LineRef, Side};
+use xtstack_core::accounts::{Finding, Place, Reach, Trouble};
+use xtstack_core::model::{Area, Fault, FieldRule, Hours, PrStatus, Vote};
+use xtstack_core::store::{FontChoice, ThemeChoice};
+use xtstack_core::write::{Finish, Upload};
 
-use crate::app::{App, Compose, DraftComment, Facet, Flow, Goal, Mode, NewItem, Pane, PrPage, Screen, Slot, Snag, Step, Tab, Target};
+use crate::app::{
+    App, Compose, DraftComment, Facet, Flow, Goal, Mode, NewItem, Pane, PrPage, Screen, Slot, Snag,
+    Step, Tab, Target,
+};
 use crate::demo;
 use crate::html::{Fidelity, fidelity};
 
 fn typed_palette(words: &str) -> crate::app::Palette {
-    crate::app::Palette { text: TextEdit::new(words), ..crate::app::Palette::default() }
+    crate::app::Palette {
+        text: TextEdit::new(words),
+        ..crate::app::Palette::default()
+    }
+}
+
+fn settings(s: &mut App, table: crate::app::TableTab, theme: ThemeChoice, font: FontChoice) {
+    let emails = vec![
+        (
+            "alex.demo@example.com".to_owned(),
+            TextEdit::new("alex@demo.example"),
+        ),
+        ("robin.demo@example.com".to_owned(), TextEdit::new("")),
+    ];
+    s.dash.settings.theme = theme;
+    s.dash.settings.font = font;
+    s.settings = Some(crate::app::SettingsForm {
+        emails,
+        log: crate::demo::write_log(),
+        table,
+    });
 }
 
 pub type Scene = (&'static str, fn(&mut App));
 
 pub const ALL: &[Scene] = &[
     ("home", |s| s.go(Screen::Home)),
+    ("home-kanagawa", |s| {
+        s.go(Screen::Home);
+        s.dash.settings.theme = ThemeChoice::Kanagawa;
+    }),
     ("home-project", |s| {
         s.go(Screen::Home);
         s.choose_project("river-demo/Lantern");
@@ -40,13 +68,90 @@ pub const ALL: &[Scene] = &[
         s.dash.error = Some("north-demo: 503. Azure DevOps is not available.".into());
     }),
     ("palette", |s| s.palette = Some(typed_palette(""))),
-    ("palette-words", |s| s.palette = Some(typed_palette("room picker"))),
+    ("palette-words", |s| {
+        s.palette = Some(typed_palette("room picker"))
+    }),
     ("palette-id", |s| s.palette = Some(typed_palette("1234"))),
     ("settings", |s| {
-        let emails = vec![("alex.demo@example.com".to_owned(), TextEdit::new("alex@demo.example")), ("robin.demo@example.com".to_owned(), TextEdit::new(""))];
-        s.settings = Some(crate::app::SettingsForm { emails, log: crate::demo::write_log() });
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::NightAscent,
+            FontChoice::Host,
+        );
+    }),
+    ("settings-sprint", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Sprint,
+            ThemeChoice::NightAscent,
+            FontChoice::Host,
+        );
+    }),
+    ("settings-query", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Query,
+            ThemeChoice::NightAscent,
+            FontChoice::Host,
+        );
+    }),
+    ("settings-gruvbox", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::Gruvbox,
+            FontChoice::Host,
+        );
+    }),
+    ("settings-kanagawa", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::Kanagawa,
+            FontChoice::Host,
+        );
+    }),
+    ("settings-catppuccin", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::Catppuccin,
+            FontChoice::Host,
+        );
+    }),
+    ("settings-inter", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::NightAscent,
+            FontChoice::Inter,
+        );
+    }),
+    ("settings-ibm-plex", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::NightAscent,
+            FontChoice::IbmPlex,
+        );
+    }),
+    ("settings-system-font", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::NightAscent,
+            FontChoice::System,
+        );
     }),
     ("work", |_| {}),
+    ("work-columns", |s| s.open_menu = Some("work-columns")),
+    ("work-gruvbox", |s| {
+        s.dash.settings.theme = ThemeChoice::Gruvbox;
+    }),
+    ("work-inter", |s| {
+        s.dash.settings.font = FontChoice::Inter;
+    }),
     ("work-selected", |s| select(s, Fidelity::Editable)),
     ("work-table-text", |s| select(s, Fidelity::Table)),
     ("work-formatted-text", |s| select(s, Fidelity::Formatted)),
@@ -101,7 +206,9 @@ pub const ALL: &[Scene] = &[
         s.listed = 0;
         s.refilter();
     }),
-    ("work-error", |s| trouble(s, &[("summit-demo", Area::Items)])),
+    ("work-error", |s| {
+        trouble(s, &[("summit-demo", Area::Items)])
+    }),
     ("work-errors", failed),
     ("work-errors-list", |s| {
         failed(s);
@@ -144,7 +251,9 @@ pub const ALL: &[Scene] = &[
         s.open_delete();
     }),
     ("project-menu", |s| {
-        s.switcher.step(rune_kit::ComboboxEvent::Toggle { current: Some(crate::app::ALL_PROJECTS) });
+        s.switcher.step(rune_kit::ComboboxEvent::Toggle {
+            current: Some(crate::app::ALL_PROJECTS),
+        });
     }),
     ("project-work", |s| s.choose_project("river-demo/Lantern")),
     ("project-empty", |s| {
@@ -163,7 +272,10 @@ pub const ALL: &[Scene] = &[
     }),
     ("item-picker", |s| {
         item(s, Fidelity::Editable);
-        s.choosers.entry(Slot::Assignee).or_default().step(rune_kit::ComboboxEvent::Toggle { current: None });
+        s.choosers
+            .entry(Slot::Assignee)
+            .or_default()
+            .step(rune_kit::ComboboxEvent::Toggle { current: None });
     }),
     ("item-comment", |s| {
         commented(s);
@@ -174,8 +286,20 @@ pub const ALL: &[Scene] = &[
     }),
     ("item-attach", |s| {
         item(s, Fidelity::Editable);
-        let bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(&include_bytes!("demo/shot.png")[..]);
-        s.plan_attach(vec![Upload { name: "demo-before.png".into(), bytes: bytes.clone(), url: None }, Upload { name: "demo-after.png".into(), bytes, url: None }]);
+        let bytes: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(&include_bytes!("demo/shot.png")[..]);
+        s.plan_attach(vec![
+            Upload {
+                name: "demo-before.png".into(),
+                bytes: bytes.clone(),
+                url: None,
+            },
+            Upload {
+                name: "demo-after.png".into(),
+                bytes,
+                url: None,
+            },
+        ]);
     }),
     ("live-review", |s| {
         live(s);
@@ -184,7 +308,11 @@ pub const ALL: &[Scene] = &[
     }),
     ("live-unconfirmed", |s| {
         live(s);
-        s.keyring.book.places.iter_mut().for_each(|p| p.confirmed = false);
+        s.keyring
+            .book
+            .places
+            .iter_mut()
+            .for_each(|p| p.confirmed = false);
         edited(s);
         s.open_review();
     }),
@@ -198,12 +326,18 @@ pub const ALL: &[Scene] = &[
         live(s);
         edited(s);
         s.open_review();
-        s.out.snag = Some(Snag { text: "DEMO: summit-demo did not answer in 30 seconds.".into(), unsure: true });
+        s.out.snag = Some(Snag {
+            text: "DEMO: summit-demo did not answer in 30 seconds.".into(),
+            unsure: true,
+        });
         s.out.unsure = Some(xtstack_core::write::WriteError::Setup("DEMO".into()));
     }),
     ("item-followed", |s| {
         item(s, Fidelity::Editable);
-        let child = s.selected.as_ref().and_then(|key| s.details[key].children.first().cloned());
+        let child = s
+            .selected
+            .as_ref()
+            .and_then(|key| s.details[key].children.first().cloned());
         if let Some(child) = child {
             s.follow(&child);
         }
@@ -224,6 +358,11 @@ pub const ALL: &[Scene] = &[
     ("sprint", |s| {
         sprint(s);
         s.set_everyone(true);
+    }),
+    ("sprint-columns", |s| {
+        sprint(s);
+        s.set_everyone(true);
+        s.open_menu = Some("sprint-columns");
     }),
     ("sprint-selected", |s| {
         sprint(s);
@@ -261,6 +400,11 @@ pub const ALL: &[Scene] = &[
     ("query-results", |s| {
         query(s);
         s.open_saved("server/open-tasks");
+    }),
+    ("query-columns", |s| {
+        query(s);
+        s.open_saved("server/open-tasks");
+        s.open_menu = Some("query-columns");
     }),
     ("query-tree", |s| {
         query(s);
@@ -311,7 +455,9 @@ pub const ALL: &[Scene] = &[
     ("inbox-search", |s| {
         s.go(Screen::Inbox);
         let url = crate::app::pr_url(&s.prs[3]);
-        s.pr_search = TextEdit::new(format!("{url} https://dev.azure.com/north-demo/Orchard/_git/api-demo/pullrequest/99999"));
+        s.pr_search = TextEdit::new(format!(
+            "{url} https://dev.azure.com/north-demo/Orchard/_git/api-demo/pullrequest/99999"
+        ));
         s.refilter_prs();
     }),
     ("pr-overview", overview),
@@ -367,9 +513,22 @@ pub const ALL: &[Scene] = &[
     ("create-all-projects", |s| s.open_new_item()),
     ("create-required", |s| {
         let mut info = demo::kind("Task");
-        let rule = |field: &str, name: &str, allowed: &[&str]| FieldRule { field: field.into(), name: name.into(), required: true, allowed: allowed.iter().map(|a| (*a).to_owned()).collect(), default: None, help: String::new() };
-        info.fields.extend([rule("Custom.Team", "Delivery team", &["Red", "Blue"]), rule("Custom.Reason", "Reason", &[])]);
-        s.library.rules.insert((("north-demo".into(), "orchard".into()), "Task".into()), info);
+        let rule = |field: &str, name: &str, allowed: &[&str]| FieldRule {
+            field: field.into(),
+            name: name.into(),
+            required: true,
+            allowed: allowed.iter().map(|a| (*a).to_owned()).collect(),
+            default: None,
+            help: String::new(),
+        };
+        info.fields.extend([
+            rule("Custom.Team", "Delivery team", &["Red", "Blue"]),
+            rule("Custom.Reason", "Reason", &[]),
+        ]);
+        s.library.rules.insert(
+            (("north-demo".into(), "orchard".into()), "Task".into()),
+            info,
+        );
         s.choose_project("north-demo/Orchard");
         s.open_new_item();
         s.create.as_mut().map(fill).unwrap_or_default();
@@ -444,7 +603,11 @@ pub const ALL: &[Scene] = &[
         s.go(Screen::Inbox);
         s.set_tab(Tab::Active);
         if let Some(repo) = s.pr_repo_choices().first().cloned() {
-            let creator = s.prs.iter().find(|pr| pr.repo == repo && s.in_tab(pr, Tab::Active)).map(|pr| pr.author.clone());
+            let creator = s
+                .prs
+                .iter()
+                .find(|pr| pr.repo == repo && s.in_tab(pr, Tab::Active))
+                .map(|pr| pr.author.clone());
             s.set_pr_repo(Some(repo));
             if let Some(creator) = creator {
                 s.set_pr_creator(Some(creator));
@@ -463,7 +626,11 @@ pub const ALL: &[Scene] = &[
     ("review-compose", |s| {
         open(s);
         s.show_page(PrPage::Overview);
-        s.compose = Some(Compose { target: line(0, 20), body: TextEdit::new("DEMO: is this limit right?"), editing: None });
+        s.compose = Some(Compose {
+            target: line(0, 20),
+            body: TextEdit::new("DEMO: is this limit right?"),
+            editing: None,
+        });
         s.annotate();
     }),
     ("review-draft", drafted),
@@ -527,7 +694,11 @@ pub const ALL: &[Scene] = &[
     }),
     ("accounts-imported", |s| {
         accounts(s);
-        s.keyring.book.places.iter_mut().for_each(|p| p.confirmed = false);
+        s.keyring
+            .book
+            .places
+            .iter_mut()
+            .for_each(|p| p.confirmed = false);
         s.keyring.notes = vec![
             "PAT `demo-old` was not imported: an account has one PAT for each organization, and another PAT of alex.demo@example.com on north-demo reads the same or more.".into(),
             "PAT `demo-dead` for summit-demo was not imported. HTTP 401. Azure DevOps refused the PAT for summit-demo. It is wrong, expired, revoked, or made for another organization.".into(),
@@ -569,7 +740,10 @@ pub const ALL: &[Scene] = &[
             if let Some(verdict) = &mut flow.verdict {
                 verdict.projects.clear();
                 let note = "HTTP 401. The PAT signs in, so it probably has no scope Project and Team (read). Edit the PAT on the token page, add the scope, then check again.";
-                verdict.listing = Finding { reach: Reach::NoAccess, note: note.into() };
+                verdict.listing = Finding {
+                    reach: Reach::NoAccess,
+                    note: note.into(),
+                };
             }
         }
     }),
@@ -577,7 +751,13 @@ pub const ALL: &[Scene] = &[
         flow(s, Step::Summary);
         tested(s);
         if let Some(flow) = &mut s.keyring.flow {
-            let place = |project: &str| Place { org: "north-demo".into(), project: project.into(), work: Some(crate::demo::NEW_ACCOUNT.into()), code: None, confirmed: false };
+            let place = |project: &str| Place {
+                org: "north-demo".into(),
+                project: project.into(),
+                work: Some(crate::demo::NEW_ACCOUNT.into()),
+                code: None,
+                confirmed: false,
+            };
             flow.places = vec![place("Harbour"), place("Meadow")];
         }
     }),
@@ -597,19 +777,38 @@ fn live(s: &mut App) {
 
 fn marked(s: &mut App) {
     s.choose_project("north-demo/Orchard");
-    let keys: Vec<String> = s.visible.iter().copied().filter(|&i| s.items[i].kind == "Task" && s.items[i].state == "Active").take(3).map(|i| s.item_key(i)).collect();
+    let keys: Vec<String> = s
+        .visible
+        .iter()
+        .copied()
+        .filter(|&i| s.items[i].kind == "Task" && s.items[i].state == "Active")
+        .take(3)
+        .map(|i| s.item_key(i))
+        .collect();
     for key in keys {
         s.flip_mark(&key);
     }
 }
 
 fn breakdown(s: &mut App) {
-    if let Some(index) = s.visible.iter().copied().find(|&i| s.items[i].kind == "User Story" && s.items[i].state == "Active") {
+    if let Some(index) = s
+        .visible
+        .iter()
+        .copied()
+        .find(|&i| s.items[i].kind == "User Story" && s.items[i].state == "Active")
+    {
         s.select_item(index);
         s.open_split(&mut rune::Tx::default());
     }
     if let Some(split) = &mut s.split {
-        for (row, (title, hours, done)) in split.rows.iter_mut().zip([("FE: export button in the week view", "6", "The file has the visible week"), ("BE: endpoint for the week export", "4.5", "Tests pass")]) {
+        for (row, (title, hours, done)) in split.rows.iter_mut().zip([
+            (
+                "FE: export button in the week view",
+                "6",
+                "The file has the visible week",
+            ),
+            ("BE: endpoint for the week export", "4.5", "Tests pass"),
+        ]) {
             row.title = TextEdit::new(title);
             row.hours = TextEdit::new(hours);
             row.done = TextEdit::new(done);
@@ -630,11 +829,15 @@ fn overview(s: &mut App) {
 }
 
 fn draft_overview(s: &mut App) {
-    open_matching_pr(s, |pr| pr.status == PrStatus::Active && pr.draft && !pr.conflicts);
+    open_matching_pr(s, |pr| {
+        pr.status == PrStatus::Active && pr.draft && !pr.conflicts
+    });
 }
 
 fn auto_complete_overview(s: &mut App) {
-    open_matching_pr(s, |pr| pr.status == PrStatus::Active && pr.auto_complete && !pr.draft && !pr.conflicts);
+    open_matching_pr(s, |pr| {
+        pr.status == PrStatus::Active && pr.auto_complete && !pr.draft && !pr.conflicts
+    });
 }
 
 fn completed_overview(s: &mut App) {
@@ -708,7 +911,9 @@ fn add_task(s: &mut App) {
 fn fill(form: &mut NewItem) {
     form.title = TextEdit::new("DEMO [FE] Show the export button in the week view");
     form.estimate = TextEdit::new("6");
-    form.description = TextEdit::new("Goal: staff can export the week view.\n\nSteps:\n1. Add the button.\n2. Connect the export.\n\nDone when: the file has the visible week.\n\nOpen: none.");
+    form.description = TextEdit::new(
+        "Goal: staff can export the week view.\n\nSteps:\n1. Add the button.\n2. Connect the export.\n\nDone when: the file has the visible week.\n\nOpen: none.",
+    );
 }
 
 fn taskboard(s: &mut App) {
@@ -734,7 +939,10 @@ fn accounts(s: &mut App) {
 
 fn flow(s: &mut App, step: Step) {
     accounts(s);
-    s.keyring.flow = Some(Flow { org: "north-demo".into(), ..Flow::new(Goal::New, step) });
+    s.keyring.flow = Some(Flow {
+        org: "north-demo".into(),
+        ..Flow::new(Goal::New, step)
+    });
 }
 
 fn typed_address(s: &mut App, text: &str) {
@@ -748,7 +956,10 @@ fn tested(s: &mut App) {
     let mut verdict = crate::demo::verdict("north-demo", &picked, crate::demo::NEW_ACCOUNT);
     let note = "HTTP 401. The PAT signs in, so it probably has no scope Code (read). Edit the PAT on the token page, add the scope, then check again.";
     for access in &mut verdict.access {
-        access.code = Finding { reach: Reach::NoAccess, note: note.into() };
+        access.code = Finding {
+            reach: Reach::NoAccess,
+            note: note.into(),
+        };
     }
     if let Some(flow) = &mut s.keyring.flow {
         flow.verdict = Some(verdict);
@@ -765,24 +976,50 @@ fn refused() -> Trouble {
 }
 
 fn failed(s: &mut App) {
-    trouble(s, &[("north-demo", Area::Code), ("river-demo", Area::Code), ("summit-demo", Area::Code), ("summit-demo", Area::Code)]);
+    trouble(
+        s,
+        &[
+            ("north-demo", Area::Code),
+            ("river-demo", Area::Code),
+            ("summit-demo", Area::Code),
+            ("summit-demo", Area::Code),
+        ],
+    );
 }
 
 fn trouble(s: &mut App, places: &[(&str, Area)]) {
     let mut shot = demo::snapshot();
-    shot.work_items.retain(|i| !places.contains(&(i.org.as_str(), Area::Items)));
-    shot.pull_requests.retain(|p| !places.contains(&(p.org.as_str(), Area::Code)));
+    shot.work_items
+        .retain(|i| !places.contains(&(i.org.as_str(), Area::Items)));
+    shot.pull_requests
+        .retain(|p| !places.contains(&(p.org.as_str(), Area::Code)));
     for (org, area) in places {
-        let (what, scope) = if *area == Area::Items { ("work items", "Work Items") } else { ("pull requests", "Code") };
-        let text = format!("DEMO: {org} {what} as alex.demo@example.com: 401. The token is wrong or expired, or it has no {scope} scope.");
+        let (what, scope) = if *area == Area::Items {
+            ("work items", "Work Items")
+        } else {
+            ("pull requests", "Code")
+        };
+        let text = format!(
+            "DEMO: {org} {what} as alex.demo@example.com: 401. The token is wrong or expired, or it has no {scope} scope."
+        );
         shot.errors.push(text.clone());
-        shot.faults.push(Fault { org: (*org).into(), account: "alex.demo@example.com".into(), area: *area, refused: true, text });
+        shot.faults.push(Fault {
+            org: (*org).into(),
+            account: "alex.demo@example.com".into(),
+            area: *area,
+            refused: true,
+            text,
+        });
     }
     s.receive(shot);
 }
 
 fn select(s: &mut App, kind: Fidelity) {
-    if let Some(index) = s.visible.iter().copied().find(|&i| fidelity(&s.items[i].description_html) == kind && s.items[i].state == "Active") {
+    if let Some(index) =
+        s.visible.iter().copied().find(|&i| {
+            fidelity(&s.items[i].description_html) == kind && s.items[i].state == "Active"
+        })
+    {
         s.select_item(index);
     }
 }
@@ -800,8 +1037,14 @@ fn reopen(s: &mut App) {
 
 fn long(s: &mut App) {
     select(s, Fidelity::Editable);
-    let Some(index) = s.selected_index() else { return };
-    let line = |n: usize| format!("DEMO line {n}. The list keeps its filter, its order and the selected row when a save fails.");
+    let Some(index) = s.selected_index() else {
+        return;
+    };
+    let line = |n: usize| {
+        format!(
+            "DEMO line {n}. The list keeps its filter, its order and the selected row when a save fails."
+        )
+    };
     let old: Vec<String> = (1..=24).map(line).collect();
     let mut new = old.clone();
     new[3] = new[3].replace("a save fails", "the save or the network fails");
@@ -814,8 +1057,13 @@ fn long(s: &mut App) {
     if let Some(draft) = &mut s.draft {
         draft.state = "New".into();
         draft.remaining = TextEdit::new("6");
-        draft.description.set(&crate::html::from_plain(&new.join("\n")));
-        draft.title = TextEdit::new(format!("{} and in the monthly report for every school admin", draft.title.text));
+        draft
+            .description
+            .set(&crate::html::from_plain(&new.join("\n")));
+        draft.title = TextEdit::new(format!(
+            "{} and in the monthly report for every school admin",
+            draft.title.text
+        ));
         let criteria = draft.criteria.html().replace("an entry", "the first entry");
         draft.criteria.set(&criteria);
     }
@@ -831,13 +1079,18 @@ fn edited(s: &mut App) {
     if let Some(draft) = &mut s.draft {
         draft.state = "New".into();
         draft.remaining = TextEdit::new("6");
-        let description = format!("{}<div>DEMO: keep the filter too.</div>", draft.description.html());
+        let description = format!(
+            "{}<div>DEMO: keep the filter too.</div>",
+            draft.description.html()
+        );
         draft.description.set(&description);
     }
 }
 
 fn conflict(s: &mut App) {
-    let Some(index) = s.selected_index() else { return };
+    let Some(index) = s.selected_index() else {
+        return;
+    };
     let mut server = s.items[index].clone();
     server.rev += 1;
     server.title = format!("{} and tablets", server.title);
@@ -860,10 +1113,31 @@ fn line(file: usize, line: u32) -> Target {
 
 fn drafted(s: &mut App) {
     open(s);
-    let path = |s: &App, i: usize| s.detail.as_ref().map(|d| d.files[i].path.clone()).unwrap_or_default();
+    let path = |s: &App, i: usize| {
+        s.detail
+            .as_ref()
+            .map(|d| d.files[i].path.clone())
+            .unwrap_or_default()
+    };
     s.drafts = vec![
-        DraftComment { id: 1, target: line(0, 20), path: path(s, 0), line: Some(20), body: "DEMO: is this limit right?".into(), quote: String::new(), lost: false },
-        DraftComment { id: 2, target: Target::Reply(1), path: path(s, 1), line: Some(20), body: "DEMO: thanks, that works for me.".into(), quote: String::new(), lost: false },
+        DraftComment {
+            id: 1,
+            target: line(0, 20),
+            path: path(s, 0),
+            line: Some(20),
+            body: "DEMO: is this limit right?".into(),
+            quote: String::new(),
+            lost: false,
+        },
+        DraftComment {
+            id: 2,
+            target: Target::Reply(1),
+            path: path(s, 1),
+            line: Some(20),
+            body: "DEMO: thanks, that works for me.".into(),
+            quote: String::new(),
+            lost: false,
+        },
     ];
     s.vote = Vote::ApprovedWithSuggestions;
     s.annotate();

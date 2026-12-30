@@ -35,7 +35,7 @@ fn settings_shows_the_version_and_checks_for_updates() {
     page.settle();
     assert!(page.under("settings-updates").contains(CURRENT_VERSION));
     assert!(page.under("update-status").contains("Not checked yet"));
-    page.click("update-check");
+    page.click_scrolled("update-check");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(page.rt.state.update, UpdateState::Checking);
     assert!(page.disabled("update-check"));
@@ -114,7 +114,7 @@ fn a_browser_that_did_not_open_is_reported_in_settings_and_the_notice() {
 fn the_demo_does_not_contact_github() {
     let mut page = Page::demo();
     page.click("settings-open");
-    page.click("update-check");
+    page.click_scrolled("update-check");
     assert!(page.says("live app"));
     assert_eq!(page.rt.state.update, UpdateState::Failed("update checks need the live app".into()));
 }
