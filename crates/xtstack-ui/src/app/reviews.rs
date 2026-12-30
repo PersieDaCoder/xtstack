@@ -662,6 +662,10 @@ impl App {
         self.waiting_pushed = parked.pushed;
         self.open_pr = Some(pr.clone());
         self.pulls = Pulls { new: self.pulls.new.take(), page: PrPage::Overview, open: self.pulls.open, ..Pulls::default() };
+        if let Some(at) = self.kept_details.iter().position(|(k, _)| k == key) {
+            let (_, kept) = self.kept_details[at].clone();
+            self.receive_detail(key, Ok(kept));
+        }
         self.load_pr(pr);
         self.need_overview();
         self.saw_pr();
@@ -709,6 +713,19 @@ impl App {
             }
         };
         self.pr_error = None;
+        const KEPT: usize = 12;
+        let at = self.kept_details.iter().position(|(k, _)| k == key);
+        let same = at.is_some_and(|at| self.kept_details[at].1 == detail);
+        if same && self.detail.is_some() {
+            return;
+        }
+        if !same {
+            at.map(|at| self.kept_details.remove(at));
+            if self.kept_details.len() >= KEPT {
+                self.kept_details.remove(0);
+            }
+            self.kept_details.push((key.to_owned(), detail.clone()));
+        }
         detail.files.sort_by(|a, b| a.path.cmp(&b.path));
         let files: Vec<FileDiff> = detail.files.iter().map(file_diff).collect();
         self.tree = FileTree::new().build(files.iter().zip(&detail.files).enumerate().map(|(index, (diff, file))| {

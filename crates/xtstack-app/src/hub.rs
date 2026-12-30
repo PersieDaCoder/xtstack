@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime};
 
+use xtstack_core::client::Transport as _;
 use xtstack_core::accounts::{Desk, Order};
 use xtstack_core::home::Event;
 use xtstack_core::live::{self, HomeAsk, Limits, Read};
@@ -123,8 +124,9 @@ impl Hub {
         let last = self.clone();
         s.dash.flusher = Some(Arc::new(move || last.flush()));
         let shared = Arc::new(Shared::new(SHARE));
-        let desk = self.desk.clone();
-        s.fresh = Some(Arc::new(move || desk.transport().forget()));
+        let (desk, lists) = (self.desk.clone(), shared.clone());
+        // Not `forget`: a refresh does not change who you are, the work item types or the content of a file.
+        s.fresh = Some(Arc::new(move || lists.over(desk.transport()).stale()));
         self.install_reads(s, shared.clone());
         self.install_writes(s, shared);
         s.dash.notifier = Some(Arc::new(Toasts));
@@ -168,13 +170,34 @@ impl Hub {
         }));
         let hub = self.clone();
         let lists = shared.clone();
-        s.freshen = Some(Arc::new(move || hub.desk.transport().stale()));
+        s.freshen = Some(Arc::new(move || lists.over(hub.desk.transport()).stale()));
+        let hub = self.clone();
+        let lists = shared.clone();
+        s.live.lister = Some(Arc::new(move |skip: Vec<String>| {
+            let lists = lists.clone();
+            hub.run("ado-items", move |hub| {
+                let items = hub.desk.connections().map(|found| live::load_items_with(&lists.over(hub.desk.transport()), &found, &skip));
+                Some(Box::new(move |s, _| s.receive_items(items)))
+            });
+        }));
+        let lists = shared.clone();
         let hub = self.clone();
         s.refresher = Some(Arc::new(move || {
             let lists = lists.clone();
             hub.run("ado-snapshot", move |hub| {
                 let snapshot = match hub.desk.connections() {
-                    Ok(found) => live::load_snapshot_with(&lists.over(hub.desk.transport()), found).0,
+                    Ok(found) => {
+                        let early = |snapshot: Snapshot| {
+                            (hub.post)(Box::new(move |s, tx| {
+                                let first = s.loading;
+                                s.receive_early(snapshot);
+                                if first {
+                                    settle_focus(s, tx, s.screen);
+                                }
+                            }));
+                        };
+                        live::load_snapshot_early(&lists.over(hub.desk.transport()), found, Some(&early)).0
+                    }
                     Err(error) => Snapshot { errors: vec![error], ..Snapshot::default() },
                 };
                 Some(Box::new(move |s, tx| {
@@ -199,6 +222,13 @@ impl Hub {
             hub.run("ado-home", move |hub| {
                 let load = hub.desk.connections().map(|found| live::load_home_with(&shared.over(hub.desk.transport()), found, &ask));
                 Some(Box::new(move |s, _| s.receive_home(load)))
+            });
+        }));
+        let hub = self.clone();
+        s.live.loader = Some(Arc::new(move |ask: live::PulseAsk| {
+            hub.run("ado-pulse", move |hub| {
+                let pulse = hub.desk.connections().map(|found| live::load_pulse_with(hub.desk.transport(), found, &ask));
+                Some(Box::new(move |s, _| s.receive_pulse(pulse)))
             });
         }));
         let hub = self.clone();
@@ -370,6 +400,21 @@ mod tests {
         assert_eq!(asked("connectionData"), 1);
         assert_eq!(asked("status=active&searchCriteria.creatorId"), 1);
         assert_eq!(asked("status=completed&searchCriteria.creatorId"), 1);
+    }
+
+    #[test]
+    fn the_reads_after_a_change_do_not_get_a_shared_old_reply() {
+        let room = room();
+        let state = &room.rt.state;
+        let asked = || room.web.urls().iter().filter(|url| url.contains("/wiql")).count();
+        for clear in [state.fresh.clone().unwrap(), state.freshen.clone().unwrap()] {
+            let before = asked();
+            (state.refresher.clone().unwrap())();
+            assert_eq!(asked(), before, "young replies are shared");
+            clear();
+            (state.live.lister.clone().unwrap())(Vec::new());
+            assert_eq!(asked(), before + 1);
+        }
     }
 
     #[test]

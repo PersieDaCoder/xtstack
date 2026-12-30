@@ -289,7 +289,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     accounts::remove_dialog(s, k, &mut layer);
     notices::keys_dialog(s, k, &mut layer);
     notices::leave_dialog(s, k, &mut layer);
-    let page = row().w_full().h_full().fill(t.canvas).child(rail(s, k)).child(main);
+    let page = row().on_window_focus(|s: &mut App, focused, _| s.look_live(focused)).w_full().h_full().fill(t.canvas).child(rail(s, k)).child(main);
     rune_kit::root(page, layer)
 }
 

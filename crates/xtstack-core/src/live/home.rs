@@ -23,6 +23,8 @@ pub struct HomeAsk {
     /// Include closed pull requests (active, completed and abandoned) in the pull request read.
     pub include_closed: bool,
     pub marks: Marks,
+    /// Pull requests (organization, id) that changed: read their threads and checks also when not `deep`.
+    pub changed: Vec<(String, u32)>,
     pub before: Option<Box<HomeData>>,
 }
 
@@ -64,7 +66,16 @@ pub fn load_home_with(transport: &dyn Transport, found: Import, ask: &HomeAsk) -
     let orgs = organizations(&sessions);
     let me = identities(&orgs, &ask.emails);
 
-    let pulls = par_map(&orgs, |org| pull_requests(org, &found, ask, &me, &trouble));
+    let work: Vec<&Session> = sessions.iter().filter(|s| !ask.prs_only && is_routed(&found.routes, s, false)).collect();
+    // The three do not need one another. Only the links from work items to pull requests need both lists.
+    let (pulls, sprints, listed) = std::thread::scope(|scope| {
+        let sprints = scope.spawn(|| current_sprints(&work, ask, &trouble));
+        let listed = scope.spawn(|| list_items(&work, ask, &trouble));
+        let pulls = par_map(&orgs, |org| pull_requests(org, &found, ask, &me, &trouble));
+        let sprints = sprints.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let listed = listed.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (pulls, sprints, listed)
+    });
     let mut data = HomeData { me, ..HomeData::default() };
     let mut names: Vec<String> = Vec::new();
     for connection in &found.connections {
@@ -88,9 +99,8 @@ pub fn load_home_with(transport: &dyn Transport, found: Import, ask: &HomeAsk) -
         })
         .collect();
 
-    let work: Vec<&Session> = sessions.iter().filter(|s| !ask.prs_only && is_routed(&found.routes, s, false)).collect();
-    data.sprints = current_sprints(&work, ask, &trouble);
-    data.items = items(&work, &orgs, ask, &data.prs, &trouble);
+    data.sprints = sprints;
+    data.items = items(listed, &orgs, ask, &data.prs, &trouble);
     let (problems, retry_after) = trouble.0.into_inner().unwrap_or_else(|e| e.into_inner());
     data.problems = problems;
     if let Some(cache) = transport.cache() {
@@ -136,9 +146,14 @@ fn identities(orgs: &[Org], emails: &[(String, String)]) -> Vec<Me> {
 
 impl<'s, 'a> Org<'s, 'a> {
     fn first<T>(&self, read: impl Fn(&Session) -> Result<T, AdoError>) -> Result<T, AdoError> {
+        self.first_from(None, read)
+    }
+
+    /// Starts with the session that is known to see the resource. Another PAT often gets a 404, which costs a round trip.
+    fn first_from<T>(&self, knows: Option<&Session>, read: impl Fn(&Session) -> Result<T, AdoError>) -> Result<T, AdoError> {
         let mut failed = None;
         let mut tried: Vec<&Connection> = Vec::new();
-        for session in &self.sessions {
+        for session in knows.into_iter().chain(self.sessions.iter().copied()) {
             if tried.iter().any(|c| c.token == session.connection.token) {
                 continue;
             }
@@ -252,7 +267,7 @@ fn watch(org: &Org, session: &Session, value: &Value, ask: &HomeAsk, me: &[Me], 
         }
         None => {
             // Reuse this read for the main contributor; an old cache without contributors refills once.
-            match trouble.keep(org.first(|s| commits(s, &root))) {
+            match trouble.keep(org.first_from(Some(session), |s| commits(s, &root))) {
                 Some(all) => {
                     if let Some((name, count)) = main_contributor(&all) {
                         pr.main_contributor = name;
@@ -288,20 +303,20 @@ fn watch(org: &Org, session: &Session, value: &Value, ask: &HomeAsk, me: &[Me], 
         head,
     };
     let reviewing = !mine && watch.reviewers.iter().any(|r| r.me);
-    let read = ask.deep || old.is_none();
+    let read = ask.deep || old.is_none() || ask.changed.iter().any(|(o, id)| *id == pr.id && o.eq_ignore_ascii_case(&pr.org));
     if status != PrStatus::Active || !read || !(mine || reviewing) {
         watch.pr.open_threads = old.map_or(0, |o| o.pr.open_threads);
         return Some(watch);
     }
-    if let Some(talk) = trouble.keep(org.first(|s| threads_of(s, &root, &org.ids))) {
+    if let Some(talk) = trouble.keep(org.first_from(Some(session), |s| threads_of(s, &root, &org.ids))) {
         pr.open_threads = talk.threads.iter().filter(|t| t.is_open()).count() as u32;
         (watch.threads, watch.my_last, watch.pr) = (Some(talk.threads), talk.my_last, pr);
     }
-    let checks = trouble.keep(org.first(|s| open_checks(s, &watch.project_id, watch.pr.id)));
+    let checks = trouble.keep(org.first_from(Some(session), |s| open_checks(s, &watch.project_id, watch.pr.id)));
     watch.checks = checks.or(watch.checks);
     if !mine
         && watch.my_last.is_some()
-        && let Some(turns) = trouble.keep(org.first(|s| iterations(s, &root)))
+        && let Some(turns) = trouble.keep(org.first_from(Some(session), |s| iterations(s, &root)))
     {
         watch.pushed = turns.last().filter(|t| t.id > 1).map(|t| t.when.clone());
     }
@@ -351,7 +366,9 @@ fn current_sprints(work: &[&Session], ask: &HomeAsk, trouble: &Trouble) -> Vec<C
     out
 }
 
-fn items(work: &[&Session], orgs: &[Org], ask: &HomeAsk, prs: &[PrWatch], trouble: &Trouble) -> Vec<ItemWatch> {
+type Found<'s, 'a> = Vec<(ItemWatch, &'s Session<'a>)>;
+
+fn list_items<'s, 'a>(work: &[&'s Session<'a>], ask: &HomeAsk, trouble: &Trouble) -> (Found<'s, 'a>, Links) {
     let lists = par_map(work, |session| {
         let followed = sync::follow(session);
         let queries = [(MINE, "", WORK_ITEM_LIMIT), (DONE, ask.since.as_str(), DONE_LIMIT)];
@@ -364,7 +381,7 @@ fn items(work: &[&Session], orgs: &[Org], ask: &HomeAsk, prs: &[PrWatch], troubl
         read_items(session, &ids, ask, trouble)
     });
     let mut seen = HashSet::new();
-    let mut found: Vec<(ItemWatch, &Session)> = Vec::new();
+    let mut found = Found::new();
     let mut links = Links::new();
     for (session, items) in work.iter().zip(lists) {
         for (watch, linked) in items {
@@ -375,6 +392,10 @@ fn items(work: &[&Session], orgs: &[Org], ask: &HomeAsk, prs: &[PrWatch], troubl
             }
         }
     }
+    (found, links)
+}
+
+fn items((mut found, links): (Found, Links), orgs: &[Org], ask: &HomeAsk, prs: &[PrWatch], trouble: &Trouble) -> Vec<ItemWatch> {
     link_pull_requests(&mut found, &links, orgs, prs, ask, trouble);
     let read = par_map(&found, |(watch, session)| {
         let known = ask.marks.comment_count(&watch.item.org, watch.item.id);

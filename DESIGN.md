@@ -399,7 +399,7 @@ One voice and one layout for all of them:
 
 - **Screens:** Home, Work, PRs (Inbox), Sprint, Query. `1`–`5` with ⌘ switch screens; the rail shows the current screen with a 2px marker rule. Settings (`⌘,` via palette/rail) and Accounts (footer account chip) are global surfaces.
 - **Project scope:** the top-bar project switch filters Home, Work, Inbox, Sprint and Query; `⌘P` opens it, `⌘0` selects All projects. A chosen project persists across screens for the session; typing in the project menu filters by project, org or account. Changing scope drops data that does not belong to the new scope but keeps drafts where the model allows it.
-- **Sync:** `⌘R` or `F5` re-reads lists, Home and the open item/PR; the Sync control reports `Syncing` and disables while busy. A failed sync keeps old rows and says what failed. The app also refreshes lists every 2 minutes.
+- **Sync:** `⌘R` or `F5` re-reads lists, Home and the open item/PR; the Sync control reports `Syncing` and disables while busy. A failed sync keeps old rows and says what failed. The app also shows changes by others by itself: it looks every 2 seconds while the window has focus and refreshes all lists every 2 minutes.
 - **Focus:** startup and programmatic screen opens do not draw a focus ring; keyboard navigation and Tab do. A screen opened from Home returns there on Escape; a screen opened from the list returns to the same row.
 
 ### 8.2 Home — “What needs you now?”

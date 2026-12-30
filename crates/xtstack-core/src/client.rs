@@ -1,6 +1,7 @@
 use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -121,9 +122,9 @@ impl UreqTransport {
             .max_redirects(0)
             .https_only(https_only)
             .timeout_global(Some(Duration::from_secs(60)))
-            // Reads run 8 wide and more. ureq keeps 3 per host by default and opens the others again.
-            .max_idle_connections(32)
-            .max_idle_connections_per_host(16)
+            // Lists read `live::WIDTH` wide, two loads at a time. ureq keeps 3 per host by default and opens the others again.
+            .max_idle_connections(64)
+            .max_idle_connections_per_host(48)
             .build();
         Self { agent: config.into(), memo: Memo::default() }
     }
@@ -230,6 +231,9 @@ pub struct Client<'a> {
     org: String,
     account: String,
     key: String,
+    fresh: bool,
+    /// Seconds that the server asked a [`fresh`](Self::ask_the_server) client to wait.
+    slow: Arc<AtomicU64>,
 }
 
 struct Call {
@@ -239,7 +243,17 @@ struct Call {
 
 impl<'a> Client<'a> {
     pub fn new(transport: &'a dyn Transport, token: &'a Secret, org: &str, account: &str) -> Self {
-        Self { transport, token, org: org.to_string(), account: account.to_string(), key: String::new() }
+        Self { transport, token, org: org.to_string(), account: account.to_string(), key: String::new(), fresh: false, slow: Arc::default() }
+    }
+
+    /// From now on no reply that is kept is used, and nothing waits or is sent again: the caller asks again soon.
+    /// See [`Self::asked_to_wait`].
+    pub(crate) fn ask_the_server(&mut self) {
+        self.fresh = true;
+    }
+
+    pub(crate) fn asked_to_wait(&self) -> Option<u32> {
+        Some(self.slow.load(Ordering::Relaxed)).filter(|wait| *wait > 0).map(|wait| u32::try_from(wait).unwrap_or(u32::MAX))
     }
 
     pub fn with_key(mut self, key: &str) -> Self {
@@ -537,6 +551,7 @@ impl<'a> Client<'a> {
             ("Accept".to_string(), accept.to_string()),
         ];
         headers.extend(kind.map(|kind| ("Content-Type".to_string(), kind.to_string())));
+        headers.extend(self.fresh.then(|| ("Cache-Control".to_string(), "no-cache".to_string())));
         headers
     }
 
@@ -599,7 +614,7 @@ impl<'a> Client<'a> {
         loop {
             let response = match self.transport.send(&request) {
                 Ok(response) => response,
-                Err(_) if attempt < ATTEMPTS => {
+                Err(_) if !self.fresh && attempt < ATTEMPTS => {
                     self.transport.pause(Duration::from_secs(1 << attempt));
                     attempt += 1;
                     continue;
@@ -612,7 +627,7 @@ impl<'a> Client<'a> {
             let status = response.status;
             if status == 429 || status == 503 {
                 let wait = response.retry_after.unwrap_or(1 << attempt);
-                if attempt < ATTEMPTS && wait <= LONGEST_PAUSE {
+                if !self.fresh && attempt < ATTEMPTS && wait <= LONGEST_PAUSE {
                     self.transport.pause(Duration::from_secs(wait));
                     attempt += 1;
                     continue;
@@ -625,6 +640,10 @@ impl<'a> Client<'a> {
                 return Err(self.status_error(&response, call));
             }
             if let Some(wait) = response.retry_after {
+                if self.fresh {
+                    self.slow.fetch_max(wait, Ordering::Relaxed);
+                    return Ok(response);
+                }
                 self.transport.pause(Duration::from_secs(wait.min(LONGEST_PAUSE)));
             }
             return Ok(response);

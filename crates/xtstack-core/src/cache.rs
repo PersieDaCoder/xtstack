@@ -135,7 +135,8 @@ impl Cache {
         let mut state = self.state();
         state.kept.lists.clear();
         state.kept.items.clear();
-        state.replies.retain(|(_, url), _| url.contains("/_apis/connectionData") || is_blob(url));
+        // Work item types are megabytes and are not something that a write or a sync changes.
+        state.replies.retain(|(_, url), _| url.contains("/_apis/connectionData") || url.contains("/_apis/wit/workitemtypes?") || is_blob(url));
         state.epoch += 1;
         state.dirty = true;
         drop(state);
