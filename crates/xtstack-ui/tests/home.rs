@@ -284,7 +284,7 @@ fn settings_keep_the_switches() {
     let mut page = Page::new(live, true);
     page.rt.update(|s, tx| s.open_settings(tx));
     page.settle();
-    page.click("switch-2");
+    page.click_scrolled("switch-2");
     let settings = KEPT.with(|k| k.lock().unwrap().iter().rev().find_map(|k| if let Keep::Settings(s) = k { Some(s.clone()) } else { None })).unwrap();
     assert!(!settings.switches.merged && settings.switches.comments);
 }

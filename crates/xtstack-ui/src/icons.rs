@@ -1,7 +1,11 @@
 use rune::Icon;
 
 const fn carbon(name: &'static str, body: &'static str) -> Icon {
-    Icon { name, view: 32.0, body }
+    Icon {
+        name,
+        view: 32.0,
+        body,
+    }
 }
 
 pub static HOME: Icon = carbon(
@@ -38,7 +42,11 @@ pub static COLLAPSE: Icon = carbon(
 );
 
 const fn glyph(name: &'static str, body: &'static str) -> Icon {
-    Icon { name, view: 16.0, body }
+    Icon {
+        name,
+        view: 16.0,
+        body,
+    }
 }
 
 pub static BACK: Icon = glyph(
@@ -48,6 +56,10 @@ pub static BACK: Icon = glyph(
 pub static FILTER: Icon = glyph(
     "xt-filter",
     r#"<path d="M2 2.5H14L9.3 8.2V13.5L6.7 12V8.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
+);
+pub static COLUMNS: Icon = glyph(
+    "xt-columns",
+    r#"<rect x="2" y="2.5" width="12" height="11" rx="1.2" stroke="currentColor" stroke-width="1.4"/><path d="M6 2.5V13.5M10 2.5V13.5" stroke="currentColor" stroke-width="1.4"/>"#,
 );
 pub static CLOSE: Icon = glyph(
     "xt-close",

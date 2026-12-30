@@ -1,5 +1,5 @@
-use xtstack_core::html::is_blank;
 use std::collections::HashMap;
+use xtstack_core::html::is_blank;
 
 use rune::{Block, ClipboardContent, El, InlineImage, Mark, TextEdit, Tx, col, row};
 use rune_kit::{ComboboxState, Kit, Markdown, MarkdownStyle, TextArea, TextInput};
@@ -8,19 +8,37 @@ use crate::app::{App, Body, Pad, Slot};
 use crate::choose::chooser;
 use crate::html;
 use crate::parts::{Look, chip, field, note, pill, section_title, words};
-use crate::theme::{BODY, BODY_LONG, CODE, SECTION_TITLE, tone};
+use crate::theme::{
+    body_long_style, body_medium_style, body_semibold_style, code_style, section_title_style,
+    space, tone,
+};
 use crate::work::blocks;
 
 /// A formatting control in the composer toolbar: a quiet Host Grotesk text action, flat on the
 /// canvas, with a 2px marker rule under the mark it turns on. No outline, no pill.
-fn tool(k: &Kit, key: String, face: &'static str, name: &'static str, on: bool, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
+fn tool(
+    k: &Kit,
+    key: String,
+    face: &'static str,
+    name: &'static str,
+    on: bool,
+    act: impl Fn(&mut App, &mut Tx) + 'static,
+) -> El {
     let t = tone(k.dark);
-    let mark = words(face, rune::TextStyle { weight: if on { 600.0 } else { 400.0 }, ..BODY }, if on { t.ink } else { t.second });
+    let mark = words(
+        face,
+        if on {
+            body_semibold_style()
+        } else {
+            body_medium_style()
+        },
+        if on { t.ink } else { t.second },
+    );
     let mut cell = row()
         .key(key)
         .h(24.0)
         .min_w(24.0)
-        .px(6.0)
+        .px(space::SM)
         .items_center()
         .justify_center()
         .radius(2.0)
@@ -51,22 +69,76 @@ pub fn tools(s: &App, k: &Kit, pad: Pad, key: &str, edit: &TextEdit, layer: &mut
     let mut bar = row()
         .key(format!("{key}-tools"))
         .w_full()
-        .gap(2.0)
+        .gap(space::XXS)
         .items_center()
-        .child(tool(k, format!("{key}-bold"), "B", "Bold", on(&Mark::Bold), change(|e| e.toggle_mark(Mark::Bold), key.to_owned())))
-        .child(tool(k, format!("{key}-italic"), "I", "Italic", on(&Mark::Italic), change(|e| e.toggle_mark(Mark::Italic), key.to_owned())))
-        .child(tool(k, format!("{key}-code"), "Code", "Code", on(&Mark::Code), change(|e| e.toggle_mark(Mark::Code), key.to_owned())))
-        .child(tool(k, format!("{key}-heading"), "Heading", "Heading", false, change(|e| e.toggle_block(Block::Heading(3)), key.to_owned())))
-        .child(tool(k, format!("{key}-list"), "List", "Bullet list", here, change(|e| e.toggle_block(Block::Bullet(0)), key.to_owned())))
-        .child(tool(k, format!("{key}-numbers"), "1. 2.", "Numbered list", false, change(|e| e.toggle_block(Block::Numbered(0)), key.to_owned())));
+        .child(tool(
+            k,
+            format!("{key}-bold"),
+            "B",
+            "Bold",
+            on(&Mark::Bold),
+            change(|e| e.toggle_mark(Mark::Bold), key.to_owned()),
+        ))
+        .child(tool(
+            k,
+            format!("{key}-italic"),
+            "I",
+            "Italic",
+            on(&Mark::Italic),
+            change(|e| e.toggle_mark(Mark::Italic), key.to_owned()),
+        ))
+        .child(tool(
+            k,
+            format!("{key}-code"),
+            "Code",
+            "Code",
+            on(&Mark::Code),
+            change(|e| e.toggle_mark(Mark::Code), key.to_owned()),
+        ))
+        .child(tool(
+            k,
+            format!("{key}-heading"),
+            "Heading",
+            "Heading",
+            false,
+            change(|e| e.toggle_block(Block::Heading(3)), key.to_owned()),
+        ))
+        .child(tool(
+            k,
+            format!("{key}-list"),
+            "List",
+            "Bullet list",
+            here,
+            change(|e| e.toggle_block(Block::Bullet(0)), key.to_owned()),
+        ))
+        .child(tool(
+            k,
+            format!("{key}-numbers"),
+            "1. 2.",
+            "Numbered list",
+            false,
+            change(|e| e.toggle_block(Block::Numbered(0)), key.to_owned()),
+        ));
     let linking = s.linking.as_ref().filter(|l| l.0 == pad);
-    bar = bar.child(tool(k, format!("{key}-link"), "Link", "Link the selected text", linking.is_some(), move |s: &mut App, tx: &mut Tx| {
-        s.linking = if s.linking.as_ref().is_some_and(|l| l.0 == pad) { None } else { Some((pad, TextEdit::new(""))) };
-        if s.linking.is_some() {
-            tx.focus_when_shown("link-url", true);
-        }
-    }))
-    .child(chooser(s, k, Slot::Mention(pad), layer));
+    bar = bar
+        .child(tool(
+            k,
+            format!("{key}-link"),
+            "Link",
+            "Link the selected text",
+            linking.is_some(),
+            move |s: &mut App, tx: &mut Tx| {
+                s.linking = if s.linking.as_ref().is_some_and(|l| l.0 == pad) {
+                    None
+                } else {
+                    Some((pad, TextEdit::new("")))
+                };
+                if s.linking.is_some() {
+                    tx.focus_when_shown("link-url", true);
+                }
+            },
+        ))
+        .child(chooser(s, k, Slot::Mention(pad), layer));
     let Some((_, url)) = linking else { return bar };
     let focus = key.to_owned();
     let (go, enter) = (focus.clone(), focus);
@@ -85,12 +157,42 @@ pub fn tools(s: &App, k: &Kit, pad: Pad, key: &str, edit: &TextEdit, layer: &mut
         })
         .build(k)
         .key("link-url");
-    let add = pill(k, "Set link", Look::Outline).on_press(move |s: &mut App, tx: &mut Tx| s.set_link(&go, tx)).build(k).key("link-set");
-    col().w_full().gap(6.0).child(bar).child(row().w_full().gap(8.0).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(field(k, url.focused, input))).child(add))
+    let add = pill(k, "Set link", Look::Outline)
+        .on_press(move |s: &mut App, tx: &mut Tx| s.set_link(&go, tx))
+        .build(k)
+        .key("link-set");
+    col().w_full().gap(space::SM).child(bar).child(
+        row()
+            .w_full()
+            .gap(space::MD)
+            .items_center()
+            .child(
+                col()
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(field(k, url.focused, input)),
+            )
+            .child(add),
+    )
 }
 
-pub fn pad(s: &App, k: &Kit, which: Pad, key: String, name: &'static str, hint: &'static str, edit: &TextEdit, rows: (usize, usize), layer: &mut Vec<El>) -> El {
-    let shots = if edit.pills().next().is_some() { s.pictures() } else { HashMap::new() };
+pub fn pad(
+    s: &App,
+    k: &Kit,
+    which: Pad,
+    key: String,
+    name: &'static str,
+    hint: &'static str,
+    edit: &TextEdit,
+    rows: (usize, usize),
+    layer: &mut Vec<El>,
+) -> El {
+    let shots = if edit.pills().next().is_some() {
+        s.pictures()
+    } else {
+        HashMap::new()
+    };
     let input = TextArea::new(edit)
         .plain()
         .width(None)
@@ -100,18 +202,37 @@ pub fn pad(s: &App, k: &Kit, which: Pad, key: String, name: &'static str, hint: 
         .placeholder(hint)
         .on_edit_opt(move |s: &mut App| s.pad_mut(which))
         .on_key(App::on_confirm_key)
-        .on_input_paste(move |s: &mut App, content: &ClipboardContent, _: &mut Tx| s.paste_into(which, content))
+        .on_input_paste(move |s: &mut App, content: &ClipboardContent, _: &mut Tx| {
+            s.paste_into(which, content)
+        })
         .pill_inline_image(move |id| {
             let image = shots.get(id)?;
             let [w, h] = image.size()?.map(|v| v as f32);
             let scale = (320.0 / w).min(200.0 / h).min(1.0);
-            Some(InlineImage::new(image.pixels().clone(), w * scale, h * scale, 0.0))
+            Some(InlineImage::new(
+                image.pixels().clone(),
+                w * scale,
+                h * scale,
+                0.0,
+            ))
         })
         .build(k)
         .key(key.clone());
     let shell = field(k, edit.focused, input);
-    let open = edit.focused || s.linking.as_ref().is_some_and(|l| l.0 == which) || s.choosers.get(&Slot::Mention(which)).is_some_and(ComboboxState::is_open);
-    if open { col().w_full().gap(4.0).child(tools(s, k, which, &key, edit, layer)).child(shell) } else { shell }
+    let open = edit.focused
+        || s.linking.as_ref().is_some_and(|l| l.0 == which)
+        || s.choosers
+            .get(&Slot::Mention(which))
+            .is_some_and(ComboboxState::is_open);
+    if open {
+        col()
+            .w_full()
+            .gap(space::XS)
+            .child(tools(s, k, which, &key, edit, layer))
+            .child(shell)
+    } else {
+        shell
+    }
 }
 
 /// Markdown section heads take the same Saira uppercase voice as the screen's section titles.
@@ -125,10 +246,16 @@ fn headlined(source: &str) -> String {
         let ending = if line.ends_with('\n') { "\n" } else { "" };
         let body = line.strip_suffix('\n').unwrap_or(line);
         let body = body.strip_suffix('\r').unwrap_or(body);
-        let indent = body.chars().take_while(|c| *c == ' ').count().min(body.len());
+        let indent = body
+            .chars()
+            .take_while(|c| *c == ' ')
+            .count()
+            .min(body.len());
         let trimmed = &body[indent..];
         if let Some(open) = fence {
-            if trimmed.chars().take_while(|c| *c == open).count() >= 3 && trimmed.chars().all(|c| c == open || c == ' ' || c == '\t') {
+            if trimmed.chars().take_while(|c| *c == open).count() >= 3
+                && trimmed.chars().all(|c| c == open || c == ' ' || c == '\t')
+            {
                 fence = None;
             }
             out.push_str(line);
@@ -143,14 +270,28 @@ fn headlined(source: &str) -> String {
             out.push_str(line);
             continue;
         }
-        let hashes = trimmed.chars().take_while(|c| *c == '#').count().min(trimmed.len());
+        let hashes = trimmed
+            .chars()
+            .take_while(|c| *c == '#')
+            .count()
+            .min(trimmed.len());
         let after_hash = &trimmed[hashes..];
-        let atx = (1..=6).contains(&hashes) && after_hash.chars().next().is_some_and(|c| c == ' ' || c == '\t');
+        let atx = (1..=6).contains(&hashes)
+            && after_hash
+                .chars()
+                .next()
+                .is_some_and(|c| c == ' ' || c == '\t');
         let setext = i + 1 < lines.len() && {
             let next = lines[i + 1].trim_end_matches(['\n', '\r']);
-            let next_indent = next.chars().take_while(|c| *c == ' ').count().min(next.len());
+            let next_indent = next
+                .chars()
+                .take_while(|c| *c == ' ')
+                .count()
+                .min(next.len());
             let marker = next[next_indent..].trim_end();
-            next_indent <= 3 && !marker.is_empty() && (marker.chars().all(|c| c == '=') || marker.chars().all(|c| c == '-'))
+            next_indent <= 3
+                && !marker.is_empty()
+                && (marker.chars().all(|c| c == '=') || marker.chars().all(|c| c == '-'))
         };
         if atx {
             out.push_str(&body[..indent]);
@@ -268,9 +409,13 @@ fn uppercase_heading(text: &str) -> String {
             }
             continue;
         }
-        let boundary = i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], '(' | '[' | '{');
-        if boundary && (starts_with(i, "http://") || starts_with(i, "https://") || starts_with(i, "www.")) {
-            while i < chars.len() && !chars[i].is_whitespace() && chars[i] != ')' && chars[i] != '>' {
+        let boundary =
+            i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], '(' | '[' | '{');
+        if boundary
+            && (starts_with(i, "http://") || starts_with(i, "https://") || starts_with(i, "www."))
+        {
+            while i < chars.len() && !chars[i].is_whitespace() && chars[i] != ')' && chars[i] != '>'
+            {
                 out.push(chars[i]);
                 i += 1;
             }
@@ -296,12 +441,12 @@ pub fn prose(s: &App, k: &Kit, source: &str, font: rune::TextStyle) -> El {
         .muted(t.second)
         .link(t.active)
         .heading_color(t.ink)
-        .code_block_font(CODE)
+        .code_block_font(code_style())
         .code_block_padding(10.0, 8.0)
         .code_block_radius(0.0)
         .code_block(t.panel, t.hairline)
         .table_radius(0.0)
-        .paragraph_margin(0.0, 10.0)
+        .paragraph_margin(0.0, 12.0)
         .rule(t.hairline)
         .quote(t.hairline, 2.0, 10.0, t.second)
         .list(20.0, 4.0)
@@ -310,10 +455,20 @@ pub fn prose(s: &App, k: &Kit, source: &str, font: rune::TextStyle) -> El {
         .inline_code_bg(t.panel)
         .inline_code_text(t.code);
     for level in 1..=3 {
-        style = style.heading_font(level, SECTION_TITLE).heading_rule(level, t.hairline, 6.0);
+        style = style
+            .heading_font(level, section_title_style())
+            .heading_rule(level, t.hairline, 6.0);
     }
-    style = style.heading_margin(1, 16.0, 6.0).heading_margin(2, 14.0, 6.0).heading_margin(3, 12.0, 6.0);
-    let mut view = Markdown::new(shown).selectable(true).hard_breaks(true).html_as_text(true).autolink(true).on_link_tx(|s: &mut App, url: &str, tx: &mut rune::Tx| crate::item::browse(s, tx, url));
+    style = style
+        .heading_margin(1, 16.0, 6.0)
+        .heading_margin(2, 14.0, 6.0)
+        .heading_margin(3, 12.0, 6.0);
+    let mut view = Markdown::new(shown)
+        .selectable(true)
+        .hard_breaks(true)
+        .html_as_text(true)
+        .autolink(true)
+        .on_link_tx(|s: &mut App, url: &str, tx: &mut rune::Tx| crate::item::browse(s, tx, url));
     let pictures = s.pictures();
     if source.contains("![") {
         view = view.images(move |src| pictures.get(src).cloned());
@@ -321,12 +476,33 @@ pub fn prose(s: &App, k: &Kit, source: &str, font: rune::TextStyle) -> El {
     view.render(&style).w_full()
 }
 
-pub fn body(s: &App, k: &Kit, which: Body, key: &'static str, source: &str, rows: usize, layer: &mut Vec<El>) -> El {
+pub fn body(
+    s: &App,
+    k: &Kit,
+    which: Body,
+    key: &'static str,
+    source: &str,
+    rows: usize,
+    layer: &mut Vec<El>,
+) -> El {
     let t = tone(k.dark);
-    let markdown = s.selected_index().and_then(|i| s.form_of(i)).is_some_and(|f| f.is_markdown(which.field()));
-    let rich = s.draft.as_ref().and_then(|d| d.body(which)).filter(|_| s.can_write() && !markdown);
-    let head = row().w_full().min_h(28.0).items_center().gap(8.0).child(section_title(which.name(), t.ink)).child(row().grow(1.0));
-    let out = col().key(key).w_full().gap(10.0);
+    let markdown = s
+        .selected_index()
+        .and_then(|i| s.form_of(i))
+        .is_some_and(|f| f.is_markdown(which.field()));
+    let rich = s
+        .draft
+        .as_ref()
+        .and_then(|d| d.body(which))
+        .filter(|_| s.can_write() && !markdown);
+    let head = row()
+        .w_full()
+        .min_h(28.0)
+        .items_center()
+        .gap(space::MD)
+        .child(section_title(which.name(), t.ink))
+        .child(row().grow(1.0));
+    let out = col().key(key).w_full().gap(space::DENSE);
     let empty_source = source.trim().is_empty() || (!markdown && html::blocks(source).is_empty());
     let Some(rich) = rich else {
         if empty_source {
@@ -334,30 +510,53 @@ pub fn body(s: &App, k: &Kit, which: Body, key: &'static str, source: &str, rows
                 .key(key)
                 .w_full()
                 .min_h(28.0)
-                .gap(8.0)
+                .gap(space::MD)
                 .items_center()
                 .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                 .child(section_title(which.name(), t.ink))
                 .child(note(k, "No text."));
         }
         let shown = if markdown {
-            prose(s, k, source, BODY_LONG)
+            prose(s, k, source, body_long_style())
         } else {
             blocks(s, k, source)
         };
         // Reading-only prose closes on the same hairline an editable field draws under its text,
         // so every body section ends on one rule and the screen can space sections without doubles.
-        let lined = col().w_full().pb(14.0).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(shown);
+        let lined = col()
+            .w_full()
+            .pb(space::CARD)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+            .child(shown);
         if !markdown {
             return out.child(head).child(lined);
         }
-        let note_line = note(k, "This text is stored as Markdown. Edit it in Azure DevOps.").w_full();
-        return out.child(head.child(chip(k, "Read-only"))).child(note_line).child(lined);
+        let note_line = note(
+            k,
+            "This text is stored as Markdown. Edit it in Azure DevOps.",
+        )
+        .w_full();
+        return out
+            .child(head.child(chip(k, "Read-only")))
+            .child(note_line)
+            .child(lined);
     };
     let locked = rich.is_locked();
-    let blank = rich.pieces.iter().all(|p| p.edit.as_ref().is_some_and(|e| e.text.trim().is_empty() && e.pills().next().is_none()));
-    let out = if blank { col().key(key).w_full().gap(2.0) } else { out };
-    let mut out = out.child(if locked { head.child(chip(k, "Part read-only")) } else { head });
+    let blank = rich.pieces.iter().all(|p| {
+        p.edit
+            .as_ref()
+            .is_some_and(|e| e.text.trim().is_empty() && e.pills().next().is_none())
+    });
+    let out = if blank {
+        col().key(key).w_full().gap(space::XXS)
+    } else {
+        out
+    };
+    let mut out = out.child(if locked {
+        head.child(chip(k, "Part read-only"))
+    } else {
+        head
+    });
     if locked {
         out = out.child(note(k, "The marked parts have formatting that this app cannot keep, so they stay as they are. You can edit the text around them.").w_full());
     }
@@ -365,13 +564,36 @@ pub fn body(s: &App, k: &Kit, which: Body, key: &'static str, source: &str, rows
     for (i, piece) in rich.pieces.iter().enumerate() {
         match &piece.edit {
             Some(edit) => {
-                let name = if first { format!("{key}-edit") } else { format!("{key}-edit-{i}") };
+                let name = if first {
+                    format!("{key}-edit")
+                } else {
+                    format!("{key}-edit-{i}")
+                };
                 first = false;
                 let min_rows = if blank { 1 } else { 2 };
-                out = out.child(pad(s, k, Pad::Body(which, i), name, which.name(), "No text", edit, (min_rows, rows), layer));
+                out = out.child(pad(
+                    s,
+                    k,
+                    Pad::Body(which, i),
+                    name,
+                    which.name(),
+                    "No text",
+                    edit,
+                    (min_rows, rows),
+                    layer,
+                ));
             }
             None if is_blank(piece.source()) => {}
-            None => out = out.child(col().key(format!("{key}-locked-{i}")).w_full().pl(12.0).border_sides([0.0, 0.0, 0.0, 2.0], t.outline).child(blocks(s, k, piece.source()))),
+            None => {
+                out = out.child(
+                    col()
+                        .key(format!("{key}-locked-{i}"))
+                        .w_full()
+                        .pl(space::LG)
+                        .border_sides([0.0, 0.0, 0.0, 2.0], t.outline)
+                        .child(blocks(s, k, piece.source())),
+                )
+            }
         }
     }
     out

@@ -49,7 +49,7 @@ fn settings_shows_the_version_and_checks_for_updates() {
     page.settle();
     assert!(page.under("settings-updates").contains(CURRENT_VERSION));
     assert!(page.under("update-status").contains("Not checked yet"));
-    page.click("update-check");
+    page.click_scrolled("update-check");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(page.rt.state.update, UpdateState::Checking);
     assert!(page.disabled("update-check"));
@@ -134,14 +134,14 @@ fn a_staged_update_restarts_and_quits() {
     page.rt.update(|s, _| s.receive_update(Ok(report_with_assets("0.2.0", true, vec![package("0.2.0")]))));
     page.rt.update(|s, tx| s.open_settings(tx));
     page.settle();
-    page.click("update-install");
+    page.click_scrolled("update-install");
     let staged = PathBuf::from("/tmp/xtstack-0.2.0-macos-universal.zip");
     page.rt.update(|s, _| s.receive_update_staged("0.2.0", Ok(staged.clone())));
     page.settle();
     assert_eq!(page.rt.state.install, InstallState::Ready { version: "0.2.0".into(), staged: staged.clone() });
     assert!(page.under("update-install-status").contains("ready"));
     assert!(page.has("update-restart"));
-    page.click("update-restart");
+    page.click_scrolled("update-restart");
     assert_eq!(page.rt.state.install, InstallState::Installing { version: "0.2.0".into() });
     assert_eq!(*restarts.lock().unwrap(), vec![(staged, "0.2.0".to_owned())]);
 }
@@ -155,7 +155,7 @@ fn a_failed_download_is_shown_and_can_be_retried() {
         s.open_settings(tx);
     });
     page.settle();
-    page.click("update-install");
+    page.click_scrolled("update-install");
     page.rt.update(|s, _| s.receive_update_staged("0.2.0", Err("the downloaded update did not match its checksum".into())));
     page.settle();
     let error = page.under("update-install-error");
@@ -186,7 +186,7 @@ fn unsent_changes_block_restarting_until_they_are_finished() {
         s.comments.insert("item/1".into(), talk);
     });
     page.settle();
-    page.click("update-restart");
+    page.click_scrolled("update-restart");
     assert_eq!(restarts.load(Ordering::SeqCst), 0);
     assert_eq!(page.rt.state.install, InstallState::Ready { version: "0.2.0".into(), staged: PathBuf::from("/tmp/xtstack-0.2.0-macos-universal.zip") });
     let error = page.under("update-restart-error");
@@ -209,7 +209,7 @@ fn a_helper_that_cannot_start_keeps_the_staged_update_for_a_retry() {
         s.install = InstallState::Ready { version: "0.2.0".into(), staged: staged.clone() };
     });
     page.settle();
-    page.click("update-restart");
+    page.click_scrolled("update-restart");
     assert_eq!(page.rt.state.install, InstallState::Ready { version: "0.2.0".into(), staged });
     assert!(page.under("update-restart-error").contains("could not start the update helper"));
     assert!(page.has("update-restart"));
@@ -223,7 +223,7 @@ fn the_open_release_action_opens_the_release_page() {
         s.open_settings(tx);
     });
     page.settle();
-    page.click("update-open");
+    page.click_scrolled("update-open");
     let opened = page.rt.take_url_requests();
     assert_eq!(opened, vec!["https://github.com/PersieDaCoder/xtstack/releases/tag/v0.2.0".to_owned()]);
     assert!(page.rt.state.update_open_error.is_none());
@@ -253,7 +253,7 @@ fn a_browser_that_did_not_open_is_reported_in_settings_and_the_notice() {
 fn the_demo_does_not_contact_github() {
     let mut page = Page::demo();
     page.click("settings-open");
-    page.click("update-check");
+    page.click_scrolled("update-check");
     assert!(page.says("live app"));
     assert_eq!(page.rt.state.update, UpdateState::Failed("update checks need the live app".into()));
 }
