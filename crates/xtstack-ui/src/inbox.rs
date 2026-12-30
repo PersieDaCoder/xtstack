@@ -559,7 +559,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     } else if s.loading {
         "Reading pull requests".to_owned()
     } else {
-        format!("{} shown of {} in this scope", s.pr_visible.len(), s.prs_in_scope())
+        format!("{} shown of {} in this scope", s.pr_visible.len(), s.prs_searched())
     };
     let head = row()
         .key("inbox-head")
