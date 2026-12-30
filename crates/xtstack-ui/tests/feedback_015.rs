@@ -196,7 +196,7 @@ fn item_detail_shows_parent_once_and_completed_work_on_one_line() {
 fn create_names_every_missing_required_field_with_inline_markers() {
     let mut page = Page::scene("create-required", true);
     let problem = page.under("create-problem");
-    assert!(problem.contains("Delivery team needs a value") && problem.contains("Reason needs a value"), "{problem}");
+    assert!(problem.contains("2 required fields need a value") && !problem.contains("Reason"), "{problem}");
     assert!(page.disabled("create-review-open"));
     assert!(page.has("create-extra-0-problem") && page.has("create-more-1-problem"));
     assert!(page.under("create-extra-0-problem").contains("Required"));
@@ -208,7 +208,7 @@ fn create_names_every_missing_required_field_with_inline_markers() {
     assert!(!page.has("create-extra-0-problem"));
     assert!(page.has("create-more-1-problem"));
     let problem = page.under("create-problem");
-    assert!(!problem.contains("Delivery team") && problem.contains("Reason needs a value"), "{problem}");
+    assert!(problem.contains("1 required field needs a value"), "{problem}");
 
     page.click("create-more-1");
     page.typed("Audit");

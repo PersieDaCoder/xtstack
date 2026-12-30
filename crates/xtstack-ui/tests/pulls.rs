@@ -501,3 +501,20 @@ fn a_pull_request_with_my_commit_is_mine_and_shows_its_checks() {
     page.settle();
     assert!(page.rt.state.pr_visible.contains(&at));
 }
+
+#[test]
+fn the_list_count_is_of_the_open_tab_until_a_search_covers_every_tab() {
+    let mut page = page();
+    page.rt.update(|s, _| s.tab = Tab::Completed);
+    page.rt.update(|s, _| s.refilter_prs());
+    page.settle();
+    let tab = page.rt.state.tab_count(Tab::Completed);
+    assert_eq!(page.under("pr-count"), format!("{tab} of {tab}"));
+    page.rt.update(|s, _| {
+        s.pr_search = TextEdit::new("add");
+        s.refilter_prs();
+    });
+    page.settle();
+    let loaded = page.rt.state.prs.len();
+    assert!(loaded > tab && page.under("pr-count").ends_with(&format!("of {loaded}")), "{}", page.under("pr-count"));
+}

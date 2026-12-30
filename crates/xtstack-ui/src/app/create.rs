@@ -180,10 +180,11 @@ impl App {
         let form = self.create.as_ref()?;
         let mut problems: Vec<String> = form.problems().into_iter().map(str::to_owned).collect();
         let text = |name: &str| form.more.get(name).map(|e| e.text.trim()).unwrap_or_default();
-        for rule in self.needed_fields() {
-            if text(&rule.field).is_empty() {
-                problems.push(format!("{} needs a value.", rule.name));
-            }
+        // Each of these has its own message under the field, so the footer only counts them.
+        match self.needed_fields().iter().filter(|rule| text(&rule.field).is_empty()).count() {
+            0 => {}
+            1 => problems.push("1 required field needs a value.".into()),
+            count => problems.push(format!("{count} required fields need a value.")),
         }
         (!problems.is_empty()).then(|| problems.join(" "))
     }
