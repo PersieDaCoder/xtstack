@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -26,26 +26,39 @@ pub fn load_queries(path: &Path) -> Result<Vec<LocalQuery>, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(format!("cannot read {}: {}", path.display(), error.kind())),
     };
-    let value: Value = serde_json::from_str(&text).map_err(|_| format!("{} is not valid JSON", path.display()))?;
-    let field = |entry: &Value, name: &str| entry.get(name).and_then(Value::as_str).map(str::to_owned);
-    let entries = value.get("queries").and_then(Value::as_array).ok_or_else(|| format!("{} has no query list", path.display()))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|_| format!("{} is not valid JSON", path.display()))?;
+    let field =
+        |entry: &Value, name: &str| entry.get(name).and_then(Value::as_str).map(str::to_owned);
+    let entries = value
+        .get("queries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{} has no query list", path.display()))?;
     Ok(entries
         .iter()
         .filter_map(|entry| {
-            Some(LocalQuery { org: field(entry, "org")?, project: field(entry, "project")?, name: field(entry, "name")?, wiql: field(entry, "wiql")? })
+            Some(LocalQuery {
+                org: field(entry, "org")?,
+                project: field(entry, "project")?,
+                name: field(entry, "name")?,
+                wiql: field(entry, "wiql")?,
+            })
         })
         .collect())
 }
 
 pub fn save_queries(path: &Path, queries: &[LocalQuery]) -> Result<(), String> {
-    let entries: Vec<Value> =
-        queries.iter().map(|q| json!({"org": q.org, "project": q.project, "name": q.name, "wiql": q.wiql})).collect();
+    let entries: Vec<Value> = queries
+        .iter()
+        .map(|q| json!({"org": q.org, "project": q.project, "name": q.name, "wiql": q.wiql}))
+        .collect();
     write_whole(path, &json!({ "queries": entries }))
 }
 
 pub(crate) fn write_whole(path: &Path, value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    let failed = |error: std::io::Error| format!("cannot write {}: {}", path.display(), error.kind());
+    let failed =
+        |error: std::io::Error| format!("cannot write {}: {}", path.display(), error.kind());
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder).map_err(failed)?;
     }
@@ -63,15 +76,21 @@ pub fn record_audit(path: &Path, value: &Value) -> Result<(), String> {
 pub(crate) fn add_line(path: &Path, value: &Value) -> Result<(), String> {
     static TURN: Mutex<()> = Mutex::new(());
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let failed = |error: std::io::Error| format!("cannot write {}: {}", path.display(), error.kind());
+    let failed =
+        |error: std::io::Error| format!("cannot write {}: {}", path.display(), error.kind());
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder).map_err(failed)?;
     }
     if fs::metadata(path).is_ok_and(|m| m.len() > AUDIT_LIMIT) {
         fs::rename(path, path.with_extension("old.jsonl")).map_err(failed)?;
     }
-    let mut file = fs::OpenOptions::new().create(true).append(true).open(path).map_err(failed)?;
-    file.write_all(format!("{value}\n").as_bytes()).map_err(failed)
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(failed)?;
+    file.write_all(format!("{value}\n").as_bytes())
+        .map_err(failed)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -87,30 +106,84 @@ pub fn last_writes(path: &Path, count: usize) -> Vec<WriteLog> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let read = |line: &str| {
         let value: Value = serde_json::from_str(line).ok()?;
-        let field = |name: &str| value.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
-        let place = |p: &Value| Some(format!("{} on {}", p.get("account")?.as_str()?, p.get("org")?.as_str()?));
-        let mut who: Vec<String> = value.get("places")?.as_array()?.iter().filter_map(place).collect();
-        who.dedup();
-        let what: Vec<&str> = value.get("what")?.as_array()?.iter().filter_map(Value::as_str).collect();
-        let result = value.get("result")?;
-        let text = match (result.as_str(), result.get("failed").and_then(Value::as_str)) {
-            (Some(text), _) => text.to_owned(),
-            (None, Some(cause)) if result.get("unsure").and_then(Value::as_bool) == Some(true) => format!("not sure: {cause}"),
-            (None, Some(cause)) => format!("failed: {cause}"),
-            _ => result.as_array().map_or_else(|| result.to_string(), |rows| rows.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")),
+        let field = |name: &str| {
+            value
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
         };
-        Some(WriteLog { at: field("at"), who: who.join(", "), target: field("target"), what: what.join(", "), result: text })
+        let place = |p: &Value| {
+            Some(format!(
+                "{} on {}",
+                p.get("account")?.as_str()?,
+                p.get("org")?.as_str()?
+            ))
+        };
+        let mut who: Vec<String> = value
+            .get("places")?
+            .as_array()?
+            .iter()
+            .filter_map(place)
+            .collect();
+        who.dedup();
+        let what: Vec<&str> = value
+            .get("what")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let result = value.get("result")?;
+        let text = match (
+            result.as_str(),
+            result.get("failed").and_then(Value::as_str),
+        ) {
+            (Some(text), _) => text.to_owned(),
+            (None, Some(cause)) if result.get("unsure").and_then(Value::as_bool) == Some(true) => {
+                format!("not sure: {cause}")
+            }
+            (None, Some(cause)) => format!("failed: {cause}"),
+            _ => result.as_array().map_or_else(
+                || result.to_string(),
+                |rows| {
+                    rows.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                },
+            ),
+        };
+        Some(WriteLog {
+            at: field("at"),
+            who: who.join(", "),
+            target: field("target"),
+            what: what.join(", "),
+            result: text,
+        })
     };
     text.lines().rev().filter_map(read).take(count).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Draft {
-    Review { pr: PrKey, seen: u32, compared_from: Option<u32>, notes: Vec<Note>, vote: Option<Vote> },
+    Review {
+        pr: PrKey,
+        seen: u32,
+        compared_from: Option<u32>,
+        notes: Vec<Note>,
+        vote: Option<Vote>,
+    },
     Item(ItemPatch),
-    New { place: Project, items: Vec<NewItem> },
+    New {
+        place: Project,
+        items: Vec<NewItem>,
+    },
     NewPr(NewPr),
-    Comment { place: Project, id: u32, html: String },
+    Comment {
+        place: Project,
+        id: u32,
+        html: String,
+    },
 }
 
 impl Draft {
@@ -118,9 +191,15 @@ impl Draft {
         match self {
             Draft::Review { pr, .. } => format!("review/{}/{}", pr.place.org, pr.id).to_lowercase(),
             Draft::Item(patch) => format!("item/{}/{}", patch.place.org, patch.id).to_lowercase(),
-            Draft::New { place, .. } => format!("new/{}/{}", place.org, place.project).to_lowercase(),
-            Draft::NewPr(new) => format!("pr/{}/{}/{}", new.place.org, new.repo, new.source).to_lowercase(),
-            Draft::Comment { place, id, .. } => format!("comment/{}/{id}", place.org).to_lowercase(),
+            Draft::New { place, .. } => {
+                format!("new/{}/{}", place.org, place.project).to_lowercase()
+            }
+            Draft::NewPr(new) => {
+                format!("pr/{}/{}/{}", new.place.org, new.repo, new.source).to_lowercase()
+            }
+            Draft::Comment { place, id, .. } => {
+                format!("comment/{}/{id}", place.org).to_lowercase()
+            }
         }
     }
 }
@@ -131,6 +210,9 @@ pub struct Settings {
     pub emails: Vec<(String, String)>,
     pub switches: Switches,
     pub widths: BTreeMap<String, f32>,
+    pub tables: TableSettings,
+    pub theme: ThemeChoice,
+    pub font: FontChoice,
     pub scale: Option<u16>,
     pub sidebar_open: bool,
     pub dark: Option<bool>,
@@ -142,11 +224,147 @@ impl Default for Settings {
             emails: Vec::new(),
             switches: Switches::default(),
             widths: BTreeMap::new(),
+            tables: TableSettings::default(),
+            theme: ThemeChoice::default(),
+            font: FontChoice::default(),
             scale: None,
             sidebar_open: true,
             dark: None,
         }
     }
+}
+
+/// A colour family. Each has a dark and a light palette; `Settings.dark` chooses the mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemeChoice {
+    #[default]
+    NightAscent,
+    Gruvbox,
+    Kanagawa,
+    Catppuccin,
+}
+
+impl ThemeChoice {
+    pub const ALL: [ThemeChoice; 4] = [
+        ThemeChoice::NightAscent,
+        ThemeChoice::Gruvbox,
+        ThemeChoice::Kanagawa,
+        ThemeChoice::Catppuccin,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ThemeChoice::NightAscent => "night-ascent",
+            ThemeChoice::Gruvbox => "gruvbox",
+            ThemeChoice::Kanagawa => "kanagawa",
+            ThemeChoice::Catppuccin => "catppuccin",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeChoice::NightAscent => "Night Ascent",
+            ThemeChoice::Gruvbox => "Gruvbox",
+            ThemeChoice::Kanagawa => "Kanagawa",
+            ThemeChoice::Catppuccin => "Catppuccin",
+        }
+    }
+
+    /// The name each family gives its dark and light variants.
+    pub fn mode_label(self, dark: bool) -> &'static str {
+        match (self, dark) {
+            (ThemeChoice::Kanagawa, true) => "Wave",
+            (ThemeChoice::Kanagawa, false) => "Lotus",
+            (ThemeChoice::Catppuccin, true) => "Mocha",
+            (ThemeChoice::Catppuccin, false) => "Latte",
+            (_, true) => "Dark",
+            (_, false) => "Light",
+        }
+    }
+}
+
+/// A bundled font pairing: display, text and data faces travel together so the whole interface
+/// keeps one voice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FontChoice {
+    #[default]
+    Host,
+    Inter,
+    IbmPlex,
+    System,
+}
+
+impl FontChoice {
+    pub const ALL: [FontChoice; 4] = [
+        FontChoice::Host,
+        FontChoice::Inter,
+        FontChoice::IbmPlex,
+        FontChoice::System,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            FontChoice::Host => "host",
+            FontChoice::Inter => "inter",
+            FontChoice::IbmPlex => "ibm-plex",
+            FontChoice::System => "system",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FontChoice::Host => "Host + Martian",
+            FontChoice::Inter => "Inter + JetBrains",
+            FontChoice::IbmPlex => "IBM Plex",
+            FontChoice::System => "System",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            FontChoice::Host => "Display Saira · Text Host Grotesk · Data Martian Mono",
+            FontChoice::Inter => "Display and text Inter · Data JetBrains Mono",
+            FontChoice::IbmPlex => "Display and text IBM Plex Sans · Data IBM Plex Mono",
+            FontChoice::System => {
+                "Platform UI font for display and text · System monospace for data"
+            }
+        }
+    }
+}
+
+/// How tightly the data tables (Work, Sprint backlog, Query results) pack their rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TableDensity {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+/// Display preferences for one table. Columns are keyed by their stable field id, never by
+/// header text or position, so a renamed or briefly absent field keeps its preference.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TablePrefs {
+    /// Optional columns the user switched off. ID and Title are identity columns and are never
+    /// stored here. Query columns live on the query itself; `hidden` is unused for Query results.
+    pub hidden: BTreeSet<String>,
+    /// Full column order for Work and Sprint backlog. Query order is part of the query.
+    pub order: Vec<String>,
+    /// Column widths the user dragged (or auto-fitted), keyed by field id.
+    pub widths: BTreeMap<String, f32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TableSettings {
+    pub density: TableDensity,
+    pub work: TablePrefs,
+    pub sprint: TablePrefs,
+    pub query: TablePrefs,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -168,7 +386,9 @@ pub struct Shelf {
 
 impl Shelf {
     pub fn new(folder: &Path) -> Shelf {
-        Shelf { folder: folder.to_path_buf() }
+        Shelf {
+            folder: folder.to_path_buf(),
+        }
     }
 
     fn get<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>, String> {
@@ -178,11 +398,16 @@ impl Shelf {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("cannot read {}: {}", path.display(), error.kind())),
         };
-        serde_json::from_str(&text).map(Some).map_err(|_| format!("{} is not valid", path.display()))
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|_| format!("{} is not valid", path.display()))
     }
 
     fn put<T: Serialize>(&self, name: &str, value: &T) -> Result<(), String> {
-        write_whole(&self.folder.join(name), &serde_json::to_value(value).map_err(|e| e.to_string())?)
+        write_whole(
+            &self.folder.join(name),
+            &serde_json::to_value(value).map_err(|e| e.to_string())?,
+        )
     }
 
     pub fn marks(&self) -> Result<Marks, String> {
@@ -223,7 +448,13 @@ impl Shelf {
     }
 
     pub fn save_snapshot(&self, snapshot: &Snapshot, at: &str) -> Result<(), String> {
-        self.put("cache.json", &Cached { at: at.to_string(), snapshot: snapshot.clone() })
+        self.put(
+            "cache.json",
+            &Cached {
+                at: at.to_string(),
+                snapshot: snapshot.clone(),
+            },
+        )
     }
 
     pub fn home(&self) -> Result<Option<CachedHome>, String> {
@@ -232,21 +463,35 @@ impl Shelf {
 
     pub fn save_home(&self, data: &HomeData, at: &str) -> Result<(), String> {
         let mut data = data.clone();
-        for comment in data.prs.iter_mut().flat_map(|p| p.threads.iter_mut().flatten()).flat_map(|t| &mut t.comments) {
+        for comment in data
+            .prs
+            .iter_mut()
+            .flat_map(|p| p.threads.iter_mut().flatten())
+            .flat_map(|t| &mut t.comments)
+        {
             comment.body.clear();
         }
         for watch in &mut data.items {
             watch.item.description_html.clear();
             watch.item.acceptance_html.clear();
         }
-        self.put("home.json", &CachedHome { at: at.to_string(), data })
+        self.put(
+            "home.json",
+            &CachedHome {
+                at: at.to_string(),
+                data,
+            },
+        )
     }
 
     pub fn forget(&self, org: &str, account: &str) -> Result<(), String> {
-        let gone = |o: &str, a: &str| o.eq_ignore_ascii_case(org) && a.eq_ignore_ascii_case(account);
+        let gone =
+            |o: &str, a: &str| o.eq_ignore_ascii_case(org) && a.eq_ignore_ascii_case(account);
         // The kept copy of the incremental sync holds items too; it is read again.
         match fs::remove_file(self.folder.join("sync.json")) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot remove sync.json: {}", error.kind())),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("cannot remove sync.json: {}", error.kind()));
+            }
             _ => {}
         }
         if let Some(mut cached) = self.home()? {
@@ -256,7 +501,9 @@ impl Shelf {
             data.me.retain(|m| !gone(&m.org, &m.account));
             self.put("home.json", &cached)?;
         }
-        let Some(mut cached) = self.snapshot()? else { return Ok(()) };
+        let Some(mut cached) = self.snapshot()? else {
+            return Ok(());
+        };
         let snapshot = &mut cached.snapshot;
         snapshot.work_items.retain(|w| !gone(&w.org, &w.account));
         snapshot.pull_requests.retain(|p| !gone(&p.org, &p.account));

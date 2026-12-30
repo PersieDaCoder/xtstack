@@ -1,4 +1,7 @@
-use xtstack_core::home::{Due, Event, GroupKind, HomeData, HomeRow, HomeView, Lens, Marks, Pace, Reason, SourceState, Target as Subject, look, view};
+use xtstack_core::home::{
+    Due, Event, GroupKind, HomeData, HomeRow, HomeView, Lens, Marks, Pace, Reason, SourceState,
+    Target as Subject, look, view,
+};
 use xtstack_core::live::{HomeAsk, HomeLoad};
 use xtstack_core::model::PrKey;
 use xtstack_core::store::{self, Cached, CachedHome, Settings, Shelf};
@@ -109,7 +112,10 @@ pub fn group_name(kind: GroupKind) -> &'static str {
 
 pub fn act_name(row: &HomeRow) -> String {
     match &row.reason {
-        Reason::Comments { count, .. } => format!("open {count} new {}", if *count == 1 { "comment" } else { "comments" }),
+        Reason::Comments { count, .. } => format!(
+            "open {count} new {}",
+            if *count == 1 { "comment" } else { "comments" }
+        ),
         Reason::CheckFailed { .. } => "open the checks".into(),
         Reason::Conflict => "open the pull request".into(),
         Reason::Ready => "open the pull request to complete it".into(),
@@ -124,8 +130,19 @@ pub fn act_name(row: &HomeRow) -> String {
 
 impl App {
     pub fn now(&self) -> i64 {
-        let real = || SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-        self.dash.clock.unwrap_or_else(|| if self.mode == Mode::Demo { demo::now() } else { real() })
+        let real = || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64
+        };
+        self.dash.clock.unwrap_or_else(|| {
+            if self.mode == Mode::Demo {
+                demo::now()
+            } else {
+                real()
+            }
+        })
     }
 
     fn clock(&self) -> String {
@@ -134,7 +151,11 @@ impl App {
 
     fn day_start(&self) -> i64 {
         let now = self.now();
-        if self.mode == Mode::Demo { now - now.rem_euclid(86_400_000) } else { xtstack_core::dates::day_start(now) }
+        if self.mode == Mode::Demo {
+            now - now.rem_euclid(86_400_000)
+        } else {
+            xtstack_core::dates::day_start(now)
+        }
     }
 
     fn lens(&self) -> Lens {
@@ -142,8 +163,14 @@ impl App {
             now: self.now(),
             day_start: self.day_start(),
             today: self.today,
-            project: self.current_project().map(|p| (p.org.clone(), p.project.clone())),
-            focus: self.open_pr.as_ref().filter(|_| self.screen == Screen::Review).map(PullRequest::key),
+            project: self
+                .current_project()
+                .map(|p| (p.org.clone(), p.project.clone())),
+            focus: self
+                .open_pr
+                .as_ref()
+                .filter(|_| self.screen == Screen::Review)
+                .map(PullRequest::key),
             switches: self.dash.settings.switches,
         }
     }
@@ -156,9 +183,17 @@ impl App {
 
     pub fn restore(&mut self, stored: Stored) {
         self.dash.marks = stored.marks;
-        self.dash.since = self.dash.marks.visited.as_deref().and_then(xtstack_core::dates::millis).map(clock_at);
+        self.dash.since = self
+            .dash
+            .marks
+            .visited
+            .as_deref()
+            .and_then(xtstack_core::dates::millis)
+            .map(clock_at);
         self.widths.load(&stored.settings.widths);
         self.dash.settings = stored.settings;
+        self.font_applied = None;
+        self.apply_all_table_prefs();
         self.theme = self.dash.settings.dark;
         if let Some(dark) = self.theme {
             self.was_dark = dark;
@@ -237,14 +272,23 @@ impl App {
     pub fn demo_home(&mut self) {
         let (old, new) = demo::home(self);
         let lens = self.lens();
-        let first = look(&old, &Marks::default(), &Lens { now: lens.now - 3_600_000, ..lens.clone() });
+        let first = look(
+            &old,
+            &Marks::default(),
+            &Lens {
+                now: lens.now - 3_600_000,
+                ..lens.clone()
+            },
+        );
         self.dash.marks = first.marks;
         self.dash.since = Some(clock_at(lens.now - 48 * 60_000));
         self.take_home(new);
     }
 
     pub fn receive_home(&mut self, result: Result<HomeLoad, String>) {
-        let Some(due) = self.dash.asked.take() else { return };
+        let Some(due) = self.dash.asked.take() else {
+            return;
+        };
         let now = self.now();
         let load = match result {
             Ok(load) => load,
@@ -255,7 +299,18 @@ impl App {
             }
         };
         self.dash.pace.done(due, now, load.retry_after);
-        let failed: Vec<&String> = load.data.sources.iter().filter_map(|s| if let SourceState::Failed(error) = &s.state { Some(error) } else { None }).collect();
+        let failed: Vec<&String> = load
+            .data
+            .sources
+            .iter()
+            .filter_map(|s| {
+                if let SourceState::Failed(error) = &s.state {
+                    Some(error)
+                } else {
+                    None
+                }
+            })
+            .collect();
         if !failed.is_empty() && failed.len() == load.data.sources.len() {
             self.dash.error = Some(failed[0].clone());
             if self.dash.data.is_some() {
@@ -267,12 +322,21 @@ impl App {
 
     fn take_home(&mut self, data: HomeData) {
         self.library.learn(data.prs.iter().flat_map(|watch| {
-            watch.reviewers.iter().map(|reviewer| reviewer.person.clone()).chain(
-                watch.threads.iter().flatten().flat_map(|thread| thread.comments.iter().map(|comment| comment.author.clone())),
-            )
+            watch
+                .reviewers
+                .iter()
+                .map(|reviewer| reviewer.person.clone())
+                .chain(watch.threads.iter().flatten().flat_map(|thread| {
+                    thread.comments.iter().map(|comment| comment.author.clone())
+                }))
         }));
         let seen = look(&data, &self.dash.marks, &self.lens());
-        if !data.sources.iter().all(|s| matches!(s.state, SourceState::Failed(_))) || data.sources.is_empty() {
+        if !data
+            .sources
+            .iter()
+            .all(|s| matches!(s.state, SourceState::Failed(_)))
+            || data.sources.is_empty()
+        {
             self.dash.error = None;
         }
         self.dash.at = Some(self.clock());
@@ -285,7 +349,9 @@ impl App {
             }
         }
         self.keep(Keep::Marks(self.dash.marks.clone()));
-        if let (Some(data), Some(at), true) = (&self.dash.data, &self.dash.at, self.dash.keeper.is_some()) {
+        if let (Some(data), Some(at), true) =
+            (&self.dash.data, &self.dash.at, self.dash.keeper.is_some())
+        {
             self.keep(Keep::Home(Box::new(data.clone()), at.clone()));
         }
         self.settle_row();
@@ -308,11 +374,20 @@ impl App {
     }
 
     pub fn shown_in(&self, kind: GroupKind) -> usize {
-        if self.dash.opened.contains(&(kind as u8)) { usize::MAX } else { kind.limit() }
+        if self.dash.opened.contains(&(kind as u8)) {
+            usize::MAX
+        } else {
+            kind.limit()
+        }
     }
 
     pub fn home_rows(&self) -> Vec<&HomeRow> {
-        self.dash.view.groups.iter().flat_map(|g| g.rows.iter().take(self.shown_in(g.kind))).collect()
+        self.dash
+            .view
+            .groups
+            .iter()
+            .flat_map(|g| g.rows.iter().take(self.shown_in(g.kind)))
+            .collect()
     }
 
     pub fn chosen_row(&self) -> Option<&HomeRow> {
@@ -335,7 +410,9 @@ impl App {
     }
 
     pub(super) fn saw_pr(&mut self) {
-        let Some(key) = self.open_pr.as_ref().map(PullRequest::key) else { return };
+        let Some(key) = self.open_pr.as_ref().map(PullRequest::key) else {
+            return;
+        };
         if let Some(data) = &self.dash.data {
             self.dash.marks.opened_pr(data, &key);
             self.keep(Keep::Marks(self.dash.marks.clone()));
@@ -366,7 +443,9 @@ impl App {
 
     pub fn open_row(&mut self, id: &str, tx: &mut Tx) {
         self.choose_row(id);
-        let Some(row) = self.chosen_row().cloned() else { return };
+        let Some(row) = self.chosen_row().cloned() else {
+            return;
+        };
         if self.screen == Screen::Home {
             self.leave_home();
         }
@@ -416,7 +495,19 @@ impl App {
         let index = match known {
             Some(index) => index,
             None => {
-                let Some(pr) = self.dash.data.as_ref().and_then(|d| d.prs.iter().find(|p| p.pr.id == key.id && p.pr.org.eq_ignore_ascii_case(&key.place.org))).map(|p| p.pr.clone()) else { return };
+                let Some(pr) = self
+                    .dash
+                    .data
+                    .as_ref()
+                    .and_then(|d| {
+                        d.prs.iter().find(|p| {
+                            p.pr.id == key.id && p.pr.org.eq_ignore_ascii_case(&key.place.org)
+                        })
+                    })
+                    .map(|p| p.pr.clone())
+                else {
+                    return;
+                };
                 self.adopt_pr(pr)
             }
         };
@@ -435,7 +526,11 @@ impl App {
     }
 
     pub(super) fn adopt_pr(&mut self, pr: PullRequest) -> usize {
-        let same = |p: &PullRequest| p.id == pr.id && p.org.eq_ignore_ascii_case(&pr.org) && p.repo.eq_ignore_ascii_case(&pr.repo);
+        let same = |p: &PullRequest| {
+            p.id == pr.id
+                && p.org.eq_ignore_ascii_case(&pr.org)
+                && p.repo.eq_ignore_ascii_case(&pr.repo)
+        };
         if let Some(at) = self.prs.iter().position(same) {
             return at;
         }
@@ -447,21 +542,35 @@ impl App {
     }
 
     pub fn hide_row(&mut self) {
-        let Some(row) = self.chosen_row().cloned() else { return };
+        let Some(row) = self.chosen_row().cloned() else {
+            return;
+        };
         let ids: Vec<String> = self.home_rows().iter().map(|r| row_id(r)).collect();
-        let at = ids.iter().position(|id| *id == row_id(&row)).unwrap_or_default();
+        let at = ids
+            .iter()
+            .position(|id| *id == row_id(&row))
+            .unwrap_or_default();
         self.dash.marks.hide(&row);
         self.keep(Keep::Marks(self.dash.marks.clone()));
         self.relook();
         let left: Vec<String> = self.home_rows().iter().map(|r| row_id(r)).collect();
         self.dash.chosen = left.get(at).or(left.last()).cloned();
-        self.notice = Some(format!("Hidden: {}. It comes back when it changes.", row.name));
+        self.notice = Some(format!(
+            "Hidden: {}. It comes back when it changes.",
+            row.name
+        ));
     }
 
     fn step_row(&mut self, by: isize, tx: &mut Tx) {
         let ids: Vec<String> = self.home_rows().iter().map(|r| row_id(r)).collect();
-        let at = self.dash.chosen.as_ref().and_then(|c| ids.iter().position(|id| id == c)).unwrap_or_default() as isize;
-        if let Some(id) = ids.get((at + by).clamp(0, ids.len().saturating_sub(1) as isize) as usize) {
+        let at = self
+            .dash
+            .chosen
+            .as_ref()
+            .and_then(|c| ids.iter().position(|id| id == c))
+            .unwrap_or_default() as isize;
+        if let Some(id) = ids.get((at + by).clamp(0, ids.len().saturating_sub(1) as isize) as usize)
+        {
             self.dash.chosen = Some(id.clone());
             tx.focus(format!("row-{id}"), tx.by_keys());
             tx.scroll_into_view(format!("row-{id}"));
@@ -469,15 +578,30 @@ impl App {
     }
 
     pub fn step_group(&mut self, forward: bool, tx: &mut Tx) -> bool {
-        let firsts: Vec<String> = self.dash.view.groups.iter().filter_map(|g| g.rows.first().map(row_id)).collect();
-        let at = self.dash.chosen.as_ref().and_then(|c| self.dash.view.groups.iter().filter(|g| !g.rows.is_empty()).position(|g| g.rows.iter().any(|r| row_id(r) == *c)));
+        let firsts: Vec<String> = self
+            .dash
+            .view
+            .groups
+            .iter()
+            .filter_map(|g| g.rows.first().map(row_id))
+            .collect();
+        let at = self.dash.chosen.as_ref().and_then(|c| {
+            self.dash
+                .view
+                .groups
+                .iter()
+                .filter(|g| !g.rows.is_empty())
+                .position(|g| g.rows.iter().any(|r| row_id(r) == *c))
+        });
         let next = match (at, forward) {
             (Some(at), true) => at + 1,
             (Some(0), false) => return false,
             (Some(at), false) => at - 1,
             (None, _) => 0,
         };
-        let Some(id) = firsts.get(next) else { return false };
+        let Some(id) = firsts.get(next) else {
+            return false;
+        };
         self.dash.chosen = Some(id.clone());
         tx.focus(format!("row-{id}"), tx.by_keys());
         tx.scroll_into_view(format!("row-{id}"));
@@ -485,7 +609,15 @@ impl App {
     }
 
     pub fn jump_group(&mut self, kind: GroupKind, tx: &mut Tx) {
-        if let Some(id) = self.dash.view.groups.iter().find(|g| g.kind == kind).and_then(|g| g.rows.first()).map(row_id) {
+        if let Some(id) = self
+            .dash
+            .view
+            .groups
+            .iter()
+            .find(|g| g.kind == kind)
+            .and_then(|g| g.rows.first())
+            .map(row_id)
+        {
             self.dash.chosen = Some(id.clone());
             tx.focus(format!("row-{id}"), tx.by_keys());
             tx.scroll_into_view(format!("row-{id}"));
@@ -494,7 +626,13 @@ impl App {
 
     pub fn jump_row(&mut self, id: &str, tx: &mut Tx) {
         if !self.home_rows().iter().any(|r| row_id(r) == id)
-            && let Some(kind) = self.dash.view.groups.iter().find(|g| g.rows.iter().any(|r| row_id(r) == id)).map(|g| g.kind)
+            && let Some(kind) = self
+                .dash
+                .view
+                .groups
+                .iter()
+                .find(|g| g.rows.iter().any(|r| row_id(r) == id))
+                .map(|g| g.kind)
         {
             self.dash.opened.insert(kind as u8);
         }
@@ -521,12 +659,16 @@ impl App {
     }
 
     pub fn browse_row(&mut self, tx: &mut Tx) {
-        let Some(url) = self.chosen_row().map(|r| r.url.clone()) else { return };
+        let Some(url) = self.chosen_row().map(|r| r.url.clone()) else {
+            return;
+        };
         crate::item::browse(self, tx, &url);
     }
 
     pub fn tab_group(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        ev.key == Key::Tab && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl) && self.step_group(!ev.mods.shift, tx)
+        ev.key == Key::Tab
+            && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl)
+            && self.step_group(!ev.mods.shift, tx)
     }
 
     pub(super) fn on_home_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -537,7 +679,14 @@ impl App {
             Key::Down => self.step_row(1, tx),
             Key::Up => self.step_row(-1, tx),
             Key::Enter => {
-                let Some(id) = self.dash.chosen.clone().filter(|id| tx.focus_within(&format!("row-{id}"))) else { return false };
+                let Some(id) = self
+                    .dash
+                    .chosen
+                    .clone()
+                    .filter(|id| tx.focus_within(&format!("row-{id}")))
+                else {
+                    return false;
+                };
                 self.open_row(&id, tx);
             }
             Key::Text(t) if t == "x" => self.hide_row(),
@@ -555,11 +704,19 @@ impl App {
     }
 
     pub(super) fn tick_home(&mut self, tx: &mut Tx) {
-        if let Some(id) = self.dash.thread_due.filter(|_| self.detail.is_some() && !self.pr_loading) {
+        if let Some(id) = self
+            .dash
+            .thread_due
+            .filter(|_| self.detail.is_some() && !self.pr_loading)
+        {
             self.dash.thread_due = None;
             self.show_thread(id, tx);
         }
-        if self.dash.loader.is_none() || !self.keyring.loaded || self.keyring.book.holders.is_empty() || self.dash.asked.is_some() {
+        if self.dash.loader.is_none()
+            || !self.keyring.loaded
+            || self.keyring.book.holders.is_empty()
+            || self.dash.asked.is_some()
+        {
             return;
         }
         let now = self.now();
@@ -567,11 +724,19 @@ impl App {
             Some(_) if self.is_slowed() => tx.wake_after(Duration::from_secs(1)),
             Some(due) => {
                 self.ask_home(due);
-                if due == Due::Deep && !self.refreshing && !self.loading && !self.has_dialog() && !self.is_sending() && self.screen != Screen::Review {
+                if due == Due::Deep
+                    && !self.refreshing
+                    && !self.loading
+                    && !self.has_dialog()
+                    && !self.is_sending()
+                    && self.screen != Screen::Review
+                {
                     self.read_quietly();
                 }
             }
-            None => tx.wake_after(Duration::from_millis((self.dash.pace.next() - now).max(500) as u64)),
+            None => tx.wake_after(Duration::from_millis(
+                (self.dash.pace.next() - now).max(500) as u64,
+            )),
         }
     }
 

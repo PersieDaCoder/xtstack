@@ -2,15 +2,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use xtstack_core::dates::Day;
-use xtstack_core::live::{Reply, Request};
-use xtstack_core::write::WriteError;
-use xtstack_core::model::{
-    Account, Fault, Hours, ItemDetail, ItemForm, ItemRef, Person, PrDetail, Project, PullRequest, Snapshot, Thread, Vote, WorkItem,
-};
 use rune::{ColorScheme, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::diff::{DiffState, LineRange};
 use rune_kit::{ComboboxState, FileNode, FileTree, TableState, TreeModel};
+use xtstack_core::dates::Day;
+use xtstack_core::live::{Reply, Request};
+use xtstack_core::model::{
+    Account, Fault, Hours, ItemDetail, ItemForm, ItemRef, Person, PrDetail, Project, PullRequest,
+    Snapshot, Thread, Vote, WorkItem,
+};
+use xtstack_core::store::{FontChoice, ThemeChoice};
+use xtstack_core::write::WriteError;
 
 use crate::demo;
 
@@ -38,29 +40,38 @@ mod troubles;
 mod updates;
 mod writes;
 
-pub use accounts::{ADD_PLACE, Flow, Goal, Keyring, Sender, Step, WARN_DAYS, Wait, days_left, left_text};
+pub use accounts::{
+    ADD_PLACE, Flow, Goal, Keyring, Sender, Step, WARN_DAYS, Wait, days_left, left_text,
+};
 pub use board::{Board, Totals, is_done};
 pub use create::{CREATE_TITLE, KINDS, NewItem, template};
-pub use dash::{Dash, HomeLoader, Keep, Keeper, Notifier, Stored, act_name, group_name, keep, row_id};
-pub use edits::{BODIES, Body, Change, Draft, Field, Line, Pick, RELS, differences, is_long, link_name, person_edit, put, rel_name, tags_of};
-pub use filter::WorkFilter;
+pub use dash::{
+    Dash, HomeLoader, Keep, Keeper, Notifier, Stored, act_name, group_name, keep, row_id,
+};
 use edits::plain_hours;
+pub use edits::{
+    BODIES, Body, Change, Draft, Field, Line, Pick, RELS, differences, is_long, link_name,
+    person_edit, put, rel_name, tags_of,
+};
+pub use filter::WorkFilter;
 pub use links::{Linker, size_text};
 pub use many::{Many, Split, SplitRow, side_tag};
 pub use palette::{Command, Hit, PALETTE_KEY, Palette};
 pub use panes::{Pane, Widths};
 pub use pick::{Choice, Extra, Slot};
 pub use pulls::{Merge, NewPull, PrPage, Pulls, check_name, strategy_name, thread_name};
-pub use pulse::{Live, PulseLoader};
-pub use query::{ClauseRow, QueryNode, Queries, Saver};
+pub use pulse::{Lister, Live, PulseLoader};
+pub use query::{ClauseRow, Queries, QueryNode, Saver};
 pub use reads::{Library, Reader, Want, at};
-pub use reviews::{PR_STATUS_OPTIONS, ParkedReview, is_open, pr_has_status, pr_status_allowed, pr_status_choices};
-pub use settings::{Auditor, SCALES, SettingsForm};
+pub use reviews::{
+    PR_STATUS_OPTIONS, ParkedReview, is_open, pr_has_status, pr_status_allowed, pr_status_choices,
+};
+pub use settings::{Auditor, SCALES, SettingsForm, TableColumnChoice, TableTab};
 pub use shelf::Shelved;
 pub use shots::{Shots, is_picture};
 pub use talk::Talk;
 pub use troubles::{Known, OrgTrouble};
-pub use updates::{UpdateLoader, UpdateState};
+pub use updates::{InstallState, UpdateDownloader, UpdateLoader, UpdateRestarter, UpdateState};
 pub use writes::{Act, Job, Outbox, Pen, Plan, Snag, Then, Writer};
 
 pub const REVIEW_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -70,7 +81,15 @@ pub const COMPOSE_KEY: &str = "compose-body";
 pub const DELETE_KEY: &str = "delete-typed";
 pub const PROJECT_KEY: &str = "project";
 pub const ALL_PROJECTS: &str = "all";
-const EDIT_KEYS: [&str; 7] = ["edit-remaining", "edit-estimate", "edit-start", "edit-finish", "edit-title", "description-edit", "criteria-edit"];
+const EDIT_KEYS: [&str; 7] = [
+    "edit-remaining",
+    "edit-estimate",
+    "edit-start",
+    "edit-finish",
+    "edit-title",
+    "description-edit",
+    "criteria-edit",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -111,7 +130,15 @@ pub enum Facet {
     Tag,
 }
 
-pub const FACETS: [Facet; 7] = [Facet::Account, Facet::Org, Facet::Kind, Facet::State, Facet::Sprint, Facet::Person, Facet::Tag];
+pub const FACETS: [Facet; 7] = [
+    Facet::Account,
+    Facet::Org,
+    Facet::Kind,
+    Facet::State,
+    Facet::Sprint,
+    Facet::Person,
+    Facet::Tag,
+];
 
 impl Facet {
     pub fn label(self) -> &'static str {
@@ -147,7 +174,14 @@ impl Facet {
             Facet::Sprint => item.iteration.rsplit('\\').next().unwrap_or_default(),
             Facet::Person if item.assigned_to.is_empty() => "Nobody",
             Facet::Person => &item.assigned_to,
-            Facet::Tag => return item.tags.split(';').map(str::trim).filter(|t| !t.is_empty()).collect(),
+            Facet::Tag => {
+                return item
+                    .tags
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .collect();
+            }
         };
         vec![one]
     }
@@ -264,6 +298,7 @@ pub struct App {
     pub mode: Mode,
     pub theme: Option<bool>,
     pub was_dark: bool,
+    font_applied: Option<FontChoice>,
     pub screen: Screen,
     pub loading: bool,
     pub accounts: Vec<Account>,
@@ -386,7 +421,11 @@ pub struct App {
     pub settings: Option<SettingsForm>,
     pub update: UpdateState,
     pub update_loader: Option<UpdateLoader>,
+    pub update_downloader: Option<UpdateDownloader>,
+    pub update_restarter: Option<UpdateRestarter>,
+    pub install: InstallState,
     pub update_open_error: Option<String>,
+    pub update_restart_error: Option<String>,
     pub shelved: Shelved,
     pub comments: HashMap<String, Talk>,
     pub guests: Vec<PullRequest>,
@@ -408,7 +447,12 @@ impl App {
             mode,
             theme: None,
             was_dark: true,
-            screen: if mode == Mode::Live { Screen::Home } else { Screen::Work },
+            font_applied: None,
+            screen: if mode == Mode::Live {
+                Screen::Home
+            } else {
+                Screen::Work
+            },
             loading: mode == Mode::Live,
             accounts: Vec::new(),
             projects: Vec::new(),
@@ -416,7 +460,11 @@ impl App {
             switcher: ComboboxState::default(),
             items: Vec::new(),
             places: HashMap::new(),
-            today: if mode == Mode::Demo { demo::today() } else { local_today() },
+            today: if mode == Mode::Demo {
+                demo::today()
+            } else {
+                local_today()
+            },
             listed: 0,
             in_scope: 0,
             errors: Vec::new(),
@@ -527,7 +575,11 @@ impl App {
             settings: None,
             update: UpdateState::Idle,
             update_loader: None,
+            update_downloader: None,
+            update_restarter: None,
+            install: InstallState::Idle,
             update_open_error: None,
+            update_restart_error: None,
             shelved: Shelved::default(),
             comments: HashMap::new(),
             guests: Vec::new(),
@@ -568,7 +620,10 @@ impl App {
                 self.refreshing = true;
                 read();
             }
-            None => self.notice = Some("DEMO: the data is invented, so there is nothing new to read.".into()),
+            None => {
+                self.notice =
+                    Some("DEMO: the data is invented, so there is nothing new to read.".into())
+            }
         }
     }
 
@@ -630,13 +685,24 @@ impl App {
         self.refreshing = false;
         self.work_filter.reset_results();
         self.learn_health(&snapshot);
-        if snapshot.work_items.is_empty() && snapshot.pull_requests.is_empty() && !snapshot.errors.is_empty() && self.items.iter().any(|i| self.has_account_on(&i.org, &i.account)) {
+        if snapshot.work_items.is_empty()
+            && snapshot.pull_requests.is_empty()
+            && !snapshot.errors.is_empty()
+            && self
+                .items
+                .iter()
+                .any(|i| self.has_account_on(&i.org, &i.account))
+        {
             self.errors = snapshot.errors;
             self.notice = Some("The refresh failed. The old list is still here.".into());
             self.reread_if_changed();
             return;
         }
-        let at = if self.mode == Mode::Demo { clock_of(demo::now()) } else { local_clock() };
+        let at = if self.mode == Mode::Demo {
+            clock_of(demo::now())
+        } else {
+            local_clock()
+        };
         if self.dash.keeper.is_some() {
             self.keep(Keep::Snapshot(Box::new(snapshot.clone()), at.clone()));
         }
@@ -653,7 +719,16 @@ impl App {
             .prs
             .iter()
             .filter(|pr| pr.contributors_loaded)
-            .map(|pr| (format!("{}/{}/{}", pr.org, pr.repo, pr.id), (pr.main_contributor.clone(), pr.main_contributor_commits, pr.updated.clone())))
+            .map(|pr| {
+                (
+                    format!("{}/{}/{}", pr.org, pr.repo, pr.id),
+                    (
+                        pr.main_contributor.clone(),
+                        pr.main_contributor_commits,
+                        pr.updated.clone(),
+                    ),
+                )
+            })
             .collect();
         self.contributors_failed.clear();
         self.prs = snapshot.pull_requests;
@@ -661,7 +736,8 @@ impl App {
             if pr.contributors_loaded {
                 continue;
             }
-            if let Some((name, count, updated)) = old_contributors.get(&format!("{}/{}/{}", pr.org, pr.repo, pr.id))
+            if let Some((name, count, updated)) =
+                old_contributors.get(&format!("{}/{}/{}", pr.org, pr.repo, pr.id))
                 && (updated.is_empty() || *updated == pr.updated)
             {
                 pr.main_contributor.clone_from(name);
@@ -670,11 +746,18 @@ impl App {
             }
         }
         let listed = &self.prs;
-        self.guests.retain(|g| !listed.iter().any(|p| p.id == g.id && p.org.eq_ignore_ascii_case(&g.org)));
+        self.guests.retain(|g| {
+            !listed
+                .iter()
+                .any(|p| p.id == g.id && p.org.eq_ignore_ascii_case(&g.org))
+        });
         self.prs.extend(self.guests.iter().cloned());
         self.keep_pr_filters();
         if let Some(open) = &mut self.open_pr
-            && let Some(fresh) = self.prs.iter().find(|p| p.id == open.id && p.org == open.org && p.repo == open.repo)
+            && let Some(fresh) = self
+                .prs
+                .iter()
+                .find(|p| p.id == open.id && p.org == open.org && p.repo == open.repo)
         {
             if self.vote == open.my_vote.unwrap_or(Vote::NoVote) {
                 self.vote = fresh.my_vote.unwrap_or(Vote::NoVote);
@@ -682,7 +765,15 @@ impl App {
             *open = fresh.clone();
         }
         self.sync_contributors();
-        let me = self.accounts.iter().map(|a| Person { id: String::new(), name: a.display_name.clone(), unique: a.sign_in_name.clone() }).collect::<Vec<_>>();
+        let me = self
+            .accounts
+            .iter()
+            .map(|a| Person {
+                id: String::new(),
+                name: a.display_name.clone(),
+                unique: a.sign_in_name.clone(),
+            })
+            .collect::<Vec<_>>();
         self.library.learn(me);
         self.projects = project_choices(&snapshot.projects, &self.items, &self.prs);
         self.project = project.and_then(|id| self.projects.iter().position(|p| p.id() == id));
@@ -800,7 +891,11 @@ impl App {
     }
 
     pub fn is_edited(&self, key: &str) -> bool {
-        if self.selected.as_deref() == Some(key) { !self.pending().is_empty() } else { self.parked.contains_key(key) }
+        if self.selected.as_deref() == Some(key) {
+            !self.pending().is_empty()
+        } else {
+            self.parked.contains_key(key)
+        }
     }
 
     pub fn edited_keys(&self) -> BTreeSet<String> {
@@ -814,15 +909,24 @@ impl App {
     }
 
     pub fn draft_of(&self, key: &str) -> Option<&Draft> {
-        if self.selected.as_deref() == Some(key) { self.draft.as_ref() } else { self.parked.get(key) }
+        if self.selected.as_deref() == Some(key) {
+            self.draft.as_ref()
+        } else {
+            self.parked.get(key)
+        }
     }
 
     pub fn shown_state(&self, index: usize) -> &str {
-        self.draft_of(&self.item_key(index)).map_or(self.items[index].state.as_str(), |d| d.state.as_str())
+        self.draft_of(&self.item_key(index))
+            .map_or(self.items[index].state.as_str(), |d| d.state.as_str())
     }
 
     pub fn is_me(&self, name: &str) -> bool {
-        !name.is_empty() && self.accounts.iter().any(|a| a.display_name == name || a.sign_in_name.eq_ignore_ascii_case(name))
+        !name.is_empty()
+            && self
+                .accounts
+                .iter()
+                .any(|a| a.display_name == name || a.sign_in_name.eq_ignore_ascii_case(name))
     }
 
     pub fn place(&self) -> Option<Project> {
@@ -831,14 +935,31 @@ impl App {
 
     pub fn place_at(&self, at: usize) -> Option<Project> {
         let choice = self.projects.get(at)?;
-        let routed = self.keyring.book.place(&choice.org, &choice.project).and_then(|p| p.work.clone());
+        let routed = self
+            .keyring
+            .book
+            .place(&choice.org, &choice.project)
+            .and_then(|p| p.work.clone());
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for item in self.items[..self.listed].iter().filter(|i| choice.holds(&i.org, &i.project)) {
+        for item in self.items[..self.listed]
+            .iter()
+            .filter(|i| choice.holds(&i.org, &i.project))
+        {
             *counts.entry(item.account.as_str()).or_default() += 1;
         }
-        let busiest = counts.into_iter().max_by_key(|(_, n)| *n).map(|(account, _)| account.to_owned());
-        let account = routed.or(busiest).or_else(|| choice.accounts.first().cloned()).unwrap_or_default();
-        Some(Project { org: choice.org.clone(), project: choice.project.clone(), account })
+        let busiest = counts
+            .into_iter()
+            .max_by_key(|(_, n)| *n)
+            .map(|(account, _)| account.to_owned());
+        let account = routed
+            .or(busiest)
+            .or_else(|| choice.accounts.first().cloned())
+            .unwrap_or_default();
+        Some(Project {
+            org: choice.org.clone(),
+            project: choice.project.clone(),
+            account,
+        })
     }
 
     pub fn can_write(&self) -> bool {
@@ -850,7 +971,9 @@ impl App {
     /// readable, editable item.
     pub fn current_item_unready(&self) -> bool {
         self.screen == Screen::Item
-            && self.selected.as_ref().is_some_and(|key| !self.details.contains_key(key) || self.item_errors.contains_key(key))
+            && self.selected.as_ref().is_some_and(|key| {
+                !self.details.contains_key(key) || self.item_errors.contains_key(key)
+            })
     }
 
     pub fn item_read_failed(&self, key: &str) -> bool {
@@ -871,18 +994,28 @@ impl App {
     }
 
     fn item_in_scope(&self, index: usize) -> bool {
-        (self.deleted.is_empty() || !self.deleted.contains(&self.item_key(index))) && self.in_project(&self.items[index].org, &self.items[index].project)
+        (self.deleted.is_empty() || !self.deleted.contains(&self.item_key(index)))
+            && self.in_project(&self.items[index].org, &self.items[index].project)
     }
 
     pub fn project_counts(&self) -> Vec<(usize, usize)> {
-        let at: HashMap<(String, String), usize> = self.projects.iter().enumerate().map(|(i, p)| ((p.org.to_lowercase(), p.project.to_lowercase()), i)).collect();
+        let at: HashMap<(String, String), usize> = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ((p.org.to_lowercase(), p.project.to_lowercase()), i))
+            .collect();
         let mut counts = vec![(0, 0); self.projects.len()];
         for item in &self.items[..self.listed] {
             if let Some(&i) = at.get(&(item.org.to_lowercase(), item.project.to_lowercase())) {
                 counts[i].0 += 1;
             }
         }
-        for pr in self.prs.iter().filter(|p| !self.holds_mine(p) && p.my_vote == Some(Vote::NoVote)) {
+        for pr in self
+            .prs
+            .iter()
+            .filter(|p| !self.holds_mine(p) && p.my_vote == Some(Vote::NoVote))
+        {
             if let Some(&i) = at.get(&(pr.org.to_lowercase(), pr.project.to_lowercase())) {
                 counts[i].1 += 1;
             }
@@ -898,17 +1031,29 @@ impl App {
         }
         self.switcher.close();
         self.open_menu = None;
-        let known: Vec<(Facet, Vec<String>)> = self.filters.keys().map(|f| (*f, self.choices(*f))).collect();
+        let known: Vec<(Facet, Vec<String>)> = self
+            .filters
+            .keys()
+            .map(|f| (*f, self.choices(*f)))
+            .collect();
         for (facet, values) in known {
             if let Some(want) = self.filters.get_mut(&facet) {
                 want.retain(|v| values.contains(v));
             }
         }
         self.filters.retain(|_, want| !want.is_empty());
-        if self.selected_index().is_some_and(|i| !self.item_in_scope(i)) {
+        if self
+            .selected_index()
+            .is_some_and(|i| !self.item_in_scope(i))
+        {
             self.deselect();
         }
-        if self.screen == Screen::Review && self.open_pr.as_ref().is_some_and(|p| !self.in_project(&p.org, &p.project)) {
+        if self.screen == Screen::Review
+            && self
+                .open_pr
+                .as_ref()
+                .is_some_and(|p| !self.in_project(&p.org, &p.project))
+        {
             self.go(Screen::Inbox);
         }
         self.pr_repos.clear();
@@ -944,15 +1089,31 @@ impl App {
         let old = std::mem::take(&mut self.visible);
         let scope: Vec<usize> = if let Some(keys) = &self.work_filter.keys {
             (0..self.items.len())
-                .filter(|&i| !self.deleted.contains(&self.item_key(i)) && keys.contains(&self.item_key(i)) && self.in_project(&self.items[i].org, &self.items[i].project))
+                .filter(|&i| {
+                    !self.deleted.contains(&self.item_key(i))
+                        && keys.contains(&self.item_key(i))
+                        && self.in_project(&self.items[i].org, &self.items[i].project)
+                })
                 .collect()
         } else {
-            (0..self.listed).filter(|&i| self.item_in_scope(i)).collect()
+            (0..self.listed)
+                .filter(|&i| self.item_in_scope(i))
+                .collect()
         };
         self.in_scope = scope.len();
-        let edited = if self.only_edited { self.edited_keys() } else { BTreeSet::new() };
+        let edited = if self.only_edited {
+            self.edited_keys()
+        } else {
+            BTreeSet::new()
+        };
         self.only_edited &= !edited.is_empty();
-        let pool = if target.is_some() || self.only_edited { (0..self.items.len()).filter(|&i| !self.deleted.contains(&self.item_key(i))).collect() } else { scope };
+        let pool = if target.is_some() || self.only_edited {
+            (0..self.items.len())
+                .filter(|&i| !self.deleted.contains(&self.item_key(i)))
+                .collect()
+        } else {
+            scope
+        };
         let mut gaps = 0;
         self.visible = pool
             .into_iter()
@@ -962,9 +1123,17 @@ impl App {
                     return edited.contains(&self.item_key(i));
                 }
                 if let Some((org, id)) = &target {
-                    return item.id == *id && org.as_ref().is_none_or(|o| item.org.eq_ignore_ascii_case(o));
+                    return item.id == *id
+                        && org
+                            .as_ref()
+                            .is_none_or(|o| item.org.eq_ignore_ascii_case(o));
                 }
-                if !self.filters.iter().all(|(facet, want)| facet.fits(item, want)) || !query.is_empty() && !self.haystack[i].contains(&query) {
+                if !self
+                    .filters
+                    .iter()
+                    .all(|(facet, want)| facet.fits(item, want))
+                    || !query.is_empty() && !self.haystack[i].contains(&query)
+                {
                     return false;
                 }
                 let gap = missing_plan(item);
@@ -978,12 +1147,22 @@ impl App {
     }
 
     fn keep_near(&mut self, old: &[usize]) {
-        let Some(index) = self.selected_index() else { return };
-        if self.home != Screen::Work || self.screen == Screen::Item || self.visible.contains(&index) || self.is_edited(&self.item_key(index)) {
+        let Some(index) = self.selected_index() else {
+            return;
+        };
+        if self.home != Screen::Work
+            || self.screen == Screen::Item
+            || self.visible.contains(&index)
+            || self.is_edited(&self.item_key(index))
+        {
             return;
         }
         let kept: BTreeSet<usize> = self.visible.iter().copied().collect();
-        let before = old.iter().take_while(|&&i| i != index).filter(|i| kept.contains(i)).count();
+        let before = old
+            .iter()
+            .take_while(|&&i| i != index)
+            .filter(|i| kept.contains(i))
+            .count();
         match self.visible.get(before).or(self.visible.last()).copied() {
             Some(near) => self.select_item(near),
             None => {
@@ -995,7 +1174,10 @@ impl App {
     }
 
     pub fn is_outside(&self) -> bool {
-        self.home == Screen::Work && self.selected_index().is_some_and(|index| !self.visible.contains(&index))
+        self.home == Screen::Work
+            && self
+                .selected_index()
+                .is_some_and(|index| !self.visible.contains(&index))
     }
 
     pub fn is_lookup(&self) -> bool {
@@ -1003,7 +1185,8 @@ impl App {
     }
 
     pub fn ignores_filters(&self) -> bool {
-        self.is_lookup() && (!self.filters.is_empty() || self.missing_plan || self.project.is_some())
+        self.is_lookup()
+            && (!self.filters.is_empty() || self.missing_plan || self.project.is_some())
     }
 
     pub fn show_edited(&mut self) {
@@ -1023,7 +1206,9 @@ impl App {
                 if let ([only], Key::Enter) = (self.visible.as_slice(), &ev.key) {
                     self.open_item(*only);
                 }
-                if self.selected_index().is_none_or(|i| !self.visible.contains(&i))
+                if self
+                    .selected_index()
+                    .is_none_or(|i| !self.visible.contains(&i))
                     && let Some(&first) = self.visible.first()
                 {
                     self.select_item(first);
@@ -1042,7 +1227,10 @@ impl App {
 
     fn resort(&mut self) {
         // Default to the latest update first until the user picks another column sort.
-        let (column, down) = self.sort.clone().unwrap_or_else(|| ("changed".to_owned(), true));
+        let (column, down) = self
+            .sort
+            .clone()
+            .unwrap_or_else(|| ("changed".to_owned(), true));
         let items = &self.items;
         self.visible.sort_by(|&a, &b| {
             let (a, b) = (&items[a], &items[b]);
@@ -1069,7 +1257,14 @@ impl App {
     }
 
     pub fn choices(&self, facet: Facet) -> Vec<String> {
-        self.items.iter().filter(|i| self.in_project(&i.org, &i.project)).flat_map(|i| facet.of(i)).collect::<BTreeSet<_>>().into_iter().map(str::to_owned).collect()
+        self.items
+            .iter()
+            .filter(|i| self.in_project(&i.org, &i.project))
+            .flat_map(|i| facet.of(i))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn set_filter(&mut self, facet: Facet, value: Option<String>) {
@@ -1103,7 +1298,11 @@ impl App {
     }
 
     pub fn is_filtered(&self) -> bool {
-        !self.filters.is_empty() || self.missing_plan || self.only_edited || !self.search.text.is_empty() || self.work_filter.active.is_some()
+        !self.filters.is_empty()
+            || self.missing_plan
+            || self.only_edited
+            || !self.search.text.is_empty()
+            || self.work_filter.active.is_some()
     }
 
     pub fn grid(&self, home: Screen) -> &TableState {
@@ -1136,10 +1335,17 @@ impl App {
 
     pub fn list_scope(&self) -> String {
         match self.home {
-            Screen::Sprint => self.board.current().map_or_else(|| "Sprint".to_owned(), |s| s.name.clone()),
+            Screen::Sprint => self
+                .board
+                .current()
+                .map_or_else(|| "Sprint".to_owned(), |s| s.name.clone()),
             Screen::Query => {
                 let name = self.queries.name.text.trim();
-                if name.is_empty() { "Query results".to_owned() } else { format!("query \u{201C}{name}\u{201D}") }
+                if name.is_empty() {
+                    "Query results".to_owned()
+                } else {
+                    format!("query \u{201C}{name}\u{201D}")
+                }
             }
             _ => {
                 let search = self.search.text.trim();
@@ -1160,7 +1366,11 @@ impl App {
         match home {
             Screen::Sprint => self.board.rows[at],
             Screen::Query => self.queries.rows[at],
-            _ => Row { index: self.visible[at], depth: 0, open: None },
+            _ => Row {
+                index: self.visible[at],
+                depth: 0,
+                open: None,
+            },
         }
     }
 
@@ -1182,7 +1392,11 @@ impl App {
             return;
         }
         self.park();
-        self.draft = Some(self.parked.remove(&key).unwrap_or_else(|| Draft::new(&self.items[index])));
+        self.draft = Some(
+            self.parked
+                .remove(&key)
+                .unwrap_or_else(|| Draft::new(&self.items[index])),
+        );
         self.open_menu = None;
         self.notice = None;
         let home = self.home;
@@ -1208,7 +1422,10 @@ impl App {
         self.select_item(index);
         self.open_menu = None;
         self.trail.clear();
-        self.origin = Some((self.item_key(index), self.listed_position(index).unwrap_or(0)));
+        self.origin = Some((
+            self.item_key(index),
+            self.listed_position(index).unwrap_or(0),
+        ));
         self.screen = Screen::Item;
         self.item_open = true;
         self.from_home = false;
@@ -1225,7 +1442,11 @@ impl App {
     pub fn item_position(&self) -> Option<usize> {
         let (key, at) = self.origin.as_ref()?;
         let index = self.index_of(key)?;
-        if self.listed_at(*at) == Some(index) { Some(*at) } else { self.listed_position(index) }
+        if self.listed_at(*at) == Some(index) {
+            Some(*at)
+        } else {
+            self.listed_position(index)
+        }
     }
 
     fn neighbour(&self, forward: bool) -> Option<usize> {
@@ -1257,7 +1478,9 @@ impl App {
         if self.index_of(&key).is_none() {
             self.adopt(stub(target));
         }
-        let Some(index) = self.index_of(&key) else { return };
+        let Some(index) = self.index_of(&key) else {
+            return;
+        };
         self.trail.extend(self.selected.clone());
         self.select_item(index);
         self.load_item(index);
@@ -1288,7 +1511,8 @@ impl App {
                 self.need_item_choices(index);
             }
             (None, Mode::Live) => {
-                self.item_errors.insert(key, "No loader for work items.".into());
+                self.item_errors
+                    .insert(key, "No loader for work items.".into());
             }
         }
     }
@@ -1327,7 +1551,9 @@ impl App {
     }
 
     pub fn known_pr(&self, org: &str, id: u32) -> Option<usize> {
-        self.prs.iter().position(|p| p.id == id && p.org.eq_ignore_ascii_case(org))
+        self.prs
+            .iter()
+            .position(|p| p.id == id && p.org.eq_ignore_ascii_case(org))
     }
 
     pub fn select_key(&mut self, key: &str) {
@@ -1343,7 +1569,8 @@ impl App {
             (Screen::Review, None) => None,
             (Screen::Inbox, _) => {
                 let key = self.pr_table.selected().next().map(str::to_owned);
-                key.and_then(|key| (0..self.prs.len()).find(|&i| self.pr_key(i) == key)).map(|i| pr_url(&self.prs[i]))
+                key.and_then(|key| (0..self.prs.len()).find(|&i| self.pr_key(i) == key))
+                    .map(|i| pr_url(&self.prs[i]))
             }
             _ => self.selected_index().map(|i| item_url(&self.items[i])),
         };
@@ -1400,13 +1627,25 @@ impl App {
     }
 
     pub fn pad_key(&self, pad: Pad) -> String {
-        let Pad::Body(body, piece) = pad else { return pad.tag() };
-        let first = self.draft.as_ref().and_then(|d| d.body(body)).and_then(|r| r.pieces.iter().position(|p| p.edit.is_some()));
-        if first == Some(piece) { format!("{}-edit", body.key()) } else { format!("{}-edit-{piece}", body.key()) }
+        let Pad::Body(body, piece) = pad else {
+            return pad.tag();
+        };
+        let first = self
+            .draft
+            .as_ref()
+            .and_then(|d| d.body(body))
+            .and_then(|r| r.pieces.iter().position(|p| p.edit.is_some()));
+        if first == Some(piece) {
+            format!("{}-edit", body.key())
+        } else {
+            format!("{}-edit-{piece}", body.key())
+        }
     }
 
     pub fn set_link(&mut self, focus: &str, tx: &mut Tx) {
-        let Some((pad, url)) = self.linking.take() else { return };
+        let Some((pad, url)) = self.linking.take() else {
+            return;
+        };
         let mut address = url.text.trim().to_owned();
         if address.is_empty() {
             if let Some(edit) = self.pad_mut(pad) {
@@ -1437,7 +1676,13 @@ impl App {
     }
 
     pub fn can_review(&self) -> bool {
-        self.can_write() && !self.current_item_unready() && self.draft.as_ref().is_some_and(|d| d.problem(self.today).is_none()) && !self.pending().is_empty()
+        self.can_write()
+            && !self.current_item_unready()
+            && self
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.problem(self.today).is_none())
+            && !self.pending().is_empty()
     }
 
     pub fn open_review(&mut self) {
@@ -1449,7 +1694,13 @@ impl App {
                 return;
             }
             self.notice = None;
-            self.review = Some(WriteReview { item, changes: self.pending(), opened: Instant::now(), conflict: None, by: None });
+            self.review = Some(WriteReview {
+                item,
+                changes: self.pending(),
+                opened: Instant::now(),
+                conflict: None,
+                by: None,
+            });
             self.out.snag = None;
             self.out.unsure = None;
             self.skew = Duration::ZERO;
@@ -1457,14 +1708,23 @@ impl App {
     }
 
     pub fn review_expired(&self) -> bool {
-        self.review.as_ref().is_some_and(|r| r.opened.elapsed() + self.skew > REVIEW_LIMIT)
+        self.review
+            .as_ref()
+            .is_some_and(|r| r.opened.elapsed() + self.skew > REVIEW_LIMIT)
     }
 
     pub fn confirm_review(&mut self) {
         if !self.can_write() || self.review_expired() || self.is_sending() {
             return;
         }
-        let Some(index) = self.review.as_ref().filter(|r| r.conflict.is_none()).and_then(|r| self.index_of(&r.item)) else { return };
+        let Some(index) = self
+            .review
+            .as_ref()
+            .filter(|r| r.conflict.is_none())
+            .and_then(|r| self.index_of(&r.item))
+        else {
+            return;
+        };
         if self.show_conflict(index) {
             return;
         }
@@ -1478,7 +1738,10 @@ impl App {
         put(&mut item, &patch);
         item.rev += 1;
         self.review = None;
-        let line = format!("DEMO: nothing was sent. {} {} changed in this window only.", item.org, item.id);
+        let line = format!(
+            "DEMO: nothing was sent. {} {} changed in this window only.",
+            item.org, item.id
+        );
         self.settle_item(index, item, line);
     }
 
@@ -1493,14 +1756,18 @@ impl App {
         self.haystack[index] = haystack(&item);
         self.items[index] = item;
         self.relist();
-        if let Some(next) = next.and_then(|key| self.index_of(&key)).filter(|&i| self.listed_position(i).is_some()) {
+        if let Some(next) = next
+            .and_then(|key| self.index_of(&key))
+            .filter(|&i| self.listed_position(i).is_some())
+        {
             self.select_item(next);
         }
         self.notice = Some(line);
     }
 
     fn after_write(&self, index: usize) -> Option<String> {
-        let table = self.screen == self.home && !(self.screen == Screen::Sprint && self.board.taskboard);
+        let table =
+            self.screen == self.home && !(self.screen == Screen::Sprint && self.board.taskboard);
         let at = self.listed_position(index).filter(|_| table)?;
         self.listed_at(at + 1).map(|next| self.item_key(next))
     }
@@ -1528,7 +1795,9 @@ impl App {
     }
 
     pub fn drop_change(&mut self, field: &str) {
-        let Some(index) = self.selected_index() else { return };
+        let Some(index) = self.selected_index() else {
+            return;
+        };
         if self.is_sending() {
             return;
         }
@@ -1544,8 +1813,16 @@ impl App {
     }
 
     pub fn rebase_review(&mut self) {
-        let Some(key) = self.review.as_ref().map(|r| r.item.clone()) else { return };
-        let (Some(server), Some(index), Some(draft)) = (self.server.get(&key).cloned(), self.index_of(&key), &self.draft) else { return };
+        let Some(key) = self.review.as_ref().map(|r| r.item.clone()) else {
+            return;
+        };
+        let (Some(server), Some(index), Some(draft)) = (
+            self.server.get(&key).cloned(),
+            self.index_of(&key),
+            &self.draft,
+        ) else {
+            return;
+        };
         match draft.rebase(&self.items[index], &server) {
             Ok(next) => {
                 self.server.remove(&key);
@@ -1554,36 +1831,59 @@ impl App {
                 self.draft = Some(next);
                 self.open_review();
                 if self.review.is_none() {
-                    self.notice = Some("The server already has your changes, so there is nothing to send.".into());
+                    self.notice = Some(
+                        "The server already has your changes, so there is nothing to send.".into(),
+                    );
                 }
             }
-            Err(error) => self.out.snag = Some(Snag { text: error, unsure: false }),
+            Err(error) => {
+                self.out.snag = Some(Snag {
+                    text: error,
+                    unsure: false,
+                })
+            }
         }
     }
 
     pub fn open_delete(&mut self) {
-        if let (true, Some(item)) = (self.can_write() && !self.current_item_unready(), self.selected.clone()) {
+        if let (true, Some(item)) = (
+            self.can_write() && !self.current_item_unready(),
+            self.selected.clone(),
+        ) {
             self.out.snag = None;
-            self.delete = Some(DeleteDialog { item, typed: TextEdit::new(""), opened: Instant::now() });
+            self.delete = Some(DeleteDialog {
+                item,
+                typed: TextEdit::new(""),
+                opened: Instant::now(),
+            });
         }
     }
 
     pub fn can_delete(&self) -> bool {
-        self.can_write() && self.delete.as_ref().is_some_and(|d| d.item.rsplit('/').next() == Some(d.typed.text.trim()))
+        self.can_write()
+            && self
+                .delete
+                .as_ref()
+                .is_some_and(|d| d.item.rsplit('/').next() == Some(d.typed.text.trim()))
     }
 
     pub fn confirm_delete(&mut self) {
         if !self.can_delete() || self.is_sending() {
             return;
         }
-        let Some(key) = self.delete.as_ref().map(|d| d.item.clone()) else { return };
+        let Some(key) = self.delete.as_ref().map(|d| d.item.clone()) else {
+            return;
+        };
         if self.sends() {
             self.send_delete(&key);
             return;
         }
         self.delete = None;
         self.hide_item(&key);
-        self.notice = Some(format!("DEMO: nothing was sent. {} hidden in this window only.", key.replace('/', " ")));
+        self.notice = Some(format!(
+            "DEMO: nothing was sent. {} hidden in this window only.",
+            key.replace('/', " ")
+        ));
     }
 
     pub fn close_delete(&mut self) {
@@ -1623,7 +1923,11 @@ impl App {
         if screen == Screen::Home {
             self.visit_home();
         }
-        let screen = if screen == Screen::Review && self.open_pr.is_none() { Screen::Inbox } else { screen };
+        let screen = if screen == Screen::Review && self.open_pr.is_none() {
+            Screen::Inbox
+        } else {
+            screen
+        };
         if !matches!(screen, Screen::Work | Screen::Sprint | Screen::Query) {
             self.screen = screen;
             return;
@@ -1667,7 +1971,10 @@ impl App {
 
     pub fn show(&mut self, screen: Screen, tx: &mut Tx) {
         self.go(screen);
-        if matches!(self.screen, Screen::Work | Screen::Query | Screen::Sprint | Screen::Inbox) {
+        if matches!(
+            self.screen,
+            Screen::Work | Screen::Query | Screen::Sprint | Screen::Inbox
+        ) {
             self.need_avatars();
         }
         self.focus_screen(tx);
@@ -1761,12 +2068,27 @@ impl App {
 
     pub fn open_switcher(&mut self, tx: &mut Tx) {
         self.open_menu = None;
-        let current = self.current_project().map_or(ALL_PROJECTS.to_owned(), ProjectChoice::id);
+        let current = self
+            .current_project()
+            .map_or(ALL_PROJECTS.to_owned(), ProjectChoice::id);
         rune_kit::headless::toggle_combobox(&mut self.switcher, Some(&current), PROJECT_KEY, tx);
     }
 
     pub fn has_dialog(&self) -> bool {
-        self.review.is_some() || self.many.is_some() || self.split.is_some() || self.palette.is_some() || self.settings.is_some() || self.plan.is_some() || self.has_pull_dialog() || self.delete.is_some() || self.submit.is_some() || self.create.is_some() || self.show_errors || self.show_keys || self.leaving || self.keyring.removing.is_some()
+        self.review.is_some()
+            || self.many.is_some()
+            || self.split.is_some()
+            || self.palette.is_some()
+            || self.settings.is_some()
+            || self.plan.is_some()
+            || self.has_pull_dialog()
+            || self.delete.is_some()
+            || self.submit.is_some()
+            || self.create.is_some()
+            || self.show_errors
+            || self.show_keys
+            || self.leaving
+            || self.keyring.removing.is_some()
     }
 
     pub fn toggle_theme(&mut self, was_dark: bool, tx: &mut Tx) {
@@ -1777,8 +2099,43 @@ impl App {
         self.theme = Some(dark);
         self.was_dark = dark;
         self.dash.settings.dark = Some(dark);
-        tx.set_color_scheme(if dark { ColorScheme::Dark } else { ColorScheme::Light });
+        tx.set_color_scheme(if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        });
         self.keep_settings();
+    }
+
+    /// Switch the colour family while keeping the current dark/light mode (including the
+    /// system-following default until a mode is chosen).
+    pub fn set_palette(&mut self, theme: ThemeChoice) {
+        if self.dash.settings.theme != theme {
+            self.dash.settings.theme = theme;
+            self.keep_settings();
+        }
+    }
+
+    /// Switch display, text and data faces together. The next view build picks up the bundled
+    /// family; no restart is needed.
+    pub fn set_font_family(&mut self, font: FontChoice, tx: &mut Tx) {
+        if self.dash.settings.font != font {
+            self.dash.settings.font = font;
+            self.sync_runtime_font(tx);
+            self.keep_settings();
+        }
+    }
+
+    /// Keep Rune Kit's default sans/mono slots in step with the chosen pairing. The check makes
+    /// the poll path free when nothing changed; `set_font_families` also drops shaped layouts and
+    /// rebuilds memoised subtrees, which is what live font switching needs.
+    fn sync_runtime_font(&mut self, tx: &mut Tx) {
+        let font = self.dash.settings.font;
+        if self.font_applied != Some(font) {
+            let (sans, mono) = crate::theme::runtime_font_families(font);
+            tx.set_font_families(sans, mono);
+            self.font_applied = Some(font);
+        }
     }
 
     pub fn on_confirm_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1786,12 +2143,21 @@ impl App {
     }
 
     pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.show_errors || self.show_keys || self.leaving || self.keyring.removing.is_some() || self.is_choosing() {
+        if self.show_errors
+            || self.show_keys
+            || self.leaving
+            || self.keyring.removing.is_some()
+            || self.is_choosing()
+        {
             return false;
         }
         if ev.key == Key::Enter && ev.mods.cmd {
             if let Some(form) = &self.create {
-                if form.review.is_some() { self.confirm_create() } else { self.review_create() }
+                if form.review.is_some() {
+                    self.confirm_create()
+                } else {
+                    self.review_create()
+                }
             } else if self.plan.is_some() {
                 self.confirm_plan();
             } else if self.many.is_some() {
@@ -1817,7 +2183,10 @@ impl App {
                 self.open_submit();
             } else if self.screen == Screen::Query && !tx.focus_within("detail") {
                 self.run_query();
-            } else if matches!(self.screen, Screen::Work | Screen::Item | Screen::Sprint | Screen::Query) {
+            } else if matches!(
+                self.screen,
+                Screen::Work | Screen::Item | Screen::Sprint | Screen::Query
+            ) {
                 if tx.focus_within("comment-new") {
                     self.plan_comment();
                     return true;
@@ -1865,7 +2234,8 @@ impl App {
             self.focus_screen(tx);
             return true;
         }
-        let reload = ev.key == Key::Function(5) && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
+        let reload = ev.key == Key::Function(5)
+            && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
         if reload || ev.is_command('r') && !ev.mods.shift {
             self.sync_now();
             return true;
@@ -1874,7 +2244,13 @@ impl App {
             self.copy_link(tx);
             return true;
         }
-        for (digit, screen) in [('1', Screen::Home), ('2', Screen::Work), ('3', Screen::Inbox), ('4', Screen::Sprint), ('5', Screen::Query)] {
+        for (digit, screen) in [
+            ('1', Screen::Home),
+            ('2', Screen::Work),
+            ('3', Screen::Inbox),
+            ('4', Screen::Sprint),
+            ('5', Screen::Query),
+        ] {
             if ev.is_command(digit) {
                 self.show(screen, tx);
                 return true;
@@ -1886,7 +2262,11 @@ impl App {
             self.show_keys = true;
             return true;
         }
-        if plain && ev.key == Key::Text("x".into()) && self.can_write() && matches!(self.screen, Screen::Work | Screen::Sprint | Screen::Query) {
+        if plain
+            && ev.key == Key::Text("x".into())
+            && self.can_write()
+            && matches!(self.screen, Screen::Work | Screen::Sprint | Screen::Query)
+        {
             if let Some(key) = self.selected.clone() {
                 self.flip_mark(&key);
             }
@@ -1932,16 +2312,58 @@ impl App {
     }
 
     pub fn unsent(&self) -> Vec<String> {
-        let count = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+        let count = |n: usize, one: &str, many: &str| {
+            (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }))
+        };
         [
-            count(self.edited_keys().len(), "work item with unsent changes", "work items with unsent changes"),
-            count(self.unsent_reviews(), "review with unsent comments or a vote", "reviews with unsent comments or a vote"),
-            count(self.creations.len() + usize::from(self.create.is_some()), "new item that is not created", "new items that are not created"),
-            count(self.splits.len() + usize::from(self.split.is_some()), "breakdown that is not created", "breakdowns that are not created"),
-            count(self.comments.values().filter(|c| !c.text.text.trim().is_empty() || c.edit.is_some()).count(), "comment that is not sent", "comments that are not sent"),
-            count(usize::from(self.kept_pull().is_some()), "pull request that is not created", "pull requests that are not created"),
-            count(usize::from(self.is_sending()), "write that is being sent", "writes that are being sent"),
-            count(usize::from(self.keyring.flow.as_ref().is_some_and(|f| !f.token.is_empty())), "account that is not saved", "accounts that are not saved"),
+            count(
+                self.edited_keys().len(),
+                "work item with unsent changes",
+                "work items with unsent changes",
+            ),
+            count(
+                self.unsent_reviews(),
+                "review with unsent comments or a vote",
+                "reviews with unsent comments or a vote",
+            ),
+            count(
+                self.creations.len() + usize::from(self.create.is_some()),
+                "new item that is not created",
+                "new items that are not created",
+            ),
+            count(
+                self.splits.len() + usize::from(self.split.is_some()),
+                "breakdown that is not created",
+                "breakdowns that are not created",
+            ),
+            count(
+                self.comments
+                    .values()
+                    .filter(|c| !c.text.text.trim().is_empty() || c.edit.is_some())
+                    .count(),
+                "comment that is not sent",
+                "comments that are not sent",
+            ),
+            count(
+                usize::from(self.kept_pull().is_some()),
+                "pull request that is not created",
+                "pull requests that are not created",
+            ),
+            count(
+                usize::from(self.is_sending()),
+                "write that is being sent",
+                "writes that are being sent",
+            ),
+            count(
+                usize::from(
+                    self.keyring
+                        .flow
+                        .as_ref()
+                        .is_some_and(|f| !f.token.is_empty()),
+                ),
+                "account that is not saved",
+                "accounts that are not saved",
+            ),
         ]
         .into_iter()
         .flatten()
@@ -1958,6 +2380,7 @@ impl App {
     }
 
     pub fn tick(&mut self, now: f64, tx: &mut Tx) -> bool {
+        self.sync_runtime_font(tx);
         self.tick_choosers();
         self.tick_pr_contributors();
         self.tick_work_people();
@@ -1970,7 +2393,11 @@ impl App {
     }
 
     fn tick_notice(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let stay = if self.notice_act().is_some() { 20.0 } else { 8.0 };
+        let stay = if self.notice_act().is_some() {
+            20.0
+        } else {
+            8.0
+        };
         let Some(notice) = &self.notice else {
             self.notice_shown = None;
             return false;
@@ -2060,7 +2487,11 @@ fn local_clock() -> String {
     clock_of(xtstack_core::dates::now())
 }
 
-fn project_choices(known: &[Project], items: &[WorkItem], prs: &[PullRequest]) -> Vec<ProjectChoice> {
+fn project_choices(
+    known: &[Project],
+    items: &[WorkItem],
+    prs: &[PullRequest],
+) -> Vec<ProjectChoice> {
     let mut found: BTreeMap<(String, String), ProjectChoice> = BTreeMap::new();
     let all = known
         .iter()
@@ -2070,7 +2501,11 @@ fn project_choices(known: &[Project], items: &[WorkItem], prs: &[PullRequest]) -
     for (org, project, account) in all.filter(|(_, project, _)| !project.is_empty()) {
         let choice = found
             .entry((org.to_lowercase(), project.to_lowercase()))
-            .or_insert_with(|| ProjectChoice { org: org.clone(), project: project.clone(), accounts: Vec::new() });
+            .or_insert_with(|| ProjectChoice {
+                org: org.clone(),
+                project: project.clone(),
+                accounts: Vec::new(),
+            });
         if !choice.accounts.contains(account) {
             choice.accounts.push(account.clone());
         }
@@ -2079,10 +2514,15 @@ fn project_choices(known: &[Project], items: &[WorkItem], prs: &[PullRequest]) -
 }
 
 pub fn plan_gaps(item: &WorkItem) -> Vec<&'static str> {
-    [("Remaining", item.remaining_work.is_none()), ("Estimate", item.original_estimate.is_none()), ("Start", item.start_date.is_none()), ("Finish", item.finish_date.is_none())]
-        .into_iter()
-        .filter_map(|(name, gap)| gap.then_some(name))
-        .collect()
+    [
+        ("Remaining", item.remaining_work.is_none()),
+        ("Estimate", item.original_estimate.is_none()),
+        ("Start", item.start_date.is_none()),
+        ("Finish", item.finish_date.is_none()),
+    ]
+    .into_iter()
+    .filter_map(|(name, gap)| gap.then_some(name))
+    .collect()
 }
 
 pub fn missing_plan(item: &WorkItem) -> bool {
@@ -2103,20 +2543,42 @@ pub fn parse_target(query: &str) -> Option<(Option<String>, u32)> {
 
 fn encode(part: &str) -> String {
     part.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
         .collect()
 }
 
 pub fn item_url(item: &WorkItem) -> String {
-    format!("https://dev.azure.com/{}/{}/_workitems/edit/{}", encode(&item.org), encode(&item.project), item.id)
+    format!(
+        "https://dev.azure.com/{}/{}/_workitems/edit/{}",
+        encode(&item.org),
+        encode(&item.project),
+        item.id
+    )
 }
 
 pub fn repo_url(org: &str, project: &str, repo: &str, rest: &str) -> String {
-    format!("https://dev.azure.com/{}/{}/_git/{}/{rest}", encode(org), encode(project), encode(repo))
+    format!(
+        "https://dev.azure.com/{}/{}/_git/{}/{rest}",
+        encode(org),
+        encode(project),
+        encode(repo)
+    )
 }
 
 pub fn pr_url(pr: &PullRequest) -> String {
-    format!("https://dev.azure.com/{}/{}/_git/{}/pullrequest/{}", encode(&pr.org), encode(&pr.project), encode(&pr.repo), pr.id)
+    format!(
+        "https://dev.azure.com/{}/{}/_git/{}/pullrequest/{}",
+        encode(&pr.org),
+        encode(&pr.project),
+        encode(&pr.repo),
+        pr.id
+    )
 }
 
 pub fn vote_label(vote: Vote) -> &'static str {
@@ -2130,11 +2592,20 @@ pub fn vote_label(vote: Vote) -> &'static str {
 }
 
 pub fn short_time(iso: &str) -> String {
-    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let Some(time) = xtstack_core::dates::local(iso) else { return iso.to_owned() };
-    let Some(month) = months.get(time.month.saturating_sub(1) as usize) else { return iso.to_owned() };
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let Some(time) = xtstack_core::dates::local(iso) else {
+        return iso.to_owned();
+    };
+    let Some(month) = months.get(time.month.saturating_sub(1) as usize) else {
+        return iso.to_owned();
+    };
     match iso.get(11..) {
-        Some(_) => format!("{:02} {month} {:02}:{:02}", time.day, time.hour, time.minute),
+        Some(_) => format!(
+            "{:02} {month} {:02}:{:02}",
+            time.day, time.hour, time.minute
+        ),
         None => format!("{:02} {month}", time.day),
     }
 }

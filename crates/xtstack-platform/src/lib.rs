@@ -1,4 +1,5 @@
 pub mod folders;
+pub mod updater;
 pub mod vault;
 
 pub use folders::Folders;

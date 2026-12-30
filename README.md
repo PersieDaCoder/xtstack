@@ -32,11 +32,17 @@ Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0.
 | Scriptable CLI and raw REST API access | Yes (`xtstack`; any Azure DevOps endpoint via `xtstack api`) | No |
 | Boards outside a sprint, capacity, pipelines, wiki, test plans | Desktop app: **No**; CLI: yes (typed commands and `xtstack api`) | Yes |
 
+**Table customization:** every data table (Work, Sprint backlog, Query results) has a **Columns** control for showing or hiding optional columns; ID and Title always stay visible so rows remain identifiable. **Settings > Tables** sets per-table columns and order, chooses a Compact / Comfortable / Spacious row density, and resets columns, order and drag-resized widths, with **Show all** and **Reset table** actions. Work and Sprint layout is saved on this computer; Query columns are saved with the query. The Columns menu also links straight to the matching Settings tab.
+
+**Themes and fonts:** **Settings > Theme** switches between Night Ascent (the default), Gruvbox, Kanagawa and Catppuccin, each with its own dark and light palettes (Kanagawa Wave / Lotus, Catppuccin Mocha / Latte). **Settings > Font family** pairs a display/text/data typeface set: Host Grotesk + Martian Mono (default), Inter + JetBrains Mono, IBM Plex Sans + IBM Plex Mono, or the platform system fonts. Palette, mode and font choices apply live, follow the system dark/light setting until a mode is chosen, and are remembered on this computer. All alternate fonts are bundled offline with their OFL licences.
+
+**One type and spacing system:** every screen uses the same named type roles and the same spacing ladder — 14/22 reading prose (including editors), 13/20 UI copy and row titles, 13/18 single-line fields, 11/16 labels/data, 16px screen gutters, 34px form/fact rows, 30px fields, 32px info footers and 48px action footers. See [DESIGN.md](DESIGN.md) §4 and §5 for the scales and [reports/ui-consistency](reports/ui-consistency/README.md) for the audit.
+
 ## Download and install
 
 Get the files from the [Releases page](https://github.com/PersieDaCoder/xtstack/releases/latest). `SHA256SUMS` lists the checksums.
 
-XTStack checks GitHub for the latest release when it starts. **Settings > Updates** shows the current version, checks again and opens the release page.
+XTStack checks GitHub for the latest release when it starts. **Settings > Updates** shows the current version, checks again, and can download and install a newer release in place: macOS replaces the app bundle, Windows runs the setup silently, and Linux replaces an AppImage. Every download is verified against the release's `SHA256SUMS` before it is installed, and the app restarts into the new version. Linux packages (deb, rpm, pkg.tar.zst), portable Windows copies, and development builds cannot update themselves; they keep the **Open release** button. Versions before the first OTA-capable build only open the release page, so that first copy is a manual install.
 
 ### Windows
 

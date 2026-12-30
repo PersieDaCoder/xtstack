@@ -1,6 +1,6 @@
 # Live updates and faster reads from Azure DevOps
 
-Date: 2026-12-30. Branch `perf/azure-fetch`, from `origin/main` (`f076846`).
+Date: 2026-12-30. Branch `perf/azure-fetch`. Measured against `f076846`.
 
 ## Problem
 
@@ -87,7 +87,7 @@ cargo run --release -p xtstack-app --example ui_perf              # frame times,
 
 ## Tests
 
-`cargo test --workspace`: 595 passed, 0 failed. New: `core/tests/pulse.rs`, `ui/tests/live.rs`, `ui/tests/early.rs` and one test in `core/tests/calls.rs`.
+`cargo test --workspace`: 656 passed, 0 failed, after the merge with `main`. New: `core/tests/pulse.rs`, `ui/tests/live.rs`, `ui/tests/early.rs` and one test in `core/tests/calls.rs`.
 
 ## Other options
 
@@ -111,6 +111,6 @@ cargo run --release -p xtstack-app --example ui_perf              # frame times,
 8. The PR lists are about 720 KB (unpacked) each 8 s, also when nothing changed.
 9. At most 400 known ids go in one WIQL, and at most 200 changed items come back. Anything over that is dropped without a message.
 10. A WIQL costs about 0.004 to 0.006 TSTU. Git replies carry no cost header, so the cost of the PR part is not known. A full day was not tried.
-11. `feat/in-app-update` also changes `app.rs` and `dash.rs`, so expect small merge conflicts.
+11. The measurements are from before the merge with #72, #73 and #74. Those do not change the reads.
 12. The app does not know if you are at the computer. In focus, it keeps the full pace while you are away.
 13. While one organization asks to wait, the automatic full refresh and Home reads wait for all organizations, for at most 1 h. The small looks at the others go on.

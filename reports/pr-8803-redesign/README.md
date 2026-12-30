@@ -2,7 +2,7 @@
 
 **Live PR:** [varkeyeducation / Product Development / TMRW-XP-POC #8803](https://dev.azure.com/varkeyeducation/Product%20Development/_git/TMRW-XP-POC/pullrequest/8803)
 
-**Deliverables:** [interactive prototype](prototype.html) · [screenshots](shots/) · [v1 audit and first prototype](before-vibe/README-v1.md) · [Opus and Fable critiques](critiques/)
+**Deliverables:** [screenshots](shots/) · [v1 audit and first prototype](before-vibe/README-v1.md) · [Opus and Fable critiques](critiques/)
 
 **Direction:** keep the first prototype's information architecture, replace its generic dark-SaaS skin with the grammar of XionTech's **Night Ascent** — Saira 125% display voice, Host Grotesk prose, Martian Mono machine labels, flat Night fields, 1px hairlines, 2px chips, pill controls, and amber reserved for **you / now / new**.
 
@@ -170,18 +170,9 @@ Responsive checks at 1600, 1440, 1280, 1180, 980, 760 and 520: no horizontal doc
 
 ---
 
-## 5. Try the prototype
+## 5. Prototype removed
 
-Open [prototype.html](prototype.html) in a browser (all fonts and data are local; no network calls). `reports/pr-8803-redesign/` is self-contained.
-
-- **Tabs:** Overview, Files, Activity. The active rule grows from the start.
-- **Theme:** sun/moon button in the header; `?theme=light`, `?theme=dark`.
-- **Overview:** Show/Hide full description, Read/Hide full review, evidence expand/collapse, View 4 screenshots, comment (root draft), `0 draft comments` focuses the composer, Vote menu, Submit review.
-- **Files:** 22 real files and their real diffs; search; Unread filter; group collapse; mark read from tree checkbox, row action, or Mark read button; previous/next; Unified/Split; hover a line for the `+` affordance.
-- **Activity:** `Review changes since 18 Dec, 08:42` opens Files; `View in conversation` returns to the review thread.
-- **Deep links:** `?tab=files`, `?review=open`, `?evidence=open`, `?description=open`, `?file=src/services/birthday/birthday.v2.ts`.
-
-**Checks run:** 40/40 prototype interaction checks pass (theme, vote, menu, comment draft, submit gating, labels, tick counts, read state, search, unread filter, split wrapping, URL state, no console errors). Transcript: [checks.txt](checks.txt).
+The browser prototype (HTML/CSS/JS, its PR 8803 dataset, and copied fonts) has been removed from this repository. The screenshots in [shots/](shots/), the critique record in [critiques/](critiques/), and the interaction-check transcript in [checks.txt](checks.txt) remain.
 
 **What is real vs. schematic:**
 
@@ -236,7 +227,6 @@ The prototype is HTML/CSS/JS for speed and fidelity. The app is Rune; translatin
 
 | File | What it is |
 |---|---|
-| [prototype.html](prototype.html) · [prototype.css](prototype.css) · [prototype.js](prototype.js) · [files-data.js](files-data.js) | Self-contained interactive prototype. Real hidden-pane fonts in [fonts/](fonts/). |
 | [shots/overview-dark.png](shots/overview-dark.png) | Night Ascent Overview, 1600×1000 @2× |
 | [shots/overview-light.png](shots/overview-light.png) | Daylight Overview (night rail, Ice canvas, Navy Ink) |
 | [shots/overview-conversation.png](shots/overview-conversation.png) | Scrolled to Conversation: nested reply, `1 reply`, `Replied`, Resolved, Evidence thread |
