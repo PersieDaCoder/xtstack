@@ -244,21 +244,9 @@ Choosing a vote in the prototype enables the button, updates the helper, and upd
 
 The same structure with light tokens (`#F4F6F9` canvas, white cards, navy primary, lighter tints for statuses) — not just an inverted palette. The layout was also checked at 1180, 980 and 760 px with no horizontal overflow. At <=980 px the right rail moves below the main column in a two-column grid; at <=760 px it stacks to one column and the rail collapses. See [overview-narrow.png](shots/overview-narrow.png).
 
-### 4.8 Try the prototype
+### 4.8 Prototype removed
 
-Open [prototype.html](prototype.html) in a browser. It is a self-contained HTML/CSS/JS prototype with no network requests (fonts are copied locally from the app).
-
-Wired interactions:
-
-- switch Overview / Files / Activity
-- expand/collapse full description, full review, and evidence
-- select any of the 22 files; search the file list; filter unread; mark read; mark viewed via the circle; previous/next file
-- Unified / Split diff modes; hover a line to reveal its comment `+`
-- open the Vote menu, choose a vote, watch the bar and rail update; click `Submit review` for the confirmation state
-- write and post a root comment in the composer
-- `?tab=files`, `?theme=light`, `?review=open`, `?evidence=open` URL parameters are also supported
-
-Not real product behaviour: avatars are initials, evidence thumbnails are placeholder tiles, expanded long-form copy is condensed to keep the prototype self-contained, and the code diffs for special file types are the literal text from the PR (no syntax grammar for JSON/TypeScript edge cases).
+The browser prototype (HTML/CSS/JS, its PR 8803 dataset, and copied fonts) has been removed from this repository. The screenshots and critique record remain in this report.
 
 ---
 
@@ -297,7 +285,6 @@ The prototype deliberately reuses the app's tokens (color names, fonts, icon rai
 | File | Purpose |
 |---|---|
 | `README.md` | This report |
-| `prototype.html`, `prototype.css`, `prototype.js`, `files-data.js`, `fonts/` | Interactive prototype and its real PR 8803 diff dataset |
 | `shots/overview-dark.png` | Main Overview redesign, dark, 1600×1000 @2× |
 | `shots/overview-conversation.png` | Conversation and nested reply / evidence / composer detail |
 | `shots/overview-review-expanded.png` | Expanded `Read full review` state |
@@ -320,5 +307,5 @@ The prototype deliberately reuses the app's tokens (color names, fonts, icon rai
 - **Full workspace test suite:** `CARGO_INCREMENTAL=0 cargo test --workspace --no-fail-fast` → exit 0 after both fixes.
 - **Real app:** rebuilt `target/debug/xtstack-gui`; reply-thread snapshot rendered from the built binary at 1600×1000. The machine was in active use while the live window was open, so the two fixed screens were verified through the real app snapshot pipeline rather than by driving the live window again.
 - **Prototype:** Playwright/Chromium 1600×1000 @2× screenshots; no page errors or console errors; no horizontal overflow at 1600, 1180, 980 or 760 px; all 22 file rows and both diff modes render; tab switching, review/evidence/description expansion, file selection, search/unread/read toggles, vote menu, comment posting and submit confirmation were exercised.
-- **Data:** PR 8803 was read live through XTStack's CLI (`pr show --json`, `pr diff --json`) on 2026-12-28. Times in the prototype are local (Asia/Saigon) matching the app's display. Diff content in `files-data.js` is the literal old/new text from the PR; the UI around it is the prototype.
+- **Data:** PR 8803 was read live through XTStack's CLI (`pr show --json`, `pr diff --json`) on 2026-12-28. Times in the prototype are local (Asia/Saigon) matching the app's display. Diff content in the removed prototype dataset was the literal old/new text from the PR; the UI around it was the prototype.
 - **Not changed:** the live app's larger layout, Files/Activity visuals and core data model are untouched beyond the two fixes described in section 3. All pre-existing uncommitted work on `fix/comment-pictures` is preserved; nothing was committed.
