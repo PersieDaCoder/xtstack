@@ -194,6 +194,16 @@ pub fn item_detail(items: &[WorkItem], item: &WorkItem) -> ItemDetail {
     }
 }
 
+/// The invented commit pattern for a demo pull request: one author has three of its five commits.
+pub fn demo_contributor(id: u32, author: &str) -> String {
+    match id % 4 {
+        0 => author.to_owned(),
+        1 => "Robin Demo".into(),
+        2 => "Kim Example".into(),
+        _ => "Sam Sample".into(),
+    }
+}
+
 pub fn pull_requests() -> Vec<PullRequest> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let votes = [Some(Vote::NoVote), Some(Vote::Waiting), None, Some(Vote::Approved), Some(Vote::NoVote), Some(Vote::ApprovedWithSuggestions)];
@@ -205,12 +215,13 @@ pub fn pull_requests() -> Vec<PullRequest> {
             let branch = title.to_lowercase().replace(' ', "-");
             let created = stamp(i * 190);
             let updated = stamp((i * 190).saturating_sub([30, 280, 900, 1500, 2100, 3100, 5000][i % 7]));
+            let id = 500 + i as u32;
             PullRequest {
                 org: org.into(),
                 project: project.into(),
                 repo: ["web-demo", "api-demo", "agent-demo"][rng.below(3)].into(),
                 account: CODE_ACCOUNT.into(),
-                id: 500 + i as u32,
+                id,
                 title,
                 author: author.into(),
                 source_branch: format!("feature/{branch}"),
@@ -225,6 +236,9 @@ pub fn pull_requests() -> Vec<PullRequest> {
                 conflicts: i % 9 == 4,
                 open_threads: (i % 5) as u32,
                 threads_loaded: true,
+                main_contributor: demo_contributor(id, &author),
+                main_contributor_commits: 3,
+                contributors_loaded: true,
             }
         })
         .collect();
@@ -236,12 +250,13 @@ pub fn pull_requests() -> Vec<PullRequest> {
         let branch = title.to_lowercase().replace(' ', "-");
         let created = stamp((63 + i) * 190);
         let updated = stamp(((63 + i) * 190).saturating_sub(1200 + i * 240));
+        let id = 600 + i as u32;
         PullRequest {
             org: org.into(),
             project: project.into(),
             repo: ["web-demo", "api-demo", "agent-demo"][done.below(3)].into(),
             account: CODE_ACCOUNT.into(),
-            id: 600 + i as u32,
+            id,
             title,
             author: author.into(),
             source_branch: format!("feature/{branch}"),
@@ -256,6 +271,9 @@ pub fn pull_requests() -> Vec<PullRequest> {
             conflicts: false,
             open_threads: done.below(3) as u32,
             threads_loaded: true,
+            main_contributor: demo_contributor(id, &author),
+            main_contributor_commits: 3,
+            contributors_loaded: true,
         }
     }));
     all

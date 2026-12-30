@@ -7,12 +7,12 @@ use rune_kit::Kit;
 use crate::app::{App, PrPage};
 use crate::dash::{LINE_H, age};
 use crate::glance::{CARD, card, pad};
-use crate::parts::{avatar_at, dot, person_avatar, person_avatar_fit, words};
-use crate::theme::{BODY, BODY_SMALL, DATA, FIGURE_SMALL, HEADING, Tone, tone};
+use crate::parts::{avatar_at, dot, label, person_avatar, person_avatar_fit, section_title, words};
+use crate::theme::{BODY, BODY_SMALL, DATA, FIGURE_SMALL, Tone, tone};
 
-pub const WHO_W: f32 = 150.0;
+pub const WHO_W: f32 = 112.0;
 pub const FACT_W: f32 = 56.0;
-pub const REASON_W: f32 = 176.0;
+pub const REASON_W: f32 = 158.0;
 pub const AGE_W: f32 = 32.0;
 
 const STALE: i64 = 3;
@@ -40,6 +40,7 @@ fn press(shell: El, t: &Tone, label: String, open: impl Fn(&mut App, &mut Tx) + 
         .label(label)
         .focusable(true)
         .hover_fill(t.ink.alpha(0.04))
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
         .on_press(move |s: &mut App, tx: &mut Tx| open(s, tx))
         .on_key_preview(move |s: &mut App, ev, tx: &mut Tx| {
             let hit = ev.key == Key::Enter && ev.mods == Mods::default();
@@ -51,11 +52,11 @@ fn press(shell: El, t: &Tone, label: String, open: impl Fn(&mut App, &mut Tx) + 
 }
 
 fn head(t: &Tone, name: &'static str, count: usize) -> El {
-    row().w_full().h(36.0).px(12.0).gap(8.0).items_center().child(words(name, HEADING, t.ink).role("heading")).children((count > 0).then(|| words(count.to_string(), BODY, t.second)))
+    row().w_full().h(40.0).px(12.0).gap(10.0).items_center().child(section_title(name, t.ink).role("heading")).children((count > 0).then(|| words(count.to_string(), DATA, t.second)))
 }
 
 fn panel(k: &Kit, key: &'static str, name: &'static str, count: usize) -> El {
-    card(k).key(key).w_full().role("group").label(name).px(6.0).pt(4.0).pb(8.0).child(head(&tone(k.dark), name, count))
+    card(k).key(key).w_full().role("group").label(name).border(1.0, tone(k.dark).hairline).child(head(&tone(k.dark), name, count))
 }
 
 fn when(days: i64) -> String {
@@ -72,12 +73,12 @@ pub fn due(s: &App, k: &Kit, tight: bool) -> El {
     let mut dated: Vec<(i64, &ItemWatch)> = open_items(s).filter_map(|w| Some((Day::from_iso(w.item.finish_date.as_deref()?)?.since(s.today), w))).collect();
     dated.sort_by_key(|(days, w)| (*days, w.item.priority.unwrap_or(9), w.item.id));
     let count = |test: fn(i64) -> bool| dated.iter().filter(|(d, _)| test(*d)).count();
-    let steps = [("Late", count(|d| d < 0), t.danger), ("Today", count(|d| d == 0), t.ink), ("Next 7 days", count(|d| (1..=7).contains(&d)), t.ink)];
+    let steps = [("Late", count(|d| d < 0), t.danger), ("Today", count(|d| d == 0), t.marker), ("Next 7 days", count(|d| (1..=7).contains(&d)), t.ink)];
     let mut heads = row().w_full();
     for (name, count, ink) in steps {
         heads = heads.child(col().w(0.0).grow(1.0).min_w(0.0).child(words(count.to_string(), FIGURE_SMALL, if count == 0 { t.second } else { ink })).child(words(name, BODY_SMALL, t.second).truncate()));
     }
-    let mut out = card(k).key("home-due").w(0.0).grow(1.0).h_full().px(pad(tight)).py(pad(tight)).gap(10.0).role("group").label("Due dates").child(words("Due dates", HEADING, t.ink).role("heading")).child(heads);
+    let mut out = card(k).key("home-due").w(0.0).grow(1.0).h_full().px(pad(tight)).py(pad(tight)).gap(10.0).role("group").label("Due dates").child(section_title("Due dates", t.ink).role("heading")).child(heads);
     let due: Vec<_> = dated.into_iter().filter(|(d, _)| *d <= 7).collect();
     if due.is_empty() {
         return out.child(words("No open item is due in the next 7 days.", BODY, t.second).wrap());
@@ -88,12 +89,12 @@ pub fn due(s: &App, k: &Kit, tight: bool) -> El {
         list = list.child(
             press(row().key(format!("due-{}-{id}", w.item.org)), &t, format!("{id} {} {text}", w.item.title), move |s: &mut App, tx: &mut Tx| s.open_home_item(&item, tx))
                 .px(0.0)
-                .h(27.0)
+                .h(36.0)
                 .gap(10.0)
                 .items_center()
                 .child(words(id.to_string(), DATA, t.second))
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(w.item.title.clone(), BODY, t.ink).truncate()))
-                .child(words(text, BODY, if days < 0 { t.danger } else if days == 0 { t.active } else { t.second })),
+                .child(words(text, BODY, if days < 0 { t.danger } else if days == 0 { t.marker } else { t.second })),
         );
     }
     out = out.child(list);
@@ -102,7 +103,7 @@ pub fn due(s: &App, k: &Kit, tight: bool) -> El {
 
 pub fn columns(k: &Kit, mine: bool) -> El {
     let t = tone(k.dark);
-    let name = |text: &'static str, width: f32| row().w(width).child(words(text, BODY_SMALL, t.second));
+    let name = |text: &'static str, width: f32| row().w(width).child(label(text, t.second));
     row().gap(12.0).items_center().child(name(if mine { "Approved" } else { "Author" }, WHO_W)).child(name("Builds", FACT_W)).child(name("Threads", FACT_W))
 }
 
@@ -197,7 +198,12 @@ fn held_cell(s: &App, k: &Kit, held: Held) -> El {
 pub fn waiting(s: &App, k: &Kit) -> Option<El> {
     let t = tone(k.dark);
     let mut held: Vec<&PrWatch> = s.dash.view.waiting.iter().filter_map(|key| watch_of(s, key)).collect();
-    held.sort_by_key(|w| millis(&w.pr.created));
+    held.sort_by(|a, b| {
+        millis(b.pr.last_updated())
+            .cmp(&millis(a.pr.last_updated()))
+            .then_with(|| a.pr.id.cmp(&b.pr.id))
+            .then_with(|| a.pr.org.cmp(&b.pr.org))
+    });
     let mut out = panel(k, "home-waiting", "Waiting for others", held.len());
     for watch in held.iter().take(6) {
         let held = held_by(watch);
@@ -205,17 +211,26 @@ pub fn waiting(s: &App, k: &Kit) -> Option<El> {
             Held::Person { text, .. } => text.clone(),
             Held::Status(text) => (*text).to_owned(),
         };
-        let (name, since) = (format!("{} {}", watch.pr.repo, watch.pr.id), age(s.now(), Some(&watch.pr.created)));
+        let (name, since) = (format!("{} {}", watch.pr.repo, watch.pr.id), age(s.now(), Some(watch.pr.last_updated())));
         let key = watch.pr.key();
+        // The half-width waiting panel cannot fit repo/id, title, holder and age on one line:
+        // give the title its own full-width line, with the holder and age above it.
         out = out.child(
-            press(row().key(format!("waiting-{}-{}", watch.pr.org, watch.pr.id)), &t, format!("{name} {} {who} {since}", watch.pr.title), move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, None, PrPage::Overview, tx))
-                .h(LINE_H)
-                .gap(12.0)
-                .items_center()
-                .child(self::name(&name, 132.0, t.second))
-                .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(watch.pr.title.clone(), BODY, t.ink).truncate()))
-                .child(row().w(150.0).min_w(0.0).child(held_cell(s, k, held)))
-                .child(row().w(AGE_W).justify_end().child(words(since, DATA, t.second))),
+            press(col().key(format!("waiting-{}-{}", watch.pr.org, watch.pr.id)), &t, format!("{name} {} {who} {since}", watch.pr.title), move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, None, PrPage::Overview, tx))
+                .h(56.0)
+                .justify_center()
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(words(name, DATA, t.second).truncate())
+                        .child(row().grow(1.0))
+                        .child(row().w(200.0).min_w(0.0).child(held_cell(s, k, held)))
+                        .child(row().w(AGE_W).justify_end().child(words(since, DATA, t.second))),
+                )
+                .child(row().w_full().child(words(watch.pr.title.clone(), BODY, t.ink).truncate())),
         );
     }
     (!held.is_empty()).then_some(out)
@@ -240,9 +255,9 @@ pub fn talk(s: &App, k: &Kit) -> Option<El> {
         let (key, id) = (watch.pr.key(), thread.id);
         out = out.child(
             press(col().key(format!("talk-{}-{}-{id}", watch.pr.org, watch.pr.id)), &t, format!("{who} {name} {since} {body}"), move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, Some(id), PrPage::Overview, tx))
-                .h(48.0)
+                .h(56.0)
                 .justify_center()
-                .gap(2.0)
+                .gap(4.0)
                 .child(
                     row()
                         .w_full()

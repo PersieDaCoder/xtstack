@@ -1,16 +1,18 @@
+use std::collections::BTreeSet;
+
 use xtstack_core::model::{PrStatus, PullRequest, Vote};
 use rune::{El, ScrollSpec, TextStyle, Tx, col, icon, row};
-use rune_kit::{Combobox, ComboboxOption, Kit, TextInput};
+use rune_kit::{Combobox, ComboboxOption, Kit, Menu, MenuItem, TextInput};
 
 use crate::app::{App, PR_SEARCH_KEY, TABS, Tab, short_time, vote_label};
-use crate::glance::CARD;
-use crate::parts::{Look, avatar_at, chevron, dot, field, hint_for, pill, rule, words};
-use crate::theme::{BODY, BODY_LONG, BODY_SMALL, DATA, HEADING, SCREEN_TITLE, over, tone};
+use crate::parts::{PrPhase, avatar_at, chevron, dot, field, hint_for, icon_pill, page_tab, pr_badge, rule, screen_title, words};
+use crate::theme::{BODY, BODY_LONG, BODY_SMALL, DATA, over, tone};
 use crate::work::{empty, no_account, trouble_line};
 
-const ROW_H: f32 = 72.0;
+const ROW_H: f32 = 80.0;
 const ALL_REPOS: &str = "\u{0}all-repositories";
 const ALL_CREATORS: &str = "\u{0}all-creators";
+const ALL_CONTRIBUTORS: &str = "\u{0}all-contributors";
 
 fn vote_mark_with(k: &Kit, vote: Option<Vote>, text_ink: Option<rune::Color>) -> El {
     let t = tone(k.dark);
@@ -71,34 +73,17 @@ fn tab_key(tab: Tab) -> &'static str {
 }
 
 fn tabs(s: &App, k: &Kit) -> El {
-    let t = tone(k.dark);
-    let mut out = row().key("inbox-tabs").role("tablist").gap(4.0).items_center();
+    let mut out = row().key("inbox-tabs").role("tablist").h(30.0).gap(20.0).items_end();
     for tab in TABS {
         let on = s.tab == tab;
         let name = tab_name(tab);
-        let count = s.tab_count(tab).to_string();
-        let mut cell = row()
-            .key(tab_key(tab))
-            .h(40.0)
-            .px(12.0)
-            .gap(6.0)
-            .items_center()
-            .radius(2.0)
-            .hover_fill(t.ink.alpha(0.05))
-            .role("tab")
-            .label(format!("{name} {count}"))
-            .a11y_selected(on)
-            .focusable(true)
-            .on_press(move |s: &mut App, tx: &mut Tx| {
+        let count = s.tab_count(tab);
+        out = out.child(
+            page_tab(k, tab_key(tab), name, Some(count), on).on_press(move |s: &mut App, tx: &mut Tx| {
                 s.set_tab(tab);
                 s.focus_screen(tx);
-            })
-            .child(words(name, TextStyle { weight: if on { 500.0 } else { 400.0 }, ..BODY_LONG }, if on { t.ink } else { t.second }))
-            .child(words(count, DATA, if on { t.ink } else { t.second }));
-        if on {
-            cell = cell.border_sides([0.0, 0.0, 2.0, 0.0], t.active);
-        }
-        out = out.child(cell);
+            }),
+        );
     }
     out
 }
@@ -124,31 +109,71 @@ fn flag_label(pr: &PullRequest, unsent: usize, news: Option<&'static str>, check
             if pr.auto_complete {
                 items.push("Auto-complete".into());
             }
+            if !pr.draft && !pr.auto_complete {
+                items.push("Active".into());
+            }
             if pr.required {
                 items.push("Required".into());
             }
             if pr.conflicts {
-                items.push("Conflicts".into());
+                items.push("Merge conflicts".into());
             }
         }
     }
     items.join(", ")
 }
 
-fn threads_indicator(k: &Kit, open: u32, tinted: bool) -> El {
+fn conflict_indicator(k: &Kit, compact: bool) -> El {
+    let t = tone(k.dark);
+    let help = "This pull request has merge conflicts and cannot merge until they are resolved";
+    if compact {
+        return row().key("conflicts").items_center().help(help).child(icon(&crate::icons::WARNING, 14.0).color(t.danger));
+    }
+    row()
+        .key("conflicts")
+        .gap(4.0)
+        .items_center()
+        .help(help)
+        .child(icon(&crate::icons::WARNING, 13.0).color(t.danger))
+        .child(words("Merge conflicts", DATA, t.danger))
+}
+
+fn compact_vote(k: &Kit, vote: Option<Vote>) -> El {
+    let t = tone(k.dark);
+    let (mark, name) = match vote {
+        Some(Vote::Approved | Vote::ApprovedWithSuggestions) => (t.active_dot, vote_label(vote.unwrap())),
+        Some(Vote::Rejected) => (t.danger, vote_label(Vote::Rejected)),
+        Some(Vote::Waiting) => (t.ink, vote_label(Vote::Waiting)),
+        _ => (t.second, "Not a reviewer"),
+    };
+    row().key("vote").items_center().help(format!("Your vote: {name}")).child(dot(mark))
+}
+
+fn threads_indicator(k: &Kit, open: u32, tinted: bool, compact: bool) -> El {
     let t = tone(k.dark);
     let (glyph, text, ink, help) = if open > 0 {
         let many = format!("{open} unresolved");
         let help = format!("{open} unresolved comment {}", if open == 1 { "thread" } else { "threads" });
         (&crate::icons::COMMENT, many, t.ink, help)
     } else {
-        (&crate::icons::STATUS_RESOLVED, "Resolved".to_owned(), t.active, "All comment threads are resolved".to_owned())
+        (&crate::icons::STATUS_RESOLVED, "Resolved".to_owned(), t.second, "All comment threads are resolved".to_owned())
     };
     let text_ink = if tinted { t.ink } else { ink };
-    row().key("threads").gap(4.0).items_center().help(help).child(icon(glyph, 13.0).color(ink)).child(words(text, DATA, text_ink))
+    let row = row().key("threads").gap(4.0).items_center().help(help.clone()).child(icon(glyph, 13.0).color(ink));
+    if compact {
+        // At 125% in the smallest window the right side has room for the comment mark (and the
+        // open count) but not its sentence; the row label still announces the same state.
+        if open > 0 {
+            row.child(words(open.to_string(), DATA, text_ink))
+        } else {
+            row
+        }
+    } else {
+        row.child(words(text, DATA, text_ink))
+    }
 }
 
-fn row_el(s: &App, k: &Kit, index: usize, last: bool) -> El {
+fn row_el(s: &App, k: &Kit, index: usize, last: bool, compact: bool) -> El {
     let t = tone(k.dark);
     let pr = &s.prs[index];
     let key = s.pr_key(index);
@@ -159,10 +184,42 @@ fn row_el(s: &App, k: &Kit, index: usize, last: bool) -> El {
     let checks = if active { s.check_state(pr) } else { None };
     let labels = flag_label(pr, unsent, news, checks);
     let when = updated_label(s, pr);
-    let branch = if pr.target_branch.is_empty() {
-        format!("{} · {} / {} !{}", pr.author, pr.org, pr.repo, pr.id)
+    let contributor = (pr.contributors_loaded && !pr.main_contributor.trim().is_empty())
+        .then(|| (pr.main_contributor.trim().to_owned(), pr.main_contributor_commits));
+    let place = if pr.target_branch.is_empty() {
+        format!("{} / {} !{}", pr.org, pr.repo, pr.id)
     } else {
-        format!("{} · {} / {} !{} into {}", pr.author, pr.org, pr.repo, pr.id, pr.target_branch)
+        format!("{} / {} !{} into {}", pr.org, pr.repo, pr.id, pr.target_branch)
+    };
+    let branch = match &contributor {
+        Some((name, _)) => format!("{} \u{00B7} main contributor: {name} \u{00B7} {place}", pr.author),
+        None => format!("{} \u{00B7} {place}", pr.author),
+    };
+    let branch_help = match &contributor {
+        Some((name, count)) => {
+            let count = if *count > 0 { format!(" ({} {})", count, if *count == 1 { "commit" } else { "commits" }) } else { String::new() };
+            format!("{} \u{2192} {} \u{00B7} Main contributor: {name}{count}", pr.source_branch, pr.target_branch)
+        }
+        None => format!("{} \u{2192} {}", pr.source_branch, pr.target_branch),
+    };
+    // The repo, PR number and target branch are the row's small label at the top;
+    // the title is the subject and the author / main contributor sit below it.
+    let place_label = words(place.clone(), DATA, t.second).key("pr-place").truncate().help(branch_help.clone());
+    // The status badge leads the title line, the way Azure DevOps puts its status pill before
+    // the PR title. It is a fixed left column in every row, so the status is readable at a
+    // glance instead of being hidden in a row tint or tooltip.
+    let status_badge = pr_badge(k, PrPhase::of(pr.status, pr.draft, pr.auto_complete)).key("pr-badge");
+    let subtitle = match &contributor {
+        Some((name, _)) => row()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .items_center()
+            .help(branch_help)
+            .child(words(format!("{} \u{00B7}", pr.author), BODY_SMALL, t.second).max_w(150.0).truncate())
+            .child(row().key("contributor-avatar").size(18.0, 18.0).child(avatar_at(s, k, name, 18.0)))
+            .child(words(format!("main contributor: {name}"), BODY_SMALL, t.second).key("contributor").max_w(220.0).truncate()),
+        None => words(pr.author.clone(), BODY_SMALL, t.second).truncate().help(branch_help),
     };
     let vote_shown = s.tab == Tab::Active && active && !s.holds_mine(pr) && !matches!(pr.my_vote, None | Some(Vote::NoVote));
     let vote_text = if vote_shown { pr.my_vote.map(vote_label).unwrap_or_default() } else { "" };
@@ -184,53 +241,58 @@ fn row_el(s: &App, k: &Kit, index: usize, last: bool) -> El {
     );
     let open = key.clone();
     let pick = key.clone();
-    let status = match pr.status {
-        PrStatus::Completed => Some(("Completed", t.second)),
-        PrStatus::Abandoned => Some(("Abandoned", t.second)),
-        PrStatus::Active if pr.draft => Some(("Draft", t.marker)),
-        PrStatus::Active if pr.auto_complete => Some(("Auto-complete", t.active)),
-        PrStatus::Active => None,
+    let phase = PrPhase::of(pr.status, pr.draft, pr.auto_complete);
+    let status = match phase {
+        PrPhase::Completed | PrPhase::Abandoned => Some((phase.label(), t.second)),
+        PrPhase::Draft => Some((phase.label(), t.marker)),
+        PrPhase::AutoComplete => Some((phase.label(), t.active)),
+        PrPhase::Active => None,
     };
     let mut meta = row().min_w(0.0).gap(12.0).items_center();
     if vote_shown {
-        meta = meta.child(vote_mark_with(k, pr.my_vote, status.is_some().then_some(t.ink)).key("vote"));
+        meta = meta.child(if compact { compact_vote(k, pr.my_vote) } else { vote_mark_with(k, pr.my_vote, status.is_some().then_some(t.ink)).key("vote") });
     }
-    if pr.threads_loaded {
-        meta = meta.child(threads_indicator(k, pr.open_threads, status.is_some()));
+    if active && pr.conflicts {
+        meta = meta.child(conflict_indicator(k, compact));
     }
-    meta = meta.child(words(when, DATA, t.second).key("updated").help(format!("Last updated {}", short_time(pr.last_updated()))));
+    // Fixed right-hand cells keep the comment-state and Updated columns aligned row to row.
+    meta = meta.child(row().w(if compact { 72.0 } else { 124.0 }).items_center().children(pr.threads_loaded.then(|| threads_indicator(k, pr.open_threads, status.is_some(), compact))));
+    let when = if compact { when.strip_prefix("Updated ").unwrap_or(&when).to_owned() } else { when };
+    meta = meta.child(row().w(if compact { 104.0 } else { 156.0 }).items_center().child(words(when, DATA, t.second).key("updated").help(format!("Last updated {}", short_time(pr.last_updated())))));
     let mut out = row()
         .key(key)
         .w_full()
         .h(ROW_H)
         .px(16.0)
-        .gap(12.0)
+        .gap(14.0)
         .items_center()
         .role("option")
         .label(spoken)
         .a11y_selected(selected)
-        .hover_fill(t.ink.alpha(0.04))
+        .hover_fill(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }))
         .on_press(move |s: &mut App, tx: &mut Tx| {
             s.pr_table.select(&pick);
             s.open_pr_key(&open);
             s.focus_screen(tx);
         })
-        .child(avatar_at(s, k, &pr.author, 34.0))
+        .child(avatar_at(s, k, &pr.author, 36.0))
         .child(
             col()
                 .w(0.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(4.0)
+                .gap(6.0)
+                .child(place_label)
                 .child(
                     row()
                         .w_full()
                         .min_w(0.0)
                         .gap(8.0)
                         .items_center()
-                        .child(words(pr.title.clone(), TextStyle { weight: 500.0, ..BODY_LONG }, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate()),
+                        .child(status_badge)
+                        .child(words(pr.title.clone(), TextStyle { weight: 500.0, ..BODY_LONG }, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate().help(pr.title.clone())),
                 )
-                .child(words(branch, BODY_SMALL, t.second).truncate().help(format!("{} \u{2192} {}", pr.source_branch, pr.target_branch))),
+                .child(subtitle),
         )
         .child(meta);
     let ground = if selected { t.chosen } else { t.panel };
@@ -239,19 +301,17 @@ fn row_el(s: &App, k: &Kit, index: usize, last: bool) -> El {
     } else if selected {
         out = out.fill(ground);
     }
-    if !last {
+    if selected {
+        // The current row carries the same 2px marker rule as the active rail cell and tab.
+        out = out.border_sides([0.0, 0.0, 0.0, 2.0], t.marker);
+    } else if !last {
         out = out.border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
     }
     out
 }
 
-fn list(s: &App, k: &Kit) -> El {
+fn list(s: &App, k: &Kit, compact: bool) -> El {
     let t = tone(k.dark);
-    let group = match s.tab {
-        Tab::Mine => "Created by me",
-        Tab::Active => "Active pull requests",
-        Tab::Completed => "Completed pull requests",
-    };
     let mut rows = col()
         .key("table")
         .w_full()
@@ -262,9 +322,9 @@ fn list(s: &App, k: &Kit) -> El {
         .label("Pull requests")
         .focusable(true)
         .on_key_preview(|s: &mut App, ev, tx| s.pr_list_key(ev, tx));
-    let shown = s.pr_visible.len();
+    let last = s.pr_visible.len();
     for (at, &index) in s.pr_visible.iter().enumerate() {
-        rows = rows.child(row_el(s, k, index, at + 1 == shown));
+        rows = rows.child(row_el(s, k, index, at + 1 == last, compact));
     }
     col()
         .key("pr-board")
@@ -273,52 +333,53 @@ fn list(s: &App, k: &Kit) -> El {
         .min_h(0.0)
         .fill(t.panel)
         .border(1.0, t.hairline)
-        .radius(CARD)
-        .child(
-            row()
-                .key("pr-group")
-                .w_full()
-                .h(38.0)
-                .px(16.0)
-                .gap(8.0)
-                .items_center()
-                .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-                .child(words(group, HEADING, t.ink))
-                .child(words(shown.to_string(), BODY, t.second)),
-        )
         .child(rows)
 }
 
-fn filters(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+fn multi_caption(selected: &BTreeSet<String>, compact: bool, empty_compact: &str, empty_wide: &str, noun: &str) -> String {
+    match selected.len() {
+        0 => if compact { empty_compact.to_owned() } else { empty_wide.to_owned() },
+        1 => selected.iter().next().cloned().unwrap_or_default(),
+        count => if compact { format!("{empty_compact}: {count}") } else { format!("{count} {noun}") },
+    }
+}
+
+fn multi_selected(selected: &BTreeSet<String>, all: &str) -> Vec<String> {
+    if selected.is_empty() { vec![all.to_owned()] } else { selected.iter().cloned().collect() }
+}
+
+fn filters(s: &App, k: &Kit, layer: &mut Vec<El>, compact: bool) -> El {
     let t = tone(k.dark);
     let repos = s.pr_repo_choices();
     let mut repo_options = vec![ComboboxOption::new(ALL_REPOS, "All repositories").detail(format!("{} repositories", repos.len()))];
     repo_options.extend(repos.into_iter().map(|repo| ComboboxOption::new(repo.clone(), repo)));
-    let repo_caption = s.pr_repo.clone().unwrap_or_else(|| "All repositories".into());
+    let repo_caption = multi_caption(&s.pr_repos, compact, "Repo", "All repositories", "repositories");
     let repo_open = s.pr_repo_pick.is_open();
+    let repo_selected = multi_selected(&s.pr_repos, ALL_REPOS);
     let repo_trigger = row()
         .key("pr-repo")
         .h(28.0)
-        .max_w(280.0)
-        .px(8.0)
-        .gap(6.0)
+        .max_w(if compact { 120.0 } else { 240.0 })
+        .min_w(0.0)
+        .px(2.0)
+        .gap(4.0)
         .items_center()
-        .radius(2.0)
-        .border(1.0, if repo_open || s.pr_repo.is_some() { t.ink } else { t.outline })
-        .hover_fill(t.ink.alpha(0.06))
+        .border_sides([0.0, 0.0, 1.0, 0.0], if repo_open || !s.pr_repos.is_empty() { t.ink } else { t.hairline })
+        .hover_fill(t.ink.alpha(0.04))
         .role("button")
         .label(format!("Filter by repository: {repo_caption}"))
-        .help("Search and filter by repository")
+        .help("Select one or more repositories")
         .focusable(true)
         .expanded(repo_open)
-        .child(words(repo_caption, BODY, t.ink).truncate())
+        .child(words(repo_caption, BODY, if repo_open || !s.pr_repos.is_empty() { t.ink } else { t.second }).truncate())
         .child(chevron(t.second));
     let repo = Combobox::new("pr-repo", &s.pr_repo_pick, &repo_options, |s: &mut App| &mut s.pr_repo_pick)
         .label("Repository")
         .search_placeholder("Search repositories")
         .search_label("Search repositories")
         .empty_message("No repository matches")
-        .current(Some(s.pr_repo.as_deref().unwrap_or(ALL_REPOS)))
+        .multiple(true)
+        .selected(&repo_selected)
         .trigger(repo_trigger)
         .menu_width(340.0)
         .max_height(300.0)
@@ -327,39 +388,44 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             option.id == ALL_REPOS || words.is_empty() || words.iter().all(|word| option.label.to_lowercase().contains(word))
         })
         .on_choose(|s: &mut App, id, _: &mut Tx| {
-            s.pr_repo_pick.close();
-            s.set_pr_repo((id != ALL_REPOS).then(|| id.to_owned()));
+            if id == ALL_REPOS {
+                s.clear_pr_repos();
+            } else {
+                s.toggle_pr_repo(id);
+            }
         })
         .build(k, layer);
     let creator = (s.tab != Tab::Mine).then(|| {
         let creators = s.pr_creator_choices();
         let mut creator_options = vec![ComboboxOption::new(ALL_CREATORS, "All creators").detail(format!("{} creators", creators.len()))];
         creator_options.extend(creators.into_iter().map(|creator| ComboboxOption::new(creator.clone(), creator)));
-        let creator_caption = s.pr_creator.clone().unwrap_or_else(|| "All creators".into());
+        let creator_caption = multi_caption(&s.pr_creators, compact, "Creator", "All creators", "creators");
         let creator_open = s.pr_creator_pick.is_open();
+        let creator_selected = multi_selected(&s.pr_creators, ALL_CREATORS);
         let creator_trigger = row()
             .key("pr-creator")
             .h(28.0)
-            .max_w(280.0)
-            .px(8.0)
-            .gap(6.0)
+            .max_w(if compact { 120.0 } else { 240.0 })
+            .min_w(0.0)
+            .px(2.0)
+            .gap(4.0)
             .items_center()
-            .radius(2.0)
-            .border(1.0, if creator_open || s.pr_creator.is_some() { t.ink } else { t.outline })
-            .hover_fill(t.ink.alpha(0.06))
+            .border_sides([0.0, 0.0, 1.0, 0.0], if creator_open || !s.pr_creators.is_empty() { t.ink } else { t.hairline })
+            .hover_fill(t.ink.alpha(0.04))
             .role("button")
             .label(format!("Filter by creator: {creator_caption}"))
-            .help("Search and filter by pull request creator")
+            .help("Select one or more pull request creators")
             .focusable(true)
             .expanded(creator_open)
-            .child(words(creator_caption, BODY, t.ink).truncate())
+            .child(words(creator_caption, BODY, if creator_open || !s.pr_creators.is_empty() { t.ink } else { t.second }).truncate())
             .child(chevron(t.second));
         Combobox::new("pr-creator", &s.pr_creator_pick, &creator_options, |s: &mut App| &mut s.pr_creator_pick)
             .label("Creator")
             .search_placeholder("Search creators")
             .search_label("Search creators")
             .empty_message("No creator matches")
-            .current(Some(s.pr_creator.as_deref().unwrap_or(ALL_CREATORS)))
+            .multiple(true)
+            .selected(&creator_selected)
             .trigger(creator_trigger)
             .menu_width(340.0)
             .max_height(300.0)
@@ -368,18 +434,117 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 option.id == ALL_CREATORS || words.is_empty() || words.iter().all(|word| option.label.to_lowercase().contains(word))
             })
             .on_choose(|s: &mut App, id, _: &mut Tx| {
-                s.pr_creator_pick.close();
-                s.set_pr_creator((id != ALL_CREATORS).then(|| id.to_owned()));
+                if id == ALL_CREATORS {
+                    s.clear_pr_creators();
+                } else {
+                    s.toggle_pr_creator(id);
+                }
             })
             .build(k, layer)
     });
-    let mut out = row().key("pr-filters").gap(8.0).items_center().child(repo).children(creator);
+    let contributors = s.pr_contributor_choices();
+    let mut contributor_options = vec![ComboboxOption::new(ALL_CONTRIBUTORS, "All contributors").detail(format!("{} contributors", contributors.len()))];
+    contributor_options.extend(contributors.into_iter().map(|contributor| ComboboxOption::new(contributor.clone(), contributor)));
+    let contributor_caption = multi_caption(&s.pr_contributors, compact, "Contributor", "All contributors", "contributors");
+    let contributor_open = s.pr_contributor_pick.is_open();
+    let contributor_selected = multi_selected(&s.pr_contributors, ALL_CONTRIBUTORS);
+    let contributor_trigger = row()
+        .key("pr-contributor")
+        .h(28.0)
+        .max_w(if compact { 140.0 } else { 240.0 })
+        .min_w(0.0)
+        .px(2.0)
+        .gap(4.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], if contributor_open || !s.pr_contributors.is_empty() { t.ink } else { t.hairline })
+        .hover_fill(t.ink.alpha(0.04))
+        .role("button")
+        .label(format!("Filter by main contributor: {contributor_caption}"))
+        .help("Select one or more main contributors")
+        .focusable(true)
+        .expanded(contributor_open)
+        .child(words(contributor_caption, BODY, if contributor_open || !s.pr_contributors.is_empty() { t.ink } else { t.second }).truncate())
+        .child(chevron(t.second));
+    let contributor = Combobox::new("pr-contributor", &s.pr_contributor_pick, &contributor_options, |s: &mut App| &mut s.pr_contributor_pick)
+        .label("Main contributor")
+        .search_placeholder("Search contributors")
+        .search_label("Search contributors")
+        .empty_message("No contributor matches")
+        .multiple(true)
+        .selected(&contributor_selected)
+        .trigger(contributor_trigger)
+        .menu_width(320.0)
+        .max_height(300.0)
+        .filter(|option, query| {
+            let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+            option.id == ALL_CONTRIBUTORS || words.is_empty() || words.iter().all(|word| option.label.to_lowercase().contains(word))
+        })
+        .on_choose(|s: &mut App, id, _: &mut Tx| {
+            if id == ALL_CONTRIBUTORS {
+                s.clear_pr_contributors();
+            } else {
+                s.toggle_pr_contributor(id);
+            }
+        })
+        .build(k, layer);
+    let selected_statuses = s.pr_statuses.len();
+    let status_caption = if selected_statuses == 0 {
+        if compact { "Status".to_owned() } else { "All statuses".to_owned() }
+    } else if selected_statuses == 1 {
+        s.pr_statuses.iter().next().cloned().unwrap_or_default()
+    } else {
+        format!("Status: {selected_statuses}")
+    };
+    let status_open = s.open_menu == Some("pr-status");
+    let status_trigger = row()
+        .key("pr-status")
+        .h(28.0)
+        .max_w(if compact { 120.0 } else { 220.0 })
+        .min_w(0.0)
+        .px(2.0)
+        .gap(4.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], if status_open || selected_statuses > 0 { t.ink } else { t.hairline })
+        .hover_fill(t.ink.alpha(0.04))
+        .role("button")
+        .label(format!("Filter by pull request status: {status_caption}"))
+        .help("Filter by pull request status")
+        .focusable(true)
+        .expanded(status_open)
+        .on_press(|s: &mut App| s.open_menu = if s.open_menu == Some("pr-status") { None } else { Some("pr-status") })
+        .child(words(status_caption, BODY, if status_open || selected_statuses > 0 { t.ink } else { t.second }).truncate())
+        .child(chevron(t.second));
+    let mut menu = Menu::new("pr-status-menu").trigger(status_trigger).open(status_open).on_close(|s: &mut App| s.open_menu = None);
+    if status_open {
+        menu = menu.item(
+            MenuItem::new("All statuses")
+                .key("pr-status-all")
+                .checked(selected_statuses == 0)
+                .on_select_tx(|s: &mut App, _: &mut Tx| {
+                    s.pr_statuses.clear();
+                    s.open_menu = None;
+                    s.refilter_prs();
+                }),
+        );
+        for &status in s.pr_status_choices() {
+            let count = s.pr_status_count(status);
+            let checked = s.pr_statuses.contains(status);
+            let slug = status.to_lowercase().replace(' ', "-");
+            menu = menu.item(
+                MenuItem::new(format!("{status} ({count})"))
+                    .key(format!("pr-status-{slug}"))
+                    .checked(checked)
+                    .close_on_select(false)
+                    .on_select_tx(move |s: &mut App, _: &mut Tx| s.toggle_pr_status(status)),
+            );
+        }
+    }
+    let status = menu.build(k, layer);
+    let mut out = row().key("pr-filters").gap(if compact { 6.0 } else { 8.0 }).items_center().child(repo).children(creator).child(contributor).child(status);
     if s.pr_filtered() {
         out = out.child(
-            pill(k, "Clear filters", Look::Outline)
-                .help("Show every pull request again")
+            icon_pill(k, &crate::icons::CLOSE, "Clear filters", "Show every pull request again")
                 .on_press(|s: &mut App| s.clear_pr_filters())
-                .build(k)
                 .key("pr-clear-filters"),
         );
     }
@@ -389,30 +554,28 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let span = window - s.rail_w();
-    let picked = s.pr_table.selected().next().map(str::to_owned);
-    let open = pill(k, "Open review", Look::Outline)
-        .disabled(picked.is_none())
-        .on_press(move |s: &mut App, tx: &mut Tx| {
-            if let Some(key) = &picked {
-                s.open_pr_key(key);
-                s.focus_screen(tx);
-            }
-        })
-        .build(k)
-        .key("open-review");
-    let create = s.can_write().then(|| pill(k, "New pull request", Look::Primary).on_press(|s: &mut App, tx: &mut Tx| s.start_pull(tx)).build(k).key("new-pull"));
+    let meta = if s.needs_account() {
+        "Connect an account to read pull requests".to_owned()
+    } else if s.loading {
+        "Reading pull requests".to_owned()
+    } else {
+        format!("{} shown of {} in this scope", s.pr_visible.len(), s.prs_in_scope())
+    };
     let head = row()
         .key("inbox-head")
         .w_full()
         .px(16.0)
-        .pt(12.0)
-        .pb(4.0)
+        .pt(10.0)
+        .pb(6.0)
         .gap(12.0)
-        .items_center()
-        .child(words("Pull requests", SCREEN_TITLE, t.ink).role("heading"))
-        .child(row().grow(1.0).min_w(0.0))
-        .children(create)
-        .child(open);
+        .items_end()
+        .child(
+            col()
+                .min_w(0.0)
+                .gap(1.0)
+                .child(screen_title("Pull requests", t.ink).key("screen-title").role("heading"))
+                .child(words(meta, BODY_SMALL, t.second).key("inbox-meta").truncate()),
+        );
     let hint = match s.tab {
         Tab::Mine => "Pull requests one of your accounts opened.",
         Tab::Active => "All active pull requests in this scope.",
@@ -430,17 +593,28 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .build(k)
         .key(PR_SEARCH_KEY);
     let search = field(k, s.pr_search.focused, input).w(0.0).grow(1.0).min_w(140.0).max_w(380.0).clip_x();
-    let filters = filters(s, k, layer);
+    let filters = filters(s, k, layer, span < 1120.0);
     let bar = if span >= 900.0 {
         row()
             .key("inbox-bar")
             .w_full()
-            .h(44.0)
             .px(16.0)
-            .gap(12.0)
-            .items_center()
+            .gap(10.0)
+            .items_end()
             .child(tabs(s, k))
-            .child(row().key("pr-controls").w(0.0).grow(1.0).min_w(0.0).gap(8.0).items_center().justify_end().child(filters).child(search))
+            .child(
+                row()
+                    .key("pr-controls")
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .pb(6.0)
+                    .gap(10.0)
+                    .items_center()
+                    .justify_end()
+                    .child(filters)
+                    .child(search),
+            )
     } else {
         col()
             .key("inbox-bar")
@@ -449,8 +623,8 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
             .pt(4.0)
             .pb(2.0)
             .gap(4.0)
-            .child(row().w_full().h(36.0).gap(12.0).items_center().child(tabs(s, k)).child(row().grow(1.0).min_w(0.0)))
-            .child(row().key("pr-controls").w_full().h(36.0).gap(8.0).items_center().child(filters).child(search))
+            .child(row().w_full().h(30.0).gap(10.0).items_end().child(tabs(s, k)).child(row().grow(1.0).min_w(0.0)))
+            .child(row().key("pr-controls").w_full().h(34.0).pb(6.0).gap(10.0).items_center().child(filters).child(search))
     };
     let searching = !s.pr_search.text.trim().is_empty();
     let filtering = s.pr_filtered();
@@ -470,7 +644,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     } else if s.pr_visible.is_empty() {
         empty(k, "No pull requests here", if s.project.is_some() { "Look in another tab, or in all projects." } else { "Look in another tab." })
     } else {
-        col().key("pr-list").w_full().grow(1.0).min_h(0.0).px(16.0).pb(12.0).child(list(s, k))
+        col().key("pr-list").w_full().grow(1.0).min_h(0.0).px(16.0).pt(10.0).pb(12.0).child(list(s, k, window <= 1020.0))
     };
     let foot = row()
         .w_full()

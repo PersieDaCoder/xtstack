@@ -131,13 +131,13 @@ fn missing_plan_sorts_by_the_number_of_gaps() {
 }
 
 #[test]
-fn the_inbox_is_sorted_by_creation_time_oldest_first() {
+fn the_inbox_is_sorted_by_latest_update_newest_first() {
     let mut page = Page::demo();
     page.rt.update(|s, _| s.go(Screen::Inbox));
     page.settle();
     let state = &page.rt.state;
-    let order: Vec<i64> = state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&state.prs[i].created).unwrap()).collect();
-    assert!(order.windows(2).all(|pair| pair[0] <= pair[1]), "{order:?}");
+    let order: Vec<i64> = state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(state.prs[i].last_updated()).unwrap()).collect();
+    assert!(order.windows(2).all(|pair| pair[0] >= pair[1]), "PRs are not newest-updated first: {order:?}");
     assert!(state.pr_visible.iter().any(|&i| state.prs[i].draft) && state.pr_visible.iter().any(|&i| !state.prs[i].draft));
 }
 
@@ -174,17 +174,17 @@ fn the_inbox_fits_a_narrow_window() {
 }
 
 #[test]
-fn the_inbox_keeps_creation_order_after_refiltering_and_changing_tabs() {
+fn the_inbox_keeps_latest_update_order_after_refiltering_and_changing_tabs() {
     let mut page = Page::demo();
     page.rt.update(|s, _| s.go(Screen::Inbox));
     page.settle();
-    let created: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&page.rt.state.prs[i].created).unwrap()).collect();
+    let updated: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(page.rt.state.prs[i].last_updated()).unwrap()).collect();
     page.rt.update(|s, _| s.refilter_prs());
-    let again: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&page.rt.state.prs[i].created).unwrap()).collect();
-    assert_eq!(created, again);
+    let again: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(page.rt.state.prs[i].last_updated()).unwrap()).collect();
+    assert_eq!(updated, again);
     page.rt.update(|s, _| s.set_tab(Tab::Active));
-    let active: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(&page.rt.state.prs[i].created).unwrap()).collect();
-    assert!(active.windows(2).all(|pair| pair[0] <= pair[1]), "{active:?}");
+    let active: Vec<i64> = page.rt.state.pr_visible.iter().map(|&i| xtstack_core::dates::millis(page.rt.state.prs[i].last_updated()).unwrap()).collect();
+    assert!(active.windows(2).all(|pair| pair[0] >= pair[1]), "Active tab lost the newest-updated order: {active:?}");
 }
 
 #[test]

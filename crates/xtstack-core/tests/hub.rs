@@ -211,10 +211,10 @@ fn filtered_tasks_use_the_assignee_tag_state_type_and_title_clauses() {
         .on(Method::Post, "_apis/wit/wiql", ok(json!({"workItems": [{"id": 7}]})))
         .on(Method::Post, "workitemsbatch", ok(json!({"value": [item(7, None)]})));
     let filter = xtstack_core::live::TaskFilter {
-        assignee: "Huy Ly".into(),
-        tag: "sxp-int-graph-v2".into(),
-        state: "Testing".into(),
-        kind: "Task".into(),
+        assignees: vec!["Huy Ly".into()],
+        tags: vec!["sxp-int-graph-v2".into()],
+        states: vec!["Testing".into()],
+        kinds: vec!["Task".into()],
         text: "Graph".into(),
     };
     let places = [place(), place()];
@@ -239,7 +239,119 @@ fn filtered_tasks_use_the_assignee_tag_state_type_and_title_clauses() {
     ] {
         assert!(sent.contains(clause), "missing {clause}: {sent}");
     }
+    let expected = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = 'Alpha One' AND [System.WorkItemType] CONTAINS 'Task' AND [System.State] CONTAINS 'Testing' AND [System.AssignedTo] CONTAINS 'Huy Ly' AND [System.Tags] CONTAINS 'sxp-int-graph-v2' AND [System.Title] CONTAINS 'Graph' ORDER BY [System.ChangedDate] DESC";
+    assert!(sent.contains(expected), "single-value WIQL changed: {sent}");
     assert_eq!(fake.seen.lock().unwrap().iter().filter(|r| r.method == Method::Post && r.url.contains("wiql")).count(), 1);
     let empty = xtstack_core::live::TaskFilter::default();
     assert!(xtstack_core::live::load_filter_tasks_with(&fake, creds(), &places, &empty).is_err());
+}
+
+fn work_item(id: u32, kind: &str, state: &str, assignee: &str, tags: &str, title: &str) -> xtstack_core::model::WorkItem {
+    xtstack_core::model::WorkItem {
+        org: "contoso".into(),
+        project: "Alpha One".into(),
+        account: "work@example.com".into(),
+        id,
+        rev: 1,
+        kind: kind.into(),
+        title: title.into(),
+        state: state.into(),
+        assigned_to: assignee.into(),
+        iteration: String::new(),
+        area: String::new(),
+        tags: tags.into(),
+        priority: None,
+        created: String::new(),
+        changed: String::new(),
+        description_html: String::new(),
+        acceptance_html: String::new(),
+        remaining_work: None,
+        original_estimate: None,
+        start_date: None,
+        finish_date: None,
+    }
+}
+
+#[test]
+fn multiple_filter_values_are_ored_within_a_category_and_anded_across_categories() {
+    let fake = fake()
+        .on(Method::Post, "_apis/wit/wiql", ok(json!({"workItems": [{"id": 7}]})))
+        .on(Method::Post, "workitemsbatch", ok(json!({"value": [item(7, None)]})));
+    let filter = xtstack_core::live::TaskFilter {
+        assignees: vec!["Huy Ly".into(), "Alex Demo".into()],
+        tags: vec!["sxp-int-graph-v2".into(), "urgent".into()],
+        states: vec!["Testing".into(), "Active".into()],
+        kinds: vec!["Task".into(), "Bug".into()],
+        text: "Graph".into(),
+    };
+    let places = [place()];
+    let set = xtstack_core::live::load_filter_tasks_with(&fake, creds(), &places, &filter).unwrap();
+    assert_eq!(set.rows, [(7, None)]);
+    let sent: String = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == Method::Post && r.url.contains("wiql"))
+        .filter_map(|r| r.body.as_ref())
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    let expected = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = 'Alpha One' AND ([System.WorkItemType] CONTAINS 'Task' OR [System.WorkItemType] CONTAINS 'Bug') AND ([System.State] CONTAINS 'Testing' OR [System.State] CONTAINS 'Active') AND ([System.AssignedTo] CONTAINS 'Huy Ly' OR [System.AssignedTo] CONTAINS 'Alex Demo') AND ([System.Tags] CONTAINS 'sxp-int-graph-v2' OR [System.Tags] CONTAINS 'urgent') AND [System.Title] CONTAINS 'Graph' ORDER BY [System.ChangedDate] DESC";
+    assert!(sent.contains(expected), "missing grouped WIQL: {sent}");
+    assert_eq!(fake.seen.lock().unwrap().iter().filter(|r| r.method == Method::Post && r.url.contains("wiql")).count(), 1);
+}
+
+#[test]
+fn wiql_filter_escapes_quotes_and_splits_tags_on_semicolons() {
+    let fake = fake()
+        .on(Method::Post, "_apis/wit/wiql", ok(json!({"workItems": [{"id": 7}]})))
+        .on(Method::Post, "workitemsbatch", ok(json!({"value": [item(7, None)]})));
+    let filter = xtstack_core::live::TaskFilter {
+        assignees: vec!["O'Brien".into()],
+        tags: vec!["FE; urgent".into()],
+        ..Default::default()
+    };
+    xtstack_core::live::load_filter_tasks_with(&fake, creds(), &[place()], &filter).unwrap();
+    let sent: String = fake
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == Method::Post && r.url.contains("wiql"))
+        .filter_map(|r| r.body.as_ref())
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .collect();
+    assert!(sent.contains("[System.AssignedTo] CONTAINS 'O''Brien'"), "{sent}");
+    assert!(sent.contains("([System.Tags] CONTAINS 'FE' OR [System.Tags] CONTAINS 'urgent')"), "{sent}");
+    assert!(!sent.contains("FE; urgent"), "semicolon tag value was not split: {sent}");
+}
+
+#[test]
+fn local_filter_matches_or_within_categories_and_and_across_them() {
+    let filter = xtstack_core::live::TaskFilter {
+        assignees: vec!["Huy Ly".into(), "Alex Demo".into()],
+        tags: vec!["FE; urgent".into()],
+        states: vec!["Active".into(), "Testing".into()],
+        kinds: vec!["Task".into(), "Bug".into()],
+        text: String::new(),
+    };
+    let item = work_item(1, "Bug", "Active", "Alex Demo", "FE; backend", "Graph");
+    assert!(filter.matches(&item));
+    assert!(filter.matches(&work_item(2, "Task", "Testing", "Huy Ly", "urgent", "Other")));
+    assert!(!filter.matches(&work_item(3, "Bug", "Active", "Sam Sample", "FE", "Graph")));
+    assert!(!filter.matches(&work_item(4, "Bug", "Active", "Alex Demo", "BE", "Graph")));
+    assert!(!filter.matches(&work_item(5, "Bug", "New", "Alex Demo", "FE", "Graph")));
+    assert!(!filter.matches(&work_item(6, "Story", "Active", "Alex Demo", "FE", "Graph")));
+
+    let blank = xtstack_core::live::TaskFilter {
+        assignees: vec!["  ".into()],
+        tags: vec![String::new()],
+        states: vec![],
+        kinds: vec![],
+        text: "   ".into(),
+    };
+    assert!(blank.is_empty());
+    assert!(blank.matches(&work_item(7, "Story", "New", "Sam Sample", "", "Anything")));
+    assert!(!xtstack_core::live::TaskFilter { text: "Graph".into(), ..Default::default() }.is_empty());
+    assert!(!xtstack_core::live::TaskFilter { tags: vec!["urgent".into()], ..Default::default() }.is_empty());
 }

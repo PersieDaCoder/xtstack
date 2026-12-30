@@ -54,7 +54,7 @@ fn inbox_toolbar_and_search_hint_fit_with_large_text() {
         for scale in [100, 110, 125] {
             let page = scene_at_scale(scene, SMALL, scale);
             let root = page.get("kit-root").unwrap().rect;
-            for key in ["inbox-tabs", "pr-search", "open-review"] {
+            for key in ["inbox-tabs", "pr-search", "inbox-head"] {
                 let e = page.get(key).unwrap_or_else(|| panic!("{scene} {scale}%: no {key}"));
                 assert!(inside(root, e.rect), "{scene} {scale}%: {key} {:?} outside window {root:?}", e.rect);
             }
@@ -359,6 +359,21 @@ fn review_header_keeps_title_branches_and_vote_at_100_percent() {
             assert!(branches.rect[2] > 220.0, "{scene} {scale}%: branches squeezed to {:?}", branches.rect);
             let vote = page.get("vote").unwrap();
             assert!(inside(head, vote.rect), "{scene} {scale}%: vote {:?} outside head {head:?}", vote.rect);
+            let badge = page.get("pr-badge").unwrap_or_else(|| panic!("{scene} {scale}%: no status badge"));
+            assert!(inside(head, badge.rect), "{scene} {scale}%: status badge {:?} outside head {head:?}", badge.rect);
+            assert!(page.overflows().is_empty(), "{scene} {scale}%: {:?}", page.overflows());
+        }
+    }
+}
+
+#[test]
+fn pull_request_status_and_auto_complete_controls_fit_the_smallest_window() {
+    for scale in [100, 125] {
+        for scene in ["pr-overview", "pr-draft-overview", "pr-auto-complete", "pr-completed", "pr-abandoned"] {
+            let page = scene_at_scale(scene, SMALL, scale);
+            for key in ["pr-badge", "pr-auto", "pr-auto-state"] {
+                assert!(page.get(key).is_some(), "{scene} {scale}%: missing {key}");
+            }
             assert!(page.overflows().is_empty(), "{scene} {scale}%: {:?}", page.overflows());
         }
     }
@@ -455,7 +470,7 @@ fn expanded_sidebar_keeps_inbox_and_query_toolbars_inside_the_window() {
     for scene in ["inbox", "inbox-active", "inbox-completed", "item", "work", "sprint", "query-results", "query-text", "query-group"] {
         let page = scene_at_scale(scene, SMALL, 125);
         let root = page.get("kit-root").unwrap().rect;
-        for key in ["open-review", "new-pull", "pr-search", "query-mode", "query-columns", "mode-text", "more-actions", "review-changes", "open-item"] {
+        for key in ["pr-search", "query-mode", "query-columns", "mode-text", "more-actions", "review-changes", "open-item"] {
             if let Some(e) = page.get(key) {
                 assert!(inside(root, e.rect), "{scene} with sidebar: {key} {:?} outside {root:?}", e.rect);
             }

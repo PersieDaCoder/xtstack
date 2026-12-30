@@ -52,8 +52,23 @@ pub static HOST_FONT: &[u8] = include_bytes!("../../../assets/fonts/host-grotesk
 pub static MARTIAN_FONT: &[u8] = include_bytes!("../../../assets/fonts/martian-mono-latin-wdth-normal.woff2");
 pub static FONTS: &[&[u8]] = &[HOST_FONT, MARTIAN_FONT, SAIRA_FONT];
 
+const fn saira_w(size: f32, weight: f32, line: f32, tracking: f32) -> TextStyle {
+    TextStyle::new(size, weight).family(Family::Named(DISPLAY)).lh(line).tracking(tracking).variations("'wdth' 125")
+}
+
+/// Initials on a square Brand Navy avatar. Saira at a size that fits 18–40px squares.
+pub fn avatar_text(size: f32) -> TextStyle {
+    saira_w(size, 760.0, size * 0.92, 0.0)
+}
+
+/// The current/attention marker when it sits on a Brand Navy field (the Home survey).
+/// Amber at night; Limb Pale in daylight, where amber is never UI colour.
+pub fn on_navy(dark: bool) -> Color {
+    if dark { AMBER.color() } else { LIMB_PALE.color() }
+}
+
 const fn saira(size: f32, line: f32, tracking: f32) -> TextStyle {
-    TextStyle::new(size, 700.0).family(Family::Named(DISPLAY)).lh(line).tracking(tracking).variations("'wdth' 125")
+    saira_w(size, 700.0, line, tracking)
 }
 
 const fn host(size: f32, weight: f32, line: f32) -> TextStyle {
@@ -65,25 +80,38 @@ const fn martian(size: f32, weight: f32, line: f32, tracking: f32) -> TextStyle 
 }
 
 pub const VIEW_TITLE: TextStyle = saira(20.0, 24.0, -0.2);
-pub const PANEL_TITLE: TextStyle = saira(14.0, 18.0, 0.28);
-pub const ITEM_TITLE: TextStyle = host(18.0, 400.0, 24.0);
-pub const SCREEN_TITLE: TextStyle = host(22.0, 400.0, 28.0);
-pub const BODY: TextStyle = host(13.0, 400.0, 18.0);
-pub const BODY_LONG: TextStyle = host(14.0, 400.0, 20.0);
-pub const BODY_SMALL: TextStyle = host(12.0, 400.0, 16.0);
-pub const LABEL: TextStyle = martian(11.0, 500.0, 14.0, 0.44);
-pub const BUTTON: TextStyle = martian(12.0, 500.0, 14.0, 0.36);
-pub const DATA: TextStyle = martian(11.0, 400.0, 14.0, 0.0).features("'tnum' 1");
-pub const MICRO: TextStyle = martian(10.0, 400.0, 12.0, 0.5);
-pub const CODE: TextStyle = martian(11.0, 400.0, 18.0, 0.0);
+/// Dialog titles and raised panel headings: Saira 125% uppercase.
+pub const PANEL_TITLE: TextStyle = saira_w(14.0, 760.0, 20.0, 0.32);
+/// The PR number in the review header: a large Saira route tag.
+pub const PR_ROUTE: TextStyle = saira_w(30.0, 800.0, 36.0, -0.35);
+pub const PR_ROUTE_NARROW: TextStyle = saira_w(24.0, 800.0, 30.0, -0.25);
+/// The pull request title, mixed case at 125% width.
+pub const PR_TITLE: TextStyle = saira_w(24.0, 760.0, 29.0, -0.2);
+pub const PR_TITLE_NARROW: TextStyle = saira_w(20.0, 760.0, 24.0, -0.15);
+/// Section headings inside the review screen: small Saira caps.
+pub const SECTION_TITLE: TextStyle = saira_w(13.0, 700.0, 18.0, 0.45);
+/// A work-item title or a loading/empty heading: mixed-case Saira.
+pub const ITEM_TITLE: TextStyle = saira_w(22.0, 760.0, 28.0, -0.15);
+/// The title of a screen: mixed-case Saira at 125% width.
+pub const SCREEN_TITLE: TextStyle = saira_w(30.0, 780.0, 36.0, -0.3);
+pub const SCREEN_TITLE_NARROW: TextStyle = saira_w(24.0, 780.0, 30.0, -0.2);
+pub const BODY: TextStyle = host(13.0, 400.0, 20.0);
+pub const BODY_LONG: TextStyle = host(14.0, 400.0, 22.0);
+pub const BODY_SMALL: TextStyle = host(12.0, 400.0, 18.0);
+pub const LABEL: TextStyle = martian(11.0, 500.0, 16.0, 0.44);
+pub const BUTTON: TextStyle = martian(12.0, 500.0, 16.0, 0.36);
+pub const DATA: TextStyle = martian(11.0, 400.0, 16.0, 0.0).features("'tnum' 1");
+pub const MICRO: TextStyle = martian(10.0, 400.0, 14.0, 0.5);
+pub const CODE: TextStyle = martian(11.0, 400.0, 20.0, 0.0);
 
-pub const HEADING: TextStyle = host(15.0, 500.0, 20.0);
-pub const FIGURE_BIG: TextStyle = host(88.0, 300.0, 84.0).tracking(-3.5);
-pub const FIGURE: TextStyle = host(60.0, 300.0, 58.0).tracking(-2.0);
-pub const FIGURE_SMALL: TextStyle = host(26.0, 300.0, 30.0).tracking(-0.5);
+pub const HEADING: TextStyle = host(15.0, 500.0, 22.0);
+/// Survey figures take Saira's heavy display voice. Digits are tabular through the font's own figures.
+pub const FIGURE_BIG: TextStyle = saira_w(88.0, 760.0, 92.0, -2.6);
+pub const FIGURE: TextStyle = saira_w(60.0, 760.0, 64.0, -1.6);
+pub const FIGURE_SMALL: TextStyle = saira_w(28.0, 760.0, 32.0, -0.4);
 
 pub const HAIRLINE: f32 = 1.0;
-pub const ROW_H: f32 = 36.0;
+pub const ROW_H: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissingFont {

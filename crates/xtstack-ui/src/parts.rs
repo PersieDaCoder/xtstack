@@ -1,16 +1,21 @@
 use rune::text::TextCase;
 use rune::{Color, El, IntoTextStr, Key, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, Kit, Menu, MenuItem};
+use xtstack_core::model::PrStatus;
 
 use crate::app::App;
 use crate::icons;
-use crate::theme::{self, AMBER, AMBER_HI, BUTTON, Hex, LABEL, NAVY_INK, tone};
+use crate::theme::{self, BUTTON, DATA, LABEL, NAVY_INK, tone};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Look {
     Primary,
     Outline,
     Danger,
+    /// A secondary text action: Host Grotesk sentence case, no outline, a cell tint on hover.
+    /// Used for Edit / Open / Unlink / Remove / Status / Reply in the review screen so they do
+    /// not compete with the pills that carry a decision.
+    Quiet,
 }
 
 pub fn words(content: impl IntoTextStr, font: TextStyle, color: Color) -> El {
@@ -21,6 +26,44 @@ pub fn label(content: impl IntoTextStr, color: Color) -> El {
     words(content, LABEL, color).text_case(TextCase::Uppercase)
 }
 
+/// Section heads in the review screen take Saira's 125% uppercase voice.
+pub fn section_title(content: impl IntoTextStr, color: Color) -> El {
+    words(content, theme::SECTION_TITLE, color).text_case(TextCase::Uppercase)
+}
+
+/// The screen's own title: Saira 125%, mixed case, one line.
+pub fn screen_title(content: impl IntoTextStr, color: Color) -> El {
+    words(content, theme::SCREEN_TITLE, color)
+}
+
+/// A page-level underline tab. The caller wraps tabs in a `tablist` row and adds `on_press`.
+/// Active ink is a 2px marker rule (amber on night, Brand Navy on daylight), flush with the
+/// header hairline; counts are machine data and never take the marker colour.
+pub fn page_tab(k: &Kit, key: &'static str, name: impl Into<String>, count: Option<usize>, on: bool) -> El {
+    let t = tone(k.dark);
+    let name = name.into();
+    let ink = if on { t.ink } else { t.second };
+    let full = count.map_or_else(|| name.clone(), |n| format!("{name} {n}"));
+    let mut tab = row()
+        .key(key)
+        .h(30.0)
+        .gap(5.0)
+        .items_center()
+        .hover_fill(t.ink.alpha(0.04))
+        .role("tab")
+        .label(full)
+        .a11y_selected(on)
+        .focusable(true)
+        .child(label(name, ink));
+    if let Some(n) = count {
+        tab = tab.child(words(n.to_string(), DATA, t.second));
+    }
+    if on {
+        tab = tab.border_sides([0.0, 0.0, 2.0, 0.0], t.marker);
+    }
+    tab
+}
+
 fn pill_with(k: &Kit, name: &str, look: Look, upper: bool) -> Button {
     let t = tone(k.dark);
     let caption = name.to_owned();
@@ -28,16 +71,23 @@ fn pill_with(k: &Kit, name: &str, look: Look, upper: bool) -> Button {
         Look::Primary => (t.fill, t.on_fill, None),
         Look::Outline => (Color::TRANSPARENT, t.ink, Some((1.0, t.outline))),
         Look::Danger => (Color::TRANSPARENT, t.danger, Some((1.0, t.danger))),
+        Look::Quiet => (Color::TRANSPARENT, t.second, None),
     };
     let base = if look == Look::Primary { ButtonVariant::Contrast } else { ButtonVariant::Outline };
     let (hover, pressed) = match look {
-        Look::Primary => (AMBER.color(), AMBER_HI.color()),
+        // Hover feedback is neutral (never amber): the Snow primary shifts to Limb Pale and
+        // Mist on night; daylight keeps Brand Navy and deepens to Navy Ink while pressed.
+        Look::Primary if k.dark => (theme::LIMB_PALE.color(), theme::MIST.color()),
+        Look::Primary => (t.fill, NAVY_INK.color()),
+        Look::Quiet => (t.ink.alpha(0.06), t.ink.alpha(0.10)),
         _ => (t.ink.alpha(0.08), t.ink.alpha(0.12)),
     };
     let skin = ButtonSkin::for_variant(k, base).fill(fill).sheen(None).shadows(Vec::new()).ring(ring).hover(hover).pressed(pressed).ink(ink).disabled_opacity(0.45);
     Button::new(name).variant(base).control_size(ControlSize::Regular).skin(skin).label_with(move |_, color| {
-        let word = text(caption.clone()).font(BUTTON).color(color);
-        let word = if upper { word.text_case(TextCase::Uppercase) } else { word };
+        let quiet = look == Look::Quiet;
+        let font = if quiet { TextStyle { weight: 500.0, ..theme::BODY } } else { BUTTON };
+        let word = text(caption.clone()).font(font).color(color);
+        let word = if upper && !quiet { word.text_case(TextCase::Uppercase) } else { word };
         if look == Look::Primary { word.group_color(NAVY_INK.color()) } else { word }
     })
 }
@@ -56,36 +106,23 @@ pub fn dot(color: Color) -> El {
 }
 
 fn mark_color(dark: bool, hue: &str) -> Color {
-    let hex = match (dark, hue) {
-        (true, "red") => 0xFF8A80,
-        (false, "red") => 0xB42318,
-        (true, "blue") => 0x79B8FF,
-        (false, "blue") => 0x0B5CAD,
-        (true, "gold") => 0xE3B341,
-        (false, "gold") => 0x7A5A00,
-        (true, "purple") => 0xC297FF,
-        (false, "purple") => 0x6B3FA0,
-        (true, "orange") => 0xFFA657,
-        (false, "orange") => 0x9A4A00,
-        (true, "green") => 0x56D364,
-        (false, "green") => 0x1A7F37,
-        (true, "teal") => 0x56D4DD,
-        (false, "teal") => 0x0F6664,
-        (true, _) => 0xA9B4CC,
-        (false, _) => 0x4A5670,
-    };
-    Hex(hex).color()
+    let t = tone(dark);
+    match hue {
+        "red" => t.danger,
+        "blue" => t.active,
+        _ => t.second,
+    }
 }
 
 fn kind_style(name: &str) -> (&'static rune::Icon, &'static str) {
     match name.trim().to_lowercase().as_str() {
         "bug" | "defect" => (&icons::BUG, "red"),
         "user story" | "story" | "product backlog item" => (&icons::STORY, "blue"),
-        "task" => (&icons::TASK, "gold"),
-        "feature" => (&icons::FEATURE, "purple"),
-        "epic" => (&icons::EPIC, "orange"),
-        "issue" | "impediment" => (&icons::ISSUE, "teal"),
-        "test case" | "test plan" | "test suite" | "shared steps" => (&icons::TEST, "purple"),
+        "task" => (&icons::TASK, "muted"),
+        "feature" => (&icons::FEATURE, "muted"),
+        "epic" => (&icons::EPIC, "muted"),
+        "issue" | "impediment" => (&icons::ISSUE, "red"),
+        "test case" | "test plan" | "test suite" | "shared steps" => (&icons::TEST, "muted"),
         _ => (&icons::TASK, "muted"),
     }
 }
@@ -94,8 +131,8 @@ fn state_style(name: &str) -> (&'static rune::Icon, &'static str) {
     match name.trim().to_lowercase().as_str() {
         "new" | "proposed" | "to do" | "todo" | "open" | "approved" => (&icons::STATUS_NEW, "blue"),
         "active" | "in progress" | "inprogress" | "doing" | "committed" | "in review" | "testing" => (&icons::STATUS_ACTIVE, "blue"),
-        "resolved" | "ready" | "ready for release" => (&icons::STATUS_RESOLVED, "gold"),
-        "closed" | "done" | "completed" | "complete" => (&icons::STATUS_CLOSED, "green"),
+        "resolved" | "ready" | "ready for release" => (&icons::STATUS_RESOLVED, "muted"),
+        "closed" | "done" | "completed" | "complete" => (&icons::STATUS_CLOSED, "muted"),
         "removed" | "cancelled" | "canceled" | "abandoned" => (&icons::STATUS_REMOVED, "red"),
         "blocked" | "failed" => (&icons::STATUS_REMOVED, "red"),
         _ => (&icons::STATUS_NEW, "muted"),
@@ -109,6 +146,7 @@ pub fn status_mark(k: &Kit, name: &str, size: f32) -> El {
 
 pub fn kind_chip(k: &Kit, name: impl IntoTextStr) -> El {
     let name = name.into_text_str();
+    let t = tone(k.dark);
     let (glyph, hue) = kind_style(&name);
     let color = mark_color(k.dark, hue);
     row()
@@ -117,16 +155,17 @@ pub fn kind_chip(k: &Kit, name: impl IntoTextStr) -> El {
         .gap(4.0)
         .items_center()
         .radius(2.0)
-        .border(1.0, color.alpha(0.75))
-        .fill(color.alpha(0.12))
+        .border(1.0, t.outline)
         .child(icon(glyph, 12.0).color(color))
-        .child(label(name, color))
+        .child(label(name, t.second))
 }
 
 pub fn status(k: &Kit, name: &str) -> El {
+    let t = tone(k.dark);
     let (glyph, hue) = state_style(name);
-    let ink = mark_color(k.dark, hue);
-    row().gap(5.0).items_center().child(icon(glyph, 13.0).color(ink)).child(words(name.to_owned(), theme::BODY, ink).truncate())
+    let ink = if hue == "red" { t.danger } else { t.ink };
+    let mark = mark_color(k.dark, hue);
+    row().gap(5.0).items_center().child(icon(glyph, 13.0).color(mark)).child(words(name.to_owned(), theme::BODY, ink).truncate())
 }
 
 fn initials(name: &str) -> String {
@@ -140,24 +179,13 @@ fn initials(name: &str) -> String {
     }
 }
 
-fn avatar_color(name: &str) -> Color {
-    const COLORS: [u32; 8] = [0x1D4ED8, 0x6D28D9, 0x0F766E, 0xB91C1C, 0xB45309, 0x9D174D, 0x115E59, 0x374151];
-    let key = name.trim().to_lowercase();
-    let mut hash: u32 = 2_166_136_261;
-    for byte in key.bytes() {
-        hash ^= u32::from(byte);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    Hex(COLORS[(hash as usize) % COLORS.len()]).color()
-}
-
 pub fn avatar_at(s: &App, k: &Kit, name: &str, size: f32) -> El {
     let name = name.trim();
     if let Some(image) = s.avatar(name) {
         return el()
             .size(size, size)
-            .radius(size * 0.5)
-            .clip_rounded(size * 0.5)
+            .radius(0.0)
+            .clip_rounded(0.0)
             .a11y_hidden()
             .pixels_fit(image.pixels(), rune::SurfaceFit::Fill);
     }
@@ -165,16 +193,16 @@ pub fn avatar_at(s: &App, k: &Kit, name: &str, size: f32) -> El {
 }
 
 pub fn avatar_fallback(k: &Kit, name: &str, size: f32) -> El {
-    let _ = k;
     let letters = initials(name);
     let count = letters.chars().count();
-    let px = if count >= 2 { size * 0.34 } else { size * 0.44 };
-    let font = TextStyle { size: px.max(7.0), weight: 600.0, line_height: size * 0.9, ..theme::BODY };
+    let px = if count >= 2 { size * 0.37 } else { size * 0.46 };
+    let font = theme::avatar_text(px.max(8.0));
     row()
         .size(size, size)
         .center()
-        .radius(size * 0.5)
-        .fill(avatar_color(name))
+        .radius(0.0)
+        .fill(theme::BRAND_NAVY.color())
+        .border(1.0, if k.dark { theme::SNOW.alpha(0.10) } else { theme::NAVY_INK.alpha(0.08) })
         .a11y_hidden()
         .child(words(letters, font, Color::WHITE))
 }
@@ -209,18 +237,81 @@ pub fn icon_pill(k: &Kit, glyph: &'static rune::Icon, name: impl Into<String>, h
         .w(28.0)
         .center()
         .radius(999.0)
-        .border(1.0, t.outline)
         .hover_fill(t.ink.alpha(0.08))
         .role("button")
         .label(name.into())
         .help(help.into())
         .focusable(true)
-        .child(icon(glyph, 15.0).color(t.ink))
+        .child(icon(glyph, 15.0).color(t.second))
 }
 
 pub fn chip(k: &Kit, name: impl IntoTextStr) -> El {
     let t = tone(k.dark);
     row().h(20.0).px(6.0).items_center().radius(2.0).border(1.0, t.outline).child(label(name, t.ink))
+}
+
+/// The lifecycle a pull request is in, from the user's point of view. Draft and Auto-complete
+/// are refinements of Active; Completed and Abandoned are closed. This is the single mapping the
+/// Inbox rows and the review header share, so a PR never says "Active" in one place and
+/// "Auto-complete" in another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrPhase {
+    Active,
+    Draft,
+    AutoComplete,
+    Completed,
+    Abandoned,
+}
+
+impl PrPhase {
+    pub fn of(status: PrStatus, draft: bool, auto_complete: bool) -> Self {
+        match status {
+            PrStatus::Completed => Self::Completed,
+            PrStatus::Abandoned => Self::Abandoned,
+            PrStatus::Active if draft => Self::Draft,
+            PrStatus::Active if auto_complete => Self::AutoComplete,
+            PrStatus::Active => Self::Active,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Draft => "Draft",
+            Self::AutoComplete => "Auto-complete",
+            Self::Completed => "Completed",
+            Self::Abandoned => "Abandoned",
+        }
+    }
+}
+
+/// A visible pull-request status pill, the way Azure DevOps shows it: semantic icon, mono label
+/// and a quiet tinted outline. The status is the thing itself here (not decoration), so it wears
+/// the lifecycle hue — blue for Active/Auto-complete, muted for Completed, Error for Abandoned.
+/// Text stays in ink except Abandoned, so it keeps AA contrast on both themes; amber is never
+/// used, because status is not *you/now*.
+pub fn pr_badge(k: &Kit, phase: PrPhase) -> El {
+    let t = tone(k.dark);
+    let (glyph, tint) = match phase {
+        PrPhase::Active => (&icons::STATUS_ACTIVE, t.active),
+        PrPhase::Draft => (&icons::DRAFT, t.ink),
+        PrPhase::AutoComplete => (&icons::AUTO, t.active),
+        PrPhase::Completed => (&icons::STATUS_CLOSED, t.second),
+        PrPhase::Abandoned => (&icons::STATUS_REMOVED, t.danger),
+    };
+    let mark = if phase == PrPhase::Draft { t.second } else { tint };
+    let ink = if phase == PrPhase::Abandoned { t.danger } else { t.ink };
+    row()
+        .h(20.0)
+        .px(7.0)
+        .gap(4.0)
+        .items_center()
+        .radius(2.0)
+        .fill(tint.alpha(if k.dark { 0.12 } else { 0.09 }))
+        .border(1.0, tint.alpha(if k.dark { 0.42 } else { 0.34 }))
+        .help(format!("Pull request status: {}", phase.label()))
+        .child(icon(glyph, 12.0).color(mark))
+        .child(label(phase.label(), ink))
 }
 
 pub fn rule(k: &Kit) -> El {
@@ -249,7 +340,7 @@ pub fn hint_for(width: f32, options: &[&'static str]) -> &'static str {
 }
 
 pub fn fact(k: &Kit, name: impl IntoTextStr, value: El) -> El {
-    row().w_full().min_h(28.0).gap(12.0).items_center().child(col().w(128.0).child(label(name, tone(k.dark).second).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(value))
+    row().w_full().min_h(34.0).gap(14.0).items_center().child(col().w(128.0).child(label(name, tone(k.dark).second).wrap())).child(col().w(0.0).grow(1.0).min_w(0.0).child(value))
 }
 
 pub fn note(k: &Kit, content: impl IntoTextStr) -> El {
@@ -320,13 +411,13 @@ fn picker_with_role(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, role:
     let open = s.open_menu == Some(key);
     let trigger = row()
         .key(key)
-        .h(28.0)
+        .h(30.0)
         .max_w(320.0)
-        .px(8.0)
+        .px(4.0)
         .gap(6.0)
         .items_center()
-        .radius(2.0)
-        .border(1.0, t.outline)
+        .radius(0.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline })
         .hover_fill(t.ink.alpha(0.06))
         .role(role)
         .label(format!("{name}: {caption}"))

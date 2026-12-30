@@ -49,6 +49,10 @@ pub static FILTER: Icon = glyph(
     "xt-filter",
     r#"<path d="M2 2.5H14L9.3 8.2V13.5L6.7 12V8.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
 );
+pub static CLOSE: Icon = glyph(
+    "xt-close",
+    r#"<path d="M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+);
 pub static SYNC: Icon = glyph(
     "xt-sync",
     r#"<path d="M13.5 6.5A6 6 0 0 0 3.4 4.7M2.5 9.5A6 6 0 0 0 12.6 11.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M3.2 1.8V4.9H6.3M12.8 14.2V11.1H9.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -101,7 +105,28 @@ pub static STATUS_REMOVED: Icon = glyph(
     "xt-status-removed",
     r#"<circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 5.5L10.5 10.5M10.5 5.5L5.5 10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
 );
+pub static AUTO: Icon = glyph(
+    "xt-auto-complete",
+    r#"<circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.6V8.2L10.7 9.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+pub static DRAFT: Icon = glyph(
+    "xt-draft",
+    r#"<path d="M10.6 2.2L13.8 5.4L5.5 13.7L2.2 14.2L2.7 10.9Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M9 3.8L12.2 7" stroke="currentColor" stroke-width="1.4"/>"#,
+);
 pub static COMMENT: Icon = glyph(
     "xt-comment",
     r#"<path d="M2.5 3.5H13.5V10.5H7L4 13V10.5H2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
 );
+pub static WARNING: Icon = glyph(
+    "xt-warning",
+    r#"<path d="M8 1.8L14.7 13.4H1.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 5.6V9.5M8 11.3V11.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+);
+
+/// The XionTech mark, traced from the landing page (viewBox 0 30 294 162).
+/// The navy parts follow `currentColor`; the amber swoosh never changes.
+/// A non-square, non-zero-origin viewBox is normalised into Rune's square icon box.
+pub static XT_MARK: Icon = Icon {
+    name: "xt-mark",
+    view: 294.0,
+    body: r##"<g transform="translate(0 36)"><path fill="currentColor" d="M8 188C37 177 78 150 120 110L168 152Q171 157 165 157L148 157L120 132C92 156 47 179 8 188Z"/><path fill="#F8C000" d="M91 74L117 74L140 99C168 75 205 54 249 44C214 59 178 85 140 123Z"/><path fill="currentColor" d="M216 62L239 58L239 155Q239 158 236 158L219 158Q216 158 216 155Z"/><path fill="currentColor" d="M193 79C216 58 253 41 294 37C265 44 244 54 236 61L216 66C207 70 200 74 193 79Z"/></g>"##,
+};

@@ -4,6 +4,8 @@ A native desktop app and command-line client for Azure DevOps work items and pul
 
 ![Home](screenshots/home.png)
 
+The app follows the Night Ascent design system: [DESIGN.md](DESIGN.md) is the source of truth for its visual language, components, screen patterns, UX rules and accessibility.
+
 ## XTStack compared with Azure DevOps in a browser
 
 | Metric | XTStack | Azure DevOps in a browser |
@@ -158,6 +160,9 @@ xtstack auth list --json
 
 # Work items
 xtstack item list --top 20
+# Filters combine with AND; repeat a filter (or comma-separate values) for OR.
+xtstack item list --state Active,Resolved --type Task,Bug --json
+xtstack item list --assignee alice@example.com,bob@example.com --tags backend,api --all --json
 xtstack item show 43731
 xtstack item update 43731 --state Active --field RemainingWork=4 --dry-run
 xtstack item update 43731 --state Active --field RemainingWork=4 --yes
@@ -174,6 +179,11 @@ xtstack meta types
 # Inside an Azure DevOps clone, create reads the repository, branch, title and work item from git.
 xtstack pr create --target develop --dry-run
 xtstack pr list --to-review
+# Filters combine with AND; repeat a filter (or comma-separate values) for OR.
+xtstack pr list --repo TMRW-Graph --contributor "Veronica" --status merge-conflicts --json
+xtstack pr list --mine --status draft,auto-complete
+xtstack pr list --creator "Sam" --status completed --top 20
+xtstack pr list --reviewer "Dana" --status all --search rebase --json
 xtstack pr show <url-or-id>
 xtstack pr diff <id> --file src/app.ts
 xtstack pr comment <id> --file src/app.ts --line 42 --text "Nit" --yes

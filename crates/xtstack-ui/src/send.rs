@@ -36,7 +36,7 @@ pub fn who(s: &App, k: &Kit, places: &[(String, String)], code: bool) -> El {
                 (format!("The app suggested {account} for {what} in {}. Confirm it before the first write.", places[i].1), confirm)
             }
             Pen::Missing => {
-                let open = pill(k, "Open accounts", Look::Outline).on_press(|s: &mut App, tx: &mut Tx| s.leave_for_accounts(tx)).build(k).key(format!("choose-pen-{i}"));
+                let open = pill(k, "Open accounts", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.leave_for_accounts(tx)).build(k).key(format!("choose-pen-{i}"));
                 (format!("No account writes {what} in {org} / {project}. Choose one in Accounts. Your text is kept."), open)
             }
         };
@@ -51,7 +51,18 @@ pub fn who(s: &App, k: &Kit, places: &[(String, String)], code: bool) -> El {
 pub fn snag(s: &App, k: &Kit) -> Option<El> {
     let Snag { text, unsure } = s.out.snag.as_ref()?;
     let more = if *unsure { " Azure DevOps did not answer, so the app does not know if this is saved. Send checks that first and never writes it twice." } else { "" };
-    Some(words(format!("{text}{more}"), BODY, tone(k.dark).danger).key("send-error").wrap().selectable(true))
+    let t = tone(k.dark);
+    Some(
+        row()
+            .key("send-error")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .items_start()
+            .fill(t.panel)
+            .border_sides([0.0, 0.0, 0.0, 2.0], t.danger)
+            .child(words(format!("{text}{more}"), BODY, t.danger).wrap().selectable(true)),
+    )
 }
 
 pub fn mark(s: &App, k: &Kit) -> El {
@@ -114,11 +125,17 @@ pub fn plan_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     for (i, (name, text)) in plan.texts.iter().enumerate() {
         body = body.child(col().key(format!("plan-text-{i}")).w_full().gap(6.0).child(label(name.clone(), t.second)).children(text.trim_end().lines().map(|l| words(if l.is_empty() { " ".to_owned() } else { l.to_owned() }, BODY_LONG, t.ink).wrap())));
     }
-    let cancel = pill(k, "Cancel", Look::Outline).disabled(s.is_sending()).on_press(|s: &mut App| s.close_plan()).build(k).key("plan-cancel").autofocus();
+    let cancel = pill(k, "Cancel", Look::Quiet).disabled(s.is_sending()).on_press(|s: &mut App| s.close_plan()).build(k).key("plan-cancel").autofocus();
     let send = if expired {
         pill(k, "Check again", Look::Primary).on_press(|s: &mut App| s.renew_plan()).build(k).key("plan-renew")
     } else {
-        let look = if plan.danger { Look::Danger } else { Look::Primary };
+        let look = if plan.danger {
+            Look::Danger
+        } else if s.plan_ready() {
+            Look::Primary
+        } else {
+            Look::Outline
+        };
         never_enter(pill(k, &format!("{}  {}", plan.button, send_key()), look).disabled(!s.plan_ready()).on_press(|s: &mut App| s.confirm_plan()).build(k).key("plan-confirm"))
     };
     let foot = row().w_full().gap(8.0).items_center().child(mark(s, k)).child(row().grow(1.0)).child(cancel).child(send);

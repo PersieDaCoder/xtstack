@@ -139,9 +139,15 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
 
 pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool) -> El {
     let kc = k.clone();
+    let kr = k.clone();
     let plan = home == Screen::Sprint;
     let sortable = home != Screen::Sprint;
     let title = if cols.iter().any(|c| c.id == "title") { "title" } else { "System.Title" };
+    let t = tone(k.dark);
+    let mut style = table_style(k);
+    // The selected row is a Night Band lift on the canvas; on daylight that is Ice (`t.lift`),
+    // on night the chosen Navy Ink. A 2px marker rule at the left edge carries the cursor.
+    style.selected = if k.dark { t.chosen } else { t.lift };
     let mut table = Table::new(move |s: &App| s.grid(home), move |s: &mut App| s.grid_mut(home), move |s: &App| s.rows_in(home), move |s: &App, i| Cow::Owned(s.item_key(s.row_in(home, i))))
         .name(match home {
             Screen::Sprint => "Sprint backlog",
@@ -151,6 +157,14 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
         .cell(move |s: &App, i, column| cell(s, &kc, s.row_in(home, i), column, plan && !crate::app::is_done(&s.items[s.row_in(home, i)].state), missing_names))
         .row(move |s: &App, i, el| {
             let key = s.item_key(s.row_in(home, i));
+            let marker = tone(kr.dark).marker;
+            let el = if s.selected.as_deref() == Some(key.as_str()) {
+                // `border_sides` paints inside the row and takes no layout space, so the rule
+                // never shifts the columns between rows. Order is [top, right, bottom, left].
+                el.border_sides([0.0, 0.0, 0.0, 2.0], marker)
+            } else {
+                el
+            };
             el.on_press(move |s: &mut App, tx: &mut Tx| {
                 s.open_item_key(&key);
                 s.focus_screen(tx);
@@ -161,7 +175,7 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
             s.open_item_key(key);
             s.focus_screen(tx);
         })
-        .style(table_style(k))
+        .style(style)
         .scroll_bar(true);
     for col in cols {
         let mut made = col.column();

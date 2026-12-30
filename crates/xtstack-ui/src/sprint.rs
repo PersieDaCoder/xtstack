@@ -1,15 +1,48 @@
-use rune::{El, PayloadHoverPhase, ScrollSpec, Tx, col, row};
-use rune_kit::{Kit, Menu, MenuItem, SegmentedControl};
+use rune::{El, PayloadHoverPhase, ScrollSpec, TextStyle, Tx, col, el, icon, row};
+use rune_kit::{Kit, Menu, MenuItem, glyphs};
 
 use crate::app::{App, Pane, Screen, is_done, missing_plan};
 use crate::grid::{self, Col, fit};
 use crate::panes;
-use crate::parts::{Look, Picker, chevron, dot, label, note, person_avatar_fit, picker, pill, rule, status_mark, words};
-use crate::theme::{BODY, BODY_SMALL, DATA, tone};
+use crate::parts::{self, Look, chevron, dot, label, note, person_avatar_fit, pill, rule, section_title, screen_title, status_mark, words};
+use crate::theme::{BODY, BODY_SMALL, DATA, FIGURE_SMALL, SCREEN_TITLE_NARROW, tone};
 use crate::work::{self, empty, pending, review_button};
 
 #[derive(Clone)]
 struct CardKey(String);
+
+/// A quiet picker: the value sits on a single hairline and opens the same menu as the shared picker.
+fn quiet_picker(s: &App, k: &Kit, key: &'static str, name: &'static str, caption: String, options: Vec<(String, bool)>, choose: fn(&mut App, usize), layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let open = s.open_menu == Some(key);
+    let trigger = row()
+        .key(key)
+        .h(28.0)
+        .max_w(280.0)
+        .px(4.0)
+        .gap(6.0)
+        .items_center()
+        .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.hairline })
+        .hover_fill(t.ink.alpha(0.04))
+        .role("button")
+        .label(format!("{name}: {caption}"))
+        .focusable(true)
+        .expanded(open)
+        .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(key) { None } else { Some(key) })
+        .child(label(name, t.third))
+        .child(words(caption, BODY, t.ink).truncate())
+        .child(chevron(t.second));
+    let mut menu = Menu::new(format!("{key}-menu")).trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
+    if open {
+        for (i, (option, checked)) in options.into_iter().enumerate() {
+            menu = menu.item(MenuItem::new(option).key(format!("{key}-{i}")).checked(checked).on_select_tx(move |s: &mut App, _: &mut Tx| {
+                s.open_menu = None;
+                choose(s, i);
+            }));
+        }
+    }
+    menu.build(k, layer)
+}
 
 fn status_filter(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
@@ -20,12 +53,11 @@ fn status_filter(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let trigger = row()
         .key("sprint-status")
         .h(28.0)
-        .px(8.0)
+        .px(6.0)
         .gap(6.0)
         .items_center()
-        .radius(2.0)
-        .border(1.0, if selected > 0 { t.ink } else { t.outline })
-        .hover_fill(t.ink.alpha(0.06))
+        .border_sides([0.0, 0.0, 1.0, 0.0], if selected > 0 || open { t.marker } else { t.hairline })
+        .hover_fill(t.ink.alpha(0.04))
         .role("button")
         .label(if selected == 0 { "Filter by status".to_owned() } else { format!("Filter by status: {selected} selected") })
         .focusable(true)
@@ -61,8 +93,9 @@ fn status_filter(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
     let plan = &s.board.plan;
-    let mut left = row().gap(8.0).items_center();
+    let mut pickers = row().gap(8.0).items_center();
     if plan.teams.len() > 1 {
         let caption = plan.team.clone().unwrap_or_else(|| "Team".into());
         let options = plan.teams.iter().map(|t| (t.name.clone(), Some(&t.name) == plan.team.as_ref())).collect();
@@ -71,72 +104,105 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.choose_team(team);
             }
         };
-        left = left.child(picker(s, k, Picker { key: "team-picker", name: "Team", caption, options, choose }, layer));
+        pickers = pickers.child(quiet_picker(s, k, "team-picker", "Team", caption, options, choose, layer));
     }
-    let step = |name: &'static str, key: &'static str, help: &'static str, forward: bool| {
-        pill(k, name, Look::Outline).help(help).disabled(!s.can_step_sprint(forward)).on_press(move |s: &mut App| s.step_sprint(forward)).build(k).key(key)
+    let step = |key: &'static str, name: &'static str, help: &'static str, forward: bool, glyph: &'static rune::Icon| {
+        let on = s.can_step_sprint(forward);
+        row()
+            .key(key)
+            .size(28.0, 28.0)
+            .center()
+            .hover_fill(t.ink.alpha(if on { 0.06 } else { 0.0 }))
+            .role("button")
+            .label(name)
+            .help(help)
+            .focusable(on)
+            .aria_disabled(!on)
+            .on_press(move |s: &mut App| {
+                if on {
+                    s.step_sprint(forward);
+                }
+            })
+            .child(icon(glyph, 14.0).color(if on { t.second } else { t.third }))
     };
     let caption = s.board.current().map_or("No sprint".to_owned(), |s| s.name.clone());
     let options = plan.sprints.iter().enumerate().map(|(i, sprint)| (sprint.name.clone(), s.board.sprint == Some(i))).collect();
-    left = left
-        .child(step("\u{2039}", "sprint-previous", "Previous sprint ([)", false))
-        .child(picker(s, k, Picker { key: "sprint-picker", name: "Sprint", caption, options, choose: App::choose_sprint }, layer))
-        .child(step("\u{203A}", "sprint-next", "Next sprint (])", true));
-    let views = SegmentedControl::new(&["Backlog", "Taskboard"], Some(usize::from(s.board.taskboard)))
-        .key("sprint-view")
-        .segment_key(0, "view-backlog")
-        .segment_key(1, "view-taskboard")
-        .as_tabs()
-        .on_pick(|s: &mut App, i, _: &mut Tx| s.board.taskboard = i == 1)
-        .build(k);
-    let right = row().gap(8.0).items_center().child(status_filter(s, k, layer)).child(views);
-    row()
-        .key("sprint-head")
+    pickers = pickers
+        .child(step("sprint-previous", "Previous sprint", "Previous sprint ([)", false, &glyphs::CHEVRON_LEFT))
+        .child(quiet_picker(s, k, "sprint-picker", "Sprint", caption, options, App::choose_sprint, layer))
+        .child(step("sprint-next", "Next sprint", "Next sprint (])", true, &glyphs::CHEVRON_RIGHT));
+
+    // Title, pickers, view tabs and the status filter share one compact header block: every control
+    // lives inside `sprint-head`, so the layout contract holds at 1100x640 and 125% text.
+    let first = row()
         .w_full()
-        .min_h(44.0)
-        .px(16.0)
-        .py(4.0)
-        .gap(8.0)
+        .min_h(40.0)
+        .gap(12.0)
         .items_center()
-        .flex_wrap()
-        .child(left)
-        .child(row().grow(1.0).min_w(0.0))
-        .child(right)
+        .child(screen_title("Sprint", t.ink).key("screen-title").role("heading"))
+        .child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
+        .child(pickers)
+        .child(row().grow(1.0));
+    let mut views = row().key("sprint-view").role("tablist").h(32.0).gap(22.0).items_center();
+    views = views
+        .child(parts::page_tab(k, "view-backlog", "Backlog", None, !s.board.taskboard).on_press(|s: &mut App| s.board.taskboard = false))
+        .child(parts::page_tab(k, "view-taskboard", "Taskboard", None, s.board.taskboard).on_press(|s: &mut App| s.board.taskboard = true));
+    let second = row().w_full().h(32.0).gap(12.0).items_center().child(views).child(row().grow(1.0)).child(status_filter(s, k, layer));
+    col()
+        .key("screen-head")
+        .w_full()
+        .px(16.0)
+        .pt(8.0)
+        .child(col().key("sprint-head").w_full().gap(4.0).child(first).child(second))
 }
 
 fn totals(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
-    let mut bar = row().key("sprint-totals").w_full().h(32.0).px(16.0).gap(16.0).items_center();
+    let mut bar = row().key("sprint-totals").w_full().min_h(48.0).px(16.0).py(6.0).gap(12.0).items_center();
     if let Some((dates, left)) = s.board_dates() {
-        bar = bar.child(words(dates, BODY, t.ink).key("sprint-dates")).child(words(left, BODY, t.ink).key("sprint-left"));
+        bar = bar
+            .child(row().gap(8.0).items_center().child(words(dates, DATA, t.ink).key("sprint-dates")).child(words(left, BODY, t.second).key("sprint-left")));
     } else if s.board.current().is_some() {
         bar = bar.child(words("This sprint has no dates", BODY, t.second).key("sprint-dates"));
     }
     let total = &s.board.totals;
-    let count = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let count = |n: usize, one: &'static str, many: &'static str| if n == 1 { one } else { many };
     let on = s.board.missing;
-    let (shown, one, many) = if s.board.taskboard { (s.board.cards.len(), "card", "cards") } else { (total.items, "item", "items") };
-    bar.child(words(count(shown, one, many), BODY, t.second).key("sprint-count"))
-        .child(words(format!("{} h remaining on open items", (total.remaining * 100.0).round() / 100.0), BODY, t.second).key("sprint-hours"))
+    let (shown, one, many) = if s.board.taskboard { (s.board.cards.len(), "Card", "Cards") } else { (total.items, "Item", "Items") };
+    let remaining = (total.remaining * 100.0).round() / 100.0;
+    bar = bar
+        .child(row().grow(1.0))
+        .child(row().key("sprint-count").gap(6.0).items_baseline().child(words(shown.to_string(), FIGURE_SMALL, t.ink)).child(label(count(shown, one, many), t.second)))
+        .child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
+        .child(
+            row()
+                .key("sprint-hours")
+                .gap(6.0)
+                .items_baseline()
+                .help(format!("{remaining} h remaining on open items"))
+                .child(words(format!("{remaining} h"), FIGURE_SMALL, t.ink))
+                .child(label("Remaining", t.second)),
+        )
+        .child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
         .child(
             row()
                 .key("sprint-missing")
-                .h(24.0)
-                .px(8.0)
+                .h(28.0)
+                .px(6.0)
                 .gap(6.0)
                 .items_center()
-                .radius(2.0)
-                .border(1.0, if on { t.ink } else { t.outline })
-                .hover_fill(t.ink.alpha(0.06))
+                .border_sides([0.0, 0.0, 1.0, 0.0], if on { t.marker } else { t.hairline })
+                .hover_fill(t.ink.alpha(0.04))
                 .role("checkbox")
                 .checked(on)
                 .focusable(true)
-                .label(format!("{} with a missing plan", count(total.missing, "item", "items")))
+                .label(format!("{} with a missing plan", total.missing))
                 .help("Show only open items with no remaining work, estimate, start date or finish date")
                 .on_press(|s: &mut App| s.toggle_board_missing())
                 .child(dot(if total.missing > 0 { t.danger } else { t.active_dot }))
-                .child(words(format!("{} with a missing plan", total.missing), BODY, if on { t.ink } else { t.second })),
-        )
+                .child(words(format!("{} with a missing plan", total.missing), BODY_SMALL, if on { t.ink } else { t.second })),
+        );
+    bar
 }
 
 fn columns(_s: &App, room: f32) -> (Vec<Col>, usize) {
@@ -146,7 +212,7 @@ fn columns(_s: &App, room: f32) -> (Vec<Col>, usize) {
 
 fn foot(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
-    let mut bar = row().key("sprint-foot").w_full().min_h(28.0).px(16.0).py(4.0).gap(16.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline).clip_x();
+    let mut bar = row().key("sprint-foot").w_full().min_h(32.0).px(16.0).py(6.0).gap(16.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline).clip_x();
     if let Some(first) = s.board.notes.first() {
         let line = if s.board.notes.len() == 1 { first.clone() } else { format!("{} notes: {first}", s.board.notes.len()) };
         bar = bar.child(row().key("sprint-notes").w(0.0).grow(1.0).min_w(0.0).gap(6.0).items_center().help(s.board.notes.join("\n")).child(dot(t.danger)).child(words(line, BODY, t.danger).grow(1.0).min_w(0.0).w(0.0).wrap()));
@@ -163,7 +229,7 @@ fn foot(s: &App, k: &Kit) -> El {
 fn nothing(s: &App, k: &Kit) -> El {
     if s.board.missing {
         return empty(k, "No item with a missing plan", "Every open item here has hours and dates.").child(
-            pill(k, "Show all items", Look::Outline).on_press(|s: &mut App| s.toggle_board_missing()).build(k).key("sprint-show-all"),
+            pill(k, "Show all items", Look::Quiet).on_press(|s: &mut App| s.toggle_board_missing()).build(k).key("sprint-show-all"),
         );
     }
     empty(k, "No items in this sprint", "Choose another sprint or team.")
@@ -184,11 +250,12 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
     let mut out = col()
         .key(format!("card-{key}"))
         .w_full()
-        .padding(10.0)
-        .gap(6.0)
-        .fill(if on { t.chosen } else { t.canvas })
-        .border(1.0, if on { t.marker } else { t.outline })
-        .hover_fill(t.lift)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(0.0)
+        .fill(if on { t.chosen } else { t.float })
+        .border(1.0, if on { t.marker } else { t.hairline })
+        .hover_fill(if on { t.chosen } else { t.lift })
         .role("button")
         .focusable(true)
         .no_press_on_return()
@@ -208,14 +275,15 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
     if let Some(parent) = s.card_parent(index) {
         out = out.child(words(s.items[parent].title.clone(), BODY_SMALL, t.second).truncate());
     }
-    out = out.child(words(item.title.clone(), BODY, t.ink).wrap()).child(
+    out = out.child(words(item.title.clone(), TextStyle { weight: 500.0, ..BODY }, t.ink).wrap()).child(
         row()
             .w_full()
+            .min_w(0.0)
             .gap(8.0)
             .items_center()
             .child(words(item.id.to_string(), DATA, t.second))
-            .child(row().w(0.0).grow(1.0).min_w(0.0).child(person_avatar_fit(s, k, &person, BODY_SMALL, t.second, 22.0)))
-            .child(words(hours.clone(), BODY_SMALL, if hours == "No hours" { t.danger } else { t.ink })),
+            .child(row().w(0.0).grow(1.0).min_w(0.0).child(person_avatar_fit(s, k, &person, DATA, t.second, 20.0)))
+            .child(words(hours.clone(), DATA, if hours == "No hours" { t.danger } else { t.second })),
     );
     if edited {
         out = out.child(row().gap(6.0).items_center().child(dot(t.marker)).child(words(format!("Unsent, was {}", item.state), BODY_SMALL, t.ink)));
@@ -225,25 +293,29 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
 
 fn taskboard(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
-    let mut lanes = row().key("taskboard").w_full().grow(1.0).min_h(0.0).padding(12.0).gap(12.0);
-    for state in s.board_lanes() {
+    let lanes: Vec<String> = s.board_lanes();
+    let count = lanes.len();
+    let lane_fill = if k.dark { t.canvas } else { t.panel };
+    let mut board = row().key("taskboard").w_full().grow(1.0).min_h(0.0);
+    for (at, state) in lanes.into_iter().enumerate() {
         let cards = s.column_cards(&state);
         let over = s.board.over.as_ref() == Some(&state);
         let (name, dropped, hovered) = (state.clone(), state.clone(), state.clone());
-        let mut list = col().key(format!("cards-{state}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).padding(8.0).gap(8.0);
+        let mut list = col().key(format!("cards-{state}")).w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).padding(14.0).gap(12.0);
         if cards.is_empty() {
             list = list.child(note(k, "No cards"));
         }
         let list = list.children(cards.iter().map(|&index| card(s, k, index)));
-        lanes = lanes.child(
+        let last = at + 1 == count;
+        board = board.child(
             col()
                 .key(format!("lane-{state}"))
                 .w(0.0)
                 .grow(1.0)
                 .min_w(0.0)
                 .h_full()
-                .fill(t.panel)
-                .border(if over { 2.0 } else { 1.0 }, if over { t.marker } else { t.hairline })
+                .fill(if over { t.chosen } else { lane_fill })
+                .border_sides([0.0, if last && !over { 0.0 } else if over { 2.0 } else { 1.0 }, 0.0, 0.0], if over { t.marker } else { t.hairline })
                 .role("group")
                 .label(format!("{state}, {} cards", cards.len()))
                 .accepts_payload(|_: &App, payload| payload.is::<CardKey>())
@@ -264,42 +336,64 @@ fn taskboard(s: &App, k: &Kit) -> El {
                 .child(
                     row()
                         .w_full()
-                        .h(32.0)
+                        .h(40.0)
                         .px(12.0)
                         .gap(8.0)
                         .items_center()
                         .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                         .child(status_mark(k, &name, 13.0))
-                        .child(label(name, t.ink))
+                        .child(section_title(name, t.ink))
                         .child(row().grow(1.0))
-                        .child(words(cards.len().to_string(), DATA, t.second)),
+                        .child(words(cards.len().to_string(), SCREEN_TITLE_NARROW, t.ink)),
                 )
                 .child(list),
         );
     }
-    let mut bar = row().key("board-bar").w_full().h(44.0).px(16.0).gap(8.0).items_center().border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
-    match s.selected_index() {
-        Some(index) => {
-            bar = bar
-                .child(words(format!("{} {}", s.items[index].id, s.items[index].title), BODY, t.ink).truncate())
-                .child(pending(s, k))
-                .child(row().grow(1.0))
-                .child(pill(k, "Add task", Look::Outline).help("Add a task to the same story (A)").disabled(s.task_parent().is_none()).on_press(|s: &mut App, tx: &mut Tx| s.start_new_item(tx)).build(k).key("add-task"))
-                .child(
-                    pill(k, "Open", Look::Outline)
-                        .help("Open the selected card (Enter)")
-                        .on_press(move |s: &mut App, tx: &mut Tx| {
-                            s.open_item(index);
-                            s.focus_screen(tx);
-                        })
-                        .build(k)
-                        .key("open-item"),
-                )
-                .child(review_button(s, k));
-        }
-        None => bar = bar.child(words("Drag a card to another column, or press Shift+Left and Shift+Right.", BODY, t.second)),
+    col().w_full().grow(1.0).min_h(0.0).child(board).child(board_foot(s, k))
+}
+
+/// One footer bar for the taskboard: the drag/keyboard hint when nothing is selected, the
+/// selected card and its quiet actions when one is, then the account chip. It replaces the old
+/// separate hint row plus footer.
+fn board_foot(s: &App, k: &Kit) -> El {
+    let t = tone(k.dark);
+    let selected = s.selected_index();
+    let mut bar = row().key("sprint-foot").w_full().min_h(48.0).px(16.0).py(6.0).gap(12.0).items_center().fill(t.panel).border_sides([1.0, 0.0, 0.0, 0.0], t.hairline).clip_x();
+    if let Some(first) = s.board.notes.first() {
+        let line = if s.board.notes.len() == 1 { first.clone() } else { format!("{} notes: {first}", s.board.notes.len()) };
+        bar = bar.child(row().key("sprint-notes").w(0.0).grow(1.0).min_w(0.0).gap(6.0).items_center().help(s.board.notes.join("\n")).child(dot(t.danger)).child(words(line, BODY, t.danger).grow(1.0).min_w(0.0).w(0.0).wrap()));
+    } else if let Some(index) = selected {
+        bar = bar.child(words(format!("{} {}", s.items[index].id, s.items[index].title), BODY, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate());
+    } else {
+        bar = bar
+            .child(words("Drag a card to another column, or press Shift+Left and Shift+Right.", BODY, t.second).key("board-drag-hint").w(0.0).grow(1.0).min_w(0.0).truncate())
+            .child(words("B switches the view, [ and ] change the sprint, A adds a task", BODY, t.second).truncate());
     }
-    col().w_full().grow(1.0).min_h(0.0).child(lanes).child(bar)
+    if let Some(index) = selected {
+        bar = bar
+            .child(pending(s, k))
+            .child(row().grow(1.0))
+            .child(crate::account_button(s, k))
+            .child(pill(k, "Add task", Look::Quiet).help("Add a task to the same story (A)").disabled(s.task_parent().is_none()).on_press(|s: &mut App, tx: &mut Tx| s.start_new_item(tx)).build(k).key("add-task"))
+            .child(
+                pill(k, "Open", Look::Quiet)
+                    .help("Open the selected card (Enter)")
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        s.open_item(index);
+                        s.focus_screen(tx);
+                    })
+                    .build(k)
+                    .key("open-item"),
+            )
+            .child(review_button(s, k));
+    } else {
+        let edited = s.edited_keys().len();
+        if edited > 0 {
+            bar = bar.child(words(format!("{edited} with unsent changes"), BODY, t.ink).key("sprint-unsent"));
+        }
+        bar = bar.child(crate::account_button(s, k));
+    }
+    bar
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
@@ -326,7 +420,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         return page.child(nothing(s, k)).child(foot(s, k));
     }
     if s.board.taskboard {
-        return page.child(taskboard(s, k)).child(foot(s, k));
+        return page.child(taskboard(s, k));
     }
     let span = window - s.rail_w();
     let room = span - 1.0 - panes::shown(s, Pane::Preview, window, span);

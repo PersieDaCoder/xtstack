@@ -342,13 +342,17 @@ fn the_inbox_search_looks_in_every_tab_and_takes_several_urls() {
         s.refilter_prs();
     });
     page.settle();
-    assert_eq!(page.rt.state.pr_visible, [7, 2]);
+    // Typed URLs are still ordered newest-updated first, not by the order they were pasted.
+    let mut expected = vec![7, 2];
+    let updated = |i: usize| xtstack_core::dates::millis(page.rt.state.prs[i].last_updated()).unwrap_or_default();
+    expected.sort_by(|&a, &b| updated(b).cmp(&updated(a)));
+    assert_eq!(page.rt.state.pr_visible, expected);
     assert!(page.under("pr-missing").contains("north-demo/gone 99999"));
     page.press(Key::Enter, Mods::default());
     page.press(Key::Enter, Mods::default());
-    assert_eq!(page.rt.state.open_key(), Some(page.rt.state.pr_key(7)));
+    assert_eq!(page.rt.state.open_key(), Some(page.rt.state.pr_key(expected[0])));
     text(&mut page, "n");
-    assert_eq!(page.rt.state.open_key(), Some(page.rt.state.pr_key(2)));
+    assert_eq!(page.rt.state.open_key(), Some(page.rt.state.pr_key(expected[1])));
 }
 
 #[test]

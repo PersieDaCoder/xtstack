@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use xtstack_core::accounts::{Finding, Place, Reach, Trouble};
-use xtstack_core::model::{Area, Fault, FieldRule, Hours, Vote};
+use xtstack_core::model::{Area, Fault, FieldRule, Hours, PrStatus, Vote};
 use xtstack_core::write::{Finish, Upload};
 use rune::TextEdit;
 use rune_kit::diff::{LineRange, LineRef, Side};
@@ -315,6 +315,12 @@ pub const ALL: &[Scene] = &[
         s.refilter_prs();
     }),
     ("pr-overview", overview),
+    ("pr-draft-overview", draft_overview),
+    ("pr-auto-complete", auto_complete_overview),
+    ("pr-completed", completed_overview),
+    ("pr-abandoned", abandoned_overview),
+    ("pr-conflict-overview", conflict_overview),
+    ("pr-draft-conflict-overview", draft_conflict_overview),
     ("pr-activity", |s| {
         overview(s);
         s.show_page(PrPage::Activity);
@@ -418,6 +424,21 @@ pub const ALL: &[Scene] = &[
         if let Some(creator) = s.pr_creator_choices().first().cloned() {
             s.set_pr_creator(Some(creator));
         }
+    }),
+    ("inbox-contributor", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Active);
+        s.set_pr_contributor(Some("Kim Example".into()));
+    }),
+    ("inbox-status-menu", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Active);
+        s.open_menu = Some("pr-status");
+    }),
+    ("inbox-status", |s| {
+        s.go(Screen::Inbox);
+        s.set_tab(Tab::Active);
+        s.set_pr_status(Some("Merge conflicts".into()));
     }),
     ("inbox-filtered", |s| {
         s.go(Screen::Inbox);
@@ -606,6 +627,55 @@ fn commented(s: &mut App) {
 fn overview(s: &mut App) {
     open(s);
     s.show_page(PrPage::Overview);
+}
+
+fn draft_overview(s: &mut App) {
+    open_matching_pr(s, |pr| pr.status == PrStatus::Active && pr.draft && !pr.conflicts);
+}
+
+fn auto_complete_overview(s: &mut App) {
+    open_matching_pr(s, |pr| pr.status == PrStatus::Active && pr.auto_complete && !pr.draft && !pr.conflicts);
+}
+
+fn completed_overview(s: &mut App) {
+    s.go(Screen::Inbox);
+    s.set_tab(Tab::Completed);
+    if let Some(index) = s.pr_visible.first().copied() {
+        let key = s.pr_key(index);
+        s.open_pr_key(&key);
+        s.show_page(PrPage::Overview);
+    }
+}
+
+fn abandoned_overview(s: &mut App) {
+    overview(s);
+    if let Some(o) = s.pulls.overview.as_mut() {
+        o.status = PrStatus::Abandoned;
+        o.auto_complete = None;
+        o.pr.status = PrStatus::Abandoned;
+    }
+    if let Some(pr) = s.open_pr.as_mut() {
+        pr.status = PrStatus::Abandoned;
+        pr.auto_complete = false;
+    }
+}
+
+fn open_matching_pr(s: &mut App, fit: impl Fn(&xtstack_core::model::PullRequest) -> bool) {
+    s.go(Screen::Inbox);
+    s.set_tab(Tab::Active);
+    if let Some(index) = s.pr_visible.iter().copied().find(|&i| fit(&s.prs[i])) {
+        let key = s.pr_key(index);
+        s.open_pr_key(&key);
+        s.show_page(PrPage::Overview);
+    }
+}
+
+fn conflict_overview(s: &mut App) {
+    open_matching_pr(s, |pr| pr.conflicts);
+}
+
+fn draft_conflict_overview(s: &mut App) {
+    open_matching_pr(s, |pr| pr.conflicts && pr.draft);
 }
 
 fn pull(s: &mut App) {

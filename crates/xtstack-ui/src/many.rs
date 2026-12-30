@@ -3,7 +3,7 @@ use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::app::{App, Screen, Slot, side_tag};
 use crate::choose::chooser;
-use crate::parts::{Look, chip, fact, field, label, note, pill, send_key, words};
+use crate::parts::{Look, chip, fact, field, label, note, pill, section_title, send_key, words};
 use crate::theme::{BODY, DATA, tone};
 
 pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
@@ -24,22 +24,33 @@ pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let mut names = col().key("many-items").w_full();
     for key in many.items.iter().take(12) {
         if let Some(item) = s.index_of(key).map(|i| &s.items[i]) {
-            names = names.child(row().w_full().h(24.0).gap(12.0).items_center().child(row().w(64.0).child(words(item.id.to_string(), DATA, t.second))).child(col().w(0.0).grow(1.0).min_w(0.0).child(words(item.title.clone(), BODY, t.ink).truncate())));
+            names = names.child(
+                row()
+                    .w_full()
+                    .h(28.0)
+                    .gap(12.0)
+                    .items_center()
+                    .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
+                    .child(row().w(64.0).child(words(item.id.to_string(), DATA, t.second)))
+                    .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(item.title.clone(), BODY, t.ink).truncate())),
+            );
         }
     }
     if many.items.len() > 12 {
         names = names.child(note(k, format!("{} more", many.items.len() - 12)));
     }
-    let body = col().key("many-body").w_full().px(20.0).pb(20.0).gap(12.0).child(note(k, "Only the fields that you set here change. The next step shows each item.")).child(facts).child(names);
+    let items = col().w_full().gap(6.0).child(section_title("Items", t.ink)).child(names);
+    let body = col().key("many-body").w_full().px(20.0).pb(20.0).gap(12.0).child(note(k, "Only the fields that you set here change. The next step shows each item.")).child(facts).child(items);
     let problem = many.problem();
+    let look = if problem.is_some() { Look::Outline } else { Look::Primary };
     let foot = row()
         .w_full()
         .gap(8.0)
         .items_center()
         .children(problem.map(|p| words(p, BODY, t.second).key("many-problem")))
         .child(row().grow(1.0))
-        .child(pill(k, "Cancel", Look::Outline).on_press(|s: &mut App| s.many = None).build(k).key("many-cancel"))
-        .child(pill(k, &format!("Review  {}", send_key()), Look::Primary).disabled(problem.is_some()).on_press(|s: &mut App| s.plan_many()).build(k).key("many-review"));
+        .child(pill(k, "Cancel", Look::Quiet).on_press(|s: &mut App| s.many = None).build(k).key("many-cancel"))
+        .child(pill(k, &format!("Review  {}", send_key()), look).disabled(problem.is_some()).on_press(|s: &mut App| s.plan_many()).build(k).key("many-review"));
     let title = format!("CHANGE {} ITEMS", many.items.len());
     Dialog::new("many", title).open(true).width(640.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.many = None).build(k, layer);
     layer.append(&mut menus);
@@ -101,14 +112,15 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .child(note(k, "Each row becomes a task. It takes the sprint and area of this item, and you as assignee. FE, BE or AI at the start of a title becomes a tag."))
         .child(table);
     let problem = split.problem();
+    let look = if problem.is_some() { Look::Outline } else { Look::Primary };
     let foot = row()
         .w_full()
         .gap(8.0)
         .items_center()
         .child(words(problem.clone().unwrap_or_else(|| format!("{} h in total", split.total())), BODY, t.second).key("split-problem"))
         .child(row().grow(1.0))
-        .child(pill(k, "Close", Look::Outline).on_press(|s: &mut App| s.close_split()).build(k).key("split-close"))
-        .child(pill(k, &format!("Review  {}", send_key()), Look::Primary).disabled(problem.is_some()).on_press(|s: &mut App, _: &mut Tx| s.plan_split()).build(k).key("split-review"));
+        .child(pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.close_split()).build(k).key("split-close"))
+        .child(pill(k, &format!("Review  {}", send_key()), look).disabled(problem.is_some()).on_press(|s: &mut App, _: &mut Tx| s.plan_split()).build(k).key("split-review"));
     Dialog::new("split", "BREAK DOWN").open(true).width(860.0).fit().body_scrollable(true).child(body).footer(foot).on_close(|s: &mut App| s.close_split()).build(k, layer);
 }
 
@@ -128,9 +140,14 @@ pub fn bar(s: &App, k: &Kit) -> Option<El> {
         .fill(t.panel)
         .border_sides([1.0, 0.0, 0.0, 0.0], t.outline)
         .child(words(format!("{count} marked"), BODY, t.ink))
-        .child(note(k, "X marks the row. The review shows each item before anything is sent."))
-        .child(row().grow(1.0))
-        .child(pill(k, "Clear marks", Look::Outline).on_press(|s: &mut App| s.marked.clear()).build(k).key("marks-clear"))
-        .child(pill(k, "Change marked", Look::Primary).disabled(!s.can_write()).on_press(|s: &mut App| s.open_many()).build(k).key("marks-change"));
+        .child(words("X marks the row. The review shows each item before anything is sent.", BODY, t.second).w(0.0).grow(1.0).min_w(0.0).truncate())
+        .child(pill(k, "Clear marks", Look::Quiet).on_press(|s: &mut App| s.marked.clear()).build(k).key("marks-clear"))
+        .child(
+            pill(k, "Change marked", if s.can_write() { Look::Primary } else { Look::Outline })
+                .disabled(!s.can_write())
+                .on_press(|s: &mut App| s.open_many())
+                .build(k)
+                .key("marks-change"),
+        );
     Some(bar)
 }

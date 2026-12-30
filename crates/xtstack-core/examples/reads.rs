@@ -53,6 +53,11 @@ fn size(data: &Data) -> String {
         Data::Repos(repos) => format!("{} repositories", repos.len()),
         Data::Branches(branches) => format!("{} branches", branches.len()),
         Data::Builds(builds) => format!("{} builds", builds.len()),
+        Data::Contributors(all) => format!(
+            "{} pull requests, {} with a main contributor",
+            all.len(),
+            all.iter().filter(|(_, result)| result.as_ref().is_ok_and(|found| found.is_some())).count()
+        ),
     }
 }
 

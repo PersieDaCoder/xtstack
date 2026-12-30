@@ -36,7 +36,7 @@ pub use form::{
 pub use home::{HomeAsk, HomeLoad, load_home_with};
 pub use item::load_item_detail_with;
 pub use pull::{
-    load_branches_with, load_builds_with, load_compare_with, load_overview_with, load_repos_with,
+    load_branches_with, load_builds_with, load_compare_with, load_contributors_with, load_overview_with, load_repos_with,
 };
 pub use read::{Data, Read, read_with};
 pub(crate) use form::{item_comment, person, plain, raw_item, stored_as_markdown};
@@ -117,26 +117,45 @@ pub(crate) fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync)
 /// User-entered filter for finding work items across configured projects.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskFilter {
-    pub assignee: String,
-    pub tag: String,
-    pub state: String,
-    pub kind: String,
+    pub assignees: Vec<String>,
+    pub tags: Vec<String>,
+    pub states: Vec<String>,
+    pub kinds: Vec<String>,
     pub text: String,
+}
+
+/// True when the category is empty, or when any selected value matches. Values inside one
+/// category are ORed together; callers AND the categories together.
+fn any_value_matches<'a>(values: impl IntoIterator<Item = &'a str>, want: impl Fn(&str) -> bool) -> bool {
+    let mut any = false;
+    for value in values {
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        any = true;
+        if want(value) {
+            return true;
+        }
+    }
+    !any
 }
 
 impl TaskFilter {
     pub fn is_empty(&self) -> bool {
-        [&self.assignee, &self.tag, &self.state, &self.kind, &self.text].iter().all(|v| v.trim().is_empty())
+        let blank = |values: &[String]| values.iter().all(|value| value.trim().is_empty());
+        blank(&self.assignees) && blank(&self.tags) && blank(&self.states) && blank(&self.kinds) && self.text.trim().is_empty()
     }
 
     /// Local matching used by the demo data and tests.
     pub fn matches(&self, item: &WorkItem) -> bool {
         let has = |value: &str, wanted: &str| value.to_lowercase().contains(&wanted.trim().to_lowercase());
-        let tags = || item.tags.split(';').map(str::trim);
-        (self.assignee.trim().is_empty() || has(&item.assigned_to, &self.assignee))
-            && (self.tag.trim().is_empty() || tags().any(|t| has(t, &self.tag)))
-            && (self.state.trim().is_empty() || has(&item.state, &self.state))
-            && (self.kind.trim().is_empty() || has(&item.kind, &self.kind))
+        let item_tags: Vec<&str> = item.tags.split(';').map(str::trim).filter(|tag| !tag.is_empty()).collect();
+        let tag_values = self.tags.iter().flat_map(|tag| tag.split(';'));
+        any_value_matches(self.assignees.iter().map(String::as_str), |wanted| has(&item.assigned_to, wanted))
+            && any_value_matches(tag_values, |wanted| item_tags.iter().any(|tag| has(tag, wanted)))
+            && any_value_matches(self.states.iter().map(String::as_str), |wanted| has(&item.state, wanted))
+            && any_value_matches(self.kinds.iter().map(String::as_str), |wanted| has(&item.kind, wanted))
             && (self.text.trim().is_empty() || has(&item.title, &self.text))
     }
 }
@@ -428,12 +447,18 @@ fn projects(session: &Session) -> Result<Vec<String>, AdoError> {
     })
 }
 
-fn pull_requests_in(session: &Session, project: Option<&str>, id: &str, role: &str) -> Result<Vec<Value>, AdoError> {
+fn pull_requests_in_status(
+    session: &Session,
+    project: Option<&str>,
+    id: &str,
+    role: &str,
+    status: &str,
+) -> Result<Vec<Value>, AdoError> {
     let scope = project.map(|p| format!("/{}", segment(p))).unwrap_or_default();
     let mut found = Vec::new();
     for page in 0..PAGES {
         let url = format!(
-            "{BASE}/{}{scope}/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.{role}={}\
+            "{BASE}/{}{scope}/_apis/git/pullrequests?searchCriteria.status={status}&searchCriteria.{role}={}\
              &$top={PAGE}&$skip={}&api-version=7.1",
             session.connection.org,
             segment(id),
@@ -448,6 +473,14 @@ fn pull_requests_in(session: &Session, project: Option<&str>, id: &str, role: &s
         }
     }
     Ok(found)
+}
+
+fn pull_requests_in(session: &Session, project: Option<&str>, id: &str, role: &str) -> Result<Vec<Value>, AdoError> {
+    pull_requests_in_status(session, project, id, role, "active")
+}
+
+fn all_pull_requests_in(session: &Session, project: Option<&str>, id: &str, role: &str) -> Result<Vec<Value>, AdoError> {
+    pull_requests_in_status(session, project, id, role, "all")
 }
 
 fn completed_pull_requests_in(session: &Session, project: Option<&str>, id: &str, role: &str) -> Result<Vec<Value>, AdoError> {
@@ -503,6 +536,10 @@ fn gather_pull_requests(session: &Session, ids: &[&str], only: &[String], read: 
 
 fn my_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
     gather_pull_requests(session, ids, only, pull_requests_in)
+}
+
+fn all_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
+    gather_pull_requests(session, ids, only, all_pull_requests_in)
 }
 
 fn my_completed_pull_requests(session: &Session, ids: &[&str], only: &[String]) -> (Vec<Value>, Vec<AdoError>) {
@@ -574,6 +611,9 @@ fn pull_request(value: &Value, sessions: &[&Session], finder: &Session) -> Optio
         conflicts: text(value, "/mergeStatus") == "conflicts",
         open_threads: 0,
         threads_loaded: false,
+        main_contributor: String::new(),
+        main_contributor_commits: 0,
+        contributors_loaded: false,
     })
 }
 
