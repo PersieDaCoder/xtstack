@@ -4,7 +4,7 @@ use clap::Subcommand;
 use serde_json::json;
 use xtstack_core::live::{
     HomeAsk, load_any_with, load_branches_with, load_builds_with, load_compare_with, load_home_with,
-    load_overview_with, load_repos_with, parse_link,
+    load_overview_with, load_repos_with, parse_link, parse_remote, branch_item,
 };
 use xtstack_core::home::PrWatch;
 use xtstack_core::model::{MergeStrategy, Person, PrKey, PrOverview, PrStatus, Project, Side, ThreadStatus, Vote};
@@ -13,7 +13,7 @@ use xtstack_core::write::{
     Finish, MergeOptions, NewPr, Note, NoteTarget, PrEdit, Review, Spot, Swap, Write,
 };
 
-use crate::context::Context;
+use crate::context::{Context, normalise_org};
 use crate::items::resolve_person;
 use crate::output::text_columns;
 use crate::util::{write_error, write_ok};
@@ -115,18 +115,18 @@ pub enum PrCmd {
     },
     /// Create a pull request
     Create {
-        /// Repository name
+        /// Repository name (default: from the `origin` remote, which also gives --org and --project)
         #[arg(long)]
-        repo: String,
-        /// Source branch name
+        repo: Option<String>,
+        /// Source branch name (default: the current git branch, linking the work item ID it starts with)
         #[arg(long)]
-        source: String,
+        source: Option<String>,
         /// Target branch name
         #[arg(long)]
         target: String,
-        /// Pull request title
+        /// Pull request title (default: the last commit subject of the source branch)
         #[arg(long)]
-        title: String,
+        title: Option<String>,
         /// Pull request description
         #[arg(long)]
         description: Option<String>,
@@ -792,19 +792,46 @@ fn resolve_thread(id: String, thread: u32, status: String, ctx: &Context) -> Res
 
 #[allow(clippy::too_many_arguments)]
 fn create(
-    repo: String,
-    source: String,
+    repo: Option<String>,
+    source: Option<String>,
     target: String,
-    title: String,
+    title: Option<String>,
     description: Option<String>,
     description_file: Option<PathBuf>,
     draft: bool,
     reviewer: Vec<String>,
     required_reviewer: Vec<String>,
-    work_item: Vec<u32>,
+    mut work_item: Vec<u32>,
     ctx: &Context,
 ) -> Result<(), String> {
-    let place = ctx.write_place(true)?;
+    let source = match source {
+        Some(source) => source,
+        None => {
+            let branch = git(&["branch", "--show-current"]).map_err(|e| format!("pass --source: {e}"))?;
+            if branch.is_empty() {
+                return Err("not on a branch; pass --source".into());
+            }
+            if work_item.is_empty() {
+                work_item.extend(branch_item(&branch));
+            }
+            branch
+        }
+    };
+    let (place, repo) = match repo {
+        Some(repo) => (ctx.write_place(true)?, repo),
+        None => {
+            let url = git(&["remote", "get-url", "origin"]).map_err(|e| format!("pass --repo: {e}"))?;
+            // The URL is not echoed: it can hold a password.
+            let remote = parse_remote(&url).ok_or("origin is not an Azure DevOps repository; pass --repo")?;
+            let org = normalise_org(ctx.options.org.as_deref().unwrap_or(&remote.org))?;
+            let project = ctx.options.project.clone().unwrap_or(remote.project);
+            (ctx.write_place_for(&org, &project, true)?, remote.repo)
+        }
+    };
+    let title = match title {
+        Some(title) => title,
+        None => git(&["log", "-1", "--format=%s", "--end-of-options", &source, "--"]).map_err(|e| format!("pass --title: {e}"))?,
+    };
     let description = match (description, description_file) {
         (_, Some(path)) => std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?,
         (Some(text), None) => text,
@@ -818,12 +845,40 @@ fn create(
         reviewers.push((resolve_reviewer(ctx, &place, &wanted)?, true));
     }
     let new = NewPr { place, repo, source, target, title, description, draft, reviewers, items: work_item };
-    ctx.format.line(&format!("Create pull request {} -> {} in {}/{} as {}", new.source, new.target, new.place.org, new.place.project, new.place.account));
+    if ctx.format.json && ctx.options.dry_run {
+        return ctx.format.data(&json!({
+            "dry_run": true,
+            "action": "create",
+            "writing_as": new.place.account,
+            "org": new.place.org,
+            "project": new.place.project,
+            "repo": new.repo,
+            "source": new.source,
+            "target": new.target,
+            "title": new.title,
+            "draft": new.draft,
+            "work_items": new.items,
+        }));
+    }
+    ctx.format.line(&format!("Create pull request {} -> {} in {}/{}/{} as {}", new.source, new.target, new.place.org, new.place.project, new.repo, new.place.account));
+    ctx.format.line(&format!("  title: {}", new.title));
+    if !new.items.is_empty() {
+        let ids: Vec<String> = new.items.iter().map(|id| format!("#{id}")).collect();
+        ctx.format.line(&format!("  work items: {}", ids.join(", ")));
+    }
     if !ctx.confirm("Create this pull request.")? {
         return Ok(());
     }
     let receipt = ctx.write(&Write::CreatePr(new)).map_err(write_error)?;
     write_ok(ctx, &receipt)
+}
+
+fn git(args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new("git").args(args).output().map_err(|e| format!("cannot run git: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 #[allow(clippy::too_many_arguments)]

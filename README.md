@@ -176,6 +176,8 @@ xtstack sprint items --sprint "Sprint 17"
 xtstack meta types
 
 # Pull requests
+# Inside an Azure DevOps clone, create reads the repository, branch, title and work item from git.
+xtstack pr create --target develop --dry-run
 xtstack pr list --to-review
 # Filters combine with AND; repeat a filter (or comma-separate values) for OR.
 xtstack pr list --repo TMRW-Graph --contributor "Veronica" --status merge-conflicts --json

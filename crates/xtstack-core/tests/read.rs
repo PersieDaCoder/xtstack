@@ -54,6 +54,41 @@ fn links_and_ids_are_understood() {
 }
 
 #[test]
+fn a_git_remote_names_the_repository() {
+    let at = |project: &str, repo: &str| Some(Remote { org: "contoso".into(), project: project.into(), repo: repo.into() });
+    for (typed, wanted) in [
+        ("https://dev.azure.com/contoso/Alpha%20-%20B/_git/web", at("Alpha - B", "web")),
+        ("https://contoso@dev.azure.com/contoso/Alpha/_git/web/", at("Alpha", "web")),
+        ("https://contoso.visualstudio.com/DefaultCollection/Alpha/_git/web", at("Alpha", "web")),
+        ("https://contoso.visualstudio.com/_git/web", at("web", "web")),
+        ("git@ssh.dev.azure.com:v3/contoso/Alpha%20B/web", at("Alpha B", "web")),
+        ("ssh://git@ssh.dev.azure.com/v3/contoso/Alpha/web", at("Alpha", "web")),
+        ("contoso@vs-ssh.visualstudio.com:v3/contoso/Alpha/web", at("Alpha", "web")),
+        ("https://github.com/contoso/web.git", None),
+        ("git@ssh.dev.azure.com:v3/contoso/web", None),
+        ("https://dev.azure.com/contoso/Alpha/_git/", None),
+    ] {
+        assert_eq!(parse_remote(typed), wanted, "{typed}");
+    }
+}
+
+#[test]
+fn a_branch_name_gives_its_work_item() {
+    for (branch, wanted) in [
+        ("fix/25107-venue-check", Some(25107)),
+        ("22208-enhance-interests", Some(22208)),
+        ("users/sam/43731", Some(43731)),
+        ("release/2026-12", None),
+        ("backup/20261228", None),
+        ("feature/43731abc", None),
+        ("feature/v2-report", None),
+        ("main", None),
+    ] {
+        assert_eq!(branch_item(branch), wanted, "{branch}");
+    }
+}
+
+#[test]
 fn an_id_is_looked_for_in_every_organization() {
     let one = |id: u32| values(json!([{"id": id, "rev": 1, "fields": {"System.TeamProject": "Alpha", "System.State": "Closed"}}]));
     let fake = signed()

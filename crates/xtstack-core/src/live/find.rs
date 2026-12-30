@@ -3,6 +3,7 @@ use url::Url;
 use super::form::item_comments;
 use super::hub::{RESULT_LIMIT, Readers, base, notes, read_items};
 use super::pull::raw_pr;
+use crate::accounts::decode;
 use super::*;
 use crate::model::{Board, BoardColumn, ItemComment, ItemRef, ItemSet};
 
@@ -44,6 +45,60 @@ pub fn parse_link(typed: &str) -> Option<Link> {
     let asked = url.query_pairs().find(|(name, _)| name.eq_ignore_ascii_case("workitem")).and_then(|(_, id)| id.parse().ok());
     let edit = path.iter().any(|p| p.eq_ignore_ascii_case("_workitems"));
     asked.or_else(|| after("edit").filter(|_| edit)).or_else(|| after("_workitems")).map(|id| Link::Item { org, id })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remote {
+    pub org: String,
+    pub project: String,
+    pub repo: String,
+}
+
+/// Reads an Azure DevOps git remote, HTTPS or SSH.
+pub fn parse_remote(remote: &str) -> Option<Remote> {
+    let remote = remote.trim().trim_end_matches('/');
+    let bare = remote.strip_prefix("ssh://").unwrap_or(remote);
+    let ssh = bare.split_once('@').and_then(|(_, at)| {
+        let path = at.strip_prefix("ssh.dev.azure.com").or_else(|| at.strip_prefix("vs-ssh.visualstudio.com"))?;
+        path.strip_prefix([':', '/'])?.strip_prefix("v3/")
+    });
+    let (org, project, repo) = if let Some(path) = ssh {
+        let mut parts = path.split('/');
+        let found = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        (found.0.to_string(), found.1.to_string(), found.2.to_string())
+    } else {
+        let url = Url::parse(remote).ok().filter(|u| u.scheme() == "https")?;
+        let host = url.host_str()?.to_lowercase();
+        let mut path: Vec<&str> = url.path_segments()?.collect();
+        let org = match host.strip_suffix(".visualstudio.com") {
+            Some(org) => org.to_string(),
+            None if host == "dev.azure.com" && !path.is_empty() => path.remove(0).to_string(),
+            None => return None,
+        };
+        let at = path.iter().position(|p| *p == "_git")?;
+        let repo = *path.get(at + 1)?;
+        // A repository named like its project has no project segment.
+        let project = path[..at].last().copied().filter(|p| *p != "DefaultCollection").unwrap_or(repo);
+        (org, project.to_string(), repo.to_string())
+    };
+    if org.is_empty() || project.is_empty() || repo.is_empty() {
+        return None;
+    }
+    Some(Remote { org, project: decode(&project), repo: decode(&repo) })
+}
+
+/// The work item ID a branch name starts with, as in `fix/25107-venue-check`.
+pub fn branch_item(branch: &str) -> Option<u32> {
+    let last = branch.rsplit('/').next()?;
+    let end = last.find(|c: char| !c.is_ascii_digit()).unwrap_or(last.len());
+    // shortcut: 5 to 7 digits so years and dates are not read as IDs; widen for organizations with shorter IDs.
+    if !(5..=7).contains(&end) || !matches!(last[end..].chars().next(), None | Some('-' | '_')) {
+        return None;
+    }
+    last[..end].parse().ok()
 }
 
 pub fn load_any_with(transport: &dyn Transport, found: Import, link: &Link) -> Matches {

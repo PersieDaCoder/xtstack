@@ -86,6 +86,32 @@ fn completions_are_generated() {
 }
 
 #[test]
+fn pr_create_reads_the_branch_and_the_remote_from_git() {
+    let root = temp("pr-git");
+    for args in [
+        ["init", "-q"].as_slice(),
+        ["symbolic-ref", "HEAD", "refs/heads/fix/25107-venue-check"].as_slice(),
+        ["remote", "add", "origin", "https://dev.azure.com/contoso/Alpha%20B/_git/web"].as_slice(),
+    ] {
+        assert!(Command::new("git").args(args).current_dir(&root).status().unwrap().success(), "{args:?}");
+    }
+    let output = Command::new(bin())
+        .args(["pr", "create", "--target", "develop", "--dry-run"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("RUNE_DIRS_ROOT", &root)
+        .env_remove("XTSTACK_PAT")
+        .env_remove("XTSTACK_ORG")
+        .env_remove("XTSTACK_PROJECT")
+        .env_remove("XTSTACK_ACCOUNT")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("contoso/Alpha B"), "{stderr}");
+}
+
+#[test]
 fn pr_list_help_lists_the_query_filters() {
     let root = temp("pr-help");
     let (code, stdout, stderr) = run(&root, &["pr", "list", "--help"]);

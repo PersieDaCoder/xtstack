@@ -100,6 +100,10 @@ xtstack pr comment 123 --reply 55 --text "Fixed" --yes
 xtstack pr resolve 123 --thread 55 --status fixed --yes
 xtstack pr vote 123 --vote approve --yes
 
+# Inside an Azure DevOps clone: repo, org and project come from `origin`, the source from the
+# current branch, the title from its last commit, and a leading ID (fix/25107-x) is linked.
+# Push the branch first. Check the values with --dry-run.
+xtstack pr create --target main --dry-run
 xtstack pr create --repo my-repo --source feature/x --target main \
   --title "Fix login" --description "Body" --reviewer user@example.com --yes
 xtstack pr edit 123 --title "New title" --publish --yes
