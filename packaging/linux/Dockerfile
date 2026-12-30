@@ -3,7 +3,7 @@ FROM rust:1.99.1-bookworm AS rust
 FROM ubuntu:22.04
 RUN apt-get update \
  && case "$(dpkg --print-architecture)" in arm64) other=x86-64;; *) other=aarch64;; esac \
- && apt-get install -y --no-install-recommends ca-certificates git build-essential binutils file python3 \
+ && apt-get install -y --no-install-recommends ca-certificates git build-essential binutils file \
       gcc-$other-linux-gnu g++-$other-linux-gnu \
       mesa-vulkan-drivers libvulkan1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libx11-6 libxcb1 libfontconfig1 \
       dbus gnome-keyring desktop-file-utils xvfb \
