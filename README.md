@@ -36,7 +36,7 @@ Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0.
 
 Get the files from the [Releases page](https://github.com/PersieDaCoder/xtstack/releases/latest). `SHA256SUMS` lists the checksums.
 
-XTStack checks GitHub for the latest release when it starts. **Settings > Updates** shows the current version, checks again and opens the release page.
+XTStack checks GitHub for the latest release when it starts. **Settings > Updates** shows the current version, checks again, and can download and install a newer release in place: macOS replaces the app bundle, Windows runs the setup silently, and Linux replaces an AppImage. Every download is verified against the release's `SHA256SUMS` before it is installed, and the app restarts into the new version. Linux packages (deb, rpm, pkg.tar.zst), portable Windows copies, and development builds cannot update themselves; they keep the **Open release** button. Versions before the first OTA-capable build only open the release page, so that first copy is a manual install.
 
 ### Windows
 
