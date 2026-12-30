@@ -38,6 +38,7 @@ pub enum Act {
     Restore(Spot, String),
     Open(String),
     Pr(String),
+    Update,
 }
 
 impl Act {
@@ -45,6 +46,7 @@ impl Act {
         match self {
             Act::Restore(..) => "Restore".into(),
             Act::Open(key) | Act::Pr(key) => format!("Open {}", key.rsplit('/').next().unwrap_or_default()),
+            Act::Update => "Restart".into(),
         }
     }
 }
@@ -420,6 +422,7 @@ impl App {
                 self.open_pr_key(&key);
                 self.focus_screen(tx);
             }
+            Act::Update => self.restart_update(tx),
         }
     }
 

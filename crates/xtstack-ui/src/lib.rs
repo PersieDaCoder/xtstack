@@ -32,7 +32,7 @@ mod work;
 use rune::{AppSpec, Cx, El, Tx, col, el, icon, row};
 use rune_kit::{Combobox, ComboboxOption};
 
-use app::{ADD_PLACE, ALL_PROJECTS, App, PROJECT_KEY, ProjectChoice, Screen, left_text};
+use app::{ADD_PLACE, ALL_PROJECTS, App, InstallState, PROJECT_KEY, ProjectChoice, Screen, left_text};
 use parts::{Look, chevron, combo, label, pill, rule, words};
 use theme::{body_style, space, tone};
 
@@ -338,13 +338,24 @@ pub(crate) fn account_button_limit(s: &App, k: &rune_kit::Kit, max_w: f32) -> El
 }
 
 fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
-    let update = s.update.available_version().map(|version| {
-        pill(k, &format!("Get {version}"), Look::Quiet)
-            .help(format!("XTStack {version} is available. Open the release page to download it"))
-            .on_press(|s: &mut App, tx: &mut Tx| s.open_update(tx))
-            .build(k)
-            .key("update-available")
-    });
+    let update = match &s.install {
+        InstallState::Ready { .. } => Some(
+            pill(k, "Restart to update", Look::Quiet)
+                .help("Restart XTStack to finish installing the update")
+                .on_press(|s: &mut App, tx: &mut Tx| s.restart_update(tx))
+                .build(k)
+                .key("update-available"),
+        ),
+        InstallState::Downloading { version } => Some(pill(k, &format!("Updating to {version}"), Look::Quiet).disabled(true).build(k).key("update-available")),
+        InstallState::Installing { .. } => Some(pill(k, "Restarting...", Look::Quiet).disabled(true).build(k).key("update-available")),
+        _ => s.update.available_version().map(|version| {
+            pill(k, &format!("Update to {version}"), Look::Quiet)
+                .help(format!("Download and install XTStack {version}"))
+                .on_press(|s: &mut App, _: &mut Tx| s.install_update())
+                .build(k)
+                .key("update-available")
+        }),
+    };
     let busy = s.refreshing || s.loading;
     let sync = parts::icon_pill(
         k,

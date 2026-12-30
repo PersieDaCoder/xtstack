@@ -67,7 +67,7 @@ fn run_live() -> ExitCode {
     let (chores, work) = channel();
     let (house, teller) = (shelf.clone(), post.clone());
     std::thread::spawn(move || keep_house(&house, &teller, work));
-    let hub = Hub { desk, shelf, queries: folder.join("queries.json"), post, spawn: |name, work| drop(rune::task::spawn(name, work)), chores };
+    let hub = Hub { desk, shelf, queries: folder.join("queries.json"), data, post, spawn: |name, work| drop(rune::task::spawn(name, work)), chores };
     let clicks = hub.post.clone();
     rune_notify::on_click(move |click| {
         if let Some((target, thread)) = clicked(&click) {
