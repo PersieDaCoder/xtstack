@@ -199,7 +199,22 @@ pub enum Command {
     },
 }
 
+/// The derived clap builder for the whole command tree needs more stack in a
+/// debug build than the 1 MB main thread gets on Windows. Run the CLI on a
+/// thread with room to spare.
+const STACK_SIZE: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .name("xtstack".into())
+        .stack_size(STACK_SIZE)
+        .spawn(run_cli)
+        .expect("start the xtstack thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn run_cli() -> ExitCode {
     let cli = Cli::parse();
     let options = cli.options();
     let json = cli.json;
