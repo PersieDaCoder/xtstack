@@ -221,7 +221,11 @@ fn table_cells_sit_on_the_screen_gutter() {
 #[test]
 fn home_column_heads_line_up_with_their_values() {
     let page = Page::scene("home", true);
-    for (head, value) in [("Approved", "1 of 2"), ("Builds", "2/2"), ("Threads", "3 open")] {
+    for (head, value) in [
+        ("Approved", "1 of 2"),
+        ("Builds", "2/2"),
+        ("Threads", "3 open"),
+    ] {
         let head = text_at(&page, head, 400.0);
         let value = text_at(&page, value, 400.0);
         assert!(
@@ -334,24 +338,24 @@ fn taskboard_cards_keep_one_height_per_structure() {
 }
 
 #[test]
-fn inbox_meta_columns_share_a_right_edge_and_accounts_stays_last() {
+fn inbox_columns_share_a_left_edge_and_accounts_stays_last() {
     let page = Page::scene("inbox", true);
-    let rights: Vec<f32> = page
+    let lefts: Vec<f32> = page
         .all()
         .into_iter()
-        .filter(|e| e.key.as_deref() == Some("updated"))
-        .map(|e| e.rect[0] + e.rect[2])
+        .filter(|e| e.key.as_deref() == Some("updated") && e.help.is_some())
+        .map(|e| e.rect[0])
         .collect();
     assert!(
-        rights.len() > 2,
+        lefts.len() > 2,
         "expected several inbox rows, got {}",
-        rights.len()
+        lefts.len()
     );
-    let min = rights.iter().copied().fold(f32::INFINITY, f32::min);
-    let max = rights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let min = lefts.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = lefts.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     assert!(
         max - min < 0.6,
-        "Updated values end at different x positions: {min}..{max}"
+        "Updated values start at different x positions: {min}..{max}"
     );
 
     let count = page.get("pr-count").unwrap().rect;

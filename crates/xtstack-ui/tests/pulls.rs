@@ -367,6 +367,12 @@ fn a_picture_in_a_review_comment_is_uploaded_before_the_review() {
     assert_eq!(review.notes[0].text, format!("See ![shot.png]({url})"));
 }
 
+/// Every label inside a row: what a screen reader says for it.
+fn spoken(page: &Page, key: &str) -> String {
+    let root = page.get(key).unwrap_or_else(|| panic!("no pull request row {key}")).path;
+    page.all().into_iter().filter(|e| e.path.starts_with(&root)).filter_map(|e| e.label).collect::<Vec<_>>().join("\n")
+}
+
 #[test]
 fn a_new_push_marks_an_active_pull_request_as_having_news() {
     let mut page = page();
@@ -397,9 +403,9 @@ fn a_new_push_marks_an_active_pull_request_as_having_news() {
         s.receive_home(Ok(xtstack_core::live::HomeLoad { data, retry_after: None }));
     });
     page.settle();
-    let row = page.get(&key).unwrap_or_else(|| panic!("no pull request row {key}"));
+    let spoken = spoken(&page, &key);
     assert!(page.rt.state.pr_visible.contains(&at));
-    assert!(row.label.as_deref().is_some_and(|label| label.contains("New push")), "{:?}", row.label);
+    assert!(spoken.contains("New push"), "{spoken}");
     assert!(!page.under(&key).contains("New push"), "status tags must stay off the row: {}", page.under(&key));
 }
 
@@ -493,9 +499,9 @@ fn a_pull_request_with_my_commit_is_mine_and_shows_its_checks() {
         s.set_tab(Tab::Active);
     });
     page.settle();
-    let row = page.get(&key).unwrap_or_else(|| panic!("no pull request row {key}"));
+    let spoken = spoken(&page, &key);
     assert!(page.rt.state.pr_visible.contains(&at));
-    assert!(row.label.as_deref().is_some_and(|label| label.contains("Checks failed")), "{:?}", row.label);
+    assert!(spoken.contains("Checks failed"), "{spoken}");
     assert!(!page.under(&key).contains("Checks failed"), "status tags must stay off the row: {}", page.under(&key));
     page.rt.update(|s, _| s.set_tab(Tab::Mine));
     page.settle();

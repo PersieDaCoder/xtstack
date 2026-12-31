@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rune::{ColorScheme, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::diff::{DiffState, LineRange};
-use rune_kit::{ComboboxState, FileNode, FileTree, TableState, TreeModel};
+use rune_kit::{ComboboxState, FileNode, FileTree, SortDir, TableState, TreeModel};
 use xtstack_core::dates::Day;
 use xtstack_core::live::{Reply, Request};
 use xtstack_core::model::{
@@ -17,6 +17,7 @@ use xtstack_core::write::WriteError;
 use crate::demo;
 
 mod accounts;
+mod agent;
 mod board;
 mod create;
 mod dash;
@@ -43,6 +44,7 @@ mod writes;
 pub use accounts::{
     ADD_PLACE, Flow, Goal, Keyring, Sender, Step, WARN_DAYS, Wait, days_left, left_text,
 };
+pub use agent::Agent;
 pub use board::{Board, Totals, is_done};
 pub use create::{CREATE_TITLE, KINDS, NewItem, template};
 pub use dash::{
@@ -361,6 +363,7 @@ pub struct App {
     pub pr_contributor_pick: ComboboxState,
     pub pr_visible: Vec<usize>,
     pub pr_table: TableState,
+    pub pr_sort: Option<(String, bool)>,
     pub open_pr: Option<PullRequest>,
     pub pr_loading: bool,
     pub pr_error: Option<String>,
@@ -440,6 +443,7 @@ pub struct App {
     pub splits: HashMap<String, Split>,
     pub linker: Option<Linker>,
     pub shots: Shots,
+    pub agent: Agent,
 }
 
 impl App {
@@ -519,6 +523,7 @@ impl App {
             pr_contributor_pick: ComboboxState::default(),
             pr_visible: Vec::new(),
             pr_table: TableState::new(),
+            pr_sort: None,
             open_pr: None,
             pr_loading: false,
             pr_error: None,
@@ -595,6 +600,7 @@ impl App {
             splits: HashMap::new(),
             linker: None,
             shots: Shots::default(),
+            agent: Agent::default(),
         }
     }
 
@@ -1253,6 +1259,18 @@ impl App {
         });
     }
 
+    /// Sorts one list by a column, as a click on its header does.
+    pub fn sort_list(&mut self, home: Screen, column: &str, down: bool) {
+        let dir = if down { SortDir::Descending } else { SortDir::Ascending };
+        self.grid_mut(home).set_sort(column, dir);
+        match home {
+            Screen::Sprint => self.sort_board(column, down),
+            Screen::Query => self.sort_results(column, down),
+            Screen::Inbox => self.sort_prs(column, down),
+            _ => self.sort_by(column, down),
+        }
+    }
+
     pub fn sort_by(&mut self, column: &str, down: bool) {
         self.sort = Some((column.to_owned(), down));
         self.resort();
@@ -1311,6 +1329,7 @@ impl App {
         match home {
             Screen::Sprint => &self.board.table,
             Screen::Query => &self.queries.table,
+            Screen::Inbox => &self.pr_table,
             _ => &self.table,
         }
     }
@@ -1319,6 +1338,7 @@ impl App {
         match home {
             Screen::Sprint => &mut self.board.table,
             Screen::Query => &mut self.queries.table,
+            Screen::Inbox => &mut self.pr_table,
             _ => &mut self.table,
         }
     }
@@ -2033,8 +2053,7 @@ impl App {
                     .filter(|key| self.pr_visible.iter().any(|&i| self.pr_key(i) == *key))
                     .or_else(|| self.pr_visible.first().map(|&i| self.pr_key(i)));
                 if let Some(key) = key {
-                    self.pr_table.select(&key);
-                    tx.scroll_into_view(key);
+                    self.pr_table.reveal(key, tx);
                     tx.focus("table", ring);
                 }
             }
@@ -2394,6 +2413,7 @@ impl App {
         self.tick_shots(tx);
         self.tick_home(tx);
         self.tick_live(tx);
+        self.tick_agent(tx);
         self.tick_drafts(now, tx);
         self.tick_widths(now, tx);
         self.tick_notice(now, tx)

@@ -306,14 +306,14 @@ fn table_rows_are_tall_enough_to_click_easily() {
 
     let inbox = Page::scene("inbox", true);
     let key = inbox.rt.state.pr_key(inbox.rt.state.pr_visible[0]);
-    assert!(inbox.get(&key).unwrap().rect[3] >= 64.0, "pull request row is too short");
+    assert!(inbox.get(&key).unwrap().rect[3] >= xtstack_ui::theme::ROW_H, "pull request row is too short");
 }
 
 #[test]
 fn pull_request_list_is_ado_like_and_has_no_abandoned_tab() {
     let mut page = Page::scene("inbox", true);
     assert!(page.has("inbox-head") && page.under("inbox-head").contains("Pull requests"));
-    assert!(page.has("inbox-tabs") && page.has("pr-board"));
+    assert!(page.has("inbox-tabs"));
     assert!(!page.has("pr-group") && !page.says("Created by me"), "the tab already groups the list; the duplicate group row must be gone");
     assert!(!page.has("new-pull") && !page.has("open-review"), "the PR list header has no text action buttons");
     for name in ["Mine", "Active", "Completed"] {
@@ -332,15 +332,16 @@ fn pull_request_list_is_ado_like_and_has_no_abandoned_tab() {
     assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Completed));
     page.click("tab-mine");
     assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.holds_mine(&page.rt.state.prs[i])));
-    assert!(!page.all().iter().any(|e| e.role == "columnheader"), "the dense table header should be gone");
+    for name in ["ID", "TITLE", "REPOSITORY", "AUTHOR", "STATUS", "THREADS", "UPDATED"] {
+        assert!(page.all().iter().any(|e| e.role == "columnheader" && e.label.iter().chain(&e.text).any(|t| t.eq_ignore_ascii_case(name))), "no column header {name}");
+    }
 
     let state = &page.rt.state;
     let index = state.pr_visible[0];
     let pr = &state.prs[index];
     let key = state.pr_key(index);
     let row = page.get(&key).unwrap_or_else(|| panic!("no row {key}"));
-    assert_eq!(row.role, "option");
-    assert!(row.rect[3] >= 64.0, "the row is not comfortable to click: {:?}", row.rect);
+    assert!(row.rect[3] >= xtstack_ui::theme::ROW_H, "the row is not comfortable to click: {:?}", row.rect);
     let text = page.under(&key);
-    assert!(text.contains(&pr.title) && text.contains(&pr.author) && text.contains("into develop"), "{text}");
+    assert!(text.contains(&pr.title) && text.contains(&pr.author) && text.contains(&pr.repo), "{text}");
 }

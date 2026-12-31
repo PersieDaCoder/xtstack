@@ -11,6 +11,8 @@ pub struct SettingsForm {
     pub emails: Vec<(String, TextEdit)>,
     pub log: Vec<WriteLog>,
     pub table: TableTab,
+    /// The warning before agents may move the window.
+    pub ask_agents: bool,
 }
 
 pub const SCALES: [u16; 6] = [70, 80, 90, 100, 110, 125];
@@ -24,16 +26,23 @@ pub enum TableTab {
     Work,
     Sprint,
     Query,
+    Prs,
 }
 
 impl TableTab {
-    pub const ALL: [TableTab; 3] = [TableTab::Work, TableTab::Sprint, TableTab::Query];
+    pub const ALL: [TableTab; 4] = [
+        TableTab::Work,
+        TableTab::Sprint,
+        TableTab::Query,
+        TableTab::Prs,
+    ];
 
     pub fn home(self) -> Screen {
         match self {
             TableTab::Work => Screen::Work,
             TableTab::Sprint => Screen::Sprint,
             TableTab::Query => Screen::Query,
+            TableTab::Prs => Screen::Inbox,
         }
     }
 
@@ -42,6 +51,7 @@ impl TableTab {
             TableTab::Work => "work",
             TableTab::Sprint => "sprint",
             TableTab::Query => "query",
+            TableTab::Prs => "prs",
         }
     }
 
@@ -50,6 +60,7 @@ impl TableTab {
             TableTab::Work => "Work",
             TableTab::Sprint => "Sprint backlog",
             TableTab::Query => "Query results",
+            TableTab::Prs => "Pull requests",
         }
     }
 
@@ -57,6 +68,7 @@ impl TableTab {
         match home {
             Screen::Sprint => TableTab::Sprint,
             Screen::Query => TableTab::Query,
+            Screen::Inbox => TableTab::Prs,
             _ => TableTab::Work,
         }
     }
@@ -164,7 +176,7 @@ impl App {
         };
         self.open_menu = None;
         self.font_picks = Default::default();
-        self.settings = Some(SettingsForm { emails, log, table });
+        self.settings = Some(SettingsForm { emails, log, table, ask_agents: false });
         // The ring is for keyboard use: a click on the gear moves focus here without it.
         let ring = tx.by_keys();
         tx.focus_when_shown(focus, ring);
@@ -246,6 +258,7 @@ impl App {
         match home {
             Screen::Sprint => &self.dash.settings.tables.sprint,
             Screen::Query => &self.dash.settings.tables.query,
+            Screen::Inbox => &self.dash.settings.tables.prs,
             _ => &self.dash.settings.tables.work,
         }
     }
@@ -254,6 +267,7 @@ impl App {
         match home {
             Screen::Sprint => &mut self.dash.settings.tables.sprint,
             Screen::Query => &mut self.dash.settings.tables.query,
+            Screen::Inbox => &mut self.dash.settings.tables.prs,
             _ => &mut self.dash.settings.tables.work,
         }
     }
@@ -333,6 +347,12 @@ impl App {
     pub fn table_visible_count(&self, home: Screen) -> usize {
         let choices = self.table_columns(home);
         let mut count = choices.iter().filter(|choice| choice.visible).count();
+        if home == Screen::Inbox
+            && self.project.is_some()
+            && self.table_column_visible(home, "org")
+        {
+            count -= 1;
+        }
         if home == Screen::Work {
             let visible = |id: &str| {
                 choices
@@ -379,7 +399,7 @@ impl App {
                     .into_iter()
                     .map(|choice| choice.id)
                     .collect();
-                prefs.hidden.iter().any(|id| !grid::is_identity(home, id)) || current != default
+                prefs.hidden != grid::hidden_by_default(home) || current != default
             }
         }
     }
@@ -465,7 +485,7 @@ impl App {
             prefs.widths.clear();
         } else {
             let prefs = self.table_prefs_mut(home);
-            prefs.hidden.clear();
+            prefs.hidden = grid::hidden_by_default(home);
             prefs.order.clear();
             prefs.widths.clear();
             let specs = grid::column_specs(home);
@@ -616,8 +636,21 @@ impl App {
         }
     }
 
+    /// Starts a list at its top with nothing selected. Its columns and its sort stay.
+    pub(super) fn fresh_table(&mut self, home: Screen) {
+        let sort = self
+            .grid(home)
+            .sort()
+            .map(|(column, dir)| (column.to_owned(), dir));
+        *self.grid_mut(home) = TableState::new();
+        self.apply_table_prefs(home);
+        if let Some((column, dir)) = sort {
+            self.grid_mut(home).set_sort(column, dir);
+        }
+    }
+
     pub fn apply_all_table_prefs(&mut self) {
-        for home in [Screen::Work, Screen::Sprint, Screen::Query] {
+        for home in TableTab::ALL.map(TableTab::home) {
             self.apply_table_prefs(home);
         }
     }

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent;
 mod hub;
 
 use std::process::ExitCode;
@@ -62,6 +63,7 @@ fn run_live() -> ExitCode {
     let app = asks_first(App::new(xtstack_ui::spec(|| State::empty(Mode::Live))).chrome(WINDOW));
     let handle = app.handle();
     let front = handle.clone();
+    let handle_front = handle.clone();
     let post: Post = Arc::new(move |change| handle.update(change));
     let shelf = Arc::new(Shelf::new(&data));
     let (chores, work) = channel();
@@ -78,6 +80,8 @@ fn run_live() -> ExitCode {
             clicks(Box::new(move |s, tx| s.open_event(&target, thread, tx)));
         }
     });
+    let raise = handle_front.clone();
+    agent::listen(&hub.data, false, hub.post.clone(), Arc::new(move || raise.focus()));
     app.on_ready(move |_| {
         let ready = hub.clone();
         (hub.post)(Box::new(move |s, tx| ready.install(s, tx)));
@@ -125,6 +129,10 @@ fn main() -> ExitCode {
     let app = asks_first(App::new(xtstack_ui::spec(State::demo)).chrome(WINDOW));
     let handle = app.handle();
     let staged = has("--scene");
+    if let Some(folders) = Folders::find() {
+        let (raise, asked) = (handle.clone(), handle.clone());
+        agent::listen(&folders.data, true, Arc::new(move |change| asked.update(change)), Arc::new(move || raise.focus()));
+    }
     app.on_ready(move |_| {
         if !staged {
             handle.update(|s: &mut State, tx| s.show(Screen::Home, tx));

@@ -86,8 +86,7 @@ fn pull_requests_are_sorted_by_latest_update_and_show_last_updated() {
     let at = state.pr_visible.iter().copied().find(|&i| state.prs[i].required || state.prs[i].conflicts).expect("no demo pull request with a flag");
     let key = state.pr_key(at);
     let row = page.under(&key);
-    assert!(row.contains("Updated"), "{row}");
-    for tag in ["Required", "Conflicts", "Draft", "NEW PUSH", "CHECKS QUEUED"] {
+    for tag in ["Required", "NEW PUSH", "CHECKS QUEUED"] {
         assert!(!row.contains(tag), "status tag {tag:?} is still on the row: {row}");
     }
     assert!(!row.lines().any(|line| line.ends_with(" d")), "the age is still shown: {row}");
@@ -99,7 +98,7 @@ fn pull_requests_are_sorted_by_latest_update_and_show_last_updated() {
     });
     page.settle();
     let row_text = page.under(&key);
-    assert!(row_text.contains("Updated Yesterday"), "{row_text}");
+    assert!(row_text.contains("Yesterday"), "{row_text}");
     assert!(!row_text.contains("24 d"), "{row_text}");
 }
 
@@ -124,7 +123,7 @@ fn pull_request_rows_distinguish_unresolved_from_resolved_comments() {
     let badge = page
         .all()
         .into_iter()
-        .find(|e| e.key.as_deref() == Some("threads") && e.path.starts_with(page.get(&key).unwrap().path.as_str()))
+        .find(|e| e.key.as_deref() == Some("threads") && e.help.is_some() && e.path.starts_with(page.get(&key).unwrap().path.as_str()))
         .expect("no comment state indicator");
     assert!(badge.help.as_deref().is_some_and(|h| h.contains("unresolved comment")), "{:?}", badge.help);
 
@@ -139,7 +138,7 @@ fn pull_request_rows_distinguish_unresolved_from_resolved_comments() {
     let badge = page
         .all()
         .into_iter()
-        .find(|e| e.key.as_deref() == Some("threads") && e.path.starts_with(page.get(&key).unwrap().path.as_str()))
+        .find(|e| e.key.as_deref() == Some("threads") && e.help.is_some() && e.path.starts_with(page.get(&key).unwrap().path.as_str()))
         .expect("no resolved comment indicator");
     assert_eq!(badge.help.as_deref(), Some("All comment threads are resolved"));
 
@@ -149,7 +148,7 @@ fn pull_request_rows_distinguish_unresolved_from_resolved_comments() {
     });
     page.settle();
     let root = page.get(&key).unwrap().path;
-    assert!(!page.all().iter().any(|e| e.key.as_deref() == Some("threads") && e.path.starts_with(&root)), "unknown comment state must not claim Resolved");
+    assert!(!page.all().iter().any(|e| e.key.as_deref() == Some("threads") && e.help.is_some() && e.path.starts_with(&root)), "unknown comment state must not claim Resolved");
 }
 
 #[test]
@@ -171,30 +170,20 @@ fn mine_hides_the_creator_filter_and_switching_tabs_clears_it() {
 }
 
 #[test]
-fn pull_request_statuses_tint_the_row_and_show_a_status_badge() {
+fn the_status_column_names_every_pull_request_status() {
     let mut page = Page::scene("inbox-active", true);
     let state = &page.rt.state;
     let draft = state.pr_visible.iter().copied().find(|&i| state.prs[i].draft).expect("no draft pull request");
     let auto = state.pr_visible.iter().copied().find(|&i| state.prs[i].auto_complete && !state.prs[i].draft).expect("no auto-complete pull request");
     let normal = state.pr_visible.iter().copied().find(|&i| !state.prs[i].draft && !state.prs[i].auto_complete).expect("no ordinary pull request");
-    let (draft, auto, normal) = (state.pr_key(draft), state.pr_key(auto), state.pr_key(normal));
-    let plain_fill = page.get(&normal).unwrap().fill.hex();
-    assert!(page.under(&normal).to_uppercase().contains("ACTIVE"), "the ordinary row needs a visible ACTIVE badge: {}", page.under(&normal));
-    for (key, status, help, badge) in [(&draft, "Draft", "Draft pull request", "DRAFT"), (&auto, "Auto-complete", "Auto-complete pull request", "AUTO-COMPLETE")] {
-        let row = page.get(key).unwrap();
-        assert_ne!(row.fill.hex(), plain_fill, "{status} must slightly tint its row");
-        assert_eq!(row.help.as_deref(), Some(help));
-        assert!(page.under(key).to_uppercase().contains(badge), "{status} needs a visible status badge: {}", page.under(key));
+    for (index, badge) in [(draft, "DRAFT"), (auto, "AUTO-COMPLETE"), (normal, "ACTIVE")] {
+        let row = page.under(&page.rt.state.pr_key(index)).to_uppercase();
+        assert!(row.contains(badge), "no {badge} badge: {row}");
     }
-    assert_ne!(page.get(&draft).unwrap().fill.hex(), page.get(&auto).unwrap().fill.hex());
 
     page.click("tab-completed");
-    let done = page.rt.state.pr_visible[0];
-    let key = page.rt.state.pr_key(done);
-    let row = page.get(&key).unwrap();
-    assert_eq!(row.help.as_deref(), Some("Completed pull request"));
-    assert_ne!(row.fill.hex(), plain_fill);
-    assert!(page.under(&key).to_uppercase().contains("COMPLETED"), "Completed needs a visible status badge: {}", page.under(&key));
+    let row = page.under(&page.rt.state.pr_key(page.rt.state.pr_visible[0])).to_uppercase();
+    assert!(row.contains("COMPLETED"), "Completed needs a visible status badge: {row}");
 }
 
 #[test]

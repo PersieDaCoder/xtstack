@@ -55,7 +55,8 @@ fn open_pr(page: &mut Page, fit: impl Fn(&xtstack_core::model::PullRequest) -> b
 
 #[test]
 fn conflicted_rows_say_merge_conflicts_even_when_comments_are_resolved() {
-    let page = Page::scene("inbox-active", true);
+    // Tall, because the table draws only the rows that show.
+    let page = Page::scene_at("inbox-active", true, (xtstack_ui::SIZE.0, 9000.0));
     let at = page
         .rt
         .state

@@ -435,13 +435,16 @@ fn user_typed_project_names_keep_their_case() {
 }
 
 #[test]
-fn inbox_active_keeps_the_vote_while_it_fits() {
+fn inbox_active_shows_the_vote_column_only_where_it_fits() {
     for scale in [100, 110, 125] {
-        let page = scene_at_scale("inbox-active", SMALL, scale);
-        let root = page.get("kit-root").unwrap().rect;
-        let vote = page.get("vote").unwrap_or_else(|| panic!("{scale}%: Active dropped the vote"));
-        assert!(inside(root, vote.rect), "{scale}%: vote {:?} outside {root:?}", vote.rect);
-        assert!(page.overflows().is_empty(), "{scale}%: {:?}", page.overflows());
+        for (size, wide) in [(SMALL, false), ((2400.0, 900.0), true)] {
+            let mut page = scene_at_scale("inbox-active", size, scale);
+            assert!(!page.has("vote"), "{scale}%: My vote is off until the user shows it");
+            page.rt.update(|s, _| s.set_table_column(Screen::Inbox, "vote", true));
+            page.settle();
+            assert_eq!(page.has("vote"), wide, "{scale}% at {size:?}");
+            assert!(page.overflows().is_empty(), "{scale}%: {:?}", page.overflows());
+        }
     }
 }
 

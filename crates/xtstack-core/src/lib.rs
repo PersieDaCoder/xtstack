@@ -5,6 +5,7 @@ pub mod client;
 pub mod credentials;
 pub mod dates;
 pub mod events;
+pub mod gui;
 pub mod home;
 pub mod html;
 pub mod live;

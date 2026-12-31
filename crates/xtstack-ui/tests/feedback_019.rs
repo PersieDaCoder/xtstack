@@ -65,7 +65,9 @@ fn answer_contributors(page: &mut Page) -> bool {
 
 #[test]
 fn rows_show_a_main_contributor_avatar_beside_the_name() {
-    let page = Page::scene("inbox-active", true);
+    let mut page = Page::scene_at("inbox-active", true, (2000.0, 900.0));
+    page.rt.update(|s, _| s.set_table_column(Screen::Inbox, "contributor", true));
+    page.settle();
     let at = page
         .rt
         .state
@@ -79,19 +81,16 @@ fn rows_show_a_main_contributor_avatar_beside_the_name() {
         .expect("no row with a main contributor");
     let key = page.rt.state.pr_key(at);
     let root = page.get(&key).unwrap().path;
-    let avatar = page
-        .all()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("contributor-avatar") && e.path.starts_with(&format!("{root}/")))
-        .expect("row has no main contributor avatar");
-    assert!(avatar.rect[2] >= 16.0 && avatar.rect[3] >= 16.0, "avatar is too small: {:?}", avatar.rect);
-    let label = page
+    let cell = page
         .all()
         .into_iter()
         .find(|e| e.key.as_deref() == Some("contributor") && e.path.starts_with(&format!("{root}/")))
-        .expect("row has no main contributor label");
-    assert!(avatar.rect[0] + avatar.rect[2] <= label.rect[0] + 0.5, "avatar overlaps the main contributor label: {:?} {:?}", avatar.rect, label.rect);
-    assert!(label.text.as_deref().is_some_and(|t| t.contains("main contributor:")), "{:?}", label.text);
+        .expect("row has no main contributor");
+    let parts: Vec<_> = page.all().into_iter().filter(|e| e.path.starts_with(&format!("{}/", cell.path))).collect();
+    let name = &page.rt.state.prs[at].main_contributor;
+    let label = parts.iter().find(|e| e.text.as_deref() == Some(name)).expect("the name is not beside the avatar");
+    let avatar = parts.iter().find(|e| e.rect[2] >= 16.0 && e.rect[3] >= 16.0 && e.rect[0] + e.rect[2] <= label.rect[0] + 0.5);
+    assert!(avatar.is_some(), "no avatar before the name: {:?}", label.rect);
 
     let calm = page
         .rt
@@ -103,7 +102,7 @@ fn rows_show_a_main_contributor_avatar_beside_the_name() {
     if let Some(index) = calm {
         let root = page.get(&page.rt.state.pr_key(index)).unwrap().path;
         assert!(
-            !page.all().iter().any(|e| e.key.as_deref() == Some("contributor-avatar") && e.path.starts_with(&format!("{root}/"))),
+            !page.all().iter().any(|e| e.key.as_deref() == Some("contributor") && e.path.starts_with(&format!("{root}/"))),
             "a row without a known contributor still renders an avatar"
         );
     }

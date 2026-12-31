@@ -2,6 +2,7 @@ mod admin;
 mod auth;
 mod context;
 mod diff;
+mod gui;
 mod home;
 mod items;
 mod meta;
@@ -115,6 +116,8 @@ pub enum Command {
         #[command(subcommand)]
         command: prs::PrCmd,
     },
+    /// Move the window of the running app
+    Gui(gui::GuiArgs),
     /// Home summary
     Home {
         /// Read every project and pull request instead of the short list
@@ -248,6 +251,7 @@ fn run(command: Command, ctx: &Context) -> Result<(), String> {
         Command::Backlog { command } => sprint::run_backlog(command, ctx),
         Command::Meta { command } => meta::run(command, ctx),
         Command::Pr { command } => prs::run(command, ctx),
+        Command::Gui(args) => gui::run(args, ctx),
         Command::Home { deep } => home::run_home(deep, ctx),
         Command::Log { count } => home::run_log(count, ctx),
         Command::Paths => home::run_paths(ctx),

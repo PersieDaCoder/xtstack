@@ -35,6 +35,7 @@ fn settings(s: &mut App, table: crate::app::TableTab, theme: ThemeChoice, fonts:
         emails,
         log: crate::demo::write_log(),
         table,
+        ask_agents: false,
     });
 }
 
@@ -95,6 +96,19 @@ pub const ALL: &[Scene] = &[
             ThemeChoice::NightAscent,
             FontPrefs::default(),
         );
+    }),
+    ("settings-agents", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::NightAscent,
+            FontPrefs::default(),
+        );
+        s.flip_agents();
+    }),
+    ("agents-on", |s| {
+        s.go(Screen::Work);
+        s.dash.settings.agents = true;
     }),
     ("settings-gruvbox", |s| {
         settings(

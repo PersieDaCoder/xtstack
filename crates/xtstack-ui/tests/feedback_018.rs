@@ -64,9 +64,21 @@ fn answer_overview(page: &mut Page, overview: Box<xtstack_core::model::PrOvervie
     true
 }
 
+/// Shows the Main contributor column. `WIDE` has room for it.
+fn with_column(page: &mut Page) {
+    page.rt.update(|s, _| s.set_table_column(Screen::Inbox, "contributor", true));
+    page.settle();
+}
+
+const WIDE: (f32, f32) = (2000.0, 900.0);
+
 #[test]
 fn inbox_rows_name_the_main_contributor() {
-    let page = Page::scene("inbox-active", true);
+    // Tall, because the table draws only the rows that show.
+    let mut page = Page::scene_at("inbox-active", true, (WIDE.0, 9000.0));
+    assert!(!page.has("contributor"), "the column is off until the user shows it");
+    with_column(&mut page);
+    assert!(page.says("MAIN CONTRIBUTOR"));
     let (mut distinct, mut same) = (0, 0);
     let mut with_commits = 0;
     for &index in &page.rt.state.pr_visible {
@@ -77,8 +89,6 @@ fn inbox_rows_name_the_main_contributor() {
         let key = page.rt.state.pr_key(index);
         let row = page.under(&key);
         assert!(row.contains(&pr.main_contributor), "row for PR {} hides main contributor {}: {row}", pr.id, pr.main_contributor);
-        assert!(row.to_lowercase().contains("main contributor"), "row for PR {} does not name the role: {row}", pr.id);
-        assert!(row.contains(&format!("main contributor: {}", pr.main_contributor)), "main contributor is not named uniformly: {row}");
         if pr.main_contributor.eq_ignore_ascii_case(&pr.author) {
             same += 1;
         } else {
@@ -88,7 +98,7 @@ fn inbox_rows_name_the_main_contributor() {
         if let Some(element) = page
             .all()
             .into_iter()
-            .find(|e| e.path.starts_with(&format!("{root}/")) && e.help.as_deref().is_some_and(|h| h.contains("Main contributor:")))
+            .find(|e| e.path.starts_with(&format!("{root}/")) && e.help.as_deref().is_some_and(|h| h.contains("Main contributor:") && h.contains("commits")))
         {
             with_commits += 1;
             assert!(element.help.as_deref().is_some_and(|h| h.contains("commits")), "{:?}", element.help);
@@ -101,7 +111,8 @@ fn inbox_rows_name_the_main_contributor() {
 
 #[test]
 fn contributors_are_hidden_until_known_and_for_prs_without_commits() {
-    let mut page = Page::scene("inbox-active", true);
+    let mut page = Page::scene_at("inbox-active", true, WIDE);
+    with_column(&mut page);
     let at = page
         .rt
         .state
@@ -120,7 +131,6 @@ fn contributors_are_hidden_until_known_and_for_prs_without_commits() {
     page.rt.update(|s, _| s.prs[at].contributors_loaded = false);
     page.settle();
     let row = page.under(&key);
-    assert!(!row.to_lowercase().contains("main contributor"), "unloaded contributor still shows a label: {row}");
     assert!(!row.contains(&name), "unloaded contributor leaks a stale name: {row}");
 
     page.rt.update(|s, _| {
@@ -129,15 +139,14 @@ fn contributors_are_hidden_until_known_and_for_prs_without_commits() {
         s.prs[at].main_contributor_commits = 0;
     });
     page.settle();
-    let row = page.under(&key);
-    assert!(!row.to_lowercase().contains("main contributor"), "a pull request with no commits should not claim a contributor: {row}");
+    assert!(!page.under(&key).contains(&name), "a pull request with no commits should not claim a contributor");
 
     page.rt.update(|s, _| {
         s.prs[at].main_contributor = name.clone();
         s.prs[at].main_contributor_commits = 1;
     });
     page.settle();
-    assert!(page.under(&key).contains(&format!("main contributor: {name}")), "{}", page.under(&key));
+    assert!(page.under(&key).contains(&name), "{}", page.under(&key));
 }
 
 #[test]
@@ -150,7 +159,7 @@ fn home_contributors_backfill_live_rows_after_a_snapshot() {
         .find(|w| w.pr.contributors_loaded && !w.pr.main_contributor.is_empty() && !w.pr.main_contributor.eq_ignore_ascii_case(&w.pr.author))
         .expect("demo home needs a watched PR with a distinct contributor")
         .clone();
-    let mut page = Page::new(live_app, true);
+    let mut page = Page::sized(live_app, true, WIDE);
     let snapshot = cleared_snapshot();
     page.rt.update(move |s, _| {
         s.dash.data = Some(home_data);
@@ -170,16 +179,16 @@ fn home_contributors_backfill_live_rows_after_a_snapshot() {
     assert!(pr.contributors_loaded, "Home did not mark the contributor as loaded");
     assert_eq!(pr.main_contributor, watched.pr.main_contributor, "Home did not backfill the main contributor");
     assert_eq!(pr.main_contributor_commits, watched.pr.main_contributor_commits);
+    with_column(&mut page);
     let key = page.rt.state.pr_key(at);
     let row = page.under(&key);
     assert!(row.contains(&watched.pr.main_contributor), "row did not pick up the Home contributor: {row}");
-    assert!(row.contains("main contributor"), "{row}");
 }
 
 #[test]
 fn opening_a_pr_copies_the_overview_main_contributor_to_its_row() {
     ASKED.lock().unwrap().clear();
-    let mut page = Page::new(live_app, true);
+    let mut page = Page::sized(live_app, true, WIDE);
     let at = page
         .rt
         .state
@@ -206,14 +215,13 @@ fn opening_a_pr_copies_the_overview_main_contributor_to_its_row() {
     assert!(page.rt.state.prs[at].contributors_loaded);
 
     page.rt.update(|s, _| s.go(Screen::Inbox));
-    page.settle();
+    with_column(&mut page);
     assert!(page.under(&key).contains("Kim Example"), "row did not pick up the overview contributor: {}", page.under(&key));
-    assert!(page.under(&key).contains("main contributor"), "{}", page.under(&key));
 }
 
 #[test]
 fn pr_search_matches_the_main_contributor() {
-    let mut page = Page::scene("inbox-active", true);
+    let mut page = Page::scene_at("inbox-active", true, WIDE);
     let target = page
         .rt
         .state
@@ -229,43 +237,31 @@ fn pr_search_matches_the_main_contributor() {
     page.settle();
     let target_index = page.rt.state.prs.iter().position(|pr| pr.id == target.id && pr.org == target.org && pr.repo == target.repo).unwrap();
     assert!(page.rt.state.pr_visible.contains(&target_index), "search did not match the main contributor");
+    with_column(&mut page);
     let key = page.rt.state.pr_key(target_index);
-    assert!(page.under(&key).contains("main contributor: Kim Example"), "{}", page.under(&key));
+    assert!(page.under(&key).contains("Kim Example"), "{}", page.under(&key));
 }
 
 #[test]
-fn contributor_text_fits_narrow_windows_and_large_text() {
-    for scale in [100, 110, 125] {
-        let mut page = Page::scene_at("inbox-active", true, (1100.0, 640.0));
-        page.set_scale(scale);
-        let at = page
-            .rt
-            .state
-            .pr_visible
-            .iter()
-            .copied()
-            .find(|&i| {
-                let pr = &page.rt.state.prs[i];
-                pr.contributors_loaded && !pr.main_contributor.is_empty() && !pr.main_contributor.eq_ignore_ascii_case(&pr.author)
-            })
-            .expect("no PR with a distinct contributor");
-        let key = page.rt.state.pr_key(at);
-        let row = page.under(&key);
-        assert!(row.to_lowercase().contains("main contributor"), "{scale}%: row lost the contributor label: {row}");
-        assert!(page.overflows().is_empty(), "{scale}%: {:?}", page.overflows());
+fn the_contributor_column_folds_away_in_narrow_windows_and_large_text() {
+    for scene in ["inbox-active", "inbox-completed"] {
+        for scale in [100, 110, 125] {
+            let mut page = Page::scene_at(scene, true, (1100.0, 640.0));
+            page.set_scale(scale);
+            page.rt.update(|s, _| s.set_table_column(Screen::Inbox, "contributor", true));
+            page.settle();
+            let at = page.rt.state.pr_visible[0];
+            let row = page.under(&page.rt.state.pr_key(at));
+            assert!(row.contains(&page.rt.state.prs[at].title), "{scene} {scale}%: {row}");
+            assert!(page.overflows().is_empty(), "{scene} {scale}%: {:?}", page.overflows());
+        }
     }
-    let mut page = Page::scene_at("inbox-completed", true, (1100.0, 640.0));
-    page.set_scale(125);
-    let at = page.rt.state.pr_visible.first().copied().expect("no completed PRs");
-    let row = page.under(&page.rt.state.pr_key(at));
-    assert!(row.to_lowercase().contains("main contributor"), "completed row lost the contributor label: {row}");
-    assert!(page.overflows().is_empty(), "completed at 125%: {:?}", page.overflows());
 }
 
 #[test]
 fn completed_rows_without_home_coverage_are_backfilled_lazily_and_survive_refresh() {
     ASKED.lock().unwrap().clear();
-    let mut page = Page::new(live_app, true);
+    let mut page = Page::sized(live_app, true, WIDE);
     page.rt.update(|s, _| {
         // Home has loaded but covers only recent completed rows.
         s.dash.data = Some(xtstack_core::home::HomeData::default());
@@ -282,9 +278,10 @@ fn completed_rows_without_home_coverage_are_backfilled_lazily_and_survive_refres
     let expected = demo::demo_contributor(pr.id, &pr.author);
     assert_eq!(pr.main_contributor, expected);
     assert_eq!(pr.main_contributor_commits, 3);
+    with_column(&mut page);
     let key = page.rt.state.pr_key(at);
     let row = page.under(&key);
-    assert!(row.contains(&format!("main contributor: {expected}")), "completed row did not show the backfilled contributor: {row}");
+    assert!(row.contains(&expected), "completed row did not show the backfilled contributor: {row}");
 
     // A periodic snapshot refresh must not blank the rows that were already read.
     let snapshot = cleared_snapshot();
@@ -305,7 +302,7 @@ fn home_arriving_after_the_snapshot_replaces_an_older_loaded_contributor() {
         .find(|w| w.pr.contributors_loaded && !w.pr.main_contributor.is_empty() && !w.pr.main_contributor.eq_ignore_ascii_case(&w.pr.author))
         .expect("demo home needs a watched PR with a distinct contributor")
         .clone();
-    let mut page = Page::new(live_app, true);
+    let mut page = Page::sized(live_app, true, WIDE);
     let mut snapshot = cleared_snapshot();
     // The phone-book snapshot already has an older contributor loaded for the row.
     for pr in &mut snapshot.pull_requests {
@@ -322,6 +319,7 @@ fn home_arriving_after_the_snapshot_replaces_an_older_loaded_contributor() {
     });
     page.settle();
     let at = page.rt.state.prs.iter().position(|pr| pr.id == watched.pr.id && pr.org == watched.pr.org && pr.repo == watched.pr.repo).unwrap();
+    with_column(&mut page);
     let key = page.rt.state.pr_key(at);
     assert!(page.under(&key).contains("Old Name"), "{}", page.under(&key));
 
@@ -333,6 +331,6 @@ fn home_arriving_after_the_snapshot_replaces_an_older_loaded_contributor() {
     assert_eq!(page.rt.state.prs[at].main_contributor, watched.pr.main_contributor);
     assert_eq!(page.rt.state.prs[at].main_contributor_commits, watched.pr.main_contributor_commits);
     let row = page.under(&key);
-    assert!(row.contains(&format!("main contributor: {}", watched.pr.main_contributor)), "{row}");
+    assert!(row.contains(&watched.pr.main_contributor), "{row}");
     assert!(!row.contains("Old Name"), "stale contributor is still shown: {row}");
 }

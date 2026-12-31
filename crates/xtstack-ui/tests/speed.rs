@@ -63,7 +63,8 @@ fn another_pull_request_never_deletes_the_review_draft() {
     assert_eq!(page.rt.state.screen, Screen::Inbox);
     assert_eq!(page.rt.state.unsent_in(&first), 3);
     let row = page.get(&first).unwrap_or_else(|| panic!("no pull request row {first}"));
-    assert!(row.label.as_deref().is_some_and(|label| label.contains("Unsent 3")), "{:?}", row.label);
+    let spoken: Vec<String> = page.all().into_iter().filter(|e| e.path.starts_with(&row.path)).filter_map(|e| e.label).collect();
+    assert!(spoken.iter().any(|label| label.contains("Unsent 3")), "{spoken:?}");
     assert!(!page.under(&first).contains("Unsent 3"), "unsent counts stay off the row: {}", page.under(&first));
     page.rt.update(move |s, _| {
         s.open_pr_key(&first);

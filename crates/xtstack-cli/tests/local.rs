@@ -1,5 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use xtstack_core::gui::{Act, Ask, Reply, Sorted, View};
+use xtstack_platform::channel::{self, Address};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_xtstack")
@@ -186,4 +190,65 @@ fn item_list_accepts_repeated_and_comma_separated_filters() {
     assert_ne!(code, 0);
     let message = format!("{stdout}{stderr}");
     assert!(message.contains("no account has a PAT for contoso/Alpha"), "every repeated/comma filter value should parse, then fail on credentials: {message}");
+}
+
+/// A data folder with a short path: a Unix socket path has about 100 characters at most.
+fn gui_data(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("xtg-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+/// Runs `xtstack gui` against an app that always gives this reply. Returns what the app was asked.
+fn gui(name: &str, reply: Reply, args: &[&str]) -> ((i32, String, String), Vec<Ask>) {
+    let data = gui_data(name);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    let answer = move |line: &str| {
+        heard.lock().unwrap().push(serde_json::from_str(line).unwrap());
+        serde_json::to_string(&reply).unwrap()
+    };
+    channel::serve(&Address::new(&data, args.contains(&"--demo")), Arc::new(answer)).unwrap();
+    let mut all = vec!["--data-dir", data.to_str().unwrap(), "gui"];
+    all.extend(args);
+    let done = run(&data, &all);
+    let asked = asked.lock().unwrap().clone();
+    (done, asked)
+}
+
+#[test]
+fn gui_sends_the_act_and_prints_the_new_state() {
+    let view = View { screen: "work".into(), count: 3, sort: Some(Sorted { column: "changed".into(), desc: true }), ..View::default() };
+    let ((code, stdout, stderr), asked) = gui("sort", Reply::Ok(Box::new(view)), &["sort", "changed", "--desc", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(asked, [Ask { act: Act::Sort { column: "changed".into(), down: true }, wait: true, focus: false }]);
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!((value["ok"].as_bool(), value["data"]["screen"].as_str(), value["data"]["count"].as_u64()), (Some(true), Some("work"), Some(3)));
+
+    let ((code, _, stderr), asked) = gui("filter", Reply::Ok(Box::default()), &["filter", "state=Active", "assignee=Mai Tran", "--focus", "--no-wait", "--demo"]);
+    assert_eq!(code, 0, "{stderr}");
+    let pairs = vec![("state".to_owned(), "Active".to_owned()), ("assignee".to_owned(), "Mai Tran".to_owned())];
+    assert_eq!(asked, [Ask { act: Act::Filter(pairs), wait: false, focus: true }]);
+}
+
+#[test]
+fn gui_fails_when_the_app_refuses() {
+    let ((code, stdout, stderr), _) = gui("off", Reply::Error("Agents cannot move this window.".into()), &["show", "home", "--json"]);
+    assert_ne!(code, 0);
+    assert!(stdout.is_empty());
+    let value: serde_json::Value = serde_json::from_str(&stderr).unwrap();
+    assert_eq!(value["error"]["message"], "Agents cannot move this window.");
+}
+
+#[test]
+fn gui_says_that_the_app_is_not_running() {
+    let data = gui_data("none");
+    let folder = data.to_str().unwrap();
+    let (code, _, stderr) = run(&data, &["--data-dir", folder, "gui", "state"]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("not running") && stderr.contains("--launch"), "{stderr}");
+    let (code, _, stderr) = run(&data, &["--data-dir", folder, "gui", "filter", "active"]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("facet=value"), "{stderr}");
 }
