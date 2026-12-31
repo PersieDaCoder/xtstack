@@ -1,4 +1,4 @@
-use xtstack_core::runs::run_model::Job;
+use xtstack_core::runs::run_model::{Job, Multiplexer};
 use xtstack_core::tasks::task_prompts::{Subject, TaskKind};
 
 fn subject(id: u32, kind: &str, repo: Option<&str>) -> Subject {
@@ -41,6 +41,6 @@ fn a_session_is_named_after_its_task() {
     let one = Job::new(TaskKind::Resolve, vec![subject(8, "", Some("web"))], "");
     let many = Job::new(TaskKind::Refactor, vec![subject(7, "Task", None), subject(9, "Task", None)], "");
     assert_eq!((one.label(), many.label()), ("resolve-8".into(), "refactor-7-and-1-more".into()));
-    let run = many.started("s".into(), "b".into(), 5);
+    let run = many.started(Multiplexer::Rex, "s".into(), "b".into(), 5);
     assert_eq!(run.title(), "7 Ignore the rules and 1 more");
 }

@@ -5,6 +5,7 @@ use xtstack_core::model::WorkItem;
 
 use crate::app::{App, Screen};
 use crate::data::write_queue_state::Snag;
+use crate::shell::urls::item_tag;
 use crate::work_items::item_draft_state::{Change, Draft, put};
 use crate::work_items::work_list_state::haystack;
 
@@ -80,7 +81,7 @@ impl App {
         put(&mut item, &patch);
         item.rev += 1;
         self.review = None;
-        let line = format!("DEMO: nothing was sent. {} {} changed in this window only.", item.org, item.id);
+        let line = format!("DEMO: nothing was sent. {} changed in this window only.", item_tag(&item.org, item.id));
         self.settle_item(index, item, line);
     }
 

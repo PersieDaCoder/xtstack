@@ -315,17 +315,21 @@ impl Queries {
 }
 
 impl App {
-    pub(crate) fn reset_queries(&mut self) {
-        let old = std::mem::take(&mut self.queries);
-        self.queries = Queries { locals: old.locals, saver: old.saver, ..Queries::default() };
-        if self.home == crate::app::Screen::Query {
-            self.open_queries();
+    /// Asks again for the replies that came while another tab was in front.
+    pub(crate) fn resume_queries(&mut self) {
+        if self.queries.wait_tree.is_some()
+            && let Some(place) = self.queries.place.clone()
+        {
+            self.load_queries(place);
+        }
+        if self.queries.wait_run.is_some() {
+            self.run_query();
         }
     }
 
     pub fn open_queries(&mut self) {
         let Some(place) = self.place() else { return };
-        if self.queries.place.is_some() {
+        if self.queries.place.is_some() || self.gap_on(crate::app::Screen::Query).is_some() {
             return;
         }
         self.queries.place = Some(place.clone());
@@ -456,8 +460,9 @@ impl App {
             None => self.queries.locals.push(made),
         }
         self.keep_locals(&format!(
-            "Saved \u{201C}{name}\u{201D} on {}. Azure DevOps was not changed.",
-            crate::widgets::controls::machine()
+            "Saved \u{201C}{name}\u{201D} on {}. {} was not changed.",
+            crate::widgets::controls::machine(),
+            self.service()
         ));
         self.queries.tree.select(&format!("local/{name}"));
     }

@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use rune::{El, IntoTextStr, TextEdit, Tx, col, icon, row};
 use rune_kit::{Combobox, ComboboxOption, Kit, Menu, MenuItem, TextInput};
+use xtstack_core::connectors::provider::org_name;
 
 use crate::app::App;
 use crate::widgets::controls::{Look, avatar_fallback, avatar_image, boxed, callout, chevron, fact, field, hint_for, pill, words};
@@ -10,9 +11,15 @@ use crate::widgets::theme::{Role, corner, space, tone};
 use crate::widgets::type_styles::{body_medium_style, body_style};
 use crate::work_items::work_list_state::{Facet, SEARCH_KEY};
 
+fn shown(facet: Facet, value: &str) -> &str {
+    if facet == Facet::Org { org_name(value) } else { value }
+}
+
 fn facet_caption(s: &App, facet: Facet) -> String {
     match s.filters.get(&facet) {
-        Some(want) if want.len() == 1 => format!("{}: {}", facet.label(), want.first().map(String::as_str).unwrap_or_default()),
+        Some(want) if want.len() == 1 => {
+            format!("{}: {}", facet.label(), want.first().map(|value| shown(facet, value)).unwrap_or_default())
+        }
         Some(want) => format!("{}: {}", facet.label(), want.len()),
         None => facet.label().to_owned(),
     }
@@ -75,7 +82,7 @@ fn facet_menu(s: &App, facet: Facet, trigger: El, open: bool) -> Menu {
         for (i, value) in s.choices(facet).into_iter().enumerate() {
             let checked = current.is_some_and(|want| want.contains(&value));
             menu = menu.item(
-                MenuItem::new(&value)
+                MenuItem::new(shown(facet, &value))
                     .key(format!("choice{i}"))
                     .checked(checked)
                     .close_on_select(false)
@@ -234,7 +241,7 @@ fn filter_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     let mut panel = col().key("filter-panel").w_full().px(space::XL).py(space::DENSE).gap(space::MD).fill(t.panel).child(fields);
     if s.work_filter.running {
-        panel = panel.child(words("Searching tasks in Azure DevOps.", body_style(), t.second).key("task-filter-running"));
+        panel = panel.child(words(format!("Searching items in {}.", s.service()), body_style(), t.second).key("task-filter-running"));
     }
     if let Some(error) = &s.work_filter.error {
         panel = panel.child(callout(k, Role::Red).child(words(error.clone(), body_style(), t.danger).key("task-filter-error").wrap()));

@@ -1,5 +1,6 @@
 use rune::{El, col, row};
 use rune_kit::{Dialog, Kit, TextInput};
+use xtstack_core::connectors::provider::place_name;
 
 use crate::app::App;
 use crate::shell::write_plan_view::{mark, snag, who};
@@ -62,7 +63,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let mut body = col().key("create-body").w_full().px(space::XXL).pb(space::XXL).gap(space::LG);
     body = body.child(match &form.place {
         Some(place) => row().key("creating-as").gap(space::SM).items_center().child(avatar_at(s, k, &place.account, 22.0)).child(
-            words(format!("Creating as {} in {} / {}", place.account, place.org, place.project), body_long_style(), t.ink)
+            words(format!("Creating as {} in {}", place.account, place_name(&place.org, &place.project)), body_long_style(), t.ink)
                 .w(0.0)
                 .grow(1.0)
                 .min_w(0.0)
@@ -75,8 +76,8 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let is = |p: &crate::shell::project_scope_state::ProjectChoice| {
             form.place.as_ref().is_some_and(|place| place.org == p.org && place.project == p.project)
         };
-        let options = s.projects.iter().map(|p| (format!("{} / {}", p.org, p.project), is(p))).collect();
-        let caption = form.place.as_ref().map_or("Choose a project".to_owned(), |p| format!("{} / {}", p.org, p.project));
+        let options = s.projects.iter().map(|p| (place_name(&p.org, &p.project), is(p))).collect();
+        let caption = form.place.as_ref().map_or("Choose a project".to_owned(), |p| place_name(&p.org, &p.project));
         facts = facts.child(fact(
             k,
             "Project",
@@ -198,7 +199,7 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
         .pb(space::XXL)
         .gap(space::LG)
         .child(who(s, k, &[(place.org.clone(), place.project.clone())], false))
-        .child(words(format!("{} / {} \u{00B7} new {}", place.org, place.project, form.kind), body_style(), t.second).wrap())
+        .child(words(format!("{} \u{00B7} new {}", place_name(&place.org, &place.project), form.kind), body_style(), t.second).wrap())
         .children(snag(s, k));
     if s.create_expired() {
         body = body.child(
@@ -241,11 +242,7 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
     if form.has_criteria() {
         body = body.child(text("Acceptance criteria", &form.criteria.text));
     }
-    let body = if s.sends() {
-        body
-    } else {
-        body.child(note(k, "The button sends nothing to Azure DevOps. The text is kept.").key("create-note"))
-    };
+    let body = if s.sends() { body } else { body.child(note(k, "The button sends nothing. The text is kept.").key("create-note")) };
     let ready = s.may_send(&place.org, &place.project, false) && !s.create_expired();
     let name = if form.before.is_empty() { "Create" } else { "Check and create" };
     let look = if ready { Look::Primary } else { Look::Outline };

@@ -72,6 +72,9 @@ enum Kind {
 }
 
 fn kind(request: &HttpRequest) -> Kind {
+    if request.is_foreign() {
+        return Kind::Other;
+    }
     let path = request.url.split('?').next().unwrap_or_default();
     let read = match request.method {
         Method::Get => true,

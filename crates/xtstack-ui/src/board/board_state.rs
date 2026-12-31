@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use rune::Tx;
+use xtstack_core::connectors::provider::place_name;
 use xtstack_core::home::home_view_model::{GroupKind, HomeRow, Reason, Target};
 use xtstack_core::model::{CheckState, PrStatus, Vote};
 
@@ -147,7 +148,7 @@ impl App {
     pub fn repo_groups(&self) -> Vec<(String, Vec<RepoLine>)> {
         let mut groups: BTreeMap<String, BTreeMap<String, RepoLine>> = BTreeMap::new();
         for pr in self.prs.iter().filter(|p| self.in_tab(p, Tab::Active) && !p.repo.trim().is_empty()) {
-            let line = groups.entry(format!("{} / {}", pr.org, pr.project)).or_default().entry(pr.repo.to_lowercase()).or_default();
+            let line = groups.entry(place_name(&pr.org, &pr.project)).or_default().entry(pr.repo.to_lowercase()).or_default();
             let mine = self.holds_mine(pr);
             line.org.clone_from(&pr.org);
             line.repo.clone_from(&pr.repo);

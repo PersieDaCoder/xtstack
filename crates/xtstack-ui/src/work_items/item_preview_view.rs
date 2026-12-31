@@ -1,5 +1,7 @@
 use rune::{El, TextEdit, Tx, col, el, row};
 use rune_kit::{Kit, Menu, MenuItem, TextArea, TextAreaMetrics, TextInput};
+use xtstack_core::connectors::provider::{Provider, revision};
+use xtstack_core::connectors::provider::{item_name, org_name};
 use xtstack_core::model::ItemRef;
 
 use crate::app::{App, Screen};
@@ -205,11 +207,11 @@ fn parent_fact(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>, preview: boo
         let mut control =
             row().w_full().gap(space::MD).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(chooser(s, k, Slot::Parent, layer)));
         if !preview && let Some(target) = target {
-            control = control.child(open(&target, format!("{} {}", target.id, target.title)));
+            control = control.child(open(&target, format!("{} {}", item_name(&target.org, target.id), target.title)));
         }
         Some(fact_row(k, "Parent", control))
     } else {
-        let label = target.as_ref().map_or_else(|| "No parent".to_owned(), |p| format!("{} {}", p.id, p.title));
+        let label = target.as_ref().map_or_else(|| "No parent".to_owned(), |p| format!("{} {}", item_name(&p.org, p.id), p.title));
         let mut control = row().w_full().gap(space::MD).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(value(
             label.clone(),
             body_style(),
@@ -226,13 +228,14 @@ fn more_facts(s: &App, k: &Kit, index: usize, facts: El, layer: &mut Vec<El>, pr
     let t = tone(k.dark);
     let item = &s.items[index];
     let mut facts = facts;
+    // Only Azure DevOps has areas.
+    let areas = Provider::of(&item.org) == Provider::AzureDevOps;
     if s.can_write() {
         let have = s.draft.as_ref().map(|d| d.tags.clone()).unwrap_or_default();
-        facts = facts.child(fact_row(k, "Priority", chooser(s, k, Slot::Priority, layer))).child(fact_row(
-            k,
-            "Area",
-            chooser(s, k, Slot::Area, layer),
-        ));
+        facts = facts.child(fact_row(k, "Priority", chooser(s, k, Slot::Priority, layer)));
+        if areas {
+            facts = facts.child(fact_row(k, "Area", chooser(s, k, Slot::Area, layer)));
+        }
         if let Some(parent) = parent_fact(s, k, index, layer, preview) {
             facts = facts.child(parent);
         }
@@ -241,9 +244,11 @@ fn more_facts(s: &App, k: &Kit, index: usize, facts: El, layer: &mut Vec<El>, pr
         let or = |text: String| {
             if text.is_empty() { "Not set".to_owned() } else { text }
         };
-        facts = facts
-            .child(fact_row(k, "Priority", value(or(item.priority.map(|p| p.to_string()).unwrap_or_default()), body_style(), t.ink)))
-            .child(fact_row(k, "Area", value(item.area.clone(), body_style(), t.ink)));
+        facts =
+            facts.child(fact_row(k, "Priority", value(or(item.priority.map(|p| p.to_string()).unwrap_or_default()), body_style(), t.ink)));
+        if areas {
+            facts = facts.child(fact_row(k, "Area", value(item.area.clone(), body_style(), t.ink)));
+        }
         if let Some(parent) = parent_fact(s, k, index, layer, preview) {
             facts = facts.child(parent);
         }
@@ -277,11 +282,13 @@ pub fn facts(s: &App, k: &Kit, index: usize, preview: bool, layer: &mut Vec<El>)
             ))
             .child(fact_row(k, "Sprint", value(item.iteration.clone(), body_style(), t.ink)))
     };
-    facts = facts
-        .child(line(s, k, "Remaining", "edit-remaining", Field::Remaining))
-        .child(line(s, k, "Estimate", "edit-estimate", Field::Estimate))
-        .child(line(s, k, "Start date", "edit-start", Field::Start))
-        .child(line(s, k, "Finish date", "edit-finish", Field::Finish));
+    if Provider::of(&item.org).abilities().plan {
+        facts = facts
+            .child(line(s, k, "Remaining", "edit-remaining", Field::Remaining))
+            .child(line(s, k, "Estimate", "edit-estimate", Field::Estimate))
+            .child(line(s, k, "Start date", "edit-start", Field::Start))
+            .child(line(s, k, "Finish date", "edit-finish", Field::Finish));
+    }
     if !preview {
         return more_facts(s, k, index, facts, layer, preview);
     }
@@ -405,14 +412,16 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .gap(space::SM)
         .items_center()
-        .children((width >= 400.0).then(|| words(item.org.clone(), data_style(), t.second).w(0.0).grow(1.0).min_w(0.0).truncate()))
+        .children(
+            (width >= 400.0).then(|| words(org_name(&item.org).to_owned(), data_style(), t.second).w(0.0).grow(1.0).min_w(0.0).truncate()),
+        )
         .children((width < 400.0).then(|| row().grow(1.0)))
         .child(id_button(s, k, index, "detail-id"))
         .children((width >= 340.0).then(|| kind_chip(k, item.kind.clone())))
         .child(status(k, s.shown_state(index)))
-        .children((width >= 360.0).then(|| words(format!("rev {}", item.rev), data_style(), t.second)))
+        .children(revision(&item.org, item.rev).filter(|_| width >= 360.0).map(|rev| words(format!("rev {rev}"), data_style(), t.second)))
         .child(open);
-    let body = col()
+    let mut body = col()
         .key(format!("detail-body-{}", s.item_key(index)))
         .w_full()
         .grow(1.0)
@@ -436,9 +445,10 @@ pub fn detail(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         }))
         .child(facts(s, k, index, true, layer))
         .child(rule(k))
-        .child(prose_editor::body(s, k, Body::Description, "description", &item.description_html, 12, layer))
-        .child(rule(k))
-        .child(prose_editor::body(s, k, Body::Criteria, "criteria", &item.acceptance_html, 12, layer));
+        .child(prose_editor::body(s, k, Body::Description, "description", &item.description_html, 12, layer));
+    if Provider::of(&item.org) == Provider::AzureDevOps {
+        body = body.child(rule(k)).child(prose_editor::body(s, k, Body::Criteria, "criteria", &item.acceptance_html, 12, layer));
+    }
     let note = s.is_outside().then(|| {
         row().key("not-in-filter").gap(space::SM).items_center().child(dot(t.marker)).child(words(
             "Not in this filter",

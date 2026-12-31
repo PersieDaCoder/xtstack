@@ -3,7 +3,7 @@ use rune::Tx;
 use crate::app::{App, Screen};
 use crate::board::board_canvas::CANVAS_KEY;
 use crate::pull_requests::pr_page_state::PrPage;
-use crate::shell::project_scope_state::{ALL_PROJECTS, PROJECT_KEY, ProjectChoice};
+use crate::shell::project_scope_state::PROJECT_KEY;
 
 impl App {
     pub fn go(&mut self, screen: Screen) {
@@ -80,8 +80,17 @@ impl App {
         // `/`, Esc) still show it. Programmatic and background opens pass `false` and stay
         // ringless.
         let ring = tx.by_keys();
+        if !matches!(self.screen, Screen::Accounts | Screen::Runs) {
+            // A page that explains takes the place of the screen.
+            if self.waits_for_project() {
+                return tx.focus(if self.loading || self.refreshing { PROJECT_KEY } else { "tab-accounts" }, ring);
+            }
+            if self.gap_on(self.screen).is_some() {
+                return tx.focus("tab-gap-work", ring);
+            }
+        }
         if matches!(self.screen, Screen::Sprint | Screen::Query) && self.project.is_none() {
-            if self.projects.is_empty() {
+            if self.projects_for(self.screen).is_empty() {
                 tx.focus(PROJECT_KEY, ring);
             } else {
                 tx.focus("choose-project-0", ring);
@@ -158,7 +167,7 @@ impl App {
 
     pub fn open_switcher(&mut self, tx: &mut Tx) {
         self.open_menu = None;
-        let current = self.current_project().map_or(ALL_PROJECTS.to_owned(), ProjectChoice::id);
+        let current = self.tabs.active().to_owned();
         rune_kit::headless::toggle_combobox(&mut self.switcher, Some(&current), PROJECT_KEY, tx);
     }
 

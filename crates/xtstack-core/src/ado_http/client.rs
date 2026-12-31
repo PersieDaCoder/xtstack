@@ -46,6 +46,13 @@ pub struct HttpRequest {
     pub max_bytes: u64,
 }
 
+impl HttpRequest {
+    /// A request to another service. What is kept for Azure DevOps says nothing about it.
+    pub(crate) fn is_foreign(&self) -> bool {
+        self.headers.iter().any(|(name, value)| name == "User-Agent" && value == crate::connectors::rest_client::AGENT)
+    }
+}
+
 impl fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let headers: Vec<(&str, &str)> = self
@@ -145,7 +152,10 @@ impl Transport for UreqTransport {
                 for (name, value) in &request.headers {
                     builder = builder.header(name, value);
                 }
-                builder.call()
+                match body.filter(|_| request.method == Method::Delete) {
+                    Some(body) => builder.force_send_body().send(body),
+                    None => builder.call(),
+                }
             }
             Method::Post | Method::Patch | Method::Put => {
                 let mut builder = match request.method {
@@ -211,7 +221,11 @@ pub struct AdoError {
 
 impl fmt::Display for AdoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} on {}", self.account, self.org)?;
+        // Nobody is known yet when a new token is tested.
+        if !self.account.is_empty() {
+            write!(f, "{} on ", self.account)?;
+        }
+        f.write_str(&self.org)?;
         if !self.key.is_empty() {
             write!(f, " (PAT `{}`)", self.key)?;
         }

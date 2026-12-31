@@ -1,10 +1,14 @@
-use xtstack_core::data::read_dispatch::{Data, Read};
-use xtstack_core::model::{KindInfo, Project};
-use xtstack_core::query::read_queries::run_query_with;
-use xtstack_core::work_items::search_items::search_items_with;
+use xtstack_core::connectors::dispatch;
+use xtstack_core::connectors::provider::{Provider, item_name};
+use xtstack_core::data::read_dispatch::{Data, Read, Reply, Request};
+use xtstack_core::model::{ItemSet, KindInfo, Project, WorkItem};
+use xtstack_core::work_items::read_item_lists::TaskFilter;
 
 use crate::context::Context;
 use crate::output::output_format::text_columns;
+
+/// The names of closed states that the services use.
+const CLOSED: [&str; 6] = ["closed", "removed", "done", "completed", "cancelled", "resolved"];
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ItemListArgs {
@@ -132,7 +136,50 @@ fn query_for(filters: &ItemListFilters) -> String {
     format!("SELECT [System.Id] FROM WorkItems WHERE {} ORDER BY [System.ChangedDate] DESC", filter_clauses(filters).join(" AND "))
 }
 
-fn print_items(set: &xtstack_core::model::ItemSet, ctx: &Context) {
+/// Other services have no WIQL. Without a filter the list is your open issues, as in the app.
+fn list_elsewhere(ctx: &Context, place: &Project, args: ItemListArgs) -> Result<ItemSet, String> {
+    let filters = ItemListFilters::new(args, &place.project);
+    let me = filters.assignee.iter().any(|name| name.eq_ignore_ascii_case("@me")) || filters.assignee.is_empty() && !filters.all;
+    let wanted = TaskFilter {
+        assignees: if me { Vec::new() } else { filters.assignee.clone() },
+        tags: filters.tags.clone(),
+        states: filters.state.clone(),
+        kinds: filters.kind.clone(),
+        text: String::new(),
+    };
+    let mut set = if me {
+        let found = ctx.found()?;
+        let items = dispatch::items(ctx.transport(), &found, &[]).items;
+        let here = |i: &WorkItem| i.org.eq_ignore_ascii_case(&place.org) && wanted.matches(i);
+        ItemSet { items: items.into_iter().filter(here).collect(), ..ItemSet::default() }
+    } else if wanted.is_empty() {
+        return Err(format!(
+            "on {} --all needs a filter: pass --state, --type, --assignee, --tags or --search",
+            Provider::of(&place.org).name()
+        ));
+    } else {
+        match ctx.answer(&Request::FilterTasks { places: vec![place.clone()], filter: wanted })? {
+            Reply::Items(set) => set,
+            _ => return Err("unexpected list reply".into()),
+        }
+    };
+    let short = |path: &str| path.rsplit('\\').next().unwrap_or(path).to_lowercase();
+    set.items.retain(|i| {
+        let sprint = filters.iteration.is_empty() || filters.iteration.iter().any(|path| short(path) == short(&i.iteration));
+        let open = !filters.state.is_empty() || filters.all && !filters.open || !CLOSED.contains(&i.state.to_lowercase().as_str());
+        sprint && open
+    });
+    Ok(set)
+}
+
+fn search_for(ctx: &Context, place: Project, words: String) -> Result<ItemSet, String> {
+    match ctx.read(&Read::Search { place, words })? {
+        Data::Items(set) => Ok(set),
+        _ => Err("unexpected search reply".into()),
+    }
+}
+
+fn print_items(set: &ItemSet, ctx: &Context) {
     if ctx.format.json {
         let _ = ctx.format.data(set);
         return;
@@ -144,7 +191,7 @@ fn print_items(set: &xtstack_core::model::ItemSet, ctx: &Context) {
             vec![
                 i.org.clone(),
                 i.project.clone(),
-                i.id.to_string(),
+                item_name(&i.org, i.id),
                 i.kind.clone(),
                 i.state.clone(),
                 i.assigned_to.clone(),
@@ -205,17 +252,21 @@ pub(crate) fn list(
     top: Option<usize>,
     ctx: &Context,
 ) -> Result<(), String> {
-    let place = ctx.place(false)?;
-    let filters = ItemListFilters::new(args, &place.project);
-    let found = ctx.found()?;
+    let place = if query.is_some() { ctx.azure_place()? } else { ctx.place(false)? };
     let mut set = if let Some(words) = search_words {
-        search_items_with(ctx.transport(), found, &place, &words)?
+        search_for(ctx, place, words)?
+    } else if Provider::of(&place.org) != Provider::AzureDevOps {
+        list_elsewhere(ctx, &place, args)?
     } else {
+        let filters = ItemListFilters::new(args, &place.project);
         if query.is_none() {
             validate_filters(ctx, &place, &filters)?;
         }
         let wiql = query.unwrap_or_else(|| query_for(&filters));
-        run_query_with(ctx.transport(), found, &place, ctx.options.team.as_deref(), &wiql)?
+        match ctx.answer(&Request::Run { place, team: ctx.options.team.clone(), text: wiql })? {
+            Reply::Items(set) => set,
+            _ => return Err("unexpected list reply".into()),
+        }
     };
     if let Some(top) = top {
         set.items.truncate(top);
@@ -228,8 +279,7 @@ pub(crate) fn list(
 
 pub(crate) fn search(words: String, top: Option<usize>, ctx: &Context) -> Result<(), String> {
     let place = ctx.place(false)?;
-    let found = ctx.found()?;
-    let mut set = search_items_with(ctx.transport(), found, &place, &words)?;
+    let mut set = search_for(ctx, place, words)?;
     if let Some(top) = top {
         set.items.truncate(top);
         let ids: Vec<u32> = set.items.iter().map(|i| i.id).collect();

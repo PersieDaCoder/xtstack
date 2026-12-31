@@ -10,8 +10,11 @@ use crate::accounts::account_book::{Book, Holder, Place, load_book, same_account
 use crate::accounts::check_access::{Verdict, projects_with_pull_requests, verify_with};
 use crate::accounts::credentials::{Acting, Connection, Import, STORE, Secret, import};
 use crate::ado_http::client::Transport;
-use crate::data::read_dispatch::{Data, Read, read_with};
-use crate::data::write_dispatch::{Receipt, Row, Write, write_with};
+use crate::connectors::connector::Asked;
+use crate::connectors::dispatch;
+use crate::connectors::provider::{Provider, org_name, token_scope};
+use crate::data::read_dispatch::{Data, Read};
+use crate::data::write_dispatch::{Receipt, Row, Write};
 use crate::data::write_errors::WriteError;
 use crate::storage::write_log::add_line;
 
@@ -21,8 +24,14 @@ pub trait Vault: Send + Sync {
     fn delete(&self, name: &str) -> Result<(), String>;
 }
 
+/// The name of a token in the credential store. One GitHub token serves all repositories of its account.
 pub fn vault_name(org: &str, account: &str) -> String {
-    format!("{}/{}", org.to_lowercase(), account.to_lowercase())
+    format!("{}/{}", token_scope(org), account.to_lowercase())
+}
+
+/// `PAT` or `token`. It takes an `org` or the name of a token in the credential store.
+fn word(org: &str) -> &'static str {
+    Provider::of(org).token_name()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,14 +147,14 @@ impl Desk {
     }
 
     pub fn read(&self, read: &Read) -> Result<Data, String> {
-        read_with(self.transport(), self.connections()?, read)
+        dispatch::read(self.transport(), self.connections()?, read)
     }
 
     pub fn write(&self, write: &Write, reviewed: SystemTime) -> Result<Receipt, WriteError> {
         let found = self.connections().map_err(WriteError::Setup)?;
         // The checks before a write must see the server as it is now.
         self.transport.forget();
-        let result = write_with(self.transport(), &found, write, reviewed);
+        let result = dispatch::write(self.transport(), &found, write, reviewed);
         audit_write(&self.audit_file(), write, &result, &(self.now)());
         result
     }
@@ -160,13 +169,12 @@ impl Desk {
             let token = match self.vault.read(&vault_name(&holder.org, &holder.account)) {
                 Ok(Some(token)) => token,
                 Ok(None) => {
-                    found
-                        .problems
-                        .push(format!("{} on {}: the {STORE} has no PAT. Open Accounts and replace the PAT.", holder.account, holder.org));
+                    let (account, org, token) = (&holder.account, org_name(&holder.org), word(&holder.org));
+                    found.problems.push(format!("{account} on {org}: the {STORE} has no {token}. Open Accounts and replace the {token}."));
                     continue;
                 }
                 Err(error) => {
-                    found.problems.push(format!("{} on {}: cannot read the {STORE}: {error}", holder.account, holder.org));
+                    found.problems.push(format!("{} on {}: cannot read the {STORE}: {error}", holder.account, org_name(&holder.org)));
                     continue;
                 }
             };
@@ -203,9 +211,12 @@ impl Desk {
             let token = match (token, &expect) {
                 (Some(token), _) => token,
                 (None, Some(account)) => self.stored(&org, account)?,
-                (None, None) => return Err(Trouble::new("There is no PAT.", "Paste the PAT.")),
+                (None, None) => {
+                    return Err(Trouble::new(format!("There is no {}.", word(&org)), format!("Paste the {}.", word(&org))));
+                }
             };
-            let verdict = verify_with(self.transport(), &org, &token, &projects)?;
+            let asked = Asked { org: &org, token: &token, account: expect.as_deref(), projects: &projects };
+            let verdict = dispatch::verify(self.transport(), &asked)?;
             same_account(&verdict, expect.as_deref())?;
             return Ok(Done::Verdict(verdict));
         }
@@ -213,7 +224,7 @@ impl Desk {
             Trouble::new(format!("cannot lock {}: {e}", self.file.display()), "Check that the folder is writable, then try again.")
         })?;
         let mut book = load_book(&self.file)
-            .map_err(|e| Trouble::new(e, format!("Correct or move the file, then try again. The PATs in the {STORE} are safe.")))?;
+            .map_err(|e| Trouble::new(e, format!("Correct or move the file, then try again. The tokens in the {STORE} are safe.")))?;
         match order {
             Order::Load => return Ok(self.done(book, Vec::new())),
             Order::Verify { .. } => {}
@@ -239,22 +250,22 @@ impl Desk {
             Order::Check { org, account } => {
                 let token = self.stored(&org, &account)?;
                 let projects = book.holder(&org, &account).map(Holder::projects).unwrap_or_default();
-                let verdict = verify_with(self.transport(), &org, &token, &projects)?;
+                let asked = Asked { org: &org, token: &token, account: Some(&account), projects: &projects };
+                let verdict = dispatch::verify(self.transport(), &asked)?;
                 same_account(&verdict, Some(&account))?;
                 book.recheck(&org, &account, verdict, &(self.now)());
             }
             Order::Enable { org, account, on } => book.enable(&org, &account, on),
             Order::Route(place) => book.route(place),
             Order::Remove { org, account } => {
-                self.vault.delete(&vault_name(&org, &account)).map_err(|e| {
-                    Trouble::new(
-                        format!("The {STORE} did not remove the PAT: {e}"),
-                        format!("Unlock the {STORE} and try again. The account is still here."),
-                    )
-                })?;
                 book.remove(&org, &account);
+                self.drop_unused(&book, [vault_name(&org, &account)])?;
             }
-            Order::DropProject { org, project } => book.drop_project(&org, &project),
+            Order::DropProject { org, project } => {
+                let before: BTreeSet<String> = book.holders.iter().map(|h| vault_name(&h.org, &h.account)).collect();
+                book.drop_project(&org, &project);
+                self.drop_unused(&book, before)?;
+            }
             Order::Import => {
                 let mut kept = Vec::new();
                 let result = self.import_old(&mut book, &mut kept).and_then(|notes| self.save(&book).map(|()| notes));
@@ -294,26 +305,46 @@ impl Desk {
     }
 
     fn shared(&self, book: &Book, name: &str, token: &Secret) -> Option<String> {
-        let org = name.split('/').next()?;
+        let org = name.split('/').next().filter(|org| Provider::of(org) == Provider::AzureDevOps)?;
         let same = |h: &&Holder| {
-            !h.org.eq_ignore_ascii_case(org)
+            Provider::of(&h.org) == Provider::AzureDevOps
+                && !h.org.eq_ignore_ascii_case(org)
                 && self.vault.read(&vault_name(&h.org, &h.account)).ok().flatten().is_some_and(|other| other.expose() == token.expose())
         };
         let others: Vec<&str> = book.holders.iter().filter(same).map(|h| h.org.as_str()).collect();
         (!others.is_empty()).then(|| format!("The same PAT is used for {org} and {}, so it is a PAT for all organizations. Create one PAT for each organization and replace it here.", others.join(", ")))
     }
 
+    /// Deletes these tokens, but not one that an account in the book still uses.
+    fn drop_unused(&self, book: &Book, names: impl IntoIterator<Item = String>) -> Result<(), Trouble> {
+        let used: BTreeSet<String> = book.holders.iter().map(|h| vault_name(&h.org, &h.account)).collect();
+        for name in names.into_iter().filter(|name| !used.contains(name)) {
+            self.vault.delete(&name).map_err(|e| {
+                Trouble::new(
+                    format!("The {STORE} did not remove the {}: {e}", word(&name)),
+                    format!("Unlock the {STORE} and try again. The account is still here."),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
     fn keep(&self, name: &str, token: &Secret) -> Result<(), Trouble> {
-        self.vault
-            .write(name, token)
-            .map_err(|e| Trouble::new(format!("The {STORE} did not save the PAT: {e}"), format!("Unlock the {STORE} and try again.")))
+        self.vault.write(name, token).map_err(|e| {
+            Trouble::new(format!("The {STORE} did not save the {}: {e}", word(name)), format!("Unlock the {STORE} and try again."))
+        })
     }
 
     fn stored(&self, org: &str, account: &str) -> Result<Secret, Trouble> {
         match self.vault.read(&vault_name(org, account)) {
             Ok(Some(token)) => Ok(token),
-            Ok(None) => Err(Trouble::new(format!("The {STORE} has no PAT for {account} on {org}."), "Replace the PAT.")),
-            Err(e) => Err(Trouble::new(format!("The {STORE} did not give the PAT: {e}"), format!("Unlock the {STORE} and try again."))),
+            Ok(None) => Err(Trouble::new(
+                format!("The {STORE} has no {} for {account} on {}.", word(org), org_name(org)),
+                format!("Replace the {}.", word(org)),
+            )),
+            Err(e) => {
+                Err(Trouble::new(format!("The {STORE} did not give the {}: {e}", word(org)), format!("Unlock the {STORE} and try again.")))
+            }
         }
     }
 

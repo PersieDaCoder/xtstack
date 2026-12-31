@@ -7,7 +7,6 @@ use crate::app::{App, Screen};
 use crate::home::home_row_cells;
 use crate::home::home_state::row_id;
 use crate::pull_requests::pr_filter_state::Tab;
-use crate::shell::project_scope_state::ALL_PROJECTS;
 use crate::widgets::controls::{dot, section_title, words};
 use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_small_style, body_style, data_style, figure_big_style, figure_small_style, figure_style};
@@ -188,8 +187,7 @@ fn hero(s: &App, k: &Kit, tight: bool) -> El {
                 .focusable(true)
                 .focus_ring(2.0, 1.0, t.on_hero_marker)
                 .on_press(|s: &mut App, tx: &mut Tx| {
-                    s.choose_project(ALL_PROJECTS);
-                    s.focus_screen(tx);
+                    s.show_everywhere(Screen::Home, tx);
                 })
                 .child(words(text, body_style(), pale)),
         );

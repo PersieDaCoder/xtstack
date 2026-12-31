@@ -2,6 +2,7 @@ mod accounts {
     pub mod accounts_state;
     pub mod accounts_view;
     pub mod add_account_view;
+    mod service_words;
 }
 
 mod board {
@@ -77,6 +78,8 @@ mod shell {
     pub mod notifications_state;
     pub mod notifications_view;
     pub mod project_scope_state;
+    pub mod project_tabs_state;
+    pub mod project_tabs_view;
     pub mod read_errors_state;
     pub mod sidebar_view;
     pub mod split_panes_state;

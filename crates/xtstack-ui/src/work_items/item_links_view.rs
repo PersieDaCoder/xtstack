@@ -1,5 +1,6 @@
 use rune::{El, Tx, col, row};
 use rune_kit::{Kit, TextInput};
+use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::write_edits::{ItemRel, LinkEdit};
 use xtstack_core::model::{ItemLink, ItemRef, LinkTarget, Relation};
 
@@ -19,6 +20,7 @@ pub(crate) fn files(s: &App, k: &Kit, index: usize) -> El {
     let Some(form) = s.form_of(index) else {
         return col();
     };
+    let takes_files = s.can_write() && Provider::of(&s.items[index].org).abilities().files;
     if form.files.is_empty() {
         let mut line = row()
             .key("item-files")
@@ -31,7 +33,7 @@ pub(crate) fn files(s: &App, k: &Kit, index: usize) -> El {
             .child(words("0", data_style(), t.second))
             .child(note(k, "No files."))
             .child(row().grow(1.0));
-        if s.can_write() {
+        if takes_files {
             let paste =
                 pill(k, "Paste a screenshot", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.paste_file(tx)).build(k).key("file-paste");
             let attach =
@@ -78,10 +80,10 @@ pub(crate) fn files(s: &App, k: &Kit, index: usize) -> El {
             .pb(space::DENSE)
             .child(line)
             .children(s.picture(&file.url).map(|p| picture(p, 320.0, 200.0, &file.name)));
-        let last_read_only = i + 1 == count && !s.can_write();
+        let last_read_only = i + 1 == count && !takes_files;
         out = out.child(if last_read_only { block } else { block.border_sides([0.0, 0.0, 1.0, 0.0], t.hairline) });
     }
-    if !s.can_write() {
+    if !takes_files {
         return out;
     }
     let paste = pill(k, "Paste a screenshot", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.paste_file(tx)).build(k).key("file-paste");

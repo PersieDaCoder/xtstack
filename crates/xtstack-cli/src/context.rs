@@ -2,18 +2,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
-use xtstack_core::accounts::account_book::{Book, parse_address};
+use xtstack_core::accounts::account_book::Book;
 use xtstack_core::accounts::account_desk::{Desk, Done, Order, Trouble};
-use xtstack_core::accounts::check_access::verify_with;
 use xtstack_core::accounts::credentials::{Connection, Import, Secret};
 use xtstack_core::ado_http::cache::Cached;
 use xtstack_core::ado_http::client::{Transport, UreqTransport};
 use xtstack_core::ado_http::reuse::Reuse;
-use xtstack_core::data::read_dispatch::{Data, Read, read_with};
-use xtstack_core::data::write_dispatch::{Receipt, Write, write_with};
+use xtstack_core::connectors::connector::Asked;
+use xtstack_core::connectors::dispatch;
+use xtstack_core::connectors::provider::{Provider, guess, org_name, parse_any};
+use xtstack_core::data::read_dispatch::{Data, Read, Reply, Request};
+use xtstack_core::data::write_dispatch::{Receipt, Write};
 use xtstack_core::data::write_errors::WriteError;
 use xtstack_core::dates::utc;
 use xtstack_core::model::Project;
+use xtstack_core::work_items::search_items::{Link, parse_link};
 use xtstack_platform::{Folders, Keychain};
 
 use crate::output::output_format::Format;
@@ -43,7 +46,13 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new(options: Options) -> Result<Self, String> {
+    pub fn new(mut options: Options) -> Result<Self, String> {
+        // One address of GitHub, GitLab or Jira is one project, so it also sets the project.
+        if let Some(org) = options.org.as_deref().filter(|org| guess(org).is_some_and(|p| p != Provider::AzureDevOps)) {
+            let spot = parse_any(org).map_err(|e| format!("--org: {e}"))?;
+            options.org = Some(spot.org);
+            options.project = Some(spot.project);
+        }
         let mut folders = Folders::find().ok_or("the home folder is not known")?;
         if let Some(dir) = &options.config_dir {
             folders.config = dir.clone();
@@ -77,7 +86,13 @@ impl Context {
         let org = self.options.org.clone().ok_or("XTSTACK_PAT needs --org")?;
         let org = normalise_org(&org)?;
         let token = Secret::new(pat.trim().to_string());
-        let verdict = verify_with(self.transport(), &org, &token, &[]).map_err(trouble_text)?;
+        let service = Provider::of(&org);
+        if service == Provider::Jira && self.options.account.is_none() {
+            return Err("XTSTACK_PAT for Jira needs --account with the email of the Atlassian account".into());
+        }
+        let projects: Vec<String> = self.options.project.iter().filter(|_| service != Provider::AzureDevOps).cloned().collect();
+        let asked = Asked { org: &org, token: &token, account: self.options.account.as_deref(), projects: &projects };
+        let verdict = dispatch::verify(self.transport(), &asked).map_err(trouble_text)?;
         if let Some(expected) = &self.options.account
             && !expected.eq_ignore_ascii_case(&verdict.account)
         {
@@ -100,7 +115,12 @@ impl Context {
 
     pub fn read(&self, read: &Read) -> Result<Data, String> {
         let found = self.found()?;
-        read_with(self.transport(), found, read)
+        dispatch::read(self.transport(), found, read)
+    }
+
+    pub fn answer(&self, request: &Request) -> Result<Reply, String> {
+        let found = self.found()?;
+        dispatch::answer(self.transport(), found, request)
     }
 
     pub fn write(&self, write: &Write) -> Result<Receipt, WriteError> {
@@ -108,7 +128,7 @@ impl Context {
         if self.env_pat.is_some() {
             let found = self.found().map_err(WriteError::Setup)?;
             self.transport.forget();
-            let result = write_with(self.transport(), &found, write, reviewed);
+            let result = dispatch::write(self.transport(), &found, write, reviewed);
             let at = utc(SystemTime::now());
             xtstack_core::accounts::account_desk::audit_write(&self.folders.config.join("audit.jsonl"), write, &result, &at);
             result
@@ -118,24 +138,43 @@ impl Context {
     }
 
     pub fn org(&self) -> Result<String, String> {
+        self.one_org(false)
+    }
+
+    /// For the commands that call Azure DevOps itself. Another service gets a plain answer.
+    pub fn azure_org(&self) -> Result<String, String> {
+        let org = self.one_org(true)?;
+        match Provider::of(&org) {
+            Provider::AzureDevOps => Ok(org),
+            service => Err(format!("this command works with Azure DevOps only, and {} is on {}", org_name(&org), service.name())),
+        }
+    }
+
+    fn one_org(&self, azure_only: bool) -> Result<String, String> {
         if let Some(org) = &self.options.org {
             return normalise_org(org);
         }
         let found = self.found()?;
         let mut orgs: Vec<String> = Vec::new();
-        for c in &found.connections {
+        for c in found.connections.iter().filter(|c| !azure_only || Provider::of(&c.org) == Provider::AzureDevOps) {
             if !orgs.iter().any(|o| o.eq_ignore_ascii_case(&c.org)) {
                 orgs.push(c.org.clone());
             }
         }
         match orgs.as_slice() {
             [one] => Ok(one.clone()),
+            [] if !found.connections.is_empty() => {
+                Err("this command works with Azure DevOps only, and no Azure DevOps organization is configured".into())
+            }
             [] => Err("no organization is configured; pass --org and add a PAT with `xtstack auth login`".into()),
             _ => Err(format!("several organizations are configured ({}); pass --org", orgs.join(", "))),
         }
     }
 
     pub fn project(&self, org: &str) -> Result<String, String> {
+        if Provider::of(org) != Provider::AzureDevOps {
+            return parse_any(org).map(|spot| spot.project).map_err(str::to_owned);
+        }
         if let Some(project) = &self.options.project {
             return Ok(project.clone());
         }
@@ -158,7 +197,33 @@ impl Context {
     }
 
     pub fn place(&self, code: bool) -> Result<Project, String> {
-        let org = self.org()?;
+        self.place_on(self.org()?, code)
+    }
+
+    pub fn azure_place(&self) -> Result<Project, String> {
+        self.place_on(self.azure_org()?, false)
+    }
+
+    /// The item or the pull request that the user typed: a number, an address, or `KEY-12` of Jira.
+    pub fn link_of(&self, typed: &str, pr: bool) -> Option<Link> {
+        let org = self.options.org.as_deref().filter(|org| Provider::of(org) != Provider::AzureDevOps);
+        if let Some((key, id)) = typed.trim().rsplit_once('-')
+            && let Ok(id) = id.parse()
+            && !key.contains(['/', ':'])
+        {
+            let found = self.found().ok()?;
+            let named = |org: &&str| Provider::of(org) == Provider::Jira && org_name(org).eq_ignore_ascii_case(key);
+            let org = org.into_iter().chain(found.connections.iter().map(|c| c.org.as_str())).find(named)?;
+            return Some(Link::Item { org: org.to_owned(), id });
+        }
+        match (parse_link(typed)?, org) {
+            (Link::Bare(id), Some(org)) if pr => Some(Link::Pr { org: org.to_owned(), id }),
+            (Link::Bare(id), Some(org)) => Some(Link::Item { org: org.to_owned(), id }),
+            (link, _) => Some(link),
+        }
+    }
+
+    fn place_on(&self, org: String, code: bool) -> Result<Project, String> {
         let project = self.project(&org)?;
         let found = self.found()?;
         if let Some(account) = &self.options.account {
@@ -178,7 +243,7 @@ impl Context {
             .find(|c| c.org.eq_ignore_ascii_case(&org) && c.project.eq_ignore_ascii_case(&project))
             .or_else(|| found.connections.iter().find(|c| c.org.eq_ignore_ascii_case(&org)))
             .and_then(|c| c.account.clone())
-            .ok_or_else(|| format!("no account has a PAT for {org}/{project}"))?;
+            .ok_or_else(|| format!("no account has a {} for {}", Provider::of(&org).token_name(), named(&org, &project)))?;
         Ok(Project { org, project, account })
     }
 
@@ -200,13 +265,17 @@ impl Context {
         }
         let Some(acting) = route else {
             return Err(format!(
-                "no writing account is set for {org}/{project}; run `xtstack auth route --org {org} --project \"{project}\" --work <account>`{}",
+                "no writing account is set for {}; run `xtstack auth route {} --work <account>`{}",
+                named(org, project),
+                flags(org, project),
                 if code { " --code <account>" } else { "" }
             ));
         };
         if !acting.confirmed {
             return Err(format!(
-                "the route for {org}/{project} is not confirmed; run `xtstack auth route --org {org} --project \"{project}\"` to confirm it"
+                "the route for {} is not confirmed; run `xtstack auth route {}` to confirm it",
+                named(org, project),
+                flags(org, project)
             ));
         }
         if let Some(account) = &self.options.account
@@ -259,7 +328,16 @@ impl Context {
 }
 
 pub fn normalise_org(text: &str) -> Result<String, String> {
-    parse_address(text).map(|a| a.org).map_err(str::to_owned)
+    parse_any(text).map(|spot| spot.org).map_err(str::to_owned)
+}
+
+/// A place as the user types it: `contoso/Alpha`, or `github:owner/repo`.
+pub fn named(org: &str, project: &str) -> String {
+    if Provider::of(org) == Provider::AzureDevOps { format!("{org}/{project}") } else { org.to_owned() }
+}
+
+fn flags(org: &str, project: &str) -> String {
+    if Provider::of(org) == Provider::AzureDevOps { format!("--org {org} --project \"{project}\"") } else { format!("--org {org}") }
 }
 
 pub fn trouble_text(trouble: Trouble) -> String {

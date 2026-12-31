@@ -6,7 +6,7 @@ use xtstack_core::ado_http::client::{Method, Payload, segment};
 use xtstack_core::ado_http::raw_api::{ApiRequest, api_with};
 
 use crate::admin::cmd_api::json_from_file;
-use crate::context::{Context, normalise_org};
+use crate::context::Context;
 use crate::output::output_format::text_columns;
 
 #[derive(Subcommand, Debug)]
@@ -308,12 +308,12 @@ fn emit_fields(ctx: &Context, value: &Value, fields: &[(&str, &[&str])]) -> Resu
 }
 
 fn project_of(ctx: &Context) -> Result<String, String> {
-    let org = ctx.org()?;
+    let org = ctx.azure_org()?;
     ctx.project(&org)
 }
 
 pub(crate) fn expand(ctx: &Context, path: &str) -> Result<String, String> {
-    let org = normalise_org(&ctx.org()?)?;
+    let org = ctx.azure_org()?;
     let mut out = path.replace("{org}", &segment(&org));
     if out.contains("{project}") {
         let project = match ctx.options.project.clone().or_else(|| ctx.project(&org).ok()) {
@@ -330,7 +330,7 @@ pub(crate) fn expand(ctx: &Context, path: &str) -> Result<String, String> {
 }
 
 fn send(ctx: &Context, method: Method, path: String, body: Option<Value>) -> Result<Value, String> {
-    let org = normalise_org(&ctx.org()?)?;
+    let org = ctx.azure_org()?;
     let found = ctx.found()?;
     let payload = match body {
         Some(value) => Payload::Json(value),
@@ -379,7 +379,7 @@ fn call_write(ctx: &Context, method: Method, path: &str, body: Option<Value>, wh
 }
 
 pub fn run_project(command: ProjectCmd, ctx: &Context) -> Result<(), String> {
-    let org = normalise_org(&ctx.org()?)?;
+    let org = ctx.azure_org()?;
     match command {
         ProjectCmd::List => {
             let value = call(ctx, Method::Get, "/_apis/projects?$top=1000", None)?;
@@ -505,7 +505,7 @@ pub fn run_team(command: TeamCmd, ctx: &Context) -> Result<(), String> {
 }
 
 pub fn run_user(command: UserCmd, ctx: &Context) -> Result<(), String> {
-    let org = normalise_org(&ctx.org()?)?;
+    let org = ctx.azure_org()?;
     let base = format!("https://vssps.dev.azure.com/{}/_apis/graph", segment(&org));
     match command {
         UserCmd::List => {
@@ -566,7 +566,8 @@ pub fn run_repo(command: RepoCmd, ctx: &Context) -> Result<(), String> {
             )
         }
         RepoCmd::Branches { repo, wanted } => {
-            let place = xtstack_core::model::Project { org: ctx.org()?, project: project_of(ctx)?, account: ctx.place(true)?.account };
+            let place =
+                xtstack_core::model::Project { org: ctx.azure_org()?, project: project_of(ctx)?, account: ctx.place(true)?.account };
             let found = ctx.found()?;
             let branches = xtstack_core::pull_requests::read_pr::load_branches_with(ctx.transport(), found, &place, &repo, &wanted)?;
             if ctx.format.json {
@@ -729,7 +730,7 @@ pub fn run_hook(command: HookCmd, ctx: &Context) -> Result<(), String> {
 }
 
 pub fn run_search(command: SearchCmd, ctx: &Context) -> Result<(), String> {
-    let org = normalise_org(&ctx.org()?)?;
+    let org = ctx.azure_org()?;
     let project = project_of(ctx)?;
     let (path, body) = match command {
         SearchCmd::Work { words, top } => (

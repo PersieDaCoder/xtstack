@@ -316,6 +316,9 @@ impl<T: Transport> Cached<T> {
 
 impl<T: Transport> Transport for Cached<T> {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        if request.is_foreign() {
+            return self.inner.send(request);
+        }
         if changes_data(request) {
             // Also after the reply: a read that ran at the same time may hold the old value.
             self.cache.written();

@@ -1,4 +1,4 @@
-use rune::{Color, El, Tx, col, row};
+use rune::{Color, El, IntoTextStr, Tx, col, row};
 use rune_kit::{Dialog, Kit};
 
 use crate::app::App;
@@ -9,11 +9,11 @@ use crate::work_items::work_filter_view::quiet_action;
 use crate::work_items::work_list_state::Facet;
 
 pub fn no_account(k: &Kit) -> El {
-    empty(k, "No account is on", "Add an Azure DevOps account, or enable a saved one.")
+    empty(k, "No account is on", "Add an account, or enable a saved one.")
         .child(pill(k, "Open accounts", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.open_accounts(tx)).build(k).key("open-accounts"))
 }
 
-pub fn empty(k: &Kit, title: &'static str, hint: &'static str) -> El {
+pub fn empty(k: &Kit, title: impl IntoTextStr, hint: impl IntoTextStr) -> El {
     let t = tone(k.dark);
     col()
         .w_full()

@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ado_http::client::segment;
+use crate::connectors::provider::{Provider, item_name, item_page, pull_page};
 
 const RULES: &str = include_str!("prompts/rules.md");
 
@@ -65,7 +65,7 @@ impl TaskKind {
     /// The whole prompt. It names the subjects by link only, because other people write their
     /// titles. `extra` is what the user adds in the dialog.
     pub fn prompt(self, subjects: &[Subject], extra: &str) -> String {
-        let links: Vec<String> = subjects.iter().map(|s| format!("- {} {}: {}", s.noun(), s.id, s.url())).collect();
+        let links: Vec<String> = subjects.iter().map(|s| format!("- {} {}: {}", s.noun(), s.name(), s.url())).collect();
         let mut out = format!("{}\n{}", self.template().replace("{items}", &links.join("\n")), RULES);
         if !extra.trim().is_empty() {
             out.push_str("\nMore from me\n");
@@ -91,7 +91,13 @@ pub struct Subject {
 
 impl Subject {
     pub fn noun(&self) -> &'static str {
-        if self.repo.is_some() { "Pull request" } else { "Work item" }
+        let provider = Provider::of(&self.org);
+        if self.repo.is_some() { provider.pull_name() } else { provider.item_name() }
+    }
+
+    /// `KEY-12` in Jira, the number elsewhere.
+    pub fn name(&self) -> String {
+        if self.repo.is_some() { self.id.to_string() } else { item_name(&self.org, self.id) }
     }
 
     pub fn is(&self, other: &Subject) -> bool {
@@ -99,10 +105,9 @@ impl Subject {
     }
 
     pub fn url(&self) -> String {
-        let place = format!("https://dev.azure.com/{}/{}", segment(&self.org), segment(&self.project));
         match &self.repo {
-            Some(repo) => format!("{place}/_git/{}/pullrequest/{}", segment(repo), self.id),
-            None => format!("{place}/_workitems/edit/{}", self.id),
+            Some(repo) => pull_page(&self.org, &self.project, repo, self.id),
+            None => item_page(&self.org, &self.project, self.id),
         }
     }
 }

@@ -11,8 +11,9 @@ use crate::widgets::buttons::{primary_or_outline, quiet};
 use crate::widgets::controls::{Look, card, chip, dot, field, label, note, person_avatar, pill, section_title, words};
 use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_semibold_style, body_small_style, body_style, data_style};
+use crate::work_items::item_comments_view::comment_hint;
 
-fn composer(k: &Kit, compose: &Compose) -> El {
+fn composer(s: &App, k: &Kit, compose: &Compose) -> El {
     let t = tone(k.dark);
     let name = match &compose.target {
         Target::Lines(range) if range.start.line != range.end.line => {
@@ -28,7 +29,7 @@ fn composer(k: &Kit, compose: &Compose) -> El {
         .auto_grow(2, 8)
         .return_inserts_newline(true)
         .label(name.clone())
-        .placeholder("Write a comment. Paste a screenshot here.")
+        .placeholder(s.open_pr.as_ref().map_or("Write a comment.", |pr| comment_hint(&pr.org)))
         .on_edit_opt(|s: &mut App| s.compose.as_mut().map(|c| &mut c.body))
         .on_input_paste(|s: &mut App, content: &rune::ClipboardContent, _: &mut Tx| s.paste_markdown(content))
         .on_key(App::on_confirm_key)
@@ -190,7 +191,7 @@ fn replies(s: &App, k: &Kit, thread: &Thread) -> Option<El> {
         group = group.child(draft_card(k, draft).key(format!("reply-{}", draft.id)));
     }
     if let Some(compose) = s.compose.as_ref().filter(|c| c.target == Target::Reply(id)) {
-        group = group.child(composer(k, compose));
+        group = group.child(composer(s, k, compose));
     }
     Some(group)
 }
@@ -301,7 +302,7 @@ pub(crate) fn comments(s: &App, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .px(space::LG)
                 .py(space::MD)
                 .child(words(compose_place(s, compose), data_style(), t.second))
-                .child(composer(k, compose)),
+                .child(composer(s, k, compose)),
         );
     }
     for draft in s.drafts.iter().filter(|d| !matches!(d.target, Target::Reply(_))) {

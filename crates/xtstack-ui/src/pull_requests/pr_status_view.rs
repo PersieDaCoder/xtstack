@@ -1,5 +1,6 @@
 use rune::{El, Tx, col, icon, row};
 use rune_kit::Kit;
+use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::write_edits::Finish;
 use xtstack_core::model::{CheckState, PrOverview, PrStatus};
 
@@ -49,6 +50,7 @@ fn quiet_danger(k: &Kit, key: &'static str, name: &'static str, help: &'static s
 /// then the write preview; Turn off opens the cancel preview. Completed and abandoned pull
 /// requests say why the control is unavailable, and draft pull requests say to publish first.
 fn auto_line(s: &App, k: &Kit, o: &PrOverview, blockers: usize, falling: bool) -> El {
+    let service = Provider::of(&o.pr.org).name();
     let t = tone(k.dark);
     let active = o.status == PrStatus::Active;
     let on = active && !o.pr.draft && o.auto_complete.is_some();
@@ -86,11 +88,11 @@ fn auto_line(s: &App, k: &Kit, o: &PrOverview, blockers: usize, falling: bool) -
             } else if blockers > 0 {
                 format!("Set by {by}. {blockers} required {} still pending.", if blockers == 1 { "check is" } else { "checks are" })
             } else {
-                format!("Set by {by}. Azure DevOps completes it when its policies pass.")
+                format!("Set by {by}. {service} completes it when its policies pass.")
             }
         }
         PrStatus::Active if o.pr.draft => "Publish this draft before setting auto-complete.".to_owned(),
-        PrStatus::Active => "Off. Turn it on to let Azure DevOps complete this pull request when its policies pass.".to_owned(),
+        PrStatus::Active => format!("Off. Turn it on to let {service} complete this pull request when its policies pass."),
     };
     if active && !s.can_write() {
         help.push_str(" This window cannot write.");
@@ -215,6 +217,7 @@ const CONFLICT_FILES_SHOWN: usize = 5;
 
 pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
     let t = tone(k.dark);
+    let service = Provider::of(&o.pr.org).name();
     let total = o.conflicts.total.max(o.conflicts.files.len() as u32);
     let heading = match total {
         0 => "Merge conflicts".to_owned(),
@@ -237,8 +240,8 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
         .child(
             words(
                 format!(
-                    "Resolve the conflicts on {} against {}, commit the resolution and push the branch. Azure DevOps checks the merge again automatically.",
-                    o.pr.source_branch, o.pr.target_branch
+                    "Resolve the conflicts on {} against {}, commit the resolution and push the branch. {} checks the merge again automatically.",
+                    o.pr.source_branch, o.pr.target_branch, service
                 ),
                 body_style(),
                 t.second,
@@ -276,7 +279,7 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
     actions = actions.child(quiet(
         k,
         "pr-conflicts-open",
-        "Open in Azure DevOps",
+        &format!("Open in {service}"),
         "Resolve the merge conflicts on the source branch, then push it",
         move |s, tx| crate::widgets::browse::browse(s, tx, &url),
     ));
@@ -304,7 +307,7 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
         panel = panel.child(
             words(
                 format!(
-                    "Only the first {} of {total} conflicting files could be read. Open the pull request in Azure DevOps for the rest.",
+                    "Only the first {} of {total} conflicting files could be read. Open the pull request in {service} for the rest.",
                     files.len()
                 ),
                 body_small_style(),

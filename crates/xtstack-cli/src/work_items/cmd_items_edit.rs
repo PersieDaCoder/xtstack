@@ -68,7 +68,7 @@ pub fn parse_field_edit(ctx: &Context, place: &Project, raw: &str) -> Result<Fie
         return Ok(FieldEdit::tags(&tags));
     }
     if [field::DESCRIPTION, field::CRITERIA, field::REPRO].iter().any(|f| f.eq_ignore_ascii_case(&name)) {
-        return Ok(FieldEdit::html(&name, &html_from_text(value)));
+        return Ok(FieldEdit::html(&name, &html_from_text(&place.org, value)?));
     }
     if [field::PRIORITY].iter().any(|f| f.eq_ignore_ascii_case(&name)) {
         let number = value.parse::<f64>().map_err(|_| format!("{name} needs a number"))?;
@@ -133,7 +133,7 @@ pub(crate) fn create(
     let description = read_description(description, description_file)?;
     let mut edits = Vec::new();
     if let Some(text) = acceptance {
-        edits.push(FieldEdit::html(field::CRITERIA, &html_from_text(&text)));
+        edits.push(FieldEdit::html(field::CRITERIA, &html_from_text(&place.org, &text)?));
     }
     if let Some(text) = estimate {
         let hours = Hours::parse(&text).ok_or("--estimate needs hours")?;
@@ -146,7 +146,7 @@ pub(crate) fn create(
         edits.push(parse_field_edit(ctx, &place, raw)?);
     }
     let links: Vec<LinkEdit> = hyperlink.into_iter().map(|url| LinkEdit::Web { url, comment: String::new() }).collect();
-    let item = NewItem { kind, title, description: html_from_text(&description), edits, parent, links };
+    let item = NewItem { kind, title, description: html_from_text(&place.org, &description)?, edits, parent, links };
     item.check().map_err(|e| write_error(e.into()))?;
     if ctx.format.json && ctx.options.dry_run {
         ctx.format.data(&json!({"dry_run": true, "writing_as": place.account, "item": item}))?;
@@ -235,7 +235,7 @@ pub(crate) fn comment(id: String, text: Option<String>, text_file: Option<PathBu
             input
         }
     };
-    let html = if html { text } else { html_from_text(&text) };
+    let html = if html { text } else { html_from_text(&place.org, &text)? };
     if html.trim().is_empty() {
         return Err("the comment is empty".into());
     }
@@ -278,7 +278,7 @@ pub(crate) fn edit_comment(
         .find(|c| c.id == comment_id)
         .ok_or_else(|| format!("comment {comment_id} was not found on item {}", item.id))?;
     let place = ctx.write_place_for(&item.org, &item.project, false)?;
-    let html = html_from_text(&comment_text(text, text_file)?);
+    let html = html_from_text(&place.org, &comment_text(text, text_file)?)?;
     ctx.format.line(&format!("Edit comment {comment_id} on item {} as {}", item.id, place.account));
     if !ctx.confirm("Save this comment edit.")? {
         return Ok(());

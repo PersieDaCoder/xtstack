@@ -187,7 +187,9 @@ fn drafts_marks_and_lists_come_back_after_a_restart() {
     let mut page = Page::new(live, true);
     let store = shelf.clone();
     page.rt.update(move |s, _| s.dash.keeper = Some(Arc::new(move |what| keep(&store, &what).unwrap())));
-    page.rt.update(|s, _| {
+    let edited = Arc::new(Mutex::new(None));
+    let seen = edited.clone();
+    page.rt.update(move |s, _| {
         s.receive(demo::snapshot());
         s.go(Screen::Work);
         let at = s.items.iter().position(|i| i.description_html.contains("scroll position")).unwrap();
@@ -195,6 +197,7 @@ fn drafts_marks_and_lists_come_back_after_a_restart() {
         let draft = s.draft.as_mut().unwrap();
         draft.state = "Resolved".into();
         draft.description.first().unwrap().insert_user("Kept ");
+        *seen.lock().unwrap() = Some((s.selected.clone().unwrap(), draft.description.html()));
         s.widths.set(xtstack_ui::app::Pane::Home, Some(500.0));
         s.choose_project("river-demo/Lantern");
         s.open_new_item();
@@ -202,8 +205,7 @@ fn drafts_marks_and_lists_come_back_after_a_restart() {
         form.title = TextEdit::new("A new title");
         s.save_drafts();
     });
-    let key = page.rt.state.selected.clone().unwrap();
-    let html = page.rt.state.draft.as_ref().unwrap().description.html();
+    let (key, html) = edited.lock().unwrap().take().unwrap();
     let stored = Stored::read(&shelf);
     assert!(stored.problems.is_empty() && stored.snapshot.is_some());
     assert!(
@@ -312,8 +314,9 @@ fn settings_keep_the_switches() {
     page.rt.update(|s, tx| s.open_settings(tx));
     page.settle();
     page.click_scrolled("switch-2");
-    let settings =
-        KEPT.with(|k| k.lock().unwrap().iter().rev().find_map(|k| if let Keep::Settings(s) = k { Some(s.clone()) } else { None })).unwrap();
+    let settings = KEPT
+        .with(|k| k.lock().unwrap().iter().rev().find_map(|k| if let Keep::Settings(s) = k { Some(Settings::clone(s)) } else { None }))
+        .unwrap();
     assert!(!settings.switches.merged && settings.switches.comments);
 }
 

@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
+use xtstack_core::data::read_dispatch::{Data, Read};
 use xtstack_core::data::write_edits::Finish;
 use xtstack_core::model::{Person, PrKey, PrOverview, Project};
-use xtstack_core::pull_requests::read_pr::{load_branches_with, load_builds_with, load_overview_with, load_repos_with};
-use xtstack_core::work_items::search_items::{load_any_with, parse_link};
 
-use crate::context::Context;
+use crate::context::{Context, named};
 use crate::output::output_format::text_columns;
 use crate::pull_requests::cmd_prs_edit::{complete, create, edit, finish, link_items, reviewer_add, reviewer_remove};
 use crate::pull_requests::cmd_prs_list::{PrListArgs, PrListFilters, list};
@@ -231,9 +230,8 @@ pub enum PrCmd {
 }
 
 pub(crate) fn resolve_pr(ctx: &Context, typed: &str) -> Result<PrKey, String> {
-    let link = parse_link(typed).ok_or_else(|| format!("{typed} is not a pull request ID or Azure DevOps URL"))?;
-    let found = ctx.found()?;
-    let matches = load_any_with(ctx.transport(), found, &link);
+    let link = ctx.link_of(typed, true).ok_or_else(|| format!("{typed} is not a pull request ID or URL"))?;
+    let Data::Any(matches) = ctx.read(&Read::Any(link))? else { return Err("unexpected search reply".into()) };
     let mut prs = matches.prs;
     if let Some(org) = &ctx.options.org {
         let org = crate::context::normalise_org(org).unwrap_or_else(|_| org.clone());
@@ -254,15 +252,17 @@ pub(crate) fn resolve_pr(ctx: &Context, typed: &str) -> Result<PrKey, String> {
         return Err(format!("pull request {typed}: {detail}"));
     }
     if prs.len() > 1 {
-        let places: Vec<String> = prs.iter().map(|p| format!("{} in {}/{}/{}", p.id, p.org, p.project, p.repo)).collect();
+        let places: Vec<String> = prs.iter().map(|p| format!("{} in {}/{}", p.id, named(&p.org, &p.project), p.repo)).collect();
         return Err(format!("{typed} matches several pull requests ({}); pass --org, --project or --account", places.join(", ")));
     }
     Ok(prs.remove(0).key())
 }
 
 pub(crate) fn overview(ctx: &Context, key: &PrKey) -> Result<PrOverview, String> {
-    let found = ctx.found()?;
-    load_overview_with(ctx.transport(), found, key)
+    match ctx.read(&Read::Overview(key.clone()))? {
+        Data::Overview(overview) => Ok(*overview),
+        _ => Err("unexpected pull request reply".into()),
+    }
 }
 
 fn print_overview(overview: &PrOverview, ctx: &Context) {
@@ -272,7 +272,7 @@ fn print_overview(overview: &PrOverview, ctx: &Context) {
     }
     let pr = &overview.pr;
     ctx.format.line(&format!("PR {} [{}] {} {}", pr.id, if pr.draft { "draft" } else { "active" }, pr.title, overview.url));
-    ctx.format.line(&format!("  {}/{} repo {}: {} -> {}", pr.org, pr.project, pr.repo, pr.source_branch, pr.target_branch));
+    ctx.format.line(&format!("  {} repo {}: {} -> {}", named(&pr.org, &pr.project), pr.repo, pr.source_branch, pr.target_branch));
     ctx.format.line(&format!("  status {:?}, merge {}, reader {}", overview.status, overview.merge, overview.reader));
     if !pr.main_contributor.is_empty() {
         let count = if pr.main_contributor_commits > 0 {
@@ -402,8 +402,7 @@ pub fn run(command: PrCmd, ctx: &Context) -> Result<(), String> {
         }
         PrCmd::Builds { id } => {
             let key = resolve_pr(ctx, &id)?;
-            let found = ctx.found()?;
-            let builds = load_builds_with(ctx.transport(), found, &key)?;
+            let Data::Builds(builds) = ctx.read(&Read::Builds(key))? else { return Err("unexpected build reply".into()) };
             if ctx.format.json {
                 ctx.format.data(&builds)?;
             } else {
@@ -417,8 +416,7 @@ pub fn run(command: PrCmd, ctx: &Context) -> Result<(), String> {
         }
         PrCmd::Repos => {
             let place = ctx.place(true)?;
-            let found = ctx.found()?;
-            let repos = load_repos_with(ctx.transport(), found, &place)?;
+            let Data::Repos(repos) = ctx.read(&Read::Repos(place))? else { return Err("unexpected repository reply".into()) };
             if ctx.format.json {
                 ctx.format.data(&repos)?;
             } else {
@@ -429,8 +427,9 @@ pub fn run(command: PrCmd, ctx: &Context) -> Result<(), String> {
         }
         PrCmd::Branches { repo, wanted } => {
             let place = ctx.place(true)?;
-            let found = ctx.found()?;
-            let branches = load_branches_with(ctx.transport(), found, &place, &repo, &wanted)?;
+            let Data::Branches(branches) = ctx.read(&Read::Branches { place, repo, wanted })? else {
+                return Err("unexpected branch reply".into());
+            };
             if ctx.format.json {
                 ctx.format.data(&branches)?;
             } else {

@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use rune::{TextEdit, Tx};
+use xtstack_core::connectors::provider::org_name;
+use xtstack_core::connectors::provider::{Provider, place_name};
 use xtstack_core::data::read_dispatch::Read;
 use xtstack_core::data::write_dispatch::{PrState, Write};
 use xtstack_core::data::write_edits::{Finish, MergeOptions, NewPr, PR_TEXT_LIMIT, PrEdit, Spot, Swap};
@@ -11,11 +13,12 @@ use xtstack_core::model::{
 };
 use xtstack_core::work_items::search_items::{Link, parse_link};
 
-use crate::app::App;
+use crate::app::{App, Screen};
 use crate::data::read_queue_state::{Want, at};
 use crate::data::write_queue_state::{Act, Plan, Then};
 use crate::pull_requests::pr_filter_state::is_open;
 use crate::pull_requests::pr_review_state::Target;
+use crate::shell::urls::repo_name;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrPage {
@@ -250,7 +253,7 @@ impl App {
     }
 
     pub fn pr_line(&self) -> String {
-        self.open_pr.as_ref().map(|p| format!("{} / {} {} \u{00B7} {}", p.org, p.repo, p.id, p.title)).unwrap_or_default()
+        self.open_pr.as_ref().map(|p| format!("{} {} \u{00B7} {}", repo_name(&p.org, &p.repo), p.id, p.title)).unwrap_or_default()
     }
 
     pub fn plan_reviewer(&mut self, person: Person, required: bool) {
@@ -302,7 +305,7 @@ impl App {
                 Ok((Spot { place, id }, format!("{} {} {}", item.kind, item.id, item.title)))
             }
             [] => Err(format!("{id} is not read yet. Open it one time with {}, then link it.", crate::widgets::controls::combo("K"))),
-            _ => Err(format!("{id} is in more than one organization. Paste the URL.")),
+            _ => Err(format!("{id} is in more than one place. Paste the URL.")),
         }
     }
 
@@ -450,7 +453,8 @@ impl App {
         let branch = format!("{} into {}", overview.pr.source_branch, overview.pr.target_branch);
         let waiting: Vec<String> = overview.blockers().map(|c| format!("{} ({})", c.name, check_name(c.state).to_lowercase())).collect();
         let conflicts = overview.merge == "conflicts";
-        let message_shown = if message.is_empty() { "Azure DevOps default" } else { message.as_str() };
+        let service = Provider::of(&overview.pr.org).name();
+        let message_shown = if message.is_empty() { "Default message" } else { message.as_str() };
         let mut plan = Plan::new(title, self.pr_line(), button.into(), Write::Finish { pr, how })
             .row("Merge", "", &branch)
             .row("Merge type", "", strategy_name(merge.strategy))
@@ -465,10 +469,10 @@ impl App {
         if merge.auto {
             if waiting.is_empty() {
                 if !conflicts {
-                    warn.push("All policies pass now, so Azure DevOps can merge at once.".into());
+                    warn.push(format!("All policies pass now, so {service} can merge at once."));
                 }
             } else {
-                warn.push(format!("Azure DevOps merges when these pass: {}.", waiting.join(", ")));
+                warn.push(format!("{service} merges when these pass: {}.", waiting.join(", ")));
             }
         }
         if !warn.is_empty() {
@@ -607,7 +611,7 @@ impl App {
                 .current_project()
                 .cloned()
                 .or_else(|| self.projects.iter().find(|p| self.prs.iter().any(|r| r.org == p.org && r.project == p.project)).cloned())
-                .or_else(|| self.projects.first().cloned());
+                .or_else(|| self.projects_for(Screen::PrList).first().map(|p| (*p).clone()));
             let Some(choice) = choice else { return };
             self.pulls.new = Some(NewPull {
                 place: Project { org: choice.org, project: choice.project, account: choice.accounts.first().cloned().unwrap_or_default() },
@@ -644,7 +648,9 @@ impl App {
     }
 
     pub fn set_pull_place(&mut self, choice: usize) {
-        let (Some(choice), Some(new)) = (self.projects.get(choice).cloned(), &mut self.pulls.new) else { return };
+        let (Some(choice), Some(new)) = (self.projects_for(Screen::PrList).get(choice).map(|p| (*p).clone()), &mut self.pulls.new) else {
+            return;
+        };
         new.place = Project { org: choice.org, project: choice.project, account: choice.accounts.first().cloned().unwrap_or_default() };
         for text in [&mut new.repo, &mut new.source, &mut new.target] {
             text.clear();
@@ -703,7 +709,7 @@ impl App {
             return Some(format!("The description has {long} characters. The limit is {PR_TEXT_LIMIT}."));
         }
         let bad = new.items.text.split([' ', ',', ';', '\n']).filter(|w| !w.is_empty()).find(|w| self.pull_item(w).is_none());
-        bad.map(|word| format!("{word} is not a work item ID of {}.", new.place.org))
+        bad.map(|word| format!("{word} is not a work item ID of {}.", org_name(&new.place.org)))
     }
 
     fn pull_item(&self, word: &str) -> Option<u32> {
@@ -742,7 +748,7 @@ impl App {
         let nobody = |text: String| if text.is_empty() { "None".to_owned() } else { text };
         let mut plan = Plan::new(
             "Create pull request",
-            format!("{} / {} \u{00B7} {}", place.org, place.project, new.repo),
+            format!("{} \u{00B7} {}", place_name(&place.org, &place.project), new.repo),
             "Create pull request".into(),
             Write::CreatePr(new.clone()),
         )

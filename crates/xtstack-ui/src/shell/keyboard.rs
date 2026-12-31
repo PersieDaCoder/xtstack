@@ -14,7 +14,27 @@ impl App {
         ev.key == Key::Enter && ev.mods.cmd && self.on_key(ev, tx)
     }
 
+    /// The keys of the project tabs. All projects does not close, so Cmd+W closes the window there.
+    fn on_tab_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let of = |plain: char, shifted: char| ev.mods.shift && (ev.is_command(plain) || ev.is_command(shifted));
+        let turn = ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt;
+        if turn || of(']', '}') || of('[', '{') {
+            self.step_tab(if turn { !ev.mods.shift } else { of(']', '}') });
+        } else if ev.is_command('w') && !ev.mods.shift && self.tabs.active() != ALL_PROJECTS {
+            self.close_active_tab();
+        } else {
+            return false;
+        }
+        self.focus_screen(tx);
+        true
+    }
+
     pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let covered = self.has_dialog() || self.is_choosing() || self.switcher.is_open();
+        // Without this, Cmd+W in a dialog of a project tab closes the window.
+        if covered && ev.is_command('w') && self.tabs.active() != ALL_PROJECTS {
+            return true;
+        }
         if self.show_errors || self.show_keys || self.leaving || self.keyring.removing.is_some() || self.is_choosing() {
             return false;
         }
@@ -88,8 +108,17 @@ impl App {
             self.open_switcher(tx);
             return true;
         }
+        if ev.is_command('t') && !ev.mods.shift {
+            if !self.switcher.is_open() {
+                self.open_switcher(tx);
+            }
+            return true;
+        }
         if self.switcher.is_open() {
             return false;
+        }
+        if self.on_tab_key(ev, tx) {
+            return true;
         }
         if ev.is_command('0') {
             self.choose_project(ALL_PROJECTS);

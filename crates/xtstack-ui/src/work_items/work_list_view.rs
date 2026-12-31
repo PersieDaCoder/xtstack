@@ -1,8 +1,8 @@
 use rune::{El, col, row};
 use rune_kit::Kit;
+use xtstack_core::connectors::provider::place_name;
 
 use crate::app::{App, Screen};
-use crate::shell::project_scope_state::ALL_PROJECTS;
 use crate::shell::split_panes_state::Pane;
 use crate::shell::sync_view::{empty, no_account, sync};
 use crate::widgets::controls::{Look, pill, rule, screen_title, words};
@@ -18,7 +18,7 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
         return no_account(k);
     }
     if s.loading {
-        return empty(k, "Reading work items", "The list shows when Azure DevOps answers.");
+        return empty(k, "Reading work items", format!("The list shows when {} answers.", s.service()));
     }
     if s.visible.is_empty() {
         let hint = match (s.is_filtered(), s.project) {
@@ -32,14 +32,14 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
         if s.project.is_none() || s.is_lookup() {
             return page;
         }
-        return page.child(
-            pill(k, "Search all projects", Look::Quiet).on_press(|s: &mut App| s.choose_project(ALL_PROJECTS)).build(k).key("all-projects"),
-        );
+        return page
+            .child(pill(k, "Search all projects", Look::Quiet).on_press(|s: &mut App| s.search_everywhere()).build(k).key("all-projects"));
     }
     let room = width - 16.0;
     let tight = room < 500.0;
     let (org_w, id_w, type_w, title_min, assignee_w, state_w) =
         if tight { (84.0, 44.0, 110.0, 120.0, 140.0, 72.0) } else { (104.0, 56.0, 124.0, 140.0, 148.0, 88.0) };
+    let (id_w, state_w) = (s.id_width().max(id_w), if s.only_azure() || tight { state_w } else { 108.0 });
     let hidden = &s.dash.settings.tables.work.hidden;
     let mut cols = Vec::new();
     if s.project.is_none() && !hidden.contains("org") {
@@ -93,7 +93,7 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
 /// and the preview so the screen reads as one bench. (Syncing stays on the top bar's one icon.)
 fn page_head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
-    let scope = s.current_project().map_or_else(|| "All projects".to_owned(), |p| format!("{} / {}", p.org, p.project));
+    let scope = s.scope().map_or_else(|| "All projects".to_owned(), |(org, project)| place_name(org, project));
     let count = format!("{} of {} items", s.visible.len(), s.in_scope);
     let filters = active_filter_count(s);
     let mut meta = format!("{count}  \u{00B7}  {scope}");

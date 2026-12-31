@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{ClipboardContent, Image, ImageCache, Tx};
+use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::read_dispatch::Read;
 use xtstack_core::data::write_dispatch::Write;
 use xtstack_core::data::write_edits::{FieldEdit, FieldValue, Upload};
@@ -110,6 +111,15 @@ fn texts(write: &mut Write) -> Vec<&mut String> {
     }
 }
 
+/// A picture that the service keeps for its items, so that the account of the place can read it.
+fn is_kept(org: &str, url: &str) -> bool {
+    match Provider::of(org) {
+        Provider::AzureDevOps => url.contains("/_apis/"),
+        Provider::GitLab => url.contains("/uploads/"),
+        Provider::GitHub | Provider::Jira => false,
+    }
+}
+
 fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     let about = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !about.is_file() {
@@ -198,7 +208,7 @@ impl App {
         let mut urls: Vec<String> =
             form.files.iter().filter(|f| is_picture(&f.name) && f.size <= PICTURE_LIMIT).map(|f| f.url.clone()).collect();
         let html = form.fields.values().chain(form.comments.iter().map(|c| &c.html));
-        urls.extend(html.flat_map(|h| crate::widgets::html_blocks::images(h)).map(|(src, _)| src).filter(|src| src.contains("/_apis/")));
+        urls.extend(html.flat_map(|h| crate::widgets::html_blocks::images(h)).map(|(src, _)| src).filter(|src| is_kept(&place.org, src)));
         self.need_picture_urls(&place, urls);
     }
 
@@ -208,7 +218,7 @@ impl App {
         let html = [detail.item.description_html.as_str(), detail.item.acceptance_html.as_str()]
             .into_iter()
             .chain(detail.comments.iter().map(|c| c.body.as_str()));
-        let urls = html.flat_map(crate::widgets::html_blocks::images).map(|(src, _)| src).filter(|src| src.contains("/_apis/")).collect();
+        let urls = html.flat_map(crate::widgets::html_blocks::images).map(|(src, _)| src).filter(|src| is_kept(&place.org, src)).collect();
         self.need_picture_urls(&place, urls);
     }
 
@@ -217,7 +227,7 @@ impl App {
         let about = self.pulls.overview.iter().map(|o| o.description.as_str());
         let said = self.threads.iter().flat_map(|t| &t.comments).map(|c| c.body.as_str());
         let mut urls: Vec<String> =
-            about.chain(said).flat_map(marked_pictures).filter(|u| u.contains("/_apis/")).map(str::to_owned).collect();
+            about.chain(said).flat_map(marked_pictures).filter(|u| is_kept(&place.org, u)).map(str::to_owned).collect();
         urls.truncate(PICTURES);
         for url in urls {
             self.need_picture(&place, &url);
@@ -259,7 +269,18 @@ impl App {
         out
     }
 
+    /// Files can go to this service. If not, the notice says so.
+    pub(crate) fn takes_files(&mut self, org: Option<&str>) -> bool {
+        let Some(service) = org.map(Provider::of).filter(|p| !p.abilities().files) else { return true };
+        self.notice = Some(format!("XTStack cannot send files or pictures to {0}. Add them in {0}.", service.name()));
+        false
+    }
+
     pub fn attach_paths(&mut self, paths: &[std::path::PathBuf]) {
+        let org = self.selected_index().map(|at| self.items[at].org.clone());
+        if !self.takes_files(org.as_deref()) {
+            return;
+        }
         let files = self.read_files(paths);
         self.plan_attach(files);
     }
@@ -270,7 +291,11 @@ impl App {
         format!("screenshot-{}-{}.png", digits.get(..8).unwrap_or_default(), digits.get(8..).unwrap_or_default())
     }
 
-    fn pasted(&mut self, content: &ClipboardContent) -> Vec<(String, String)> {
+    fn pasted(&mut self, org: Option<&str>, content: &ClipboardContent) -> Vec<(String, String)> {
+        let has_file = !content.files().is_empty() || content.image().is_some() && content.text().trim().is_empty();
+        if has_file && !self.takes_files(org) {
+            return Vec::new();
+        }
         if !content.files().is_empty() {
             let files = content.files().to_vec();
             let read = self.read_files(&files);
@@ -285,7 +310,11 @@ impl App {
     }
 
     pub fn paste_into(&mut self, pad: Pad, content: &ClipboardContent) -> bool {
-        let shots = self.pasted(content);
+        let org = match &self.create {
+            Some(form) => form.place.as_ref().map(|place| place.org.clone()),
+            None => self.selected_index().map(|at| self.items[at].org.clone()),
+        };
+        let shots = self.pasted(org.as_deref(), content);
         if let Some(edit) = self.pad_mut(pad) {
             for (id, name) in &shots {
                 edit.insert_pill(id.clone(), name);
@@ -295,7 +324,8 @@ impl App {
     }
 
     pub fn paste_markdown(&mut self, content: &ClipboardContent) -> bool {
-        let shots = self.pasted(content);
+        let org = self.open_pr.as_ref().map(|pr| pr.org.clone());
+        let shots = self.pasted(org.as_deref(), content);
         if let Some(compose) = &mut self.compose {
             for (id, name) in &shots {
                 compose.body.insert_user(&format!("![{name}]({id})"));

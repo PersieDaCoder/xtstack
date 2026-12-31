@@ -1,5 +1,7 @@
 use rune::{El, Tx, row};
 
+use xtstack_core::connectors::provider::{Provider, org_name};
+
 use crate::accounts::accounts_state::left_text;
 use crate::app::{App, Screen};
 use crate::widgets::controls;
@@ -16,7 +18,7 @@ fn account_info(s: &App) -> (String, Option<String>, Option<String>, String) {
     };
     let avatar = account.as_ref().map(|(account, _)| account.clone());
     let who = match account {
-        Some((account, org)) => format!("{account} on {org}"),
+        Some((account, org)) => format!("{account} on {}", org_name(&org)),
         None => match s.accounts.len() {
             0 => "No account".into(),
             1 => "1 account".into(),
@@ -24,9 +26,13 @@ fn account_info(s: &App) -> (String, Option<String>, Option<String>, String) {
         },
     };
     let expiring = s.expiring();
+    let (one, many) = match expiring.iter().all(|(h, _)| Provider::of(&h.org) == Provider::AzureDevOps) {
+        true => ("PAT", "PATs"),
+        false => ("Token", "tokens"),
+    };
     let warning = expiring.first().map(|(_, days)| match expiring.len() {
-        1 => format!("PAT {}", left_text(*days)),
-        n => format!("{n} PATs: first {}", left_text(*days)),
+        1 => format!("{one} {}", left_text(*days)),
+        n => format!("{n} {many}: first {}", left_text(*days)),
     });
     let spoken = warning.as_ref().map(|w| format!(", {w}")).unwrap_or_default();
     (who, avatar, warning, spoken)
@@ -55,7 +61,7 @@ pub(crate) fn account_button_limit(s: &App, k: &rune_kit::Kit, max_w: f32) -> El
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("Accounts: {who}{spoken}"))
-        .help("Accounts, PATs and projects")
+        .help("Accounts, tokens and projects")
         .focusable(true)
         .on_press(|s: &mut App, tx: &mut Tx| s.open_accounts(tx));
     button = match avatar {

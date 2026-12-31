@@ -1,5 +1,6 @@
 use rune::{El, TextEdit, Tx, col, row};
 use rune_kit::{Dialog, Kit, TextArea, TextInput};
+use xtstack_core::connectors::provider::place_name;
 
 use crate::app::App;
 use crate::pull_requests::pr_page_state::strategy_name;
@@ -135,7 +136,7 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             k,
             "merge-message",
             "Merge message",
-            "Empty uses the message of Azure DevOps",
+            "Empty uses the usual message of the service",
             &merge.message,
             |s| s.pulls.merge.as_mut().map(|m| &mut m.message),
             (2, 8),
@@ -209,9 +210,9 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let t = tone(k.dark);
     let Some(new) = &s.pulls.new else { return };
     let places = s
-        .projects
-        .iter()
-        .map(|p| (format!("{} / {}", p.org, p.project), p.org == new.place.org && p.project == new.place.project))
+        .projects_for(crate::app::Screen::PrList)
+        .into_iter()
+        .map(|p| (place_name(&p.org, &p.project), p.org == new.place.org && p.project == new.place.project))
         .collect();
     let place = picker_full(
         s,
@@ -219,7 +220,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Picker {
             key: "pull-place",
             name: "Project",
-            caption: format!("{} / {}", new.place.org, new.place.project),
+            caption: place_name(&new.place.org, &new.place.project),
             options: places,
             choose: |s, i| s.set_pull_place(i),
         },

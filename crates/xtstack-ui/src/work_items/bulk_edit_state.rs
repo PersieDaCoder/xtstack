@@ -1,10 +1,12 @@
 use rune::{TextEdit, Tx};
+use xtstack_core::connectors::provider::place_name;
 use xtstack_core::data::write_dispatch::{Row, Write};
 use xtstack_core::data::write_edits::{FieldEdit, FieldValue, NewItem as Fresh, field};
 use xtstack_core::model::{Hours, Person, Project};
 
 use crate::app::App;
 use crate::data::write_queue_state::{Plan, Then};
+use crate::shell::urls::item_tag;
 use crate::widgets::rich_text::export;
 use crate::work_items::item_draft_state::{Draft, person_edit, plain_hours};
 
@@ -186,7 +188,7 @@ impl App {
         let count = patches.len();
         let mut plan = Plan::new(
             "Change items",
-            format!("{} / {}", place.org, place.project),
+            place_name(&place.org, &place.project),
             format!("Update {count} {}", if count == 1 { "item" } else { "items" }),
             Write::UpdateMany { patches, before: Vec::new() },
         )
@@ -278,7 +280,7 @@ impl App {
             });
         }
         let count = items.len();
-        let about = format!("{} {} \u{00B7} {}", parent.org, parent.id, parent.title);
+        let about = format!("{} \u{00B7} {}", item_tag(&parent.org, parent.id), parent.title);
         let mut plan = Plan::new(
             "Break down",
             about,
@@ -308,7 +310,7 @@ impl App {
         });
         if before.iter().any(|r| matches!(r, Row::Unsure(_))) {
             self.notice =
-                Some("Azure DevOps did not answer for one task. Look at the children of this item before you send the list again.".into());
+                Some("The service did not answer for one task. Look at the children of this item before you send the list again.".into());
         }
         let key = key.clone();
         self.reload_open_item(&key);

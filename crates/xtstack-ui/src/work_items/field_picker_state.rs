@@ -246,7 +246,7 @@ impl App {
             out.push(Choice {
                 id: words.to_owned(),
                 name: format!("Use {words}"),
-                about: "Azure DevOps checks this name when you send".into(),
+                about: "The service checks this name when you send".into(),
             });
         }
         out.truncate(60);
@@ -369,7 +369,7 @@ impl App {
             _ => return "Nothing matches.".into(),
         };
         if self.library.is_reading(&want) {
-            "Reading Azure DevOps.".into()
+            format!("Reading {}.", self.service())
         } else if let Some(error) = self.library.failed.get(&want) {
             error.clone()
         } else {

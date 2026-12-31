@@ -359,7 +359,7 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let head = head
         .child(
             pill(k, &save, Look::Quiet)
-                .help(format!("Keeps the query on {}. Azure DevOps is not changed.", machine()))
+                .help(format!("Keeps the query on {}. {} is not changed.", machine(), s.service()))
                 .disabled(empty_name)
                 .on_press(|s: &mut App| s.save_query())
                 .build(k)
@@ -588,7 +588,7 @@ fn results(s: &App, k: &Kit, room: f32) -> El {
     let (cols, dropped) = fit(cols, room - 16.0);
     let table_shown = !q.running && q.run_error.is_none() && q.ran.is_some() && !q.rows.is_empty();
     let body = if q.running {
-        empty(k, "Running the query", "The items show when Azure DevOps answers.")
+        empty(k, "Running the query", format!("The items show when {} answers.", s.service()))
     } else if let Some(error) = &q.run_error {
         empty(k, "The query did not run", "The reason is below.").child(
             controls::callout(k, Role::Red)

@@ -10,6 +10,7 @@ use crate::pull_requests::pr_vote_view::vote_menu;
 use crate::pull_requests::{pr_activity_view, pr_overview_view};
 use crate::shell::split_panes_state::Pane;
 use crate::shell::sync_view::empty;
+use crate::shell::urls::repo_name;
 use crate::widgets::buttons::{primary_or_outline, quiet};
 use crate::widgets::controls::{
     Look, PrPhase, avatar_at, callout, chip, icon_pill, page_tab, pill, pr_badge, rule, segmented, send_key, words,
@@ -82,7 +83,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .child(pr_badge(k, phase).key("pr-badge"))
         .child(avatar_at(s, k, &creator, 18.0))
         .child(
-            words(format!("{creator} \u{00B7} {} / {}", pr.org, pr.repo), body_small_style(), t.second)
+            words(format!("{creator} \u{00B7} {}", repo_name(&pr.org, &pr.repo)), body_small_style(), t.second)
                 .key("pr-meta")
                 .w(0.0)
                 .grow(1.0)

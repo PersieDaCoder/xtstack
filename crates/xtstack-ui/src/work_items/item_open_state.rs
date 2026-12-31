@@ -1,4 +1,5 @@
 use rune::{Key, KeyEvent, TextEdit, Tx};
+use xtstack_core::connectors::provider::item_name;
 use xtstack_core::model::{Hours, ItemDetail, ItemRef, WorkItem};
 
 use crate::app::{App, Mode, Screen, key_of};
@@ -209,7 +210,7 @@ impl App {
 
     pub fn copy_id(&mut self, tx: &mut Tx) {
         if let Some(index) = self.selected_index() {
-            let id = self.items[index].id.to_string();
+            let id = item_name(&self.items[index].org, self.items[index].id);
             tx.copy(id.clone());
             self.notice = Some(format!("Copied {id}"));
         }

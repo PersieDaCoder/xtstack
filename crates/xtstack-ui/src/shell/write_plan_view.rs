@@ -68,7 +68,7 @@ pub fn who(s: &App, k: &Kit, places: &[(String, String)], code: bool) -> El {
 pub fn snag(s: &App, k: &Kit) -> Option<El> {
     let Snag { text, unsure } = s.out.snag.as_ref()?;
     let more = if *unsure {
-        " Azure DevOps did not answer, so the app does not know if this is saved. Send checks that first and never writes it twice."
+        " The service did not answer, so the app does not know if this is saved. Send checks that first and never writes it twice."
     } else {
         ""
     };
@@ -82,9 +82,9 @@ pub fn mark(s: &App, k: &Kit) -> El {
         return row().key("sending").gap(space::SM).items_center().child(dot(t.marker)).child(words("Sending", body_style(), t.ink));
     }
     let (text, ink) = match (s.sends(), s.mode) {
-        (true, _) => ("Sends to Azure DevOps", t.active_dot),
-        (false, Mode::Demo) => ("Demo: sends nothing", t.second),
-        (false, Mode::Live) => ("Read-only: sends nothing", t.second),
+        (true, _) => (format!("Sends to {}", s.service()), t.active_dot),
+        (false, Mode::Demo) => ("Demo: sends nothing".to_owned(), t.second),
+        (false, Mode::Live) => ("Read-only: sends nothing".to_owned(), t.second),
     };
     row().key("send-mode").gap(space::SM).items_center().child(dot(ink)).child(words(text, body_style(), t.second))
 }

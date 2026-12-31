@@ -3,7 +3,7 @@
 
 use rune::{TextEdit, Tx};
 use xtstack_core::model::{PrStatus, PullRequest, WorkItem};
-use xtstack_core::runs::run_model::{Job, MAX_OPEN, Run, RunAsk, RunReply};
+use xtstack_core::runs::run_model::{Job, MAX_OPEN, Multiplexer, Run, RunAgent, RunAsk, RunReply, RunSettings};
 use xtstack_core::tasks::task_prompts::{Subject, TaskKind};
 
 use crate::app::{App, Screen, key_of};
@@ -14,8 +14,10 @@ const ALL_LIMIT: usize = 200;
 
 pub struct TaskForm {
     pub kind: TaskKind,
+    /// For this start only. The settings keep the usual one.
+    pub agent: RunAgent,
     pub subjects: Vec<Subject>,
-    /// One session for each subject. Off: one session for all.
+    /// One session for each subject. Off: one session for all of a project.
     pub each: bool,
     /// What the user adds to the prompt.
     pub extra: TextEdit,
@@ -27,13 +29,31 @@ pub struct TaskForm {
 }
 
 impl TaskForm {
-    pub fn jobs(&self, room: usize) -> Vec<Job> {
-        let extra = &self.extra.text;
-        if self.each {
-            self.subjects.iter().take(room).map(|s| Job::new(self.kind, vec![s.clone()], extra)).collect()
-        } else {
-            vec![Job::new(self.kind, self.subjects.clone(), extra)]
+    /// The subjects of each session. An agent works in one folder, so projects do not share one.
+    fn groups(&self) -> Vec<Vec<Subject>> {
+        let mut out: Vec<Vec<Subject>> = Vec::new();
+        for subject in &self.subjects {
+            let fits = |group: &&mut Vec<Subject>| {
+                group[0].org.eq_ignore_ascii_case(&subject.org) && group[0].project.eq_ignore_ascii_case(&subject.project)
+            };
+            match out.iter_mut().find(fits).filter(|_| !self.each) {
+                Some(group) => group.push(subject.clone()),
+                None => out.push(vec![subject.clone()]),
+            }
         }
+        out
+    }
+
+    pub fn jobs(&self, room: usize, settings: &RunSettings) -> Vec<Job> {
+        let job = |group: Vec<Subject>| Job::new(self.kind, group, &self.extra.text).with(self.agent, settings);
+        self.groups().into_iter().take(room).map(job).collect()
+    }
+
+    pub fn has_many_projects(&self) -> bool {
+        self.subjects.iter().any(|s| {
+            let first = &self.subjects[0];
+            !s.org.eq_ignore_ascii_case(&first.org) || !s.project.eq_ignore_ascii_case(&first.project)
+        })
     }
 }
 
@@ -59,10 +79,10 @@ pub fn pr_subject(pr: &PullRequest) -> Subject {
     }
 }
 
-pub(crate) fn demo_run(job: Job, now: i64) -> Run {
+pub(crate) fn demo_run(job: Job, holder: Multiplexer, now: i64) -> Run {
     let label = job.label();
     let org = job.subjects.first().map(|s| s.org.clone()).unwrap_or_default();
-    job.started(format!("session:{label}"), format!("block:{org}/{label}"), now)
+    job.started(holder, format!("session:{label}"), format!("block:{org}/{label}"), now)
 }
 
 impl App {
@@ -135,11 +155,12 @@ impl App {
             return;
         }
         if self.run_room() == 0 {
-            self.notice = Some(format!("{MAX_OPEN} runs are open. Close one in Rex, or remove it from Runs."));
+            self.notice = Some(format!("{MAX_OPEN} runs are open. Close the session of one, or remove it from Runs."));
             return;
         }
         self.runs.start = Some(TaskForm {
             kind: TaskKind::fit(&subjects),
+            agent: self.dash.settings.runs.agent,
             in_runs: asked - subjects.len(),
             subjects,
             each: false,
@@ -148,6 +169,7 @@ impl App {
             busy: false,
             error: None,
         });
+        self.runs.ready = None;
         self.check_runs();
     }
 
@@ -157,7 +179,7 @@ impl App {
     }
 
     pub fn may_start_task(&self) -> bool {
-        self.runs.start.as_ref().is_some_and(|form| !form.busy) && matches!(self.runs.ready, Some(Ok(_)))
+        self.runs.start.as_ref().is_some_and(|form| !form.busy) && self.runs.ready.is_some() && self.run_problem().is_none()
     }
 
     pub fn confirm_task(&mut self, tx: &mut Tx) {
@@ -167,13 +189,12 @@ impl App {
         let room = self.run_room();
         let Some(form) = &mut self.runs.start else { return };
         (form.busy, form.error) = (true, None);
-        let jobs = form.jobs(room);
-        let folder = self.dash.settings.runs.folder.clone();
-        if self.ask_runs(RunAsk::Start { folder, jobs: jobs.clone() }) {
+        let jobs = form.jobs(room, &self.dash.settings.runs);
+        if self.ask_runs(RunAsk::Start(jobs.clone())) {
             return;
         }
-        let now = self.now();
-        let made = jobs.into_iter().map(|job| demo_run(job, now)).collect();
+        let (now, holder) = (self.now(), self.run_holder().unwrap_or_default());
+        let made = jobs.into_iter().map(|job| demo_run(job, holder, now)).collect();
         self.receive_runs(RunReply::Started(made, None), tx);
         self.notice = Some("DEMO: no session was opened.".into());
     }

@@ -5,9 +5,10 @@ use std::path::Path;
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::accounts::account_desk::Trouble;
+use crate::accounts::account_desk::{Trouble, vault_name};
 use crate::accounts::check_access::Verdict;
 use crate::accounts::credentials::{Acting, acting, project_name};
+use crate::connectors::provider::{Provider, token_scope};
 use crate::storage::store::write_whole;
 
 pub const SCOPES: [(&str, &str, &str); 5] = [
@@ -81,9 +82,7 @@ pub(crate) fn decode(part: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-pub fn token_page(org: &str) -> String {
-    format!("https://dev.azure.com/{org}/_usersSettings/tokens")
-}
+pub use crate::connectors::provider::token_page;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Reach {
@@ -241,6 +240,11 @@ impl Book {
     }
 
     pub fn put(&mut self, holder: Holder, places: Vec<Place>) {
+        // The date belongs to the token, so each place that uses the token gets it.
+        let token = vault_name(&holder.org, &holder.account);
+        for other in self.holders.iter_mut().filter(|h| vault_name(&h.org, &h.account) == token) {
+            other.expires.clone_from(&holder.expires);
+        }
         match self.holders.iter_mut().find(|h| h.is(&holder.org, &holder.account)) {
             Some(old) => *old = holder,
             None => self.holders.push(holder),
@@ -272,6 +276,10 @@ impl Book {
     pub fn drop_project(&mut self, org: &str, project: &str) {
         for holder in self.holders.iter_mut().filter(|h| h.org.eq_ignore_ascii_case(org)) {
             holder.access.retain(|a| !a.project.eq_ignore_ascii_case(project));
+        }
+        // Elsewhere one `org` is one project, so nothing is left of the account there.
+        if Provider::of(org) != Provider::AzureDevOps {
+            self.holders.retain(|h| !h.org.eq_ignore_ascii_case(org) || !h.access.is_empty());
         }
         self.settle(org);
     }
@@ -371,11 +379,14 @@ pub fn save_book(path: &Path, book: &Book) -> Result<(), String> {
 }
 
 pub fn same_account(verdict: &Verdict, expect: Option<&str>) -> Result<(), Trouble> {
+    let service = Provider::of(&verdict.org);
+    let token = service.token_name();
     match expect {
         Some(expect) if !expect.eq_ignore_ascii_case(&verdict.account) => Err(Trouble::new(
-            format!("This PAT belongs to {}, not to {expect}. Nothing was saved.", verdict.account),
+            format!("This {token} belongs to {}, not to {expect}. Nothing was saved.", verdict.account),
             format!(
-                "Sign in to Azure DevOps as {expect}, create a PAT there and paste it. To use {}, add it as a new account.",
+                "Sign in to {} as {expect}, create a {token} there and paste it. To use {}, add it as a new account.",
+                service.name(),
                 verdict.account
             ),
         )),
@@ -391,5 +402,32 @@ impl Book {
         holder.enabled = true;
         holder.take(verdict.clone(), now);
         holder
+    }
+
+    fn on_token<'a>(&'a self, org: &str, account: &str) -> impl Iterator<Item = &'a Holder> {
+        let name = vault_name(org, account);
+        self.holders.iter().filter(move |h| vault_name(&h.org, &h.account) == name)
+    }
+
+    /// The other places that use the same token. In Azure DevOps there are none.
+    pub fn sharers(&self, org: &str, account: &str) -> Vec<&Holder> {
+        self.on_token(org, account).filter(|h| !h.is(org, account)).collect()
+    }
+
+    /// The expiry date of a saved token, also when only another repository has it so far.
+    pub fn token_expiry(&self, org: &str, account: &str) -> Option<String> {
+        self.on_token(org, account).find_map(|h| h.expires.clone())
+    }
+
+    /// The accounts whose saved token can read `org`, each one once.
+    pub fn accounts_for(&self, org: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for holder in self.holders.iter().filter(|h| h.enabled) {
+            let known = out.iter().any(|a| a.eq_ignore_ascii_case(&holder.account));
+            if !known && token_scope(&holder.org) == token_scope(org) {
+                out.push(holder.account.clone());
+            }
+        }
+        out
     }
 }

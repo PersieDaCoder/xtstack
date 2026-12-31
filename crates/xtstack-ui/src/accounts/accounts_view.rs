@@ -1,9 +1,12 @@
 use rune::{El, Tx, col, row};
 use rune_kit::{Dialog, Kit};
 use xtstack_core::accounts::account_book::{Finding, Holder, Reach};
+use xtstack_core::accounts::account_desk::vault_name;
+use xtstack_core::connectors::provider::{Provider, org_name};
 
 use crate::accounts::accounts_state::{WARN_DAYS, days_left, left_text};
 use crate::accounts::add_account_view::{flow_view, list};
+use crate::accounts::service_words::{and_list, parts, results, space as space_name};
 use crate::app::App;
 use crate::widgets::controls::{
     Look, avatar_at, callout, card, check_box, chip, dot, label, never_enter, note, pill, rule, screen_title, vault, words,
@@ -136,20 +139,29 @@ pub(crate) fn trouble(s: &App, k: &Kit) -> Option<El> {
     )
 }
 
+/// True when an account is not of Azure DevOps. Then the page names the services.
+pub(crate) fn mixed(s: &App) -> bool {
+    s.keyring.book.holders.iter().any(|h| Provider::of(&h.org) != Provider::AzureDevOps)
+}
+
 fn list_bar(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
     let book = &s.keyring.book;
     let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-    let mut orgs: Vec<&str> = book.holders.iter().map(|h| h.org.as_str()).collect();
-    orgs.dedup();
+    let count = |mut names: Vec<String>| {
+        names.sort();
+        names.dedup();
+        names.len()
+    };
+    let tokens = count(book.holders.iter().map(|h| vault_name(&h.org, &h.account)).collect());
+    let orgs = count(book.holders.iter().map(|h| h.org.to_lowercase()).collect());
+    let services = count(book.holders.iter().map(|h| Provider::of(&h.org).name().to_owned()).collect());
     let state = match s.keyring.waiting {
         Some((_, wait)) => wait.text().to_owned(),
-        None => format!(
-            "{}, {}, {}",
-            plural(book.holders.len(), "PAT"),
-            plural(orgs.len(), "organization"),
-            plural(book.places.len(), "project")
-        ),
+        None if mixed(s) => {
+            format!("{}, {}, {}", plural(tokens, "token"), plural(services, "service"), plural(book.places.len(), "project"))
+        }
+        None => format!("{}, {}, {}", plural(tokens, "PAT"), plural(orgs, "organization"), plural(book.places.len(), "project")),
     };
     let mut actions = row().gap(space::XS).items_center();
     if s.keyring.can_import {
@@ -206,9 +218,12 @@ fn findings(holder: &Holder) -> Vec<(String, String)> {
             None => out.push((scope.to_owned(), finding.note.clone(), project.into_iter().collect())),
         }
     };
-    add("Project and Team", "", &holder.listing);
+    let provider = Provider::of(&holder.org);
+    if provider == Provider::AzureDevOps {
+        add("Project and Team", "", &holder.listing);
+    }
     for access in &holder.access {
-        for (scope, finding) in [("Work Items", &access.work), ("Code", &access.code), ("Build", &access.build)] {
+        for (scope, finding) in results(provider, access) {
             add(scope, &access.project, finding);
         }
     }
@@ -219,7 +234,10 @@ fn findings(holder: &Holder) -> Vec<(String, String)> {
 
 fn access_rows(k: &Kit, holder: &Holder) -> El {
     let t = tone(k.dark);
-    let mut out = col().w_full().child(heads(k, &[("Project", NAME_W), ("Work Items", CELL_W), ("Code", CELL_W), ("Build", CELL_W)]));
+    let provider = Provider::of(&holder.org);
+    let first = if provider == Provider::AzureDevOps { "Project" } else { space_name(provider) };
+    let names: Vec<_> = [(first, NAME_W)].into_iter().chain(parts(provider).iter().map(|name| (*name, CELL_W))).collect();
+    let mut out = col().w_full().child(heads(k, &names));
     for access in &holder.access {
         out = out.child(rule(k)).child(
             row()
@@ -228,7 +246,7 @@ fn access_rows(k: &Kit, holder: &Holder) -> El {
                 .gap(space::LG)
                 .items_center()
                 .child(cell(words(access.project.clone(), body_style(), t.ink).truncate(), NAME_W))
-                .children([&access.work, &access.code, &access.build].map(|f| cell(reach(k, f), CELL_W))),
+                .children(results(provider, access).map(|(_, f)| cell(reach(k, f), CELL_W))),
         );
     }
     for (what, why) in findings(holder) {
@@ -243,19 +261,20 @@ fn when(text: &str) -> String {
 
 fn expiry_text(s: &App, k: &Kit, holder: &Holder) -> El {
     let t = tone(k.dark);
+    let token = if Provider::of(&holder.org) == Provider::AzureDevOps { "PAT" } else { "Token" };
     match days_left(holder, s.today) {
         Some(days) if days < 0 => {
-            words(format!("PAT expired on {}. Replace it.", holder.expires.as_deref().unwrap_or_default()), body_style(), t.danger)
+            words(format!("{token} expired on {}. Replace it.", holder.expires.as_deref().unwrap_or_default()), body_style(), t.danger)
         }
         Some(days) if days <= WARN_DAYS => words(
-            format!("PAT {}, on {}. Replace it.", left_text(days), holder.expires.as_deref().unwrap_or_default()),
+            format!("{token} {}, on {}. Replace it.", left_text(days), holder.expires.as_deref().unwrap_or_default()),
             body_style(),
             t.danger,
         ),
         Some(days) => {
-            words(format!("PAT {}, on {}", left_text(days), holder.expires.as_deref().unwrap_or_default()), body_style(), t.second)
+            words(format!("{token} {}, on {}", left_text(days), holder.expires.as_deref().unwrap_or_default()), body_style(), t.second)
         }
-        None => words("PAT expiry date is not set", body_style(), t.second),
+        None => words(format!("{token} expiry date is not set"), body_style(), t.second),
     }
 }
 
@@ -265,7 +284,13 @@ fn account_record(s: &App, k: &Kit, holder: &Holder) -> El {
     let t = tone(k.dark);
     let id = format!("{}/{}", holder.org, holder.account);
     let on = holder.enabled;
-    let title = format!("{} on {}", holder.account, holder.org);
+    let provider = Provider::of(&holder.org);
+    let (replace, more) = match provider {
+        Provider::AzureDevOps => ("Replace PAT", "Add project"),
+        Provider::GitHub => ("Replace token", "Add repository"),
+        Provider::GitLab | Provider::Jira => ("Replace token", "Add project"),
+    };
+    let title = format!("{} on {}", holder.account, org_name(&holder.org));
     let act = |name: &'static str, key: &str, off: bool, run: Act| {
         let (org, account) = (holder.org.clone(), holder.account.clone());
         pill(k, name, Look::Quiet)
@@ -273,23 +298,19 @@ fn account_record(s: &App, k: &Kit, holder: &Holder) -> El {
             .on_press(move |s: &mut App, tx: &mut Tx| run(s, &org, &account, tx))
             .build(k)
             .key(format!("{key}-{id}"))
-            .label(format!("{name}: {} on {}", holder.account, holder.org))
+            .label(format!("{name}: {title}"))
     };
     let (org, account) = (holder.org.clone(), holder.account.clone());
-    let remove = quiet_danger(
-        k,
-        "Remove",
-        format!("remove-{id}"),
-        format!("Remove: {} on {}", holder.account, holder.org),
-        busy(s),
-        move |s: &mut App, _: &mut Tx| s.keyring.removing = Some((org.clone(), account.clone())),
-    );
+    let remove = quiet_danger(k, "Remove", format!("remove-{id}"), format!("Remove: {title}"), busy(s), move |s: &mut App, _: &mut Tx| {
+        s.ask_remove(&org, &account)
+    });
     let head = row()
         .w_full()
         .gap(space::MD)
         .items_center()
         .child(avatar_at(s, k, &holder.account, 28.0))
-        .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(title, body_long_medium_style(), t.ink).truncate()))
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(title.clone(), body_long_medium_style(), t.ink).truncate()))
+        .children(mixed(s).then(|| chip(k, provider.name())))
         .children((!on).then(|| chip(k, "Off")));
     let actions = row()
         .w_full()
@@ -297,8 +318,8 @@ fn account_record(s: &App, k: &Kit, holder: &Holder) -> El {
         .items_center()
         .flex_wrap()
         .child(act("Check again", "check", !on, |s, org, account, tx| s.check_access(org, account, tx)))
-        .child(act("Replace PAT", "replace", false, |s, org, account, tx| s.replace_pat(org, account, tx)))
-        .child(act("Add project", "more", !on, |s, org, account, tx| s.add_project(org, account, tx)))
+        .child(act(replace, "replace", false, |s, org, account, tx| s.replace_pat(org, account, tx)))
+        .child(act(more, "more", !on, |s, org, account, tx| s.add_project(org, account, tx)))
         .child(if on {
             act("Disable", "toggle", false, |s, org, account, tx| s.enable_account(org, account, false, tx))
         } else {
@@ -312,7 +333,10 @@ fn account_record(s: &App, k: &Kit, holder: &Holder) -> El {
         .flex_wrap()
         .child(expiry_text(s, k, holder))
         .child(words(format!("Last check {}", when(&holder.checked)), data_style(), t.second))
-        .child(row().gap(space::SM).items_center().child(label("Project list", t.second)).child(reach(k, &holder.listing)));
+        .children(
+            (provider == Provider::AzureDevOps)
+                .then(|| row().gap(space::SM).items_center().child(label("Project list", t.second)).child(reach(k, &holder.listing))),
+        );
     col()
         .key(format!("account-{id}"))
         .w_full()
@@ -335,29 +359,53 @@ pub(crate) fn ledger(s: &App, k: &Kit, holders: &[Holder]) -> El {
     out
 }
 
+/// What happens with the token of each account that goes.
+fn remove_notes(s: &App, leaving: &[&Holder]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for holder in leaving {
+        let provider = Provider::of(&holder.org);
+        let (token, needed) = (provider.token_name(), s.keeps_token(holder));
+        if needed.is_empty() {
+            lines.push(format!(
+                "This deletes the {token} that this app saved in the {}, and the account in this app. Other accounts stay.",
+                vault()
+            ));
+            let at = if provider == Provider::AzureDevOps { "in" } else { "on" };
+            lines.push(format!("The {token} still works {at} {}. Revoke it on the token page if you do not need it.", provider.name()));
+        } else {
+            let use_it = if needed.len() == 1 { "uses" } else { "use" };
+            lines.push(format!(
+                "This removes {} on {} from this app. The {token} stays in the {}, because {} {use_it} it too.",
+                holder.account,
+                org_name(&holder.org),
+                vault(),
+                and_list(&needed)
+            ));
+        }
+    }
+    lines.dedup();
+    lines
+}
+
 pub fn remove_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
-    let Some((org, account)) = &s.keyring.removing else {
+    let leaving = s.leaving();
+    if leaving.is_empty() {
         return;
-    };
+    }
     let t = tone(k.dark);
+    let accounts = leaving.iter().map(|h| {
+        row().gap(space::MD).items_center().child(avatar_at(s, k, &h.account, 28.0)).child(
+            words(format!("{} on {}", h.account, org_name(&h.org)), body_long_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).wrap(),
+        )
+    });
     let body = col()
         .key("remove-body")
         .w_full()
         .px(space::XXL)
         .pb(space::XXL)
         .gap(space::LG)
-        .child(
-            row()
-                .gap(space::MD)
-                .items_center()
-                .child(avatar_at(s, k, account, 28.0))
-                .child(words(format!("{account} on {org}"), body_long_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).wrap()),
-        )
-        .child(note(
-            k,
-            format!("This deletes the PAT that this app saved in the {}, and the account in this app. Other accounts stay.", vault()),
-        ))
-        .child(note(k, "The PAT still works in Azure DevOps. Revoke it on the token page if you do not need it."));
+        .children(accounts)
+        .children(remove_notes(s, &leaving).into_iter().map(|line| note(k, line)));
     let foot = row()
         .w_full()
         .gap(space::MD)

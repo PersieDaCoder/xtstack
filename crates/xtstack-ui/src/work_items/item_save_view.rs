@@ -1,7 +1,9 @@
 use rune::{Color, El, TextHighlight, Tx, col, row};
 use rune_kit::{Dialog, Kit, TextInput};
+use xtstack_core::connectors::provider::{item_name, revision};
 
 use crate::app::App;
+use crate::shell::urls::item_tag;
 use crate::shell::write_plan_view::{mark, snag, who};
 use crate::widgets::controls::{Look, callout, card, fact, field, kind_chip, label, never_enter, note, pill, rule, send_key, value, words};
 use crate::widgets::theme::{Role, corner, diff_grounds, space, tone};
@@ -201,12 +203,25 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .pb(space::XXL)
         .gap(space::LG)
         .child(who(s, k, &[(item.org.clone(), item.project.clone())], false))
-        .child(words(format!("{} {} · {} · rev {}", item.org, item.id, item.title, item.rev), body_style(), t.second).wrap())
+        .child(
+            words(
+                format!(
+                    "{} · {}{}",
+                    item_tag(&item.org, item.id),
+                    item.title,
+                    revision(&item.org, item.rev).map(|rev| format!(" · rev {rev}")).unwrap_or_default()
+                ),
+                body_style(),
+                t.second,
+            )
+            .wrap(),
+        )
         .children(snag(s, k));
     if let Some(rev) = review.conflict {
         let by = review.by.clone().unwrap_or("Someone".into());
+        let what = revision(&item.org, rev).map_or("a newer version".to_owned(), |rev| format!("rev {rev}"));
         body = body.child(callout(k, Role::Red).key("conflict").child(
-            words(format!("Nothing was sent. {by} saved rev {rev} while you edited. Your draft is safe."), body_style(), t.danger).wrap(),
+            words(format!("Nothing was sent. {by} saved {what} while you edited. Your draft is safe."), body_style(), t.danger).wrap(),
         ));
     } else if expired {
         body = body.child(
@@ -239,7 +254,7 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let ready = s.may_send(&item.org, &item.project, false);
         let look = if ready { Look::Primary } else { Look::Outline };
         never_enter(
-            pill(k, &format!("{name} {}  {}", item.id, send_key()), look)
+            pill(k, &format!("{name} {}  {}", item_name(&item.org, item.id), send_key()), look)
                 .disabled(!ready)
                 .on_press(|s: &mut App, tx: &mut Tx| s.send_review(tx))
                 .build(k)
@@ -293,7 +308,7 @@ pub fn delete_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .child(fact(k, "Title", value(item.title.clone(), body_style(), t.ink)))
                 .child(fact(k, "Children", value(children, body_style(), t.ink))),
         )
-        .child(note(k, "The item goes to the Azure DevOps Recycle Bin. You can restore it. This app never deletes for good."))
+        .child(note(k, "The item goes to the Recycle Bin. You can restore it. This app never deletes for good."))
         .child(col().w_full().gap(space::XS).child(words(format!("Type {id} to confirm"), body_style(), t.ink)).child(field(
             k,
             dialog.typed.focused,

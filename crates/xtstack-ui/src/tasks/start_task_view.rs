@@ -2,7 +2,7 @@
 
 use rune::{El, Tx, col, row};
 use rune_kit::{Dialog, Kit};
-use xtstack_core::runs::run_model::MAX_OPEN;
+use xtstack_core::runs::run_model::{MAX_OPEN, RunAgent};
 use xtstack_core::tasks::task_prompts::{Subject, TaskKind};
 
 use crate::app::App;
@@ -14,6 +14,11 @@ use crate::widgets::type_styles::{body_style, code_style, data_style};
 
 const KINDS: [(&str, &str); 3] = [("Build feature", "task-build-feature"), ("Fix bug", "task-fix-bug"), ("Refactor", "task-refactor")];
 const SESSIONS: [(&str, &str); 2] = [("One for all", "task-one"), ("One for each", "task-each")];
+/// An agent works in one folder, so each project has its own session.
+const PROJECT_SESSIONS: [(&str, &str); 2] = [("One for each project", "task-one"), ("One for each", "task-each")];
+const AGENTS: [(&str, &str); 4] =
+    [("Claude Code", "task-agent-claude"), ("Codex", "task-agent-codex"), ("agy", "task-agent-agy"), ("dsh", "task-agent-dsh")];
+const TERMINAL_NOTE: &str = " XTStack shows when it is open and how it ends.";
 /// Subjects that the dialog lists by name.
 const LISTED: usize = 6;
 
@@ -33,7 +38,7 @@ fn subject_line(k: &Kit, subject: &Subject) -> El {
         .px(space::LG)
         .gap(space::MD)
         .items_center()
-        .child(words(subject.id.to_string(), data_style(), t.second).shrink_by(0.0))
+        .child(words(subject.name(), data_style(), t.second).shrink_by(0.0))
         .child(words(subject.title.clone(), body_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate())
         .child(about)
 }
@@ -67,7 +72,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let t = tone(k.dark);
     let pulls = form.kind == TaskKind::Resolve;
     let room = s.run_room();
-    let jobs = form.jobs(room);
+    let jobs = form.jobs(room, &s.dash.settings.runs);
     let mut body = col().key("task-body").w_full().px(space::XXL).pb(space::XXL).gap(space::XL);
     if !pulls {
         let at = TaskKind::FOR_ITEMS.iter().position(|kind| *kind == form.kind).unwrap_or(0);
@@ -84,13 +89,28 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let pick = |s: &mut App, i: usize, _: &mut Tx| {
             if let Some(form) = &mut s.runs.start {
                 form.each = i == 1;
+                s.check_runs();
             }
         };
-        let left = if form.each { form.subjects.len().saturating_sub(room) } else { 0 };
+        let left = form.subjects.len() - jobs.iter().map(|job| job.subjects.len()).sum::<usize>();
         let more = (left > 0).then(|| note(k, format!("{left} stay selected. At most {MAX_OPEN} runs are open at the same time.")));
-        let switch = segmented(k, "task-sessions", &SESSIONS, usize::from(form.each), Some(240.0), pick);
-        body = body.child(part(k, "Rex sessions", col().w_full().gap(space::SM).child(switch).children(more)));
+        let switch = if form.has_many_projects() {
+            segmented(k, "task-sessions", &PROJECT_SESSIONS, usize::from(form.each), Some(320.0), pick)
+        } else {
+            segmented(k, "task-sessions", &SESSIONS, usize::from(form.each), Some(240.0), pick)
+        };
+        body = body.child(part(k, "Sessions", col().w_full().gap(space::SM).child(switch).children(more)));
     }
+    let pick = |s: &mut App, i: usize, _: &mut Tx| {
+        if let Some(form) = &mut s.runs.start {
+            form.agent = RunAgent::ALL[i];
+            s.check_runs();
+        }
+    };
+    let at = RunAgent::ALL.iter().position(|agent| *agent == form.agent).unwrap_or(0);
+    let advice = form.agent.advice().map(|text| note(k, text).key("task-agent-note"));
+    let switch = segmented(k, "task-agent", &AGENTS, at, Some(400.0), pick);
+    body = body.child(part(k, "Agent", col().w_full().gap(space::SM).child(switch).children(advice)));
     let extra = area(
         k,
         "task-extra",
@@ -115,10 +135,18 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let text = words(job.prompt.clone(), code_style(), t.ink).key("task-prompt").w_full().wrap().selectable(true);
         body = body.child(card(k).child(col().w_full().px(space::LG).py(space::LG).child(text)));
     }
-    body = body.child(match &s.runs.ready {
-        None => note(k, "Looking for Rex and the folder."),
-        Some(Ok(folder)) => words(format!("Claude Code starts at once in {folder}."), body_style(), t.second).key("task-folder").wrap(),
-        Some(Err(error)) => callout(k, Role::Red).key("task-problem").child(words(error.clone(), body_style(), t.danger).wrap()),
+    body = body.child(match (s.run_holder().zip(s.run_folders()), s.run_problem()) {
+        (_, Some(error)) => callout(k, Role::Red).key("task-problem").child(words(error.to_owned(), body_style(), t.danger).wrap()),
+        (Some((holder, folders)), None) => {
+            let mut names: Vec<&str> = folders.iter().flatten().map(String::as_str).collect();
+            names.dedup();
+            let mut line = format!("{} starts at once in {}. It opens in {}.", form.agent.name(), names.join(" and "), holder.name());
+            if !holder.hears_agents() {
+                line.push_str(TERMINAL_NOTE);
+            }
+            words(line, body_style(), t.second).key("task-folder").wrap()
+        }
+        _ => note(k, format!("Looking for {} and the folder.", form.agent.name())),
     });
     if let Some(error) = &form.error {
         body = body.child(callout(k, Role::Red).key("task-error").child(words(error.clone(), body_style(), t.danger).wrap()));

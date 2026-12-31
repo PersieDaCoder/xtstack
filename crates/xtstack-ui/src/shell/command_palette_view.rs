@@ -95,7 +95,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key("palette-local-none")
                 .w_full()
                 .px(space::XXL)
-                .child(note(k, "No local match. Press Enter to look for it in Azure DevOps.")),
+                .child(note(k, format!("No local match. Press Enter to look for it in {}.", s.service()))),
         );
     }
     if palette.waiting {
@@ -106,7 +106,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .gap(space::MD)
                 .items_center()
                 .child(dot(t.marker))
-                .child(note(k, "Reading Azure DevOps.")),
+                .child(note(k, format!("Reading {}.", s.service()))),
         );
     }
     for (i, text) in palette.notes.iter().enumerate() {

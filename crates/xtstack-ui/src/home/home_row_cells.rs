@@ -1,5 +1,6 @@
 use rune::{Color, El, Key, Mods, ScrollSpec, TextStyle, Tx, col, row};
 use rune_kit::Kit;
+use xtstack_core::connectors::provider::item_name;
 use xtstack_core::dates::{Day, millis};
 use xtstack_core::home::home_data::{ItemWatch, PrWatch};
 use xtstack_core::home::home_view_model::{HomeRow, Target};
@@ -389,13 +390,13 @@ pub fn progress(s: &App, k: &Kit) -> Option<El> {
             press(
                 row().key(format!("progress-{}-{}", watch.item.org, watch.item.id)),
                 &t,
-                format!("{} {} {text} {hours}", watch.item.id, watch.item.title),
+                format!("{} {} {text} {hours}", item_name(&watch.item.org, watch.item.id), watch.item.title),
                 move |s: &mut App, tx: &mut Tx| s.open_home_item(&item, tx),
             )
             .h(LINE_H)
             .gap(space::LG)
             .items_center()
-            .child(row().w(44.0).child(words(watch.item.id.to_string(), data_style(), t.second)))
+            .child(row().w(44.0).child(words(item_name(&watch.item.org, watch.item.id), data_style(), t.second)))
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(watch.item.title.clone(), body_style(), t.ink).truncate()))
             .child(words(text, body_style(), if still >= STALE { t.danger } else { t.second }))
             .children((!hours.is_empty()).then(|| words(hours, data_style(), t.second))),

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use rune::{El, Tx, col, icon, row};
 use rune_kit::{Cell, Combobox, ComboboxOption, Kit, Menu, MenuItem, SortDir, Table, TextInput};
+use xtstack_core::connectors::provider::org_name;
 use xtstack_core::model::{PrStatus, PullRequest, Vote};
 
 use crate::app::{App, Screen, short_time, vote_label};
@@ -166,7 +167,7 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str) -> Cell {
             Cell::el(data_table::row_box(k, format!("box-{key}"), name, on, move |s| s.flip_pr_mark(&key)))
         }
         data_table::BOX => Cell::text(""),
-        "org" => Cell::text(pr.org.clone()).muted(),
+        "org" => Cell::text(org_name(&pr.org).to_owned()).muted(),
         "id" => Cell::text(pr.id.to_string()).mono(),
         "title" => {
             let unsent = s.unsent_in(&s.pr_key(index));
@@ -593,7 +594,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let body = if s.needs_account() {
         no_account(k)
     } else if s.loading {
-        empty(k, "Reading pull requests", "The list shows when Azure DevOps answers.")
+        empty(k, "Reading pull requests", format!("The list shows when {} answers.", s.service()))
     } else if s.pr_visible.is_empty() && (searching || filtering) {
         let hint = match (searching, filtering) {
             (true, true) => "Try another search, or clear a filter. Only loaded pull requests are searched.",

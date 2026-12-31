@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 use rune::{Align, El, Tx, col, icon, row};
 use rune_kit::{Cell, Kit, Menu, MenuItem, SortDir, Table, TableColumn, TableRowNesting, TableStyle};
+use xtstack_core::connectors::provider::{item_name, org_name, place_name};
 use xtstack_core::query::wiql;
 use xtstack_core::storage::saved_settings::{PR_COLUMNS_OFF, TableDensity};
 
@@ -155,6 +156,10 @@ impl Col {
         Col { id: id.into(), title: title.into(), width, drop }
     }
 
+    pub(crate) fn at_least(self, width: f32) -> Col {
+        Col { width: self.width.max(width), ..self }
+    }
+
     pub fn column(&self) -> TableColumn {
         let made = TableColumn::new(&self.id, &self.title);
         if self.width == 0.0 { made.flex(1.0).min(140.0) } else { made.width(self.width).min(self.width.min(56.0)) }
@@ -287,11 +292,11 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
         }
     };
     match column {
-        "org" => Cell::text(item.org.clone()).muted(),
-        "id" | "System.Id" => Cell::text(item.id.to_string()).mono(),
+        "org" => Cell::text(org_name(&item.org).to_owned()).muted(),
+        "id" | "System.Id" => Cell::text(item_name(&item.org, item.id)).mono(),
         "type" | "System.WorkItemType" => Cell::el(kind_chip(k, item.kind.clone())),
         BOX => {
-            let (on, name) = (s.marked.contains(&key), format!("Select {}", item.id));
+            let (on, name) = (s.marked.contains(&key), format!("Select {}", item_name(&item.org, item.id)));
             Cell::el(row_box(k, format!("box-{key}"), name, on, move |s| s.flip_mark(&key)))
         }
         "title" | "System.Title" if edited => {
@@ -337,6 +342,11 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
             }
         }
     }
+}
+
+/// Hours and dates, which only some services have.
+pub(crate) fn is_plan(column: &str) -> bool {
+    column.starts_with("Microsoft.VSTS.Scheduling.")
 }
 
 /// The `Columns N` button and its checklist popover: the same settings as Settings > Tables,
@@ -390,6 +400,7 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
                 (Screen::Work | Screen::PrList, "org") => s.project.is_none(),
                 (Screen::Work, "changed") => !s.missing_plan,
                 (Screen::Work, "missing") => s.missing_plan,
+                (Screen::Sprint, id) => s.has_plan() || !is_plan(id),
                 _ => true,
             }
         }) {
@@ -525,13 +536,15 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
     framed(k, table.build(s, k))
 }
 
+/// The projects that have this screen. One press opens a tab.
 pub fn choose_project(s: &App, k: &Kit, why: &'static str) -> El {
     let t = tone(k.dark);
     let mut list = col().gap(space::MD).items_center();
-    for (i, choice) in s.projects.iter().take(10).enumerate() {
+    let projects = s.projects_for(s.screen);
+    for (i, choice) in projects.iter().take(10).enumerate() {
         let id = choice.id();
         list = list.child(
-            crate::widgets::controls::pill(k, &format!("{} / {}", choice.org, choice.project), crate::widgets::controls::Look::Outline)
+            crate::widgets::controls::pill(k, &place_name(&choice.org, &choice.project), crate::widgets::controls::Look::Outline)
                 .on_press(move |s: &mut App, tx: &mut rune::Tx| {
                     s.choose_project(&id);
                     s.focus_screen(tx);
@@ -540,8 +553,8 @@ pub fn choose_project(s: &App, k: &Kit, why: &'static str) -> El {
                 .key(format!("choose-project-{i}")),
         );
     }
-    if s.projects.len() > 10 {
-        list = list.child(words(format!("More projects are in the switcher ({}).", combo("P")), body_style(), t.second));
+    if projects.len() > 10 {
+        list = list.child(words(format!("Open more projects with {}.", combo("T")), body_style(), t.second));
     }
     crate::shell::sync_view::empty(k, "Choose a project", why).key("choose-project").child(list)
 }

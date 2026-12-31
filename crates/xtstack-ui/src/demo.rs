@@ -1,5 +1,6 @@
 pub(crate) mod demo_home;
 pub(crate) mod demo_reads;
+pub mod demo_services;
 mod scene_steps;
 pub mod scenes;
 
@@ -8,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use xtstack_core::accounts::account_book::{Access, Book, Finding, Holder, Place, Reach};
 use xtstack_core::accounts::account_desk::{Done, Order, Trouble};
 use xtstack_core::accounts::check_access::Verdict;
+use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::dates::Day;
 use xtstack_core::model::{
@@ -25,6 +27,7 @@ pub const FILE_COUNT: usize = 300;
 pub const WORK_ACCOUNT: &str = "alex.demo@example.com";
 pub const CODE_ACCOUNT: &str = "robin.demo@example.com";
 pub const NEW_ACCOUNT: &str = "sam.demo@example.com";
+pub const NEW_LOGIN: &str = "sam-demo";
 pub const ORGS: [(&str, &str); 3] = [("north-demo", "Orchard"), ("river-demo", "Lantern"), ("summit-demo", "Compass")];
 pub const ITERATION: &str = "Sprint 42";
 const KINDS: [&str; 8] = ["User Story", "Task", "Task", "Bug", "Task", "User Story", "Feature", "Task"];
@@ -152,7 +155,7 @@ pub fn work_items() -> Vec<WorkItem> {
 
 fn position(item: &WorkItem) -> usize {
     let org = ORGS.iter().position(|(org, _)| *org == item.org).unwrap_or(0);
-    (item.id as usize - 1000) * ORGS.len() + org
+    (item.id as usize).saturating_sub(1000) * ORGS.len() + org
 }
 
 fn child_positions(i: usize) -> Vec<usize> {
@@ -176,10 +179,16 @@ fn family_kind(i: usize, kind: &'static str) -> &'static str {
 }
 
 pub fn child_count(item: &WorkItem) -> usize {
+    if demo_services::is_here(&item.org) {
+        return 0;
+    }
     child_positions(position(item)).len()
 }
 
 pub fn item_detail(items: &[WorkItem], item: &WorkItem) -> ItemDetail {
+    if demo_services::is_here(&item.org) {
+        return demo_services::item_detail(item);
+    }
     let i = position(item);
     let n = i / ORGS.len();
     let comment = |author: &str, body: &str, when: &str| Comment { author: author.into(), body: body.into(), when: when.into() };
@@ -642,6 +651,9 @@ fn run(items: &[WorkItem], place: &Project, today: Day, text: &str) -> Result<It
 }
 
 pub fn answer(items: &[WorkItem], today: Day, request: &Request) -> Result<Reply, String> {
+    if let Some(reply) = demo_services::answer(items, request) {
+        return Ok(reply);
+    }
     match request {
         Request::Sprints { place, team } => {
             let teams = teams(&place.project);
@@ -720,6 +732,9 @@ pub fn book() -> Book {
 }
 
 pub fn verdict(org: &str, projects: &[String], account: &str) -> Verdict {
+    if Provider::of(org) != Provider::AzureDevOps {
+        return place_verdict(org, account);
+    }
     let mut listed: Vec<String> = ORGS.iter().filter(|o| o.0.eq_ignore_ascii_case(org)).map(|o| o.1.to_owned()).collect();
     listed.extend(["Harbour".to_owned(), "Meadow".to_owned()]);
     let mut access: Vec<Access> = projects.iter().map(|p| access(org, p, account)).collect();
@@ -741,6 +756,21 @@ pub fn verdict(org: &str, projects: &[String], account: &str) -> Verdict {
         listing: Finding::reads(),
         projects: listed,
         access,
+    }
+}
+
+/// Elsewhere than in Azure DevOps one address is one project.
+fn place_verdict(org: &str, account: &str) -> Verdict {
+    let project = org.rsplit('/').next().unwrap_or_default().to_owned();
+    let read = Finding::reads;
+    Verdict {
+        org: org.into(),
+        account: if account == NEW_ACCOUNT && Provider::of(org) != Provider::Jira { NEW_LOGIN.into() } else { account.into() },
+        display_name: "Sam Demo".into(),
+        listing: read(),
+        projects: vec![project.clone()],
+        access: vec![Access { project, work: read(), code: read(), build: read() }],
+        ..Verdict::default()
     }
 }
 

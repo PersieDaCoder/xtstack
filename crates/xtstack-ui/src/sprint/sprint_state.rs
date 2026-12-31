@@ -116,17 +116,16 @@ impl App {
         }
     }
 
-    pub(crate) fn reset_board(&mut self) {
-        let old = std::mem::take(&mut self.board);
-        self.board = Board { taskboard: old.taskboard, ..Board::default() };
-        if self.home == crate::app::Screen::Sprint {
-            self.open_board();
+    /// Asks again for the reply that came while another tab was in front.
+    pub(crate) fn resume_board(&mut self) {
+        if self.board.wait.is_some() {
+            self.reload_board();
         }
     }
 
     pub fn open_board(&mut self) {
         let Some(place) = self.place() else { return };
-        if self.board.place.is_none() {
+        if self.board.place.is_none() && self.gap_on(crate::app::Screen::Sprint).is_none() {
             self.board.place = Some(place.clone());
             self.send_board(Request::Sprints { place, team: None });
         }

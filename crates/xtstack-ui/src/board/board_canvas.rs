@@ -9,7 +9,6 @@ use crate::board::connector_lines::{End, curve, dashed, elbow, foot, left, right
 use crate::home::home_state::row_id;
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::shell::command_palette_state::Command;
-use crate::shell::project_scope_state::ALL_PROJECTS;
 use crate::shell::sidebar_view::skills;
 use crate::widgets::bot_icons::{BotKind, mascot};
 use crate::widgets::controls::{avatar_at, words};
@@ -406,8 +405,7 @@ pub fn board(s: &App, k: &Kit, pane: [f32; 2]) -> El {
         .on_key_preview(|s: &mut App, ev, tx: &mut Tx| {
             let all = ev.is_command('0');
             if all {
-                s.choose_project(ALL_PROJECTS);
-                s.focus_screen(tx);
+                s.show_everywhere(Screen::Board, tx);
             }
             all
         })

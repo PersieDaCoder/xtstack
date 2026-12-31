@@ -1,7 +1,9 @@
 use rune::{El, Tx, col, row};
 use rune_kit::{Dialog, Kit, TextInput};
+use xtstack_core::connectors::provider::item_name;
 
 use crate::app::App;
+use crate::shell::urls::item_tag;
 use crate::widgets::controls::{Look, chip, fact, field, label, note, pill, section_title, send_key, words};
 use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_style, data_style};
@@ -42,7 +44,7 @@ pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     .gap(space::LG)
                     .items_center()
                     .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-                    .child(row().w(64.0).child(words(item.id.to_string(), data_style(), t.second)))
+                    .child(row().w(64.0).child(words(item_name(&item.org, item.id), data_style(), t.second)))
                     .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(item.title.clone(), body_style(), t.ink).truncate())),
             );
         }
@@ -178,7 +180,7 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .px(space::XXL)
         .pb(space::XXL)
         .gap(space::LG)
-        .child(words(format!("{} {} \u{00B7} {}", parent.org, parent.id, parent.title), body_style(), t.second).key("split-parent").wrap())
+        .child(words(format!("{} \u{00B7} {}", item_tag(&parent.org, parent.id), parent.title), body_style(), t.second).key("split-parent").wrap())
         .child(note(k, "Each row becomes a task. It takes the sprint and area of this item, and you as assignee. FE, BE or AI at the start of a title becomes a tag."))
         .child(table);
     let problem = split.problem();

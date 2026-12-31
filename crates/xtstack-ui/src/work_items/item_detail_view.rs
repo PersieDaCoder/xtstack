@@ -1,5 +1,7 @@
 use rune::{El, Tx, col, row};
 use rune_kit::{Kit, TextArea, TextAreaMetrics};
+use xtstack_core::connectors::provider::{Provider, revision};
+use xtstack_core::connectors::provider::{item_name, place_name};
 
 use crate::app::{App, short_time};
 use crate::shell::split_panes_state::Pane;
@@ -32,14 +34,14 @@ fn nav(s: &App, k: &Kit, index: usize) -> El {
             icon_pill(
                 k,
                 &crate::widgets::icons::BACK,
-                format!("Back to {}", from.id),
+                format!("Back to {}", item_name(&from.org, from.id)),
                 format!("Back to the item you came from ({})", combo("[")),
             )
             .key("item-trail")
             .on_press(|s: &mut App| s.follow_back()),
         );
     }
-    bar.child(words(format!("{} / {}", item.org, item.project), data_style(), t.second).truncate()).child(row().grow(1.0))
+    bar.child(words(place_name(&item.org, &item.project), data_style(), t.second).truncate()).child(row().grow(1.0))
 }
 
 fn title_edit(s: &App, k: &Kit, wide: bool) -> El {
@@ -79,7 +81,9 @@ fn title_edit(s: &App, k: &Kit, wide: bool) -> El {
 /// daylight). Pressing it copies the bare ID, as the old ID button did.
 fn route_tag(s: &App, k: &Kit, index: usize, wide: bool) -> El {
     let t = tone(k.dark);
-    let id = s.items[index].id;
+    let item = &s.items[index];
+    let id = item_name(&item.org, item.id);
+    let shown = if Provider::of(&item.org) == Provider::Jira { id.clone() } else { format!("#{id}") };
     let style = if wide { pr_route_style() } else { pr_route_narrow_style() };
     row()
         .key("item-id")
@@ -93,7 +97,7 @@ fn route_tag(s: &App, k: &Kit, index: usize, wide: bool) -> El {
         .help("Copy the ID")
         .focusable(true)
         .on_press(|s: &mut App, tx: &mut Tx| s.copy_id(tx))
-        .child(words(format!("#{id}"), style, t.marker))
+        .child(words(shown, style, t.marker))
 }
 
 fn heading(s: &App, k: &Kit, index: usize, wide: bool) -> El {
@@ -126,8 +130,8 @@ fn heading(s: &App, k: &Kit, index: usize, wide: bool) -> El {
         .child(person_avatar(s, k, &person, body_style(), t.second, 24.0))
         .child(row().grow(1.0));
     if ready && !item.changed.is_empty() {
-        line = line
-            .child(words(format!("Changed {} \u{00B7} rev {}", short_time(&item.changed), item.rev), data_style(), t.second).truncate());
+        let rev = revision(&item.org, item.rev).map(|rev| format!(" \u{00B7} rev {rev}")).unwrap_or_default();
+        line = line.child(words(format!("Changed {}{rev}", short_time(&item.changed)), data_style(), t.second).truncate());
     }
     col().key("item-heading").w_full().px(space::XL).pt(space::XXS).pb(space::LG).gap(space::MD).child(title_line).child(line)
 }
@@ -198,11 +202,15 @@ fn reading(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
         }
     }
     let mut sections = Vec::new();
-    if let Some(repro) = s.draft.as_ref().and_then(|d| d.repro.as_ref()) {
+    // The other services have one text for each item: the description.
+    let azure = Provider::of(&item.org) == Provider::AzureDevOps;
+    if let Some(repro) = s.draft.as_ref().and_then(|d| d.repro.as_ref()).filter(|_| azure) {
         sections.push((false, prose_editor::body(s, k, Body::Repro, "repro", repro.source(), 40, layer)));
     }
     sections.push((false, prose_editor::body(s, k, Body::Description, "description", &item.description_html, 40, layer)));
-    sections.push((false, prose_editor::body(s, k, Body::Criteria, "criteria", &item.acceptance_html, 40, layer)));
+    if azure {
+        sections.push((false, prose_editor::body(s, k, Body::Criteria, "criteria", &item.acceptance_html, 40, layer)));
+    }
     if let Some(detail) = detail {
         let ruled = !detail.errors.is_empty();
         for (i, error) in detail.errors.iter().enumerate() {

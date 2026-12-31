@@ -25,7 +25,7 @@ const LIVE_BY_DEFAULT: bool = !cfg!(debug_assertions);
 
 const HELP: &str = "xtstack-gui [--demo | --live | --paths | --keychain-smoke]
   --demo            invented data, no network (default in a debug build)
-  --live            data from Azure DevOps (default in a release build)
+  --live            data from your accounts (default in a release build)
   --paths           print the folders of the app
   --keychain-smoke  write, read and delete a dummy secret in the credential store of the system";
 
@@ -149,7 +149,10 @@ fn main() -> ExitCode {
     }
     app.on_ready(move |_| {
         if !staged {
-            handle.update(|s: &mut State, tx| s.show(Screen::Home, tx));
+            handle.update(|s: &mut State, tx| {
+                xtstack_ui::demo::demo_services::add(s, false);
+                s.show(Screen::Home, tx);
+            });
         }
     })
     .run();

@@ -7,6 +7,7 @@ use crate::accounts::credentials::{Connection, Import};
 use crate::accounts::session::{BASE, Session, sessions};
 use crate::ado_http::client::{AdoError, ErrorKind, Transport, segment};
 use crate::ado_http::read_helpers::{CODE, PAGE, WORK, is_expected, is_routed, list, number, par_map, text};
+use crate::connectors::provider::Provider;
 use crate::home::home_data::{CurrentSprint, HomeData, ItemWatch, LinkedPr, Me, PrWatch, Said, Source, SourceState};
 use crate::home::home_events::Marks;
 use crate::model::{ItemComment, LinkTarget, PrStatus, Project, Sprint, WorkItem, main_contributor};
@@ -350,7 +351,8 @@ fn watch(org: &Org, session: &Session, value: &Value, ask: &HomeAsk, me: &[Me], 
 
 fn current_sprints(work: &[&Session], ask: &HomeAsk, trouble: &Trouble) -> Vec<CurrentSprint> {
     if let Some(before) = ask.before.as_ref().filter(|_| !ask.deep) {
-        return before.sprints.clone();
+        // `before` holds the sprints of all services, and each connector gives its own.
+        return before.sprints.iter().filter(|s| Provider::of(&s.place.org) == Provider::AzureDevOps).cloned().collect();
     }
     let mut places: Vec<(Project, &Session)> = Vec::new();
     for session in work {
@@ -636,7 +638,7 @@ fn linked(org: &str, value: &Value) -> Linked {
                 _ => None,
             },
             "Hyperlink" => match parse_link(&url) {
-                Some(Link::Pr { org, id }) => Some((org, id)),
+                Some(Link::Pr { org, id }) if Provider::of(&org) == Provider::AzureDevOps => Some((org, id)),
                 _ => None,
             },
             "AttachedFile" => {

@@ -1,5 +1,6 @@
 use rune::{El, ScrollSpec, col, row};
 use rune_kit::Kit;
+use xtstack_core::connectors::provider::item_name;
 use xtstack_core::model::PrOverview;
 
 use crate::app::{App, short_time};
@@ -75,7 +76,7 @@ pub(crate) fn items(s: &App, k: &Kit, o: &PrOverview) -> El {
     for (i, item) in o.items.iter().enumerate() {
         let (open, cut) = (item.clone(), item.clone());
         let mut entry = line(format!("pr-item-{i}"))
-            .child(words(item.id.to_string(), data_style(), t.second))
+            .child(words(item_name(&item.org, item.id), data_style(), t.second))
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(item.title.clone(), body_style(), t.ink).wrap()))
             .child(crate::widgets::controls::status(k, &item.state))
             .child(quiet(k, "pr-item-open", "Open", "", move |s, tx| s.open_reference(&open, tx)));

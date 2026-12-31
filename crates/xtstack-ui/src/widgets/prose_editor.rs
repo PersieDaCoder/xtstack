@@ -221,7 +221,7 @@ pub fn body(s: &App, k: &Kit, which: Body, key: &'static str, source: &str, rows
         if !markdown {
             return out.child(head).child(lined);
         }
-        let note_line = note(k, "This text is stored as Markdown. Edit it in Azure DevOps.").w_full();
+        let note_line = note(k, "This text is stored as Markdown. Edit it in the browser.").w_full();
         return out.child(head.child(chip(k, "Read-only"))).child(note_line).child(lined);
     };
     let locked = rich.is_locked();

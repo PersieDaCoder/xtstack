@@ -2,12 +2,12 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use serde_json::json;
+use xtstack_core::connectors::dispatch;
+use xtstack_core::connectors::provider::item_name;
 use xtstack_core::data::read_dispatch::{Data, Read};
 use xtstack_core::dates::local_iso;
 use xtstack_core::html::to_text;
 use xtstack_core::model::WorkItem;
-use xtstack_core::work_items::read_item::load_item_detail_with;
-use xtstack_core::work_items::search_items::{load_any_with, parse_link};
 
 use crate::context::Context;
 use crate::work_items::cmd_items_edit::{attach, comment, create, delete, delete_comment, download, edit_comment, restore, update};
@@ -15,7 +15,7 @@ use crate::work_items::cmd_items_list::{ItemListArgs, list, search};
 
 #[derive(Subcommand, Debug)]
 pub enum ItemCmd {
-    /// Show one work item and its details (ID or Azure DevOps URL)
+    /// Show one work item and its details (ID, KEY-12 of Jira, or URL)
     Show { id: String },
     /// List work items
     #[command(long_about = "List work items.\
@@ -75,7 +75,7 @@ assigned to anyone. --open still excludes closed items unless --state is given. 
         /// Work item title
         #[arg(long)]
         title: String,
-        /// Description text or HTML
+        /// Description text or HTML (Markdown on GitHub and GitLab)
         #[arg(long)]
         description: Option<String>,
         /// Read the description from a file
@@ -131,7 +131,7 @@ assigned to anyone. --open still excludes closed items unless --state is given. 
     /// Add a comment to a work item
     Comment {
         id: String,
-        /// Comment text
+        /// Comment text (Markdown on GitHub and GitLab)
         #[arg(long)]
         text: Option<String>,
         /// Read the comment text from a file
@@ -147,7 +147,7 @@ assigned to anyone. --open still excludes closed items unless --state is given. 
         /// Comment ID to edit
         #[arg(long)]
         comment: u32,
-        /// New comment text
+        /// New comment text (Markdown on GitHub and GitLab)
         #[arg(long)]
         text: Option<String>,
         /// Read the new comment text from a file
@@ -226,9 +226,8 @@ pub fn run(command: ItemCmd, ctx: &Context) -> Result<(), String> {
 }
 
 pub fn resolve_item(ctx: &Context, typed: &str) -> Result<WorkItem, String> {
-    let link = parse_link(typed).ok_or_else(|| format!("{typed} is not a work item ID or Azure DevOps URL"))?;
-    let found = ctx.found()?;
-    let matches = load_any_with(ctx.transport(), found, &link);
+    let link = ctx.link_of(typed, false).ok_or_else(|| format!("{typed} is not a work item ID or URL"))?;
+    let Data::Any(matches) = ctx.read(&Read::Any(link))? else { return Err("unexpected search reply".into()) };
     let mut items: Vec<WorkItem> = matches.items;
     if let Some(org) = &ctx.options.org {
         let org = crate::context::normalise_org(org).unwrap_or_else(|_| org.clone());
@@ -252,7 +251,7 @@ pub fn resolve_item(ctx: &Context, typed: &str) -> Result<WorkItem, String> {
 fn show(id: &str, ctx: &Context) -> Result<(), String> {
     let item = resolve_item(ctx, id)?;
     let found = ctx.found()?;
-    let detail = load_item_detail_with(ctx.transport(), found.clone(), &item.reference())?;
+    let detail = dispatch::item_detail(ctx.transport(), found.clone(), &item.reference())?;
     let form = match ctx.read(&Read::Form(item.reference()))? {
         Data::Form(form) => Some(*form),
         _ => None,
@@ -269,8 +268,8 @@ fn show(id: &str, ctx: &Context) -> Result<(), String> {
         return Ok(());
     }
     let w = &detail.item;
-    ctx.format.line(&format!("{} {} [{}] {}", w.kind, w.id, w.state, w.title));
-    ctx.format.line(&format!("  org/project: {}/{}", w.org, w.project));
+    ctx.format.line(&format!("{} {} [{}] {}", w.kind, item_name(&w.org, w.id), w.state, w.title));
+    ctx.format.line(&format!("  org/project: {}", crate::context::named(&w.org, &w.project)));
     if !w.assigned_to.is_empty() {
         ctx.format.line(&format!("  assignee: {}", w.assigned_to));
     }
@@ -339,7 +338,7 @@ const SKIP_FIELDS: [&str; 10] = [
 fn history(id: &str, ctx: &Context) -> Result<(), String> {
     let item = resolve_item(ctx, id)?;
     let found = ctx.found()?;
-    let detail = load_item_detail_with(ctx.transport(), found, &item.reference())?;
+    let detail = dispatch::item_detail(ctx.transport(), found, &item.reference())?;
     if ctx.format.json {
         ctx.format.data(&detail.history)?;
         return Ok(());

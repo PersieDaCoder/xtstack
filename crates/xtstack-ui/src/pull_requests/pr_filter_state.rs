@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
+use xtstack_core::connectors::provider::{org_name, parse_page};
 use xtstack_core::model::{PrStatus, PullRequest, ThreadStatus, Vote};
 
 use crate::app::{App, Screen, vote_label};
@@ -64,6 +65,9 @@ impl Wanted {
         if let Ok(id) = word.trim_start_matches('!').parse() {
             return Some(Wanted { org: None, repo: None, id });
         }
+        if let Some((org, id, true)) = parse_page(word) {
+            return Some(Wanted { org: Some(org), repo: None, id });
+        }
         let rest = word.strip_prefix("https://")?.split(['?', '#']).next()?;
         let parts: Vec<&str> = rest.split('/').collect();
         let at = parts.iter().position(|p| p.eq_ignore_ascii_case("pullrequest"))?;
@@ -86,6 +90,7 @@ impl Wanted {
     pub(crate) fn name(&self) -> String {
         match (&self.org, &self.repo) {
             (Some(org), Some(repo)) => format!("{org}/{repo} {}", self.id),
+            (Some(org), None) => format!("{} {}", org_name(org), self.id),
             _ => self.id.to_string(),
         }
     }

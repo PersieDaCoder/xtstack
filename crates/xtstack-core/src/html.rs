@@ -56,7 +56,7 @@ download draggable face for headers height hidden href hreflang hspace id itemid
 loading method name nowrap rel role rows rowspan rules scope shape size span spellcheck src srcset start style \
 summary tabindex target title translate type usemap valign value vspace width xmlns";
 
-enum Event {
+pub(crate) enum Event {
     Start(String, Vec<(String, String)>),
     End(String),
     Text(String),
@@ -97,7 +97,7 @@ impl TokenSink for Sink {
     }
 }
 
-fn tokens(html: &str) -> Vec<Event> {
+pub(crate) fn tokens(html: &str) -> Vec<Event> {
     let tokenizer = Tokenizer::new(Sink::default(), TokenizerOpts::default());
     let input = BufferQueue::default();
     input.push_back(StrTendril::from(html));

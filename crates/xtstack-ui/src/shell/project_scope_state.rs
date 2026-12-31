@@ -2,8 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use xtstack_core::model::{Project, PullRequest, Vote, WorkItem};
 
-use crate::app::{App, Screen};
-use crate::work_items::work_list_state::Facet;
+use crate::app::App;
 
 pub const PROJECT_KEY: &str = "project";
 pub const ALL_PROJECTS: &str = "all";
@@ -23,6 +22,11 @@ impl ProjectChoice {
     pub(crate) fn holds(&self, org: &str, project: &str) -> bool {
         self.org.eq_ignore_ascii_case(org) && self.project.eq_ignore_ascii_case(project)
     }
+}
+
+/// The `org` and the project of an ID. Only the last part is the project: `github:owner/repo/repo`.
+pub(crate) fn split_id(id: &str) -> Option<(&str, &str)> {
+    id.rsplit_once('/').filter(|(org, project)| !org.is_empty() && !project.is_empty())
 }
 
 pub(crate) fn project_choices(known: &[Project], items: &[WorkItem], prs: &[PullRequest]) -> Vec<ProjectChoice> {
@@ -67,7 +71,7 @@ impl App {
     }
 
     pub(crate) fn in_project(&self, org: &str, project: &str) -> bool {
-        self.current_project().is_none_or(|p| p.holds(org, project))
+        self.scope().is_none_or(|(o, p)| o.eq_ignore_ascii_case(org) && p.eq_ignore_ascii_case(project))
     }
 
     pub(crate) fn item_in_scope(&self, index: usize) -> bool {
@@ -92,38 +96,7 @@ impl App {
         counts
     }
 
-    pub fn choose_project(&mut self, id: &str) {
-        self.project = self.projects.iter().position(|p| p.id() == id);
-        if self.project.is_some() {
-            self.recent.retain(|r| r != id);
-            self.recent.insert(0, id.to_owned());
-        }
-        self.switcher.close();
-        self.open_menu = None;
-        let known: Vec<(Facet, Vec<String>)> = self.filters.keys().map(|f| (*f, self.choices(*f))).collect();
-        for (facet, values) in known {
-            if let Some(want) = self.filters.get_mut(&facet) {
-                want.retain(|v| values.contains(v));
-            }
-        }
-        self.filters.retain(|_, want| !want.is_empty());
-        if self.selected_index().is_some_and(|i| !self.item_in_scope(i)) {
-            self.deselect();
-        }
-        if self.screen == Screen::PrReview && self.open_pr.as_ref().is_some_and(|p| !self.in_project(&p.org, &p.project)) {
-            self.go(Screen::PrList);
-        }
-        self.pr_repos.clear();
-        self.pr_creators.clear();
-        self.pr_contributors.clear();
-        self.pr_statuses.clear();
-        self.pr_repo_pick.close();
-        self.pr_creator_pick.close();
-        self.pr_contributor_pick.close();
-        self.refilter();
-        self.refilter_prs();
-        self.reset_board();
-        self.reset_queries();
-        self.relook();
+    pub(crate) fn project_at(&self, id: &str) -> Option<usize> {
+        self.projects.iter().position(|p| p.id().eq_ignore_ascii_case(id))
     }
 }

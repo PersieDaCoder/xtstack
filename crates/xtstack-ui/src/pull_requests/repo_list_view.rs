@@ -2,6 +2,7 @@
 
 use rune::{El, ScrollSpec, Tx, col, el, row};
 use rune_kit::Kit;
+use xtstack_core::connectors::provider::{Provider, org_name};
 
 use crate::app::App;
 use crate::board::board_state::RepoLine;
@@ -22,7 +23,10 @@ fn tag(k: &Kit, role: Role, text: String) -> El {
 
 fn line(k: &Kit, at: usize, repo: &RepoLine) -> El {
     let t = tone(k.dark);
-    let path = format!("{}/{}", repo.org, repo.repo);
+    let path = match Provider::of(&repo.org) {
+        Provider::AzureDevOps => format!("{}/{}", repo.org, repo.repo),
+        _ => org_name(&repo.org).to_owned(),
+    };
     let open = format!("{} open", repo.open);
     let facts = [
         (repo.to_review, Role::Orange, format!("{} to review", repo.to_review)),

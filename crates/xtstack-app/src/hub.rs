@@ -9,19 +9,17 @@ use xtstack_core::accounts::account_desk::{Desk, Order};
 use xtstack_core::ado_http::client::Transport as _;
 use xtstack_core::ado_http::read_helpers::Limits;
 use xtstack_core::ado_http::share::Shared;
+use xtstack_core::connectors::dispatch;
 use xtstack_core::data::read_dispatch::Read;
 use xtstack_core::data::write_dispatch::Write;
-use xtstack_core::data::{live_pulse, read_dispatch, read_snapshot};
+use xtstack_core::data::{live_pulse, read_dispatch};
 use xtstack_core::home::home_events::Event;
 use xtstack_core::home::home_view_model::Target;
-use xtstack_core::home::read_home;
 use xtstack_core::home::read_home::HomeAsk;
 use xtstack_core::model::{ItemRef, PrKey, Project, PullRequest, Snapshot};
-use xtstack_core::pull_requests::read_pr_files;
 use xtstack_core::runs::run_model::RunAsk;
 use xtstack_core::storage::store::Shelf;
 use xtstack_core::storage::{store, write_log};
-use xtstack_core::work_items::{read_item, read_item_lists};
 use xtstack_ui::app::{App as State, Keep, Notifier, Saver, Screen, Stored, keep};
 
 const FLUSH: Duration = Duration::from_secs(3);
@@ -209,10 +207,8 @@ impl Hub {
         let hub = self.clone();
         s.loader = Some(Arc::new(move |pr: PullRequest| {
             hub.run("ado-pr-detail", move |hub| {
-                let detail = hub
-                    .desk
-                    .connections()
-                    .and_then(|found| read_pr_files::load_pr_detail_with(hub.desk.transport(), found, &pr, Limits::default()));
+                let detail =
+                    hub.desk.connections().and_then(|found| dispatch::pr_detail(hub.desk.transport(), found, &pr, Limits::default()));
                 Some(Box::new(move |s, tx| {
                     s.receive_detail(&format!("{}/{}/{}", pr.org, pr.repo, pr.id), detail);
                     settle_focus(s, tx, Screen::PrReview);
@@ -222,15 +218,14 @@ impl Hub {
         let hub = self.clone();
         s.item_loader = Some(Arc::new(move |wanted: ItemRef| {
             hub.run("ado-item-detail", move |hub| {
-                let detail =
-                    hub.desk.connections().and_then(|found| read_item::load_item_detail_with(hub.desk.transport(), found, &wanted));
+                let detail = hub.desk.connections().and_then(|found| dispatch::item_detail(hub.desk.transport(), found, &wanted));
                 Some(Box::new(move |s, _| s.receive_item(&wanted.org, wanted.id, detail)))
             });
         }));
         let hub = self.clone();
         s.asker = Some(Arc::new(move |ticket: u32, request: read_dispatch::Request| {
             hub.run("ado-screen", move |hub| {
-                let reply = hub.desk.connections().and_then(|found| read_dispatch::answer_with(hub.desk.transport(), found, &request));
+                let reply = hub.desk.connections().and_then(|found| dispatch::answer(hub.desk.transport(), found, &request));
                 Some(Box::new(move |s, _| s.answer(ticket, reply)))
             });
         }));
@@ -242,8 +237,7 @@ impl Hub {
         s.live.lister = Some(Arc::new(move |skip: Vec<String>| {
             let lists = lists.clone();
             hub.run("ado-items", move |hub| {
-                let items =
-                    hub.desk.connections().map(|found| read_item_lists::load_items_with(&lists.over(hub.desk.transport()), &found, &skip));
+                let items = hub.desk.connections().map(|found| dispatch::items(&lists.over(hub.desk.transport()), &found, &skip));
                 Some(Box::new(move |s, _| s.receive_items(items)))
             });
         }));
@@ -263,7 +257,7 @@ impl Hub {
                                 }
                             }));
                         };
-                        read_snapshot::load_snapshot_early(&lists.over(hub.desk.transport()), found, Some(&early)).0
+                        dispatch::snapshot(&lists.over(hub.desk.transport()), found, Some(&early))
                     }
                     Err(error) => Snapshot { errors: vec![error], ..Snapshot::default() },
                 };
@@ -287,14 +281,14 @@ impl Hub {
         s.dash.loader = Some(Arc::new(move |ask: HomeAsk| {
             let shared = shared.clone();
             hub.run("ado-home", move |hub| {
-                let load = hub.desk.connections().map(|found| read_home::load_home_with(&shared.over(hub.desk.transport()), found, &ask));
+                let load = hub.desk.connections().map(|found| dispatch::home(&shared.over(hub.desk.transport()), found, &ask));
                 Some(Box::new(move |s, _| s.receive_home(load)))
             });
         }));
         let hub = self.clone();
         s.live.loader = Some(Arc::new(move |ask: live_pulse::PulseAsk| {
             hub.run("ado-pulse", move |hub| {
-                let pulse = hub.desk.connections().map(|found| live_pulse::load_pulse_with(hub.desk.transport(), found, &ask));
+                let pulse = hub.desk.connections().map(|found| dispatch::pulse(hub.desk.transport(), found, &ask));
                 Some(Box::new(move |s, _| s.receive_pulse(pulse)))
             });
         }));
@@ -314,8 +308,8 @@ impl Hub {
         }));
         let hub = self.clone();
         s.runs.sender = Some(Arc::new(move |ask: RunAsk| {
-            hub.run("xt-runs", move |_| {
-                let reply = xtstack_platform::rex_sessions::answer(ask);
+            hub.run("xt-runs", move |hub| {
+                let reply = xtstack_platform::multiplexers::answer(ask, &hub.data);
                 Some(Box::new(move |s, tx| s.receive_runs(reply, tx)))
             });
         }));

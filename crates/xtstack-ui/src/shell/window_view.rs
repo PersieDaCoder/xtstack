@@ -1,7 +1,5 @@
 use rune::{AppSpec, ChromeInsets, Cx, El, Tx, col, row};
-use rune_kit::{Combobox, ComboboxOption};
 
-use crate::accounts::accounts_state::ADD_PLACE;
 use crate::accounts::accounts_view;
 use crate::app::{App, Screen};
 use crate::board::board_view;
@@ -12,75 +10,23 @@ use crate::query::query_view;
 use crate::runs::runs_view;
 use crate::settings::app_update_state::InstallState;
 use crate::settings::settings_view;
-use crate::shell::project_scope_state::{ALL_PROJECTS, PROJECT_KEY, ProjectChoice};
 use crate::shell::sidebar_view::{Backing, sidebar};
-use crate::shell::{command_palette_view, notices_view, notifications_view, sync_view, write_plan_view};
+use crate::shell::{command_palette_view, notices_view, notifications_view, project_tabs_view, sync_view, write_plan_view};
 use crate::sprint::sprint_view;
 use crate::tasks::{selection_bar_view, start_task_view};
-use crate::widgets::controls::{Look, chevron, combo, label, pill, rule, words};
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::body_style;
+use crate::widgets::controls::{Look, combo, pill, rule};
+use crate::widgets::theme::{space, tone};
 use crate::widgets::{controls, icons, theme, theme_fonts};
 use crate::work_items::{bulk_edit_view, create_item_view, item_detail_view, item_save_view, work_list_view};
 
 pub const SIZE: (f32, f32) = (1440.0, 900.0);
 /// The band of the window buttons: the top of the sidebar and the top row.
 pub const TOP_H: f32 = 48.0;
+/// The buttons at the end of the top row, and a part that is always free to move the window.
+const TOOLS_W: f32 = 28.0 + 60.0 + GRIP_W + 3.0 * space::LG;
+const GRIP_W: f32 = 40.0;
+const UPDATE_W: f32 = 180.0;
 pub const VERSION: &str = xtstack_core::settings::release_check::CURRENT_VERSION;
-
-const ADD_LABEL: &str = "Add account or project";
-
-fn project_switch(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
-    let t = tone(k.dark);
-    let mut options = vec![ComboboxOption::new(ALL_PROJECTS, "All projects").detail(format!("{} projects", s.projects.len()))];
-    let counts = s.project_counts();
-    let mut order: Vec<usize> = (0..s.projects.len()).collect();
-    order.sort_by_key(|&i| s.recent.iter().position(|r| *r == s.projects[i].id()).unwrap_or(usize::MAX));
-    options.extend(order.into_iter().map(|i| {
-        let (p, (items, reviews)) = (&s.projects[i], counts[i]);
-        ComboboxOption::new(p.id(), format!("{} / {}", p.org, p.project))
-            .detail(format!("{} \u{00B7} {items} items \u{00B7} {reviews} to review", p.accounts.join(", ")))
-    }));
-    options.push(ComboboxOption::new(ADD_PLACE, ADD_LABEL).detail("A new PAT, organization or project"));
-    let chosen = s.current_project();
-    let caption = chosen.map_or("All projects".to_owned(), |p| format!("{} / {}", p.org, p.project));
-    let id = chosen.map_or(ALL_PROJECTS.to_owned(), ProjectChoice::id);
-    let trigger = row()
-        .key(PROJECT_KEY)
-        .h(32.0)
-        .max_w(320.0)
-        .px(space::MD)
-        .gap(space::MD)
-        .items_center()
-        .radius(corner::ROW)
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(format!("Project: {caption}"))
-        .help(format!("Switch project ({}). All projects: {}", combo("P"), combo("0")))
-        .focusable(true)
-        .focus_ring(2.0, 1.0, t.marker)
-        .child(label("Project", t.third))
-        .child(words(caption, body_style(), if chosen.is_some() { t.ink } else { t.second }).truncate())
-        .child(chevron(t.second));
-    Combobox::new(PROJECT_KEY, &s.switcher, &options, |s: &mut App| &mut s.switcher)
-        .label("Project")
-        .filter(|option, query| {
-            if option.label == ADD_LABEL {
-                return true;
-            }
-            let accounts = option.detail.split(" \u{00B7} ").next().unwrap_or_default();
-            let line = format!("{} {accounts}", option.label).to_lowercase();
-            query.to_lowercase().split_whitespace().all(|word| line.contains(word))
-        })
-        .search_placeholder("Type a project, org or account")
-        .empty_message("No project matches")
-        .current(Some(&id))
-        .trigger(trigger)
-        .menu_width(760.0)
-        .max_height(336.0)
-        .on_choose(|s: &mut App, id, tx| if id == ADD_PLACE { s.add_account(tx) } else { s.choose_project(id) })
-        .build(k, layer)
-}
 
 fn top(s: &App, k: &rune_kit::Kit, window: f32, insets: ChromeInsets, layer: &mut Vec<El>) -> El {
     let update = match &s.install {
@@ -104,26 +50,24 @@ fn top(s: &App, k: &rune_kit::Kit, window: f32, insets: ChromeInsets, layer: &mu
         }),
     };
     let busy = s.refreshing || s.loading;
-    let sync = controls::icon_pill(
-        k,
-        &icons::SYNC,
-        if busy { "Syncing" } else { "Sync" },
-        format!("Read the newest data from Azure DevOps ({} or F5)", combo("R")),
-    )
-    .key("sync-now")
-    .aria_disabled(busy);
+    let sync =
+        controls::icon_pill(k, &icons::SYNC, if busy { "Syncing" } else { "Sync" }, format!("Read the newest data ({} or F5)", combo("R")))
+            .key("sync-now")
+            .aria_disabled(busy);
     let sync = if busy { sync } else { sync.on_press(|s: &mut App| s.sync_now()) };
+    let (lead, trail) = (space::LG + (insets.leading - s.rail_w(window)).max(0.0), space::XL + insets.trailing);
+    let tools = if update.is_some() { TOOLS_W + UPDATE_W } else { TOOLS_W };
     row()
         .key("top")
         .w_full()
         .h(TOP_H)
-        .pl(space::XL + (insets.leading - s.rail_w(window)).max(0.0))
-        .pr(space::XL + insets.trailing)
+        .pl(lead)
+        .pr(trail)
         .gap(space::LG)
         .items_center()
         .window_drag()
-        .child(project_switch(s, k, layer))
-        .child(row().grow(1.0))
+        .child(project_tabs_view::strip(s, k, window - s.rail_w(window) - lead - trail - tools, layer))
+        .child(row().grow(1.0).min_w(GRIP_W))
         .children(update)
         .child(sync)
         .child(notifications_view::bell(s, k, layer))
@@ -149,7 +93,9 @@ fn view_inner(s: &App, cx: &mut Cx<App>, dark: bool) -> El {
     let t = tone(dark);
     let mut layer = Vec::new();
     let window = cx.window_size().0;
+    let instead = project_tabs_view::instead(s, k);
     let body = match s.screen {
+        _ if instead.is_some() => instead.unwrap_or_else(rune::el),
         Screen::Home => home_view::view(s, k, cx.window_size()),
         Screen::Work => work_list_view::view(s, k, window, &mut layer),
         Screen::Item => item_detail_view::view(s, k, window, &mut layer),

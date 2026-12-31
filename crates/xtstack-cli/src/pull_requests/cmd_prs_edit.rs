@@ -6,7 +6,7 @@ use xtstack_core::data::write_edits::{Finish, MergeOptions, NewPr, PrEdit, Spot,
 use xtstack_core::model::MergeStrategy;
 use xtstack_core::work_items::search_items::{branch_item, parse_remote};
 
-use crate::context::{Context, normalise_org};
+use crate::context::{Context, named, normalise_org};
 use crate::output::write_receipts::{write_error, write_ok};
 use crate::pull_requests::cmd_prs::{overview, resolve_pr, resolve_reviewer};
 
@@ -52,7 +52,7 @@ pub(crate) fn create(
         None => {
             let url = git(&["remote", "get-url", "origin"]).map_err(|e| format!("pass --repo: {e}"))?;
             // The URL is not echoed: it can hold a password.
-            let remote = parse_remote(&url).ok_or("origin is not an Azure DevOps repository; pass --repo")?;
+            let remote = parse_remote(&url).ok_or("origin is not a repository of Azure DevOps, GitHub or GitLab; pass --repo")?;
             let org = normalise_org(ctx.options.org.as_deref().unwrap_or(&remote.org))?;
             let project = ctx.options.project.clone().unwrap_or(remote.project);
             (ctx.write_place_for(&org, &project, true)?, remote.repo)
@@ -91,8 +91,12 @@ pub(crate) fn create(
         }));
     }
     ctx.format.line(&format!(
-        "Create pull request {} -> {} in {}/{}/{} as {}",
-        new.source, new.target, new.place.org, new.place.project, new.repo, new.place.account
+        "Create pull request {} -> {} in {}/{} as {}",
+        new.source,
+        new.target,
+        named(&new.place.org, &new.place.project),
+        new.repo,
+        new.place.account
     ));
     ctx.format.line(&format!("  title: {}", new.title));
     if !new.items.is_empty() {

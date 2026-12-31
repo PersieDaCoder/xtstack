@@ -22,6 +22,17 @@ pub struct Settings {
     pub agents: bool,
     /// Where the workflows of the work items run.
     pub runs: RunSettings,
+    pub tabs: TabSettings,
+}
+
+/// The project tabs of the window. Each ID is `org/project`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabSettings {
+    /// The open tabs, in the order of the strip. All projects is always there and is not in the list.
+    pub open: Vec<String>,
+    /// `None` is All projects.
+    pub active: Option<String>,
 }
 
 impl Default for Settings {
@@ -38,6 +49,7 @@ impl Default for Settings {
             dark: None,
             agents: false,
             runs: RunSettings::default(),
+            tabs: TabSettings::default(),
         }
     }
 }

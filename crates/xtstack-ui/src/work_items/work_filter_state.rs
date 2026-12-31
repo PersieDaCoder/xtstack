@@ -220,7 +220,7 @@ impl App {
             return "Looking for people.".into();
         }
         if places.iter().all(|p| self.library.failed.contains_key(&Want::People(at(&p.org, &p.project), words.clone()))) {
-            return "The people search is not allowed for this PAT. Type a full sign-in name, or choose a person that the app has seen."
+            return "The people search is not allowed for this account. Type a full sign-in name, or choose a person that the app has seen."
                 .into();
         }
         "Nobody matches.".into()

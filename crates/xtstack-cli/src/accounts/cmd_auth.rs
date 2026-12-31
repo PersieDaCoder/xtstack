@@ -3,9 +3,10 @@ use std::time::SystemTime;
 
 use clap::Subcommand;
 use serde_json::{Value, json};
-use xtstack_core::accounts::account_book::{Book, Place, token_page};
+use xtstack_core::accounts::account_book::{Book, Holder, Place, token_page};
 use xtstack_core::accounts::account_desk::{Done, Order};
 use xtstack_core::accounts::credentials::Secret;
+use xtstack_core::connectors::provider::Provider;
 use xtstack_core::dates::{local_iso, utc};
 
 use crate::context::{Context, normalise_org, trouble_text};
@@ -13,29 +14,30 @@ use crate::output::output_format::text_columns;
 
 #[derive(Subcommand, Debug)]
 pub enum AuthCmd {
-    /// Add or replace an account with a Personal Access Token
+    /// Add or replace an account with a token. --org names the service: contoso, github:owner/repo,
+    /// gitlab:host/group/repo, jira:host/KEY, or a web address. Jira also needs --account <email>
     Login {
-        /// Additional projects (comma separated or repeated)
+        /// Additional Azure DevOps projects (comma separated or repeated)
         #[arg(long = "projects", value_delimiter = ',')]
         projects: Vec<String>,
-        /// Read the PAT from standard input
+        /// Read the token from standard input
         #[arg(long)]
         pat_stdin: bool,
-        /// PAT expiry date (YYYY-MM-DD)
+        /// Expiry date of the token (YYYY-MM-DD)
         #[arg(long)]
         expires: Option<String>,
     },
     /// List accounts and project routes
     List,
-    /// Show who the stored PAT signs in as
+    /// Show who the stored token signs in as
     Whoami,
-    /// Test the stored PAT and project access again
+    /// Test the stored token and project access again
     Check,
     /// Enable an account
     Enable,
-    /// Disable an account without removing its PAT
+    /// Disable an account without removing its token
     Disable,
-    /// Remove an account and delete its PAT
+    /// Remove an account, and delete its token when no other repository uses it
     Remove,
     /// Import old PATs from ~/.config/xp-kb/ado-credentials.json
     Import,
@@ -48,13 +50,13 @@ pub enum AuthCmd {
         #[arg(long)]
         code: Option<String>,
     },
-    /// Add a project to an existing account, using its stored PAT
+    /// Add a project, or a repository such as --org github:owner/repo, using a stored token
     AddProject {
-        /// Project name
+        /// Project name (Azure DevOps)
         #[arg(long)]
         name: Option<String>,
     },
-    /// Remove a project route and access entries
+    /// Remove a project or a repository, with its route and access entries
     DropProject {
         /// Project name
         #[arg(long)]
@@ -68,20 +70,21 @@ fn stamp() -> String {
     utc(SystemTime::now())
 }
 
-fn read_pat(pat_stdin: bool) -> Result<String, String> {
+fn read_pat(pat_stdin: bool, service: Provider) -> Result<String, String> {
+    let token = service.token_name();
     if pat_stdin || !std::io::stdin().is_terminal() {
         let mut text = String::new();
         std::io::stdin().read_to_string(&mut text).map_err(|e| e.to_string())?;
         let text = text.trim().trim_matches('\r').to_string();
         if text.is_empty() {
-            return Err("the PAT from standard input is empty".into());
+            return Err(format!("the {token} from standard input is empty"));
         }
         return Ok(text);
     }
-    let text = rpassword::prompt_password("Azure DevOps PAT: ").map_err(|e| e.to_string())?;
+    let text = rpassword::prompt_password(format!("{} {token}: ", service.name())).map_err(|e| e.to_string())?;
     let text = text.trim().to_string();
     if text.is_empty() {
-        return Err("the PAT is empty".into());
+        return Err(format!("the {token} is empty"));
     }
     Ok(text)
 }
@@ -157,8 +160,19 @@ fn selected_account(ctx: &Context, org: &str) -> Result<String, String> {
         return Ok(account);
     }
     let (book, _, _) = ctx.book()?;
-    let mut accounts: Vec<String> =
-        book.holders.iter().filter(|h| h.org.eq_ignore_ascii_case(org) && h.enabled).map(|h| h.account.clone()).collect();
+    let accounts = book.holders.iter().filter(|h| h.org.eq_ignore_ascii_case(org) && h.enabled).map(|h| h.account.clone()).collect();
+    only_account(accounts, org)
+}
+
+/// The account whose stored token can read `org`, which may be a repository that is not added yet.
+fn token_account(ctx: &Context, org: &str) -> Result<String, String> {
+    match ctx.options.account.clone().filter(|a| !a.is_empty()) {
+        Some(account) => Ok(account),
+        None => only_account(ctx.book()?.0.accounts_for(org), org),
+    }
+}
+
+fn only_account(mut accounts: Vec<String>, org: &str) -> Result<String, String> {
     accounts.sort_by_key(|a| a.to_lowercase());
     accounts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     match accounts.as_slice() {
@@ -194,12 +208,19 @@ pub fn run(command: AuthCmd, ctx: &Context) -> Result<(), String> {
 
 fn login(projects: Vec<String>, pat_stdin: bool, expires: Option<String>, ctx: &Context) -> Result<(), String> {
     let org = normalise_org(ctx.options.org.as_ref().ok_or("--org is required for login")?)?;
-    let pat = read_pat(pat_stdin)?;
+    let service = Provider::of(&org);
+    if service != Provider::AzureDevOps && !projects.is_empty() {
+        return Err(format!("--projects works with Azure DevOps only. Use `xtstack auth add-project` for each {}.", service.space_name()));
+    }
+    if service == Provider::Jira && ctx.options.account.is_none() {
+        return Err("Jira signs in with an email and a token: pass --account with the email of the Atlassian account".into());
+    }
+    let pat = read_pat(pat_stdin, service)?;
     let token = Secret::new(pat.clone());
     let expect = ctx.options.account.clone();
     let first = match ctx
         .desk
-        .run(Order::Verify { org: org.clone(), projects: vec![], token: Some(token.clone()), expect: expect.clone() })
+        .run(Order::Verify { org: org.clone(), projects: only_project(ctx, &org)?, token: Some(token.clone()), expect: expect.clone() })
         .map_err(trouble_text)?
     {
         Done::Verdict(verdict) => verdict,
@@ -246,7 +267,7 @@ fn login(projects: Vec<String>, pat_stdin: bool, expires: Option<String>, ctx: &
         return Err(format!("--expires {day} is not a date (YYYY-MM-DD)"));
     }
     let (book, _, _) = ctx.book()?;
-    let expires = expires.or_else(|| book.holder(&verdict.org, &verdict.account).and_then(|h| h.expires.clone()));
+    let expires = expires.or_else(|| book.token_expiry(&verdict.org, &verdict.account));
     let holder = book.holder_after(&verdict, expires.clone(), &stamp());
     let mut with_holder = book.clone();
     with_holder.put(holder.clone(), Vec::new());
@@ -257,7 +278,15 @@ fn login(projects: Vec<String>, pat_stdin: bool, expires: Option<String>, ctx: &
     if ctx.format.json {
         ctx.format.value(&json!({"org": org, "account": verdict.account, "display_name": verdict.display_name, "expires": expires, "projects": projects, "notes": notes, "pat_page": token_page(&org)}));
     } else {
-        ctx.format.line(&format!("Saved PAT for {} on {} ({} projects).", verdict.account, org, projects.len()));
+        if service == Provider::AzureDevOps {
+            ctx.format.line(&format!("Saved PAT for {} on {} ({} projects).", verdict.account, org, projects.len()));
+        } else {
+            ctx.format.line(&format!("Saved the token for {} on {org}.", verdict.account));
+        }
+        let others = other_places(&book, &org, &verdict.account);
+        if !others.is_empty() {
+            ctx.format.line(&format!("The new token is also for {others}."));
+        }
         for note in notes {
             ctx.format.line(&note);
         }
@@ -265,10 +294,31 @@ fn login(projects: Vec<String>, pat_stdin: bool, expires: Option<String>, ctx: &
     Ok(())
 }
 
+/// Elsewhere than in Azure DevOps the address names the one project, so the first test covers it.
+fn only_project(ctx: &Context, org: &str) -> Result<Vec<String>, String> {
+    if Provider::of(org) == Provider::AzureDevOps { Ok(Vec::new()) } else { ctx.project(org).map(|project| vec![project]) }
+}
+
+/// The other repositories that use the token of this account.
+fn other_places(book: &Book, org: &str, account: &str) -> String {
+    book.sharers(org, account).iter().map(|h| h.org.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// What happens with the token when this account goes.
+fn token_fate(book: &Book, org: &str, account: &str) -> String {
+    let others = other_places(book, org, account);
+    if others.is_empty() {
+        format!("and delete its stored {}", Provider::of(org).token_name())
+    } else {
+        format!("but keep its token, because {others} also uses it")
+    }
+}
+
 fn whoami(ctx: &Context) -> Result<(), String> {
     let org = ctx.org()?;
     let account = Some(selected_account(ctx, &org)?);
-    match ctx.desk.run(Order::Verify { org: org.clone(), projects: vec![], token: None, expect: account }).map_err(trouble_text)? {
+    let projects = only_project(ctx, &org)?;
+    match ctx.desk.run(Order::Verify { org, projects, token: None, expect: account }).map_err(trouble_text)? {
         Done::Verdict(v) => {
             if ctx.format.json {
                 ctx.format.value(&json!({"org": v.org, "account": v.account, "display_name": v.display_name, "id": v.id, "projects": v.projects, "listing": v.listing.reach.name()}));
@@ -338,7 +388,8 @@ fn enable(on: bool, ctx: &Context) -> Result<(), String> {
 fn remove(ctx: &Context) -> Result<(), String> {
     let org = ctx.org()?;
     let account = selected_account(ctx, &org)?;
-    if !ctx.confirm(&format!("Remove {account} on {org} and delete its stored PAT."))? {
+    let (book, _, _) = ctx.book()?;
+    if !ctx.confirm(&format!("Remove {account} on {org} {}.", token_fate(&book, &org, &account)))? {
         return Ok(());
     }
     let saved = ctx.desk.run(Order::Remove { org, account }).map_err(trouble_text)?;
@@ -384,10 +435,17 @@ fn route(work: Option<String>, code: Option<String>, ctx: &Context) -> Result<()
     Ok(())
 }
 
+fn named_project(name: Option<String>, org: &str, ctx: &Context) -> Result<String, String> {
+    if Provider::of(org) != Provider::AzureDevOps {
+        return ctx.project(org);
+    }
+    name.or_else(|| ctx.options.project.clone()).ok_or_else(|| "--project is required".into())
+}
+
 fn add_project(name: Option<String>, ctx: &Context) -> Result<(), String> {
     let org = ctx.org()?;
-    let account = selected_account(ctx, &org)?;
-    let project = name.or_else(|| ctx.options.project.clone()).ok_or("--project is required")?;
+    let account = token_account(ctx, &org)?;
+    let project = named_project(name, &org, ctx)?;
     let verify = match ctx
         .desk
         .run(Order::Verify { org: org.clone(), projects: vec![project.clone()], token: None, expect: Some(account.clone()) })
@@ -397,7 +455,7 @@ fn add_project(name: Option<String>, ctx: &Context) -> Result<(), String> {
         _ => return Err("unexpected verify reply".into()),
     };
     let (book, _, _) = ctx.book()?;
-    let old_expires = book.holder(&org, &account).and_then(|h| h.expires.clone());
+    let old_expires = book.token_expiry(&org, &account);
     let holder = book.holder_after(&verify, old_expires, &stamp());
     let mut with_holder = book.clone();
     with_holder.put(holder.clone(), Vec::new());
@@ -410,8 +468,20 @@ fn add_project(name: Option<String>, ctx: &Context) -> Result<(), String> {
 
 fn drop_project(name: Option<String>, ctx: &Context) -> Result<(), String> {
     let org = ctx.org()?;
-    let project = name.or_else(|| ctx.options.project.clone()).ok_or("--project is required")?;
-    if !ctx.confirm(&format!("Remove project {org}/{project} from routes and account access."))? {
+    let project = named_project(name, &org, ctx)?;
+    let what = if Provider::of(&org) == Provider::AzureDevOps {
+        format!("Remove project {org}/{project} from routes and account access.")
+    } else {
+        let (book, _, _) = ctx.book()?;
+        let here: Vec<&Holder> = book.holders.iter().filter(|h| h.org.eq_ignore_ascii_case(&org)).collect();
+        let fates: Vec<String> =
+            here.iter().map(|h| format!("Remove {} on {org} {}.", h.account, token_fate(&book, &org, &h.account))).collect();
+        fates.join(" ")
+    };
+    if what.is_empty() {
+        return Err(format!("{org} is not configured"));
+    }
+    if !ctx.confirm(&what)? {
         return Ok(());
     }
     let saved = ctx.desk.run(Order::DropProject { org, project }).map_err(trouble_text)?;

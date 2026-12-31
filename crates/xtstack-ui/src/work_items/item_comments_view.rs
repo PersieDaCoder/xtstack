@@ -1,5 +1,6 @@
 use rune::{El, TextEdit, Tx, col, row};
 use rune_kit::Kit;
+use xtstack_core::connectors::provider::Provider;
 use xtstack_core::model::{HistoryEntry, ItemDetail};
 
 use crate::app::{App, short_time};
@@ -67,6 +68,10 @@ pub(crate) fn small(k: &Kit, name: &str, key: String, spoken: String, act: impl 
         .child(words(name.to_owned(), body_medium_style(), t.second))
 }
 
+pub(crate) fn comment_hint(org: &str) -> &'static str {
+    if Provider::of(org).abilities().files { "Write a comment. Paste a screenshot here." } else { "Write a comment." }
+}
+
 pub(crate) fn comments(s: &App, k: &Kit, detail: &ItemDetail, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let form = s.selected_index().and_then(|i| s.form_of(i));
@@ -77,17 +82,8 @@ pub(crate) fn comments(s: &App, k: &Kit, detail: &ItemDetail, layer: &mut Vec<El
     let talk = s.talk();
     if s.can_write() {
         let edit = talk.map_or(&blank, |t| &t.text);
-        let pad = prose_editor::pad(
-            s,
-            k,
-            Pad::Comment,
-            Pad::Comment.tag(),
-            "New comment",
-            "Write a comment. Paste a screenshot here.",
-            edit,
-            (2, 14),
-            layer,
-        );
+        let pad =
+            prose_editor::pad(s, k, Pad::Comment, Pad::Comment.tag(), "New comment", comment_hint(&detail.item.org), edit, (2, 14), layer);
         let add = pill(k, "Add comment", Look::Quiet)
             .disabled(!s.may_comment())
             .on_press(|s: &mut App| s.plan_comment())

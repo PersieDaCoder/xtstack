@@ -1,5 +1,7 @@
+use crate::widgets::data_table::is_plan;
 use rune::{El, PayloadHoverPhase, ScrollSpec, Tx, col, el, icon, row};
 use rune_kit::{Kit, Menu, MenuItem, glyphs};
+use xtstack_core::connectors::provider::item_name;
 
 use crate::app::{App, Screen, missing_plan};
 use crate::shell::split_panes_state::Pane;
@@ -195,17 +197,18 @@ fn totals(s: &App, k: &Kit) -> El {
     let on = s.board.missing;
     let (shown, one, many) = if s.board.taskboard { (s.board.cards.len(), "Card", "Cards") } else { (total.items, "Item", "Items") };
     let remaining = (total.remaining * 100.0).round() / 100.0;
-    bar = bar
-        .child(row().grow(1.0))
-        .child(
-            row()
-                .key("sprint-count")
-                .gap(space::SM)
-                .items_baseline()
-                .child(words(shown.to_string(), figure_small_style(), t.ink))
-                .child(label(count(shown, one, many), t.second)),
-        )
-        .child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
+    bar = bar.child(row().grow(1.0)).child(
+        row()
+            .key("sprint-count")
+            .gap(space::SM)
+            .items_baseline()
+            .child(words(shown.to_string(), figure_small_style(), t.ink))
+            .child(label(count(shown, one, many), t.second)),
+    );
+    if !s.has_plan() {
+        return bar;
+    }
+    bar.child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
         .child(
             row()
                 .key("sprint-hours")
@@ -234,8 +237,7 @@ fn totals(s: &App, k: &Kit) -> El {
                 .child(controls::check_box(k, on, true))
                 .child(dot(if total.missing > 0 { t.danger } else { t.active_dot }))
                 .child(words(format!("{} with a missing plan", total.missing), body_small_style(), if on { t.ink } else { t.second })),
-        );
-    bar
+        )
 }
 
 fn columns(s: &App, room: f32) -> (Vec<Col>, usize) {
@@ -243,7 +245,9 @@ fn columns(s: &App, room: f32) -> (Vec<Col>, usize) {
     let wanted: Vec<Col> = data_table::SPRINT_COLUMNS
         .iter()
         .filter(|(id, _, _)| data_table::is_identity(Screen::Sprint, id) || !hidden.contains(*id))
+        .filter(|(id, _, _)| s.has_plan() || !is_plan(id))
         .filter_map(|(id, _, _)| Col::field(id))
+        .map(|c| if c.id == "System.Id" { c.at_least(s.id_width()) } else { c })
         .collect();
     fit(wanted, room)
 }
@@ -332,7 +336,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
             s.focus_screen(tx);
         });
     let mut name: Vec<String> = s.card_parent(index).map(|p| s.items[p].title.clone()).into_iter().collect();
-    name.extend([item.title.clone(), item.id.to_string(), person.clone(), hours.clone()]);
+    name.extend([item.title.clone(), item_name(&item.org, item.id), person.clone(), hours.clone()]);
     if edited {
         name.push(format!("Unsent, was {}", item.state));
     }
@@ -348,7 +352,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
             .min_h(22.0)
             .gap(space::MD)
             .items_center()
-            .child(words(item.id.to_string(), data_style(), t.second))
+            .child(words(item_name(&item.org, item.id), data_style(), t.second))
             .child(row().w(0.0).grow(1.0).min_w(0.0).child(person_avatar_fit(s, k, &person, body_small_style(), t.second, 22.0)))
             .child(words(hours.clone(), data_style(), if hours == "No hours" { t.danger } else { t.second })),
     );
@@ -530,10 +534,10 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     }
     let page = page.child(head(s, k, layer)).child(rule(k)).child(totals(s, k));
     if s.board.loading && s.board.rows.is_empty() {
-        return page.child(rule(k)).child(empty(k, "Reading the sprint", "The items show when Azure DevOps answers."));
+        return page.child(rule(k)).child(empty(k, "Reading the sprint", format!("The items show when {} answers.", s.service())));
     }
     if s.board.current().is_none() {
-        return page.child(rule(k)).child(empty(k, "No sprints", "This team has no sprints in Azure DevOps."));
+        return page.child(rule(k)).child(empty(k, "No sprints", format!("This team has no sprints in {}.", s.service())));
     }
     if s.board.rows.is_empty() {
         return page.child(rule(k)).child(nothing(s, k)).child(foot(s, k));

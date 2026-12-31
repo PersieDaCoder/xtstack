@@ -2,14 +2,16 @@ use rune::TextEdit;
 use rune_kit::diff::{LineRange, LineRef, Side};
 use xtstack_core::accounts::account_book::{Finding, Reach};
 use xtstack_core::accounts::account_desk::Trouble;
+use xtstack_core::connectors::provider::{guess, parse_any};
 use xtstack_core::model::{Area, Fault, Hours, PrStatus, Vote};
-use xtstack_core::runs::run_model::{Job, RunState, Wait};
+use xtstack_core::runs::run_model::{Job, Multiplexer, RunAgent, RunState, Wait};
 use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
 use xtstack_core::tasks::task_prompts::TaskKind;
 
 use crate::accounts::accounts_state::{Flow, Goal, Step};
 use crate::app::{App, Mode, Screen};
 use crate::demo;
+use crate::demo::demo_services::{self, HARBOUR, SIGNAL, WEB, id_of};
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::pull_requests::pr_page_state::PrPage;
 use crate::pull_requests::pr_review_state::{DraftComment, Target};
@@ -34,6 +36,7 @@ pub(crate) fn settings(s: &mut App, table: crate::settings::settings_state::Tabl
         table,
         ask_agents: false,
         run_folder: TextEdit::new(""),
+        project_folders: s.project_folder_edits(),
     });
     s.check_runs();
 }
@@ -203,6 +206,45 @@ pub(crate) fn typed_address(s: &mut App, text: &str) {
     }
 }
 
+/// The flow for a repository or a project of another service.
+pub(crate) fn flow_on(s: &mut App, address: &str, step: Step) {
+    flow(s, step);
+    typed_address(s, address);
+    if let (Some(flow), Ok(spot)) = (&mut s.keyring.flow, parse_any(address)) {
+        flow.provider = guess(address).unwrap_or_default();
+        flow.org = spot.org;
+        flow.picked = vec![spot.project];
+    }
+}
+
+pub(crate) fn tested_on(s: &mut App) {
+    let book = s.keyring.book.clone();
+    let Some(flow) = &mut s.keyring.flow else { return };
+    let verdict = demo::verdict(&flow.org, &flow.picked, demo::NEW_ACCOUNT);
+    let mut after = book.clone();
+    after.put(book.holder_after(&verdict, None, ""), Vec::new());
+    flow.places = vec![after.suggest(&flow.org, &flow.picked[0])];
+    flow.verdict = Some(verdict);
+}
+
+/// Accounts of all services: two repositories share one GitHub token.
+pub(crate) fn all_services(s: &mut App) {
+    accounts(s);
+    let (now, today) = (s.stamp(), demo::today());
+    for (org, days) in [
+        ("github:north-demo/harbour-web", 20),
+        ("github:north-demo/harbour-api", 20),
+        ("gitlab:gitlab.example.com/river-demo/tools/lantern", 90),
+        ("jira:summit-demo.atlassian.net/COMP", 200),
+    ] {
+        let verdict = demo::verdict(org, &[], demo::NEW_ACCOUNT);
+        let holder = s.keyring.book.holder_after(&verdict, Some(today.plus(days).to_string()), &now);
+        s.keyring.book.put(holder, Vec::new());
+        let place = s.keyring.book.suggest(org, &verdict.projects[0]);
+        s.keyring.book.route(xtstack_core::accounts::account_book::Place { confirmed: true, ..place });
+    }
+}
+
 pub(crate) fn tested(s: &mut App) {
     let picked = vec!["Harbour".to_owned(), "Meadow".to_owned()];
     let mut verdict = crate::demo::verdict("north-demo", &picked, crate::demo::NEW_ACCOUNT);
@@ -350,6 +392,27 @@ pub(crate) fn drafted(s: &mut App) {
     s.annotate();
 }
 
+/// Runs of the agents that report nothing: one is open, one is done and one failed.
+pub(crate) fn runs_of_other_agents(s: &mut App) {
+    tracked_runs(s);
+    s.runs.list.truncate(3);
+    let states = [(RunAgent::Codex, RunState::Running), (RunAgent::Dsh, RunState::Finished), (RunAgent::Dsh, RunState::Broken)];
+    for (run, (agent, state)) in s.runs.list.iter_mut().zip(states) {
+        (run.agent, run.state, run.step) = (agent, state, None);
+    }
+}
+
+/// Runs of three holders side by side. One of the holders does not answer.
+pub(crate) fn runs_of_other_holders(s: &mut App) {
+    tracked_runs(s);
+    s.runs.list.truncate(3);
+    let states = [(Multiplexer::Rex, RunState::Working), (Multiplexer::Hc, RunState::YourTurn), (Multiplexer::Terminal, RunState::Running)];
+    for (run, (holder, state)) in s.runs.list.iter_mut().zip(states) {
+        (run.holder, run.state) = (holder, state);
+    }
+    s.runs.trouble = vec![(Multiplexer::Hc, "cannot start core".into())];
+}
+
 /// One run in each state that asks for something different.
 pub(crate) fn tracked_runs(s: &mut App) {
     let steps: [(RunState, Option<&str>); 4] = [
@@ -367,9 +430,23 @@ pub(crate) fn tracked_runs(s: &mut App) {
         .map(|(item, (state, step))| {
             let subject = item_subject(item);
             let kind = TaskKind::fit(std::slice::from_ref(&subject));
-            let mut run = demo_run(Job::new(kind, vec![subject], ""), now - 25 * 60_000);
+            let mut run = demo_run(Job::new(kind, vec![subject], ""), Multiplexer::Rex, now - 25 * 60_000);
             (run.state, run.step, run.seen) = (state, step.map(str::to_owned), state != RunState::Starting);
             run
         })
         .collect();
+}
+
+/// Tabs on all four services, and with `many` more than the strip can show.
+pub(crate) fn tabs(s: &mut App, many: bool) {
+    demo_services::add(s, many);
+    for id in ["north-demo/Orchard", "river-demo/Lantern"] {
+        s.choose_project(id);
+    }
+    for spot in [HARBOUR, SIGNAL, WEB] {
+        s.choose_project(&id_of(spot));
+    }
+    if many {
+        demo_services::more().for_each(|id| s.choose_project(&id));
+    }
 }

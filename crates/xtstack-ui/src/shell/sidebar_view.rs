@@ -2,6 +2,7 @@
 
 use rune::{El, ScrollSpec, Tx, col, el, icon, row};
 use rune_kit::Kit;
+use xtstack_core::connectors::provider::{Provider, org_name, place_name};
 use xtstack_core::runs::run_model::RunState;
 
 use crate::app::{App, Screen};
@@ -140,6 +141,8 @@ fn screens(s: &App, k: &Kit, open: bool) -> Vec<El> {
     ];
     entries
         .into_iter()
+        // A screen that the service of this tab lacks has no row.
+        .filter(|entry| s.gap_on(entry.5).is_none())
         .map(|(key, glyph, name, full, press, screen, fact)| {
             let on = here == screen;
             let mark = icon(glyph, 18.0).color(if on { t.ink } else { t.second });
@@ -172,7 +175,7 @@ fn projects(s: &App, k: &Kit) -> Vec<El> {
     let all = Line {
         key: "side-project-all".into(),
         open: true,
-        on: s.project.is_none(),
+        on: s.scope().is_none(),
         mark: icon(&icons::GRID, 18.0).color(t.second),
         name: "All projects".into(),
         label: "Show all projects".into(),
@@ -192,10 +195,10 @@ fn projects(s: &App, k: &Kit) -> Vec<El> {
             key: format!("side-project-{i}"),
             open: true,
             on: s.project == Some(i),
-            mark: icon(&icons::EPIC, 16.0).color(t.second),
+            mark: icon(icons::service_mark(Provider::of(&project.org)), 15.0).color(t.second),
             name: project.project.clone(),
-            label: format!("Show only {} / {}", project.org, project.project),
-            help: format!("{} / {}", project.org, project.project),
+            label: format!("Open the tab of {}", place_name(&project.org, &project.project)),
+            help: place_name(&project.org, &project.project),
             fact: (reviews > 0).then(|| format!("{reviews} to review")),
             mono: false,
             badge: false,
@@ -238,9 +241,11 @@ fn short_state(state: RunState) -> &'static str {
     match state {
         RunState::Starting => "starting",
         RunState::Working => "working",
+        RunState::Running => "running",
         RunState::NeedsYou(_) => "needs you",
         RunState::YourTurn => "your turn",
-        RunState::Failed => "error",
+        RunState::Failed | RunState::Broken => "error",
+        RunState::Finished => "finished",
         RunState::Ended | RunState::Closed => "ended",
     }
 }
@@ -299,14 +304,15 @@ fn pinned(s: &App, k: &Kit) -> Vec<El> {
 
 fn header(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
-    let name = s.accounts.first().map_or("Add a PAT", |a| a.display_name.as_str()).to_owned();
+    let name = s.accounts.first().map_or("Add an account", |a| a.display_name.as_str()).to_owned();
     let mut orgs: Vec<&str> = s.projects.iter().map(|p| p.org.as_str()).collect();
     orgs.sort_unstable();
     orgs.dedup();
     let place = match orgs.as_slice() {
-        [] => "No organization".to_owned(),
-        [one] => (*one).to_owned(),
-        many => format!("{} organizations", many.len()),
+        [] => "No projects".to_owned(),
+        [one] => org_name(one).to_owned(),
+        many if many.iter().all(|org| Provider::of(org) == Provider::AzureDevOps) => format!("{} organizations", many.len()),
+        _ => format!("{} projects", s.projects.len()),
     };
     row()
         .key("sidebar-user")
@@ -319,7 +325,7 @@ fn header(s: &App, k: &Kit) -> El {
         .hover_fill(t.ink.alpha(0.04))
         .role("button")
         .label(format!("{name}, {place}. Open the accounts"))
-        .help("Accounts, PATs and projects")
+        .help("Accounts, tokens and projects")
         .focusable(true)
         .focus_ring(2.0, -2.0, t.marker)
         .on_press(|s: &mut App, tx: &mut Tx| s.open_accounts(tx))
@@ -366,7 +372,7 @@ fn tools(s: &App, k: &Kit, open: bool, room: bool) -> El {
         .items_center()
         .justify_between()
         .child(settings)
-        .child(tool(k, "sidebar-accounts", &icons::PEOPLE, "Accounts, PATs and projects", |s, tx| s.open_accounts(tx)))
+        .child(tool(k, "sidebar-accounts", &icons::PEOPLE, "Accounts, tokens and projects", |s, tx| s.open_accounts(tx)))
         .child(tool(k, "sidebar-keys", &icons::KEYS, "Show the keys (?)", |s, _| s.show_keys = true))
         .child(flip(&icons::COLLAPSE, "Collapse the sidebar"))
 }

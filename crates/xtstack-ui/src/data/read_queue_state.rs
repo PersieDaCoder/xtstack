@@ -488,7 +488,7 @@ impl App {
         if self.library.is_reading(&want) {
             "Looking for people.".into()
         } else if self.library.failed.contains_key(&want) {
-            "The people search is not allowed for this PAT. Type a full sign-in name, or choose a person that the app has seen.".into()
+            "The people search is not allowed for this account. Type a full sign-in name, or choose a person that the app has seen.".into()
         } else {
             "Nobody matches.".into()
         }

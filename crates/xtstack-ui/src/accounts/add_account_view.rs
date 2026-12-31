@@ -1,21 +1,27 @@
 use rune::{El, Tx, col, row, secret_input};
 use rune_kit::{Kit, Menu, MenuItem, TextInput};
-use xtstack_core::accounts::account_book::{Finding, Place, SCOPES};
+use xtstack_core::accounts::account_book::{Finding, Place};
+use xtstack_core::connectors::provider::{Provider, org_name, place_name, token_page, token_scopes};
 
 use crate::accounts::accounts_state::{Flow, Goal, Step, WARN_DAYS, Wait};
 use crate::accounts::accounts_view::{
-    CELL_W, CONFIRM_W, PLACE_GAP, PROJECT_SHARE, REMOVE_W, busy, cell, check_row, heads, ledger, quiet_danger, reach, trouble,
+    CELL_W, CONFIRM_W, PLACE_GAP, PROJECT_SHARE, REMOVE_W, busy, cell, check_row, heads, ledger, mixed, quiet_danger, reach, trouble,
 };
+use crate::accounts::service_words::{self, and_list, results, site, space as space_name, token_steps};
 use crate::app::{App, Mode};
 use crate::widgets::controls::{
-    Look, avatar_at, boxed, card, chevron, dot, fact, field, label, machine, never_enter, note, pill, rule, section_title, send_key, vault,
-    words,
+    Look, avatar_at, boxed, card, chevron, dot, fact, field, label, machine, never_enter, note, pill, rule, section_title, segmented,
+    send_key, vault, words,
 };
 use crate::widgets::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, corner, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_style, data_style, item_title_style};
 
 fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
+    let provider = Provider::of(&place.org);
+    if code && !provider.abilities().code {
+        return words(format!("{} has no code", provider.name()), body_style(), t.second).truncate();
+    }
     let kind = if code { "Code account" } else { "Work account" };
     let key = format!("route-{}-{}/{}", if code { "code" } else { "work" }, place.org, place.project);
     let now = if code { &place.code } else { &place.work };
@@ -68,8 +74,9 @@ fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>
 
 fn places(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
+    let same = if mixed(s) { "organization or repository" } else { "organization" };
     let mut out = card(k).key("places").px(space::LG).py(space::SM).gap(0.0)
-        .child(note(k, "My work, Sprint and Query use the work account. Pull requests use the code account. If that account cannot read, another account of the same organization reads, and the page says so."))
+        .child(note(k, format!("My work, Sprint and Query use the work account. Pull requests use the code account. If that account cannot read, another account of the same {same} reads, and the page says so.")))
         .child(row().h(2.0));
     if s.keyring.book.places.iter().any(|p| !p.confirmed) {
         out = out
@@ -107,7 +114,7 @@ fn places(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                     .w(0.0)
                     .grow(PROJECT_SHARE)
                     .min_w(0.0)
-                    .child(words(format!("{} / {}", place.org, place.project), body_style(), t.ink).truncate()),
+                    .child(words(place_name(&place.org, &place.project), body_style(), t.ink).truncate()),
             )
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(route_picker(s, k, place, false, layer)))
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(route_picker(s, k, place, true, layer)));
@@ -169,8 +176,11 @@ pub(crate) fn list(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         body = body.child(section_title("Projects", t.ink).role("heading")).child(places(s, k, layer));
     }
     if !holders.is_empty() {
-        body = body.child(section_title("Accounts and PATs", t.ink).role("heading")).child(ledger(s, k, holders));
-        body = body.child(note(k, format!("Write scopes are not tested, because a test needs a write. PATs are in the {} only.", vault())));
+        let tokens = if mixed(s) { "Tokens" } else { "PATs" };
+        let title = if mixed(s) { "Accounts and tokens" } else { "Accounts and PATs" };
+        body = body.child(section_title(title, t.ink).role("heading")).child(ledger(s, k, holders));
+        body = body
+            .child(note(k, format!("Write scopes are not tested, because a test needs a write. {tokens} are in the {} only.", vault())));
     }
     col().key("accounts-list").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(body)
 }
@@ -195,7 +205,7 @@ fn step_list(k: &Kit, flow: &Flow) -> El {
             .gap(space::DENSE)
             .items_center()
             .child(words(format!("{}", i + 1), data_style(), if i == now { t.ink } else { t.second }))
-            .child(words(step.name(), body_style(), ink));
+            .child(words(step.name(flow.provider), body_style(), ink));
         if i == now {
             line = line.fill(t.chosen).radius(corner::ROW);
         }
@@ -211,14 +221,17 @@ pub(crate) fn flow_view(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> E
     let t = tone(k.dark);
     let content = match flow.step {
         Step::Address => address(s, k, flow, layer),
-        Step::Scopes => scopes(k, flow),
+        Step::Scopes => scopes(s, k, flow),
         Step::Token => token(s, k, flow),
         Step::Access => access(s, k, flow),
         Step::Projects => projects(s, k, flow),
         Step::Summary => summary(s, k, flow, layer),
     };
     let title = match (flow.goal, &flow.account) {
-        (Goal::Replace, Some(account)) => format!("Replace the PAT of {account} on {}", flow.org),
+        (Goal::Replace, Some(account)) if flow.provider == Provider::AzureDevOps => {
+            format!("Replace the PAT of {account} on {}", flow.org)
+        }
+        (Goal::Replace, Some(account)) => format!("Replace the token of {account} on {}", site(&flow.org)),
         (Goal::Project, Some(account)) => format!("Add a project for {account} on {}", flow.org),
         _ => "Add an account or a project".to_owned(),
     };
@@ -286,39 +299,53 @@ pub(crate) fn flow_view(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> E
 
 fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
+    let (provider, says) = (flow.provider, service_words::address(flow.provider));
+    let services = segmented(
+        k,
+        "flow-service",
+        &[
+            (Provider::AzureDevOps.name(), "flow-service-azure-devops"),
+            (Provider::GitHub.name(), "flow-service-github"),
+            (Provider::GitLab.name(), "flow-service-gitlab"),
+            (Provider::Jira.name(), "flow-service-jira"),
+        ],
+        Provider::ALL.iter().position(|p| *p == provider).unwrap_or(0),
+        Some(440.0),
+        |s: &mut App, i, tx: &mut Tx| s.choose_service(Provider::ALL[i], tx),
+    );
     let input = TextInput::new(&flow.address)
         .plain()
         .width(None)
-        .label("Organization or URL")
-        .placeholder("contoso, or https://dev.azure.com/contoso/Project")
+        .label(says.label)
+        .placeholder(says.example)
         .on_edit_opt(|s: &mut App| s.keyring.flow.as_mut().map(|f| &mut f.address))
-        .on_change(|s: &mut App, _| s.choose_flow_account(None))
+        .on_change(|s: &mut App, _| s.flow_address_typed())
         .on_submit(|s: &mut App, tx: &mut Tx| s.flow_next(tx))
         .build(k)
         .key("flow-address");
     let mut out = col()
         .w_full()
         .gap(space::LG)
-        .child(label("Organization or URL", t.second))
+        .child(label("Service", t.second))
+        .child(services)
+        .child(label(says.label, t.second))
         .child(field(k, flow.address.focused, input))
-        .child(note(k, "Paste any Azure DevOps address. The app takes the organization and the project from it."));
+        .child(note(k, says.note));
     match flow.parsed() {
         _ if flow.address.text.trim().is_empty() => {}
         Err(error) => out = out.child(words(error, body_style(), t.danger).key("flow-address-error").wrap()),
-        Ok(address) => {
-            let project = address.project.as_ref().map(|p| format!(", project {p}")).unwrap_or_default();
-            out = out.child(words(format!("Organization {}{project}", address.org), body_long_style(), t.ink).key("flow-parsed").wrap());
-            let known: Vec<String> = s
-                .keyring
-                .book
-                .holders
-                .iter()
-                .filter(|h| h.enabled && h.org.eq_ignore_ascii_case(&address.org))
-                .map(|h| h.account.clone())
-                .collect();
+        Ok(spot) => {
+            let read = match provider {
+                Provider::AzureDevOps if spot.project.is_empty() => format!("Organization {}", spot.org),
+                Provider::AzureDevOps => format!("Organization {}, project {}", spot.org, spot.project),
+                _ => format!("{} {} on {}", space_name(provider), org_name(&spot.org), site(&spot.org)),
+            };
+            out = out.child(words(read, body_long_style(), t.ink).key("flow-parsed").wrap());
+            let known = s.keyring.book.accounts_for(&spot.org);
             if !known.is_empty() {
+                let token = provider.token_name();
                 let fresh = "A new account".to_owned();
-                let caption = flow.account.as_ref().map_or(fresh.clone(), |a| format!("{a}, with its saved PAT"));
+                let caption = flow.account.as_ref().map_or(fresh.clone(), |a| format!("{a}, with its saved {token}"));
                 let open = s.keyring.menu.as_deref() == Some("flow-account");
                 let trigger = boxed(
                     k,
@@ -343,7 +370,7 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                 let mut menu = Menu::new("flow-account-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.keyring.menu = None);
                 if open {
                     for (i, option) in [None].into_iter().chain(known.into_iter().map(Some)).enumerate() {
-                        let name = option.as_ref().map_or(fresh.clone(), |a| format!("{a}, with its saved PAT"));
+                        let name = option.as_ref().map_or(fresh.clone(), |a| format!("{a}, with its saved {token}"));
                         menu = menu.item(
                             MenuItem::new(name)
                                 .key(format!("flow-account-{i}"))
@@ -353,10 +380,13 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                     }
                 }
                 out = out.child(label("Account", t.second)).child(row().w_full().child(menu.build(k, layer)));
+                if provider != Provider::AzureDevOps && flow.account.is_some() {
+                    out = out.child(note(k, "You do not need a new token. The app tests if the saved one can read this address."));
+                }
             }
         }
     }
-    if s.keyring.can_import {
+    if s.keyring.can_import && provider == Provider::AzureDevOps {
         out = out.child(rule(k)).child(words(format!("Or import the PATs that {} already has", machine()), body_long_style(), t.ink)).child(note(
             k,
             "The app reads ~/.config/xp-kb/ado-credentials.json once, tests each PAT with read-only calls and saves it in the credential store of the system. It does not change the file.",
@@ -374,8 +404,9 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
     out
 }
 
-fn scopes(k: &Kit, flow: &Flow) -> El {
+fn scopes(s: &App, k: &Kit, flow: &Flow) -> El {
     let t = tone(k.dark);
+    let select_w = if flow.provider == Provider::AzureDevOps { 96.0 } else { 120.0 };
     let mut table = col().w_full().child(
         row()
             .w_full()
@@ -383,10 +414,10 @@ fn scopes(k: &Kit, flow: &Flow) -> El {
             .gap(space::LG)
             .items_center()
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(label("Scope", t.second)))
-            .child(col().w(96.0).min_w(0.0).child(label("Select", t.second)))
+            .child(col().w(select_w).min_w(0.0).child(label("Select", t.second)))
             .child(col().w(0.0).grow(1.4).min_w(0.0).child(label("Used for", t.second))),
     );
-    for (scope, access, reason) in SCOPES {
+    for &(scope, access, reason) in token_scopes(flow.provider) {
         table = table.child(rule(k)).child(
             row()
                 .w_full()
@@ -394,24 +425,23 @@ fn scopes(k: &Kit, flow: &Flow) -> El {
                 .gap(space::LG)
                 .items_center()
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(scope, body_style(), t.ink).truncate()))
-                .child(col().w(96.0).min_w(0.0).child(words(access, body_style(), t.ink).truncate()))
+                .child(col().w(select_w).min_w(0.0).child(words(access, body_style(), t.ink).truncate()))
                 .child(col().w(0.0).grow(1.4).min_w(0.0).child(words(reason, body_style(), t.second).wrap())),
         );
     }
-    let who = flow.account.as_ref().map(|a| format!("Sign in to Azure DevOps as {a}. ")).unwrap_or_default();
+    let who = flow.account.as_ref().map(|a| format!("Sign in to {} as {a}. ", flow.provider.name())).unwrap_or_default();
+    let (make, hint) = token_steps(&flow.org);
+    let others = flow.account.as_ref().map(|a| sharers(s, &flow.org, a)).unwrap_or_default();
     col()
         .w_full()
         .gap(space::LG)
-        .child(
-            words(
-                format!("{who}Create a PAT for the organization {} only. Do not select \"All accessible organizations\".", flow.org),
-                body_long_style(),
-                t.ink,
-            )
-            .wrap(),
-        )
+        .child(words(format!("{who}{make}"), body_long_style(), t.ink).wrap())
         .child(table)
-        .child(note(k, "A PAT for work items only does not need Code and Build. A PAT for reviews only can have Work Items (read)."))
+        .children((!others.is_empty()).then(|| {
+            let line = format!("The new token replaces the token of {} too, so it must be able to read them all.", and_list(&others));
+            words(line, body_long_style(), t.ink).key("flow-sharers").wrap()
+        }))
+        .child(note(k, hint))
         .child(
             row().gap(space::LG).items_center().child(
                 pill(k, "Open token page", Look::Quiet)
@@ -420,19 +450,27 @@ fn scopes(k: &Kit, flow: &Flow) -> El {
                     .key("flow-open-page"),
             ),
         )
-        .child(words(xtstack_core::accounts::account_book::token_page(&flow.org), body_style(), t.second).key("flow-page").wrap())
+        .child(words(token_page(&flow.org), body_style(), t.second).key("flow-page").wrap())
+}
+
+/// The other places that use the token of this account.
+fn sharers(s: &App, org: &str, account: &str) -> Vec<String> {
+    s.keyring.book.sharers(org, account).iter().map(|h| place_name(&h.org, "")).collect()
 }
 
 fn token(s: &App, k: &Kit, flow: &Flow) -> El {
     let t = tone(k.dark);
+    let token = flow.provider.token_name();
+    let title = if flow.provider == Provider::Jira { "API token" } else { "Personal access token" };
     let secret = secret_input(&flow.token, body_style())
         .key("flow-token")
         .w_full()
         .h(30.0)
         .px(space::MD)
+        .py(5.0)
         .color(t.ink)
-        .label("Personal access token")
-        .placeholder("Paste the PAT", t.second)
+        .label(title)
+        .placeholder(format!("Paste the {token}"), t.second)
         .on_secret_edit_opt(|s: &mut App| s.keyring.flow.as_mut().map(|f| &mut f.token))
         .on_submit(|s: &mut App, tx: &mut Tx| s.flow_next(tx));
     let expires = TextInput::new(&flow.expires)
@@ -446,16 +484,34 @@ fn token(s: &App, k: &Kit, flow: &Flow) -> El {
         .key("flow-expires");
     let read = match s.flow_expiry() {
         Err(error) => words(error, body_style(), t.danger),
-        Ok(Some(day)) => words(format!("The PAT expires on {day}. The app warns you {WARN_DAYS} days before.",), body_style(), t.ink),
-        Ok(None) => words("Without a date the app cannot warn you before the PAT expires.", body_style(), t.second),
+        Ok(Some(day)) => words(format!("The {token} expires on {day}. The app warns you {WARN_DAYS} days before.",), body_style(), t.ink),
+        Ok(None) => words(format!("Without a date the app cannot warn you before the {token} expires."), body_style(), t.second),
     };
+    let email = flow.needs_email().then(|| {
+        let input = TextInput::new(&flow.email)
+            .plain()
+            .width(None)
+            .label("Email of the Atlassian account")
+            .placeholder("you@example.com")
+            .on_edit_opt(|s: &mut App| s.keyring.flow.as_mut().map(|f| &mut f.email))
+            .on_submit(|_: &mut App, tx: &mut Tx| tx.focus("flow-token", false))
+            .build(k)
+            .key("flow-email");
+        col()
+            .w_full()
+            .gap(space::LG)
+            .child(label("Email of the Atlassian account", t.second))
+            .child(field(k, flow.email.focused, input))
+            .child(note(k, "Jira signs in with the email and the token together."))
+    });
     let who = flow.account.as_ref().map(|a| format!(" It must belong to {a}.")).unwrap_or_default();
     col()
         .w_full()
         .gap(space::LG)
-        .child(label("Personal access token", t.second))
+        .children(email)
+        .child(label(title, t.second))
         .child(field(k, flow.token.is_focused(), secret))
-        .child(note(k, format!("The app sends the PAT to Azure DevOps only and keeps it in the {} only.{who}", vault())))
+        .child(note(k, format!("The app sends the {token} to {} only and keeps it in the {} only.{who}", site(&flow.org), vault())))
         .child(label("Expiry date, optional", t.second))
         .child(field(k, flow.expires.focused, expires))
         .child(read.key("flow-expiry").wrap())
@@ -474,10 +530,11 @@ pub(crate) fn access(s: &App, k: &Kit, flow: &Flow) -> El {
     let Some(verdict) = &flow.verdict else {
         return col();
     };
+    let (azure, token) = (flow.provider == Provider::AzureDevOps, flow.provider.token_name());
     let mut out = col()
         .w_full()
         .gap(space::LG)
-        .child(label("This PAT belongs to", t.second))
+        .child(label(format!("This {token} belongs to"), t.second))
         .child(
             row()
                 .key("flow-identity")
@@ -488,7 +545,11 @@ pub(crate) fn access(s: &App, k: &Kit, flow: &Flow) -> El {
         )
         .child(note(
             k,
-            format!("{} on {}. If this is the wrong account, go back and paste another PAT.", verdict.display_name, verdict.org),
+            format!(
+                "{} on {}. If this is the wrong account, go back and paste another {token}.",
+                verdict.display_name,
+                org_name(&verdict.org)
+            ),
         ));
     let mut table = col().key("flow-access").w_full().child(heads(k, &[("Scope", 260.0), ("Result", CELL_W)]));
     let mut line = |name: String, finding: &Finding| {
@@ -507,23 +568,35 @@ pub(crate) fn access(s: &App, k: &Kit, flow: &Flow) -> El {
         let old = std::mem::replace(&mut table, col());
         table = old.child(rule(k)).child(block);
     };
-    line("Identity (read)".into(), &Finding::reads());
-    line("Project and Team (read)".into(), &verdict.listing);
+    if azure {
+        line("Identity (read)".into(), &Finding::reads());
+        line("Project and Team (read)".into(), &verdict.listing);
+    }
     for access in &verdict.access {
         let place = if access.project.is_empty() { String::new() } else { format!(" in {}", access.project) };
-        line(format!("Work Items (read){place}"), &access.work);
-        line(format!("Code (read){place}"), &access.code);
-        line(format!("Build (read){place}"), &access.build);
+        for (name, finding) in results(flow.provider, access) {
+            line(format!("{name} (read){place}"), finding);
+        }
     }
-    line("Work Items (write)".into(), &Finding::untested(""));
-    line("Code (write)".into(), &Finding::untested("A test needs a write, so the app does not test the write scopes."));
+    if azure {
+        line("Work Items (write)".into(), &Finding::untested(""));
+        line("Code (write)".into(), &Finding::untested("A test needs a write, so the app does not test the write scopes."));
+    } else {
+        line("Write".into(), &Finding::untested("A test needs a write, so the app does not test it."));
+    }
     out = out.child(table);
-    if flow.goal == Goal::New && flow.account.is_none() && s.keyring.book.holder(&verdict.org, &verdict.account).is_some() {
-        out = out.child(
-            words(format!("{} already has a PAT for {}. Save replaces it.", verdict.account, verdict.org), body_long_style(), t.ink)
-                .key("flow-replaces")
-                .wrap(),
-        );
+    let (org, account) = (&verdict.org, &verdict.account);
+    if flow.goal == Goal::New && flow.account.is_none() {
+        let here = s.keyring.book.holder(org, account).is_some();
+        let others = sharers(s, org, account);
+        let line = match (here, others.is_empty()) {
+            (_, false) => {
+                format!("{account} already has a token on {}. Save replaces it, for {} too.", site(org), and_list(&others))
+            }
+            (true, true) => format!("{account} already has a {token} for {}. Save replaces it.", org_name(org)),
+            (false, true) => String::new(),
+        };
+        out = out.children((!line.is_empty()).then(|| words(line, body_long_style(), t.ink).key("flow-replaces").wrap()));
     }
     out
 }
@@ -583,8 +656,9 @@ fn summary(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
     let Some(verdict) = &flow.verdict else {
         return col();
     };
+    let azure = flow.provider == Provider::AzureDevOps;
     let expires = match (flow.uses_saved_pat(), s.flow_expiry()) {
-        (true, _) => "The saved PAT stays".to_owned(),
+        (true, _) => format!("The saved {} stays", flow.provider.token_name()),
         (false, Ok(Some(day))) => day.to_string(),
         _ => "Not set".to_owned(),
     };
@@ -610,9 +684,10 @@ fn summary(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                             .child(words(verdict.account.clone(), body_style(), t.ink)),
                     ),
             )
-            .child(fact(k, "Organization", words(verdict.org.clone(), body_style(), t.ink).wrap()))
-            .child(fact(k, "PAT expiry", words(expires, body_style(), t.ink).wrap()))
-            .child(fact(k, "PAT storage", words(storage, body_style(), t.ink).wrap())),
+            .children((!azure).then(|| fact(k, "Service", words(site(&verdict.org).to_owned(), body_style(), t.ink).wrap())))
+            .child(fact(k, space_name(flow.provider), words(org_name(&verdict.org).to_owned(), body_style(), t.ink).wrap()))
+            .child(fact(k, if azure { "PAT expiry" } else { "Token expiry" }, words(expires, body_style(), t.ink).wrap()))
+            .child(fact(k, if azure { "PAT storage" } else { "Token storage" }, words(storage, body_style(), t.ink).wrap())),
     );
     let mut table = col().w_full().child(
         row()
@@ -635,9 +710,7 @@ fn summary(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(route_picker(s, k, place, false, layer)))
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(route_picker(s, k, place, true, layer))),
         );
-        for (name, finding) in
-            access.iter().flat_map(|a| [("Work Items", &a.work), ("Code", &a.code), ("Build", &a.build)]).filter(|(_, f)| !f.ok())
-        {
+        for (name, finding) in access.iter().flat_map(|a| results(flow.provider, a)).filter(|(_, f)| !f.ok()) {
             block = block.child(words(format!("{name}: {}", finding.note), body_style(), t.second).wrap());
         }
         table = table.child(rule(k)).child(block);

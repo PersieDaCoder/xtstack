@@ -5,6 +5,7 @@ use xtstack_core::model::Vote;
 use crate::app::{App, vote_label};
 use crate::pull_requests::pr_files_view::file_name;
 use crate::pull_requests::pr_review_state::{Submit, Target};
+use crate::shell::urls::repo_name;
 use crate::shell::write_plan_view::{mark, snag, who};
 use crate::widgets::buttons::{primary_or_outline, quiet_if};
 use crate::widgets::controls::{Look, boxed, callout, chevron, label, never_enter, pill, send_key, words};
@@ -58,7 +59,7 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .pb(space::XXL)
         .gap(space::LG)
         .child(who(s, k, &[(pr.org.clone(), pr.project.clone())], true))
-        .child(words(format!("{} / {} {} \u{00B7} {}", pr.org, pr.repo, pr.id, pr.title), body_style(), t.second).wrap())
+        .child(words(format!("{} {} \u{00B7} {}", repo_name(&pr.org, &pr.repo), pr.id, pr.title), body_style(), t.second).wrap())
         .children(snag(s, k));
     if let Submit::Behind { seen, latest } = submit {
         let text = format!(

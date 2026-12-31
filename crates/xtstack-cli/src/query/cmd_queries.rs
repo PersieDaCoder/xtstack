@@ -86,7 +86,8 @@ fn flatten(nodes: &[SavedQuery], depth: usize, rows: &mut Vec<Vec<String>>) {
 }
 
 pub fn run(command: QueryCmd, ctx: &Context) -> Result<(), String> {
-    let place = ctx.place(false)?;
+    // A query is WIQL text, which only Azure DevOps reads.
+    let place = ctx.azure_place()?;
     let found = ctx.found()?;
     match command {
         QueryCmd::List => {

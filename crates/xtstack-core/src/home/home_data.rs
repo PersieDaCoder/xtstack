@@ -349,6 +349,9 @@ impl ItemWatch {
 
     pub(crate) fn gaps(&self) -> Vec<Gap> {
         let item = &self.item;
+        if !crate::connectors::provider::Provider::of(&item.org).abilities().plan {
+            return Vec::new();
+        }
         let missing = [
             (item.remaining_work.is_none(), Gap::Remaining),
             (item.original_estimate.is_none(), Gap::Estimate),
@@ -382,7 +385,6 @@ impl ItemWatch {
     }
 
     pub(crate) fn url(&self) -> String {
-        let part = crate::ado_http::client::segment;
-        format!("https://dev.azure.com/{}/{}/_workitems/edit/{}", part(&self.item.org), part(&self.item.project), self.item.id)
+        crate::connectors::provider::item_page(&self.item.org, &self.item.project, self.item.id)
     }
 }

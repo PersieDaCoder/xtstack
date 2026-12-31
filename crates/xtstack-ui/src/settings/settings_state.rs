@@ -19,6 +19,8 @@ pub struct SettingsForm {
     /// The warning before agents may move the window.
     pub ask_agents: bool,
     pub run_folder: TextEdit,
+    /// By the id of the project.
+    pub project_folders: Vec<(String, TextEdit)>,
 }
 
 pub const SCALES: [u16; 6] = [70, 80, 90, 100, 110, 125];
@@ -164,7 +166,8 @@ impl App {
         };
         self.open_menu = None;
         self.font_picks = Default::default();
-        self.settings = Some(SettingsForm { emails, log, table, ask_agents: false, run_folder: self.run_folder_edit() });
+        let (run_folder, project_folders) = (self.run_folder_edit(), self.project_folder_edits());
+        self.settings = Some(SettingsForm { emails, log, table, ask_agents: false, run_folder, project_folders });
         self.check_runs();
         // The ring is for keyboard use: a click on the gear moves focus here without it.
         let ring = tx.by_keys();
@@ -320,6 +323,9 @@ impl App {
         let mut count = choices.iter().filter(|choice| choice.visible).count();
         if home == Screen::PrList && self.project.is_some() && self.table_column_visible(home, "org") {
             count -= 1;
+        }
+        if home == Screen::Sprint && !self.has_plan() {
+            count -= choices.iter().filter(|choice| choice.visible && data_table::is_plan(&choice.id)).count();
         }
         if home == Screen::Work {
             let visible = |id: &str| choices.iter().any(|choice| choice.id == id && choice.visible);

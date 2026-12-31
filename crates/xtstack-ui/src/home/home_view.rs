@@ -1,5 +1,6 @@
 use rune::{El, ScrollSpec, Tx, col, row};
 use rune_kit::Kit;
+use xtstack_core::connectors::provider::org_name;
 use xtstack_core::home::home_data::SourceState;
 use xtstack_core::home::home_view_model::{GroupKind, HomeGroup, HomeRow, Reason, Target, Tone};
 
@@ -147,9 +148,9 @@ fn foot(s: &App, k: &Kit) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline);
     for (i, source) in s.dash.data.iter().flat_map(|d| &d.sources).enumerate() {
         let (mark, text, ink) = match &source.state {
-            SourceState::Ok => (t.active_dot, source.org.clone(), t.second),
-            SourceState::NoCode => (t.second, format!("{}: no code access, PRs not read", source.org), t.second),
-            SourceState::Failed(error) => (t.danger, format!("{}: {error}", source.org), t.danger),
+            SourceState::Ok => (t.active_dot, org_name(&source.org).to_owned(), t.second),
+            SourceState::NoCode => (t.second, format!("{}: no code access, PRs not read", org_name(&source.org)), t.second),
+            SourceState::Failed(error) => (t.danger, format!("{}: {error}", org_name(&source.org)), t.danger),
         };
         bar = bar.child(
             row()

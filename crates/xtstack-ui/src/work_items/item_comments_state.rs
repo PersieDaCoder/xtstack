@@ -7,6 +7,7 @@ use xtstack_core::model::{ItemComment, Project};
 use crate::app::App;
 use crate::data::write_queue_state::{Plan, Then};
 use crate::demo::demo_reads;
+use crate::shell::urls::item_tag;
 use crate::widgets::rich_text::{can_edit, export, read};
 use crate::work_items::item_open_state::Pad;
 
@@ -44,7 +45,7 @@ impl App {
 
     fn item_line(&self) -> String {
         self.selected_index()
-            .map(|i| format!("{} {} \u{00B7} {}", self.items[i].org, self.items[i].id, self.items[i].title))
+            .map(|i| format!("{} \u{00B7} {}", item_tag(&self.items[i].org, self.items[i].id), self.items[i].title))
             .unwrap_or_default()
     }
 
@@ -63,7 +64,7 @@ impl App {
 
     pub fn edit_comment(&mut self, comment: &ItemComment, tx: &mut Tx) {
         let Some(html) = comment.source.clone().filter(|h| can_edit(h)) else {
-            self.notice = Some("This comment has formatting that the app cannot keep. Edit it in Azure DevOps.".into());
+            self.notice = Some("This comment has formatting that the app cannot keep. Edit it in the browser.".into());
             return;
         };
         let (id, version) = (comment.id, comment.version);

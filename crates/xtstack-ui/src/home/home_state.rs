@@ -36,7 +36,7 @@ pub trait Notifier: Send + Sync {
 pub enum Keep {
     Marks(Marks),
     Told(Vec<Told>),
-    Settings(Settings),
+    Settings(Box<Settings>),
     Draft(store::Draft),
     Drop(String),
     Home(Box<HomeData>, String),
@@ -180,7 +180,7 @@ impl App {
             now: self.now(),
             day_start: self.day_start(),
             today: self.today,
-            project: self.current_project().map(|p| (p.org.clone(), p.project.clone())),
+            project: self.scope().map(|(org, project)| (org.to_owned(), project.to_owned())),
             focus: self.open_pr.as_ref().filter(|_| self.screen == Screen::PrReview).map(PullRequest::key),
             switches: self.dash.settings.switches,
         }
@@ -200,6 +200,7 @@ impl App {
         self.dash.since = self.dash.marks.visited.as_deref().and_then(xtstack_core::dates::millis).map(clock_at);
         self.widths.load(&stored.settings.widths);
         self.dash.settings = stored.settings;
+        self.tabs.load(&self.dash.settings.tabs);
         self.font_applied = None;
         self.apply_all_table_prefs();
         self.theme = self.dash.settings.dark;
@@ -657,6 +658,6 @@ impl App {
 
     pub(crate) fn keep_settings(&mut self) {
         self.dash.settings.widths = self.widths.save();
-        self.keep(Keep::Settings(self.dash.settings.clone()));
+        self.keep(Keep::Settings(Box::new(self.dash.settings.clone())));
     }
 }

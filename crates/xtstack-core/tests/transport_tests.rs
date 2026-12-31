@@ -60,6 +60,7 @@ fn every_method_reaches_the_server_with_its_body() {
         (Method::Put, "PUT", Some(b"{}")),
         (Method::Post, "POST", Some(b"abc")),
         (Method::Delete, "DELETE", None),
+        (Method::Delete, "DELETE", Some(b"{\"id\":1}")),
     ] {
         assert_eq!(transport.send(&request(method, &url, body)).unwrap().status, 200);
         let got = seen.recv_timeout(Duration::from_secs(5)).unwrap();

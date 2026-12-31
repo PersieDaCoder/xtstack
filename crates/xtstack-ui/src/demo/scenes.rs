@@ -4,17 +4,19 @@ use rune::TextEdit;
 use xtstack_core::accounts::account_book::{Finding, Place, Reach};
 use xtstack_core::data::write_edits::{Finish, Upload};
 use xtstack_core::model::{Area, FieldRule, Vote};
-use xtstack_core::runs::run_model::{RunState, Wait};
+use xtstack_core::runs::run_model::{Multiplexer, RunState, Wait};
 use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
 
 use crate::accounts::accounts_state::{Goal, Step};
 use crate::app::{App, Screen};
 use crate::data::write_queue_state::Snag;
 use crate::demo::demo_reads;
+use crate::demo::demo_services::{HARBOUR, SIGNAL, WEB, id_of};
 use crate::demo::scene_steps::{
-    abandoned_overview, accounts, add_task, auto_complete_overview, breakdown, commented, completed_overview, conflict, conflict_overview,
-    draft_conflict_overview, draft_overview, drafted, edited, failed, fill, flow, item, line, live, long, marked, open, overview, pick,
-    pull, query, refused, reopen, search, select, settings, sprint, taskboard, tested, tracked_runs, trouble, typed_address, typed_palette,
+    abandoned_overview, accounts, add_task, all_services, auto_complete_overview, breakdown, commented, completed_overview, conflict,
+    conflict_overview, draft_conflict_overview, draft_overview, drafted, edited, failed, fill, flow, flow_on, item, line, live, long,
+    marked, open, overview, pick, pull, query, refused, reopen, runs_of_other_agents, runs_of_other_holders, search, select, settings,
+    sprint, tabs, taskboard, tested, tested_on, tracked_runs, trouble, typed_address, typed_palette,
 };
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::pull_requests::pr_page_state::PrPage;
@@ -34,12 +36,20 @@ pub const ALL: &[Scene] = &[
         tracked_runs(s);
         s.go(Screen::Runs);
     }),
+    ("runs-agents", |s| {
+        runs_of_other_agents(s);
+        s.go(Screen::Runs);
+    }),
+    ("runs-holders", |s| {
+        runs_of_other_holders(s);
+        s.go(Screen::Runs);
+    }),
     ("runs-empty", |s| s.go(Screen::Runs)),
     ("runs-trouble", |s| {
         tracked_runs(s);
         s.runs.list.retain(|run| !run.seen);
         s.runs.list.iter_mut().for_each(|run| run.state = RunState::NeedsYou(Wait::Other));
-        s.runs.trouble = Some("the server is not running".into());
+        s.runs.trouble = vec![(Multiplexer::Rex, "the server is not running".into())];
         s.go(Screen::Runs);
     }),
     ("task-start", |s| {
@@ -58,7 +68,10 @@ pub const ALL: &[Scene] = &[
     ("task-problem", |s| {
         item(s, Fidelity::Editable);
         s.start_task_here();
-        s.runs.ready = Some(Err("Rex is not installed, or its command was not found.".into()));
+        s.dash.settings.runs.multiplexer = Multiplexer::Rex;
+        if let Some(ready) = &mut s.runs.ready {
+            ready.holder = Err(Multiplexer::Rex.refusal("Rex is not installed, or its command `rex` was not found."));
+        }
     }),
     ("inbox-selected", |s| {
         s.go(Screen::PrList);
@@ -264,8 +277,57 @@ pub const ALL: &[Scene] = &[
     }),
     ("project-work", |s| s.choose_project("river-demo/Lantern")),
     ("project-empty", |s| {
-        search(s, "summit words");
         s.choose_project("river-demo/Lantern");
+        search(s, "summit words");
+    }),
+    ("tabs", |s| {
+        tabs(s, false);
+        s.choose_project(&id_of(HARBOUR));
+        s.go(Screen::Work);
+    }),
+    ("tabs-prs", |s| {
+        tabs(s, false);
+        s.choose_project(&id_of(SIGNAL));
+        s.go(Screen::PrList);
+    }),
+    ("tabs-home", |s| {
+        tabs(s, false);
+        s.choose_project(crate::app::ALL_PROJECTS);
+        s.go(Screen::Home);
+    }),
+    ("tabs-item", |s| {
+        tabs(s, false);
+        s.choose_project(&id_of(WEB));
+        s.go(Screen::Work);
+        let at = s.visible[1];
+        s.open_item(at);
+    }),
+    ("tabs-sprint", |s| {
+        tabs(s, false);
+        s.choose_project(&id_of(WEB));
+        s.go(Screen::Sprint);
+    }),
+    ("tabs-many", |s| {
+        tabs(s, true);
+        s.choose_project(&id_of(WEB));
+        s.go(Screen::Work);
+    }),
+    ("tabs-picker", |s| {
+        tabs(s, false);
+        s.switcher.step(rune_kit::ComboboxEvent::Toggle { current: Some(crate::app::ALL_PROJECTS) });
+    }),
+    // Jira has no pull requests, so the screen says so.
+    ("tabs-gap", |s| {
+        tabs(s, false);
+        s.choose_project(&id_of(WEB));
+        s.go(Screen::PrList);
+    }),
+    // A tab from the last run whose project no account gives.
+    ("tabs-waiting", |s| {
+        tabs(s, false);
+        s.choose_project(&id_of(HARBOUR));
+        s.projects.retain(|p| p.org != HARBOUR.0);
+        s.project = None;
     }),
     ("project-inbox", |s| {
         s.choose_project("river-demo/Lantern");
@@ -729,6 +791,56 @@ pub const ALL: &[Scene] = &[
         if let Some(flow) = &mut s.keyring.flow {
             flow.goal = Goal::Replace;
             flow.account = Some(crate::demo::WORK_ACCOUNT.into());
+        }
+    }),
+    ("accounts-services", all_services),
+    ("accounts-services-end", |s| {
+        all_services(s);
+        s.keyring.book.holders.retain(|h| h.org.contains(':'));
+        s.keyring.book.places.retain(|p| p.org.contains(':'));
+    }),
+    ("accounts-remove-shared", |s| {
+        all_services(s);
+        s.ask_remove("github:north-demo/harbour-web", crate::demo::NEW_LOGIN);
+    }),
+    ("accounts-remove-token", |s| {
+        all_services(s);
+        s.ask_remove("gitlab:gitlab.example.com/river-demo/tools/lantern", crate::demo::NEW_LOGIN);
+    }),
+    ("add-github", |s| flow_on(s, "https://github.com/north-demo/harbour-web", Step::Address)),
+    ("add-github-saved", |s| {
+        all_services(s);
+        flow_on(s, "github.com/north-demo/harbour-docs", Step::Address);
+        s.flow_address_typed();
+    }),
+    ("add-github-scopes", |s| flow_on(s, "github.com/north-demo/harbour-web", Step::Scopes)),
+    ("add-github-access", |s| {
+        all_services(s);
+        flow_on(s, "github.com/north-demo/harbour-docs", Step::Access);
+        tested_on(s);
+    }),
+    ("add-github-summary", |s| {
+        flow_on(s, "github.com/north-demo/harbour-web", Step::Summary);
+        tested_on(s);
+    }),
+    ("add-gitlab", |s| flow_on(s, "gitlab.example.com/river-demo/tools/lantern", Step::Address)),
+    ("add-gitlab-scopes", |s| flow_on(s, "gitlab.example.com/river-demo/tools/lantern", Step::Scopes)),
+    ("add-jira-wrong", |s| {
+        flow_on(s, "summit-demo.atlassian.net/COMP", Step::Address);
+        typed_address(s, "summit-demo.atlassian.net");
+    }),
+    ("add-jira-scopes", |s| flow_on(s, "summit-demo.atlassian.net/COMP", Step::Scopes)),
+    ("add-jira-token", |s| flow_on(s, "summit-demo.atlassian.net/COMP", Step::Token)),
+    ("add-jira-summary", |s| {
+        flow_on(s, "summit-demo.atlassian.net/COMP", Step::Summary);
+        tested_on(s);
+    }),
+    ("replace-token-shared", |s| {
+        all_services(s);
+        flow_on(s, "github.com/north-demo/harbour-web", Step::Scopes);
+        if let Some(flow) = &mut s.keyring.flow {
+            flow.goal = Goal::Replace;
+            flow.account = Some(crate::demo::NEW_LOGIN.into());
         }
     }),
 ];

@@ -6,7 +6,7 @@ use xtstack_core::ado_http::client::{Method, Payload};
 use xtstack_core::ado_http::raw_api::{ApiRequest, api_with};
 
 use crate::admin::cmd_admin::expand;
-use crate::context::{Context, normalise_org};
+use crate::context::Context;
 
 #[derive(Args, Debug)]
 pub struct ApiCmd {
@@ -45,7 +45,7 @@ pub fn run_api(command: ApiCmd, ctx: &Context) -> Result<(), String> {
         "DELETE" => Method::Delete,
         other => return Err(format!("unsupported method {other}")),
     };
-    let org = normalise_org(&ctx.org()?)?;
+    let org = ctx.azure_org()?;
     let path = expand(ctx, &command.path)?;
     let bytes = if let Some(text) = command.body.clone() {
         Some(text.into_bytes())

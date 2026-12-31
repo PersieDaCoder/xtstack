@@ -269,7 +269,7 @@ fn agents_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     for line in [
         "Every program that runs as you on this computer can then move this window and read the IDs, titles and states that it shows.",
         "A move looks the same as your own click. There is no notice, it can occur while you type, and an item or pull request that an agent opens counts as seen.",
-        "Agents cannot send changes to Azure DevOps from this window. Your unsent text is kept.",
+        "Agents cannot send changes from this window. Your unsent text is kept.",
     ] {
         body = body.child(words(line, body_style(), t.ink).wrap());
     }

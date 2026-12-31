@@ -439,7 +439,7 @@ impl Draft {
             .find_map(|f| self.problem_in(f, today));
         let lossy = || {
             BODIES.into_iter().filter_map(|b| self.body(b)).any(Rich::loses).then_some(
-                "This text has formatting that the app cannot send without a loss. Undo the last change, or edit it in Azure DevOps.",
+                "This text has formatting that the app cannot send without a loss. Undo the last change, or edit it in the browser.",
             )
         };
         let number = || {

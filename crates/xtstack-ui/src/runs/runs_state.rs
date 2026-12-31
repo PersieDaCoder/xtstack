@@ -1,11 +1,13 @@
-//! The runs of the tasks: the list and the looks at Rex. `start_task_state.rs` starts them.
+//! The runs of the tasks: the list and the looks at their sessions. `start_task_state.rs` starts them.
 //! The rules for what XTStack may do with an agent are in `docs/run-tracker.md`.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{TextEdit, Tx};
-use xtstack_core::runs::run_model::{MAX_OPEN, Run, RunAsk, RunReply, RunState};
+use xtstack_core::runs::run_model::{
+    Folders, Job, Looked, MAX_OPEN, Multiplexer, Ready, Run, RunAgent, RunAsk, RunPlace, RunReply, RunSettings, RunState,
+};
 use xtstack_core::tasks::task_prompts::{Subject, TaskKind};
 
 use crate::app::{App, Mode, Screen, key_of};
@@ -24,10 +26,14 @@ pub struct Runs {
     pub list: Vec<Run>,
     pub sender: Option<RunSender>,
     pub start: Option<TaskForm>,
-    /// The folder of the workspace, or why a run cannot start. `None`: not checked yet.
-    pub ready: Option<Result<String, String>>,
-    /// Why the last look failed.
-    pub trouble: Option<String>,
+    /// What holds a new session, and the folder of each place in `places`. `None`: not checked yet.
+    pub ready: Option<Ready>,
+    pub places: Vec<RunPlace>,
+    agent: RunAgent,
+    multiplexer: Multiplexer,
+    ticket: u32,
+    /// Why the last look at a holder failed.
+    pub trouble: Vec<(Multiplexer, String)>,
     looking: bool,
     next: i64,
 }
@@ -38,6 +44,16 @@ pub fn bot_of_run(run: &Run) -> BotKind {
         TaskKind::FixBug => BotKind::Fixer,
         TaskKind::Refactor => BotKind::Planner,
         TaskKind::Resolve => BotKind::Replier,
+    }
+}
+
+fn run_place(settings: &RunSettings, org: &str, project: &str) -> RunPlace {
+    RunPlace {
+        org: org.to_owned(),
+        project: project.to_owned(),
+        repo: None,
+        folder: settings.folder_of(org, project).to_owned(),
+        other_folder: settings.folder.clone(),
     }
 }
 
@@ -59,45 +75,112 @@ impl App {
         self.runs.sender.as_ref().inspect(|send| send(ask)).is_some()
     }
 
-    /// Asks if a run can start with the folder of the settings.
+    /// Asks if a run can start, and in which folders: those of the dialog, or those of all projects.
     pub fn check_runs(&mut self) {
-        self.runs.ready = None;
-        let folder = self.dash.settings.runs.folder.clone();
-        if !self.ask_runs(RunAsk::Check { folder }) && self.mode == Mode::Demo {
-            self.runs.ready = Some(Ok("~/coding/SXP".into()));
+        let settings = &self.dash.settings.runs;
+        let multiplexer = settings.multiplexer;
+        let (agent, places) = match &self.runs.start {
+            Some(form) => (form.agent, form.jobs(usize::MAX, settings).iter().map(Job::place).collect::<Vec<_>>()),
+            None => (settings.agent, self.projects.iter().map(|p| run_place(settings, &p.org, &p.project)).collect()),
+        };
+        let mut known: Vec<RunPlace> = Vec::new();
+        for place in places {
+            if !known.contains(&place) {
+                known.push(place);
+            }
         }
+        let places = known;
+        // While the user types a folder, the last answer stays until the next one.
+        let same = |a: &RunPlace, b: &RunPlace| (&a.org, &a.project, &a.repo) == (&b.org, &b.project, &b.repo);
+        let asked = &self.runs.places;
+        let chosen = (self.runs.agent, self.runs.multiplexer) == (agent, multiplexer);
+        if !chosen || asked.len() != places.len() || !asked.iter().zip(&places).all(|(a, b)| same(a, b)) {
+            self.runs.ready = None;
+        }
+        self.runs.ticket = self.runs.ticket.wrapping_add(1);
+        (self.runs.agent, self.runs.multiplexer, self.runs.places) = (agent, multiplexer, places.clone());
+        let count = places.len();
+        if !self.ask_runs(RunAsk::Check { ticket: self.runs.ticket, multiplexer, agent, places }) && self.mode == Mode::Demo {
+            let folders = Ok(vec![Ok("~/coding/SXP".into()); count]);
+            self.runs.ready = Some(Ready { holder: Ok(multiplexer), folders, missing: Vec::new() });
+        }
+    }
+
+    /// Why no run can start with these places. `None` also while the answer is not here.
+    pub fn run_problem(&self) -> Option<&str> {
+        let ready = self.runs.ready.as_ref()?;
+        match (&ready.holder, &ready.folders) {
+            (Err(error), _) | (_, Err(error)) => Some(error),
+            (Ok(_), Ok(folders)) => folders.iter().find_map(|folder| folder.as_ref().err().map(String::as_str)),
+        }
+    }
+
+    /// What would hold a new session. `None` also while the answer is not here.
+    pub fn run_holder(&self) -> Option<Multiplexer> {
+        self.runs.ready.as_ref()?.holder.as_ref().ok().copied()
+    }
+
+    /// The folder of each place in `places`.
+    pub fn run_folders(&self) -> Option<&Folders> {
+        self.runs.ready.as_ref()?.folders.as_ref().ok()
+    }
+
+    /// Why this multiplexer cannot be chosen. `None` also while the answer is not here.
+    pub fn missing(&self, multiplexer: Multiplexer) -> Option<&str> {
+        let missing = &self.runs.ready.as_ref()?.missing;
+        missing.iter().find(|(one, _)| *one == multiplexer).map(|(_, why)| why.as_str())
+    }
+
+    pub fn choose_multiplexer(&mut self, multiplexer: Multiplexer) {
+        self.dash.settings.runs.multiplexer = multiplexer;
+        self.keep_settings();
+        self.check_runs();
+    }
+
+    pub fn choose_run_agent(&mut self, agent: RunAgent) {
+        self.dash.settings.runs.agent = agent;
+        self.keep_settings();
+        self.check_runs();
     }
 
     pub fn receive_runs(&mut self, reply: RunReply, tx: &mut Tx) {
         match reply {
-            RunReply::Checked(ready) => self.runs.ready = Some(ready),
+            RunReply::Checked(ticket, ready) if ticket == self.runs.ticket => self.runs.ready = Some(ready),
+            RunReply::Checked(..) => {}
             RunReply::Started(made, error) => self.runs_started(made, error, tx),
-            RunReply::Looked(sights) => {
-                self.runs.looking = false;
-                self.runs.next = self.now() + if self.is_away() { LOOK_AWAY } else { LOOK_EVERY };
-                match sights {
-                    Ok(sights) => {
-                        self.runs.trouble = None;
-                        let mut changed = false;
-                        for sight in sights {
-                            // A run that was removed while the look ran has no place here.
-                            let Some(run) = self.runs.list.iter_mut().find(|run| run.block == sight.block) else { continue };
-                            let seen = run.seen || sight.state == RunState::Working;
-                            let step = sight.step.or_else(|| run.step.clone());
-                            changed |= (run.state, run.seen, &run.step) != (sight.state, seen, &step);
-                            (run.state, run.seen, run.step) = (sight.state, seen, step);
-                        }
-                        // A session that is gone has nothing to show or to answer.
-                        self.drop_closed_runs();
-                        if changed {
-                            self.keep_runs();
-                        }
-                    }
-                    Err(error) => self.runs.trouble = Some(error),
-                }
-            }
+            RunReply::Looked(looks) => self.runs_looked(looks),
             RunReply::Shown(Ok(())) => {}
             RunReply::Shown(Err(error)) => self.notice = Some(error),
+        }
+    }
+
+    fn runs_looked(&mut self, looks: Vec<Looked>) {
+        self.runs.looking = false;
+        self.runs.next = self.now() + if self.is_away() { LOOK_AWAY } else { LOOK_EVERY };
+        self.runs.trouble.clear();
+        let mut changed = false;
+        for Looked { holder, sights } in looks {
+            let sights = match sights {
+                Ok(sights) => sights,
+                Err(error) => {
+                    self.runs.trouble.push((holder, error));
+                    continue;
+                }
+            };
+            for sight in sights {
+                // A run that was removed while the look ran has no place here.
+                let here = self.runs.list.iter_mut().find(|run| run.holder == holder && run.block == sight.block);
+                let Some(run) = here else { continue };
+                let seen = run.seen || sight.state == RunState::Working;
+                let step = sight.step.or_else(|| run.step.clone());
+                changed |= (run.state, run.seen, &run.step) != (sight.state, seen, &step);
+                (run.state, run.seen, run.step) = (sight.state, seen, step);
+            }
+        }
+        // A session that is gone has nothing to show or to answer.
+        self.drop_closed_runs();
+        if changed {
+            self.keep_runs();
         }
     }
 
@@ -125,12 +208,11 @@ impl App {
         self.show(Screen::Runs, tx);
     }
 
-    /// Shows the session in Rex. The user answers the agent there.
+    /// Shows the session in the app of its holder. The user answers the agent there.
     pub fn show_run(&mut self, block: &str) {
         let Some(run) = self.runs.list.iter().find(|run| run.block == block) else { return };
-        let ask = RunAsk::Show { session: run.session.clone(), label: run.label.clone() };
-        if !self.ask_runs(ask) {
-            self.notice = Some("DEMO: there is no Rex session.".into());
+        if !self.ask_runs(RunAsk::Show(run.clone())) {
+            self.notice = Some("DEMO: there is no session.".into());
         }
     }
 
@@ -167,7 +249,7 @@ impl App {
         self.runs.list.retain(|run| run.state != RunState::Closed);
     }
 
-    /// Stops the tracking. The session in Rex stays as it is.
+    /// Stops the tracking. The session stays as it is.
     pub fn remove_run(&mut self, block: &str) {
         self.runs.list.retain(|run| run.block != block);
         self.keep_runs();
@@ -187,8 +269,25 @@ impl App {
         }
     }
 
+    /// Keeps the folder that the user types for a project.
+    pub fn edit_project_folder(&mut self, id: &str) {
+        let typed = self.settings.as_ref().and_then(|form| form.project_folders.iter().find(|(key, _)| key == id));
+        let Some((_, folder)) = typed else { return };
+        let folder = folder.text.clone();
+        self.dash.settings.runs.set_folder(id, &folder);
+        self.keep_settings();
+        self.check_runs();
+    }
+
     pub(crate) fn run_folder_edit(&self) -> TextEdit {
         TextEdit::new(self.dash.settings.runs.folder.clone())
+    }
+
+    /// One field for each project. It is empty when the project has no folder of its own.
+    pub(crate) fn project_folder_edits(&self) -> Vec<(String, TextEdit)> {
+        let own = |id: &str| self.dash.settings.runs.folders.iter().find(|(key, _)| key.eq_ignore_ascii_case(id));
+        let edit = |id: String| (id.clone(), TextEdit::new(own(&id).map(|(_, folder)| folder.clone()).unwrap_or_default()));
+        self.projects.iter().map(|project| edit(project.id())).collect()
     }
 
     pub(crate) fn tick_runs(&mut self, tx: &mut Tx) {
