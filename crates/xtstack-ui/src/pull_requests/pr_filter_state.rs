@@ -95,8 +95,7 @@ pub(crate) fn key_for(pr: &PullRequest) -> String {
     format!("{}/{}/{}", pr.org, pr.repo, pr.id)
 }
 
-/// The pull-request status flags that can be filtered in the inbox.
-
+/// The pull-request status flags that can be filtered in the pull request list.
 const ACTIVE_STATUS_OPTIONS: [&str; 3] = ["Draft", "Auto-complete", "Merge conflicts"];
 const COMPLETED_STATUS_OPTIONS: [&str; 1] = ["Completed"];
 

@@ -96,7 +96,7 @@ fn a_new_release_does_not_replace_another_notice() {
 #[test]
 fn the_update_button_starts_an_in_app_update() {
     let mut page = Page::new(|| App::empty(Mode::Live), true);
-    let calls: Arc<Mutex<Vec<(String, Vec<Asset>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(Mutex::new(Vec::<(String, Vec<Asset>)>::new()));
     let log = calls.clone();
     page.rt.update(move |s, _| {
         s.update_downloader = Some(Arc::new(move |version, assets| {

@@ -65,7 +65,7 @@ fn merge_dialog_controls_are_accessible_and_toggle() {
     assert!(page.rt.state.pulls.merge.as_ref().unwrap().delete_source);
     page.click("merge-delete");
     assert!(!page.rt.state.pulls.merge.as_ref().unwrap().delete_source);
-    assert!(page.rt.state.pulls.merge.as_ref().unwrap().close_items == false);
+    assert!(!page.rt.state.pulls.merge.as_ref().unwrap().close_items);
     page.click("merge-close");
     assert!(page.rt.state.pulls.merge.as_ref().unwrap().close_items);
 }

@@ -115,6 +115,7 @@ pub fn tools(s: &App, k: &Kit, pad: Pad, key: &str, edit: &TextEdit, layer: &mut
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn pad(
     s: &App,
     k: &Kit,
@@ -209,16 +210,7 @@ fn headlined(source: &str) -> String {
 fn uppercase_heading(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len() + 8);
-    let starts_with = |at: usize, pat: &str| {
-        let mut j = at;
-        for c in pat.chars() {
-            if chars.get(j).copied() != Some(c) {
-                return false;
-            }
-            j += 1;
-        }
-        true
-    };
+    let starts_with = |at: usize, pat: &str| (at..).zip(pat.chars()).all(|(j, c)| chars.get(j) == Some(&c));
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];

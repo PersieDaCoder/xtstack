@@ -282,7 +282,8 @@ impl Desk {
         if let Some(folder) = self.file.parent() {
             fs::create_dir_all(folder)?;
         }
-        let file = fs::OpenOptions::new().create(true).read(true).write(true).open(self.file.with_file_name("accounts.lock"))?;
+        let file =
+            fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(self.file.with_file_name("accounts.lock"))?;
         file.lock()?;
         Ok(file)
     }

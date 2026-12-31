@@ -38,7 +38,7 @@ fn unknown_link_id_is_rejected_before_it_enters_the_draft() {
     page.settle();
     page.click("link-ok");
     assert!(page.under("notice").contains("99999") && page.under("notice").contains("not found"), "{:?}", page.rt.state.notice);
-    assert_eq!(page.rt.state.notice.as_deref().is_some_and(|n| n.contains("not found")), true);
+    assert!(page.rt.state.notice.as_deref().is_some_and(|n| n.contains("not found")));
     assert!(page.rt.state.draft.as_ref().is_some_and(|d| d.links.is_empty()));
     assert!(page.has("link-text"));
 }

@@ -134,7 +134,7 @@ fn send_changes(page: &mut Page) -> xtstack_core::data::write_edits::ItemPatch {
 }
 
 fn mine(item: &WorkItem) -> bool {
-    item.kind == "Task" && item.state == "Active" && item.id % 2 == 0
+    item.kind == "Task" && item.state == "Active" && item.id.is_multiple_of(2)
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn a_wrong_link_says_what_to_enter() {
     page.typed("not a link");
     reach(&mut page, "link-ok");
     assert!(page.under("notice").contains("Enter an ID"));
-    page.rt.update(|s, _| s.linker.as_mut().unwrap().text.replace_text(&item.id.to_string()));
+    page.rt.update(|s, _| s.linker.as_mut().unwrap().text.replace_text(item.id.to_string()));
     reach(&mut page, "link-ok");
     assert!(page.under("notice").contains("cannot link to itself"));
     assert!(page.rt.state.draft.as_ref().unwrap().links.is_empty());

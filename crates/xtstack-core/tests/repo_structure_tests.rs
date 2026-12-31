@@ -19,7 +19,7 @@ fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
 
 fn all_rust_files() -> Vec<PathBuf> {
     let mut found = Vec::new();
-    rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join(".."), &mut found);
+    rust_files(&PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join(".."), &mut found);
     assert!(found.len() > 100, "the crates folder was not found");
     found
 }

@@ -160,7 +160,7 @@ fn work_filter_facets_select_several_options_at_once() {
     page.click("task-filter");
     page.click("filter-state");
     page.click(&format!("choice{}", picked[0].0));
-    assert!(page.rt.state.open_menu.as_deref() == Some("filter-state"), "multi-select facet should stay open");
+    assert!(page.rt.state.open_menu == Some("filter-state"), "multi-select facet should stay open");
     page.click(&format!("choice{}", picked[1].0));
     page.press(Key::Escape, Mods::default());
     let state = &page.rt.state;
@@ -184,7 +184,7 @@ fn sprint_status_filter_selects_several_columns_at_once() {
     page.click("status-1");
     assert_eq!(page.rt.state.board.states, BTreeSet::from([columns[0].clone(), columns[1].clone()]));
     assert_eq!(page.rt.state.board_lanes(), chosen, "selecting two statuses keeps both lanes");
-    assert!(page.rt.state.open_menu.as_deref() == Some("sprint-status"), "multi-select status menu should stay open");
+    assert!(page.rt.state.open_menu == Some("sprint-status"), "multi-select status menu should stay open");
     page.press(Key::Escape, Mods::default());
     page.click("sprint-status");
     page.click("status-all");

@@ -6,7 +6,7 @@ use crate::model::{
     QueryTree, Repo, Sprint, SprintPlan, TreeNode,
 };
 use crate::pull_requests::read_pr::{
-    load_branches_with, load_builds_with, load_compare_with, load_contributors_with, load_overview_with, load_repos_with,
+    ContributorReply, load_branches_with, load_builds_with, load_compare_with, load_contributors_with, load_overview_with, load_repos_with,
 };
 use crate::query::read_queries::{load_filter_tasks_with, load_queries_with, run_query_with};
 use crate::sprint::read_boards::load_boards_with;
@@ -60,7 +60,7 @@ pub enum Data {
     Repos(Vec<Repo>),
     Branches(Vec<Branch>),
     Builds(Vec<BuildInfo>),
-    Contributors(Vec<(PrKey, Result<Option<(String, u32)>, String>)>),
+    Contributors(Vec<ContributorReply>),
 }
 
 pub fn read_with(transport: &dyn Transport, found: Import, read: &Read) -> Result<Data, String> {

@@ -208,8 +208,7 @@ impl App {
         let html = [detail.item.description_html.as_str(), detail.item.acceptance_html.as_str()]
             .into_iter()
             .chain(detail.comments.iter().map(|c| c.body.as_str()));
-        let urls =
-            html.flat_map(|h| crate::widgets::html_blocks::images(h)).map(|(src, _)| src).filter(|src| src.contains("/_apis/")).collect();
+        let urls = html.flat_map(crate::widgets::html_blocks::images).map(|(src, _)| src).filter(|src| src.contains("/_apis/")).collect();
         self.need_picture_urls(&place, urls);
     }
 

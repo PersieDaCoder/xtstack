@@ -121,7 +121,7 @@ fn missing_plan_sorts_by_the_number_of_gaps() {
         s.go(Screen::Work);
         s.missing_plan = true;
         s.refilter();
-        for (n, at) in s.visible[..3].to_vec().into_iter().enumerate() {
+        for (n, at) in s.visible[..3].iter().copied().enumerate() {
             s.items[at].finish_date = Some("2026-12-20T00:00:00Z".into());
             s.items[at].remaining_work = (n > 0).then(|| Hours::new(1.0)).flatten();
         }

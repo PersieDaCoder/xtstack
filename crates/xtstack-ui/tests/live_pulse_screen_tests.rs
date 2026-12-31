@@ -356,8 +356,8 @@ fn a_new_item_of_a_reader_that_waits_is_listed_when_the_wait_ends() {
             later(&mut app, 4_000);
             app.receive_items(Ok(ItemLists { items: app.items[..app.listed].to_vec(), ..ItemLists::default() }));
         }
-        let asked = light.lock().unwrap().clone();
-        asked
+
+        light.lock().unwrap().clone()
     };
     let asked = run(false);
     assert_eq!(asked.len(), 3);

@@ -403,6 +403,7 @@ impl<'a> Client<'a> {
 
     /// Sends a request to any Azure DevOps REST endpoint under this organization.
     /// Safe reads retry and back off; writes are sent once and report `unsure` on ambiguity.
+    #[allow(clippy::too_many_arguments)]
     pub fn raw(
         &self,
         method: Method,

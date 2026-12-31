@@ -284,7 +284,7 @@ pub fn pull_requests() -> Vec<PullRequest> {
                 conflicts: i % 9 == 4,
                 open_threads: (i % 5) as u32,
                 threads_loaded: true,
-                main_contributor: demo_contributor(id, &author),
+                main_contributor: demo_contributor(id, author),
                 main_contributor_commits: 3,
                 contributors_loaded: true,
             }
@@ -319,7 +319,7 @@ pub fn pull_requests() -> Vec<PullRequest> {
             conflicts: false,
             open_threads: done.below(3) as u32,
             threads_loaded: true,
-            main_contributor: demo_contributor(id, &author),
+            main_contributor: demo_contributor(id, author),
             main_contributor_commits: 3,
             contributors_loaded: true,
         }

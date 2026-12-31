@@ -82,10 +82,8 @@ pub fn run_api(command: ApiCmd, ctx: &Context) -> Result<(), String> {
             }
         }
     };
-    if method != Method::Get {
-        if !ctx.confirm(&format!("Send {method:?} {path}."))? {
-            return Ok(());
-        }
+    if method != Method::Get && !ctx.confirm(&format!("Send {method:?} {path}."))? {
+        return Ok(());
     }
     let found = ctx.found()?;
     let request = ApiRequest {

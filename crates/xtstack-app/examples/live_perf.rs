@@ -59,7 +59,7 @@ fn main() {
     let rows: Arc<Mutex<Vec<Row>>> = Arc::default();
     let paused: Arc<Mutex<f64>> = Arc::default();
     let web = Reuse::new(Cached::new(Timed(UreqTransport::new(true), rows.clone(), paused.clone(), Instant::now())));
-    let desk = Desk::new(Arc::new(web), Arc::new(Keychain), &folders.config, None, || String::new());
+    let desk = Desk::new(Arc::new(web), Arc::new(Keychain), &folders.config, None, String::new);
     let step = |name: &str, work: &mut dyn FnMut() -> String| {
         rows.lock().unwrap().clear();
         *paused.lock().unwrap() = 0.0;

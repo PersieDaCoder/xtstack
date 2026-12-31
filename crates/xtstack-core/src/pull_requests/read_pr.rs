@@ -446,13 +446,12 @@ fn read_code<T>(
     readers.first(read).map(|r| r.0).map_err(|failed| notes(&failed).join("; "))
 }
 
+/// One pull request with its main contributor and their commit count, or why the read failed.
+pub type ContributorReply = (PrKey, Result<Option<(String, u32)>, String>);
+
 /// Reads the main contributor for a batch of pull requests, one commit read per pull request.
 /// Each entry is independent: one failed read leaves only that pull request unloaded for now.
-pub fn load_contributors_with(
-    transport: &dyn Transport,
-    found: Import,
-    keys: &[PrKey],
-) -> Vec<(PrKey, Result<Option<(String, u32)>, String>)> {
+pub fn load_contributors_with(transport: &dyn Transport, found: Import, keys: &[PrKey]) -> Vec<ContributorReply> {
     par_map(keys, |key| {
         let read = || -> Result<Option<(String, u32)>, String> {
             let readers = Readers::open(transport, &found, &key.place)?;

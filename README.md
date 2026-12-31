@@ -252,6 +252,15 @@ cargo run -p xtstack-cli -- --help
 cargo test --workspace
 ```
 
+Set up the commit checks once for each clone. [prek](https://prek.j178.dev) is a Git hook manager written in Rust:
+
+```bash
+brew install prek   # or: cargo install --locked prek
+prek install --allow-missing-config
+```
+
+`git commit` then runs the checks in `prek.toml`: format, lint, type check, unused dependencies, file names and file length. If the formatter changes a file, stage the file and commit again.
+
 A tag such as `v0.1.0` publishes a release from GitHub Actions.
 
 Third-party software: [THIRD-PARTY.md](THIRD-PARTY.md).

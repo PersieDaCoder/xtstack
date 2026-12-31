@@ -44,10 +44,10 @@ pub fn resolve_person(ctx: &Context, place: &Project, wanted: &str) -> Result<Op
         return Ok(None);
     }
     let data = ctx.read(&Read::People { place: place.clone(), wanted: wanted.to_string() });
-    if let Ok(Data::People(people)) = data {
-        if let Some(person) = people.iter().find(|p| p.unique.eq_ignore_ascii_case(wanted) || p.name.eq_ignore_ascii_case(wanted)) {
-            return Ok(Some(person.clone()));
-        }
+    if let Ok(Data::People(people)) = data
+        && let Some(person) = people.iter().find(|p| p.unique.eq_ignore_ascii_case(wanted) || p.name.eq_ignore_ascii_case(wanted))
+    {
+        return Ok(Some(person.clone()));
     }
     if wanted.contains('@') {
         return Ok(Some(Person { id: String::new(), name: wanted.to_string(), unique: wanted.to_string() }));
@@ -115,6 +115,7 @@ fn read_description(text: Option<String>, file: Option<PathBuf>) -> Result<Strin
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create(
     kind: String,
     title: String,

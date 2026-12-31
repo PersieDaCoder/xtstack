@@ -346,7 +346,7 @@ fn the_inbox_search_looks_in_every_tab_and_takes_several_urls() {
     // Typed URLs are still ordered newest-updated first, not by the order they were pasted.
     let mut expected = vec![7, 2];
     let updated = |i: usize| xtstack_core::dates::millis(page.rt.state.prs[i].last_updated()).unwrap_or_default();
-    expected.sort_by(|&a, &b| updated(b).cmp(&updated(a)));
+    expected.sort_by_key(|&i| std::cmp::Reverse(updated(i)));
     assert_eq!(page.rt.state.pr_visible, expected);
     assert!(page.under("pr-missing").contains("north-demo/gone 99999"));
     page.press(Key::Enter, Mods::default());

@@ -25,7 +25,7 @@ impl Talk {
 impl App {
     pub fn talk_mut(&mut self) -> Option<&mut Talk> {
         let key = self.selected.clone()?;
-        Some(self.comments.entry(key).or_insert_with(Talk::new))
+        Some(self.comments.entry(key).or_default())
     }
 
     pub fn talk(&self) -> Option<&Talk> {

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use xtstack_core::data::read_dispatch::Read;
 use xtstack_core::model::PrKey;
+use xtstack_core::pull_requests::read_pr::ContributorReply;
 
 use crate::app::{App, Screen};
 use crate::data::read_queue_state::Want;
@@ -34,7 +35,7 @@ impl App {
         changed
     }
 
-    pub(crate) fn take_contributors(&mut self, results: Vec<(PrKey, Result<Option<(String, u32)>, String>)>) {
+    pub(crate) fn take_contributors(&mut self, results: Vec<ContributorReply>) {
         for (key, result) in results {
             let name = format!("{}/{}/{}", key.place.org, key.repo, key.id);
             match result {

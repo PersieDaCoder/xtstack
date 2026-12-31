@@ -266,12 +266,13 @@ mod tests {
 
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn watch(id: u32, title: &str, author: &str, contributor: &str, status: PrStatus, draft: bool, conflicts: bool, auto: bool) -> PrWatch {
         PrWatch {
             pr: PullRequest {
                 org: "contoso".into(),
                 project: "Alpha".into(),
-                repo: if id % 2 == 0 { "web-demo".into() } else { "api-demo".into() },
+                repo: if id.is_multiple_of(2) { "web-demo".into() } else { "api-demo".into() },
                 account: "me@example.com".into(),
                 id,
                 title: title.into(),

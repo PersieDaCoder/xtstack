@@ -114,10 +114,10 @@ pub fn build_url(org: &str, path: &str, api_version: Option<&str>) -> Result<Str
     if url.scheme() != "https" {
         return Err("only https Azure DevOps addresses are allowed".into());
     }
-    if !url.query_pairs().any(|(name, _)| name.eq_ignore_ascii_case("api-version")) {
-        if let Some(version) = api_version.filter(|v| !v.trim().is_empty()) {
-            url.query_pairs_mut().append_pair("api-version", version.trim());
-        }
+    if !url.query_pairs().any(|(name, _)| name.eq_ignore_ascii_case("api-version"))
+        && let Some(version) = api_version.filter(|v| !v.trim().is_empty())
+    {
+        url.query_pairs_mut().append_pair("api-version", version.trim());
     }
     Ok(url.to_string())
 }

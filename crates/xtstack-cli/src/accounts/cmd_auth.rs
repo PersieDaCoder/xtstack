@@ -200,7 +200,7 @@ fn login(projects: Vec<String>, pat_stdin: bool, expires: Option<String>, ctx: &
     let first = match ctx
         .desk
         .run(Order::Verify { org: org.clone(), projects: vec![], token: Some(token.clone()), expect: expect.clone() })
-        .map_err(|t| trouble_text(t))?
+        .map_err(trouble_text)?
     {
         Done::Verdict(verdict) => verdict,
         _ => return Err("unexpected verify reply".into()),
@@ -234,7 +234,7 @@ fn login(projects: Vec<String>, pat_stdin: bool, expires: Option<String>, ctx: &
                 token: Some(token.clone()),
                 expect: Some(first.account.clone()),
             })
-            .map_err(|t| trouble_text(t))?
+            .map_err(trouble_text)?
         {
             Done::Verdict(verdict) => verdict,
             _ => return Err("unexpected verify reply".into()),
@@ -251,7 +251,7 @@ fn login(projects: Vec<String>, pat_stdin: bool, expires: Option<String>, ctx: &
     let mut with_holder = book.clone();
     with_holder.put(holder.clone(), Vec::new());
     let places: Vec<Place> = picked.iter().map(|project| Place { confirmed: true, ..with_holder.suggest(&org, project) }).collect();
-    let saved = ctx.desk.run(Order::Save { holder, places, token: Some(token) }).map_err(|t| trouble_text(t))?;
+    let saved = ctx.desk.run(Order::Save { holder, places, token: Some(token) }).map_err(trouble_text)?;
     let Done::Book { book, notes, .. } = saved else { return Err("unexpected save reply".into()) };
     let projects: Vec<String> = book.holders.iter().find(|h| h.is(&org, &verdict.account)).map(|h| h.projects()).unwrap_or_default();
     if ctx.format.json {
@@ -268,7 +268,7 @@ fn login(projects: Vec<String>, pat_stdin: bool, expires: Option<String>, ctx: &
 fn whoami(ctx: &Context) -> Result<(), String> {
     let org = ctx.org()?;
     let account = Some(selected_account(ctx, &org)?);
-    match ctx.desk.run(Order::Verify { org: org.clone(), projects: vec![], token: None, expect: account }).map_err(|t| trouble_text(t))? {
+    match ctx.desk.run(Order::Verify { org: org.clone(), projects: vec![], token: None, expect: account }).map_err(trouble_text)? {
         Done::Verdict(v) => {
             if ctx.format.json {
                 ctx.format.value(&json!({"org": v.org, "account": v.account, "display_name": v.display_name, "id": v.id, "projects": v.projects, "listing": v.listing.reach.name()}));
@@ -284,7 +284,7 @@ fn whoami(ctx: &Context) -> Result<(), String> {
 fn check(ctx: &Context) -> Result<(), String> {
     let org = ctx.org()?;
     let account = selected_account(ctx, &org)?;
-    match ctx.desk.run(Order::Check { org: org.clone(), account: account.clone() }).map_err(|t| trouble_text(t))? {
+    match ctx.desk.run(Order::Check { org: org.clone(), account: account.clone() }).map_err(trouble_text)? {
         Done::Book { book, notes, .. } => {
             let holder = book.holder(&org, &account);
             if ctx.format.json {
@@ -329,7 +329,7 @@ fn check(ctx: &Context) -> Result<(), String> {
 fn enable(on: bool, ctx: &Context) -> Result<(), String> {
     let org = ctx.org()?;
     let account = selected_account(ctx, &org)?;
-    let saved = ctx.desk.run(Order::Enable { org, account, on }).map_err(|t| trouble_text(t))?;
+    let saved = ctx.desk.run(Order::Enable { org, account, on }).map_err(trouble_text)?;
     let Done::Book { book, notes, .. } = saved else { return Err("unexpected reply".into()) };
     print_book(&book, ctx, &notes);
     Ok(())
@@ -341,14 +341,14 @@ fn remove(ctx: &Context) -> Result<(), String> {
     if !ctx.confirm(&format!("Remove {account} on {org} and delete its stored PAT."))? {
         return Ok(());
     }
-    let saved = ctx.desk.run(Order::Remove { org, account }).map_err(|t| trouble_text(t))?;
+    let saved = ctx.desk.run(Order::Remove { org, account }).map_err(trouble_text)?;
     let Done::Book { book, notes, .. } = saved else { return Err("unexpected reply".into()) };
     print_book(&book, ctx, &notes);
     Ok(())
 }
 
 fn import(ctx: &Context) -> Result<(), String> {
-    match ctx.desk.run(Order::Import).map_err(|t| trouble_text(t))? {
+    match ctx.desk.run(Order::Import).map_err(trouble_text)? {
         Done::Book { book, notes, .. } => {
             print_book(&book, ctx, &notes);
             Ok(())
@@ -378,7 +378,7 @@ fn route(work: Option<String>, code: Option<String>, ctx: &Context) -> Result<()
         return Err("pass --work and/or --code".into());
     }
     place.confirmed = true;
-    let saved = ctx.desk.run(Order::Route(place)).map_err(|t| trouble_text(t))?;
+    let saved = ctx.desk.run(Order::Route(place)).map_err(trouble_text)?;
     let Done::Book { book, notes, .. } = saved else { return Err("unexpected reply".into()) };
     print_book(&book, ctx, &notes);
     Ok(())
@@ -391,7 +391,7 @@ fn add_project(name: Option<String>, ctx: &Context) -> Result<(), String> {
     let verify = match ctx
         .desk
         .run(Order::Verify { org: org.clone(), projects: vec![project.clone()], token: None, expect: Some(account.clone()) })
-        .map_err(|t| trouble_text(t))?
+        .map_err(trouble_text)?
     {
         Done::Verdict(verdict) => verdict,
         _ => return Err("unexpected verify reply".into()),
@@ -402,7 +402,7 @@ fn add_project(name: Option<String>, ctx: &Context) -> Result<(), String> {
     let mut with_holder = book.clone();
     with_holder.put(holder.clone(), Vec::new());
     let place = Place { confirmed: true, ..with_holder.suggest(&org, &project) };
-    let saved = ctx.desk.run(Order::Save { holder, places: vec![place], token: None }).map_err(|t| trouble_text(t))?;
+    let saved = ctx.desk.run(Order::Save { holder, places: vec![place], token: None }).map_err(trouble_text)?;
     let Done::Book { book, notes, .. } = saved else { return Err("unexpected reply".into()) };
     print_book(&book, ctx, &notes);
     Ok(())
@@ -414,7 +414,7 @@ fn drop_project(name: Option<String>, ctx: &Context) -> Result<(), String> {
     if !ctx.confirm(&format!("Remove project {org}/{project} from routes and account access."))? {
         return Ok(());
     }
-    let saved = ctx.desk.run(Order::DropProject { org, project }).map_err(|t| trouble_text(t))?;
+    let saved = ctx.desk.run(Order::DropProject { org, project }).map_err(trouble_text)?;
     let Done::Book { book, notes, .. } = saved else { return Err("unexpected reply".into()) };
     print_book(&book, ctx, &notes);
     Ok(())

@@ -35,6 +35,7 @@ pub fn check_box(k: &Kit, key: &'static str, name: &'static str, on: bool, flip:
         .child(words(name, body_style(), t.ink))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn input(
     k: &Kit,
     key: &'static str,

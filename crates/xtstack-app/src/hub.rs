@@ -33,7 +33,7 @@ pub type Post = Arc<dyn Fn(Change) + Send + Sync>;
 pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>);
 
 pub enum Chore {
-    Keep(Keep),
+    Keep(Box<Keep>),
     Forget(String, String),
     Flush(Sender<()>),
 }
@@ -175,7 +175,7 @@ impl Hub {
         s.restore(Stored::read(&self.shelf));
         let chores = self.chores.clone();
         s.dash.keeper = Some(Arc::new(move |what| {
-            let _ = chores.send(Chore::Keep(what));
+            let _ = chores.send(Chore::Keep(Box::new(what)));
         }));
         let last = self.clone();
         s.dash.flusher = Some(Arc::new(move || last.flush()));

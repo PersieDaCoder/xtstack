@@ -19,6 +19,7 @@ use crate::work_items::item_preview_view::{pending, review_button};
 struct CardKey(String);
 
 /// A quiet picker: the value sits on a single hairline and opens the same menu as the shared picker.
+#[allow(clippy::too_many_arguments)]
 fn quiet_picker(
     s: &App,
     k: &Kit,

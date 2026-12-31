@@ -45,7 +45,7 @@ fn open_pr(page: &mut Page, fit: impl Fn(&xtstack_core::model::PullRequest) -> b
             .iter()
             .copied()
             .find(|&i| fit(&s.prs[i]))
-            .unwrap_or_else(|| s.prs.iter().position(|pr| fit(pr)).expect("no matching demo pull request"));
+            .unwrap_or_else(|| s.prs.iter().position(fit).expect("no matching demo pull request"));
         let key = s.pr_key(at);
         s.open_pr_key(&key);
         s.show_page(PrPage::Overview);
@@ -78,7 +78,7 @@ fn conflicted_rows_say_merge_conflicts_even_when_comments_are_resolved() {
         .into_iter()
         .find(|e| e.key.as_deref() == Some("conflicts") && e.path.starts_with(&root))
         .expect("no merge-conflict indicator on the row");
-    assert_eq!(badge.rect[0] >= 0.0 && badge.rect[2] > 0.0, true, "conflict indicator is not visible: {:?}", badge.rect);
+    assert!(badge.rect[0] >= 0.0 && badge.rect[2] > 0.0, "conflict indicator is not visible: {:?}", badge.rect);
     assert!(
         badge.help.as_deref().is_some_and(|h| h.contains("merge conflicts") && h.contains("cannot merge")),
         "conflict indicator does not explain itself: {:?}",
