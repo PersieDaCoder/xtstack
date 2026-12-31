@@ -85,7 +85,7 @@ fn quoted(value: &str) -> String {
 fn changed_wiql(session: &Session, projects: &[String], ask: &PulseAsk) -> String {
     let org = &session.connection.org;
     let names: Vec<String> = projects.iter().map(|p| quoted(p)).collect();
-    let mut any = vec!["[System.AssignedTo] = @Me".to_string()];
+    let mut any = vec!["[System.AssignedTo] = @Me".to_string(), "[System.Id] IN (@RecentMentions)".to_string()];
     let ids: Vec<String> = ask.items.iter().filter(|(o, _)| o.eq_ignore_ascii_case(org)).take(KNOWN_LIMIT).map(|(_, id)| id.to_string()).collect();
     if !ids.is_empty() {
         any.push(format!("[System.Id] IN ({})", ids.join(", ")));

@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::home::{HomeData, Marks, Switches};
+use crate::home::{HomeData, Marks, Switches, Told};
 use crate::model::{PrKey, Project, Snapshot, Vote};
 use crate::write::{ItemPatch, NewItem, NewPr, Note};
 
@@ -448,6 +448,14 @@ impl Shelf {
         self.put("marks.json", marks)
     }
 
+    pub fn told(&self) -> Result<Vec<Told>, String> {
+        self.get("notifications.json").map(Option::unwrap_or_default)
+    }
+
+    pub fn save_told(&self, told: &[Told]) -> Result<(), String> {
+        self.put("notifications.json", &told)
+    }
+
     pub fn settings(&self) -> Result<Settings, String> {
         self.get("settings.json").map(Option::unwrap_or_default)
     }
@@ -501,7 +509,7 @@ impl Shelf {
         {
             comment.body.clear();
         }
-        for watch in &mut data.items {
+        for watch in data.items.iter_mut().chain(&mut data.mentions) {
             watch.item.description_html.clear();
             watch.item.acceptance_html.clear();
         }
@@ -524,10 +532,20 @@ impl Shelf {
             }
             _ => {}
         }
+        let mut told = self.told()?;
+        let count = told.len();
+        told.retain(|t| {
+            let (org, account) = t.event.target.reader();
+            !gone(org, account)
+        });
+        if told.len() < count {
+            self.save_told(&told)?;
+        }
         if let Some(mut cached) = self.home()? {
             let data = &mut cached.data;
             data.prs.retain(|p| !gone(&p.pr.org, &p.pr.account));
             data.items.retain(|i| !gone(&i.item.org, &i.item.account));
+            data.mentions.retain(|i| !gone(&i.item.org, &i.item.account));
             data.me.retain(|m| !gone(&m.org, &m.account));
             self.put("home.json", &cached)?;
         }

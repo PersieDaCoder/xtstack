@@ -168,6 +168,20 @@ pub const ALL: &[Scene] = &[
         s.font_picks[0].step(rune_kit::ComboboxEvent::Toggle { current: None });
     }),
     ("work", |_| {}),
+    ("bell", |s| {
+        s.go(Screen::Home);
+        s.open_menu = Some(crate::app::BELL);
+    }),
+    ("bell-blocked", |s| {
+        s.go(Screen::Home);
+        s.dash.banners = Some(false);
+        s.open_menu = Some(crate::app::BELL);
+    }),
+    ("bell-empty", |s| {
+        s.go(Screen::Home);
+        s.dash.told.clear();
+        s.open_menu = Some(crate::app::BELL);
+    }),
     ("work-columns", |s| s.open_menu = Some("work-columns")),
     ("work-gruvbox", |s| {
         s.dash.settings.theme = ThemeChoice::Gruvbox;

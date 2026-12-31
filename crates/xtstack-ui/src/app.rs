@@ -37,6 +37,7 @@ mod settings;
 mod shelf;
 mod shots;
 mod talk;
+mod told;
 mod troubles;
 mod updates;
 mod writes;
@@ -45,6 +46,7 @@ pub use accounts::{
     ADD_PLACE, Flow, Goal, Keyring, Sender, Step, WARN_DAYS, Wait, days_left, left_text,
 };
 pub use agent::Agent;
+pub use told::BELL;
 pub use board::{Board, Totals, is_done};
 pub use create::{CREATE_TITLE, KINDS, NewItem, template};
 pub use dash::{
@@ -2069,7 +2071,8 @@ impl App {
                 false,
             ),
             Screen::Accounts => self.focus_accounts(tx),
-            Screen::Item => {}
+            // Without this, the focus goes to the last control of the top row, and Enter presses it.
+            Screen::Item => tx.blur(),
         }
     }
 
@@ -2264,6 +2267,15 @@ impl App {
             && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift);
         if reload || ev.is_command('r') && !ev.mods.shift {
             self.sync_now();
+            return true;
+        }
+        if self.open_menu == Some(BELL) && ev.key == Key::Escape {
+            self.open_menu = None;
+            tx.focus(BELL, true);
+            return true;
+        }
+        if ev.is_command('n') && ev.mods.shift {
+            self.flip_bell(tx);
             return true;
         }
         if ev.is_command('c') && ev.mods.shift {
