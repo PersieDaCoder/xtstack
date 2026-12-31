@@ -2,18 +2,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
-use xtstack_core::accounts::{Book, Desk, Done, Order, Trouble, parse_address};
-use xtstack_core::cache::Cached;
-use xtstack_core::client::{Transport, UreqTransport};
-use xtstack_core::credentials::{Connection, Import, Secret};
+use xtstack_core::accounts::account_book::{Book, parse_address};
+use xtstack_core::accounts::account_desk::{Desk, Done, Order, Trouble};
+use xtstack_core::accounts::check_access::verify_with;
+use xtstack_core::accounts::credentials::{Connection, Import, Secret};
+use xtstack_core::ado_http::cache::Cached;
+use xtstack_core::ado_http::client::{Transport, UreqTransport};
+use xtstack_core::ado_http::reuse::Reuse;
+use xtstack_core::data::read_dispatch::{Data, Read, read_with};
+use xtstack_core::data::write_dispatch::{Receipt, Write, write_with};
+use xtstack_core::data::write_errors::WriteError;
 use xtstack_core::dates::utc;
-use xtstack_core::live::{Data, Read, read_with, verify_with};
 use xtstack_core::model::Project;
-use xtstack_core::reuse::Reuse;
-use xtstack_core::write::{Receipt, Write, WriteError, write_with};
 use xtstack_platform::{Folders, Keychain};
 
-use crate::output::Format;
+use crate::output::output_format::Format;
 
 #[derive(Clone, Debug, Default)]
 pub struct Options {
@@ -53,13 +56,7 @@ impl Context {
         }
         let transport = Arc::new(Reuse::new(Cached::new(UreqTransport::new(true))));
         let vault = Arc::new(Keychain);
-        let desk = Desk::new(
-            transport.clone(),
-            vault,
-            &folders.config,
-            Some(folders.old_pats.clone()),
-            || utc(SystemTime::now()),
-        );
+        let desk = Desk::new(transport.clone(), vault, &folders.config, Some(folders.old_pats.clone()), || utc(SystemTime::now()));
         let format = Format { json: options.json, quiet: options.quiet };
         let env_pat = std::env::var("XTSTACK_PAT").ok().filter(|p| !p.trim().is_empty());
         Ok(Self { options, format, folders, transport, desk, env_pat, env_import: OnceLock::new() })
@@ -88,13 +85,7 @@ impl Context {
         }
         let project = self.options.project.clone().unwrap_or_default();
         Ok(Import {
-            connections: vec![Connection {
-                key: "env".into(),
-                org,
-                project,
-                token,
-                account: Some(verdict.account),
-            }],
+            connections: vec![Connection { key: "env".into(), org, project, token, account: Some(verdict.account) }],
             problems: Vec::new(),
             routes: Vec::new(),
         })
@@ -119,7 +110,7 @@ impl Context {
             self.transport.forget();
             let result = write_with(self.transport(), &found, write, reviewed);
             let at = utc(SystemTime::now());
-            xtstack_core::accounts::audit_write(&self.folders.config.join("audit.jsonl"), write, &result, &at);
+            xtstack_core::accounts::account_desk::audit_write(&self.folders.config.join("audit.jsonl"), write, &result, &at);
             result
         } else {
             self.desk.write(write, reviewed)
@@ -208,10 +199,15 @@ impl Context {
             return Ok(Project { org: org.into(), project: project.into(), account });
         }
         let Some(acting) = route else {
-            return Err(format!("no writing account is set for {org}/{project}; run `xtstack auth route --org {org} --project \"{project}\" --work <account>`{}", if code { " --code <account>" } else { "" }));
+            return Err(format!(
+                "no writing account is set for {org}/{project}; run `xtstack auth route --org {org} --project \"{project}\" --work <account>`{}",
+                if code { " --code <account>" } else { "" }
+            ));
         };
         if !acting.confirmed {
-            return Err(format!("the route for {org}/{project} is not confirmed; run `xtstack auth route --org {org} --project \"{project}\"` to confirm it"));
+            return Err(format!(
+                "the route for {org}/{project} is not confirmed; run `xtstack auth route --org {org} --project \"{project}\"` to confirm it"
+            ));
         }
         if let Some(account) = &self.options.account
             && !acting.account.eq_ignore_ascii_case(account)
@@ -234,7 +230,7 @@ impl Context {
             "what": ["api", method],
             "result": result,
         });
-        let _ = xtstack_core::store::record_audit(&self.folders.config.join("audit.jsonl"), &line);
+        let _ = xtstack_core::storage::write_log::record_audit(&self.folders.config.join("audit.jsonl"), &line);
     }
 
     pub fn confirm(&self, what: &str) -> Result<bool, String> {
@@ -258,11 +254,7 @@ impl Context {
         let _ = std::io::stderr().flush();
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
-        if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            Ok(true)
-        } else {
-            Err("cancelled".into())
-        }
+        if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") { Ok(true) } else { Err("cancelled".into()) }
     }
 }
 
@@ -271,9 +263,5 @@ pub fn normalise_org(text: &str) -> Result<String, String> {
 }
 
 pub fn trouble_text(trouble: Trouble) -> String {
-    if trouble.fix.is_empty() {
-        trouble.cause
-    } else {
-        format!("{} {}", trouble.cause, trouble.fix)
-    }
+    if trouble.fix.is_empty() { trouble.cause } else { format!("{} {}", trouble.cause, trouble.fix) }
 }

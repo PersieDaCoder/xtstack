@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod agent;
+mod gui_channel;
 mod hub;
 
 use std::process::ExitCode;
@@ -8,16 +8,16 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::SystemTime;
 
-use xtstack_core::accounts::Desk;
-use xtstack_core::cache::Cached;
-use xtstack_core::client::UreqTransport;
-use xtstack_core::reuse::Reuse;
-use xtstack_core::store::Shelf;
-use xtstack_ui::app::{App as State, Mode, Screen};
 use rune::{App, Chrome, CloseResponse, QuitResponse};
+use xtstack_core::accounts::account_desk::Desk;
+use xtstack_core::ado_http::cache::Cached;
+use xtstack_core::ado_http::client::UreqTransport;
+use xtstack_core::ado_http::reuse::Reuse;
+use xtstack_core::storage::store::Shelf;
+use xtstack_ui::app::{App as State, Mode, Screen};
 
-use xtstack_platform::{Folders, Keychain, keychain_smoke};
 use hub::{Hub, Post, clicked, keep_house};
+use xtstack_platform::{Folders, Keychain, keychain_smoke};
 
 const APP_ID: &str = "dev.xtstack.app";
 
@@ -69,7 +69,15 @@ fn run_live() -> ExitCode {
     let (chores, work) = channel();
     let (house, teller) = (shelf.clone(), post.clone());
     std::thread::spawn(move || keep_house(&house, &teller, work));
-    let hub = Hub { desk, shelf, queries: folder.join("queries.json"), data, post, spawn: |name, work| drop(rune::task::spawn(name, work)), chores };
+    let hub = Hub {
+        desk,
+        shelf,
+        queries: folder.join("queries.json"),
+        data,
+        post,
+        spawn: |name, work| drop(rune::task::spawn(name, work)),
+        chores,
+    };
     let clicks = hub.post.clone();
     rune_notify::on_click(move |click| {
         if let Some((target, thread)) = clicked(&click) {
@@ -81,7 +89,7 @@ fn run_live() -> ExitCode {
         }
     });
     let raise = handle_front.clone();
-    agent::listen(&hub.data, false, hub.post.clone(), Arc::new(move || raise.focus()));
+    gui_channel::listen(&hub.data, false, hub.post.clone(), Arc::new(move || raise.focus()));
     app.on_ready(move |_| {
         let ready = hub.clone();
         (hub.post)(Box::new(move |s, tx| ready.install(s, tx)));
@@ -131,7 +139,7 @@ fn main() -> ExitCode {
     let staged = has("--scene");
     if let Some(folders) = Folders::find() {
         let (raise, asked) = (handle.clone(), handle.clone());
-        agent::listen(&folders.data, true, Arc::new(move |change| asked.update(change)), Arc::new(move || raise.focus()));
+        gui_channel::listen(&folders.data, true, Arc::new(move |change| asked.update(change)), Arc::new(move || raise.focus()));
     }
     app.on_ready(move |_| {
         if !staged {

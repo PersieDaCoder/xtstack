@@ -6,9 +6,7 @@ use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResu
 use rune::{HtmlImage, HtmlOptions, HtmlPill, TextEdit};
 
 pub fn through_rune(html: &str) -> String {
-    let import = HtmlOptions::default()
-        .allow_color(true)
-        .import_images(|src, alt| Some(HtmlPill::from_alt(src, alt)));
+    let import = HtmlOptions::default().allow_color(true).import_images(|src, alt| Some(HtmlPill::from_alt(src, alt)));
     let export = HtmlOptions::default().export_images(|id, label| Some(HtmlImage::new(id).pill_alt(label)));
     TextEdit::from_html_with(html, import).to_html_with(export)
 }
@@ -89,8 +87,7 @@ fn is_block(name: &str) -> bool {
 
 impl Fingerprint {
     fn close_block(&mut self, index: usize) {
-        let inline: Vec<(String, Vec<String>)> =
-            self.stack.split_off(index).into_iter().filter(|f| !is_block(&f.0)).collect();
+        let inline: Vec<(String, Vec<String>)> = self.stack.split_off(index).into_iter().filter(|f| !is_block(&f.0)).collect();
         self.stack.extend(inline);
     }
 
@@ -118,8 +115,7 @@ impl Fingerprint {
 
     fn context(&self) -> String {
         let has = |n: &str| self.stack.iter().any(|f| f.0 == n);
-        let lists: Vec<&str> =
-            self.stack.iter().filter(|f| f.0 == "ul" || f.0 == "ol").map(|f| f.0.as_str()).collect();
+        let lists: Vec<&str> = self.stack.iter().filter(|f| f.0 == "ul" || f.0 == "ol").map(|f| f.0.as_str()).collect();
         let mut marks: BTreeSet<&str> = BTreeSet::new();
         for mark in self.stack.iter().flat_map(|f| f.1.iter()) {
             match mark.strip_prefix('-') {
@@ -151,8 +147,7 @@ impl TokenSink for Sink {
                 let name = tag.name.to_string();
                 let block = is_block(&name);
                 state.broken |= block;
-                let attributes: Vec<(String, String)> =
-                    tag.attrs.iter().map(|a| (a.name.local.to_string(), a.value.to_string())).collect();
+                let attributes: Vec<(String, String)> = tag.attrs.iter().map(|a| (a.name.local.to_string(), a.value.to_string())).collect();
                 if tag.kind == TagKind::EndTag {
                     if let Some(index) = state.stack.iter().rposition(|f| f.0 == name) {
                         if block {
@@ -162,9 +157,7 @@ impl TokenSink for Sink {
                         }
                     }
                 } else if name == "img" {
-                    let value = |key: &str| {
-                        attributes.iter().find(|a| a.0 == key).map_or(String::new(), |a| a.1.clone())
-                    };
+                    let value = |key: &str| attributes.iter().find(|a| a.0 == key).map_or(String::new(), |a| a.1.clone());
                     let context = state.context();
                     let size = format!("{} {}", value("width"), value("height"));
                     state.out.push(format!("image {} {} {size} {context}", value("src"), value("alt")));

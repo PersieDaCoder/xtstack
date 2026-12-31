@@ -8,14 +8,25 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use url::Url;
-use xtstack_core::client::{HttpRequest, HttpResponse, Method, Transport};
-use xtstack_core::credentials::{Connection, Import, Secret};
-use xtstack_core::home::{Due, HomeData, Pace};
-use xtstack_core::live::{self, HomeAsk, Limits, Link, Read, Request};
+use xtstack_core::accounts::account_book::Place;
+use xtstack_core::accounts::check_access;
+use xtstack_core::accounts::credentials::{Connection, Import, Secret};
+use xtstack_core::ado_http::client::{HttpRequest, HttpResponse, Method, Transport};
+use xtstack_core::ado_http::read_helpers::Limits;
+use xtstack_core::ado_http::reuse::Reuse;
+use xtstack_core::data::read_dispatch::{Read, Request};
+use xtstack_core::data::write_dispatch::{Write, write_with};
+use xtstack_core::data::write_edits::{FieldEdit, ItemPatch, Spot, field};
+use xtstack_core::data::{read_dispatch, read_snapshot};
+use xtstack_core::home::home_data::HomeData;
+use xtstack_core::home::home_schedule::{Due, Pace};
+use xtstack_core::home::read_home;
+use xtstack_core::home::read_home::HomeAsk;
 use xtstack_core::model::*;
-use xtstack_core::reuse::Reuse;
-use xtstack_core::accounts::Place;
-use xtstack_core::write::{FieldEdit, ItemPatch, Spot, Write, field, write_with};
+use xtstack_core::pull_requests::read_pr_files;
+use xtstack_core::sprint::read_sprints;
+use xtstack_core::work_items::read_item;
+use xtstack_core::work_items::search_items::Link;
 
 use super::meter::{Meter, Stats};
 
@@ -37,12 +48,24 @@ pub fn found() -> Import {
         token: Secret::new(format!("tok-{org}")),
         account: Some(ME.into()),
     };
-    let route = |(org, project, _): &(&str, &str, u64)| Place { org: (*org).into(), project: (*project).into(), work: Some(ME.into()), code: Some(ME.into()), confirmed: true };
+    let route = |(org, project, _): &(&str, &str, u64)| Place {
+        org: (*org).into(),
+        project: (*project).into(),
+        work: Some(ME.into()),
+        code: Some(ME.into()),
+        confirmed: true,
+    };
     Import { connections: PLACES.iter().map(connection).collect(), routes: PLACES.iter().map(route).collect(), problems: Vec::new() }
 }
 
 fn ok(body: Value) -> HttpResponse {
-    HttpResponse { status: 200, content_type: "application/json".into(), retry_after: None, body: body.to_string().into_bytes(), too_large: false }
+    HttpResponse {
+        status: 200,
+        content_type: "application/json".into(),
+        retry_after: None,
+        body: body.to_string().into_bytes(),
+        too_large: false,
+    }
 }
 
 fn all(values: Vec<Value>) -> HttpResponse {
@@ -131,7 +154,9 @@ fn answer(request: &HttpRequest) -> Option<HttpResponse> {
     let parts: Vec<String> = url.path_segments()?.map(|p| p.replace("%20", " ")).collect();
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     if url.host_str()? == "api.github.com" {
-        return Some(ok(json!({"tag_name": "v0.1.0", "name": "XTStack 0.1.0", "html_url": "https://github.com/PersieDaCoder/xtstack/releases/tag/v0.1.0"})));
+        return Some(ok(
+            json!({"tag_name": "v0.1.0", "name": "XTStack 0.1.0", "html_url": "https://github.com/PersieDaCoder/xtstack/releases/tag/v0.1.0"}),
+        ));
     }
     let org = *parts.first()?;
     let at = parts.iter().position(|p| *p == "_apis")?;
@@ -217,7 +242,17 @@ fn ask(deep: bool, before: Option<&HomeData>) -> HomeAsk {
 }
 
 fn item_ref(id: u32) -> ItemRef {
-    ItemRef { org: "contoso".into(), project: "Alpha".into(), account: ME.into(), id, kind: "Task".into(), title: String::new(), state: "Active".into(), assigned_to: String::new(), remaining: None }
+    ItemRef {
+        org: "contoso".into(),
+        project: "Alpha".into(),
+        account: ME.into(),
+        id,
+        kind: "Task".into(),
+        title: String::new(),
+        state: "Active".into(),
+        assigned_to: String::new(),
+        remaining: None,
+    }
 }
 
 /// The app's transport over the meter, or the meter alone to see what the reads ask for.
@@ -272,18 +307,18 @@ impl Rig {
 /// What the deep tick starts: Home and the snapshot, side by side.
 fn home_and_snapshot(m: &dyn Transport, before: Option<&HomeData>) -> (HomeData, Snapshot) {
     std::thread::scope(|scope| {
-        let home = scope.spawn(|| live::load_home_with(m, found(), &ask(true, before)).data);
-        let snapshot = live::load_snapshot_with(m, found()).0;
+        let home = scope.spawn(|| read_home::load_home_with(m, found(), &ask(true, before)).data);
+        let snapshot = read_snapshot::load_snapshot_with(m, found()).0;
         (home.join().expect("home"), snapshot)
     })
 }
 
 fn read(meter: &dyn Transport, what: Read) {
-    live::read_with(meter, found(), &what).unwrap_or_else(|e| panic!("{what:?}: {e}"));
+    read_dispatch::read_with(meter, found(), &what).unwrap_or_else(|e| panic!("{what:?}: {e}"));
 }
 
 fn screen(meter: &dyn Transport, request: Request) {
-    live::answer_with(meter, found(), &request).unwrap_or_else(|e| panic!("{request:?}: {e}"));
+    read_dispatch::answer_with(meter, found(), &request).unwrap_or_else(|e| panic!("{request:?}: {e}"));
 }
 
 fn send(meter: &dyn Transport, write: Write) {
@@ -313,21 +348,21 @@ pub fn actions(delay: Duration, reuse: bool) -> Vec<Measured> {
 
     // What App::tick and Hub::install start at launch: Home, the snapshot and the update check.
     let (home, snapshot) = action!("startup", |m| std::thread::scope(|scope| {
-        scope.spawn(|| xtstack_core::update::check(m).expect("update"));
+        scope.spawn(|| xtstack_core::settings::release_check::check(m).expect("update"));
         home_and_snapshot(m, None)
     }));
     action!("home: refresh by hand", |m| {
         m.forget();
-        live::load_home_with(m, found(), &ask(true, Some(&home)));
+        read_home::load_home_with(m, found(), &ask(true, Some(&home)));
     });
-    action!("home: poll, lists (2 min)", |m| live::load_home_with(m, found(), &ask(false, Some(&home))));
-    action!("home: poll, deep (5 min)", |m| live::load_home_with(m, found(), &ask(true, Some(&home))));
-    action!("snapshot (lists refresh)", |m| live::load_snapshot_with(m, found()));
+    action!("home: poll, lists (2 min)", |m| read_home::load_home_with(m, found(), &ask(false, Some(&home))));
+    action!("home: poll, deep (5 min)", |m| read_home::load_home_with(m, found(), &ask(true, Some(&home))));
+    action!("snapshot (lists refresh)", |m| read_snapshot::load_snapshot_with(m, found()));
     action!("tick: 5 min (deep + snapshot)", |m| home_and_snapshot(m, Some(&home)));
 
     let open_item = |m: &dyn Transport| {
         std::thread::scope(|scope| {
-            scope.spawn(|| live::load_item_detail_with(m, found(), &item_ref(1001)).expect("detail"));
+            scope.spawn(|| read_item::load_item_detail_with(m, found(), &item_ref(1001)).expect("detail"));
             scope.spawn(|| read(m, Read::Form(item_ref(1001))));
             scope.spawn(|| read(m, Read::Kinds(place("Alpha"))));
             scope.spawn(|| read(m, Read::Kind { place: place("Alpha"), kind: "Task".into() }));
@@ -339,7 +374,7 @@ pub fn actions(delay: Duration, reuse: bool) -> Vec<Measured> {
     let key = pr.key();
     let open_pull = |m: &dyn Transport| {
         std::thread::scope(|scope| {
-            scope.spawn(|| live::load_pr_detail_with(m, found(), &pr, Limits::default()).expect("diff"));
+            scope.spawn(|| read_pr_files::load_pr_detail_with(m, found(), &pr, Limits::default()).expect("diff"));
             scope.spawn(|| read(m, Read::Overview(key.clone())));
             scope.spawn(|| read(m, Read::Builds(key.clone())));
         })
@@ -348,10 +383,14 @@ pub fn actions(delay: Duration, reuse: bool) -> Vec<Measured> {
     action!("compare iterations", |m| read(m, Read::Compare { pr: Box::new(pr.clone()), from: 1, to: 3 }));
     action!("open pull request again", open_pull);
 
-    let sprint = action!("sprint: plan", |m| live::load_sprints_with(m, found(), &place("Alpha"), None).expect("plan")).sprints.remove(0);
+    let sprint =
+        action!("sprint: plan", |m| read_sprints::load_sprints_with(m, found(), &place("Alpha"), None).expect("plan")).sprints.remove(0);
     action!("sprint: items", |m| screen(m, Request::SprintItems { place: place("Alpha"), team: None, sprint: sprint.clone() }));
     action!("query: saved list", |m| screen(m, Request::Queries { place: place("Alpha") }));
-    action!("query: run", |m| screen(m, Request::Run { place: place("Alpha"), team: None, text: "SELECT [System.Id] FROM WorkItems".into() }));
+    action!("query: run", |m| screen(
+        m,
+        Request::Run { place: place("Alpha"), team: None, text: "SELECT [System.Id] FROM WorkItems".into() }
+    ));
     action!("search words", |m| read(m, Read::Search { place: place("Alpha"), words: "faster".into() }));
     action!("open by number", |m| read(m, Read::Any(Link::Bare(101))));
     action!("changed items", |m| read(m, Read::Changed { place: place("Alpha"), since: TODAY.into(), known: vec![1001, 1002] }));
@@ -366,20 +405,29 @@ pub fn actions(delay: Duration, reuse: bool) -> Vec<Measured> {
     // A CLI command is its own process, so it starts with nothing kept.
     action!("cli: pr list", |m| {
         m.forget();
-        live::load_home_with(m, found(), &HomeAsk { prs_only: true, ..HomeAsk::default() })
+        read_home::load_home_with(m, found(), &HomeAsk { prs_only: true, ..HomeAsk::default() })
     });
     // `xtstack auth login` with all projects: verify once to list them, then verify them.
     // `Desk::run` forgets before each, so both reach the server.
     action!("auth login (verify x2)", |m| {
         let token = Secret::new("tok-contoso".into());
         m.forget();
-        let first = live::verify_with(m, "contoso", &token, &[]).expect("verify");
+        let first = check_access::verify_with(m, "contoso", &token, &[]).expect("verify");
         m.forget();
-        live::verify_with(m, "contoso", &token, &first.projects).expect("verify projects");
+        check_access::verify_with(m, "contoso", &token, &first.projects).expect("verify projects");
     });
 
     let spot = Spot { place: place("Alpha"), id: 1001 };
-    action!("write: update item", |m| send(m, Write::Update(ItemPatch { place: spot.place.clone(), id: 1001, rev: 3, edits: vec![FieldEdit::text(field::TITLE, "New title")], links: Vec::new() })));
+    action!("write: update item", |m| send(
+        m,
+        Write::Update(ItemPatch {
+            place: spot.place.clone(),
+            id: 1001,
+            rev: 3,
+            edits: vec![FieldEdit::text(field::TITLE, "New title")],
+            links: Vec::new()
+        })
+    ));
     action!("write: comment", |m| send(m, Write::Comment { spot: spot.clone(), html: "<p>hi</p>".into() }));
     action!("write: PR vote", |m| send(m, Write::Vote { pr: key.clone(), seen: 3, vote: Vote::Approved }));
     out
@@ -400,7 +448,7 @@ pub fn idle_hour(reuse: bool) -> (usize, usize, Stats) {
         rig.at(second);
         let (stats, next) = rig.measure(|m| match due {
             Due::Deep => home_and_snapshot(m, Some(&home)).0,
-            Due::Lists => live::load_home_with(m, found(), &ask(false, Some(&home))).data,
+            Due::Lists => read_home::load_home_with(m, found(), &ask(false, Some(&home))).data,
         });
         match due {
             Due::Deep => deep += 1,

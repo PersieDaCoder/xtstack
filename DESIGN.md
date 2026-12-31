@@ -70,7 +70,7 @@ Green is not a UI colour. Success and additions are Limb/Glacier; approved and r
 
 ### 3.2 Theme tokens
 
-The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-ui/src/theme.rs). Components must not reach for raw brand hexes when a tone token exists.
+The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-ui/src/widgets/theme.rs). Components must not reach for raw brand hexes when a tone token exists.
 
 | Token | Night | Daylight | Use |
 |---|---|---|---|
@@ -127,8 +127,8 @@ The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-ui/s
 ### 4.1 Faces
 
 - **Default pairing (Night Ascent):** **Saira Variable** (self-hosted, width 125%, weights 700–800) is the display and structural voice: screen titles, PR routes and titles, item titles, section heads and figures. Saira at 125% has the squared, rounded-corner forms of the XIONTECH wordmark. **Host Grotesk Variable** (400/500/600) is the human voice: prose, row titles, names, explanations, quiet actions, empty-state hints. **Martian Mono Variable** (400/500, 100% width) is the machine voice: labels, controls, statuses, counts, IDs, dates, paths, keycaps, code. **11px is the mono floor; 13px is the UI-copy floor; 14px is reading prose.**
-- **Picked fonts:** Settings has two font lists, **Titles and text** and **Data and code**. Each list offers the XTStack default, the system font, every family installed on the computer (`rune::text::installed_families`) and the faces that ship with XTStack (Inter, JetBrains Mono, IBM Plex Sans, IBM Plex Mono). A picked text family sets the display role too. Each picked family is a list that ends with the default face, so a font that was uninstalled, or has no Latin letters, leaves readable text. All bundled faces ship in `assets/fonts` with their OFL files and register once in [theme.rs](crates/xtstack-ui/src/theme.rs); `AppSpec.fonts` lists every file. Type roles keep the same sizes, line heights and tracking for every family.
-- **Dynamic tokens:** typography tokens are functions (`body_style()`, `body_medium_style()`, `label_style()`, `screen_title_style()`, …) resolved against the active `Faces` (built from `FontPrefs`), and palette tokens resolve against the active `ThemeChoice`. `view` brackets each build in `theme::with_appearance`; `kit(dark)` keeps one Kit per theme × fonts × mode. `FontPrefs` also updates Rune's `Family::Sans` / `Family::Mono` slots through `tx.set_font_families` so kit controls using the default slots follow the same fonts. Single-line fields use `field_style()` so Rune's kit field geometry resolves to 30px; Rune's default multi-line field (13/17.5) is replaced by `body_long_style()` at 14/22 so editing a description never changes its rhythm. The Rune kit's segmented control (13/13 labels) is replaced by `parts::segmented` at 13/20.
+- **Picked fonts:** Settings has two font lists, **Titles and text** and **Data and code**. Each list offers the XTStack default, the system font, every family installed on the computer (`rune::text::installed_families`) and the faces that ship with XTStack (Inter, JetBrains Mono, IBM Plex Sans, IBM Plex Mono). A picked text family sets the display role too. Each picked family is a list that ends with the default face, so a font that was uninstalled, or has no Latin letters, leaves readable text. All bundled faces ship in `assets/fonts` with their OFL files and register once in [theme.rs](crates/xtstack-ui/src/widgets/theme.rs); `AppSpec.fonts` lists every file. Type roles keep the same sizes, line heights and tracking for every family.
+- **Dynamic tokens:** typography tokens are functions (`body_style()`, `body_medium_style()`, `label_style()`, `screen_title_style()`, …) resolved against the active `Faces` (built from `FontPrefs`), and palette tokens resolve against the active `ThemeChoice`. `view` brackets each build in `theme::with_appearance`; `kit(dark)` keeps one Kit per theme × fonts × mode. `FontPrefs` also updates Rune's `Family::Sans` / `Family::Mono` slots through `tx.set_font_families` so kit controls using the default slots follow the same fonts. Single-line fields use `field_style()` so Rune's kit field geometry resolves to 30px; Rune's default multi-line field (13/17.5) is replaced by `body_long_style()` at 14/22 so editing a description never changes its rhythm. The Rune kit's segmented control (13/13 labels) is replaced by `controls::segmented` at 13/20.
 
 ### 4.2 Roles
 
@@ -231,7 +231,7 @@ Existing keys such as `inbox-head`, `sprint-head`, `review-head`, `item-heading`
 
 - Page-level tabs are **underline tabs**: 30px high, `gap: 22px`, 2px `t.marker` bottom rule on the active tab, flush with the 1px hairline below. Inactive ink is `t.second`; active ink is `t.ink`. Counts are `DATA` in `t.second` and are never amber.
 - Use underline tabs for page views: PR `Overview / Files / Activity`, Inbox `Mine / Active / Completed`, and Sprint `Backlog / Taskboard` (their existing `page-*`, `tab-*` and `view-*` keys stay).
-- Keep compact in-content toggles as pill segmented controls: `Unified / Split` in Files, and Query's `Flat list / Tree` and `Rows / WIQL text`. They are built by `parts::segmented` (232px default, 148px in the narrow PR header), use 13/20 medium labels so they match surrounding controls, and keep their existing keys (`query-mode`, `query-shape`, `diff-mode`) and radio semantics. On-segment text uses `t.on_fill` on `t.fill`; those controls keep their on-fill exception in the contrast suite.
+- Keep compact in-content toggles as pill segmented controls: `Unified / Split` in Files, and Query's `Flat list / Tree` and `Rows / WIQL text`. They are built by `controls::segmented` (232px default, 148px in the narrow PR header), use 13/20 medium labels so they match surrounding controls, and keep their existing keys (`query-mode`, `query-shape`, `diff-mode`) and radio semantics. On-segment text uses `t.on_fill` on `t.fill`; those controls keep their on-fill exception in the contrast suite.
 - Every underline tab is focusable, has `role="tab"`, `a11y_selected`, and an accessible label that includes the count when a count is shown. Keyboard activation follows the screen's existing behaviour.
 
 ### 5.4 Fields and controls
@@ -258,7 +258,7 @@ Split handles are 9px hit areas with a 1px hairline; hover strengthens; drag or 
 
 - At 125% text on 1100×640, treat the logical workspace as ~880×512. Headers wrap as whole controls; filter bars may take a second row (Inbox wraps below ~900 logical width so its 1100×640@100% bar stays on one 56px row); titles wrap or truncate with tooltips; never clip a control mid-label.
 - Long names, titles, branches and emails truncate with a full-value tooltip (`help`). Never uppercase user content to make it fit.
-- Large text must not push actions out of their container, overlap the Home hero's chips, or collapse an editor/chooser below its tested size. Tests cover 70/80/90/100/110/125% at 1100×640 and 1440×900 (`layout_014`).
+- Large text must not push actions out of their container, overlap the Home hero's chips, or collapse an editor/chooser below its tested size. Tests cover 70/80/90/100/110/125% at 1100×640 and 1440×900 (`large_text_layout_tests`).
 - **Density:** flat data tables default to **Comfortable** (60px rows, 48px header) and offer **Compact** (44px rows, 44px header — the original table height) and **Spacious** (80px rows, 56px header) in Settings > Tables; Settings states the current row/header pixels (`density-hint`) so the choice is legible before closing the dialog. Home rows 40px (Latest comments / Waiting for others 56px); form fields are 30px and form/fact rows 34px; dialogs scroll their body while header and footer stay put. See §4.4 for the leading/gap floor.
 
 ### 5.7 Ordering: newest update first
@@ -522,7 +522,7 @@ One voice and one layout for all of them:
 ### Do
 
 - **Do** keep the XT mark in the rail, the 2px marker rule on current items and the Saira title/route/figure voice. That trio is the app's identity.
-- **Do** use `tone(dark)` tokens and `parts` helpers; add a shared token/helper rather than a one-off hex or style.
+- **Do** use `tone(dark)` tokens and `controls` helpers; add a shared token/helper rather than a one-off hex or style.
 - **Do** use `screen_title` + `screen-head` + underline `page_tab`s for a new screen, and keep all existing keys, roles and keyboard flows.
 - **Do** use flat underline fields for inputs and pickers; quiet Host sentence-case actions for anything that is not a decision.
 - **Do** pair a selected fill with a 2px marker rule and an accessible selected state.
@@ -546,33 +546,22 @@ One voice and one layout for all of them:
 
 ## 12. Implementation map
 
-### 12.1 Source of truth
-
-- **Tokens and kit:** [theme.rs](crates/xtstack-ui/src/theme.rs) — Night Ascent, Gruvbox, Kanagawa and Catppuccin palettes (dark/light), typography roles, the installed-font list, the `space` ladder plus shared fact/form metrics, keybind/text-area/dialog/button/field/table style, per-theme font Kit cache, diff grounds, contrast helper, and the active-appearance scope used by `view`. Every gap, padding and inset in `crates/xtstack-ui/src` now names a `space` token or a shared metric; only zero and the 1px optical palette-list edge remain bare numbers.
-- **Primitives:** [parts.rs](crates/xtstack-ui/src/parts.rs) — `Look` (Primary/Outline/Danger/Quiet), `pill`, `pill_exact`, `screen_title`, `section_title`, `page_tab`, `segmented` (the app's 13/20 replacement for Rune Kit's 13/13 control), `field`, `rule`, `chip`, `kind_chip`, `status`, `avatar_at`, `avatar_fallback`, `person_avatar*`, `picker`, `picker_full`, `icon_pill`, `fact`, `words`, `label`, `note`, key hints.
-- **Shell:** [lib.rs](crates/xtstack-ui/src/lib.rs) — rail (XT mark, marker rule), top bar (project switch, update, sync), screen dispatch, dialog/layer composition.
-- **Panes:** [panes.rs](crates/xtstack-ui/src/panes.rs) and [app/panes.rs](crates/xtstack-ui/src/app/panes.rs) — split handles, defaults, limits, save/restore.
-- **Screens:** `dash.rs`/`glance.rs`/`facts.rs` (Home), `work.rs`/`grid.rs`/`changes.rs` (Work list, preview, table, and diff algorithm; the review-diff rendering is in `work.rs`), `item.rs`/`text.rs`/`choose.rs`/`rich.rs`/`html.rs` (Item + prose/choosers), `inbox.rs`/`pull.rs`/`review.rs` (inbox, PR review), `sprint.rs` (sprint/taskboard), `query.rs` (query), `accounts.rs`/`settings.rs`/`palette.rs`/`create.rs`/`send.rs`/`many.rs`/`notices.rs` (overlays), `icons.rs` (glyphs + XT mark).
-- **Fonts:** `assets/fonts/` — Saira, Host Grotesk, Martian Mono, Inter, JetBrains Mono, IBM Plex Sans and IBM Plex Mono (400/500), each with its OFL licence; registered in `theme::register_fonts`.
-- **Design evidence and design rationale:** [reports/pr-8803-redesign/README.md](reports/pr-8803-redesign/README.md) (prototype and the Night Ascent direction), [reports/rune-phase-1/README.md](reports/rune-phase-1/README.md) (PR Phase 1 in the real app), [reports/night-ascent-app/README.md](reports/night-ascent-app/README.md) (this pass: before/after screenshots, tests, review), [reports/table-customization/README.md](reports/table-customization/README.md) and [reports/theme-fonts/README.md](reports/theme-fonts/README.md) (the customization follow-ups).
-- **Consistency audit:** [reports/ui-consistency/README.md](reports/ui-consistency/README.md) — typography, spacing, alignment, form, footer and editor findings with before/after screenshots and the new `consistency` test gates.
-
-### 12.2 Recipes
+### 12.1 Recipes
 
 **A new main screen**
 ```rust
 // Header
 col().key("screen-head").w_full().px(space::XL).pt(10.0).pb(space::SM).gap(space::XS)
   .child(row().w_full().items_center().gap(space::LG)
-    .child(parts::screen_title("My screen", t.ink).key("screen-title").role("heading"))
-    .child(parts::words(meta, DATA, t.second))
+    .child(controls::screen_title("My screen", t.ink).key("screen-title").role("heading"))
+    .child(controls::words(meta, DATA, t.second))
     .child(row().grow(1.0))
     .children(quiet_or_primary_actions))
   .child(tab_row)
 // Content on canvas with hairline fields, section_title() and page/row rules
 ```
-- Reuse `parts::page_tab` inside a `role("tablist")` row.
-- Use `parts::field(k, focused, input)` for underline fields; never re-box an input.
+- Reuse `controls::page_tab` inside a `role("tablist")` row.
+- Use `controls::field(k, focused, input)` for underline fields; never re-box an input.
 - Use `Look::Quiet` for secondary actions; one `Look::Primary` per region; decision outlines only for decisions.
 - Use `section_title()` + hairline for sections; `words(..., DATA, t.second)` for machine meta.
 - Add keys to every focusable control and an accessible label to every icon-only/control; add the scene to `scenes::ALL` so contrast/a11y/amber tests cover it.
@@ -580,45 +569,11 @@ col().key("screen-head").w_full().px(space::XL).pt(10.0).pb(space::SM).gap(space
 **A state (empty/loading/error)**
 - Saira `ITEM_TITLE` (or existing heading) + Host `BODY` explanation + at most one quiet action; inline errors in `t.danger`; no fake data.
 
-### 12.3 Test gates
-
-Run from the repo root with the pinned Rust toolchain:
-
-```sh
-cargo test -p xtstack-ui --test design
-cargo test -p xtstack-ui --test layout_014
-cargo test -p xtstack-ui --test night_ascent
-cargo test -p xtstack-ui --test ordering
-cargo test -p xtstack-ui --test tables
-cargo test -p xtstack-ui --test appearance
-cargo test -p xtstack-ui --test consistency
-cargo test -p xtstack-ui --test screens --test flows --test pulls --test feedback_015 --test feedback_016 --test feedback_017 --test feedback_018 --test feedback_019 --test feedback_020 --test feedback_021 --test feedback_022
-cargo test --workspace --no-fail-fast
-```
-
-- `design`: contrast, no amber on light, amber budget, code colours, a11y audit across all scenes, dialog fit at 1100×640, text-window containment, filter performance.
-- `layout_014`: Home chips, Inbox toolbar/tabs, Query controls, Accounts alignment, Review header + PR status badge + auto-complete row at 100/125%, Sprint header, Work columns at 100/110/125%, split panes, scroll/focus.
-- `night_ascent`: rail mark/rule, header/title/truncation, underline tabs, section voice, Reviewers field, quiet-vs-decision actions.
-- `ordering`: newest-updated order for Inbox tabs/search/typed IDs, Home groups and Waiting for others, Work default, Sprint backlog/siblings and taskboard lanes, and Query results (§5.7).
-- `tables`: Columns menus on Work/Sprint/Query, context-aware Org/Missing plan rows, locked ID/Title identity, Settings visibility/density/order/reset/show-all, Query projection editing, settings round-trip and old settings compatibility, the 44/60/80px density scale reflected in Work, Sprint backlog, Query results and the Settings hint, Compact/Spacious overflow, and 1100×640 at 125%.
-- `appearance`: token-level contrast for all eight theme/mode palettes, rendered contrast across 18 screens × 4 theme families × dark/light, live Settings switching, palette/font persistence and legacy defaults, resolved faces for the default, picked and system fonts, every installed family offered, the fallback for a missing family, a picture per theme in its own colours, the dialog size, and overflow checks at 1440×900 and 1100×640 at 125%.
-- `consistency`: an allow-list of every named type role across 31 scenes (no stray size/weight/line-height/tracking tuples or fractional avatar initials), read/edit prose parity and left edges, shared screen-title baseline, table gutter alignment on all three data tables, Home column-head alignment, Create/Item form row pitch and value column, info/action footer heights, taskboard card height parity, Inbox column left edges and footer order, and Settings helper alignment.
-- `agent`: the Agents switch and its warning, every `xtstack gui` act, sort on all four lists, the Sprint order of stories and tasks, dialogs closed without lost text, and a late answer that must not move the window.
-- `flows`/`screens`/`pulls`/`feedback_*`: keyboard, review-before-write, filters, sync, conflicts, drafts, replies, permissions, dialogs.
-
-The redesign pass itself changed no test files and ended at 548 passing tests. The user-requested ordering follow-up updated the three creation-order assertions (`layout.rs`, `feedback_016.rs`) and the typed-URL order in `speed.rs`, and added `ordering.rs` (5 tests). The readability pass added `scroll_into_view` before two now-below-the-fold clicks (`home.rs`, `item.rs`) and left `layout_014` and `design` unchanged. The status/auto-complete follow-up inverted `feedback_016`'s old "no status tags" assertion to require the visible pill, extended `pulls.rs` with On/Off and completed/abandoned/draft coverage, added a status/auto-complete fit test to `layout_014`, and extended the review-header layout test with the badge. The branch was then merged with `main`, preserving its `Get x.y.z` update action and browser-open failure reporting plus those 2 tests. The final full workspace run is **558 tests across 55 targets plus 3 doc-test targets, all passing, 0 warnings** ([reports/night-ascent-app/tests.log](reports/night-ascent-app/tests.log)).
-
-The table-customization follow-up added `tables.rs` (now 18 tests), five scenes (`settings-sprint`, `settings-query`, `work-columns`, `sprint-columns`, `query-columns`) for the design and snapshot gates, and one core settings round-trip assertion in `read.rs`.
-
-The theme/font follow-up added `appearance.rs` (5 tests), nine scenes (`settings-gruvbox`, `settings-kanagawa`, `settings-catppuccin`, `settings-inter`, `settings-ibm-plex`, `settings-system-font`, `work-gruvbox`, `work-inter`, `home-kanagawa`), made `design::all_text_has_enough_contrast` theme-aware, and changed `update.rs` to scroll Settings' update controls into view because the dialog now scrolls past Theme and Font family. A density calibration then moved table rows to Compact 44 / Comfortable 60 / Spacious 80 with a live Settings hint and added one `tables` case (18 total). No assertion was dropped. That pass ends at **595 tests across 58 targets plus 3 doc-test targets, all passing, 0 warnings** ([reports/theme-fonts/tests.log](reports/theme-fonts/tests.log)).
-
-The consistency pass added `consistency.rs` (10 tests). It removed all inline `TextStyle` overrides in favour of named roles, replaced Rune's 13/17.5 prose fields and 13/13 segmented labels, made in-place title underlines focus-only, unified Home/Accounts/Item/Settings padding and reading rhythm, normalised footers, form rows, table gutters, taskboard cards and Inbox meta alignment, and moved every spacing literal onto the `space` ladder. `home::settings_keep_the_switches` and the update checks scroll to controls that now sit below the Settings fold; no assertion was removed. The final full workspace run is **595 tests across 58 targets plus 3 doc-test targets, all passing, 0 warnings** ([reports/ui-consistency/tests.log](reports/ui-consistency/tests.log)).
-
-### 12.4 What is deliberately not in the app
+### 12.2 What is deliberately not in the app
 
 The PR 8803 prototype explored a 25-tick review-score ruler, a merge threshold, evidence contact sheets and a dawn takeover. The real model does not carry a numeric score, merge threshold or embedded evidence thumbnails, so those are **not fabricated** in the app. If the data model gains them, add them through the same system: Saira figure + survey ticks/rider, real counts, no fake readiness. Likewise, Activity stays three truthful ledgers (Builds/Pushes/Commits) until push→commit grouping is modelled.
 
-### 12.5 Keeping the system honest
+### 12.3 Keeping the system honest
 
 - If a screen needs a new visual idiom, add it to this document and a shared primitive/test before using it in three places.
 - If a test must change because the design changes a user-visible contract, say so explicitly in the PR/commit and explain why; never delete a test to make a visual pass.

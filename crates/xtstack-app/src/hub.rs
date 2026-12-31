@@ -3,17 +3,25 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, SystemTime};
 
-use xtstack_core::client::Transport as _;
-use xtstack_core::accounts::{Desk, Order};
-use xtstack_core::home::{Event, Target};
-use xtstack_core::live::{self, HomeAsk, Limits, Read};
-use xtstack_core::model::{ItemRef, PrKey, Project, PullRequest, Snapshot};
-use xtstack_core::share::Shared;
-use xtstack_core::store::{self, Shelf};
-use xtstack_core::write::Write;
-use xtstack_ui::app::{App as State, Keep, Notifier, Saver, Screen, Stored, keep};
 use rune::Tx;
 use rune_notify::{Click, Notification, Permission};
+use xtstack_core::accounts::account_desk::{Desk, Order};
+use xtstack_core::ado_http::client::Transport as _;
+use xtstack_core::ado_http::read_helpers::Limits;
+use xtstack_core::ado_http::share::Shared;
+use xtstack_core::data::read_dispatch::Read;
+use xtstack_core::data::write_dispatch::Write;
+use xtstack_core::data::{live_pulse, read_dispatch, read_snapshot};
+use xtstack_core::home::home_events::Event;
+use xtstack_core::home::home_view_model::Target;
+use xtstack_core::home::read_home;
+use xtstack_core::home::read_home::HomeAsk;
+use xtstack_core::model::{ItemRef, PrKey, Project, PullRequest, Snapshot};
+use xtstack_core::pull_requests::read_pr_files;
+use xtstack_core::storage::store::Shelf;
+use xtstack_core::storage::{store, write_log};
+use xtstack_core::work_items::{read_item, read_item_lists};
+use xtstack_ui::app::{App as State, Keep, Notifier, Saver, Screen, Stored, keep};
 
 const FLUSH: Duration = Duration::from_secs(3);
 const LOG_LINES: usize = 50;
@@ -25,7 +33,7 @@ pub type Post = Arc<dyn Fn(Change) + Send + Sync>;
 pub type Spawn = fn(&'static str, Box<dyn FnOnce() + Send>);
 
 pub enum Chore {
-    Keep(Keep),
+    Keep(Box<Keep>),
     Forget(String, String),
     Flush(Sender<()>),
 }
@@ -167,7 +175,7 @@ impl Hub {
         s.restore(Stored::read(&self.shelf));
         let chores = self.chores.clone();
         s.dash.keeper = Some(Arc::new(move |what| {
-            let _ = chores.send(Chore::Keep(what));
+            let _ = chores.send(Chore::Keep(Box::new(what)));
         }));
         let last = self.clone();
         s.dash.flusher = Some(Arc::new(move || last.flush()));
@@ -200,24 +208,28 @@ impl Hub {
         let hub = self.clone();
         s.loader = Some(Arc::new(move |pr: PullRequest| {
             hub.run("ado-pr-detail", move |hub| {
-                let detail = hub.desk.connections().and_then(|found| live::load_pr_detail_with(hub.desk.transport(), found, &pr, Limits::default()));
+                let detail = hub
+                    .desk
+                    .connections()
+                    .and_then(|found| read_pr_files::load_pr_detail_with(hub.desk.transport(), found, &pr, Limits::default()));
                 Some(Box::new(move |s, tx| {
                     s.receive_detail(&format!("{}/{}/{}", pr.org, pr.repo, pr.id), detail);
-                    settle_focus(s, tx, Screen::Review);
+                    settle_focus(s, tx, Screen::PrReview);
                 }))
             });
         }));
         let hub = self.clone();
         s.item_loader = Some(Arc::new(move |wanted: ItemRef| {
             hub.run("ado-item-detail", move |hub| {
-                let detail = hub.desk.connections().and_then(|found| live::load_item_detail_with(hub.desk.transport(), found, &wanted));
+                let detail =
+                    hub.desk.connections().and_then(|found| read_item::load_item_detail_with(hub.desk.transport(), found, &wanted));
                 Some(Box::new(move |s, _| s.receive_item(&wanted.org, wanted.id, detail)))
             });
         }));
         let hub = self.clone();
-        s.asker = Some(Arc::new(move |ticket: u32, request: live::Request| {
+        s.asker = Some(Arc::new(move |ticket: u32, request: read_dispatch::Request| {
             hub.run("ado-screen", move |hub| {
-                let reply = hub.desk.connections().and_then(|found| live::answer_with(hub.desk.transport(), found, &request));
+                let reply = hub.desk.connections().and_then(|found| read_dispatch::answer_with(hub.desk.transport(), found, &request));
                 Some(Box::new(move |s, _| s.answer(ticket, reply)))
             });
         }));
@@ -229,7 +241,8 @@ impl Hub {
         s.live.lister = Some(Arc::new(move |skip: Vec<String>| {
             let lists = lists.clone();
             hub.run("ado-items", move |hub| {
-                let items = hub.desk.connections().map(|found| live::load_items_with(&lists.over(hub.desk.transport()), &found, &skip));
+                let items =
+                    hub.desk.connections().map(|found| read_item_lists::load_items_with(&lists.over(hub.desk.transport()), &found, &skip));
                 Some(Box::new(move |s, _| s.receive_items(items)))
             });
         }));
@@ -249,7 +262,7 @@ impl Hub {
                                 }
                             }));
                         };
-                        live::load_snapshot_early(&lists.over(hub.desk.transport()), found, Some(&early)).0
+                        read_snapshot::load_snapshot_early(&lists.over(hub.desk.transport()), found, Some(&early)).0
                     }
                     Err(error) => Snapshot { errors: vec![error], ..Snapshot::default() },
                 };
@@ -273,26 +286,26 @@ impl Hub {
         s.dash.loader = Some(Arc::new(move |ask: HomeAsk| {
             let shared = shared.clone();
             hub.run("ado-home", move |hub| {
-                let load = hub.desk.connections().map(|found| live::load_home_with(&shared.over(hub.desk.transport()), found, &ask));
+                let load = hub.desk.connections().map(|found| read_home::load_home_with(&shared.over(hub.desk.transport()), found, &ask));
                 Some(Box::new(move |s, _| s.receive_home(load)))
             });
         }));
         let hub = self.clone();
-        s.live.loader = Some(Arc::new(move |ask: live::PulseAsk| {
+        s.live.loader = Some(Arc::new(move |ask: live_pulse::PulseAsk| {
             hub.run("ado-pulse", move |hub| {
-                let pulse = hub.desk.connections().map(|found| live::load_pulse_with(hub.desk.transport(), found, &ask));
+                let pulse = hub.desk.connections().map(|found| live_pulse::load_pulse_with(hub.desk.transport(), found, &ask));
                 Some(Box::new(move |s, _| s.receive_pulse(pulse)))
             });
         }));
         let hub = self.clone();
         s.update_loader = Some(Arc::new(move || {
             hub.run("xtstack-update", |hub| {
-                let result = xtstack_core::update::check(hub.desk.transport());
+                let result = xtstack_core::settings::release_check::check(hub.desk.transport());
                 Some(Box::new(move |s, _| s.receive_update(result)))
             });
         }));
         let hub = self.clone();
-        s.update_downloader = Some(Arc::new(move |version: String, assets: Vec<xtstack_core::update::Asset>| {
+        s.update_downloader = Some(Arc::new(move |version: String, assets: Vec<xtstack_core::settings::release_check::Asset>| {
             hub.run("xtstack-update-download", move |hub| {
                 let result = xtstack_platform::updater::stage_download(&hub.data, &version, &assets);
                 Some(Box::new(move |s, _| s.receive_update_staged(&version, result)))
@@ -329,7 +342,7 @@ impl Hub {
             });
         }));
         let audit = self.desk.audit_file();
-        s.dash.auditor = Some(Arc::new(move || store::last_writes(&audit, LOG_LINES)));
+        s.dash.auditor = Some(Arc::new(move || write_log::last_writes(&audit, LOG_LINES)));
     }
 }
 
@@ -341,15 +354,15 @@ mod support;
 mod tests {
     use std::sync::Mutex;
 
-    use xtstack_core::accounts::{Access, Book, Holder, Place, save_book};
-    use xtstack_core::client::Method;
-    use xtstack_core::credentials::Secret;
-    use xtstack_core::home::EventKind;
-    use xtstack_core::store::Draft;
-    use xtstack_core::write::ItemPatch;
-    use xtstack_ui::app::{Mode, UpdateState};
     use rune::{Env, Runtime, TextEdit};
     use serde_json::json;
+    use xtstack_core::accounts::account_book::{Access, Book, Holder, Place, save_book};
+    use xtstack_core::accounts::credentials::Secret;
+    use xtstack_core::ado_http::client::Method;
+    use xtstack_core::data::write_edits::ItemPatch;
+    use xtstack_core::home::home_events::EventKind;
+    use xtstack_core::storage::store::Draft;
+    use xtstack_ui::app::{Mode, UpdateState};
 
     use super::support::{Fake, FakeVault, Folder, identity, json as ok};
     use super::*;
@@ -400,7 +413,13 @@ mod tests {
         let access = Access { project: "Alpha".into(), ..Access::default() };
         Book {
             holders: vec![Holder { org: "contoso".into(), account: ME.into(), enabled: true, access: vec![access], ..Holder::default() }],
-            places: vec![Place { org: "contoso".into(), project: "Alpha".into(), work: Some(ME.into()), code: Some(ME.into()), confirmed: true }],
+            places: vec![Place {
+                org: "contoso".into(),
+                project: "Alpha".into(),
+                work: Some(ME.into()),
+                code: Some(ME.into()),
+                confirmed: true,
+            }],
             ..Book::default()
         }
     }
@@ -414,7 +433,15 @@ mod tests {
         let (chores, work) = channel();
         let (house, teller) = (shelf.clone(), post.clone());
         std::thread::spawn(move || keep_house(&house, &teller, work));
-        let hub = Hub { desk, shelf, queries: folder.0.join("config").join("queries.json"), data: folder.0.join("data"), post, spawn: |_, work| work(), chores };
+        let hub = Hub {
+            desk,
+            shelf,
+            queries: folder.0.join("config").join("queries.json"),
+            data: folder.0.join("data"),
+            post,
+            spawn: |_, work| work(),
+            chores,
+        };
         let rt = Runtime::new(State::empty(Mode::Live), xtstack_ui::view, xtstack_ui::SIZE, Env::new(true, 1.0));
         let mut room = Room { folder, web, vault, hub, changes, rt };
         let hub = room.hub.clone();
@@ -429,7 +456,7 @@ mod tests {
         std::fs::create_dir_all(folder.0.join("data")).unwrap();
         save_book(&folder.0.join("config").join("accounts.json"), &book()).unwrap();
         let vault = Arc::new(FakeVault::default());
-        vault.kept.lock().unwrap().insert(xtstack_core::accounts::vault_name("contoso", ME), Secret::new("tok-work".into()));
+        vault.kept.lock().unwrap().insert(xtstack_core::accounts::account_desk::vault_name("contoso", ME), Secret::new("tok-work".into()));
         start(folder, Arc::new(web()), vault)
     }
 
@@ -547,13 +574,27 @@ mod tests {
 
     #[test]
     fn a_click_on_a_notification_finds_the_pull_request() {
-        let target = Target::Pr(PrKey { place: Project { org: "contoso".into(), project: "Alpha".into(), account: ME.into() }, repo: "Web App".into(), id: 11 });
-        let event = Event { kind: EventKind::Comments, text: "2 new comments".into(), detail: "PR 11".into(), title: "A title".into(), target: target.clone(), thread: Some(4) };
+        let target = Target::Pr(PrKey {
+            place: Project { org: "contoso".into(), project: "Alpha".into(), account: ME.into() },
+            repo: "Web App".into(),
+            id: 11,
+        });
+        let event = Event {
+            kind: EventKind::Comments,
+            text: "2 new comments".into(),
+            detail: "PR 11".into(),
+            title: "A title".into(),
+            target: target.clone(),
+            thread: Some(4),
+        };
         let note = toast(&event);
         let info = [("org", "contoso"), ("project", "Alpha"), ("account", ME), ("id", "11"), ("repo", "Web App"), ("thread", "4")];
         let click = Click { id: "x".into(), info: info.map(|(k, v)| (k.to_owned(), v.to_owned())).into() };
         assert_eq!(clicked(&click), Some((target, Some(4))));
-        assert_eq!(note, info.iter().fold(Notification::new("contoso/web app/11", "2 new comments").body("A title\nPR 11"), |n, (k, v)| n.info(*k, *v)));
+        assert_eq!(
+            note,
+            info.iter().fold(Notification::new("contoso/web app/11", "2 new comments").body("A title\nPR 11"), |n, (k, v)| n.info(*k, *v))
+        );
         assert_eq!(clicked(&Click::default()), None);
     }
 }

@@ -4,12 +4,15 @@ mod rune_check;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use xtstack_core::client::{AdoError, UreqTransport};
-use xtstack_core::credentials::import;
-use xtstack_core::html::{is_standard_issue, round_trip_issues, to_text};
-use xtstack_core::live::{Limits, load_pr_detail_with, load_snapshot_with, probe_connections};
-use xtstack_core::model::{ChangedFile, Side, Thread};
 use rune_check::{fingerprint, through_rune};
+use xtstack_core::accounts::credentials::import;
+use xtstack_core::accounts::probe_connections::probe_connections;
+use xtstack_core::ado_http::client::{AdoError, UreqTransport};
+use xtstack_core::ado_http::read_helpers::Limits;
+use xtstack_core::data::read_snapshot::load_snapshot_with;
+use xtstack_core::html::{is_standard_issue, round_trip_issues, to_text};
+use xtstack_core::model::{ChangedFile, Side, Thread};
+use xtstack_core::pull_requests::read_pr_files::load_pr_detail_with;
 
 const SAMPLE: usize = 200;
 
@@ -138,8 +141,7 @@ fn main() -> Result<(), String> {
         }
         tables += usize::from(found.iter().any(|i| i == "table"));
         no_markup += usize::from(!html.contains('<') && !to_text(html).is_empty());
-        let named: BTreeSet<String> =
-            found.into_iter().map(|i| if is_standard_issue(&i) { i } else { "other".into() }).collect();
+        let named: BTreeSet<String> = found.into_iter().map(|i| if is_standard_issue(&i) { i } else { "other".into() }).collect();
         for issue in named {
             *issues.entry(issue).or_default() += 1;
         }

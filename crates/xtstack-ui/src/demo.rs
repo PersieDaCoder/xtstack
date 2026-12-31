@@ -1,18 +1,24 @@
+pub(crate) mod demo_home;
+pub(crate) mod demo_reads;
+mod scene_steps;
+pub mod scenes;
+
 use std::collections::{BTreeMap, BTreeSet};
 
-use xtstack_core::accounts::{Access, Book, Done, Finding, Holder, Order, Place, Reach, Trouble};
+use xtstack_core::accounts::account_book::{Access, Book, Finding, Holder, Place, Reach};
+use xtstack_core::accounts::account_desk::{Done, Order, Trouble};
+use xtstack_core::accounts::check_access::Verdict;
+use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::dates::Day;
-use xtstack_core::live::{Reply, Request, Verdict};
 use xtstack_core::model::{
-    Account, ChangedFile, Comment, FieldChange, HistoryEntry, Hours, ItemDetail, ItemLink, ItemSet, KindStates, LinkTarget, PrDetail, PrStatus,
-    Project, PullRequest, QueryTree, SavedQuery, Side, Snapshot, Sprint, SprintPlan, Team, Thread, ThreadStatus, Vote, WorkItem,
+    Account, ChangedFile, Comment, FieldChange, HistoryEntry, Hours, ItemDetail, ItemLink, ItemSet, KindStates, LinkTarget, PrDetail,
+    PrStatus, Project, PullRequest, QueryTree, SavedQuery, Side, Snapshot, Sprint, SprintPlan, Team, Thread, ThreadStatus, Vote, WorkItem,
 };
-use xtstack_core::wiql::{self, Context, Query};
+use xtstack_core::query::wiql;
+use xtstack_core::query::wiql::{Context, Query};
 
-mod home;
-mod reads;
-pub use home::{home, now};
-pub use reads::{kind, person, read};
+pub use crate::demo::demo_home::{home, now};
+pub use crate::demo::demo_reads::{kind, person, read};
 
 pub const ITEM_COUNT: usize = 10_000;
 pub const FILE_COUNT: usize = 300;
@@ -21,20 +27,37 @@ pub const CODE_ACCOUNT: &str = "robin.demo@example.com";
 pub const NEW_ACCOUNT: &str = "sam.demo@example.com";
 pub const ORGS: [(&str, &str); 3] = [("north-demo", "Orchard"), ("river-demo", "Lantern"), ("summit-demo", "Compass")];
 pub const ITERATION: &str = "Sprint 42";
-
 const KINDS: [&str; 8] = ["User Story", "Task", "Task", "Bug", "Task", "User Story", "Feature", "Task"];
 const STATES: [&str; 6] = ["New", "Active", "Active", "Resolved", "Closed", "Removed"];
 const VERBS: [&str; 10] = ["Add", "Fix", "Show", "Move", "Rename", "Check", "Split", "Sort", "Export", "Cache"];
-const THINGS: [&str; 12] = [
-    "timetable filter", "room picker", "attendance summary", "report header", "message list", "absence form", "course card",
-    "calendar export", "profile photo", "search index", "sign-in page", "week view",
-];
-const PLACES: [&str; 8] = [
-    "on small screens", "for school admins", "in the staff area", "after a failed save", "when the list is empty",
-    "for shared rooms", "in the weekly email", "before the term starts",
-];
-const PEOPLE: [&str; 6] = ["Alex Demo", "Robin Demo", "Sam Sample", "Kim Example", "Jo Placeholder", ""];
 
+const THINGS: [&str; 12] = [
+    "timetable filter",
+    "room picker",
+    "attendance summary",
+    "report header",
+    "message list",
+    "absence form",
+    "course card",
+    "calendar export",
+    "profile photo",
+    "search index",
+    "sign-in page",
+    "week view",
+];
+
+const PLACES: [&str; 8] = [
+    "on small screens",
+    "for school admins",
+    "in the staff area",
+    "after a failed save",
+    "when the list is empty",
+    "for shared rooms",
+    "in the weekly email",
+    "before the term starts",
+];
+
+pub(crate) const PEOPLE: [&str; 6] = ["Alex Demo", "Robin Demo", "Sam Sample", "Kim Example", "Jo Placeholder", ""];
 const FAMILIES: usize = 156;
 
 pub fn today() -> Day {
@@ -44,7 +67,7 @@ pub fn today() -> Day {
 struct Rng(u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -93,7 +116,11 @@ pub fn work_items() -> Vec<WorkItem> {
             let title = format!("{} {} {}", rng.pick(&VERBS), rng.pick(&THINGS), rng.pick(&PLACES));
             let sprint = if rng.below(3) == 0 { ITERATION.to_owned() } else { format!("Sprint {}", 36 + rng.below(6)) };
             let planned = rng.below(4) != 0;
-            let sprint = if i / ORGS.len() < FAMILIES { [ITERATION, ITERATION, "Sprint 41", "Sprint 43"][root(i / ORGS.len()) % 4].to_owned() } else { sprint };
+            let sprint = if i / ORGS.len() < FAMILIES {
+                [ITERATION, ITERATION, "Sprint 41", "Sprint 43"][root(i / ORGS.len()) % 4].to_owned()
+            } else {
+                sprint
+            };
             let hours = |n: usize| Hours::new(n as f64);
             WorkItem {
                 org: org.into(),
@@ -116,7 +143,8 @@ pub fn work_items() -> Vec<WorkItem> {
                 remaining_work: planned.then(|| rng.below(16)).and_then(hours),
                 original_estimate: planned.then(|| 4 + rng.below(16)).and_then(hours),
                 start_date: planned.then(|| "2026-12-14".into()),
-                finish_date: planned.then(|| ["2026-12-31", "2026-12-24", "2026-12-29", "2026-12-25", "2026-12-30"][i / ORGS.len() % 5].into()),
+                finish_date: planned
+                    .then(|| ["2026-12-31", "2026-12-24", "2026-12-29", "2026-12-25", "2026-12-30"][i / ORGS.len() % 5].into()),
             }
         })
         .collect()
@@ -156,19 +184,38 @@ pub fn item_detail(items: &[WorkItem], item: &WorkItem) -> ItemDetail {
     let n = i / ORGS.len();
     let comment = |author: &str, body: &str, when: &str| Comment { author: author.into(), body: body.into(), when: when.into() };
     let mut comments = vec![
-        comment("Kim Example", "<p>DEMO comment. I checked this with the school admins. They want the <b>newest</b> entry first.</p>", "2026-12-23T14:20:00Z"),
-        comment("Sam Sample", "<p>DEMO comment. Three steps are left:</p><ul><li>Update the filter</li><li>Test on a phone</li><li>Tell support</li></ul>", "2026-12-22T09:05:00Z"),
+        comment(
+            "Kim Example",
+            "<p>DEMO comment. I checked this with the school admins. They want the <b>newest</b> entry first.</p>",
+            "2026-12-23T14:20:00Z",
+        ),
+        comment(
+            "Sam Sample",
+            "<p>DEMO comment. Three steps are left:</p><ul><li>Update the filter</li><li>Test on a phone</li><li>Tell support</li></ul>",
+            "2026-12-22T09:05:00Z",
+        ),
         comment("Jo Placeholder", "<p>DEMO comment. Can this go into the current sprint?</p>", "2026-12-21T16:48:00Z"),
     ];
     comments.truncate(n % 4);
-    let related = items.get(i + ORGS.len() * 7).map(|other| ItemLink { relation: "Related".into(), target: LinkTarget::Item(other.reference()) });
+    let related =
+        items.get(i + ORGS.len() * 7).map(|other| ItemLink { relation: "Related".into(), target: LinkTarget::Item(other.reference()) });
     let pr = 500 + (i % ORGS.len() + ORGS.len() * (n % 21)) as u32;
     let text = |t: &str| t.to_owned();
     let links = related
         .into_iter()
         .chain([
-            ItemLink { relation: text("Pull Request"), target: LinkTarget::PullRequest { project: item.project.clone(), repo: text("web-demo"), id: pr } },
-            ItemLink { relation: text("Fixed in Commit"), target: LinkTarget::Commit { project: item.project.clone(), repo: text("web-demo"), sha: format!("{:08x}{:032x}", 0x00de_0000 + i, i) } },
+            ItemLink {
+                relation: text("Pull Request"),
+                target: LinkTarget::PullRequest { project: item.project.clone(), repo: text("web-demo"), id: pr },
+            },
+            ItemLink {
+                relation: text("Fixed in Commit"),
+                target: LinkTarget::Commit {
+                    project: item.project.clone(),
+                    repo: text("web-demo"),
+                    sha: format!("{:08x}{:032x}", 0x00de_0000 + i, i),
+                },
+            },
             ItemLink { relation: text("Hyperlink"), target: LinkTarget::Address(text("https://example.com/demo/spec")) },
         ])
         .collect();
@@ -206,7 +253,8 @@ pub fn demo_contributor(id: u32, author: &str) -> String {
 
 pub fn pull_requests() -> Vec<PullRequest> {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    let votes = [Some(Vote::NoVote), Some(Vote::Waiting), None, Some(Vote::Approved), Some(Vote::NoVote), Some(Vote::ApprovedWithSuggestions)];
+    let votes =
+        [Some(Vote::NoVote), Some(Vote::Waiting), None, Some(Vote::Approved), Some(Vote::NoVote), Some(Vote::ApprovedWithSuggestions)];
     let mut all: Vec<PullRequest> = (0..63)
         .map(|i| {
             let (org, project) = ORGS[i % ORGS.len()];
@@ -236,7 +284,7 @@ pub fn pull_requests() -> Vec<PullRequest> {
                 conflicts: i % 9 == 4,
                 open_threads: (i % 5) as u32,
                 threads_loaded: true,
-                main_contributor: demo_contributor(id, &author),
+                main_contributor: demo_contributor(id, author),
                 main_contributor_commits: 3,
                 contributors_loaded: true,
             }
@@ -271,7 +319,7 @@ pub fn pull_requests() -> Vec<PullRequest> {
             conflicts: false,
             open_threads: done.below(3) as u32,
             threads_loaded: true,
-            main_contributor: demo_contributor(id, &author),
+            main_contributor: demo_contributor(id, author),
             main_contributor_commits: 3,
             contributors_loaded: true,
         }
@@ -279,8 +327,14 @@ pub fn pull_requests() -> Vec<PullRequest> {
     all
 }
 
-pub fn write_log() -> Vec<xtstack_core::store::WriteLog> {
-    let line = |at: &str, who: &str, target: &str, what: &str, result: &str| xtstack_core::store::WriteLog { at: at.into(), who: format!("{who} on north-demo"), target: target.into(), what: what.into(), result: result.into() };
+pub fn write_log() -> Vec<xtstack_core::storage::write_log::WriteLog> {
+    let line = |at: &str, who: &str, target: &str, what: &str, result: &str| xtstack_core::storage::write_log::WriteLog {
+        at: at.into(),
+        who: format!("{who} on north-demo"),
+        target: target.into(),
+        what: what.into(),
+        result: result.into(),
+    };
     vec![
         line("2026-12-25T08:52", WORK_ACCOUNT, "item 1041", "System.State, Microsoft.VSTS.Scheduling.RemainingWork", "done, revision 7"),
         line("2026-12-25T08:31", CODE_ACCOUNT, "pull request 512", "2 comments, vote true", "done"),
@@ -296,7 +350,13 @@ pub fn snapshot() -> Snapshot {
         ],
         projects: ORGS
             .iter()
-            .flat_map(|(org, project)| [WORK_ACCOUNT, CODE_ACCOUNT].map(|account| Project { org: (*org).into(), project: (*project).into(), account: account.into() }))
+            .flat_map(|(org, project)| {
+                [WORK_ACCOUNT, CODE_ACCOUNT].map(|account| Project {
+                    org: (*org).into(),
+                    project: (*project).into(),
+                    account: account.into(),
+                })
+            })
             .collect(),
         work_items: work_items(),
         pull_requests: pull_requests(),
@@ -419,7 +479,12 @@ fn root(n: usize) -> usize {
 }
 
 fn sprints(project: &str) -> Vec<Sprint> {
-    let dates = [("Sprint 40", "2026-11-16", "2026-11-27"), ("Sprint 41", "2026-11-30", "2026-12-11"), (ITERATION, "2026-12-14", "2027-01-01"), ("Sprint 43", "2027-01-04", "2027-01-15")];
+    let dates = [
+        ("Sprint 40", "2026-11-16", "2026-11-27"),
+        ("Sprint 41", "2026-11-30", "2026-12-11"),
+        (ITERATION, "2026-12-14", "2027-01-01"),
+        ("Sprint 43", "2027-01-04", "2027-01-15"),
+    ];
     dates
         .iter()
         .map(|(name, start, finish)| Sprint {
@@ -451,16 +516,35 @@ fn kinds() -> Vec<KindStates> {
 }
 
 fn saved_queries() -> Vec<SavedQuery> {
-    let query = |id: &str, name: &str, wiql: &str| SavedQuery { id: id.into(), name: name.into(), wiql: wiql.into(), ..SavedQuery::default() };
-    let folder = |id: &str, name: &str, children: Vec<SavedQuery>| SavedQuery { id: id.into(), name: name.into(), folder: true, children, ..SavedQuery::default() };
+    let query =
+        |id: &str, name: &str, wiql: &str| SavedQuery { id: id.into(), name: name.into(), wiql: wiql.into(), ..SavedQuery::default() };
+    let folder = |id: &str, name: &str, children: Vec<SavedQuery>| SavedQuery {
+        id: id.into(),
+        name: name.into(),
+        folder: true,
+        children,
+        ..SavedQuery::default()
+    };
     let columns = "[System.Id], [System.WorkItemType], [System.Title], [System.State], [System.AssignedTo]";
     vec![
         folder(
             "my",
             "My Queries",
             vec![
-                query("open-tasks", "My open tasks", &format!("SELECT {columns}, [Microsoft.VSTS.Scheduling.RemainingWork]\nFROM workitems\nWHERE [System.TeamProject] = @Project\n    AND [System.WorkItemType] = 'Task'\n    AND [System.AssignedTo] = @Me\n    AND [System.State] IN ('New', 'Active')\nORDER BY [System.ChangedDate] DESC")),
-                query("week", "Changed this week", &format!("SELECT {columns}, [System.ChangedDate]\nFROM workitems\nWHERE [System.TeamProject] = @Project\n    AND [System.ChangedDate] >= @Today - 7\nORDER BY [System.ChangedDate] DESC")),
+                query(
+                    "open-tasks",
+                    "My open tasks",
+                    &format!(
+                        "SELECT {columns}, [Microsoft.VSTS.Scheduling.RemainingWork]\nFROM workitems\nWHERE [System.TeamProject] = @Project\n    AND [System.WorkItemType] = 'Task'\n    AND [System.AssignedTo] = @Me\n    AND [System.State] IN ('New', 'Active')\nORDER BY [System.ChangedDate] DESC"
+                    ),
+                ),
+                query(
+                    "week",
+                    "Changed this week",
+                    &format!(
+                        "SELECT {columns}, [System.ChangedDate]\nFROM workitems\nWHERE [System.TeamProject] = @Project\n    AND [System.ChangedDate] >= @Today - 7\nORDER BY [System.ChangedDate] DESC"
+                    ),
+                ),
             ],
         ),
         folder(
@@ -471,11 +555,29 @@ fn saved_queries() -> Vec<SavedQuery> {
                     "sprint",
                     "Current sprint",
                     vec![
-                        query("stories", "Stories with tasks", &format!("SELECT {columns}, [Microsoft.VSTS.Scheduling.RemainingWork]\nFROM workitemLinks\nWHERE ([Source].[System.TeamProject] = @Project\n    AND [Source].[System.WorkItemType] = 'User Story'\n    AND [Source].[System.IterationPath] UNDER @CurrentIteration)\n    AND ([System.Links.LinkType] = 'System.LinkTypes.Hierarchy-Forward')\n    AND ([Target].[System.WorkItemType] <> '')\nORDER BY [Source].[System.Id]\nMODE (Recursive)")),
-                        query("urgent", "Urgent or first priority", &format!("SELECT {columns}, [System.Tags], [Microsoft.VSTS.Common.Priority]\nFROM workitems\nWHERE [System.IterationPath] = @CurrentIteration\n    AND ([System.Tags] CONTAINS 'urgent'\n    OR [Microsoft.VSTS.Common.Priority] = 1)\nORDER BY [Microsoft.VSTS.Common.Priority]")),
+                        query(
+                            "stories",
+                            "Stories with tasks",
+                            &format!(
+                                "SELECT {columns}, [Microsoft.VSTS.Scheduling.RemainingWork]\nFROM workitemLinks\nWHERE ([Source].[System.TeamProject] = @Project\n    AND [Source].[System.WorkItemType] = 'User Story'\n    AND [Source].[System.IterationPath] UNDER @CurrentIteration)\n    AND ([System.Links.LinkType] = 'System.LinkTypes.Hierarchy-Forward')\n    AND ([Target].[System.WorkItemType] <> '')\nORDER BY [Source].[System.Id]\nMODE (Recursive)"
+                            ),
+                        ),
+                        query(
+                            "urgent",
+                            "Urgent or first priority",
+                            &format!(
+                                "SELECT {columns}, [System.Tags], [Microsoft.VSTS.Common.Priority]\nFROM workitems\nWHERE [System.IterationPath] = @CurrentIteration\n    AND ([System.Tags] CONTAINS 'urgent'\n    OR [Microsoft.VSTS.Common.Priority] = 1)\nORDER BY [Microsoft.VSTS.Common.Priority]"
+                            ),
+                        ),
                     ],
                 ),
-                query("reopened", "Reopened bugs", &format!("SELECT {columns}\nFROM workitems\nWHERE [System.WorkItemType] = 'Bug'\n    AND [System.State] = 'Active'\n    AND [System.State] EVER 'Closed'")),
+                query(
+                    "reopened",
+                    "Reopened bugs",
+                    &format!(
+                        "SELECT {columns}\nFROM workitems\nWHERE [System.WorkItemType] = 'Bug'\n    AND [System.State] = 'Active'\n    AND [System.State] EVER 'Closed'"
+                    ),
+                ),
             ],
         ),
     ]
@@ -560,12 +662,17 @@ pub fn answer(items: &[WorkItem], today: Day, request: &Request) -> Result<Reply
                 items.get(n * ORGS.len() + org).is_some_and(|i| i.iteration == sprint.path) && (!split || (root(n) % 8 > 3) == reports)
             })))
         }
-        Request::Queries { place: _ } => Ok(Reply::Queries(QueryTree { roots: saved_queries(), reader: WORK_ACCOUNT.into(), notes: Vec::new() })),
+        Request::Queries { place: _ } => {
+            Ok(Reply::Queries(QueryTree { roots: saved_queries(), reader: WORK_ACCOUNT.into(), notes: Vec::new() }))
+        }
         Request::Run { place, text, .. } => run(items, place, today, text).map(Reply::Items),
         Request::FilterTasks { places, filter } => {
             let items: Vec<WorkItem> = items
                 .iter()
-                .filter(|item| places.is_empty() || places.iter().any(|p| p.org.eq_ignore_ascii_case(&item.org) && p.project.eq_ignore_ascii_case(&item.project)))
+                .filter(|item| {
+                    places.is_empty()
+                        || places.iter().any(|p| p.org.eq_ignore_ascii_case(&item.org) && p.project.eq_ignore_ascii_case(&item.project))
+                })
                 .filter(|item| filter.matches(item))
                 .cloned()
                 .collect();
@@ -584,7 +691,8 @@ fn access(org: &str, project: &str, account: &str) -> Access {
 
 pub fn book() -> Book {
     let mut book = Book::default();
-    let time = xtstack_core::dates::local(&xtstack_core::dates::iso(now())).map_or_else(|| "09:00".to_owned(), |t| format!("{:02}:{:02}", t.hour, t.minute));
+    let time = xtstack_core::dates::local(&xtstack_core::dates::iso(now()))
+        .map_or_else(|| "09:00".to_owned(), |t| format!("{:02}:{:02}", t.hour, t.minute));
     for (i, (org, project)) in ORGS.into_iter().enumerate() {
         for (account, name) in [(WORK_ACCOUNT, "Alex Demo"), (CODE_ACCOUNT, "Robin Demo")] {
             let holder = Holder {
@@ -599,7 +707,13 @@ pub fn book() -> Book {
             };
             book.put(holder, Vec::new());
         }
-        let place = Place { org: org.into(), project: project.into(), work: Some(WORK_ACCOUNT.into()), code: Some(CODE_ACCOUNT.into()), confirmed: true };
+        let place = Place {
+            org: org.into(),
+            project: project.into(),
+            work: Some(WORK_ACCOUNT.into()),
+            code: Some(CODE_ACCOUNT.into()),
+            confirmed: true,
+        };
         book.route(place);
     }
     book
@@ -612,14 +726,30 @@ pub fn verdict(org: &str, projects: &[String], account: &str) -> Verdict {
     if access.is_empty() {
         access.push(Access { build: Finding::reads(), ..self::access(org, "", account) });
     }
-    let display_name = if account == WORK_ACCOUNT { "Alex Demo" } else if account == CODE_ACCOUNT { "Robin Demo" } else { "Sam Demo" };
-    Verdict { id: String::new(), org: org.into(), account: account.into(), display_name: display_name.into(), listing: Finding::reads(), projects: listed, access }
+    let display_name = if account == WORK_ACCOUNT {
+        "Alex Demo"
+    } else if account == CODE_ACCOUNT {
+        "Robin Demo"
+    } else {
+        "Sam Demo"
+    };
+    Verdict {
+        id: String::new(),
+        org: org.into(),
+        account: account.into(),
+        display_name: display_name.into(),
+        listing: Finding::reads(),
+        projects: listed,
+        access,
+    }
 }
 
 pub fn accounts(book: &Book, order: Order, now: &str) -> Result<Done, Trouble> {
     let mut book = book.clone();
     match order {
-        Order::Verify { org, projects, expect, .. } => return Ok(Done::Verdict(verdict(&org, &projects, expect.as_deref().unwrap_or(NEW_ACCOUNT)))),
+        Order::Verify { org, projects, expect, .. } => {
+            return Ok(Done::Verdict(verdict(&org, &projects, expect.as_deref().unwrap_or(NEW_ACCOUNT))));
+        }
         Order::Load | Order::Import => {}
         Order::Save { holder, places, .. } => book.put(holder, places),
         Order::Check { org, account } => {

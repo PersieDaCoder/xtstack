@@ -36,7 +36,7 @@ Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0.
 
 **Themes and fonts:** **Settings > Theme** shows a picture of each theme: Night Ascent (the default), Gruvbox, Kanagawa and Catppuccin. **Settings > Mode** switches dark and light, and follows the system until you pick one. **Settings > Font family** lists every font installed on your computer, with one choice for titles and text and one for data and code. All choices apply at once and are remembered on this computer. Restart XTStack to see a font that you installed while it was open.
 
-**One type and spacing system:** every screen uses the same named type roles and the same spacing ladder — 14/22 reading prose (including editors), 13/20 UI copy and row titles, 13/18 single-line fields, 11/16 labels/data, 16px screen gutters, 34px form/fact rows, 30px fields, 32px info footers and 48px action footers. See [DESIGN.md](DESIGN.md) §4 and §5 for the scales and [reports/ui-consistency](reports/ui-consistency/README.md) for the audit.
+**One type and spacing system:** every screen uses the same named type roles and the same spacing ladder — 14/22 reading prose (including editors), 13/20 UI copy and row titles, 13/18 single-line fields, 11/16 labels/data, 16px screen gutters, 34px form/fact rows, 30px fields, 32px info footers and 48px action footers. See [DESIGN.md](DESIGN.md) §4 and §5 for the scales.
 
 ## Download and install
 
@@ -144,7 +144,7 @@ Merged `v0.1.2` vs `v0.1.1` on the invented 2-org / 3-project world (30 open ite
 
 ```bash
 cargo run -p xtstack-core --example ado_eval
-cargo test -p xtstack-core --test eval --test reuse --test calls --test traffic --test footprint
+cargo test -p xtstack-core --test request_budget_tests --test reuse_tests --test request_count_tests --test request_traffic_tests --test request_size_tests
 ```
 
 ## Screens
@@ -251,6 +251,15 @@ cargo run -p xtstack-app -- --demo
 cargo run -p xtstack-cli -- --help
 cargo test --workspace
 ```
+
+Set up the commit checks once for each clone. [prek](https://prek.j178.dev) is a Git hook manager written in Rust:
+
+```bash
+brew install prek   # or: cargo install --locked prek
+prek install --allow-missing-config
+```
+
+`git commit` then runs the checks in `prek.toml`: format, lint, type check, unused dependencies, file names and file length. If the formatter changes a file, stage the file and commit again.
 
 A tag such as `v0.1.0` publishes a release from GitHub Actions.
 

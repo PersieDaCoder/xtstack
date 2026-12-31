@@ -3,17 +3,42 @@ use std::collections::BTreeSet;
 
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
-use html5ever::tokenizer::{
-    BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
-};
+use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
 use url::Url;
 
 const SUPPORTED: [&str; 29] = [
-    "a", "b", "blockquote", "br", "code", "del", "div", "em", "font", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "i",
-    "img", "ins", "li", "ol", "p", "pre", "s", "span", "strike", "strong", "u", "ul",
+    "a",
+    "b",
+    "blockquote",
+    "br",
+    "code",
+    "del",
+    "div",
+    "em",
+    "font",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "hr",
+    "i",
+    "img",
+    "ins",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "s",
+    "span",
+    "strike",
+    "strong",
+    "u",
+    "ul",
 ];
-const VOID: [&str; 13] =
-    ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
+
+const VOID: [&str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
 const HEADINGS: [&str; 6] = ["h1", "h2", "h3", "h4", "h5", "h6"];
 const MAX_LIST_DEPTH: usize = 4;
 
@@ -23,6 +48,7 @@ fieldset figcaption figure font footer form h1 h2 h3 h4 h5 h6 head header hgroup
 label legend li link main map mark menu meta meter nav nobr noscript object ol optgroup option output p param picture \
 pre progress q rp rt ruby s samp script section select slot small source span strike strong style sub summary sup svg \
 table tbody td template textarea tfoot th thead time title tr track tt u ul var video wbr path o:p v:shape v:imagedata";
+
 const STANDARD_ATTRIBUTES: &str = "abbr accept action align alink alt aria-hidden aria-label aria-level bgcolor border \
 cellpadding cellspacing charset cite class color cols colspan content contenteditable controls coords data-hveid \
 data-ved data-vss-mention data-teams data-tid data-ccp-props data-contrast data-olk-copy-source datetime dir disabled \
@@ -52,8 +78,7 @@ impl TokenSink for Sink {
                 if tag.kind == TagKind::EndTag {
                     self.events.borrow_mut().push(Event::End(name));
                 } else {
-                    let attributes =
-                        tag.attrs.iter().map(|a| (a.name.local.to_string(), a.value.to_string())).collect();
+                    let attributes = tag.attrs.iter().map(|a| (a.name.local.to_string(), a.value.to_string())).collect();
                     let raw = match name.as_str() {
                         "script" => Some(RawKind::ScriptData),
                         "style" | "iframe" | "xmp" | "noembed" | "noframes" => Some(RawKind::Rawtext),
@@ -100,8 +125,7 @@ struct Format {
     decorated: bool,
 }
 
-const INLINE_FORMATS: [&str; 12] =
-    ["a", "b", "code", "del", "em", "font", "i", "ins", "s", "strike", "strong", "u"];
+const INLINE_FORMATS: [&str; 12] = ["a", "b", "code", "del", "em", "font", "i", "ins", "s", "strike", "strong", "u"];
 
 fn style_value(attributes: &[(String, String)], property: &str) -> Option<String> {
     let style = &attributes.iter().find(|a| a.0 == "style")?.1;
@@ -141,9 +165,7 @@ impl Check {
     fn close(&mut self, index: usize) {
         let closed_list = self.stack[index..].iter().any(|f| f.name == "ul" || f.name == "ol");
         self.stack.truncate(index);
-        if closed_list
-            && let Some(item) = self.stack.iter_mut().rev().find(|f| f.name == "li")
-        {
+        if closed_list && let Some(item) = self.stack.iter_mut().rev().find(|f| f.name == "li") {
             item.closed_list = true;
         }
     }
@@ -152,8 +174,7 @@ impl Check {
         if name == "li" {
             let list = self.stack.iter().rposition(|f| f.name == "ul" || f.name == "ol").map_or(0, |i| i + 1);
             if let Some(index) = self.stack[list..].iter().position(|f| f.name == "li") {
-                let inline: Vec<Frame> =
-                    self.stack.split_off(list + index).into_iter().filter(|f| !is_block(&f.name)).collect();
+                let inline: Vec<Frame> = self.stack.split_off(list + index).into_iter().filter(|f| !is_block(&f.name)).collect();
                 self.stack.extend(inline);
             }
         }
@@ -173,10 +194,8 @@ impl Check {
             return;
         };
         let block = is_block(name);
-        let crossed = self.stack[index + 1..]
-            .iter()
-            .find(|f| if is_block(&f.name) { !block } else { f.format.any })
-            .map(|f| f.name.clone());
+        let crossed =
+            self.stack[index + 1..].iter().find(|f| if is_block(&f.name) { !block } else { f.format.any }).map(|f| f.name.clone());
         if let Some(crossed) = crossed {
             self.report(format!("{name}>{crossed}"));
         }
@@ -210,14 +229,10 @@ impl Check {
             self.after_list();
         }
         self.formatting(&name, attributes);
-        if (name == "p" || name == "div")
-            && self.stack.iter().rev().find(|f| f.name == "li").is_some_and(|item| item.has_text)
-        {
+        if (name == "p" || name == "div") && self.stack.iter().rev().find(|f| f.name == "li").is_some_and(|item| item.has_text) {
             self.report("li>multiple-blocks");
         }
-        if (name == "ul" || name == "ol")
-            && self.stack.iter().filter(|f| f.name == "ul" || f.name == "ol").count() >= MAX_LIST_DEPTH
-        {
+        if (name == "ul" || name == "ol") && self.stack.iter().filter(|f| f.name == "ul" || f.name == "ol").count() >= MAX_LIST_DEPTH {
             self.report("list-depth");
         }
         let in_pre = self.open("pre");
@@ -246,9 +261,7 @@ impl Check {
         {
             self.report(format!("{heading}>{name}"));
         }
-        let ancestor = |wanted: fn(&Format) -> bool| {
-            self.stack.iter().find(|f| wanted(&f.format)).map(|f| f.name.clone())
-        };
+        let ancestor = |wanted: fn(&Format) -> bool| self.stack.iter().find(|f| wanted(&f.format)).map(|f| f.name.clone());
         let formatted = if name == "pre" {
             ancestor(|f| f.any)
         } else if HEADINGS.contains(&name) {
@@ -259,8 +272,7 @@ impl Check {
         if let Some(outer) = formatted {
             self.report(format!("{outer}>{name}"));
         }
-        let weighted_heading = (heading.is_some() || HEADINGS.contains(&name))
-            && style_value(attributes, "font-weight").is_some();
+        let weighted_heading = (heading.is_some() || HEADINGS.contains(&name)) && style_value(attributes, "font-weight").is_some();
         let cancels_line = style_value(attributes, "text-decoration").is_some_and(|d| d == "none")
             && (name == "a" || self.stack.iter().any(|f| f.format.decorated));
         if weighted_heading || cancels_line {
@@ -306,9 +318,7 @@ fn keeps_style(style: &str) -> bool {
         let Some((property, value)) = declaration.split_once(':') else { return false };
         let value = value.trim().to_ascii_lowercase();
         match property.trim().to_ascii_lowercase().as_str() {
-            "font-weight" => {
-                ["bold", "bolder", "normal", "lighter"].contains(&value.as_str()) || value.parse::<u16>().is_ok()
-            }
+            "font-weight" => ["bold", "bolder", "normal", "lighter"].contains(&value.as_str()) || value.parse::<u16>().is_ok(),
             "font-style" => ["italic", "oblique", "normal"].contains(&value.as_str()),
             "text-decoration" | "text-decoration-line" => {
                 value.split_whitespace().all(|t| ["underline", "line-through", "none"].contains(&t))
@@ -324,9 +334,8 @@ fn keeps_color(value: &str) -> bool {
     if let Some(hex) = value.strip_prefix('#') {
         return matches!(hex.len(), 3 | 6) && hex.chars().all(|c| c.is_ascii_hexdigit());
     }
-    let channels = |prefix: &str| {
-        value.strip_prefix(prefix)?.strip_suffix(')').map(|inner| inner.split(',').map(str::trim).collect::<Vec<_>>())
-    };
+    let channels =
+        |prefix: &str| value.strip_prefix(prefix)?.strip_suffix(')').map(|inner| inner.split(',').map(str::trim).collect::<Vec<_>>());
     if let Some(parts) = channels("rgb(") {
         return parts.len() == 3 && parts.iter().all(|p| p.parse::<u8>().is_ok());
     }
@@ -334,8 +343,8 @@ fn keeps_color(value: &str) -> bool {
         return parts.len() == 4 && parts[..3].iter().all(|p| p.parse::<u8>().is_ok()) && parts[3] == "1";
     }
     [
-        "aqua", "black", "blue", "fuchsia", "gray", "green", "grey", "lime", "maroon", "navy", "olive", "orange",
-        "purple", "red", "silver", "teal", "white", "yellow",
+        "aqua", "black", "blue", "fuchsia", "gray", "green", "grey", "lime", "maroon", "navy", "olive", "orange", "purple", "red",
+        "silver", "teal", "white", "yellow",
     ]
     .contains(&value.as_str())
 }
@@ -402,7 +411,8 @@ fn tags(html: &str) -> Option<Vec<Tag>> {
             }
             _ => false,
         })? + 1;
-        let name: String = html[from..end].chars().take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/').collect::<String>().to_ascii_lowercase();
+        let name: String =
+            html[from..end].chars().take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/').collect::<String>().to_ascii_lowercase();
         if ["script", "style", "textarea", "title", "xmp", "iframe", "noembed", "noframes"].contains(&name.as_str()) {
             return None;
         }
@@ -518,8 +528,7 @@ pub fn is_blank(html: &str) -> bool {
 pub fn is_standard_issue(issue: &str) -> bool {
     let element = |name: &str| STANDARD_ELEMENTS.split_whitespace().any(|n| n == name);
     let attribute = |name: &str| STANDARD_ATTRIBUTES.split_whitespace().any(|n| n == name);
-    let structural =
-        ["list-depth", "li>text-after-list", "li>multiple-blocks", "li-without-list", "stray-end-tag"];
+    let structural = ["list-depth", "li>text-after-list", "li>multiple-blocks", "li-without-list", "stray-end-tag"];
     if structural.contains(&issue) {
         return true;
     }
@@ -612,8 +621,7 @@ pub fn to_text(html: &str) -> String {
 
 fn is_ado_image(src: &str) -> bool {
     Url::parse(src).is_ok_and(|url| {
-        url.scheme() == "https"
-            && url.host_str().is_some_and(|host| host == "dev.azure.com" || host.ends_with(".visualstudio.com"))
+        url.scheme() == "https" && url.host_str().is_some_and(|host| host == "dev.azure.com" || host.ends_with(".visualstudio.com"))
     })
 }
 
@@ -627,8 +635,8 @@ pub fn resolve_attachments(html: &str, org: &str, project: &str) -> String {
     }
     let base = format!(
         "https://dev.azure.com/{}/{}/_apis/wit/attachments/",
-        crate::client::segment(org),
-        crate::client::segment(project)
+        crate::ado_http::client::segment(org),
+        crate::ado_http::client::segment(project)
     );
     html.replace(PLACEHOLDER, &base)
 }
@@ -637,9 +645,7 @@ pub fn sanitize(html: &str) -> String {
     ammonia::Builder::default()
         .url_schemes(["http", "https", "mailto"].into_iter().collect())
         .url_relative(ammonia::UrlRelative::Deny)
-        .attribute_filter(|element, attribute, value| {
-            (element != "img" || attribute != "src" || is_ado_image(value)).then(|| value.into())
-        })
+        .attribute_filter(|element, attribute, value| (element != "img" || attribute != "src" || is_ado_image(value)).then(|| value.into()))
         .clean(html)
         .to_string()
 }

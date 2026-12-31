@@ -9,8 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-use xtstack_core::update::{
-    Asset, CHECKSUMS_ASSET, CURRENT_VERSION, MAX_DOWNLOAD_BYTES, Package, checksum_for, download_asset, fetch_checksums, find_asset, is_newer,
+use xtstack_core::settings::release_check::{
+    Asset, CHECKSUMS_ASSET, CURRENT_VERSION, MAX_DOWNLOAD_BYTES, Package, checksum_for, download_asset, fetch_checksums, find_asset,
+    is_newer,
 };
 
 /// How this copy of XTStack was installed, and therefore how it updates.
@@ -76,7 +77,8 @@ pub fn stage_download(data_dir: &Path, version: &str, assets: &[Asset]) -> Resul
     }
     let name = target.package().asset_name(version);
     let asset = find_asset(assets, &name).ok_or_else(|| format!("The release has no package for this computer ({name})."))?;
-    let sums_asset = find_asset(assets, CHECKSUMS_ASSET).ok_or_else(|| format!("The release does not include a {CHECKSUMS_ASSET} file."))?;
+    let sums_asset =
+        find_asset(assets, CHECKSUMS_ASSET).ok_or_else(|| format!("The release does not include a {CHECKSUMS_ASSET} file."))?;
     let sums = fetch_checksums(sums_asset)?;
     let digest = checksum_for(&sums, &name).ok_or_else(|| format!("The release checksums do not list {name}."))?;
     if asset.size > MAX_DOWNLOAD_BYTES {
@@ -120,7 +122,8 @@ pub fn restart(staged: &Path, version: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn detect_target() -> Result<Target, String> {
-    let exe = std::env::current_exe().map_err(|_| "This copy of XTStack cannot update itself. Download the update from the release page.".to_string())?;
+    let exe = std::env::current_exe()
+        .map_err(|_| "This copy of XTStack cannot update itself. Download the update from the release page.".to_string())?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     mac_target_from_exe(&exe)
 }
@@ -144,8 +147,11 @@ fn mac_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
         }
         let Ok(rest) = exe.strip_prefix(ancestor) else { continue };
         let mut parts = rest.components();
-        let (Some(std::path::Component::Normal(contents)), Some(std::path::Component::Normal(macos)), Some(std::path::Component::Normal(_))) =
-            (parts.next(), parts.next(), parts.next())
+        let (
+            Some(std::path::Component::Normal(contents)),
+            Some(std::path::Component::Normal(macos)),
+            Some(std::path::Component::Normal(_)),
+        ) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
@@ -190,7 +196,9 @@ fn linux_arch(arch: &str) -> Result<&'static str, String> {
     match arch {
         "aarch64" => Ok("aarch64"),
         "x86_64" => Ok("x86_64"),
-        other => Err(format!("This copy of XTStack cannot update itself on this processor ({other}). Download the update from the release page.")),
+        other => Err(format!(
+            "This copy of XTStack cannot update itself on this processor ({other}). Download the update from the release page."
+        )),
     }
 }
 
@@ -232,7 +240,8 @@ fn ps_quote_path(path: &Path) -> String {
 fn write_helper_script(path: &Path, contents: &str) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(path, contents).map_err(|error| format!("could not write the update helper ({error})"))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|error| format!("could not prepare the update helper ({error})"))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("could not prepare the update helper ({error})"))
 }
 
 // ---------------------------------------------------------------------------
@@ -705,7 +714,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shell_quoting_round_trips_through_sh() {
-        for value in ["plain", "/Applications/My App.app", "it's", "$HOME $(touch /tmp/xtstack-should-not-exist) `id`", "line one\nline two"] {
+        for value in
+            ["plain", "/Applications/My App.app", "it's", "$HOME $(touch /tmp/xtstack-should-not-exist) `id`", "line one\nline two"]
+        {
             let script = format!("printf '%s' {}", shell_quote(value));
             let output = std::process::Command::new("/bin/sh").arg("-c").arg(&script).output().expect("run /bin/sh");
             assert!(output.status.success(), "sh failed for {value:?}");
