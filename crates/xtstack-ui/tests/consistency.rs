@@ -368,9 +368,9 @@ fn settings_helpers_share_the_control_column() {
     let compact = page.get("table-density-compact").unwrap().rect;
     let tabs = page.get("table-tab-work").unwrap().rect;
     let hint = page.get("density-hint").unwrap().rect;
-    let font = page.get("font-detail").unwrap().rect;
+    let font = page.get("font-sample").unwrap().rect;
     assert!(
-        (compact[0] - 440.0).abs() < 0.6,
+        (compact[0] - 404.0).abs() < 0.6,
         "density pills start at {}",
         compact[0]
     );
@@ -387,7 +387,7 @@ fn settings_helpers_share_the_control_column() {
     );
     assert!(
         (font[0] - compact[0]).abs() < 0.6,
-        "font detail starts at {}, pills at {}",
+        "font sample starts at {}, pills at {}",
         font[0],
         compact[0]
     );

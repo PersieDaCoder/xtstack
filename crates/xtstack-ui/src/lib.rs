@@ -388,7 +388,8 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let dark = s.theme.unwrap_or_else(|| cx.system_dark());
-    theme::with_appearance(s.dash.settings.theme, dark, s.dash.settings.font, || {
+    let faces = theme::faces(&s.dash.settings.fonts);
+    theme::with_appearance(s.dash.settings.theme, dark, faces, || {
         view_inner(s, cx, dark)
     })
 }
@@ -436,7 +437,7 @@ fn view_inner(s: &App, cx: &mut Cx<App>, dark: bool) -> El {
     pull::create_dialog(s, k, &mut layer);
     create::dialog(s, k, &mut layer);
     palette::dialog(s, k, &mut layer);
-    settings::dialog(s, k, &mut layer);
+    settings::dialog(s, k, window, &mut layer);
     accounts::remove_dialog(s, k, &mut layer);
     notices::keys_dialog(s, k, &mut layer);
     notices::leave_dialog(s, k, &mut layer);

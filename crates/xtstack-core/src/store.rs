@@ -212,7 +212,8 @@ pub struct Settings {
     pub widths: BTreeMap<String, f32>,
     pub tables: TableSettings,
     pub theme: ThemeChoice,
-    pub font: FontChoice,
+    #[serde(alias = "font")]
+    pub fonts: FontPrefs,
     pub scale: Option<u16>,
     pub sidebar_open: bool,
     pub dark: Option<bool>,
@@ -226,7 +227,7 @@ impl Default for Settings {
             widths: BTreeMap::new(),
             tables: TableSettings::default(),
             theme: ThemeChoice::default(),
-            font: FontChoice::default(),
+            fonts: FontPrefs::default(),
             scale: None,
             sidebar_open: true,
             dark: None,
@@ -235,7 +236,7 @@ impl Default for Settings {
 }
 
 /// A colour family. Each has a dark and a light palette; `Settings.dark` chooses the mode.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeChoice {
     #[default]
@@ -284,52 +285,59 @@ impl ThemeChoice {
     }
 }
 
-/// A bundled font pairing: display, text and data faces travel together so the whole interface
-/// keeps one voice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FontChoice {
-    #[default]
-    Host,
-    Inter,
-    IbmPlex,
-    System,
+/// The font families the user picked, by family name. `None` keeps the XTStack default faces.
+/// Any family installed on the computer is valid; a name that is no longer installed is kept, and
+/// the interface falls back to the default face until the family is back.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedFonts")]
+pub struct FontPrefs {
+    /// Titles and interface text.
+    pub text: Option<String>,
+    /// IDs, dates, labels and code.
+    pub data: Option<String>,
 }
 
-impl FontChoice {
-    pub const ALL: [FontChoice; 4] = [
-        FontChoice::Host,
-        FontChoice::Inter,
-        FontChoice::IbmPlex,
-        FontChoice::System,
-    ];
+impl FontPrefs {
+    /// The platform's own interface font, which font lists do not name.
+    pub const SYSTEM_TEXT: &'static str = "system-ui";
+    /// The platform's own monospaced font.
+    pub const SYSTEM_DATA: &'static str = "ui-monospace";
 
-    pub fn key(self) -> &'static str {
-        match self {
-            FontChoice::Host => "host",
-            FontChoice::Inter => "inter",
-            FontChoice::IbmPlex => "ibm-plex",
-            FontChoice::System => "system",
+    pub fn new(text: &str, data: &str) -> FontPrefs {
+        FontPrefs {
+            text: Some(text.to_owned()),
+            data: Some(data.to_owned()),
         }
     }
+}
 
-    pub fn label(self) -> &'static str {
-        match self {
-            FontChoice::Host => "Host + Martian",
-            FontChoice::Inter => "Inter + JetBrains",
-            FontChoice::IbmPlex => "IBM Plex",
-            FontChoice::System => "System",
-        }
-    }
+/// Up to 0.1.6 the settings file held the name of a fixed pairing (`"font": "inter"`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedFonts {
+    Pairing(String),
+    Families {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        data: Option<String>,
+    },
+}
 
-    pub fn detail(self) -> &'static str {
-        match self {
-            FontChoice::Host => "Display Saira · Text Host Grotesk · Data Martian Mono",
-            FontChoice::Inter => "Display and text Inter · Data JetBrains Mono",
-            FontChoice::IbmPlex => "Display and text IBM Plex Sans · Data IBM Plex Mono",
-            FontChoice::System => {
-                "Platform UI font for display and text · System monospace for data"
-            }
+impl From<SavedFonts> for FontPrefs {
+    fn from(saved: SavedFonts) -> FontPrefs {
+        let named = |name: Option<String>| name.filter(|name| !name.trim().is_empty());
+        match saved {
+            SavedFonts::Families { text, data } => FontPrefs {
+                text: named(text),
+                data: named(data),
+            },
+            SavedFonts::Pairing(name) => match name.as_str() {
+                "inter" => FontPrefs::new("Inter", "JetBrains Mono"),
+                "ibm-plex" => FontPrefs::new("IBM Plex Sans", "IBM Plex Mono"),
+                "system" => FontPrefs::new(FontPrefs::SYSTEM_TEXT, FontPrefs::SYSTEM_DATA),
+                _ => FontPrefs::default(),
+            },
         }
     }
 }
