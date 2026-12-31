@@ -41,6 +41,8 @@ pub struct PrWatch {
 pub struct Said {
     pub when: String,
     pub mentions_me: bool,
+    #[serde(default)]
+    pub by: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +62,9 @@ pub struct ItemWatch {
     pub prs: Option<Vec<LinkedPr>>,
     pub screenshot: Option<bool>,
     pub done: Option<String>,
+    /// Who made the last change. `None` when it was you, or when it is not known.
+    #[serde(default)]
+    pub changed_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,12 +92,16 @@ pub struct HomeData {
     pub me: Vec<Me>,
     pub prs: Vec<PrWatch>,
     pub items: Vec<ItemWatch>,
+    /// Items of other people where somebody mentioned you. Only for notifications.
+    #[serde(default)]
+    pub mentions: Vec<ItemWatch>,
     pub sprints: Vec<CurrentSprint>,
     pub sources: Vec<Source>,
     pub problems: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct PrFacts {
     comments_at: i64,
     shut: Vec<u32>,
@@ -101,6 +110,8 @@ struct PrFacts {
     merged: bool,
     asked: bool,
     answered: i64,
+    /// The votes of other people. `None` in marks from before votes were kept.
+    votes: Option<Vec<(String, Vote)>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +128,7 @@ struct PrMark {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 struct ItemMark {
     comments: u32,
     comments_at: i64,
@@ -126,6 +138,10 @@ struct ItemMark {
     viewed: String,
     hidden: Option<String>,
     last: i64,
+    /// The newest comment that notifications know. `comments_at` is for what you opened.
+    told_at: Option<i64>,
+    /// The item was not yours at the last look.
+    away: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,11 +162,15 @@ pub struct Switches {
     pub merged: bool,
     pub review: bool,
     pub answered: bool,
+    pub votes: bool,
+    pub mentions: bool,
+    pub assigned: bool,
+    pub items: bool,
 }
 
 impl Default for Switches {
     fn default() -> Self {
-        Switches { comments: true, checks: true, merged: true, review: true, answered: true }
+        Switches { comments: true, checks: true, merged: true, review: true, answered: true, votes: true, mentions: true, assigned: true, items: true }
     }
 }
 
@@ -264,10 +284,28 @@ fn plural(count: usize, word: &str) -> String {
     format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
     Pr(PrKey),
     Item(ItemRef),
+}
+
+impl Target {
+    /// Organization and account that read it.
+    pub fn reader(&self) -> (&str, &str) {
+        match self {
+            Target::Pr(key) => (&key.place.org, &key.place.account),
+            Target::Item(item) => (&item.org, &item.account),
+        }
+    }
+
+    pub fn is_same(&self, other: &Target) -> bool {
+        let part = |t: &Target| match t {
+            Target::Pr(key) => (true, key.place.org.to_lowercase(), key.id),
+            Target::Item(item) => (false, item.org.to_lowercase(), item.id),
+        };
+        part(self) == part(other)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -310,22 +348,38 @@ pub struct HomeView {
     pub sprints: Vec<SprintNote>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EventKind {
     Comments,
     CheckFailed,
     Merged,
     ReviewNeeded,
     AuthorAnswered,
+    Voted,
+    Mentioned,
+    Assigned,
+    ItemMoved,
+    ItemComments,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub kind: EventKind,
     pub text: String,
+    /// What else happened to the same subject.
     pub detail: String,
-    pub target: PrKey,
+    /// The title of the pull request or work item.
+    pub title: String,
+    pub target: Target,
     pub thread: Option<u32>,
+}
+
+/// An event in the list of notifications.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Told {
+    pub event: Event,
+    pub at: i64,
+    pub read: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -440,6 +494,7 @@ impl PrWatch {
             merged: self.status == PrStatus::Completed,
             asked: self.asks_me() == Some(true),
             answered: self.answer(acted).0.max(old.answered),
+            votes: Some(self.reviewers.iter().filter(|r| !r.me).map(|r| (r.person.id.clone(), r.vote)).collect()),
         }
     }
 
@@ -588,6 +643,11 @@ impl Marks {
     pub fn tracked(&self) -> Vec<(String, u32)> {
         let split = |key: &String| key.rsplit_once('/').and_then(|(org, id)| Some((org.to_string(), id.parse().ok()?)));
         self.prs.iter().filter(|(_, m)| m.active && m.mine).filter_map(|(key, _)| split(key)).collect()
+    }
+
+    /// This organization was read before, so what is new in it is news.
+    pub fn knows(&self, org: &str) -> bool {
+        self.orgs.contains(&org.to_lowercase())
     }
 
     pub fn comment_count(&self, org: &str, id: u32) -> Option<u32> {
@@ -824,6 +884,18 @@ fn news(watch: &PrWatch, mark: &PrMark, now: &PrFacts, data: &HomeData, on: &Swi
         if let Some(check) = watch.failed().find(|c| !told.failed.contains(&c.id)) {
             say(on.checks, EventKind::CheckFailed, format!("Check failed: {}", check.name), false, None);
         }
+        if let Some(old) = &told.votes {
+            let voted = watch.reviewers.iter().filter(|r| !r.me && !old.contains(&(r.person.id.clone(), r.vote)));
+            for reviewer in voted {
+                let did = match reviewer.vote {
+                    Vote::Approved | Vote::ApprovedWithSuggestions => "approved",
+                    Vote::Waiting => "asks for changes on",
+                    Vote::Rejected => "rejected",
+                    Vote::NoVote => continue,
+                };
+                say(on.votes, EventKind::Voted, format!("{} {did} {}", reviewer.person.name, watch.name()), true, None);
+            }
+        }
         if now.conflict && !told.conflict {
             say(on.checks, EventKind::CheckFailed, "Merge conflict".into(), false, None);
         }
@@ -837,6 +909,42 @@ fn news(watch: &PrWatch, mark: &PrMark, now: &PrFacts, data: &HomeData, on: &Swi
         say(on.review, EventKind::ReviewNeeded, format!("Review needed: {}", watch.name()), true, None);
     }
     out
+}
+
+/// A mention can show up in Azure DevOps a little later than it was written.
+const LATE: i64 = 15 * 60_000;
+/// A look is stamped when its reply arrives, by the clock of this computer.
+const SLACK: i64 = 60_000;
+
+/// What other people did to one work item since the last look, as one event.
+fn item_news(watch: &ItemWatch, mark: &ItemMark, told_at: i64, assigned: bool, on: &Switches) -> Option<Event> {
+    let id = watch.item.id;
+    let new: Vec<&Said> = watch.others.iter().flatten().filter(|s| millis(&s.when).unwrap_or_default() > told_at).collect();
+    let mut found: Vec<(EventKind, String)> = Vec::new();
+    if let Some(said) = new.iter().filter(|s| s.mentions_me).max_by_key(|s| millis(&s.when)).filter(|_| on.mentions) {
+        let who = if said.by.is_empty() { "Somebody" } else { &said.by };
+        found.push((EventKind::Mentioned, format!("{who} mentioned you in {id}")));
+    }
+    if let Some(who) = watch.changed_by.as_ref().filter(|_| !mark.away) {
+        if assigned && on.assigned {
+            found.push((EventKind::Assigned, format!("{who} assigned {id} to you")));
+        }
+        if !assigned && on.items && !mark.state.is_empty() && mark.state != watch.item.state {
+            found.push((EventKind::ItemMoved, format!("{who} moved {id} to {}", watch.item.state)));
+        }
+    }
+    let plain = new.iter().filter(|s| !s.mentions_me).count();
+    if plain > 0 && on.items && !mark.away {
+        found.push((EventKind::ItemComments, format!("{} on {id}", plural(plain, "new comment"))));
+    }
+    let mut found = found.into_iter();
+    let (kind, text) = found.next()?;
+    let detail = found.map(|f| f.1).collect::<Vec<_>>().join(". ");
+    Some(Event { kind, text, detail, title: watch.item.title.clone(), target: Target::Item(watch.item.reference()), thread: None })
+}
+
+fn last_said(watch: &ItemWatch) -> i64 {
+    watch.others.iter().flatten().filter_map(|s| millis(&s.when)).max().unwrap_or_default()
 }
 
 pub fn look(data: &HomeData, marks: &Marks, lens: &Lens) -> Look {
@@ -861,6 +969,7 @@ pub fn look(data: &HomeData, marks: &Marks, lens: &Lens) -> Look {
                 answered: if known { since.min(now.answered) } else { now.answered },
                 merged: now.merged,
                 shut: now.shut.clone(),
+                votes: now.votes.clone(),
             };
             let mut mark = PrMark { seen: start.clone(), told: start, ..PrMark::default() };
             if !known {
@@ -890,14 +999,15 @@ pub fn look(data: &HomeData, marks: &Marks, lens: &Lens) -> Look {
         let mut detail: Vec<String> = (!first.named).then(|| watch.name()).into_iter().collect();
         detail.extend(found.into_iter().map(|n| n.text));
         if !events.iter().any(twin) {
-            events.push(Event { kind: first.kind, text: first.text, detail: detail.join(". "), target: watch.pr.key(), thread: first.thread });
+            events.push(Event { kind: first.kind, text: first.text, detail: detail.join(". "), title: watch.pr.title.clone(), target: Target::Pr(watch.pr.key()), thread: first.thread });
         }
         mark.sent = Some(lens.now);
         mark.told = now;
     }
     for watch in &data.items {
-        let known = marks.orgs.contains(&watch.item.org.to_lowercase());
-        let last = watch.others.iter().flatten().filter_map(|s| millis(&s.when)).max().unwrap_or_default();
+        let known = marks.knows(&watch.item.org);
+        let last = last_said(watch);
+        let old = marks.items.get(&watch.key());
         let since = marks.looked.unwrap_or(lens.now);
         let mark = next.items.entry(watch.key()).or_insert_with(|| {
             let mut mark = ItemMark {
@@ -912,12 +1022,41 @@ pub fn look(data: &HomeData, marks: &Marks, lens: &Lens) -> Look {
             }
             mark
         });
+        // It was in the list before, then it was not, and a change since then brought it back.
+        let back = old.is_some_and(|m| m.away || marks.looked.is_some_and(|at| m.last < at) && millis(&watch.item.changed).is_some_and(|at| at > m.last - SLACK));
+        let assigned = (old.is_none() || back) && watch.done.is_none() && !is_closed(&watch.category);
+        mark.fresh |= known && mark.away && watch.done.is_none();
+        mark.away = false;
+        let told_at = mark.told_at.unwrap_or(since);
+        if known {
+            events.extend(item_news(watch, mark, told_at, assigned, &lens.switches));
+        }
+        mark.told_at = Some(told_at.max(last));
         if is_testing(&mark.state) && !is_testing(&watch.item.state) && !is_closed(&watch.category) {
             mark.reopened = true;
         }
         if watch.done.is_some() {
             (mark.reopened, mark.fresh) = (false, false);
         }
+        mark.state.clone_from(&watch.item.state);
+        mark.last = lens.now;
+    }
+    for watch in &data.mentions {
+        let known = marks.knows(&watch.item.org);
+        let since = marks.looked.unwrap_or(lens.now);
+        let last = last_said(watch);
+        let mark = next.items.entry(watch.key()).or_insert_with(|| ItemMark {
+            comments: watch.comments,
+            comments_at: last.max(since),
+            told_at: known.then_some(since - LATE),
+            ..ItemMark::default()
+        });
+        mark.away = true;
+        let told_at = mark.told_at.unwrap_or(since);
+        if known {
+            events.extend(item_news(watch, mark, told_at, false, &lens.switches));
+        }
+        mark.told_at = Some(told_at.max(last));
         mark.state.clone_from(&watch.item.state);
         mark.last = lens.now;
     }

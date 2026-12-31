@@ -17,7 +17,7 @@ use xtstack_core::credentials::Secret;
 const BUDGETS: [(&str, usize); 26] = [
     ("startup", 74),
     ("home: refresh by hand", 52),
-    ("home: poll, lists (2 min)", 20),
+    ("home: poll, lists (2 min)", 21),
     ("home: poll, deep (5 min)", 44),
     ("snapshot (lists refresh)", 24),
     ("tick: 5 min (deep + snapshot)", 47),
@@ -63,10 +63,11 @@ fn an_idle_hour_stays_within_its_request_budget() {
     let (lists, deep, hour) = world::idle_hour(true);
     assert_eq!((lists, deep), (24, 12));
     assert!(hour.unanswered().is_empty());
-    assert!(hour.requests() <= 1092, "{} requests", hour.requests());
+    assert!(hour.requests() <= 1128, "{} requests", hour.requests());
     assert!(hour.identity_reads() <= 12, "{} identity reads", hour.identity_reads());
-    // Without reuse, the other merged request cuts still apply.
-    assert_eq!(world::idle_hour(false).2.requests(), 1416);
+    // Without reuse, the other merged request cuts still apply. The search for mentions is 72 of
+    // these: one for each of the two organizations in each of the 36 reads.
+    assert_eq!(world::idle_hour(false).2.requests(), 1488);
 }
 
 #[test]
