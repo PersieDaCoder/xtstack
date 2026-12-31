@@ -231,6 +231,21 @@ impl App {
     }
 
     fn ask_home(&mut self, due: Due) {
+        self.ask_home_with(due, Vec::new());
+    }
+
+    pub(super) fn is_home_held(&self) -> bool {
+        self.dash.pace.is_held(self.now())
+    }
+
+    /// Reads the lists of Home, and all of the pull requests that changed.
+    pub(super) fn ask_home_about(&mut self, changed: Vec<(String, u32)>) {
+        if self.dash.loader.is_some() {
+            self.ask_home_with(Due::Lists, changed);
+        }
+    }
+
+    fn ask_home_with(&mut self, due: Due, changed: Vec<(String, u32)>) {
         if self.dash.asked.is_some() {
             return;
         }
@@ -247,6 +262,7 @@ impl App {
             prs_only: false,
             include_closed: false,
             marks: self.dash.marks.clone(),
+            changed,
             before: self.dash.data.clone().map(Box::new),
         };
         self.dash.asked = Some(due);
@@ -680,7 +696,7 @@ impl App {
         true
     }
 
-    fn read_quietly(&mut self) {
+    pub(super) fn read_quietly(&mut self) {
         if let Some(read) = self.refresher.clone() {
             self.refreshing = true;
             read();
@@ -705,6 +721,7 @@ impl App {
         }
         let now = self.now();
         match self.dash.pace.due(now) {
+            Some(_) if self.is_slowed() => tx.wake_after(Duration::from_secs(1)),
             Some(due) => {
                 self.ask_home(due);
                 if due == Due::Deep

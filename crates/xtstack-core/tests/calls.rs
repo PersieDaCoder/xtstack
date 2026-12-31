@@ -5,7 +5,7 @@ use std::time::Duration;
 use ado::*;
 use xtstack_core::cache::Cached;
 use xtstack_core::client::{HttpRequest, Method, Transport};
-use xtstack_core::live::load_snapshot_with;
+use xtstack_core::live::{load_snapshot_early, load_snapshot_with};
 
 mod ado;
 
@@ -233,4 +233,19 @@ fn the_watermark_survives_a_restart_and_goes_with_an_account_change() {
     assert_eq!(count(&urls, "workitemsbatch"), 2, "{urls:?}");
     next.forget();
     assert!(!file.exists());
+}
+
+#[test]
+fn the_lists_are_given_before_any_thread_is_read() {
+    let _turn = turn();
+    let web = Ado::default();
+    let shown = std::cell::RefCell::new(Vec::new());
+    let early = |lists: xtstack_core::model::Snapshot| shown.borrow_mut().push((lists, count(&web.since(0), "/threads")));
+    let (full, errors) = load_snapshot_early(&web, found(), Some(&early));
+    assert!(errors.is_empty(), "{errors:?}");
+    let shown = shown.into_inner();
+    let [(lists, 0)] = shown.as_slice() else { panic!("{} early lists", shown.len()) };
+    assert_eq!(lists.work_items, full.work_items);
+    assert_eq!(lists.pull_requests.iter().map(|p| p.id).collect::<Vec<_>>(), full.pull_requests.iter().map(|p| p.id).collect::<Vec<_>>());
+    assert!(count(&web.since(0), "/threads") > 0);
 }

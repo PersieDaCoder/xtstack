@@ -77,6 +77,10 @@ fn kind(request: &HttpRequest) -> Kind {
     if !read {
         return Kind::Write;
     }
+    // The caller looks for changes, so a kept reply has no use.
+    if request.headers.iter().any(|(name, value)| name == "Cache-Control" && value == "no-cache") {
+        return Kind::Other;
+    }
     let Some((_, api)) = path.split_once("/_apis/") else { return Kind::Other };
     if api.starts_with("git/") && api.contains("/blobs/") {
         return Kind::File;

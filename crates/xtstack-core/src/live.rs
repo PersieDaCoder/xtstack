@@ -20,6 +20,7 @@ mod home;
 mod hub;
 mod item;
 mod pull;
+mod pulse;
 mod read;
 mod sync;
 
@@ -34,6 +35,7 @@ pub use form::{
     load_areas_with, load_avatar_with, load_file_with, load_form_with, load_iterations_with, load_kind_with, load_kinds_with, load_people_with, load_tags_with,
 };
 pub use home::{HomeAsk, HomeLoad, load_home_with};
+pub use pulse::{Pulse, PulseAsk, Talked, Trouble, load_pulse_with, reader};
 pub use item::load_item_detail_with;
 pub use pull::{
     load_branches_with, load_builds_with, load_compare_with, load_contributors_with, load_overview_with, load_repos_with,
@@ -47,7 +49,8 @@ pub(crate) use pull::{
 pub(crate) const BASE: &str = "https://dev.azure.com";
 pub(crate) const PAGE: usize = 200;
 const PAGES: usize = 5;
-pub(crate) const WIDTH: usize = 8;
+/// Azure DevOps answers in about 200 ms however small the read is, so the lists wait for round trips, not for data.
+pub(crate) const WIDTH: usize = 24;
 const IDENTITY_KEPT: Duration = Duration::from_secs(60 * 60);
 const PROJECTS_KEPT: Duration = Duration::from_secs(10 * 60);
 const KINDS_KEPT: Duration = Duration::from_secs(60 * 60);
@@ -192,7 +195,10 @@ fn client<'a>(transport: &'a dyn Transport, connection: &'a Connection) -> Clien
 
 /// Asks Azure DevOps who the PAT is. Use this where the answer decides a write or checks the PAT itself.
 pub(crate) fn sign_in<'a>(transport: &'a dyn Transport, connection: &'a Connection) -> Result<Session<'a>, AdoError> {
-    let client = client(transport, connection);
+    sign_in_by(client(transport, connection), connection)
+}
+
+fn sign_in_by<'a>(client: Client<'a>, connection: &'a Connection) -> Result<Session<'a>, AdoError> {
     let identity = identify(&client, connection)?;
     client.remember("identity", "", IDENTITY_KEPT, identity.clone());
     let client = client.with_account(&identity.sign_in_name);
@@ -200,9 +206,8 @@ pub(crate) fn sign_in<'a>(transport: &'a dyn Transport, connection: &'a Connecti
 }
 
 /// For reads: who a PAT is does not change, so ask once and remember.
-fn known_sign_in<'a>(transport: &'a dyn Transport, connection: &'a Connection) -> Result<Session<'a>, AdoError> {
-    let client = client(transport, connection);
-    let Some(identity) = client.recall::<Identity>("identity", "") else { return sign_in(transport, connection) };
+fn known_sign_in<'a>(client: Client<'a>, connection: &'a Connection) -> Result<Session<'a>, AdoError> {
+    let Some(identity) = client.recall::<Identity>("identity", "") else { return sign_in_by(client, connection) };
     let identity = Identity::clone(&identity);
     let client = client.with_account(&identity.sign_in_name);
     Ok(Session { connection, identity, client })
@@ -227,6 +232,11 @@ pub(crate) fn sessions<'a>(
     connections: &[&'a Connection],
     errors: &mut Vec<AdoError>,
 ) -> Vec<Session<'a>> {
+    sessions_by(&|connection| client(transport, connection), connections, errors)
+}
+
+/// `client` makes the client of each connection, also for the sign-in.
+fn sessions_by<'a>(client: &(dyn Fn(&'a Connection) -> Client<'a> + Sync), connections: &[&'a Connection], errors: &mut Vec<AdoError>) -> Vec<Session<'a>> {
     let same = |a: &Connection, b: &Connection| a.org.eq_ignore_ascii_case(&b.org) && a.token == b.token;
     let mut once: Vec<&'a Connection> = Vec::new();
     for connection in connections {
@@ -235,7 +245,7 @@ pub(crate) fn sessions<'a>(
         }
     }
     let mut known = Vec::new();
-    for result in par_map(&once, |connection| known_sign_in(transport, connection)) {
+    for result in par_map(&once, |connection| known_sign_in(client(connection), connection)) {
         match result {
             Ok(session) => known.push(session),
             Err(error) => errors.push(error),
@@ -245,7 +255,7 @@ pub(crate) fn sessions<'a>(
         .iter()
         .filter_map(|connection| {
             let identity = known.iter().find(|s| same(s.connection, connection))?.identity.clone();
-            let client = client(transport, connection).with_account(&identity.sign_in_name);
+            let client = client(connection).with_account(&identity.sign_in_name);
             Some(Session { connection, identity, client })
         })
         .collect()
@@ -688,14 +698,14 @@ fn threads_with_activity(client: &Client, url: &str) -> Result<(Vec<Thread>, Str
 }
 
 pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot, Vec<AdoError>) {
-    let mut errors = Vec::new();
-    let connections: Vec<&Connection> = found.connections.iter().collect();
-    let sessions = sessions(transport, &connections, &mut errors);
-    let signed = errors.len();
-    let mut snapshot = Snapshot::default();
+    load_snapshot_early(transport, found, None)
+}
 
+/// Who is signed in, and where.
+fn signed_in(sessions: &[Session]) -> Snapshot {
+    let mut snapshot = Snapshot::default();
     let mut known = HashSet::new();
-    for session in &sessions {
+    for session in sessions {
         if known.insert(session.identity.sign_in_name.to_lowercase()) {
             snapshot.accounts.push(Account {
                 sign_in_name: session.identity.sign_in_name.clone(),
@@ -711,9 +721,64 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
             snapshot.projects.push(project);
         }
     }
+    snapshot
+}
 
+/// The work item lists of the readers that answered.
+#[derive(Clone, Debug, Default)]
+pub struct ItemLists {
+    pub items: Vec<WorkItem>,
+    /// Organization and project of each list that did not come. An empty project is all of the organization.
+    pub missing: Vec<(String, String)>,
+    /// Worth another try soon. Not after a refusal.
+    pub again: bool,
+}
+
+/// Only the work items, for a few requests. The readers in `skip` are left alone, see [`reader`].
+pub fn load_items_with(transport: &dyn Transport, found: &Import, skip: &[String]) -> ItemLists {
+    let mut out = ItemLists::default();
+    let (held, connections): (Vec<&Connection>, Vec<&Connection>) = found.connections.iter().partition(|c| skip.contains(&reader(&c.org, &c.key)));
+    let mut errors = Vec::new();
+    let sessions = sessions(transport, &connections, &mut errors);
+    out.again = errors.iter().any(|e| !is_refused(e));
+    let place = |c: &Connection| (c.org.clone(), c.project.clone());
+    let signed = |c: &Connection| sessions.iter().any(|s| std::ptr::eq(s.connection, c));
+    out.missing.extend(held.into_iter().chain(connections.iter().copied().filter(|c| !signed(c))).map(place));
     let mut seen = HashSet::new();
     for (session, (items, failed)) in sessions.iter().zip(par_map(&sessions, my_work_items)) {
+        let quiet = !is_routed(&found.routes, session, false);
+        // With items, `Unexpected` only says that the list was cut at its limit.
+        let failed: Vec<&AdoError> = failed.iter().filter(|e| (!quiet || !is_expected(e)) && (e.kind != ErrorKind::Unexpected || items.is_empty())).collect();
+        if !failed.is_empty() {
+            out.missing.push(place(session.connection));
+            out.again |= failed.iter().any(|e| !is_refused(e));
+        }
+        out.items.extend(items.into_iter().filter(|w| seen.insert((w.org.to_lowercase(), w.id))));
+    }
+    out.items.sort_by(|a, b| b.changed.cmp(&a.changed));
+    out
+}
+
+fn is_refused(error: &AdoError) -> bool {
+    is_expected(error) || error.kind == ErrorKind::NotSignedIn
+}
+
+/// Gives the lists to `early` as soon as they are here, before the threads of each pull request are read.
+/// An active pull request then has `threads_loaded` off. `early` is not called when something failed.
+pub fn load_snapshot_early(transport: &dyn Transport, found: Import, early: Option<&dyn Fn(Snapshot)>) -> (Snapshot, Vec<AdoError>) {
+    let mut errors = Vec::new();
+    let connections: Vec<&Connection> = found.connections.iter().collect();
+    let sessions = sessions(transport, &connections, &mut errors);
+    let signed = errors.len();
+    let mut snapshot = signed_in(&sessions);
+
+    let (work, readers, lists) = std::thread::scope(|scope| {
+        let work = scope.spawn(|| par_map(&sessions, my_work_items));
+        let (readers, lists) = pull_request_lists(&sessions, &found, &[my_pull_requests, my_completed_pull_requests]);
+        (work.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), readers, lists)
+    });
+    let mut seen = HashSet::new();
+    for (session, (items, failed)) in sessions.iter().zip(work) {
         let quiet = !is_routed(&found.routes, session, false);
         errors.extend(failed.into_iter().filter(|e| !quiet || !is_expected(e)));
         snapshot
@@ -727,34 +792,10 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
     for session in &sessions {
         orgs.entry(session.connection.org.to_lowercase()).or_default().push(session);
     }
-    let chosen = |session: &Session| -> Vec<&Session> {
-        let c = session.connection;
-        sessions.iter().filter(|s| s.connection.org.eq_ignore_ascii_case(&c.org) && s.connection.token == c.token).collect()
-    };
-    let mut readers: Vec<&Session> = Vec::new();
-    for session in &sessions {
-        if !readers.iter().any(|r| r.connection.org.eq_ignore_ascii_case(&session.connection.org) && r.connection.token == session.connection.token) {
-            readers.push(session);
-        }
-    }
-    let codes = |session: &Session| chosen(session).into_iter().any(|s| is_routed(&found.routes, s, true));
-    readers.sort_by_key(|s| !codes(s));
-    let lists = par_map(&readers, |session| {
-        let mut ids: Vec<&str> =
-            orgs[&session.connection.org.to_lowercase()].iter().map(|s| s.identity.id.as_str()).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let only: Vec<String> = if found.routes.is_empty() { Vec::new() } else { chosen(session).iter().map(|s| s.connection.project.clone()).collect() };
-        let (mut values, mut failed) = my_pull_requests(session, &ids, &only);
-        let (done, done_failed) = my_completed_pull_requests(session, &ids, &only);
-        values.extend(done);
-        failed.extend(done_failed);
-        (values, failed)
-    });
     let mut listed = HashSet::new();
     let mut pending: Vec<(PullRequest, String, &Session)> = Vec::new();
     for (session, (values, failed)) in readers.into_iter().zip(lists) {
-        let quiet = !codes(session);
+        let quiet = !reads_code(&sessions, session, &found);
         errors.extend(failed.into_iter().filter(|e| !quiet || !is_expected(e)));
         let org = session.connection.org.to_lowercase();
         for value in &values {
@@ -763,6 +804,14 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
                 pending.push((pr, text(value, "/repository/id"), session));
             }
         }
+    }
+    let by_need = |a: &PullRequest, b: &PullRequest| b.required.cmp(&a.required).then_with(|| b.created.cmp(&a.created));
+    if let Some(early) = early.filter(|_| errors.is_empty()) {
+        let mut lists = snapshot.clone();
+        lists.pull_requests = pending.iter().map(|(pr, ..)| PullRequest { threads_loaded: pr.status != PrStatus::Active, ..pr.clone() }).collect();
+        lists.pull_requests.sort_by(by_need);
+        lists.errors.clone_from(&found.problems);
+        early(lists);
     }
     let counts = par_map(&pending, |(pr, repo_id, session)| {
         if pr.status != PrStatus::Active {
@@ -789,9 +838,7 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
         }
         snapshot.pull_requests.push(pr);
     }
-    snapshot
-        .pull_requests
-        .sort_by(|a, b| b.required.cmp(&a.required).then_with(|| b.created.cmp(&a.created)));
+    snapshot.pull_requests.sort_by(by_need);
 
     snapshot.faults = errors
         .iter()
@@ -815,6 +862,44 @@ pub fn load_snapshot_with(transport: &dyn Transport, found: Import) -> (Snapshot
         cache.save();
     }
     (snapshot, errors)
+}
+
+/// The sessions that use the same PAT on the same organization.
+fn same_pat<'s, 'a>(sessions: &'s [Session<'a>], session: &Session) -> Vec<&'s Session<'a>> {
+    let c = session.connection;
+    sessions.iter().filter(|s| s.connection.org.eq_ignore_ascii_case(&c.org) && s.connection.token == c.token).collect()
+}
+
+fn reads_code(sessions: &[Session], session: &Session, found: &Import) -> bool {
+    same_pat(sessions, session).into_iter().any(|s| is_routed(&found.routes, s, true))
+}
+
+type PrList = (Vec<Value>, Vec<AdoError>);
+type ListRead = fn(&Session, &[&str], &[String]) -> PrList;
+
+/// One reader for each PAT, and the pull requests that it lists.
+fn pull_request_lists<'s, 'a>(sessions: &'s [Session<'a>], found: &Import, kinds: &[ListRead]) -> (Vec<&'s Session<'a>>, Vec<PrList>) {
+    let mut readers: Vec<&Session> = Vec::new();
+    for session in sessions {
+        if !readers.iter().any(|r| r.connection.org.eq_ignore_ascii_case(&session.connection.org) && r.connection.token == session.connection.token) {
+            readers.push(session);
+        }
+    }
+    readers.sort_by_key(|s| !reads_code(sessions, s, found));
+    let lists = par_map(&readers, |session| {
+        let org = &session.connection.org;
+        let mut ids: Vec<&str> = sessions.iter().filter(|s| s.connection.org.eq_ignore_ascii_case(org)).map(|s| s.identity.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let only: Vec<String> = if found.routes.is_empty() { Vec::new() } else { same_pat(sessions, session).iter().map(|s| s.connection.project.clone()).collect() };
+        let (mut values, mut failed) = (Vec::new(), Vec::new());
+        for (more, errors) in par_map(kinds, |read| read(session, &ids, &only)) {
+            values.extend(more);
+            failed.extend(errors);
+        }
+        (values, failed)
+    });
+    (readers, lists)
 }
 
 struct Change {
@@ -914,25 +999,14 @@ fn files(client: &Client, base: &str, changes: &[Change], limits: Limits, notes:
         .collect()
 }
 
-fn detail(session: &Session, pr: &PullRequest, range: Option<(u32, u32)>, limits: Limits) -> Result<PrDetail, AdoError> {
-    let client = &session.client;
-    let base = pr_url(&session.connection.org, &pr.project, &pr.repo);
-    let url = format!("{base}/pullRequests/{}/iterations?api-version=7.1", pr.id);
-    let iterations = client.get_json(&url, "read pull request iterations", CODE)?;
-    let Some(last) = list(&iterations, "value").iter().filter_map(|i| number(i, "/id")).max() else {
-        let hint = "the pull request has no iterations".to_string();
-        return Err(client.error(ErrorKind::Unexpected, "read pull request iterations", hint));
-    };
-
-    let (from, last) = range.map_or((0, last), |(from, to)| (from, to.min(last)));
-
+fn changed_files(client: &Client, base: &str, id: u32, (from, last): (u32, u32), limits: Limits) -> Result<(Vec<ChangedFile>, Vec<String>), AdoError> {
     let mut notes = Vec::new();
     let mut changes = Vec::new();
     let mut skip = 0;
     loop {
         let url = format!(
             "{base}/pullRequests/{}/iterations/{last}/changes?$compareTo={from}&$top=2000&$skip={skip}&api-version=7.1",
-            pr.id
+            id
         );
         let reply = client.get_json(&url, "read changed files", CODE)?;
         changes.extend(list(&reply, "changeEntries").iter().filter_map(change));
@@ -946,14 +1020,33 @@ fn detail(session: &Session, pr: &PullRequest, range: Option<(u32, u32)>, limits
         notes.push(format!("showing the first {} changed files; this pull request has more", limits.max_files));
         changes.truncate(limits.max_files);
     }
-    let files = files(client, &base, &changes, limits, &mut notes);
+    Ok((files(client, base, &changes, limits, &mut notes), notes))
+}
+
+fn detail(session: &Session, pr: &PullRequest, range: Option<(u32, u32)>, limits: Limits) -> Result<PrDetail, AdoError> {
+    let client = &session.client;
+    let base = pr_url(&session.connection.org, &pr.project, &pr.repo);
+    let url = format!("{base}/pullRequests/{}/iterations?api-version=7.1", pr.id);
+    let iterations = client.get_json(&url, "read pull request iterations", CODE)?;
+    let Some(last) = list(&iterations, "value").iter().filter_map(|i| number(i, "/id")).max() else {
+        let hint = "the pull request has no iterations".to_string();
+        return Err(client.error(ErrorKind::Unexpected, "read pull request iterations", hint));
+    };
+
+    let (from, last) = range.map_or((0, last), |(from, to)| (from, to.min(last)));
 
     let url = format!(
         "{base}/pullRequests/{}/threads?api-version=7.1&$iteration={last}&$baseIteration={from}",
         pr.id
     );
+    let (read, talk) = std::thread::scope(|scope| {
+        let talk = scope.spawn(|| threads_with_activity(client, &url));
+        let read = changed_files(client, &base, pr.id, (from, last), limits);
+        (read, talk.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    });
+    let (files, mut notes) = read?;
     let mut pr = pr.clone();
-    let (threads, latest) = match threads_with_activity(client, &url) {
+    let (threads, latest) = match talk {
         Ok((threads, latest)) => {
             pr.threads_loaded = true;
             (threads, latest)

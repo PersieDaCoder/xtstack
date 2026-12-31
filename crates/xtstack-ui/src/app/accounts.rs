@@ -216,6 +216,7 @@ impl App {
                 self.keyring.can_import = can_import;
                 self.keyring.notes = notes;
                 self.keyring.loaded = true;
+                self.forget_readers();
                 self.settle_book(wait, tx);
             }
         }

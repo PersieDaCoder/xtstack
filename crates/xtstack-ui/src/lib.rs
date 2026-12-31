@@ -441,6 +441,7 @@ fn view_inner(s: &App, cx: &mut Cx<App>, dark: bool) -> El {
     notices::keys_dialog(s, k, &mut layer);
     notices::leave_dialog(s, k, &mut layer);
     let page = row()
+        .on_window_focus(|s: &mut App, focused, _| s.look_live(focused))
         .w_full()
         .h_full()
         .fill(t.canvas)

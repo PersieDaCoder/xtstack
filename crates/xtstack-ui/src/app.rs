@@ -28,6 +28,7 @@ mod palette;
 mod panes;
 mod pick;
 mod pulls;
+mod pulse;
 mod query;
 mod reads;
 mod reviews;
@@ -59,6 +60,7 @@ pub use palette::{Command, Hit, PALETTE_KEY, Palette};
 pub use panes::{Pane, Widths};
 pub use pick::{Choice, Extra, Slot};
 pub use pulls::{Merge, NewPull, PrPage, Pulls, check_name, strategy_name, thread_name};
+pub use pulse::{Lister, Live, PulseLoader};
 pub use query::{ClauseRow, Queries, QueryNode, Saver};
 pub use reads::{Library, Reader, Want, at};
 pub use reviews::{
@@ -398,6 +400,9 @@ pub struct App {
     /// Drops replies that are kept, before a read that the user asks for.
     pub fresh: Option<Refresher>,
     pub refreshing: bool,
+    pub live: Live,
+    /// Pull requests that were open in this session, to show at once when they open again.
+    kept_details: Vec<(String, PrDetail)>,
     pub synced: Option<String>,
     notice_shown: Option<(String, f64)>,
     writing_in: Option<&'static str>,
@@ -550,6 +555,8 @@ impl App {
             freshen: None,
             fresh: None,
             refreshing: false,
+            live: Live::default(),
+            kept_details: Vec::new(),
             synced: None,
             notice_shown: None,
             writing_in: None,
@@ -657,6 +664,23 @@ impl App {
         }
     }
 
+    /// The lists, before the threads of the pull requests are read. The rest comes with [`App::receive`],
+    /// so the refresh still runs and nothing is saved yet.
+    pub fn receive_early(&mut self, mut snapshot: Snapshot) {
+        let known: HashMap<String, &PullRequest> = self.prs.iter().map(|pr| (format!("{}/{}/{}", pr.org, pr.repo, pr.id), pr)).collect();
+        for pr in snapshot.pull_requests.iter_mut().filter(|pr| !pr.threads_loaded) {
+            let Some(old) = known.get(&format!("{}/{}/{}", pr.org, pr.repo, pr.id)).filter(|old| old.threads_loaded) else { continue };
+            (pr.open_threads, pr.threads_loaded) = (old.open_threads, true);
+            if xtstack_core::dates::millis(&old.updated) > xtstack_core::dates::millis(&pr.updated) {
+                pr.updated.clone_from(&old.updated);
+            }
+        }
+        let keeper = self.dash.keeper.take();
+        self.receive(snapshot);
+        self.dash.keeper = keeper;
+        self.refreshing = true;
+    }
+
     pub fn receive(&mut self, snapshot: Snapshot) {
         self.refreshing = false;
         self.work_filter.reset_results();
@@ -689,41 +713,7 @@ impl App {
         let project = self.current_project().map(ProjectChoice::id);
         self.loading = false;
         self.accounts = snapshot.accounts;
-        let old = std::mem::replace(&mut self.items, snapshot.work_items);
-        self.listed = self.items.len();
-        self.places = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| (key_of(&item.org, item.id), i))
-            .collect();
-        for item in old {
-            let key = key_of(&item.org, item.id);
-            match self.places.get(&key) {
-                None if !edited.contains(&key)
-                    && !self.has_account_on(&item.org, &item.account) =>
-                {
-                    self.details.remove(&key);
-                }
-                None => {
-                    self.places.insert(key, self.items.len());
-                    self.items.push(item);
-                }
-                Some(&at) if edited.contains(&key) && self.items[at].rev != item.rev => {
-                    let newer = std::mem::replace(&mut self.items[at], item);
-                    self.server.insert(key, newer);
-                }
-                Some(_) => {}
-            }
-        }
-        if let Some(index) = self.selected_index()
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|key| !edited.contains(key))
-        {
-            self.draft = Some(Draft::new(&self.items[index]));
-        }
+        self.take_items(snapshot.work_items, &edited);
         self.errors = snapshot.errors;
         let old_contributors: HashMap<String, (String, u32, String)> = self
             .prs
@@ -787,15 +777,8 @@ impl App {
         self.library.learn(me);
         self.projects = project_choices(&snapshot.projects, &self.items, &self.prs);
         self.project = project.and_then(|id| self.projects.iter().position(|p| p.id() == id));
-        self.haystack = self.items.iter().map(haystack).collect();
-        self.refilter();
+        self.show_taken_items();
         self.refilter_prs();
-        self.rebuild_board();
-        self.rebuild_results();
-        if self.selected.is_some() && self.selected_index().is_none() {
-            self.draft = None;
-            self.deselect();
-        }
         self.place_kept();
         self.relook();
         self.reread_if_changed();
@@ -804,14 +787,66 @@ impl App {
         }
     }
 
+    /// Puts new work item lists in place of the old ones. An item that an edit or a screen needs stays.
+    fn take_items(&mut self, items: Vec<WorkItem>, edited: &BTreeSet<String>) {
+        let old = std::mem::replace(&mut self.items, items);
+        self.listed = self.items.len();
+        self.places = self.items.iter().enumerate().map(|(i, item)| (key_of(&item.org, item.id), i)).collect();
+        for item in old {
+            let key = key_of(&item.org, item.id);
+            match self.places.get(&key) {
+                None if !edited.contains(&key) && !self.has_account_on(&item.org, &item.account) => {
+                    self.details.remove(&key);
+                }
+                None => {
+                    self.places.insert(key, self.items.len());
+                    self.items.push(item);
+                }
+                Some(&at) if edited.contains(&key) && self.items[at].rev != item.rev => {
+                    let read = std::mem::replace(&mut self.items[at], item);
+                    self.keep_server(key, read);
+                }
+                // This list was read before a change that already shows.
+                Some(&at) if self.items[at].rev < item.rev => self.items[at] = item,
+                Some(_) => {}
+            }
+        }
+        if let Some(index) = self.selected_index()
+            && self.selected.as_ref().is_some_and(|key| !edited.contains(key))
+        {
+            self.draft = Some(Draft::new(&self.items[index]));
+        }
+    }
+
+    fn show_taken_items(&mut self) {
+        self.haystack = self.items.iter().map(haystack).collect();
+        self.refilter();
+        self.rebuild_board();
+        self.rebuild_results();
+        if self.selected.is_some() && self.selected_index().is_none() {
+            self.draft = None;
+            self.deselect();
+        }
+    }
+
+    /// The version of the server beside an edit that is not saved. An older one never takes its place.
+    fn keep_server(&mut self, key: String, item: WorkItem) {
+        let base = self.index_of(&key).map_or(0, |at| self.items[at].rev);
+        if item.rev > base && self.server.get(&key).is_none_or(|old| old.rev <= item.rev) {
+            self.server.insert(key, item);
+        }
+    }
+
     pub fn adopt(&mut self, item: WorkItem) -> String {
         let key = key_of(&item.org, item.id);
         match self.places.get(&key).copied() {
             Some(at) if self.is_edited(&key) => {
                 if self.items[at].rev != item.rev {
-                    self.server.insert(key.clone(), item);
+                    self.keep_server(key.clone(), item);
                 }
             }
+            // A reply from before a change that already shows.
+            Some(at) if item.rev < self.items[at].rev => {}
             Some(at) => {
                 self.haystack[at] = haystack(&item);
                 if self.selected.as_ref() == Some(&key) {
@@ -1490,6 +1525,12 @@ impl App {
         }
         match result {
             Ok(detail) => {
+                // Read before a change that already shows: read it once more.
+                let old = self.index_of(&key).is_some_and(|at| detail.item.rev < self.items[at].rev);
+                if old && self.live.again.insert(key.clone()) {
+                    return self.reload_open_item(&key);
+                }
+                self.live.again.remove(&key);
                 self.adopt(detail.item.clone());
                 self.details.insert(key.clone(), detail);
                 self.need_detail_pictures(&key);
@@ -2345,6 +2386,7 @@ impl App {
         self.tick_work_people();
         self.tick_shots(tx);
         self.tick_home(tx);
+        self.tick_live(tx);
         self.tick_drafts(now, tx);
         self.tick_widths(now, tx);
         self.tick_notice(now, tx)
