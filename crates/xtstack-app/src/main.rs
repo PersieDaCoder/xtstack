@@ -113,6 +113,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     rune::set_app_id(APP_ID);
+    // Listing the installed fonts can take a moment; do it before Settings asks for them.
+    std::thread::spawn(|| {
+        xtstack_ui::theme::font_options();
+    });
     #[cfg(target_os = "linux")]
     let _ = rune::set_app_icon(include_bytes!("../../../packaging/icon/xtstack-256.png").as_slice());
     if has("--live") || (LIVE_BY_DEFAULT && !has("--demo")) {

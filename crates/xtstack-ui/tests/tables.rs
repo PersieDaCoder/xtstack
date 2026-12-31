@@ -134,7 +134,7 @@ fn work_columns_menu_matches_the_project_scope_and_org_stays_configurable() {
         !page.disabled("table-col-work-org"),
         "Org stays configurable from Settings"
     );
-    page.click("table-col-work-org");
+    page.click_scrolled("table-col-work-org");
     close_settings(&mut page);
     assert!(
         page.rt
@@ -183,7 +183,7 @@ fn taskboard_has_no_columns_control_but_settings_keeps_the_backlog_preferences()
         "the taskboard has cards, not table columns"
     );
     let mut settings = open_work_settings();
-    settings.click("table-tab-sprint");
+    settings.click_scrolled("table-tab-sprint");
     assert!(settings.has("table-col-sprint-remaining"));
 }
 
@@ -234,8 +234,8 @@ fn table_settings_toggle_density_visibility_and_reset() {
         Some(TableTab::Work)
     );
 
-    page.click("table-col-work-type");
-    page.click("table-col-work-assignee");
+    page.click_scrolled("table-col-work-type");
+    page.click_scrolled("table-col-work-assignee");
     assert!(
         !page.has("type") && !page.has("assignee"),
         "Settings changes should apply behind the dialog"
@@ -263,13 +263,13 @@ fn table_settings_toggle_density_visibility_and_reset() {
     let count = page.under("table-count");
     assert!(count.contains("4 of 6 optional columns shown"), "{count}");
 
-    page.click("table-density-compact");
+    page.click_scrolled("table-density-compact");
     assert_eq!(
         page.rt.state.dash.settings.tables.density,
         TableDensity::Compact
     );
     assert!(!page.disabled("table-reset"));
-    page.click("table-reset");
+    page.click_scrolled("table-reset");
     assert!(page.rt.state.dash.settings.tables.work.hidden.is_empty());
     assert!(page.has("type") && page.has("assignee"));
     assert!(
@@ -304,7 +304,7 @@ fn table_column_order_can_be_changed_and_reset_in_settings() {
         page.disabled("table-down-work-missing-plan"),
         "the last column cannot move down"
     );
-    page.click("table-up-work-type");
+    page.click_scrolled("table-up-work-type");
     assert_eq!(
         page.rt
             .state
@@ -341,7 +341,7 @@ fn table_column_order_can_be_changed_and_reset_in_settings() {
             .map(String::as_str),
         Some("id")
     );
-    page.click("table-down-work-type");
+    page.click_scrolled("table-down-work-type");
     assert!(
         page.disabled("table-reset"),
         "moving a column away and back should count as the default order"
@@ -353,7 +353,7 @@ fn table_column_order_can_be_changed_and_reset_in_settings() {
         ],
         "moving Type down again should restore the canonical order"
     );
-    page.click("table-up-work-type");
+    page.click_scrolled("table-up-work-type");
     close_settings(&mut page);
     assert!(
         page.get("type").unwrap().rect[0] < page.get("id").unwrap().rect[0],
@@ -361,7 +361,7 @@ fn table_column_order_can_be_changed_and_reset_in_settings() {
     );
 
     page.click("settings-open");
-    page.click("table-reset");
+    page.click_scrolled("table-reset");
     close_settings(&mut page);
     assert!(
         page.get("id").unwrap().rect[0] < page.get("type").unwrap().rect[0],
@@ -520,7 +520,7 @@ fn query_columns_menu_and_settings_edit_the_current_query() {
         page.has("table-col-query-tags"),
         "the Query Settings tab was not shown"
     );
-    page.click("table-col-query-tags");
+    page.click_scrolled("table-col-query-tags");
     assert!(
         !page
             .rt
@@ -548,7 +548,7 @@ fn query_settings_show_all_and_reset_the_query_projection() {
     assert_eq!(page.rt.state.queries.columns.len(), 6);
     let count = page.under("table-count");
     assert!(count.contains("4 of 14 optional columns shown"), "{count}");
-    page.click("table-show-all");
+    page.click_scrolled("table-show-all");
     assert_eq!(
         page.rt.state.queries.columns.len(),
         16,
@@ -558,7 +558,7 @@ fn query_settings_show_all_and_reset_the_query_projection() {
         page.under("table-count")
             .contains("14 of 14 optional columns shown")
     );
-    page.click("table-reset");
+    page.click_scrolled("table-reset");
     assert_eq!(page.rt.state.queries.columns.len(), 6);
     assert!(
         !page
@@ -660,9 +660,9 @@ fn query_columns_are_locked_while_showing_wiql_text() {
 #[test]
 fn table_preferences_round_trip_and_reapply_on_restore() {
     let mut page = open_work_settings();
-    page.click("table-col-work-type");
-    page.click("table-density-compact");
-    page.click("table-up-work-assignee");
+    page.click_scrolled("table-col-work-type");
+    page.click_scrolled("table-density-compact");
+    page.click_scrolled("table-up-work-assignee");
     page.rt
         .update(|s, _| s.table_resized(Screen::Work, &[("id", 93.0)]));
     page.rt
@@ -777,7 +777,7 @@ fn empty_columns_are_impossible_from_settings_and_density_reaches_every_table() 
         "table-col-work-state",
         "table-col-work-changed",
     ] {
-        page.click(key);
+        page.click_scrolled(key);
     }
     assert!(
         page.get("id").is_some() && page.get("title").is_some(),
@@ -841,7 +841,7 @@ fn density_scale_is_visible_in_every_table_and_in_settings() {
 
     for (density, name, row_h, header_h) in expected {
         let mut settings = open_work_settings();
-        settings.click(&format!("table-density-{}", name.to_lowercase()));
+        settings.click_scrolled(&format!("table-density-{}", name.to_lowercase()));
         let hint = settings.under("density-hint");
         assert!(
             hint.contains(name)
@@ -901,7 +901,7 @@ fn columns_settings_work_at_the_smallest_window_and_text_size() {
     page.set_scale(125);
     assert!(page.has("table-tab-work") && page.has("table-density-comfortable"));
     for tab in ["sprint", "query", "work"] {
-        page.click(&format!("table-tab-{tab}"));
+        page.click_scrolled(&format!("table-tab-{tab}"));
         assert!(
             page.has(&format!("table-tab-{tab}")),
             "{tab} tab went missing at 125%"
@@ -929,6 +929,12 @@ fn columns_menu_links_to_table_settings() {
     assert!(
         page.has("settings-body"),
         "Table settings did not open from the Columns menu"
+    );
+    let dialog = page.get("settings-dialog").unwrap().rect;
+    let tab = page.get("table-tab-work").unwrap().rect;
+    assert!(
+        tab[1] >= dialog[1] && tab[1] + tab[3] <= dialog[1] + dialog[3],
+        "the table controls are out of sight: {tab:?} in {dialog:?}"
     );
     assert_eq!(
         page.rt.state.settings.as_ref().map(|form| form.table),

@@ -1,5 +1,6 @@
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Mutex, OnceLock};
 
 use rune::color::{srgb_decode, srgb_encode};
 use rune::tok::Family;
@@ -10,7 +11,7 @@ use rune_kit::{
     KeybindMetrics, Kit, MenuMetrics, PaletteSeed, PopupRowMetrics, Radius, SegmentedLook,
     SegmentedMetrics, StateColors, TableStyle, TextAreaMetrics,
 };
-use xtstack_core::store::{FontChoice, ThemeChoice};
+use xtstack_core::store::{FontPrefs, ThemeChoice};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hex(pub u32);
@@ -86,42 +87,144 @@ const SANS_FALLBACK: &str =
     "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 const MONO_FALLBACK: &str = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
 
-/// The font family for display text. Saira is the structural face of Night Ascent; the other
-/// pairings use their bundled display/text face so the whole interface changes voice together.
-fn display_family(font: FontChoice) -> &'static str {
-    match font {
-        FontChoice::Host => DISPLAY,
-        FontChoice::Inter => "Inter",
-        FontChoice::IbmPlex => "IBM Plex Sans",
-        FontChoice::System => SANS_FALLBACK,
+/// Faces that ship with XTStack and can be picked like an installed family. The flag is true for
+/// monospaced faces.
+const INCLUDED: [(&str, bool); 4] = [
+    ("IBM Plex Mono", true),
+    ("IBM Plex Sans", false),
+    ("Inter", false),
+    ("JetBrains Mono", true),
+];
+
+/// One family the font pickers offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontOption {
+    pub name: &'static str,
+    pub mono: bool,
+    /// Ships with XTStack and is not installed on this computer.
+    pub included: bool,
+}
+
+/// Every font family installed on this computer plus the faces that ship with XTStack, by name.
+/// The first call asks the operating system; the list then stays for the life of the process.
+pub fn font_options() -> &'static [FontOption] {
+    static OPTIONS: OnceLock<Vec<FontOption>> = OnceLock::new();
+    OPTIONS.get_or_init(|| {
+        let mut all: Vec<FontOption> = rune::text::installed_families()
+            .iter()
+            .map(|family| FontOption {
+                name: family.name(),
+                mono: family.monospace(),
+                included: false,
+            })
+            .collect();
+        for (name, mono) in INCLUDED {
+            if !all.iter().any(|o| o.name.eq_ignore_ascii_case(name)) {
+                all.push(FontOption {
+                    name,
+                    mono,
+                    included: true,
+                });
+            }
+        }
+        all.sort_by_cached_key(|o| o.name.to_lowercase());
+        all
+    })
+}
+
+/// Whether a picked family can be drawn now.
+pub fn font_present(name: &str) -> bool {
+    name == FontPrefs::SYSTEM_TEXT
+        || name == FontPrefs::SYSTEM_DATA
+        || font_options()
+            .iter()
+            .any(|o| o.name.eq_ignore_ascii_case(name))
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Text styles need a `'static` family. Each list is built once; the number of lists is bounded
+/// by the fonts on the computer.
+fn keep(list: String) -> &'static str {
+    static KEPT: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = kept.get(list.as_str()) {
+        return known;
+    }
+    let list: &'static str = Box::leak(list.into_boxed_str());
+    kept.insert(list);
+    list
+}
+
+/// The picked families as ready-to-use family lists; `None` is the XTStack default face.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Faces {
+    text: Option<&'static str>,
+    data: Option<&'static str>,
+    data_medium: Option<&'static str>,
+}
+
+/// Each list ends with the default face, so a family that was uninstalled leaves readable text.
+pub fn faces(fonts: &FontPrefs) -> Faces {
+    let text = fonts.text.as_deref().map(|name| match name {
+        FontPrefs::SYSTEM_TEXT => SANS_FALLBACK,
+        _ => keep(format!("{}, \"{SANS}\"", quoted(name))),
+    });
+    let data = fonts.data.as_deref().map(|name| match name {
+        FontPrefs::SYSTEM_DATA => MONO_FALLBACK,
+        _ => keep(format!("{}, \"{MONO}\"", quoted(name))),
+    });
+    // The included IBM Plex Mono has its medium weight under a second family name.
+    let data_medium = match fonts.data.as_deref() {
+        Some("IBM Plex Mono") => {
+            Some("\"IBM Plex Mono Medium\", \"IBM Plex Mono\", \"Martian Mono SemiExpanded\"")
+        }
+        _ => data,
+    };
+    Faces {
+        text,
+        data,
+        data_medium,
     }
 }
 
-fn sans_family(font: FontChoice) -> &'static str {
-    match font {
-        FontChoice::Host => SANS,
-        FontChoice::Inter => "Inter",
-        FontChoice::IbmPlex => "IBM Plex Sans",
-        FontChoice::System => SANS_FALLBACK,
-    }
+/// Saira is the display face of the default look; a picked text family also sets the titles, so
+/// the whole interface changes together.
+fn display_family(faces: Faces) -> &'static str {
+    faces.text.unwrap_or(DISPLAY)
 }
 
-/// IBM Plex Mono ships static 400 and 500 faces under separate family names; the list picks
-/// the medium face for medium text and falls back to regular for the rest.
-fn mono_family(font: FontChoice, weight: f32) -> &'static str {
-    match font {
-        FontChoice::Host => MONO,
-        FontChoice::Inter => "JetBrains Mono",
-        FontChoice::IbmPlex if weight >= 450.0 => "IBM Plex Mono Medium, IBM Plex Mono",
-        FontChoice::IbmPlex => "IBM Plex Mono, IBM Plex Mono Medium",
-        FontChoice::System => MONO_FALLBACK,
-    }
+fn sans_family(faces: Faces) -> &'static str {
+    faces.text.unwrap_or(SANS)
+}
+
+fn mono_family(faces: Faces, weight: f32) -> &'static str {
+    let picked = if weight >= 450.0 {
+        faces.data_medium
+    } else {
+        faces.data
+    };
+    picked.unwrap_or(MONO)
 }
 
 /// Families for the `Family::Sans` and `Family::Mono` slots, so Rune Kit controls that use the
-/// default slots follow the same pairing as the app's explicit typography tokens.
-pub fn runtime_font_families(font: FontChoice) -> (&'static str, &'static str) {
-    (sans_family(font), mono_family(font, 400.0))
+/// default slots follow the same fonts as the app's explicit typography tokens.
+pub fn runtime_font_families(fonts: &FontPrefs) -> (&'static str, &'static str) {
+    let faces = faces(fonts);
+    (sans_family(faces), mono_family(faces, 400.0))
+}
+
+/// A short sample of a family in its own face, for the font pickers.
+pub fn font_sample_style(name: &'static str) -> TextStyle {
+    // Rune reads a name with a comma as a list, so only such a name needs quotes.
+    let family = if name.contains(',') {
+        keep(quoted(name))
+    } else {
+        name
+    };
+    body_long_style().family(Family::Named(family))
 }
 
 pub fn register_fonts() -> Result<(), MissingFont> {
@@ -149,25 +252,25 @@ pub fn register_fonts() -> Result<(), MissingFont> {
     Ok(())
 }
 
-fn display_style(font: FontChoice, size: f32, weight: f32, line: f32, tracking: f32) -> TextStyle {
+fn display_style(faces: Faces, size: f32, weight: f32, line: f32, tracking: f32) -> TextStyle {
     let style = TextStyle::new(size, weight)
-        .family(Family::Named(display_family(font)))
+        .family(Family::Named(display_family(faces)))
         .lh(line)
         .tracking(tracking);
-    match font {
-        FontChoice::Host => style.variations("'wdth' 125"),
-        _ => style,
+    match faces.text {
+        None => style.variations("'wdth' 125"),
+        Some(_) => style,
     }
 }
 
-fn sans_style(font: FontChoice, size: f32, weight: f32, line: f32) -> TextStyle {
+fn sans_style(faces: Faces, size: f32, weight: f32, line: f32) -> TextStyle {
     TextStyle::new(size, weight)
-        .family(Family::Named(sans_family(font)))
+        .family(Family::Named(sans_family(faces)))
         .lh(line)
 }
 
 fn mono_style(
-    font: FontChoice,
+    faces: Faces,
     size: f32,
     weight: f32,
     line: f32,
@@ -175,12 +278,12 @@ fn mono_style(
     features: &'static str,
 ) -> TextStyle {
     let style = TextStyle::new(size, weight)
-        .family(Family::Named(mono_family(font, weight)))
+        .family(Family::Named(mono_family(faces, weight)))
         .lh(line)
         .tracking(tracking);
-    let style = match font {
-        FontChoice::Host => style.variations("'wdth' 100"),
-        _ => style,
+    let style = match faces.data {
+        None => style.variations("'wdth' 100"),
+        Some(_) => style,
     };
     match features {
         "" => style,
@@ -188,16 +291,20 @@ fn mono_style(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Active {
     theme: ThemeChoice,
-    font: FontChoice,
+    faces: Faces,
     dark: bool,
 }
 
 const DEFAULT_ACTIVE: Active = Active {
     theme: ThemeChoice::NightAscent,
-    font: FontChoice::Host,
+    faces: Faces {
+        text: None,
+        data: None,
+        data_medium: None,
+    },
     dark: true,
 };
 
@@ -209,17 +316,17 @@ fn active() -> Active {
     ACTIVE.with(Cell::get)
 }
 
-fn active_font() -> FontChoice {
-    active().font
+fn active_faces() -> Faces {
+    active().faces
 }
 
-/// Build one view under a theme, mode and font pairing; restores the previous appearance when
+/// Build one view under a theme, mode and set of fonts; restores the previous appearance when
 /// the view returns. All colour and type tokens read this thread-local during the build, so the
 /// hundreds of existing components keep working without a palette argument in every signature.
 pub fn with_appearance<R>(
     theme: ThemeChoice,
     dark: bool,
-    font: FontChoice,
+    faces: Faces,
     build: impl FnOnce() -> R,
 ) -> R {
     struct Restore(Active);
@@ -229,7 +336,7 @@ pub fn with_appearance<R>(
         }
     }
     let previous = active();
-    ACTIVE.with(|cell| cell.set(Active { theme, font, dark }));
+    ACTIVE.with(|cell| cell.set(Active { theme, faces, dark }));
     let _restore = Restore(previous);
     build()
 }
@@ -243,7 +350,7 @@ pub fn avatar_text(square: f32) -> TextStyle {
         s if s <= 28.0 => (10.0, 12.0),
         _ => (13.0, 15.0),
     };
-    display_style(active_font(), size, 760.0, line, 0.0)
+    display_style(active_faces(), size, 760.0, line, 0.0)
 }
 
 /// The current/attention marker when it sits on the Home hero band.
@@ -253,118 +360,118 @@ pub fn on_navy(dark: bool) -> Color {
 
 /// Dialog titles and raised panel headings: display face at 125% width, uppercase.
 pub fn panel_title_style() -> TextStyle {
-    display_style(active_font(), 14.0, 760.0, 20.0, 0.32)
+    display_style(active_faces(), 14.0, 760.0, 20.0, 0.32)
 }
 
 /// The PR number in the review header: a large route tag.
 pub fn pr_route_style() -> TextStyle {
-    display_style(active_font(), 30.0, 800.0, 36.0, -0.35)
+    display_style(active_faces(), 30.0, 800.0, 36.0, -0.35)
 }
 
 pub fn pr_route_narrow_style() -> TextStyle {
-    display_style(active_font(), 24.0, 800.0, 30.0, -0.25)
+    display_style(active_faces(), 24.0, 800.0, 30.0, -0.25)
 }
 
 /// The pull request title, mixed case at 125% width.
 pub fn pr_title_style() -> TextStyle {
-    display_style(active_font(), 24.0, 760.0, 30.0, -0.2)
+    display_style(active_faces(), 24.0, 760.0, 30.0, -0.2)
 }
 
 pub fn pr_title_narrow_style() -> TextStyle {
-    display_style(active_font(), 20.0, 760.0, 26.0, -0.15)
+    display_style(active_faces(), 20.0, 760.0, 26.0, -0.15)
 }
 
 /// Section headings inside screens: small uppercase display caps.
 pub fn section_title_style() -> TextStyle {
-    display_style(active_font(), 13.0, 700.0, 18.0, 0.45)
+    display_style(active_faces(), 13.0, 700.0, 18.0, 0.45)
 }
 
 /// A work-item title or a loading/empty heading: mixed-case display face.
 pub fn item_title_style() -> TextStyle {
-    display_style(active_font(), 22.0, 760.0, 28.0, -0.15)
+    display_style(active_faces(), 22.0, 760.0, 28.0, -0.15)
 }
 
 /// The title of a screen: mixed-case display face at 125% width.
 pub fn screen_title_style() -> TextStyle {
-    display_style(active_font(), 30.0, 780.0, 36.0, -0.3)
+    display_style(active_faces(), 30.0, 780.0, 36.0, -0.3)
 }
 
 pub fn screen_title_narrow_style() -> TextStyle {
-    display_style(active_font(), 24.0, 780.0, 30.0, -0.2)
+    display_style(active_faces(), 24.0, 780.0, 30.0, -0.2)
 }
 
 pub fn body_style() -> TextStyle {
-    sans_style(active_font(), 13.0, 400.0, 20.0)
+    sans_style(active_faces(), 13.0, 400.0, 20.0)
 }
 
 /// Standard UI text with emphasis: list-row titles, quiet actions and inline values.
 pub fn body_medium_style() -> TextStyle {
-    sans_style(active_font(), 13.0, 500.0, 20.0)
+    sans_style(active_faces(), 13.0, 500.0, 20.0)
 }
 
 /// The strong step of the same role, reserved for unread or freshly changed rows and names.
 pub fn body_semibold_style() -> TextStyle {
-    sans_style(active_font(), 13.0, 600.0, 20.0)
+    sans_style(active_faces(), 13.0, 600.0, 20.0)
 }
 
 pub fn body_long_style() -> TextStyle {
-    sans_style(active_font(), 14.0, 400.0, 22.0)
+    sans_style(active_faces(), 14.0, 400.0, 22.0)
 }
 
 /// Long-form text with emphasis, such as a PR title or a name in a reading block.
 pub fn body_long_medium_style() -> TextStyle {
-    sans_style(active_font(), 14.0, 500.0, 22.0)
+    sans_style(active_faces(), 14.0, 500.0, 22.0)
 }
 
 pub fn body_small_style() -> TextStyle {
-    sans_style(active_font(), 12.0, 400.0, 18.0)
+    sans_style(active_faces(), 12.0, 400.0, 18.0)
 }
 
 pub fn body_small_medium_style() -> TextStyle {
-    sans_style(active_font(), 12.0, 500.0, 18.0)
+    sans_style(active_faces(), 12.0, 500.0, 18.0)
 }
 
 /// Single-line fields keep a 30px geometry: 13/18 leading plus the kit's 12px vertical padding.
 pub fn field_style() -> TextStyle {
-    sans_style(active_font(), 13.0, 400.0, 18.0)
+    sans_style(active_faces(), 13.0, 400.0, 18.0)
 }
 
 pub fn label_style() -> TextStyle {
-    mono_style(active_font(), 11.0, 500.0, 16.0, 0.44, "")
+    mono_style(active_faces(), 11.0, 500.0, 16.0, 0.44, "")
 }
 
 pub fn button_style() -> TextStyle {
-    mono_style(active_font(), 12.0, 500.0, 16.0, 0.36, "")
+    mono_style(active_faces(), 12.0, 500.0, 16.0, 0.36, "")
 }
 
 pub fn data_style() -> TextStyle {
-    mono_style(active_font(), 11.0, 400.0, 16.0, 0.0, "'tnum' 1")
+    mono_style(active_faces(), 11.0, 400.0, 16.0, 0.0, "'tnum' 1")
 }
 
 pub fn code_style() -> TextStyle {
-    mono_style(active_font(), 11.0, 400.0, 20.0, 0.0, "")
+    mono_style(active_faces(), 11.0, 400.0, 20.0, 0.0, "")
 }
 
 /// The command-palette query field is the one intentional display-sized input.
 pub fn search_style() -> TextStyle {
-    sans_style(active_font(), 16.0, 400.0, 24.0)
+    sans_style(active_faces(), 16.0, 400.0, 24.0)
 }
 
 pub fn heading_style() -> TextStyle {
-    sans_style(active_font(), 15.0, 500.0, 22.0)
+    sans_style(active_faces(), 15.0, 500.0, 22.0)
 }
 
 /// Survey figures take the display face's heavy voice. Digits are tabular through the font's own figures.
 pub fn figure_big_style() -> TextStyle {
-    display_style(active_font(), 88.0, 760.0, 92.0, -2.6)
+    display_style(active_faces(), 88.0, 760.0, 92.0, -2.6)
 }
 
 pub fn figure_style() -> TextStyle {
-    display_style(active_font(), 60.0, 760.0, 64.0, -1.6)
+    display_style(active_faces(), 60.0, 760.0, 64.0, -1.6)
 }
 
 pub fn figure_small_style() -> TextStyle {
-    display_style(active_font(), 28.0, 760.0, 32.0, -0.4)
+    display_style(active_faces(), 28.0, 760.0, 32.0, -0.4)
 }
 
 pub const HAIRLINE: f32 = 1.0;
@@ -739,31 +846,22 @@ pub fn tone_for(theme: ThemeChoice, dark: bool) -> Tone {
     }
 }
 
-fn theme_index(theme: ThemeChoice) -> usize {
-    match theme {
-        ThemeChoice::NightAscent => 0,
-        ThemeChoice::Gruvbox => 1,
-        ThemeChoice::Kanagawa => 2,
-        ThemeChoice::Catppuccin => 3,
-    }
-}
-
-fn font_index(font: FontChoice) -> usize {
-    match font {
-        FontChoice::Host => 0,
-        FontChoice::Inter => 1,
-        FontChoice::IbmPlex => 2,
-        FontChoice::System => 3,
-    }
-}
-
+/// One Kit per theme, mode and set of fonts, built on first use and kept: the views borrow it for
+/// the whole frame.
 pub fn kit(dark: bool) -> &'static Kit {
-    static KITS: [OnceLock<Kit>; 32] = [const { OnceLock::new() }; 32];
-    let appearance = active();
-    let slot =
-        theme_index(appearance.theme) * 8 + font_index(appearance.font) * 2 + usize::from(dark);
-    KITS[slot]
-        .get_or_init(|| with_appearance(appearance.theme, dark, appearance.font, || build(dark)))
+    static KITS: Mutex<Option<HashMap<Active, &'static Kit>>> = Mutex::new(None);
+    let look = Active { dark, ..active() };
+    let known = |kits: &Option<HashMap<Active, &'static Kit>>| {
+        kits.as_ref().and_then(|kits| kits.get(&look).copied())
+    };
+    if let Some(kit) = known(&KITS.lock().unwrap_or_else(|e| e.into_inner())) {
+        return kit;
+    }
+    let kit = with_appearance(look.theme, dark, look.faces, || build(dark));
+    let mut kits = KITS.lock().unwrap_or_else(|e| e.into_inner());
+    kits.get_or_insert_default()
+        .entry(look)
+        .or_insert_with(|| Box::leak(Box::new(kit)))
 }
 
 fn build(dark: bool) -> Kit {

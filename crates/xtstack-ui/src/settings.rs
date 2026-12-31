@@ -1,12 +1,22 @@
-use xtstack_core::store::{FontChoice, TableDensity, ThemeChoice};
+use xtstack_core::store::{FontPrefs, TableDensity, ThemeChoice};
 
 use rune::{El, Tx, col, el, icon, row};
-use rune_kit::{Dialog, Kit, glyphs};
+use rune_kit::{Combobox, ComboboxOption, Dialog, Kit, glyphs};
 
-use crate::app::{App, InstallState, SCALES, TableTab, UpdateState};
+use crate::app::{App, FontSlot, InstallState, SCALES, TableTab, UpdateState};
 use crate::grid;
-use crate::parts::{Look, label, pill, rule, section_title, words};
-use crate::theme::{body_small_style, body_style, data_style, space, tone};
+use crate::parts::{Look, chevron, label, pill, rule, section_title, words};
+use crate::theme::{
+    body_medium_style, body_small_style, body_style, data_style, font_options, font_present,
+    font_sample_style, item_title_style, space, tone, tone_for,
+};
+
+const WIDTH: f32 = 1120.0;
+/// Clear space between the dialog and the window edges.
+const MARGIN: f32 = 24.0;
+const NAME_W: f32 = 200.0;
+/// Four theme cards share one row from this width of the control column.
+const FOUR_CARDS_W: f32 = 760.0;
 
 const SWITCHES: [&str; 9] = [
     "New comments on my pull requests",
@@ -151,7 +161,7 @@ fn table_section(s: &App, k: &Kit) -> El {
         .map_or(TableTab::Work, |form| form.table);
     let home = tab.home();
     let density = s.dash.settings.tables.density;
-    let mut densities = row().w_full().gap(space::MD).items_center();
+    let mut densities = row().w_full().gap(space::LG).items_center();
     for option in [
         TableDensity::Compact,
         TableDensity::Comfortable,
@@ -183,7 +193,7 @@ fn table_section(s: &App, k: &Kit) -> El {
     )
     .key("density-hint")
     .wrap();
-    let mut tabs = row().w_full().gap(space::MD).items_center();
+    let mut tabs = row().w_full().gap(space::LG).items_center();
     for option in TableTab::ALL {
         let on = tab == option;
         let look = if on { Look::Primary } else { Look::Outline };
@@ -211,7 +221,7 @@ fn table_section(s: &App, k: &Kit) -> El {
     // lone last column keeps the same slot width (stable target positions across toggles).
     let mut columns = col().key("table-columns").w_full().gap(space::XXS);
     for pair in choices.chunks(2) {
-        let mut line = row().w_full().gap(space::SM).items_center();
+        let mut line = row().w_full().gap(space::HUGE).items_center();
         for choice in pair {
             let base = format!("{}-{}", tab.key(), grid::column_slug(choice.label));
             let id = choice.id.clone();
@@ -253,7 +263,9 @@ fn table_section(s: &App, k: &Kit) -> El {
             );
             line = line.child(
                 row()
-                    .w(270.0)
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
                     .h(30.0)
                     .gap(space::XXS)
                     .items_center()
@@ -263,7 +275,7 @@ fn table_section(s: &App, k: &Kit) -> El {
             );
         }
         if pair.len() == 1 {
-            line = line.child(row().w(270.0));
+            line = line.child(row().w(0.0).grow(1.0));
         }
         columns = columns.child(line);
     }
@@ -303,10 +315,8 @@ fn table_section(s: &App, k: &Kit) -> El {
         .build(k)
         .key("table-reset");
     col()
-        .key("settings-tables")
         .w_full()
         .gap(space::MD)
-        .child(section_title("Tables", t.ink))
         .child(label("Row density", t.second))
         .child(densities)
         .child(density_hint)
@@ -382,13 +392,7 @@ fn update_block(s: &App, k: &Kit) -> El {
                 .key("update-open"),
         );
     }
-    let mut block = col()
-        .key("settings-updates")
-        .w_full()
-        .gap(space::MD)
-        .child(section_title("Updates", t.ink))
-        .child(head)
-        .child(status);
+    let mut block = col().w_full().gap(space::MD).child(head).child(status);
     let newer = s.update.available_version();
     match &s.install {
         InstallState::Idle => {
@@ -500,12 +504,379 @@ fn update_block(s: &App, k: &Kit) -> El {
     }
 }
 
-pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
-    if s.settings.is_none() {
-        return;
-    }
+/// One settings group: its name and a short note on the left, its controls on the right.
+fn section(k: &Kit, key: &'static str, name: &str, note: &str, controls: El) -> El {
     let t = tone(k.dark);
-    let mut sizes = row().w_full().gap(space::MD);
+    let mut head = col()
+        .w(NAME_W)
+        .gap(space::XS)
+        .child(section_title(name.to_owned(), t.ink));
+    if !note.is_empty() {
+        head = head.child(words(note.to_owned(), body_small_style(), t.second).wrap());
+    }
+    row()
+        .key(key)
+        .w_full()
+        .gap(space::XXXL)
+        .items_start()
+        .child(head)
+        .child(col().w(0.0).grow(1.0).min_w(0.0).child(controls))
+}
+
+fn mode_section(k: &Kit) -> El {
+    let mut modes = row().w_full().gap(space::LG).items_center();
+    for (dark, name, key) in [
+        (true, "Dark", "theme-dark"),
+        (false, "Light", "theme-light"),
+    ] {
+        let on = k.dark == dark;
+        let look = if on { Look::Primary } else { Look::Outline };
+        modes = modes.child(
+            pill(k, name, look)
+                .on_press(move |s: &mut App, tx: &mut Tx| s.set_theme(dark, tx))
+                .build(k)
+                .key(key)
+                .a11y_selected(on),
+        );
+    }
+    section(
+        k,
+        "settings-mode",
+        "Mode",
+        "Follows the system by default.",
+        modes,
+    )
+}
+
+/// A small copy of the My work screen in a theme's own colours: rail, title, primary action, a
+/// selected row, a link and a failure.
+fn theme_picture(choice: ThemeChoice, dark: bool) -> El {
+    let p = tone_for(choice, dark);
+    let mut rail = col()
+        .w(28.0)
+        .h_full()
+        .py(space::DENSE)
+        .gap(space::MD)
+        .fill(p.panel)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.hairline);
+    for on in [true, false, false, false] {
+        rail = rail.child(
+            row()
+                .w_full()
+                .h(10.0)
+                .gap(space::SM)
+                .items_center()
+                .child(
+                    el().w(2.0)
+                        .h_full()
+                        .children(on.then(|| el().w(2.0).h_full().fill(p.marker))),
+                )
+                .child(
+                    el().size(10.0, 10.0)
+                        .radius(2.0)
+                        .fill(if on { p.ink } else { p.third }),
+                ),
+        );
+    }
+    let title = row()
+        .w_full()
+        .h(34.0)
+        .px(space::MD)
+        .items_center()
+        .child(words("My work", body_medium_style(), p.ink))
+        .child(row().grow(1.0))
+        .child(
+            row()
+                .h(18.0)
+                .px(space::MD)
+                .items_center()
+                .radius(999.0)
+                .fill(p.fill)
+                .child(words("New", body_small_style(), p.on_fill)),
+        );
+    let line = |id: &'static str, name: &'static str, ink, dot| {
+        row()
+            .w_full()
+            .h(28.0)
+            .px(space::MD)
+            .gap(space::SM)
+            .items_center()
+            .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
+            .child(words(id, data_style(), p.second))
+            .child(
+                col()
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(words(name, body_small_style(), ink).truncate()),
+            )
+            .child(el().size(8.0, 8.0).radius(999.0).fill(dot))
+    };
+    row()
+        .w_full()
+        .h(120.0)
+        .fill(p.canvas)
+        .clip_rounded(2.0)
+        .a11y_hidden()
+        .child(rail)
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .child(title)
+                .child(line("1042", "Room picker", p.ink, p.active).fill(p.lift))
+                .child(line("1043", "Linked item", p.active, p.marker))
+                .child(line("1044", "Failed check", p.danger, p.danger)),
+        )
+}
+
+fn theme_card(k: &Kit, choice: ThemeChoice, on: bool) -> El {
+    let t = tone(k.dark);
+    let name = choice.label();
+    // Some families name their dark and light variants; "Dark" and "Light" are the Mode control.
+    let variant = match choice.mode_label(k.dark) {
+        "Dark" | "Light" => "",
+        named => named,
+    };
+    let (width, edge) = if on {
+        (2.0, t.marker)
+    } else {
+        (1.0, t.outline)
+    };
+    let mut caption = row()
+        .w_full()
+        .h(20.0)
+        .gap(space::SM)
+        .items_center()
+        .child(words(name, body_medium_style(), t.ink));
+    if !variant.is_empty() {
+        caption = caption.child(words(variant, body_small_style(), t.second));
+    }
+    if on {
+        caption = caption
+            .child(row().grow(1.0))
+            .child(words("\u{2713}", body_style(), t.marker).a11y_hidden());
+    }
+    col()
+        .key(format!("palette-{}", choice.key()))
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(space::SM)
+        .role("button")
+        .label(format!("{name} {variant}").trim().to_owned())
+        .focusable(true)
+        .a11y_selected(on)
+        .on_press(move |s: &mut App, _: &mut Tx| s.set_palette(choice))
+        .child(
+            col()
+                .w_full()
+                .px(space::XS)
+                .py(space::XS)
+                .radius(2.0)
+                .border(width, edge)
+                .child(theme_picture(choice, k.dark)),
+        )
+        .child(caption)
+}
+
+fn theme_section(s: &App, k: &Kit, room: f32) -> El {
+    let per_row = if room >= FOUR_CARDS_W { 4 } else { 2 };
+    let mut cards = col().key("theme-cards").w_full().gap(space::XL);
+    for some in ThemeChoice::ALL.chunks(per_row) {
+        let mut line = row().w_full().gap(space::XL).items_start();
+        for &choice in some {
+            line = line.child(theme_card(k, choice, s.dash.settings.theme == choice));
+        }
+        cards = cards.child(line);
+    }
+    section(
+        k,
+        "settings-theme",
+        "Theme",
+        "Each picture shows the theme in the current mode.",
+        cards,
+    )
+}
+
+/// The first entry of each font list. No family can have this name: it holds a line break.
+const DEFAULT_FONT: &str = "xtstack\ndefault";
+
+fn system_font(slot: FontSlot) -> (&'static str, &'static str) {
+    match slot {
+        FontSlot::Text => (FontPrefs::SYSTEM_TEXT, "System font"),
+        FontSlot::Data => (FontPrefs::SYSTEM_DATA, "System monospaced font"),
+    }
+}
+
+fn default_font(slot: FontSlot) -> &'static str {
+    match slot {
+        FontSlot::Text => "XTStack default (Saira, Host Grotesk)",
+        FontSlot::Data => "XTStack default (Martian Mono)",
+    }
+}
+
+fn picked_font(s: &App, slot: FontSlot) -> Option<&str> {
+    match slot {
+        FontSlot::Text => s.dash.settings.fonts.text.as_deref(),
+        FontSlot::Data => s.dash.settings.fonts.data.as_deref(),
+    }
+}
+
+fn font_name(s: &App, slot: FontSlot) -> String {
+    match picked_font(s, slot) {
+        None => default_font(slot).to_owned(),
+        Some(name) if name == system_font(slot).0 => system_font(slot).1.to_owned(),
+        Some(name) => name.to_owned(),
+    }
+}
+
+/// Every family on this computer. Data and code list the monospaced families first; the others
+/// stay available below them.
+fn font_choices(slot: FontSlot) -> Vec<ComboboxOption> {
+    let (system, system_name) = system_font(slot);
+    let mut out = vec![
+        ComboboxOption::new(DEFAULT_FONT, default_font(slot)),
+        ComboboxOption::new(system, system_name),
+    ];
+    let option = |o: &crate::theme::FontOption| {
+        let detail = match (o.mono, o.included) {
+            (true, true) => "Monospaced \u{00B7} included",
+            (true, false) => "Monospaced",
+            (false, true) => "Included",
+            (false, false) => "",
+        };
+        ComboboxOption::new(o.name, o.name).detail(detail)
+    };
+    let all = font_options();
+    if slot == FontSlot::Data {
+        out.extend(all.iter().filter(|o| o.mono).map(option));
+        out.extend(all.iter().filter(|o| !o.mono).map(option));
+    } else {
+        out.extend(all.iter().map(option));
+    }
+    out
+}
+
+fn font_picker(s: &App, k: &Kit, slot: FontSlot, layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let at = slot as usize;
+    let state = &s.font_picks[at];
+    let open = state.is_open();
+    let options = if open { font_choices(slot) } else { Vec::new() };
+    let caption = font_name(s, slot);
+    let trigger = row()
+        .key(slot.key())
+        .w_full()
+        .h(30.0)
+        .px(space::SM)
+        .gap(space::SM)
+        .items_center()
+        .border_sides(
+            [0.0, 0.0, 1.0, 0.0],
+            if open { t.marker } else { t.outline },
+        )
+        .hover_fill(t.ink.alpha(0.06))
+        .role("button")
+        .label(format!("{}: {caption}", slot.label()))
+        .focusable(true)
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(words(caption, body_style(), t.ink).truncate()),
+        )
+        .child(chevron(if open { t.ink } else { t.second }));
+    let ink = t.second;
+    let picker = Combobox::new(slot.key(), state, &options, move |s: &mut App| {
+        &mut s.font_picks[at]
+    })
+    .label(slot.label())
+    .search_placeholder("Type a font name")
+    .empty_message("No installed font matches")
+    .current(Some(picked_font(s, slot).unwrap_or(DEFAULT_FONT)))
+    .trigger(trigger)
+    .menu_width(400.0)
+    .max_height(336.0)
+    .option_trailing(move |option, _| {
+        // Only the rows on screen are built, so only their fonts load.
+        let known = font_options().iter().find(|o| o.name == option.id)?;
+        Some(words("Aa Bb 123", font_sample_style(known.name), ink).a11y_hidden())
+    })
+    .on_choose(move |s: &mut App, id, tx: &mut Tx| {
+        s.set_font(slot, (id != DEFAULT_FONT).then(|| id.to_owned()), tx);
+    })
+    .build(k, layer);
+    let mut out = col()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(space::XS)
+        .child(label(slot.label(), t.second))
+        .child(picker);
+    if let Some(name) = picked_font(s, slot).filter(|name| !font_present(name)) {
+        out = out.child(
+            words(
+                format!(
+                    "{name} is not installed on this computer. The default font shows instead."
+                ),
+                body_small_style(),
+                t.danger,
+            )
+            .key(format!("{}-missing", slot.key()))
+            .wrap(),
+        );
+    }
+    out
+}
+
+fn font_section(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+    let t = tone(k.dark);
+    let mut pickers = row().w_full().gap(space::HUGE).items_start();
+    for slot in FontSlot::ALL {
+        pickers = pickers.child(font_picker(s, k, slot, layer));
+    }
+    let sample = col()
+        .key("font-sample")
+        .w_full()
+        .px(space::XL)
+        .py(space::LG)
+        .gap(space::XS)
+        .fill(t.canvas)
+        .border(1.0, t.hairline)
+        .child(words("Room picker for the new office", item_title_style(), t.ink).wrap())
+        .child(
+            words(
+                "The list shows free rooms first. Pick a room to see its calendar.",
+                body_style(),
+                t.ink,
+            )
+            .key("font-sample-text")
+            .wrap(),
+        )
+        .child(
+            words(
+                "#1042  2026-01-31  0O 1lI  if (a != b) { return x; }",
+                data_style(),
+                t.second,
+            )
+            .key("font-sample-data")
+            .wrap(),
+        );
+    section(
+        k,
+        "settings-font",
+        "Font family",
+        "All fonts installed on this computer. Restart XTStack to see a font you install now.",
+        col().w_full().gap(space::LG).child(pickers).child(sample),
+    )
+}
+
+fn size_section(s: &App, k: &Kit) -> El {
+    let mut sizes = row().w_full().gap(space::LG).items_center();
     for percent in SCALES {
         let on = s.scale() == percent;
         let look = if on { Look::Primary } else { Look::Outline };
@@ -517,111 +888,10 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .a11y_selected(on),
         );
     }
-    let size = col()
-        .w_full()
-        .gap(space::MD)
-        .child(section_title("Text size", t.ink))
-        .child(sizes);
-    let current_theme = s.dash.settings.theme;
-    let current_font = s.dash.settings.font;
-    let mut palettes = row()
-        .key("theme-palettes")
-        .w_full()
-        .gap(space::MD)
-        .flex_wrap()
-        .items_center();
-    for choice in ThemeChoice::ALL {
-        let on = current_theme == choice;
-        let look = if on { Look::Primary } else { Look::Outline };
-        palettes = palettes.child(
-            pill(k, choice.label(), look)
-                .help(format!("{} colours", choice.label()))
-                .on_press(move |s: &mut App, _: &mut Tx| s.set_palette(choice))
-                .build(k)
-                .key(format!("palette-{}", choice.key()))
-                .a11y_selected(on),
-        );
-    }
-    let mut themes = row().w_full().gap(space::MD).items_center();
-    for dark in [true, false] {
-        let on = k.dark == dark;
-        let look = if on { Look::Primary } else { Look::Outline };
-        let name = current_theme.mode_label(dark);
-        let mode = format!(
-            "{} {} · {} mode",
-            current_theme.label(),
-            name,
-            if dark { "dark" } else { "light" }
-        );
-        themes = themes.child(
-            pill(k, name, look)
-                .help(mode)
-                .on_press(move |s: &mut App, tx: &mut Tx| s.set_theme(dark, tx))
-                .build(k)
-                .key(if dark { "theme-dark" } else { "theme-light" })
-                .a11y_selected(on),
-        );
-    }
-    let mut swatches = row()
-        .key("theme-preview")
-        .gap(space::XS)
-        .items_center()
-        .role("group")
-        .label(format!(
-            "{} {} preview: canvas, panel, text and marker colours",
-            current_theme.label(),
-            current_theme.mode_label(k.dark)
-        ));
-    for color in [t.canvas, t.panel, t.ink, t.marker] {
-        swatches = swatches.child(
-            el().size(14.0, 14.0)
-                .radius(2.0)
-                .fill(color)
-                .border(1.0, t.outline.alpha(0.55))
-                .a11y_hidden(),
-        );
-    }
-    themes = themes.child(row().grow(1.0)).child(swatches);
-    let theme = col()
-        .w_full()
-        .gap(space::MD)
-        .child(section_title("Theme", t.ink))
-        .child(palettes)
-        .child(themes);
+    section(k, "settings-size", "Text size", "", sizes)
+}
 
-    let mut fonts = row()
-        .key("font-family")
-        .w_full()
-        .gap(space::MD)
-        .flex_wrap()
-        .items_center();
-    for choice in FontChoice::ALL {
-        let on = current_font == choice;
-        let look = if on { Look::Primary } else { Look::Outline };
-        fonts = fonts.child(
-            pill(k, choice.label(), look)
-                .help(choice.detail())
-                .on_press(move |s: &mut App, tx: &mut Tx| s.set_font_family(choice, tx))
-                .build(k)
-                .key(format!("font-{}", choice.key()))
-                .a11y_selected(on),
-        );
-    }
-    let font = col()
-        .key("settings-font")
-        .w_full()
-        .gap(space::MD)
-        .child(section_title("Font family", t.ink))
-        .child(fonts)
-        .child(
-            words(
-                current_font.detail().to_owned(),
-                body_small_style(),
-                t.second,
-            )
-            .key("font-detail")
-            .wrap(),
-        );
+fn notification_section(s: &App, k: &Kit) -> El {
     let on = s.dash.settings.switches;
     let states = [
         on.comments,
@@ -634,21 +904,33 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         on.assigned,
         on.items,
     ];
-    let mut tell = col()
-        .w_full()
-        .gap(space::MD)
-        .child(section_title("Notifications", t.ink));
-    for (i, (name, on)) in SWITCHES.iter().zip(states).enumerate() {
-        tell = tell.child(check_line(
-            k,
-            format!("switch-{i}"),
-            name,
-            on,
-            move |s: &mut App, _: &mut Tx| s.flip_switch(i),
-        ));
+    let mut lines = col().w_full().gap(space::XS);
+    let all: Vec<(usize, &str, bool)> = SWITCHES
+        .iter()
+        .zip(states)
+        .enumerate()
+        .map(|(i, (name, on))| (i, *name, on))
+        .collect();
+    for pair in all.chunks(2) {
+        let mut line = row().w_full().gap(space::HUGE).items_center();
+        for &(i, name, on) in pair {
+            line = line.child(
+                check_line(k, format!("switch-{i}"), name, on, move |s: &mut App, _| {
+                    s.flip_switch(i)
+                })
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0),
+            );
+        }
+        if pair.len() == 1 {
+            line = line.child(row().w(0.0).grow(1.0));
+        }
+        lines = lines.child(line);
     }
+    let t = tone(k.dark);
     let live = s.dash.notifier.is_some();
-    tell = tell.child(
+    lines = lines.child(
         row()
             .w_full()
             .gap(space::MD)
@@ -675,29 +957,62 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     );
     let answer = match s.dash.banners {
         Some(false) => Some("Your system blocks the banners of XTStack."),
-        _ if s.dash.tested => Some("Sent. No banner? Look at the system settings, and turn off Focus or Do Not Disturb."),
+        _ if s.dash.tested => Some(
+            "Sent. No banner? Look at the system settings, and turn off Focus or Do Not Disturb.",
+        ),
         _ => None,
     };
-    tell = tell.children(answer.map(|text| words(text.to_owned(), body_small_style(), t.second).key("banner-answer").wrap()));
-    let body = col()
+    lines = lines.children(answer.map(|text| {
+        words(text.to_owned(), body_small_style(), t.second)
+            .key("banner-answer")
+            .wrap()
+    }));
+    section(k, "settings-notifications", "Notifications", "", lines)
+}
+
+pub fn dialog(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) {
+    if s.settings.is_none() {
+        return;
+    }
+    let width = (window - 2.0 * MARGIN).min(WIDTH);
+    let room = width - 2.0 * space::XXL - NAME_W - space::XXXL;
+    let mut lists = Vec::new();
+    let groups = [
+        mode_section(k),
+        theme_section(s, k, room),
+        font_section(s, k, &mut lists),
+        size_section(s, k),
+        section(
+            k,
+            "settings-tables",
+            "Tables",
+            "Row height and columns.",
+            table_section(s, k),
+        ),
+        notification_section(s, k),
+        section(k, "settings-updates", "Updates", "", update_block(s, k)),
+    ];
+    let mut body = col()
         .key("settings-body")
         .w_full()
         .px(space::XXL)
+        // The scroll area cuts at its edge; the focus ring reaches 5px above the first row.
+        .pt(space::MD)
         .pb(space::XXL)
-        .gap(space::XL)
-        .child(theme)
-        .child(font)
-        .child(size)
-        .child(table_section(s, k))
-        .child(tell)
-        .child(rule(k))
-        .child(update_block(s, k));
+        .gap(space::XXL);
+    for (i, group) in groups.into_iter().enumerate() {
+        if i > 0 {
+            body = body.child(rule(k));
+        }
+        body = body.child(group);
+    }
     Dialog::new("settings", "SETTINGS")
         .open(true)
-        .width(600.0)
+        .width(width)
         .fit()
         .body_scrollable(true)
         .child(body)
         .on_close_tx(|s: &mut App, tx: &mut Tx| s.close_settings(tx))
         .build(k, layer);
+    layer.append(&mut lists);
 }

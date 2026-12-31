@@ -62,6 +62,33 @@ impl TableTab {
     }
 }
 
+/// The two uses of type a user can give a font family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FontSlot {
+    /// Titles and interface text.
+    Text,
+    /// IDs, dates, labels and code.
+    Data,
+}
+
+impl FontSlot {
+    pub const ALL: [FontSlot; 2] = [FontSlot::Text, FontSlot::Data];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            FontSlot::Text => "font-text",
+            FontSlot::Data => "font-data",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FontSlot::Text => "Titles and text",
+            FontSlot::Data => "Data and code",
+        }
+    }
+}
+
 /// One row in the Columns checklist, shared by the in-table popover and Settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableColumnChoice {
@@ -136,14 +163,19 @@ impl App {
             (None, Mode::Live) => Vec::new(),
         };
         self.open_menu = None;
+        self.font_picks = Default::default();
         self.settings = Some(SettingsForm { emails, log, table });
-        tx.focus_when_shown(focus, true);
+        // The ring is for keyboard use: a click on the gear moves focus here without it.
+        let ring = tx.by_keys();
+        tx.focus_when_shown(focus, ring);
     }
 
     pub fn open_settings(&mut self, tx: &mut Tx) {
         self.dash.tested = false;
         let table = TableTab::from_home(self.screen);
-        self.present_settings(tx, table, format!("scale-{}", self.scale()));
+        let dark = self.theme.unwrap_or(self.was_dark);
+        let focus = if dark { "theme-dark" } else { "theme-light" };
+        self.present_settings(tx, table, focus.to_owned());
     }
 
     pub fn open_table_settings(&mut self, tx: &mut Tx, home: Screen) {

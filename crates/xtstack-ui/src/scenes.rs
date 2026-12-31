@@ -4,7 +4,7 @@ use rune::TextEdit;
 use rune_kit::diff::{LineRange, LineRef, Side};
 use xtstack_core::accounts::{Finding, Place, Reach, Trouble};
 use xtstack_core::model::{Area, Fault, FieldRule, Hours, PrStatus, Vote};
-use xtstack_core::store::{FontChoice, ThemeChoice};
+use xtstack_core::store::{FontPrefs, ThemeChoice};
 use xtstack_core::write::{Finish, Upload};
 
 use crate::app::{
@@ -21,7 +21,7 @@ fn typed_palette(words: &str) -> crate::app::Palette {
     }
 }
 
-fn settings(s: &mut App, table: crate::app::TableTab, theme: ThemeChoice, font: FontChoice) {
+fn settings(s: &mut App, table: crate::app::TableTab, theme: ThemeChoice, fonts: FontPrefs) {
     let emails = vec![
         (
             "alex.demo@example.com".to_owned(),
@@ -30,7 +30,7 @@ fn settings(s: &mut App, table: crate::app::TableTab, theme: ThemeChoice, font: 
         ("robin.demo@example.com".to_owned(), TextEdit::new("")),
     ];
     s.dash.settings.theme = theme;
-    s.dash.settings.font = font;
+    s.dash.settings.fonts = fonts;
     s.settings = Some(crate::app::SettingsForm {
         emails,
         log: crate::demo::write_log(),
@@ -77,7 +77,7 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Work,
             ThemeChoice::NightAscent,
-            FontChoice::Host,
+            FontPrefs::default(),
         );
     }),
     ("settings-sprint", |s| {
@@ -85,7 +85,7 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Sprint,
             ThemeChoice::NightAscent,
-            FontChoice::Host,
+            FontPrefs::default(),
         );
     }),
     ("settings-query", |s| {
@@ -93,7 +93,7 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Query,
             ThemeChoice::NightAscent,
-            FontChoice::Host,
+            FontPrefs::default(),
         );
     }),
     ("settings-gruvbox", |s| {
@@ -101,7 +101,7 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Work,
             ThemeChoice::Gruvbox,
-            FontChoice::Host,
+            FontPrefs::default(),
         );
     }),
     ("settings-kanagawa", |s| {
@@ -109,7 +109,7 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Work,
             ThemeChoice::Kanagawa,
-            FontChoice::Host,
+            FontPrefs::default(),
         );
     }),
     ("settings-catppuccin", |s| {
@@ -117,7 +117,7 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Work,
             ThemeChoice::Catppuccin,
-            FontChoice::Host,
+            FontPrefs::default(),
         );
     }),
     ("settings-inter", |s| {
@@ -125,7 +125,7 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Work,
             ThemeChoice::NightAscent,
-            FontChoice::Inter,
+            FontPrefs::new("Inter", "JetBrains Mono"),
         );
     }),
     ("settings-ibm-plex", |s| {
@@ -133,7 +133,7 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Work,
             ThemeChoice::NightAscent,
-            FontChoice::IbmPlex,
+            FontPrefs::new("IBM Plex Sans", "IBM Plex Mono"),
         );
     }),
     ("settings-system-font", |s| {
@@ -141,8 +141,17 @@ pub const ALL: &[Scene] = &[
             s,
             crate::app::TableTab::Work,
             ThemeChoice::NightAscent,
-            FontChoice::System,
+            FontPrefs::new(FontPrefs::SYSTEM_TEXT, FontPrefs::SYSTEM_DATA),
         );
+    }),
+    ("settings-font-list", |s| {
+        settings(
+            s,
+            crate::app::TableTab::Work,
+            ThemeChoice::NightAscent,
+            FontPrefs::default(),
+        );
+        s.font_picks[0].step(rune_kit::ComboboxEvent::Toggle { current: None });
     }),
     ("work", |_| {}),
     ("bell", |s| {
@@ -164,7 +173,7 @@ pub const ALL: &[Scene] = &[
         s.dash.settings.theme = ThemeChoice::Gruvbox;
     }),
     ("work-inter", |s| {
-        s.dash.settings.font = FontChoice::Inter;
+        s.dash.settings.fonts = FontPrefs::new("Inter", "JetBrains Mono");
     }),
     ("work-selected", |s| select(s, Fidelity::Editable)),
     ("work-table-text", |s| select(s, Fidelity::Table)),

@@ -6,7 +6,7 @@ use xtstack_core::html::{can_write, edit_loses, join, mention, parts};
 use xtstack_core::live::*;
 use xtstack_core::model::*;
 use xtstack_core::store::{
-    Draft, FontChoice, Settings, Shelf, TableDensity, TablePrefs, TableSettings, ThemeChoice,
+    Draft, FontPrefs, Settings, Shelf, TableDensity, TablePrefs, TableSettings, ThemeChoice,
 };
 use xtstack_core::write::{Note, NoteTarget};
 
@@ -629,8 +629,8 @@ fn drafts_settings_and_the_cache_live_in_the_given_folder() {
     assert!(fresh.sidebar_open && fresh.dark.is_none() && fresh.scale.is_none());
     assert_eq!(fresh.tables.density, TableDensity::Comfortable);
     assert_eq!(
-        (fresh.theme, fresh.font),
-        (ThemeChoice::NightAscent, FontChoice::Host)
+        (fresh.theme, fresh.fonts),
+        (ThemeChoice::NightAscent, FontPrefs::default())
     );
     let old: Settings = serde_json::from_str("{}").unwrap();
     assert!(
@@ -643,10 +643,22 @@ fn drafts_settings_and_the_cache_live_in_the_given_folder() {
         "older settings files gain the default table preferences"
     );
     assert_eq!(
-        (old.theme, old.font),
-        (ThemeChoice::NightAscent, FontChoice::Host),
+        (old.theme, old.fonts),
+        (ThemeChoice::NightAscent, FontPrefs::default()),
         "older settings keep the default palette and fonts"
     );
+    for (pairing, fonts) in [
+        ("host", FontPrefs::default()),
+        ("inter", FontPrefs::new("Inter", "JetBrains Mono")),
+        ("ibm-plex", FontPrefs::new("IBM Plex Sans", "IBM Plex Mono")),
+        (
+            "system",
+            FontPrefs::new(FontPrefs::SYSTEM_TEXT, FontPrefs::SYSTEM_DATA),
+        ),
+    ] {
+        let old: Settings = serde_json::from_str(&format!(r#"{{"font":"{pairing}"}}"#)).unwrap();
+        assert_eq!(old.fonts, fonts, "the {pairing} pairing keeps its families");
+    }
     let settings = Settings {
         emails: vec![("a@x.com".into(), "dev@mail.com".into())],
         ..Settings::default()
@@ -665,7 +677,7 @@ fn drafts_settings_and_the_cache_live_in_the_given_folder() {
     let tuned = Settings {
         tables: tables.clone(),
         theme: ThemeChoice::Kanagawa,
-        font: FontChoice::IbmPlex,
+        fonts: FontPrefs::new("Avenir Next", "Menlo"),
         ..settings.clone()
     };
     shelf.save_settings(&tuned).unwrap();
@@ -675,8 +687,11 @@ fn drafts_settings_and_the_cache_live_in_the_given_folder() {
         "table preferences round-trip through the shelf"
     );
     assert_eq!(
-        (kept.theme, kept.font),
-        (ThemeChoice::Kanagawa, FontChoice::IbmPlex),
+        (kept.theme, kept.fonts),
+        (
+            ThemeChoice::Kanagawa,
+            FontPrefs::new("Avenir Next", "Menlo")
+        ),
         "theme and font choices round-trip through the shelf"
     );
     let snapshot = Snapshot {

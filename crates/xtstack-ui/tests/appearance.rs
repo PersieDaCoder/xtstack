@@ -3,9 +3,9 @@ mod support;
 use std::collections::BTreeMap;
 
 use support::Page;
-use xtstack_core::store::{FontChoice, ThemeChoice};
+use xtstack_core::store::{FontPrefs, ThemeChoice};
 use xtstack_ui::app::{App, Mode, Stored};
-use xtstack_ui::theme::{contrast, diff_grounds_for, over, tone_for};
+use xtstack_ui::theme::{contrast, diff_grounds_for, font_options, over, tone_for};
 
 fn ratio(a: rune::Color, b: rune::Color) -> f32 {
     contrast(over(a, b), b)
@@ -159,11 +159,18 @@ fn text_family(page: &Page, text: &str) -> Option<String> {
         .and_then(|style| style.family)
 }
 
+/// Opens a font list, types the whole name and presses Enter, as a user does.
+fn pick_font(page: &mut Page, list: &str, name: &str) {
+    page.click(list);
+    page.typed(name);
+    page.press(rune::Key::Enter, rune::Mods::default());
+}
+
 #[test]
 fn settings_switches_theme_mode_and_font_live_and_persists() {
     let mut page = Page::scene("settings", true);
     assert_eq!(page.rt.state.dash.settings.theme, ThemeChoice::NightAscent);
-    assert_eq!(page.rt.state.dash.settings.font, FontChoice::Host);
+    assert_eq!(page.rt.state.dash.settings.fonts, FontPrefs::default());
     assert_eq!(
         page.get("rail").unwrap().fill.hex(),
         tone_for(ThemeChoice::NightAscent, true).panel.hex()
@@ -190,66 +197,36 @@ fn settings_switches_theme_mode_and_font_live_and_persists() {
         tone_for(ThemeChoice::Kanagawa, false).panel.hex()
     );
     assert!(
-        page.under("theme-light").to_lowercase().contains("lotus"),
+        page.under("palette-kanagawa").contains("Lotus"),
         "{}",
-        page.under("theme-light")
-    );
-    assert!(
-        page.under("theme-dark").to_lowercase().contains("wave"),
-        "{}",
-        page.under("theme-dark")
+        page.under("palette-kanagawa")
     );
 
-    page.click("font-inter");
-    assert_eq!(page.rt.state.dash.settings.font, FontChoice::Inter);
+    pick_font(&mut page, "font-text", "Inter");
+    pick_font(&mut page, "font-data", "JetBrains Mono");
+    let picked = FontPrefs::new("Inter", "JetBrains Mono");
+    assert_eq!(page.rt.state.dash.settings.fonts, picked);
     assert_eq!(
-        family_of(&page, "font-detail").as_deref(),
+        family_of(&page, "font-sample-text").as_deref(),
         Some("Inter"),
-        "the body font did not change live"
+        "the text font did not change live"
     );
-    assert!(
-        page.under("font-detail").contains("JetBrains Mono"),
-        "{}",
-        page.under("font-detail")
+    assert_eq!(
+        family_of(&page, "font-sample-data").as_deref(),
+        Some("JetBrains Mono"),
+        "the data font did not change live"
     );
-    for (choice, expected) in [
-        (FontChoice::IbmPlex, Some("IBM Plex Sans")),
-        (FontChoice::System, None),
-        (FontChoice::Host, Some("Host Grotesk Light")),
-        (FontChoice::Inter, Some("Inter")),
-    ] {
-        page.click(&format!("font-{}", choice.key()));
-        assert_eq!(page.rt.state.dash.settings.font, choice);
-        let resolved = family_of(&page, "font-detail");
-        if let Some(name) = expected {
-            assert_eq!(
-                resolved.as_deref(),
-                Some(name),
-                "{choice:?}: live body face"
-            );
-        } else {
-            assert!(
-                resolved.as_deref().is_some_and(|name| !name.is_empty()),
-                "System: no live body face"
-            );
-            assert_ne!(
-                resolved.as_deref(),
-                Some("Host Grotesk Light"),
-                "System should leave the bundled body face"
-            );
-        }
-    }
 
     let settings = page.rt.state.dash.settings.clone();
     assert_eq!(
-        (settings.theme, settings.dark, settings.font),
-        (ThemeChoice::Kanagawa, Some(false), FontChoice::Inter)
+        (settings.theme, settings.dark, &settings.fonts),
+        (ThemeChoice::Kanagawa, Some(false), &picked)
     );
     let encoded = serde_json::to_string(&settings).unwrap();
     let decoded: xtstack_core::store::Settings = serde_json::from_str(&encoded).unwrap();
     assert_eq!(
-        (decoded.theme, decoded.dark, decoded.font),
-        (ThemeChoice::Kanagawa, Some(false), FontChoice::Inter)
+        (decoded.theme, decoded.dark, &decoded.fonts),
+        (ThemeChoice::Kanagawa, Some(false), &picked)
     );
 
     let mut next = App::empty(Mode::Live);
@@ -260,10 +237,10 @@ fn settings_switches_theme_mode_and_font_live_and_persists() {
     assert_eq!(
         (
             next.dash.settings.theme,
-            next.dash.settings.font,
+            &next.dash.settings.fonts,
             next.theme
         ),
-        (ThemeChoice::Kanagawa, FontChoice::Inter, Some(false))
+        (ThemeChoice::Kanagawa, &picked, Some(false))
     );
 
     let mut reopened = Page::scene("work", true);
@@ -289,10 +266,10 @@ fn settings_switches_theme_mode_and_font_live_and_persists() {
         Some("JetBrains Mono"),
         "the saved data font did not reach the screen"
     );
-    assert_eq!(
-        reopened.rt.font_families(),
-        ("Inter", "JetBrains Mono"),
-        "the saved font should reach Rune's default slots as well"
+    let (sans, mono) = reopened.rt.font_families();
+    assert!(
+        sans.starts_with("\"Inter\"") && mono.starts_with("\"JetBrains Mono\""),
+        "the saved font should reach Rune's default slots as well: {sans} / {mono}"
     );
 }
 
@@ -316,10 +293,10 @@ fn picking_a_palette_does_not_lock_the_system_mode() {
 }
 
 #[test]
-fn font_presets_resolve_to_their_faces_and_fit_the_screens() {
+fn picked_fonts_resolve_to_their_faces_and_fit_the_screens() {
     let cases = [
         (
-            FontChoice::Host,
+            FontPrefs::default(),
             ThemeChoice::NightAscent,
             true,
             Some((
@@ -329,23 +306,29 @@ fn font_presets_resolve_to_their_faces_and_fit_the_screens() {
             )),
         ),
         (
-            FontChoice::Inter,
+            FontPrefs::new("Inter", "JetBrains Mono"),
             ThemeChoice::Gruvbox,
             true,
             Some(("Inter", "Inter", "JetBrains Mono")),
         ),
         (
-            FontChoice::IbmPlex,
+            FontPrefs::new("IBM Plex Sans", "IBM Plex Mono"),
             ThemeChoice::Kanagawa,
             false,
             Some(("IBM Plex Sans", "IBM Plex Sans", "IBM Plex Mono")),
         ),
-        (FontChoice::System, ThemeChoice::Catppuccin, true, None),
+        (
+            FontPrefs::new(FontPrefs::SYSTEM_TEXT, FontPrefs::SYSTEM_DATA),
+            ThemeChoice::Catppuccin,
+            true,
+            None,
+        ),
     ];
     for (font, theme, dark, expected) in cases {
         let mut page = Page::scene("work", dark);
+        let fonts = font.clone();
         page.rt.update(move |s, _| {
-            s.dash.settings.font = font;
+            s.dash.settings.fonts = fonts;
             s.dash.settings.theme = theme;
         });
         page.settle();
@@ -396,8 +379,9 @@ fn font_presets_resolve_to_their_faces_and_fit_the_screens() {
             "create",
         ] {
             let mut view = Page::scene(scene, dark);
+            let fonts = font.clone();
             view.rt.update(move |s, _| {
-                s.dash.settings.font = font;
+                s.dash.settings.fonts = fonts;
                 s.dash.settings.theme = theme;
             });
             view.settle();
@@ -416,8 +400,9 @@ fn font_presets_resolve_to_their_faces_and_fit_the_screens() {
         ] {
             let mut view = Page::scene_at(scene, dark, (1100.0, 640.0));
             view.set_scale(125);
+            let fonts = font.clone();
             view.rt.update(move |s, _| {
-                s.dash.settings.font = font;
+                s.dash.settings.fonts = fonts;
                 s.dash.settings.theme = theme;
             });
             view.settle();
@@ -428,4 +413,134 @@ fn font_presets_resolve_to_their_faces_and_fit_the_screens() {
             );
         }
     }
+}
+
+#[test]
+fn every_installed_family_is_offered_and_can_be_picked() {
+    let offered = font_options();
+    for family in rune::text::installed_families() {
+        assert!(
+            offered.iter().any(|o| o.name == family.name()),
+            "{} is installed but not offered",
+            family.name()
+        );
+    }
+    // The first, middle and last installed families stand for the rest.
+    let installed: Vec<&str> = rune::text::installed_families()
+        .iter()
+        .map(|f| f.name())
+        .collect();
+    let some = [0, installed.len() / 2, installed.len().saturating_sub(1)];
+    for name in some.into_iter().filter_map(|i| installed.get(i)) {
+        for (list, data) in [("font-text", false), ("font-data", true)] {
+            let mut page = Page::scene("settings", true);
+            pick_font(&mut page, list, name);
+            let fonts = &page.rt.state.dash.settings.fonts;
+            let kept = if data { &fonts.data } else { &fonts.text };
+            assert_eq!(kept.as_deref(), Some(*name), "{list}");
+            assert!(page.under(list).contains(name), "{}", page.under(list));
+            assert!(!page.has(&format!("{list}-missing")));
+        }
+    }
+}
+
+#[test]
+fn a_family_that_is_gone_shows_the_default_face_and_says_so() {
+    let mut page = Page::scene("settings", true);
+    page.rt.update(|s, _| {
+        s.dash.settings.fonts = FontPrefs::new("No Such, Family", "No \"Such\" Mono");
+    });
+    page.settle();
+    assert!(page.under("font-text-missing").contains("not installed"));
+    assert!(page.under("font-data-missing").contains("not installed"));
+    assert_eq!(
+        family_of(&page, "font-sample-text").as_deref(),
+        Some("Host Grotesk Light")
+    );
+    assert_eq!(
+        family_of(&page, "font-sample-data").as_deref(),
+        Some("Martian Mono SemiExpanded")
+    );
+    assert!(page.overflows().is_empty(), "{:?}", page.overflows());
+}
+
+#[test]
+fn escape_closes_the_font_list_before_the_dialog() {
+    let mut page = Page::scene("settings", true);
+    page.click("font-text");
+    assert!(page.rt.state.font_picks[0].is_open());
+    page.press(rune::Key::Escape, rune::Mods::default());
+    assert!(!page.rt.state.font_picks[0].is_open() && page.has("settings-body"));
+    page.press(rune::Key::Escape, rune::Mods::default());
+    assert!(!page.has("settings-body"));
+}
+
+#[test]
+fn each_theme_has_a_picture_in_its_own_colours_and_the_mode_stands_apart() {
+    for dark in [true, false] {
+        let page = Page::scene("settings", dark);
+        let all = page.all();
+        for theme in ThemeChoice::ALL {
+            let card = page.get(&format!("palette-{}", theme.key())).unwrap();
+            let own = tone_for(theme, dark);
+            for (name, color) in [
+                ("canvas", own.canvas),
+                ("panel", own.panel),
+                ("marker", own.marker),
+                ("fill", own.fill),
+            ] {
+                assert!(
+                    all.iter()
+                        .any(|e| e.path.starts_with(&card.path) && e.fill.hex() == color.hex()),
+                    "{theme:?} dark={dark}: the picture has no {name}"
+                );
+            }
+        }
+        let themes = page.get("settings-theme").unwrap().path;
+        for mode in ["theme-dark", "theme-light"] {
+            assert!(!page.get(mode).unwrap().path.starts_with(&themes), "{mode}");
+        }
+    }
+}
+
+#[test]
+fn the_settings_dialog_is_large_and_fits_the_smallest_window() {
+    let page = Page::scene("settings", true);
+    assert_eq!(page.get("settings-dialog").unwrap().rect[2], 1120.0);
+    for percent in [100, 125] {
+        let mut page = Page::scene_at("settings", true, (1100.0, 640.0));
+        page.set_scale(percent);
+        let [x, y, w, h] = page.get("settings-dialog").unwrap().rect;
+        assert!(
+            x >= 0.0 && y >= 0.0 && x + w <= 1100.5 && y + h <= 640.5,
+            "{percent}%: {:?}",
+            [x, y, w, h]
+        );
+        assert!(page.overflows().is_empty(), "{:?}", page.overflows());
+    }
+}
+
+#[test]
+fn settings_show_a_whole_focus_ring_only_for_the_keyboard() {
+    let mut page = Page::scene("work", true);
+    page.click("settings-open");
+    let focused = page.focused().expect("focus moves into Settings");
+    assert_eq!(focused.key.as_deref(), Some("theme-dark"));
+    assert!(!focused.focus_visible, "a click must not draw the ring");
+
+    let mut page = Page::scene("work", true);
+    page.rt.update(|_, tx| tx.focus("settings-open", true));
+    page.settle();
+    page.press(rune::Key::Enter, rune::Mods::default());
+    if !page.has("settings-body") {
+        page.press(rune::Key::Text(" ".into()), rune::Mods::default());
+    }
+    let focused = page.focused().expect("focus moves into Settings");
+    assert_eq!(focused.key.as_deref(), Some("theme-dark"));
+    assert!(focused.focus_visible, "the keyboard needs the ring");
+    // 2px wide at 3px offset, inside the scroll area that starts with the body.
+    let body = page.get("settings-body").unwrap().rect;
+    assert!(focused.rect[1] - 5.0 >= body[1], "the ring is cut off");
+    let next = page.get("theme-light").unwrap().rect;
+    assert!(focused.rect[0] + focused.rect[2] + 5.0 < next[0] - 2.0);
 }

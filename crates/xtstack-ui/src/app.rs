@@ -11,7 +11,7 @@ use xtstack_core::model::{
     Account, Fault, Hours, ItemDetail, ItemForm, ItemRef, Person, PrDetail, Project, PullRequest,
     Snapshot, Thread, Vote, WorkItem,
 };
-use xtstack_core::store::{FontChoice, ThemeChoice};
+use xtstack_core::store::{FontPrefs, ThemeChoice};
 use xtstack_core::write::WriteError;
 
 use crate::demo;
@@ -68,7 +68,7 @@ pub use reads::{Library, Reader, Want, at};
 pub use reviews::{
     PR_STATUS_OPTIONS, ParkedReview, is_open, pr_has_status, pr_status_allowed, pr_status_choices,
 };
-pub use settings::{Auditor, SCALES, SettingsForm, TableColumnChoice, TableTab};
+pub use settings::{Auditor, FontSlot, SCALES, SettingsForm, TableColumnChoice, TableTab};
 pub use shelf::Shelved;
 pub use shots::{Shots, is_picture};
 pub use talk::Talk;
@@ -300,7 +300,8 @@ pub struct App {
     pub mode: Mode,
     pub theme: Option<bool>,
     pub was_dark: bool,
-    font_applied: Option<FontChoice>,
+    font_applied: Option<FontPrefs>,
+    pub font_picks: [ComboboxState; 2],
     pub screen: Screen,
     pub loading: bool,
     pub accounts: Vec<Account>,
@@ -450,6 +451,7 @@ impl App {
             theme: None,
             was_dark: true,
             font_applied: None,
+            font_picks: Default::default(),
             screen: if mode == Mode::Live {
                 Screen::Home
             } else {
@@ -2119,25 +2121,30 @@ impl App {
         }
     }
 
-    /// Switch display, text and data faces together. The next view build picks up the bundled
-    /// family; no restart is needed.
-    pub fn set_font_family(&mut self, font: FontChoice, tx: &mut Tx) {
-        if self.dash.settings.font != font {
-            self.dash.settings.font = font;
+    /// Pick a family for one use of type; `None` goes back to the XTStack default. The next view
+    /// build draws it; no restart is needed.
+    pub fn set_font(&mut self, slot: FontSlot, name: Option<String>, tx: &mut Tx) {
+        let fonts = &mut self.dash.settings.fonts;
+        let kept = match slot {
+            FontSlot::Text => &mut fonts.text,
+            FontSlot::Data => &mut fonts.data,
+        };
+        if *kept != name {
+            *kept = name;
             self.sync_runtime_font(tx);
             self.keep_settings();
         }
     }
 
-    /// Keep Rune Kit's default sans/mono slots in step with the chosen pairing. The check makes
+    /// Keep Rune Kit's default sans/mono slots in step with the chosen fonts. The check makes
     /// the poll path free when nothing changed; `set_font_families` also drops shaped layouts and
     /// rebuilds memoised subtrees, which is what live font switching needs.
     fn sync_runtime_font(&mut self, tx: &mut Tx) {
-        let font = self.dash.settings.font;
-        if self.font_applied != Some(font) {
-            let (sans, mono) = crate::theme::runtime_font_families(font);
+        let fonts = &self.dash.settings.fonts;
+        if self.font_applied.as_ref() != Some(fonts) {
+            let (sans, mono) = crate::theme::runtime_font_families(fonts);
             tx.set_font_families(sans, mono);
-            self.font_applied = Some(font);
+            self.font_applied = Some(fonts.clone());
         }
     }
 
