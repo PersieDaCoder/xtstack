@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use xtstack_core::client::Transport as _;
 use xtstack_core::accounts::{Desk, Order};
-use xtstack_core::home::Event;
+use xtstack_core::home::{Event, Target};
 use xtstack_core::live::{self, HomeAsk, Limits, Read};
 use xtstack_core::model::{ItemRef, PrKey, Project, PullRequest, Snapshot};
 use xtstack_core::share::Shared;
@@ -13,7 +13,7 @@ use xtstack_core::store::{self, Shelf};
 use xtstack_core::write::Write;
 use xtstack_ui::app::{App as State, Keep, Notifier, Saver, Screen, Stored, keep};
 use rune::Tx;
-use rune_notify::{Click, Notification};
+use rune_notify::{Click, Notification, Permission};
 
 const FLUSH: Duration = Duration::from_secs(3);
 const LOG_LINES: usize = 50;
@@ -67,33 +67,80 @@ pub fn settle_focus(s: &mut State, tx: &mut Tx, screen: Screen) {
     }
 }
 
-struct Toasts;
+/// The notification center of macOS, Windows or the Linux desktop.
+struct Toasts(Post);
 
 impl Notifier for Toasts {
     fn post(&self, event: &Event) {
         rune_notify::post(&toast(event));
     }
+
+    fn check(&self) {
+        let post = self.0.clone();
+        rune_notify::permission(move |now| learn(&post, now));
+    }
+
+    fn test(&self) {
+        rune_notify::post(&Notification::new("test", "XTStack can reach you").body("This is a test banner."));
+    }
+
+    fn settings(&self) {
+        if rune_notify::open_settings().is_err() {
+            (self.0)(Box::new(|s, _| s.notice = Some("The settings of the system did not open.".into())));
+        }
+    }
+}
+
+fn learn(post: &Post, now: Permission) {
+    let shown = match now {
+        Permission::Allowed | Permission::Provisional => Some(true),
+        Permission::Denied => Some(false),
+        _ => None,
+    };
+    post(Box::new(move |s, _| s.dash.banners = shown));
 }
 
 fn toast(event: &Event) -> Notification {
-    let PrKey { place, repo, id } = &event.target;
-    let mut out = Notification::new(format!("{}/{}/{id}", place.org, repo).to_lowercase(), &event.text)
-        .body(&event.detail)
-        .info("org", &place.org)
-        .info("project", &place.project)
-        .info("account", &place.account)
-        .info("repo", repo)
+    // The same subject has the same name, so a new banner replaces the old one.
+    let (name, org, project, account, id) = match &event.target {
+        Target::Pr(PrKey { place, repo, id }) => (format!("{}/{repo}/{id}", place.org), &place.org, &place.project, &place.account, id),
+        Target::Item(item) => (format!("{}/item/{}", item.org, item.id), &item.org, &item.project, &item.account, &item.id),
+    };
+    let body = [&event.title, &event.detail].into_iter().filter(|part| !part.is_empty()).map(String::as_str).collect::<Vec<_>>().join("\n");
+    let mut out = Notification::new(name.to_lowercase(), &event.text)
+        .body(body)
+        .info("org", org)
+        .info("project", project)
+        .info("account", account)
         .info("id", id.to_string());
+    if let Target::Pr(key) = &event.target {
+        out = out.info("repo", &key.repo);
+    }
     if let Some(thread) = event.thread {
         out = out.info("thread", thread.to_string());
     }
     out
 }
 
-pub fn clicked(click: &Click) -> Option<(PrKey, Option<u32>)> {
+pub fn clicked(click: &Click) -> Option<(Target, Option<u32>)> {
     let part = |name: &str| click.get(name).map(str::to_owned);
     let place = Project { org: part("org")?, project: part("project")?, account: part("account")? };
-    Some((PrKey { place, repo: part("repo")?, id: click.get("id")?.parse().ok()? }, click.get("thread").and_then(|t| t.parse().ok())))
+    let id = click.get("id")?.parse().ok()?;
+    let target = match part("repo") {
+        Some(repo) => Target::Pr(PrKey { place, repo, id }),
+        None => Target::Item(ItemRef {
+            org: place.org,
+            project: place.project,
+            account: place.account,
+            id,
+            kind: String::new(),
+            title: String::new(),
+            state: String::new(),
+            assigned_to: String::new(),
+            remaining: None,
+        }),
+    };
+    Some((target, click.get("thread").and_then(|t| t.parse().ok())))
 }
 
 impl Hub {
@@ -130,7 +177,12 @@ impl Hub {
         s.fresh = Some(Arc::new(move || lists.over(desk.transport()).stale()));
         self.install_reads(s, shared.clone());
         self.install_writes(s, shared);
-        s.dash.notifier = Some(Arc::new(Toasts));
+        s.dash.notifier = Some(Arc::new(Toasts(self.post.clone())));
+        if !cfg!(test) {
+            // Ask now. Without this, macOS asks only when the first banner is posted, and can hold it back.
+            let post = self.post.clone();
+            rune_notify::request_permission(move |now| learn(&post, now));
+        }
         match store::load_queries(&self.queries) {
             Ok(queries) => {
                 let path = self.queries.clone();
@@ -264,10 +316,16 @@ impl Hub {
             hub.run("ado-accounts", move |hub| {
                 let gone = if let Order::Remove { org, account } = &order { Some((org.clone(), account.clone())) } else { None };
                 let done = hub.desk.run(order);
-                if let (Some((org, account)), true) = (gone, done.is_ok()) {
+                let gone = gone.filter(|_| done.is_ok());
+                if let Some((org, account)) = gone.clone() {
                     let _ = hub.chores.send(Chore::Forget(org, account));
                 }
-                Some(Box::new(move |s, tx| s.receive_account(ticket, done, tx)))
+                Some(Box::new(move |s, tx| {
+                    if let Some((org, account)) = gone {
+                        s.drop_told(&org, &account);
+                    }
+                    s.receive_account(ticket, done, tx);
+                }))
             });
         }));
         let audit = self.desk.audit_file();
@@ -489,13 +547,13 @@ mod tests {
 
     #[test]
     fn a_click_on_a_notification_finds_the_pull_request() {
-        let target = PrKey { place: Project { org: "contoso".into(), project: "Alpha".into(), account: ME.into() }, repo: "Web App".into(), id: 11 };
-        let event = Event { kind: EventKind::Comments, text: "2 new comments".into(), detail: "PR 11".into(), target: target.clone(), thread: Some(4) };
+        let target = Target::Pr(PrKey { place: Project { org: "contoso".into(), project: "Alpha".into(), account: ME.into() }, repo: "Web App".into(), id: 11 });
+        let event = Event { kind: EventKind::Comments, text: "2 new comments".into(), detail: "PR 11".into(), title: "A title".into(), target: target.clone(), thread: Some(4) };
         let note = toast(&event);
-        let info = [("org", "contoso"), ("project", "Alpha"), ("account", ME), ("repo", "Web App"), ("id", "11"), ("thread", "4")];
+        let info = [("org", "contoso"), ("project", "Alpha"), ("account", ME), ("id", "11"), ("repo", "Web App"), ("thread", "4")];
         let click = Click { id: "x".into(), info: info.map(|(k, v)| (k.to_owned(), v.to_owned())).into() };
         assert_eq!(clicked(&click), Some((target, Some(4))));
-        assert_eq!(note, info.iter().fold(Notification::new("contoso/web app/11", "2 new comments").body("PR 11"), |n, (k, v)| n.info(*k, *v)));
+        assert_eq!(note, info.iter().fold(Notification::new("contoso/web app/11", "2 new comments").body("A title\nPR 11"), |n, (k, v)| n.info(*k, *v)));
         assert_eq!(clicked(&Click::default()), None);
     }
 }

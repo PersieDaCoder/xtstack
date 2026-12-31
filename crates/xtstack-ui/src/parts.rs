@@ -564,6 +564,10 @@ pub fn combo(key: &str) -> String {
     )
 }
 
+pub fn combo_shift(key: &str) -> String {
+    combo(&format!("Shift+{key}"))
+}
+
 pub fn machine() -> &'static str {
     if cfg!(target_os = "macos") {
         "this Mac"

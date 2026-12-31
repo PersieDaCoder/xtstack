@@ -1,5 +1,6 @@
 mod accounts;
 pub mod app;
+mod bell;
 pub mod changes;
 mod choose;
 mod create;
@@ -384,6 +385,7 @@ fn top(s: &App, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .child(row().grow(1.0))
         .children(update)
         .child(sync)
+        .child(bell::bell(s, k, layer))
 }
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {

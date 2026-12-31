@@ -8,12 +8,16 @@ use crate::grid;
 use crate::parts::{Look, label, pill, rule, section_title, words};
 use crate::theme::{body_small_style, body_style, data_style, space, tone};
 
-const SWITCHES: [&str; 5] = [
+const SWITCHES: [&str; 9] = [
     "New comments on my pull requests",
     "Failed checks and conflicts",
     "Merged pull requests",
     "Reviews that need me",
     "The author answered my comments",
+    "Votes on my pull requests",
+    "Somebody mentions me",
+    "Work items assigned to me",
+    "Comments and new states on my work items",
 ];
 
 /// A flat square checkbox: a hairline square at rest, a marker square and tick when on.
@@ -619,7 +623,17 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .wrap(),
         );
     let on = s.dash.settings.switches;
-    let states = [on.comments, on.checks, on.merged, on.review, on.answered];
+    let states = [
+        on.comments,
+        on.checks,
+        on.merged,
+        on.review,
+        on.answered,
+        on.votes,
+        on.mentions,
+        on.assigned,
+        on.items,
+    ];
     let mut tell = col()
         .w_full()
         .gap(space::MD)
@@ -633,6 +647,38 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             move |s: &mut App, _: &mut Tx| s.flip_switch(i),
         ));
     }
+    let live = s.dash.notifier.is_some();
+    tell = tell.child(
+        row()
+            .w_full()
+            .gap(space::MD)
+            .items_center()
+            .child(
+                pill(k, "Send a test banner", Look::Outline)
+                    .disabled(!live)
+                    .on_press(|s: &mut App, _: &mut Tx| s.test_banner())
+                    .build(k)
+                    .key("banner-test"),
+            )
+            .child(
+                pill(k, "System settings", Look::Quiet)
+                    .help("Open the notification settings of the system")
+                    .disabled(!live)
+                    .on_press(|s: &mut App, _: &mut Tx| {
+                        if let Some(notifier) = &s.dash.notifier {
+                            notifier.settings();
+                        }
+                    })
+                    .build(k)
+                    .key("banner-settings"),
+            ),
+    );
+    let answer = match s.dash.banners {
+        Some(false) => Some("Your system blocks the banners of XTStack."),
+        _ if s.dash.tested => Some("Sent. No banner? Look at the system settings, and turn off Focus or Do Not Disturb."),
+        _ => None,
+    };
+    tell = tell.children(answer.map(|text| words(text.to_owned(), body_small_style(), t.second).key("banner-answer").wrap()));
     let body = col()
         .key("settings-body")
         .w_full()

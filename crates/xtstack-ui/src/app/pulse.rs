@@ -85,7 +85,16 @@ impl App {
         if focused {
             (self.live.next, self.live.prs_next) = (0, 0);
             self.live.readers.values_mut().for_each(|r| r.hold = r.firm);
+            // You can come back from the settings of the system.
+            if let Some(notifier) = &self.dash.notifier {
+                notifier.check();
+            }
         }
+    }
+
+    /// Another window has the focus.
+    pub(super) fn is_away(&self) -> bool {
+        self.live.away.is_some()
     }
 
     /// After a change of the accounts, each PAT gets a new try.
