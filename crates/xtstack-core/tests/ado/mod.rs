@@ -7,11 +7,15 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use xtstack_core::accounts::Place;
-use xtstack_core::client::{HttpRequest, HttpResponse, Method, Transport};
-use xtstack_core::credentials::{Connection, Import, Secret};
-use xtstack_core::live::{HomeAsk, Limits, load_item_detail_with, load_pr_detail_with, load_home_with, load_snapshot_with};
+use xtstack_core::accounts::account_book::Place;
+use xtstack_core::accounts::credentials::{Connection, Import, Secret};
+use xtstack_core::ado_http::client::{HttpRequest, HttpResponse, Method, Transport};
+use xtstack_core::ado_http::read_helpers::Limits;
+use xtstack_core::data::read_snapshot::load_snapshot_with;
+use xtstack_core::home::read_home::{HomeAsk, load_home_with};
 use xtstack_core::model::ItemRef;
+use xtstack_core::pull_requests::read_pr_files::load_pr_detail_with;
+use xtstack_core::work_items::read_item::load_item_detail_with;
 
 pub const PROJECTS: [&str; 2] = ["Alpha", "Beta"];
 pub const ITEMS: u64 = 100;
@@ -104,7 +108,8 @@ impl Ado {
         if path.ends_with("/reporting/workitemrevisions") {
             let changes = self.changes.lock().unwrap();
             let from = param(url, "continuationToken").and_then(|t| t.parse().ok()).unwrap_or(changes.len());
-            let values: Vec<Value> = changes[from..].iter().filter(|c| Some(project_of(c.0)) == project).map(|c| json!({"id": c.0})).collect();
+            let values: Vec<Value> =
+                changes[from..].iter().filter(|c| Some(project_of(c.0)) == project).map(|c| json!({"id": c.0})).collect();
             return Some(json!({"values": values, "continuationToken": changes.len().to_string(), "isLastBatch": true}));
         }
         if path.ends_with("/wiql") {
@@ -176,7 +181,13 @@ impl Transport for Ado {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
         self.seen.lock().unwrap().push((request.method, request.url.clone()));
         std::thread::sleep(self.delay);
-        let reply = |status: u16, body: Vec<u8>| HttpResponse { status, content_type: "application/json".into(), retry_after: None, body, too_large: false };
+        let reply = |status: u16, body: Vec<u8>| HttpResponse {
+            status,
+            content_type: "application/json".into(),
+            retry_after: None,
+            body,
+            too_large: false,
+        };
         if request.url.contains("workitemrevisions")
             && let Some(status) = *self.no_revisions.lock().unwrap()
         {
@@ -197,12 +208,22 @@ pub fn found() -> Import {
     for (key, token) in [("work", "tok-work"), ("code", "tok-code")] {
         for project in PROJECTS {
             found.connections.push(Connection {
-                key: key.into(), org: "contoso".into(), project: project.into(), token: Secret::new(token.into()), account: None,
+                key: key.into(),
+                org: "contoso".into(),
+                project: project.into(),
+                token: Secret::new(token.into()),
+                account: None,
             });
         }
     }
     found.routes = PROJECTS
-        .map(|p| Place { org: "contoso".into(), project: p.into(), work: Some("work@example.com".into()), code: Some("code@example.com".into()), confirmed: true })
+        .map(|p| Place {
+            org: "contoso".into(),
+            project: p.into(),
+            work: Some("work@example.com".into()),
+            code: Some("code@example.com".into()),
+            confirmed: true,
+        })
         .into();
     found
 }
@@ -237,8 +258,15 @@ pub fn day(web: &dyn Transport, ado: &Ado) -> Vec<Cost> {
     ado.save(7, "Renamed");
     costs.push(measure(ado, "refresh: 1 item changed", || drop(load_snapshot_with(web, found()))));
     let wanted = ItemRef {
-        org: "contoso".into(), project: "Alpha".into(), account: "work@example.com".into(), id: 8, kind: String::new(),
-        title: String::new(), state: String::new(), assigned_to: String::new(), remaining: None,
+        org: "contoso".into(),
+        project: "Alpha".into(),
+        account: "work@example.com".into(),
+        id: 8,
+        kind: String::new(),
+        title: String::new(),
+        state: String::new(),
+        assigned_to: String::new(),
+        remaining: None,
     };
     costs.push(measure(ado, "open a work item", || drop(load_item_detail_with(web, found(), &wanted))));
     let prs = load_snapshot_with(web, found()).0.pull_requests;

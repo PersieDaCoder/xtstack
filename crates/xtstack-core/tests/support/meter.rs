@@ -1,5 +1,5 @@
 //! ADO API eval: a recording transport, an invented ADO server and the user actions.
-//! Used by `tests/eval.rs` (budgets) and `examples/ado_eval.rs` (report). No network.
+//! Used by `tests/request_budget_tests.rs` (budgets) and `examples/ado_eval.rs` (report). No network.
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use url::Url;
-use xtstack_core::client::{HttpRequest, HttpResponse, Method, Transport};
+use xtstack_core::ado_http::client::{HttpRequest, HttpResponse, Method, Transport};
 
 #[derive(Clone, Debug)]
 pub struct Call {

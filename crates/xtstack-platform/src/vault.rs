@@ -1,5 +1,5 @@
-use xtstack_core::accounts::Vault;
-use xtstack_core::credentials::Secret;
+use xtstack_core::accounts::account_desk::Vault;
+use xtstack_core::accounts::credentials::Secret;
 
 pub const STORE_HINT: &str = if cfg!(target_os = "linux") {
     "no Secret Service is running. Install and start GNOME Keyring or KWallet, then try again"
@@ -210,7 +210,6 @@ mod legacy {
             }
         }
     }
-
 }
 
 #[cfg(target_os = "windows")]
@@ -253,7 +252,6 @@ mod legacy {
             let _ = entry.delete_credential();
         }
     }
-
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]

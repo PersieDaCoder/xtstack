@@ -1,11 +1,11 @@
 # Push updates instead of polling: evaluation
 
-Status: proposed. Nothing in the app uses push today. `xtstack_core::events` holds the parts that do not
+Status: proposed. Nothing in the app uses push today. `xtstack_core::data::service_hook_events` holds the parts that do not
 need a server: the event parser and the relay contract.
 
 ## Decision
 
-1. Done: the two loads of a deep tick share one reply for the same read (`xtstack_core::share`). No
+1. Done: the two loads of a deep tick share one reply for the same read (`xtstack_core::ado_http::share`). No
    server, no admin, no new trust.
 2. Next, if wanted: Service Hooks with a small relay, opt-in, for teams that have an admin for it. Keep a
    slow full read as the net.
@@ -13,7 +13,7 @@ need a server: the event parser and the relay contract.
 
 ## Measured
 
-`cargo test -p xtstack-core --test traffic -- --nocapture`. Request counts are exact for the fake world.
+`cargo test -p xtstack-core --test request_traffic_tests -- --nocapture`. Request counts are exact for the fake world.
 Bytes depend on the fixture sizes and are not Azure DevOps sizes. One PAT, idle, no changes; merged v0.1.2 request cuts are active.
 
 | Requests | small before | small after | large before | large after |
@@ -32,7 +32,7 @@ Replies in series for one deep tick (the wait), with a fake 50 ms reply: 11 to 1
 These are timings, so they move by one or two between runs.
 
 A change is seen after at most 2 min for lists, and at most 5 min for PR threads and checks. Those are the
-timer constants in `home.rs`.
+timer constants in `home/home_schedule.rs`.
 
 ## Options
 

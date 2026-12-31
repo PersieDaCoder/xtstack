@@ -1,15 +1,25 @@
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
-use xtstack_core::client::UreqTransport;
-use xtstack_core::credentials::import;
+use xtstack_core::accounts::credentials::import;
+use xtstack_core::ado_http::client::UreqTransport;
+use xtstack_core::data::read_dispatch::{Data, Read, read_with};
 use xtstack_core::dates::{Day, millis, utc};
-use xtstack_core::home::{Lens, Marks, SourceState, Switches, look};
-use xtstack_core::live::{Data, HomeAsk, Link, Read, load_home_with, read_with};
+use xtstack_core::home::home_data::{SourceState, Switches};
+use xtstack_core::home::home_events::{Marks, look};
+use xtstack_core::home::home_view_model::Lens;
+use xtstack_core::home::read_home::{HomeAsk, load_home_with};
 use xtstack_core::model::Project;
+use xtstack_core::work_items::search_items::Link;
 
 fn clean(text: &str) -> String {
-    text.split_whitespace().map(|w| if w.contains('@') || w.contains("://") { "***" } else { w }).collect::<Vec<_>>().join(" ").chars().take(160).collect()
+    text.split_whitespace()
+        .map(|w| if w.contains('@') || w.contains("://") { "***" } else { w })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(160)
+        .collect()
 }
 
 fn size(data: &Data) -> String {
@@ -27,7 +37,13 @@ fn size(data: &Data) -> String {
         ),
         Data::Kinds(kinds) => format!("{} types, {} with transitions", kinds.len(), kinds.iter().filter(|k| !k.moves.is_empty()).count()),
         Data::Kind(kind) => {
-            format!("{} fields, {} required, {} with allowed values, {} first states", kind.fields.len(), kind.required().count(), kind.fields.iter().filter(|f| !f.allowed.is_empty()).count(), kind.first_states().len())
+            format!(
+                "{} fields, {} required, {} with allowed values, {} first states",
+                kind.fields.len(),
+                kind.required().count(),
+                kind.fields.iter().filter(|f| !f.allowed.is_empty()).count(),
+                kind.first_states().len()
+            )
         }
         Data::Tree(tree) => format!("{} paths", tree.paths().len()),
         Data::Tags(tags) => format!("{} tags", tags.len()),
@@ -71,10 +87,30 @@ fn main() -> Result<(), String> {
     let ask = HomeAsk { since: format!("{today}T00:00:00Z"), deep: true, ..HomeAsk::default() };
     let load = load_home_with(&transport, found.clone(), &ask);
     let data = load.data;
-    println!("home: {} ms, {} pull requests ({} mine), {} items ({} done today), {} sprints", start.elapsed().as_millis(), data.prs.len(), data.prs.iter().filter(|p| p.mine).count(), data.items.len(), data.items.iter().filter(|i| i.done.is_some()).count(), data.sprints.len());
-    println!("home: {} items with links read, {} with a pull request, {} linked states unknown", data.items.iter().filter(|i| i.prs.is_some()).count(), data.items.iter().filter(|i| i.prs.as_ref().is_some_and(|p| !p.is_empty())).count(), data.items.iter().flat_map(|i| i.prs.iter().flatten()).filter(|p| p.status.is_none()).count());
+    println!(
+        "home: {} ms, {} pull requests ({} mine), {} items ({} done today), {} sprints",
+        start.elapsed().as_millis(),
+        data.prs.len(),
+        data.prs.iter().filter(|p| p.mine).count(),
+        data.items.len(),
+        data.items.iter().filter(|i| i.done.is_some()).count(),
+        data.sprints.len()
+    );
+    println!(
+        "home: {} items with links read, {} with a pull request, {} linked states unknown",
+        data.items.iter().filter(|i| i.prs.is_some()).count(),
+        data.items.iter().filter(|i| i.prs.as_ref().is_some_and(|p| !p.is_empty())).count(),
+        data.items.iter().flat_map(|i| i.prs.iter().flatten()).filter(|p| p.status.is_none()).count()
+    );
     let checked = |test: fn(&xtstack_core::model::Check) -> bool| data.prs.iter().filter(|p| p.checks.iter().flatten().any(test)).count();
-    println!("home: {} pull requests with checks, {} with a blocking check, {} failed, {} with threads, {} where I acted", checked(|_| true), checked(|c| c.blocking), checked(|c| c.blocking && c.failed()), data.prs.iter().filter(|p| p.threads.as_ref().is_some_and(|t| !t.is_empty())).count(), data.prs.iter().filter(|p| p.my_last.is_some()).count());
+    println!(
+        "home: {} pull requests with checks, {} with a blocking check, {} failed, {} with threads, {} where I acted",
+        checked(|_| true),
+        checked(|c| c.blocking),
+        checked(|c| c.blocking && c.failed()),
+        data.prs.iter().filter(|p| p.threads.as_ref().is_some_and(|t| !t.is_empty())).count(),
+        data.prs.iter().filter(|p| p.my_last.is_some()).count()
+    );
     for source in &data.sources {
         let state = match &source.state {
             SourceState::Failed(why) => clean(why),
@@ -84,7 +120,14 @@ fn main() -> Result<(), String> {
     }
     data.problems.iter().for_each(|p| println!("home problem: {}", clean(p)));
     let at = millis(&now).ok_or("no time")?;
-    let lens = Lens { now: at, day_start: millis(&ask.since).unwrap_or_default(), today, project: None, focus: None, switches: Switches::default() };
+    let lens = Lens {
+        now: at,
+        day_start: millis(&ask.since).unwrap_or_default(),
+        today,
+        project: None,
+        focus: None,
+        switches: Switches::default(),
+    };
     let first = look(&data, &Marks::default(), &lens);
     for group in &first.view.groups {
         println!("home group {:?}: {} rows, {} idle", group.kind, group.rows.len(), group.idle);
@@ -93,7 +136,11 @@ fn main() -> Result<(), String> {
     let start = Instant::now();
     let quick = HomeAsk { deep: false, marks: first.marks.clone(), before: Some(Box::new(data.clone())), ..ask };
     let again = load_home_with(&transport, found.clone(), &quick).data;
-    println!("home refresh: {} ms, {} events", start.elapsed().as_millis(), look(&again, &first.marks, &Lens { now: at + 1000, ..lens }).events.len());
+    println!(
+        "home refresh: {} ms, {} events",
+        start.elapsed().as_millis(),
+        look(&again, &first.marks, &Lens { now: at + 1000, ..lens }).events.len()
+    );
 
     let mut done: Vec<String> = Vec::new();
     for connection in &found.connections {
@@ -134,7 +181,9 @@ fn main() -> Result<(), String> {
             let shown = result.as_ref().map_or_else(|e| format!("FAILED {}", clean(e)), size);
             println!("place {}: {label}: {shown} ({} ms)", done.len(), start.elapsed().as_millis());
             let next = match &result {
-                Ok(Data::Overview(all)) if all.latest() > 1 => Some(Read::Compare { pr: Box::new(all.pr.clone()), from: all.latest() - 1, to: all.latest() }),
+                Ok(Data::Overview(all)) if all.latest() > 1 => {
+                    Some(Read::Compare { pr: Box::new(all.pr.clone()), from: all.latest() - 1, to: all.latest() })
+                }
                 Ok(Data::Items(set)) if label == "Search" => set.items.iter().take(15).find_map(|item| {
                     let Ok(Data::Form(form)) = read_with(&transport, found.clone(), &Read::Form(item.reference())) else { return None };
                     form.files.first().map(|f| Read::File { place: place.clone(), url: f.url.clone(), max_bytes: 5_000_000 })
@@ -143,7 +192,12 @@ fn main() -> Result<(), String> {
             };
             if let Some(next) = next {
                 let result = read_with(&transport, found.clone(), &next);
-                println!("place {}: then {}: {}", done.len(), format!("{next:?}").chars().take_while(|c| c.is_alphabetic()).collect::<String>(), result.as_ref().map_or_else(|e| format!("FAILED {}", clean(e)), size));
+                println!(
+                    "place {}: then {}: {}",
+                    done.len(),
+                    format!("{next:?}").chars().take_while(|c| c.is_alphabetic()).collect::<String>(),
+                    result.as_ref().map_or_else(|e| format!("FAILED {}", clean(e)), size)
+                );
             }
         }
     }

@@ -6,10 +6,10 @@ How XTStack calls Azure DevOps, what it costs, and what the merged v0.1.2 stack 
 cargo run -p xtstack-core --example ado_eval              # Reuse-only report
 cargo run -p xtstack-core --example ado_eval -- --routes  # per endpoint, for every action
 cargo run -p xtstack-core --example ado_eval -- --direct  # without the Reuse transport
-cargo test -p xtstack-core --test eval --test reuse       # budgets and cache rules
-cargo test -p xtstack-core --test calls -- --nocapture    # Cached transport + XTSTACK_SYNC
-cargo test -p xtstack-core --test traffic -- --nocapture  # Shared deep tick + push model
-cargo test -p xtstack-core --test footprint -- --nocapture # Memo, revision checks, bytes
+cargo test -p xtstack-core --test request_budget_tests --test reuse_tests       # budgets and cache rules
+cargo test -p xtstack-core --test request_count_tests -- --nocapture    # Cached transport + XTSTACK_SYNC
+cargo test -p xtstack-core --test request_traffic_tests -- --nocapture  # Shared deep tick + push model
+cargo test -p xtstack-core --test request_size_tests -- --nocapture # Memo, revision checks, bytes
 ```
 
 `tests/support/meter.rs` records every request that goes through `client::Transport`. `tests/support/world.rs` is an invented server: 2 organizations, 2 PATs, 3 projects, 30 open work items per project, 12 open pull requests. `examples/ado_eval.rs` wraps that world with `Reuse`; the merged app uses `Shared -> Reuse -> Cached -> Memo -> Meter -> World`.
@@ -21,7 +21,7 @@ cargo test -p xtstack-core --test footprint -- --nocapture # Memo, revision chec
 | Requests, repeats | Exact for this fake world and action list. Counts grow with projects and pull requests. |
 | Bytes | Invented payloads. Compare before with after, not with a real organization. |
 | Time | A simulated 50 ms round trip per request. No server time, no TLS. Varies about 10% between runs. |
-| Retries | 0 here. `tests/eval.rs` checks that the meter counts them. |
+| Retries | 0 here. `tests/request_budget_tests.rs` checks that the meter counts them. |
 
 ## Before and after: merged v0.1.2
 
@@ -66,10 +66,10 @@ Aggregate across the common action list (including writes + idle hour): **2039 -
 
 ### Other harnesses on merged `main`
 
-- `tests/calls.rs`: plain -> `Cached` -> `Cached + XTSTACK_SYNC`. Snapshot 28 / 28 / 32 requests; Home quick 22 / 18 / 16; Home deep 44 / 40 / 38; refresh nothing changed 28 / 26 / 22 requests and **656,670 / 656,426 / 10,494 bytes**; one item changed 28 / 26 / 26 requests and **656,672 / 656,428 / 18,036 bytes**; open item 5 / 3 / 3; open PR 25 / 23 / 23; reopen PR 25 / 3 / 3 and **158,113 / 1,869 / 1,869 bytes**.
-- `tests/traffic.rs`: `Shared` deep tick and push model. Small 1-project world: deep tick 39 -> 27, idle hour 684 -> 540; large 4-project world: deep tick 69 -> 52, idle hour 1404 -> 1200. 30 events/hour with hourly reconcile: 87 small / 112 large; 300 events/hour: 627 / 652.
-- `tests/footprint.rs`: `Memo` + revision checks. First Home 34 calls / 619.7 KB, lists poll 6 / 8.7 KB, deep poll 23 / 8.9 KB, snapshot 12 / 229.2 KB; snapshot again 12 / 8.7 KB.
-- `tests/eval.rs`: request budgets for the action list; without `Reuse`, merged cuts still bring idle hour to 1368 requests.
+- `tests/request_count_tests.rs`: plain -> `Cached` -> `Cached + XTSTACK_SYNC`. Snapshot 28 / 28 / 32 requests; Home quick 22 / 18 / 16; Home deep 44 / 40 / 38; refresh nothing changed 28 / 26 / 22 requests and **656,670 / 656,426 / 10,494 bytes**; one item changed 28 / 26 / 26 requests and **656,672 / 656,428 / 18,036 bytes**; open item 5 / 3 / 3; open PR 25 / 23 / 23; reopen PR 25 / 3 / 3 and **158,113 / 1,869 / 1,869 bytes**.
+- `tests/request_traffic_tests.rs`: `Shared` deep tick and push model. Small 1-project world: deep tick 39 -> 27, idle hour 684 -> 540; large 4-project world: deep tick 69 -> 52, idle hour 1404 -> 1200. 30 events/hour with hourly reconcile: 87 small / 112 large; 300 events/hour: 627 / 652.
+- `tests/request_size_tests.rs`: `Memo` + revision checks. First Home 34 calls / 619.7 KB, lists poll 6 / 8.7 KB, deep poll 23 / 8.9 KB, snapshot 12 / 229.2 KB; snapshot again 12 / 8.7 KB.
+- `tests/request_budget_tests.rs`: request budgets for the action list; without `Reuse`, merged cuts still bring idle hour to 1368 requests.
 
 ## What merged v0.1.2 does
 

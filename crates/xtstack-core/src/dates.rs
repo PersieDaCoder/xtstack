@@ -78,10 +78,12 @@ pub fn millis(iso: &str) -> Option<i64> {
     let part = |from: usize| clock.get(from..from + 2).and_then(|p| p.parse::<i64>().ok());
     let (hour, minute, second) = (part(0)?, part(3)?, part(6).unwrap_or_default());
     let rest = clock.get(8..).unwrap_or_default();
-    let digits: String = rest.strip_prefix('.').unwrap_or_default().chars().take_while(char::is_ascii_digit).chain("000".chars()).take(3).collect();
+    let digits: String =
+        rest.strip_prefix('.').unwrap_or_default().chars().take_while(char::is_ascii_digit).chain("000".chars()).take(3).collect();
     let mut at = ((day.0 * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + digits.parse::<i64>().unwrap_or_default();
     if let Some(sign) = rest.rfind(['+', '-']) {
-        let shift = rest.get(sign + 1..sign + 3)?.parse::<i64>().ok()? * 60 + rest.get(sign + 4..sign + 6).and_then(|m| m.parse::<i64>().ok()).unwrap_or_default();
+        let shift = rest.get(sign + 1..sign + 3)?.parse::<i64>().ok()? * 60
+            + rest.get(sign + 4..sign + 6).and_then(|m| m.parse::<i64>().ok()).unwrap_or_default();
         at -= if rest.as_bytes()[sign] == b'-' { -shift } else { shift } * 60_000;
     }
     Some(at)
@@ -103,7 +105,15 @@ fn zoned(iso: &str) -> bool {
 }
 
 fn from_local(time: LocalTime) -> Local {
-    Local { year: time.year, month: time.month, day: time.day, hour: time.hour, minute: time.minute, second: time.second, offset: time.offset }
+    Local {
+        year: time.year,
+        month: time.month,
+        day: time.day,
+        hour: time.hour,
+        minute: time.minute,
+        second: time.second,
+        offset: time.offset,
+    }
 }
 
 pub fn local(iso: &str) -> Option<Local> {

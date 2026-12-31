@@ -1,27 +1,73 @@
-mod admin;
-mod auth;
+mod accounts {
+    pub mod cmd_auth;
+}
+
+mod admin {
+    pub mod cmd_admin;
+    pub mod cmd_api;
+}
+
+mod home {
+    pub mod cmd_home;
+}
+
+mod output {
+    pub mod output_format;
+    pub mod write_receipts;
+}
+
+mod pull_requests {
+    pub mod cmd_prs;
+    pub mod cmd_prs_edit;
+    pub mod cmd_prs_list;
+    pub mod cmd_prs_review;
+    pub mod text_diff_lines;
+}
+
+mod query {
+    pub mod cmd_queries;
+}
+
+mod shell {
+    pub mod cmd_gui;
+    pub mod cmd_meta;
+}
+
+mod sprint {
+    pub mod cmd_sprint;
+}
+
+mod work_items {
+    pub mod cmd_items;
+    pub mod cmd_items_edit;
+    pub mod cmd_items_list;
+}
+
 mod context;
-mod diff;
-mod gui;
-mod home;
-mod items;
-mod meta;
-mod output;
-mod prs;
-mod queries;
-mod sprint;
-mod util;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-use context::{Context, Options};
-use output::error_json;
+use crate::accounts::cmd_auth;
+use crate::admin::{cmd_admin, cmd_api};
+use crate::context::{Context, Options};
+use crate::home::cmd_home;
+use crate::output::output_format::error_json;
+use crate::pull_requests::cmd_prs;
+use crate::query::cmd_queries;
+use crate::shell::{cmd_gui, cmd_meta};
+use crate::sprint::cmd_sprint;
+use crate::work_items::cmd_items;
 
 #[derive(Parser, Debug)]
-#[command(name = "xtstack", version, about = "Azure DevOps command line client", long_about = "XTStack CLI: work items, pull requests, sprints, queries, admin and any Azure DevOps REST endpoint.")]
+#[command(
+    name = "xtstack",
+    version,
+    about = "Azure DevOps command line client",
+    long_about = "XTStack CLI: work items, pull requests, sprints, queries, admin and any Azure DevOps REST endpoint."
+)]
 pub struct Cli {
     /// Azure DevOps organization name or URL
     #[arg(long, global = true, env = "XTSTACK_ORG")]
@@ -58,7 +104,7 @@ pub struct Cli {
 }
 
 impl Cli {
-    fn options(&self) -> Options {
+    pub(crate) fn options(&self) -> Options {
         Options {
             org: self.org.clone(),
             project: self.project.clone(),
@@ -79,45 +125,45 @@ pub enum Command {
     /// Manage accounts and PATs
     Auth {
         #[command(subcommand)]
-        command: auth::AuthCmd,
+        command: cmd_auth::AuthCmd,
     },
     /// Work items
     Item {
         #[command(subcommand)]
-        command: items::ItemCmd,
+        command: cmd_items::ItemCmd,
     },
     /// Saved and ad hoc queries
     Query {
         #[command(subcommand)]
-        command: queries::QueryCmd,
+        command: cmd_queries::QueryCmd,
     },
     /// Sprints and sprint items
     Sprint {
         #[command(subcommand)]
-        command: sprint::SprintCmd,
+        command: cmd_sprint::SprintCmd,
     },
     /// Boards
     Board {
         #[command(subcommand)]
-        command: sprint::BoardCmd,
+        command: cmd_sprint::BoardCmd,
     },
     /// Backlogs
     Backlog {
         #[command(subcommand)]
-        command: sprint::BacklogCmd,
+        command: cmd_sprint::BacklogCmd,
     },
     /// Work item metadata
     Meta {
         #[command(subcommand)]
-        command: meta::MetaCmd,
+        command: cmd_meta::MetaCmd,
     },
     /// Pull requests
     Pr {
         #[command(subcommand)]
-        command: prs::PrCmd,
+        command: cmd_prs::PrCmd,
     },
     /// Move the window of the running app
-    Gui(gui::GuiArgs),
+    Gui(cmd_gui::GuiArgs),
     /// Home summary
     Home {
         /// Read every project and pull request instead of the short list
@@ -135,65 +181,65 @@ pub enum Command {
     /// Local settings
     Config {
         #[command(subcommand)]
-        command: home::ConfigCmd,
+        command: cmd_home::ConfigCmd,
     },
     /// Projects
     Project {
         #[command(subcommand)]
-        command: admin::ProjectCmd,
+        command: cmd_admin::ProjectCmd,
     },
     /// Teams
     Team {
         #[command(subcommand)]
-        command: admin::TeamCmd,
+        command: cmd_admin::TeamCmd,
     },
     /// Users
     User {
         #[command(subcommand)]
-        command: admin::UserCmd,
+        command: cmd_admin::UserCmd,
     },
     /// Permissions and security namespaces
     Permission {
         #[command(subcommand)]
-        command: admin::PermissionCmd,
+        command: cmd_admin::PermissionCmd,
     },
     /// Git repositories and policies
     Repo {
         #[command(subcommand)]
-        command: admin::RepoCmd,
+        command: cmd_admin::RepoCmd,
     },
     /// Build pipelines and builds
     Pipeline {
         #[command(subcommand)]
-        command: admin::PipelineCmd,
+        command: cmd_admin::PipelineCmd,
     },
     /// Release pipelines and deployments
     Release {
         #[command(subcommand)]
-        command: admin::ReleaseCmd,
+        command: cmd_admin::ReleaseCmd,
     },
     /// Test plans and runs
     Test {
         #[command(subcommand)]
-        command: admin::TestCmd,
+        command: cmd_admin::TestCmd,
     },
     /// Wikis
     Wiki {
         #[command(subcommand)]
-        command: admin::WikiCmd,
+        command: cmd_admin::WikiCmd,
     },
     /// Service hooks
     Hook {
         #[command(subcommand)]
-        command: admin::HookCmd,
+        command: cmd_admin::HookCmd,
     },
     /// Search work items
     Search {
         #[command(subcommand)]
-        command: admin::SearchCmd,
+        command: cmd_admin::SearchCmd,
     },
     /// Call any Azure DevOps REST endpoint
-    Api(admin::ApiCmd),
+    Api(cmd_api::ApiCmd),
     /// Generate shell completions
     Completions {
         /// Shell to generate completions for
@@ -243,31 +289,31 @@ fn fail(json: bool, error: &str) -> ExitCode {
 
 fn run(command: Command, ctx: &Context) -> Result<(), String> {
     match command {
-        Command::Auth { command } => auth::run(command, ctx),
-        Command::Item { command } => items::run(command, ctx),
-        Command::Query { command } => queries::run(command, ctx),
-        Command::Sprint { command } => sprint::run_sprint(command, ctx),
-        Command::Board { command } => sprint::run_board(command, ctx),
-        Command::Backlog { command } => sprint::run_backlog(command, ctx),
-        Command::Meta { command } => meta::run(command, ctx),
-        Command::Pr { command } => prs::run(command, ctx),
-        Command::Gui(args) => gui::run(args, ctx),
-        Command::Home { deep } => home::run_home(deep, ctx),
-        Command::Log { count } => home::run_log(count, ctx),
-        Command::Paths => home::run_paths(ctx),
-        Command::Config { command } => home::run_config(command, ctx),
-        Command::Project { command } => admin::run_project(command, ctx),
-        Command::Team { command } => admin::run_team(command, ctx),
-        Command::User { command } => admin::run_user(command, ctx),
-        Command::Permission { command } => admin::run_permission(command, ctx),
-        Command::Repo { command } => admin::run_repo(command, ctx),
-        Command::Pipeline { command } => admin::run_pipeline(command, ctx),
-        Command::Release { command } => admin::run_release(command, ctx),
-        Command::Test { command } => admin::run_test(command, ctx),
-        Command::Wiki { command } => admin::run_wiki(command, ctx),
-        Command::Hook { command } => admin::run_hook(command, ctx),
-        Command::Search { command } => admin::run_search(command, ctx),
-        Command::Api(command) => admin::run_api(command, ctx),
+        Command::Auth { command } => cmd_auth::run(command, ctx),
+        Command::Item { command } => cmd_items::run(command, ctx),
+        Command::Query { command } => cmd_queries::run(command, ctx),
+        Command::Sprint { command } => cmd_sprint::run_sprint(command, ctx),
+        Command::Board { command } => cmd_sprint::run_board(command, ctx),
+        Command::Backlog { command } => cmd_sprint::run_backlog(command, ctx),
+        Command::Meta { command } => cmd_meta::run(command, ctx),
+        Command::Pr { command } => cmd_prs::run(command, ctx),
+        Command::Gui(args) => cmd_gui::run(args, ctx),
+        Command::Home { deep } => cmd_home::run_home(deep, ctx),
+        Command::Log { count } => cmd_home::run_log(count, ctx),
+        Command::Paths => cmd_home::run_paths(ctx),
+        Command::Config { command } => cmd_home::run_config(command, ctx),
+        Command::Project { command } => cmd_admin::run_project(command, ctx),
+        Command::Team { command } => cmd_admin::run_team(command, ctx),
+        Command::User { command } => cmd_admin::run_user(command, ctx),
+        Command::Permission { command } => cmd_admin::run_permission(command, ctx),
+        Command::Repo { command } => cmd_admin::run_repo(command, ctx),
+        Command::Pipeline { command } => cmd_admin::run_pipeline(command, ctx),
+        Command::Release { command } => cmd_admin::run_release(command, ctx),
+        Command::Test { command } => cmd_admin::run_test(command, ctx),
+        Command::Wiki { command } => cmd_admin::run_wiki(command, ctx),
+        Command::Hook { command } => cmd_admin::run_hook(command, ctx),
+        Command::Search { command } => cmd_admin::run_search(command, ctx),
+        Command::Api(command) => cmd_api::run_api(command, ctx),
         Command::Completions { shell } => {
             use clap::CommandFactory;
             let mut command = Cli::command();

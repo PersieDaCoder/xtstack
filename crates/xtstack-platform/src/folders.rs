@@ -38,17 +38,20 @@ impl Folders {
 
 fn home_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    var(key).or_else(|| {
-        if cfg!(windows) {
-            var("HOMEDRIVE").zip(var("HOMEPATH")).map(|(d, p)| {
-                let mut path = PathBuf::from(d);
-                path.push(p);
-                path.into_os_string()
-            })
-        } else {
-            None
-        }
-    }).filter(|v| !v.is_empty()).map(PathBuf::from)
+    var(key)
+        .or_else(|| {
+            if cfg!(windows) {
+                var("HOMEDRIVE").zip(var("HOMEPATH")).map(|(d, p)| {
+                    let mut path = PathBuf::from(d);
+                    path.push(p);
+                    path.into_os_string()
+                })
+            } else {
+                None
+            }
+        })
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -96,7 +99,12 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_uses_app_data() {
-        let folders = found(&[("USERPROFILE", r"C:\Users\a"), ("APPDATA", r"C:\Users\a\AppData\Roaming"), ("LOCALAPPDATA", r"C:\Users\a\AppData\Local")]).unwrap();
+        let folders = found(&[
+            ("USERPROFILE", r"C:\Users\a"),
+            ("APPDATA", r"C:\Users\a\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\a\AppData\Local"),
+        ])
+        .unwrap();
         assert_eq!(folders.config, PathBuf::from(r"C:\Users\a\AppData\Roaming\XTStack"));
         assert_eq!(folders.data, PathBuf::from(r"C:\Users\a\AppData\Local\XTStack"));
     }

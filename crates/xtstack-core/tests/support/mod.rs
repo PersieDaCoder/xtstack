@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use xtstack_core::accounts::Vault;
-use xtstack_core::client::{HttpRequest, HttpResponse, Method, Transport};
-use xtstack_core::credentials::Secret;
+use xtstack_core::accounts::account_desk::Vault;
+use xtstack_core::accounts::credentials::Secret;
+use xtstack_core::ado_http::client::{HttpRequest, HttpResponse, Method, Transport};
 
 type Route = (Method, String, Vec<HttpResponse>);
 
@@ -130,13 +130,7 @@ pub fn basic(token: &str) -> String {
 }
 
 pub fn status(code: u16) -> HttpResponse {
-    HttpResponse {
-        status: code,
-        content_type: "application/json".into(),
-        retry_after: None,
-        body: b"{}".to_vec(),
-        too_large: false,
-    }
+    HttpResponse { status: code, content_type: "application/json".into(), retry_after: None, body: b"{}".to_vec(), too_large: false }
 }
 
 pub fn json(body: serde_json::Value) -> HttpResponse {

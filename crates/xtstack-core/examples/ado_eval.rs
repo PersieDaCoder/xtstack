@@ -21,7 +21,8 @@ const KB: f64 = 1024.0;
 
 fn row(name: &str, s: &Stats, timed: bool) {
     let (asked, again) = s.item_asks();
-    let time = if timed { format!("{:5} {:5} {:6}", s.peak, s.depth(), s.wall.as_millis()) } else { format!("{:>5} {:>5} {:>6}", "-", "-", "-") };
+    let time =
+        if timed { format!("{:5} {:5} {:6}", s.peak, s.depth(), s.wall.as_millis()) } else { format!("{:>5} {:>5} {:>6}", "-", "-", "-") };
     println!(
         "{name:30} {:5} {:4} {:4} {:5} {:4}/{:<4} {:8.1} {:8.1} {time}",
         s.requests(),
@@ -78,7 +79,10 @@ fn main() {
     println!("Transport: {}", if reuse { "Reuse (as in the app); actions are 30 s apart in one session" } else { "direct" });
     println!("conn = connectionData reads; exact = identical request repeated; same = same resource read again");
     println!("ids/again = work items asked for / asked for more than once; peak = requests in flight\n");
-    println!("{:30} {:>5} {:>4} {:>4} {:>5} {:>9} {:>8} {:>8} {:>5} {:>5} {:>6}", "action", "req", "conn", "exct", "same", "ids/again", "sent KB", "recv KB", "peak", "trips", "ms");
+    println!(
+        "{:30} {:>5} {:>4} {:>4} {:>5} {:>9} {:>8} {:>8} {:>5} {:>5} {:>6}",
+        "action", "req", "conn", "exct", "same", "ids/again", "sent KB", "recv KB", "peak", "trips", "ms"
+    );
     for m in &measured {
         row(m.name, &m.stats, true);
     }

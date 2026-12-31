@@ -8,7 +8,7 @@ Teammates work in Azure DevOps in the browser. Their changes showed late in XTSt
 
 ## Causes
 
-1. **Changes were looked for too rarely.** Home lists every 2 min; Work, Inbox and PR threads every 5 min (`LISTS_EVERY`, `DEEP_EVERY` in `core/src/home.rs`). The quiet list refresh was skipped on the Review screen. A comment on the open PR waited for a manual sync.
+1. **Changes were looked for too rarely.** Home lists every 2 min; Work, Inbox and PR threads every 5 min (`LISTS_EVERY`, `DEEP_EVERY` in `core/src/home/home_schedule.rs`). The quiet list refresh was skipped on the Review screen. A comment on the open PR waited for a manual sync.
 2. **Reads ran in series.** Sign-in, then work items, then active PRs, then completed PRs, then one threads read for each active PR. Home did the same with PRs, sprints and items.
 3. **Only 8 reads at a time.** A round trip takes about 150 to 200 ms however small the reply is, so 137 threads reads took about 4 s.
 4. **Nothing showed until the last reply.** The lists waited for every PR thread.
@@ -21,7 +21,7 @@ Drawing is not the main cause: 2 to 32 ms for each frame on the saved lists (38 
 
 ### Live pulse (new)
 
-`core/src/live/pulse.rs` asks what changed. `ui/src/app/pulse.rs` decides when to ask and what to update.
+`core/src/data/live_pulse.rs` asks what changed. `ui/src/data/live_pulse_state.rs` decides when to ask and what to update.
 
 | Look | Every | Requests |
 |---|---|---|
@@ -44,7 +44,7 @@ Drawing is not the main cause: 2 to 32 ms for each frame on the saved lists (38 
 
 ### Faster reads
 
-- Items, PR lists and sprints are read at the same time (`live.rs`, `live/home.rs`).
+- Items, PR lists and sprints are read at the same time (`core/src/data/read_snapshot.rs`, `core/src/home/read_home.rs`).
 - `WIDTH` is 24, was 8. The connection pool keeps 48 for each host, was 16.
 - `load_snapshot_early` gives the lists before the threads. `App::receive_early` keeps the known thread counts until the rest arrives.
 - `Org::first_from` starts with the PAT that listed the PR.
@@ -97,7 +97,7 @@ Most mails from Azure DevOps are about work items: mentions, assignments and cha
 
 ## Tests
 
-`cargo test --workspace`: 656 passed, 0 failed, after the merge with `main`. New: `core/tests/pulse.rs`, `ui/tests/live.rs`, `ui/tests/early.rs` and one test in `core/tests/calls.rs`.
+`cargo test --workspace`: 656 passed, 0 failed, after the merge with `main`. New: `core/tests/live_pulse_tests.rs`, `ui/tests/live_pulse_screen_tests.rs`, `ui/tests/early_lists_tests.rs` and one test in `core/tests/request_count_tests.rs`.
 
 ## Other options
 
