@@ -129,6 +129,10 @@ pub static COMMENT: Icon = glyph(
     "xt-comment",
     r#"<path d="M2.5 3.5H13.5V10.5H7L4 13V10.5H2.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
 );
+pub static BELL: Icon = glyph(
+    "xt-bell",
+    r#"<path d="M3.2 11.5C4.2 10.4 4.4 9.2 4.4 7.2C4.4 4.9 5.9 3.2 8 3.2C10.1 3.2 11.6 4.9 11.6 7.2C11.6 9.2 11.8 10.4 12.8 11.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 3.2V1.8M6.6 13.6C6.9 14.1 7.4 14.4 8 14.4C8.6 14.4 9.1 14.1 9.4 13.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+);
 pub static WARNING: Icon = glyph(
     "xt-warning",
     r#"<path d="M8 1.8L14.7 13.4H1.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 5.6V9.5M8 11.3V11.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,

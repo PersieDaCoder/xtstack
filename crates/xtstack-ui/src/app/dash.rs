@@ -1,6 +1,6 @@
 use xtstack_core::home::{
     Due, Event, GroupKind, HomeData, HomeRow, HomeView, Lens, Marks, Pace, Reason, SourceState,
-    Target as Subject, look, view,
+    Target as Subject, Told, look, view,
 };
 use xtstack_core::live::{HomeAsk, HomeLoad};
 use xtstack_core::model::PrKey;
@@ -13,11 +13,18 @@ pub type Keeper = Arc<dyn Fn(Keep) + Send + Sync>;
 
 pub trait Notifier: Send + Sync {
     fn post(&self, event: &Event);
+    /// Ask the system if it shows the banners. The answer goes to `Dash::banners`.
+    fn check(&self) {}
+    /// Open the notification settings of the system.
+    fn settings(&self) {}
+    /// Post a banner that is about nothing, to see if the system shows it.
+    fn test(&self) {}
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Keep {
     Marks(Marks),
+    Told(Vec<Told>),
     Settings(Settings),
     Draft(store::Draft),
     Drop(String),
@@ -28,6 +35,7 @@ pub enum Keep {
 pub fn keep(shelf: &Shelf, what: &Keep) -> Result<(), String> {
     match what {
         Keep::Marks(marks) => shelf.save_marks(marks),
+        Keep::Told(told) => shelf.save_told(told),
         Keep::Settings(settings) => shelf.save_settings(settings),
         Keep::Draft(draft) => shelf.keep_draft(draft),
         Keep::Drop(key) => shelf.drop_draft(key),
@@ -39,6 +47,7 @@ pub fn keep(shelf: &Shelf, what: &Keep) -> Result<(), String> {
 #[derive(Clone, Debug, Default)]
 pub struct Stored {
     pub marks: Marks,
+    pub told: Vec<Told>,
     pub settings: Settings,
     pub drafts: Vec<store::Draft>,
     pub snapshot: Option<Cached>,
@@ -57,6 +66,7 @@ impl Stored {
         let mut problems = Vec::new();
         Stored {
             marks: take(shelf.marks(), &mut problems),
+            told: take(shelf.told(), &mut problems),
             settings: take(shelf.settings(), &mut problems),
             drafts: take(shelf.drafts(), &mut problems),
             snapshot: take(shelf.snapshot(), &mut problems),
@@ -70,6 +80,12 @@ impl Stored {
 pub struct Dash {
     pub loader: Option<HomeLoader>,
     pub notifier: Option<Arc<dyn Notifier>>,
+    /// The notifications, newest first.
+    pub told: Vec<Told>,
+    /// The system shows the banners. `None` when it did not say.
+    pub banners: Option<bool>,
+    /// A test banner was sent since the settings opened.
+    pub tested: bool,
     pub keeper: Option<Keeper>,
     pub flusher: Option<Arc<dyn Fn() + Send + Sync>>,
     pub auditor: Option<Auditor>,
@@ -183,6 +199,7 @@ impl App {
 
     pub fn restore(&mut self, stored: Stored) {
         self.dash.marks = stored.marks;
+        self.dash.told = stored.told;
         self.dash.since = self
             .dash
             .marks
@@ -343,11 +360,7 @@ impl App {
         self.dash.marks = seen.marks;
         self.dash.view = seen.view;
         self.dash.data = Some(data);
-        if let Some(notifier) = &self.dash.notifier {
-            for event in &seen.events {
-                notifier.post(event);
-            }
-        }
+        self.take_events(seen.events);
         self.keep(Keep::Marks(self.dash.marks.clone()));
         if let (Some(data), Some(at), true) =
             (&self.dash.data, &self.dash.at, self.dash.keeper.is_some())
@@ -413,6 +426,7 @@ impl App {
         let Some(key) = self.open_pr.as_ref().map(PullRequest::key) else {
             return;
         };
+        self.read_told(&Subject::Pr(key.clone()));
         if let Some(data) = &self.dash.data {
             self.dash.marks.opened_pr(data, &key);
             self.keep(Keep::Marks(self.dash.marks.clone()));
@@ -430,6 +444,7 @@ impl App {
 
     pub(super) fn saw_item(&mut self, index: usize) {
         let (org, id) = (self.items[index].org.clone(), self.items[index].id);
+        self.read_told(&Subject::Item(self.items[index].reference()));
         if let Some(data) = &self.dash.data {
             self.dash.marks.opened_item(data, &org, id);
             self.keep(Keep::Marks(self.dash.marks.clone()));
@@ -517,12 +532,6 @@ impl App {
         self.pulls.page = page;
         self.dash.thread_due = thread;
         self.focus_screen(tx);
-    }
-
-    pub fn open_event(&mut self, key: &PrKey, thread: Option<u32>, tx: &mut Tx) {
-        if !self.has_dialog() {
-            self.open_watched(key, thread, PrPage::Overview, tx);
-        }
     }
 
     pub(super) fn adopt_pr(&mut self, pr: PullRequest) -> usize {

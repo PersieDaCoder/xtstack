@@ -70,7 +70,7 @@ fn item(source: &WorkItem) -> ItemWatch {
         "Closed" => "Completed",
         _ => "Removed",
     };
-    ItemWatch { item: source.clone(), category: category.into(), comments: 0, others: Some(Vec::new()), prs: Some(Vec::new()), screenshot: None, done: None }
+    ItemWatch { item: source.clone(), category: category.into(), comments: 0, others: Some(Vec::new()), prs: Some(Vec::new()), screenshot: None, done: None, changed_by: None }
 }
 
 pub fn home(app: &App) -> (HomeData, HomeData) {
@@ -110,6 +110,7 @@ pub fn home(app: &App) -> (HomeData, HomeData) {
             .collect(),
         sources: orgs.iter().map(|p| Source { org: p.org.clone(), accounts: vec![CODE_ACCOUNT.into()], state: SourceState::Ok }).collect(),
         problems: Vec::new(),
+        mentions: Vec::new(),
     };
     for (at, (name, count, when)) in [("Kim Example", 3, "2026-12-25T08:41:00Z"), ("Sam Sample", 1, "2026-12-25T07:20:00Z")].into_iter().enumerate() {
         if let Some(watch) = prs.iter_mut().filter(|w| w.mine && w.threads.as_ref().is_some_and(|t| !t.is_empty())).nth(at) {
@@ -133,13 +134,17 @@ pub fn home(app: &App) -> (HomeData, HomeData) {
                 watch.screenshot = Some(at == 1);
             }
             2 | 3 => {
-                watch.others = Some(vec![Said { when: format!("2026-12-25T0{}:15:00Z", 6 + at), mentions_me: at == 2 }]);
+                watch.others = Some(vec![Said { when: format!("2026-12-25T0{}:15:00Z", 6 + at), mentions_me: at == 2, by: "Kim Example".into() }]);
                 watch.comments = 1;
             }
             4 | 5 => {
                 watch.done = Some(format!("2026-12-25T0{}:20:00Z", at + 3));
                 watch.item.state = "Closed".into();
                 watch.category = "Completed".into();
+            }
+            6 => {
+                watch.item.state = "New".into();
+                watch.changed_by = Some("Sam Sample".into());
             }
             _ => {}
         }

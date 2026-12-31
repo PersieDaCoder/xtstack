@@ -21,6 +21,7 @@ const EVERYWHERE: &[Line] = &[
     (&["\u{2318}", "0"], "All projects"),
     (&["\u{2318}", "R"], "Sync now (also F5)"),
     (&["\u{21E7}", "\u{2318}", "C"], "Copy the link"),
+    (&["\u{21E7}", "\u{2318}", "N"], "Notifications"),
     (&["?"], "Show these keys"),
 ];
 

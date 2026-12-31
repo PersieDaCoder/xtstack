@@ -158,8 +158,9 @@ fn a_story_folds_and_the_item_opens_and_returns_to_the_sprint() {
     page.settle();
     assert!(page.rt.state.board.rows.len() < all);
     page.click(&key);
+    assert_eq!(page.focused().and_then(|e| e.key), None, "Enter must not press a control of the top row");
     page.press(Key::Enter, Mods::default());
-    assert_eq!(page.rt.state.screen, Screen::Item);
+    assert_eq!((page.rt.state.screen, page.rt.state.open_menu), (Screen::Item, None));
     page.press(Key::Escape, Mods::default());
     assert_eq!((page.rt.state.screen, page.rt.state.selected.as_deref()), (Screen::Sprint, Some(key.as_str())));
 }

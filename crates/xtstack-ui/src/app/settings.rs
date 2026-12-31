@@ -171,6 +171,7 @@ impl App {
     }
 
     pub fn open_settings(&mut self, tx: &mut Tx) {
+        self.dash.tested = false;
         let table = TableTab::from_home(self.screen);
         let dark = self.theme.unwrap_or(self.was_dark);
         let focus = if dark { "theme-dark" } else { "theme-light" };
@@ -236,7 +237,11 @@ impl App {
             1 => &mut on.checks,
             2 => &mut on.merged,
             3 => &mut on.review,
-            _ => &mut on.answered,
+            4 => &mut on.answered,
+            5 => &mut on.votes,
+            6 => &mut on.mentions,
+            7 => &mut on.assigned,
+            _ => &mut on.items,
         };
         *slot = !*slot;
         self.keep_settings();

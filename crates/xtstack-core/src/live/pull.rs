@@ -395,7 +395,12 @@ pub fn load_overview_with(transport: &dyn Transport, found: Import, key: &PrKey)
 }
 
 pub(crate) fn web(pr: &PullRequest) -> String {
-    format!("{BASE}/{}/{}/_git/{}/pullrequest/{}", pr.org, segment(&pr.project), segment(&pr.repo), pr.id)
+    web_of(&pr.key())
+}
+
+/// The page of a pull request in the browser.
+pub fn web_of(key: &PrKey) -> String {
+    format!("{BASE}/{}/{}/_git/{}/pullrequest/{}", key.place.org, segment(&key.place.project), segment(&key.repo), key.id)
 }
 
 pub fn load_compare_with(transport: &dyn Transport, found: Import, pr: &PullRequest, from: u32, to: u32, limits: Limits) -> Result<PrDetail, String> {

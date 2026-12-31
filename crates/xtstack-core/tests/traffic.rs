@@ -277,7 +277,8 @@ fn traffic() {
     // The baseline. A change here is a change in what users send to Azure DevOps: update it on purpose.
     // lists read, deep tick before and after `share`, idle hour before and after.
     // Completed pull requests are loaded with each snapshot for the ADO-style Completed tab.
-    assert_eq!(baseline, [(9, 41, 29, 708, 564), (24, 71, 54, 1428, 1224)]);
+    // Each Home read asks once for each PAT and organization where somebody mentioned you.
+    assert_eq!(baseline, [(10, 42, 30, 744, 600), (25, 72, 55, 1464, 1260)]);
 }
 
 /// How many round trips follow one another: the wall time divided by the time of one reply.

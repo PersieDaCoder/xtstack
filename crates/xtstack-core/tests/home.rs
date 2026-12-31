@@ -121,6 +121,7 @@ fn item(id: u32) -> ItemWatch {
         prs: Some(Vec::new()),
         screenshot: None,
         done: None,
+        changed_by: None,
     }
 }
 
@@ -390,15 +391,15 @@ fn h5_and_h6_show_comments_reopened_and_new_items() {
     let marks = first(&data(Vec::new(), vec![testing.clone(), item(2)]));
     testing.item.state = "Active".into();
     let mut talked = item(2);
-    (talked.comments, talked.others) = (1, Some(vec![Said { when: t(1), mentions_me: false }]));
+    (talked.comments, talked.others) = (1, Some(vec![Said { when: t(1), mentions_me: false, by: "Bob".into() }]));
     let mut now = data(Vec::new(), vec![testing, talked, item(3)]);
     let next = look(&now, &marks, &lens(2));
-    assert_eq!(next.events, []);
+    assert_eq!(texts(&next), [(EventKind::ItemComments, "1 new comment on 2")]);
     let mut news = rows(&next.view, GroupKind::News);
     news.sort();
     assert_eq!(news, [row("1", "Reopened"), row("2", "1 comment"), row("3", "New to you")]);
     assert_eq!(next.view.need_you, 0);
-    now.items[1].others = Some(vec![Said { when: t(1), mentions_me: true }]);
+    now.items[1].others = Some(vec![Said { when: t(1), mentions_me: true, by: "Bob".into() }]);
     assert!(rows(&view(&now, &next.marks, &lens(3)), GroupKind::News).contains(&row("2", "Mentions you")));
     let mut seen = next.marks;
     for id in 1..=3 {
@@ -555,4 +556,102 @@ fn no_code_access_is_a_known_limit() {
     let data = load_home_with(&fake, found, &HomeAsk { since: "2026-03-10T00:00:00Z".into(), ..HomeAsk::default() }).data;
     assert_eq!(data.sources[0].state, SourceState::NoCode);
     assert_eq!(data.problems, Vec::<String>::new());
+}
+
+fn by(mut watch: ItemWatch, who: &str, minutes: i64) -> ItemWatch {
+    (watch.changed_by, watch.item.changed) = (Some(who.into()), t(minutes));
+    watch
+}
+
+fn spoke(mut watch: ItemWatch, minutes: i64, mentions_me: bool) -> ItemWatch {
+    watch.others.get_or_insert_default().push(Said { when: t(minutes), mentions_me, by: "Bob".into() });
+    watch.comments += 1;
+    watch
+}
+
+#[test]
+fn n6_tells_a_mention_and_an_assignment_in_one_event() {
+    let marks = first(&data(Vec::new(), vec![item(1)]));
+    let now = data(Vec::new(), vec![item(1), by(spoke(item(2), 1, true), "Bob", 1)]);
+    let next = look(&now, &marks, &lens(2));
+    assert_eq!(texts(&next), [(EventKind::Mentioned, "Bob mentioned you in 2")]);
+    let event = &next.events[0];
+    assert_eq!((event.detail.as_str(), event.title.as_str()), ("Bob assigned 2 to you", "Item 2"));
+    assert!(event.target.is_same(&Target::Item(now.items[1].item.reference())));
+    assert_eq!(look(&now, &next.marks, &lens(3)).events, [], "once");
+    let more = data(Vec::new(), vec![item(1), by(spoke(now.items[1].clone(), 4, true), "Bob", 4)]);
+    assert_eq!(look(&more, &next.marks, &lens(5)).events.len(), 1, "a second mention does not wait ten minutes");
+}
+
+#[test]
+fn n7_tells_only_what_other_people_do() {
+    let marks = first(&data(Vec::new(), vec![item(1)]));
+    let moved = |who: Option<&str>| {
+        let mut watch = item(1);
+        watch.item.state = "Testing".into();
+        (watch.changed_by, watch.item.changed) = (who.map(str::to_string), t(1));
+        look(&data(Vec::new(), vec![watch]), &marks, &lens(2))
+    };
+    assert_eq!(texts(&moved(Some("Bob"))), [(EventKind::ItemMoved, "Bob moved 1 to Testing")]);
+    assert_eq!(moved(None).events, []);
+    let mut own = item(3);
+    own.item.changed = t(1);
+    assert_eq!(look(&data(Vec::new(), vec![item(1), own]), &marks, &lens(2)).events, [], "an item that I made for myself");
+}
+
+#[test]
+fn n8_tells_when_an_item_comes_back_but_not_after_a_failed_read() {
+    let marks = first(&data(Vec::new(), vec![by(item(1), "Bob", -100)]));
+    let gone = look(&data(Vec::new(), Vec::new()), &marks, &lens(5)).marks;
+    let same = look(&data(Vec::new(), vec![by(item(1), "Bob", -100)]), &gone, &lens(10));
+    assert_eq!(same.events, [], "nobody changed it, so the read had failed");
+    let back = look(&data(Vec::new(), vec![by(item(1), "Bob", 9)]), &gone, &lens(10));
+    assert_eq!(texts(&back), [(EventKind::Assigned, "Bob assigned 1 to you")]);
+}
+
+#[test]
+fn n9_tells_a_mention_on_an_item_of_somebody_else() {
+    let other = |watch: ItemWatch| HomeData { mentions: vec![watch], ..data(Vec::new(), Vec::new()) };
+    let old = other(spoke(item(7), -30, true));
+    let marks = first(&old);
+    assert_eq!(look(&old, &marks, &lens(1)).events, []);
+    let new = other(by(spoke(spoke(old.mentions[0].clone(), 1, false), 2, true), "Bob", 2));
+    let next = look(&new, &marks, &lens(3));
+    assert_eq!(texts(&next), [(EventKind::Mentioned, "Bob mentioned you in 7")], "the plain comment is not for me");
+    assert!(next.view.groups.is_empty(), "it is not my work");
+    let mine = look(&data(Vec::new(), vec![by(item(7), "Bob", 4)]), &next.marks, &lens(5));
+    assert_eq!(texts(&mine), [(EventKind::Assigned, "Bob assigned 7 to you")]);
+}
+
+#[test]
+fn n10_tells_a_vote_on_my_pull_request_once() {
+    let voted = |vote: Vote| {
+        let mut mine = pr(1, true);
+        mine.reviewers = vec![Reviewer { person: person("dan"), vote, required: true, declined: false, me: false }];
+        data(vec![mine], Vec::new())
+    };
+    let marks = first(&voted(Vote::NoVote));
+    let next = look(&voted(Vote::Approved), &marks, &lens(2));
+    assert_eq!(texts(&next), [(EventKind::Voted, "dan approved web 1")]);
+    assert_eq!(look(&voted(Vote::Approved), &next.marks, &lens(20)).events, []);
+    let off = Lens { switches: Switches { votes: false, ..Switches::default() }, ..lens(2) };
+    assert_eq!(look(&voted(Vote::Rejected), &marks, &off).events, []);
+}
+
+#[test]
+fn marks_from_an_older_version_load_and_stay_silent() {
+    let all = data(vec![pr(1, true)], vec![spoke(item(2), -30, true)]);
+    let mut old = serde_json::to_value(first(&all)).unwrap();
+    for name in ["prs", "items"] {
+        for mark in old[name].as_object_mut().unwrap().values_mut() {
+            for gone in ["told_at", "away"] {
+                mark.as_object_mut().unwrap().remove(gone);
+            }
+            for facts in ["seen", "told"] {
+                mark.get_mut(facts).and_then(Value::as_object_mut).map(|f| f.remove("votes"));
+            }
+        }
+    }
+    let old: Marks = serde_json::from_value(old).unwrap();
+    assert_eq!(look(&all, &old, &lens(2)).events, []);
 }

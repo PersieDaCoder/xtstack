@@ -12,6 +12,10 @@ const DONE: &str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject]
 AND [Microsoft.VSTS.Common.StateChangeDate] >= @Today ORDER BY [System.ChangedDate] DESC";
 const COUNT: &str = "System.CommentCount";
 const MOVED: &str = "Microsoft.VSTS.Common.StateChangeDate";
+const CHANGED_BY: &str = "System.ChangedBy";
+const MENTION_LIMIT: usize = 100;
+const MENTIONED: &str = "SELECT [System.Id] FROM WorkItems WHERE [System.Id] IN (@RecentMentions) \
+AND [System.ChangedDate] >= @Today - 7 ORDER BY [System.ChangedDate] DESC";
 
 #[derive(Clone, Debug, Default)]
 pub struct HomeAsk {
@@ -71,9 +75,12 @@ pub fn load_home_with(transport: &dyn Transport, found: Import, ask: &HomeAsk) -
     let (pulls, sprints, listed) = std::thread::scope(|scope| {
         let sprints = scope.spawn(|| current_sprints(&work, ask, &trouble));
         let listed = scope.spawn(|| list_items(&work, ask, &trouble));
+        let others = scope.spawn(|| list_mentions(&work, &trouble));
         let pulls = par_map(&orgs, |org| pull_requests(org, &found, ask, &me, &trouble));
         let sprints = sprints.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         let listed = listed.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let others = others.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let listed = (listed, others);
         (pulls, sprints, listed)
     });
     let mut data = HomeData { me, ..HomeData::default() };
@@ -100,7 +107,9 @@ pub fn load_home_with(transport: &dyn Transport, found: Import, ask: &HomeAsk) -
         .collect();
 
     data.sprints = sprints;
+    let (listed, others) = listed;
     data.items = items(listed, &orgs, ask, &data.prs, &trouble);
+    data.mentions = mentioned(others, &work, &data.items, ask, &trouble);
     let (problems, retry_after) = trouble.0.into_inner().unwrap_or_else(|e| e.into_inner());
     data.problems = problems;
     if let Some(cache) = transport.cache() {
@@ -395,13 +404,88 @@ fn list_items<'s, 'a>(work: &[&'s Session<'a>], ask: &HomeAsk, trouble: &Trouble
     (found, links)
 }
 
+type Mentions<'s, 'a> = Vec<(&'s Session<'a>, Vec<u64>)>;
+
+/// The ids of the items where somebody mentioned you. One request for each PAT and organization.
+fn list_mentions<'s, 'a>(work: &[&'s Session<'a>], trouble: &Trouble) -> Mentions<'s, 'a> {
+    let mut readers: Vec<&'s Session<'a>> = Vec::new();
+    for session in work {
+        let same = |r: &&Session| r.connection.org.eq_ignore_ascii_case(&session.connection.org) && r.connection.token == session.connection.token;
+        if !readers.iter().any(same) {
+            readers.push(session);
+        }
+    }
+    let read = par_map(&readers, |session| {
+        let url = format!("{BASE}/{}/_apis/wit/wiql?$top={MENTION_LIMIT}&api-version=7.1", session.connection.org);
+        let reply = session.client.post_read(&url, &json!({ "query": MENTIONED }), "find mentions", WORK);
+        // Only for notifications. A server that does not know the macro makes no noise.
+        let reply = reply.map_err(|error| trouble.add(&error, true)).unwrap_or_default();
+        list(&reply, "workItems").iter().filter_map(|w| w.get("id")?.as_u64()).collect()
+    });
+    readers.into_iter().zip(read).collect()
+}
+
+/// The items of other people where somebody mentioned you, in the projects of the app.
+fn mentioned(found: Mentions, work: &[&Session], mine: &[ItemWatch], ask: &HomeAsk, trouble: &Trouble) -> Vec<ItemWatch> {
+    let is_mine = |org: &str, id: u64| mine.iter().any(|w| u64::from(w.item.id) == id && w.item.org.eq_ignore_ascii_case(org));
+    let is_here = |item: &WorkItem| work.iter().any(|s| s.connection.org.eq_ignore_ascii_case(&item.org) && s.connection.project.eq_ignore_ascii_case(&item.project));
+    let mut fields = FIELDS.to_vec();
+    fields.extend([COUNT, CHANGED_BY]);
+    let mut seen = HashSet::new();
+    let mut items: Vec<(ItemWatch, &Session)> = Vec::new();
+    for (session, mut ids) in found {
+        ids.retain(|id| !is_mine(&session.connection.org, *id));
+        if ids.is_empty() {
+            continue;
+        }
+        let values = batch(session, &ids, &fields, "read mentions").map_err(|error| trouble.add(&error, true)).unwrap_or_default();
+        for value in &values {
+            let Some(item) = work_item(session, value).filter(is_here) else { continue };
+            if !seen.insert((item.org.to_lowercase(), item.id)) {
+                continue;
+            }
+            let field = |name: &str| value.get("fields").and_then(|f| f.get(name));
+            let watch = ItemWatch {
+                comments: field(COUNT).and_then(Value::as_u64).unwrap_or_default() as u32,
+                changed_by: field(CHANGED_BY).and_then(|who| someone_else(who, session)),
+                category: String::new(),
+                others: None,
+                prs: None,
+                screenshot: None,
+                done: None,
+                item,
+            };
+            items.push((watch, session));
+        }
+    }
+    let before: Vec<&ItemWatch> = ask.before.iter().flat_map(|b| b.mentions.iter().chain(&b.items)).collect();
+    let read = par_map(&items, |(watch, session)| {
+        let (org, id) = (&watch.item.org, watch.item.id);
+        let old = before.iter().find(|w| w.item.id == id && w.item.org.eq_ignore_ascii_case(org));
+        if let Some(old) = old.filter(|o| o.comments == watch.comments && o.others.is_some()) {
+            return old.others.clone();
+        }
+        // The first look at an organization only learns how many comments there are.
+        let new = ask.marks.comment_count(org, id).map_or(ask.marks.knows(org), |known| watch.comments > known);
+        let comments = new.then(|| trouble.keep(item_comments(session, &watch.item.project, id)))??;
+        Some(said_by_others(&comments, session))
+    });
+    items.into_iter().zip(read).map(|((watch, _), others)| ItemWatch { others, ..watch }).collect()
+}
+
+fn said_by_others(comments: &[ItemComment], session: &Session) -> Vec<Said> {
+    let said = |c: &ItemComment| Said { when: c.when.clone(), mentions_me: mentions(c, &session.identity.id), by: c.author.name.clone() };
+    comments.iter().filter(|c| !c.mine).map(said).collect()
+}
+
 fn items((mut found, links): (Found, Links), orgs: &[Org], ask: &HomeAsk, prs: &[PrWatch], trouble: &Trouble) -> Vec<ItemWatch> {
     link_pull_requests(&mut found, &links, orgs, prs, ask, trouble);
     let read = par_map(&found, |(watch, session)| {
         let known = ask.marks.comment_count(&watch.item.org, watch.item.id);
         let old = old_item(ask, watch);
         let same = old.filter(|o| o.comments == watch.comments && o.others.is_some());
-        let grew = known.is_some_and(|known| watch.comments > known);
+        // An item that is new to you can come with a comment for you.
+        let grew = known.map_or(watch.comments > 0 && ask.marks.knows(&watch.item.org), |known| watch.comments > known);
         let ready = watch.done.is_none() && watch.prs.as_ref().is_some_and(|p| !p.is_empty() && p.iter().all(|p| p.status == Some(PrStatus::Completed)));
         if let Some(old) = same.filter(|o| !ready || o.screenshot.is_some()) {
             return Some((old.others.clone(), old.screenshot));
@@ -411,8 +495,7 @@ fn items((mut found, links): (Found, Links), orgs: &[Org], ask: &HomeAsk, prs: &
         }
         let comments = trouble.keep(item_comments(session, &watch.item.project, watch.item.id))?;
         let picture = comments.iter().any(|c| c.html.to_lowercase().contains("<img"));
-        let said = |c: &ItemComment| Said { when: c.when.clone(), mentions_me: mentions(c, &session.identity.id) };
-        Some((Some(comments.iter().filter(|c| !c.mine).map(said).collect()), Some(picture)))
+        Some((Some(said_by_others(&comments, session)), Some(picture)))
     });
     let mut out = Vec::new();
     for ((mut watch, _), read) in found.into_iter().zip(read) {
@@ -429,6 +512,14 @@ fn old_item<'b>(ask: &'b HomeAsk, watch: &ItemWatch) -> Option<&'b ItemWatch> {
     ask.before.iter().flat_map(|b| &b.items).find(|w| w.item.id == watch.item.id && w.item.org.eq_ignore_ascii_case(&watch.item.org))
 }
 
+/// The name of the person, when it is not you.
+fn someone_else(who: &Value, session: &Session) -> Option<String> {
+    let part = |name: &str| who.get(name).and_then(Value::as_str).unwrap_or_default();
+    let me = &session.identity;
+    let mine = part("id").eq_ignore_ascii_case(&me.id) || part("uniqueName").eq_ignore_ascii_case(&me.sign_in_name);
+    (!mine && !part("displayName").is_empty()).then(|| part("displayName").to_string())
+}
+
 type Linked = (Vec<(String, u32)>, bool);
 type Links = HashMap<(String, u32), Linked>;
 
@@ -437,7 +528,7 @@ fn read_items(session: &Session, ids: &[u64], ask: &HomeAsk, trouble: &Trouble) 
         return Vec::new();
     }
     let mut fields = FIELDS.to_vec();
-    fields.extend([COUNT, MOVED]);
+    fields.extend([COUNT, MOVED, CHANGED_BY]);
     let Some(found) = trouble.keep(current_items(session, ids, &fields, true, "read work items")) else { return Vec::new() };
     if let Some(error) = &found.links_failed {
         trouble.add(error, false);
@@ -468,6 +559,7 @@ fn read_items(session: &Session, ids: &[u64], ask: &HomeAsk, trouble: &Trouble) 
             prs: None,
             screenshot: None,
             done: moved.filter(|_| recent && (closed || testing)),
+            changed_by: field(CHANGED_BY).and_then(|who| someone_else(who, session)),
             category,
             item,
         };

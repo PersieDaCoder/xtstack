@@ -37,6 +37,7 @@ pub use form::{
 pub use home::{HomeAsk, HomeLoad, load_home_with};
 pub use pulse::{Pulse, PulseAsk, Talked, Trouble, load_pulse_with, reader};
 pub use item::load_item_detail_with;
+pub use pull::web_of;
 pub use pull::{
     load_branches_with, load_builds_with, load_compare_with, load_contributors_with, load_overview_with, load_repos_with,
 };

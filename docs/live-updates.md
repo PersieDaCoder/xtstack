@@ -85,6 +85,16 @@ cargo run --release -p xtstack-app --example live_perf -- --soak  # adds 5 minut
 cargo run --release -p xtstack-app --example ui_perf              # frame times, no network
 ```
 
+## Notifications
+
+Most mails from Azure DevOps are about work items: mentions, assignments and changes. The app told only about pull requests. Now one look gives both.
+
+- The pulse WIQL has `OR [System.Id] IN (@RecentMentions)`, so a mention on an item of somebody else is seen too. The macro works over REST on both organizations that were tried.
+- A change makes a Home read. That read has one more WIQL for each PAT and organization (`list_mentions`, items changed in the last 7 days), and one batch read when an item is not in your own list. Comments are read only for an item whose comment count grew, or that is new to the app.
+- `home::look` compares the reply with the marks and gives the events. `System.ChangedBy` leaves out your own changes. Only the last revision is known: if you change the state and somebody edits the item before the next look, the state change counts as theirs.
+- `App::take_events` posts the banners and fills the list behind the bell (`notifications.json`: titles and names, no comment text).
+- The measured request counts above are from before this change.
+
 ## Tests
 
 `cargo test --workspace`: 656 passed, 0 failed, after the merge with `main`. New: `core/tests/pulse.rs`, `ui/tests/live.rs`, `ui/tests/early.rs` and one test in `core/tests/calls.rs`.
