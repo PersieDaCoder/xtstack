@@ -152,7 +152,7 @@ fn pr_tabs_are_mine_active_and_completed() {
     assert!(!page.says("To review") && !page.says("Follow-up"));
     let state = &page.rt.state;
     let key = state.pr_key(state.pr_visible[0]);
-    assert!(page.under(&key).contains("Updated"));
+    assert!(page.under(&key).contains(&state.prs[state.pr_visible[0]].title) && page.says("UPDATED"));
     assert!(page.under("pr-filters").contains("All repositories") && !page.has("pr-creator"), "Mine has no creator filter");
     page.click("tab-active");
     assert!(page.under("pr-filters").contains("All repositories") && page.under("pr-filters").contains("All creators"));

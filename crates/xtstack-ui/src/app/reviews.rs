@@ -5,7 +5,7 @@ use xtstack_core::model::{ChangedFile, PrDetail, PrKey, PrStatus, PullRequest, T
 use xtstack_core::write::{Note, NoteTarget, Receipt, Review, ReviewReport, Row as Sent, Write, WriteError};
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use rune_kit::diff::{Annotation, DiffMode, DiffState, FileDiff, LineRef, Side};
-use rune_kit::{FileTree, TableState};
+use rune_kit::FileTree;
 
 use super::{App, COMPOSE_KEY, PrPage, Pulls, Compose, DraftComment, FileMark, Job, Mode, Pane, Screen, Snag, Submit, Tab, Target, Want, encode, vote_label};
 use std::time::Instant;
@@ -19,6 +19,30 @@ fn by_latest_update(prs: &[PullRequest], a: usize, b: usize) -> std::cmp::Orderi
         .then_with(|| prs[a].id.cmp(&prs[b].id))
         .then_with(|| prs[a].org.cmp(&prs[b].org))
         .then_with(|| prs[a].repo.cmp(&prs[b].repo))
+}
+
+/// The order of a chosen column, with the latest update first for equal values.
+fn by_column(prs: &[PullRequest], a: usize, b: usize, column: &str, down: bool) -> std::cmp::Ordering {
+    let (x, y) = (&prs[a], &prs[b]);
+    let words = |one: &str, other: &str| one.to_lowercase().cmp(&other.to_lowercase());
+    let status = |pr: &PullRequest| (crate::parts::PrPhase::of(pr.status, pr.draft, pr.auto_complete).label(), pr.conflicts);
+    let threads = |pr: &PullRequest| pr.threads_loaded.then_some(pr.open_threads);
+    let contributor = |pr: &PullRequest| if pr.contributors_loaded { pr.main_contributor.to_lowercase() } else { String::new() };
+    let vote = |pr: &PullRequest| pr.my_vote.filter(|v| *v != Vote::NoVote).map_or("", vote_label);
+    let order = match column {
+        "org" => words(&x.org, &y.org),
+        "id" => x.id.cmp(&y.id),
+        "title" => words(&x.title, &y.title),
+        "repo" => words(&x.repo, &y.repo),
+        "author" => words(&x.author, &y.author),
+        "contributor" => contributor(x).cmp(&contributor(y)),
+        "target" => words(&x.target_branch, &y.target_branch),
+        "status" => status(x).cmp(&status(y)),
+        "vote" => vote(x).cmp(vote(y)),
+        "threads" => threads(x).cmp(&threads(y)),
+        _ => by_latest_update(prs, b, a),
+    };
+    (if down { order.reverse() } else { order }).then_with(|| by_latest_update(prs, a, b))
 }
 
 #[derive(Default)]
@@ -488,8 +512,7 @@ impl App {
                     }
                 }
             }
-            let prs = &self.prs;
-            self.pr_visible.sort_by(|&a, &b| by_latest_update(prs, a, b));
+            self.order_prs();
             return self.pr_selection(old, picked);
         } else {
             let hit = |pr: &PullRequest| {
@@ -501,10 +524,22 @@ impl App {
                     && format!("{} {} {} {} {}", pr.title, pr.repo, pr.author, pr.main_contributor, pr.id).to_lowercase().contains(&text)
             };
             self.pr_visible = (0..self.prs.len()).filter(|&i| hit(&self.prs[i])).collect();
-            let prs = &self.prs;
-            self.pr_visible.sort_by(|&a, &b| by_latest_update(prs, a, b));
+            self.order_prs();
         }
         self.pr_selection(old, picked);
+    }
+
+    fn order_prs(&mut self) {
+        let (prs, sort) = (&self.prs, &self.pr_sort);
+        self.pr_visible.sort_by(|&a, &b| match sort {
+            Some((column, down)) => by_column(prs, a, b, column, *down),
+            None => by_latest_update(prs, a, b),
+        });
+    }
+
+    pub fn sort_prs(&mut self, column: &str, down: bool) {
+        self.pr_sort = Some((column.to_owned(), down));
+        self.order_prs();
     }
 
     fn pr_selection(&mut self, old: Vec<String>, picked: Option<String>) {
@@ -528,42 +563,6 @@ impl App {
         self.pr_table.selected().next().map(str::to_owned)
     }
 
-    fn step_pr_selection(&mut self, forward: bool, tx: &mut Tx) {
-        let Some(len) = (!self.pr_visible.is_empty()).then_some(self.pr_visible.len()) else { return };
-        let at = self.picked_pr().and_then(|key| self.pr_visible.iter().position(|&i| self.pr_key(i) == key));
-        let next = match (at, forward) {
-            (None, _) => 0,
-            (Some(at), true) => (at + 1).min(len - 1),
-            (Some(at), false) => at.saturating_sub(1),
-        };
-        let key = self.pr_key(self.pr_visible[next]);
-        self.pr_table.select(&key);
-        tx.scroll_into_view(key);
-    }
-
-    pub fn pr_list_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || tx.text_focused() {
-            return false;
-        }
-        match ev.key {
-            Key::Down => {
-                self.step_pr_selection(true, tx);
-                true
-            }
-            Key::Up => {
-                self.step_pr_selection(false, tx);
-                true
-            }
-            Key::Enter => {
-                let Some(key) = self.picked_pr().or_else(|| self.pr_visible.first().map(|&i| self.pr_key(i))) else { return false };
-                self.open_pr_key(&key);
-                self.focus_screen(tx);
-                true
-            }
-            _ => false,
-        }
-    }
-
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.pr_search = TextEdit::new("");
@@ -578,7 +577,7 @@ impl App {
             self.pr_contributor_pick.close();
         }
         self.pr_statuses.retain(|status| pr_status_allowed(self.tab, status));
-        self.pr_table = TableState::new();
+        self.fresh_table(Screen::Inbox);
         self.refilter_prs();
     }
 

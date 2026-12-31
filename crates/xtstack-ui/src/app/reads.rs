@@ -28,6 +28,7 @@ pub enum Want {
     Repos(At),
     Branches(At, String, String),
     Open(String),
+    Agent(String),
     Queue(String),
     Search(String),
     File(String),
@@ -69,7 +70,7 @@ impl Library {
             Want::People(at, words) => self.found.contains_key(&(at.clone(), words.clone())),
             Want::Repos(at) => self.repos.contains_key(at),
             Want::Branches(at, repo, words) => self.branches.contains_key(&(at.clone(), repo.clone(), words.clone())),
-            Want::File(_) | Want::Save(..) | Want::Open(_) | Want::Queue(_) | Want::Search(_) | Want::Form(_) | Want::Overview(_) | Want::Compare(..) | Want::Builds(_)
+            Want::File(_) | Want::Save(..) | Want::Open(_) | Want::Agent(_) | Want::Queue(_) | Want::Search(_) | Want::Form(_) | Want::Overview(_) | Want::Compare(..) | Want::Builds(_)
             | Want::Contributors(_) | Want::Avatar { .. } => false,
         }
     }
@@ -123,6 +124,7 @@ impl App {
                     Want::Overview(key) => self.take_overview(key, Err(error)),
                     Want::Compare(key, ..) => self.receive_detail(key, Err(error)),
                     Want::Open(typed) | Want::Search(typed) => self.found_any(typed, Err(error)),
+                    Want::Agent(typed) => self.agent_found(typed, Err(error)),
                     Want::Contributors(keys) => {
                         for key in keys {
                             self.contributors_failed.insert(key.clone());
@@ -169,6 +171,7 @@ impl App {
             (Want::File(url), Data::File(bytes)) => self.keep_picture(url, bytes),
             (Want::Avatar { name, .. }, Data::File(bytes)) => self.keep_avatar(&name, bytes),
             (Want::Open(typed), Data::Any(found)) => self.found_any(&typed, Ok(found)),
+            (Want::Agent(typed), Data::Any(found)) => self.agent_found(&typed, Ok(found)),
             (Want::Queue(name), Data::Any(found)) => self.take_queued(name, found),
             (Want::Search(typed), Data::Items(set)) => self.found_words(&typed, Ok(set)),
             (Want::Repos(at), Data::Repos(repos)) => {

@@ -32,7 +32,7 @@ Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0.
 | Scriptable CLI and raw REST API access | Yes (`xtstack`; any Azure DevOps endpoint via `xtstack api`) | No |
 | Boards outside a sprint, capacity, pipelines, wiki, test plans | Desktop app: **No**; CLI: yes (typed commands and `xtstack api`) | Yes |
 
-**Table customization:** every data table (Work, Sprint backlog, Query results) has a **Columns** control for showing or hiding optional columns; ID and Title always stay visible so rows remain identifiable. **Settings > Tables** sets per-table columns and order, chooses a Compact / Comfortable / Spacious row density, and resets columns, order and drag-resized widths, with **Show all** and **Reset table** actions. Work and Sprint layout is saved on this computer; Query columns are saved with the query. The Columns menu also links straight to the matching Settings tab.
+**Table customization:** every data table (Work, Sprint backlog, Query results, Pull requests) has a **Columns** control for showing or hiding optional columns; ID and Title always stay visible so rows remain identifiable. **Settings > Tables** sets per-table columns and order, chooses a Compact / Comfortable / Spacious row density, and resets columns, order and drag-resized widths, with **Show all** and **Reset table** actions. Click a column header to sort. Work, Sprint and Pull requests layout is saved on this computer; Query columns are saved with the query. The Columns menu also links straight to the matching Settings tab.
 
 **Themes and fonts:** **Settings > Theme** shows a picture of each theme: Night Ascent (the default), Gruvbox, Kanagawa and Catppuccin. **Settings > Mode** switches dark and light, and follows the system until you pick one. **Settings > Font family** lists every font installed on your computer, with one choice for titles and text and one for data and code. All choices apply at once and are remembered on this computer. Restart XTStack to see a font that you installed while it was open.
 
@@ -204,6 +204,22 @@ xtstack pipeline list
 xtstack api GET "/_apis/wit/workitems/43731?api-version=7.1"
 xtstack api POST "/_apis/wit/workitems/$Task?api-version=7.1" --body-file task.json --yes
 ```
+
+### Let an agent move the window
+
+An agent that can run a shell command (Claude Code, Codex and others) can move the running app: show a screen, open an item or a pull request, sort, filter and search. Turn it on in **Settings > Agents**; it is off by default. The `gui` commands never write to Azure DevOps.
+
+```bash
+xtstack gui state --json
+xtstack gui show work
+xtstack gui sort changed --desc
+xtstack gui filter state=Active
+xtstack gui open pr 123
+xtstack gui file src/app.ts --line 42
+xtstack gui back
+```
+
+A move looks the same as your own click, and it can occur while you type. Unsent text is kept. `--focus` brings the window to the front, `--launch` starts the app, `--no-wait` replies before the data is there, and `--demo` moves the demo app.
 
 Global flags: `--org`, `--project`, `--account`, `--team`, `--json`, `--dry-run`, `--yes`, `--quiet`, `--config-dir`, `--data-dir`.
 

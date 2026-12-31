@@ -23,8 +23,11 @@ impl Many {
         if bad(&self.remaining) || bad(&self.estimate) {
             return Some("Enter hours, for example 6 or 1.5.");
         }
-        let none = self.state.is_none() && self.assignee.is_none() && self.sprint.is_none() && self.area.is_none() && self.priority.is_none() && self.tag.is_none() && self.remaining.text.trim().is_empty() && self.estimate.text.trim().is_empty();
-        none.then_some("Choose at least one change.")
+        self.is_empty().then_some("Choose at least one change.")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state.is_none() && self.assignee.is_none() && self.sprint.is_none() && self.area.is_none() && self.priority.is_none() && self.tag.is_none() && self.remaining.text.trim().is_empty() && self.estimate.text.trim().is_empty()
     }
 }
 

@@ -217,6 +217,8 @@ pub struct Settings {
     pub scale: Option<u16>,
     pub sidebar_open: bool,
     pub dark: Option<bool>,
+    /// Lets `xtstack gui` move the running app. Off until the user turns it on in Settings.
+    pub agents: bool,
 }
 
 impl Default for Settings {
@@ -231,6 +233,7 @@ impl Default for Settings {
             scale: None,
             sidebar_open: true,
             dark: None,
+            agents: false,
         }
     }
 }
@@ -342,7 +345,7 @@ impl From<SavedFonts> for FontPrefs {
     }
 }
 
-/// How tightly the data tables (Work, Sprint backlog, Query results) pack their rows.
+/// How tightly the data tables (Work, Sprint backlog, Query results, Pull requests) pack their rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TableDensity {
@@ -366,13 +369,32 @@ pub struct TablePrefs {
     pub widths: BTreeMap<String, f32>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Pull request columns that stay off until the user shows them.
+pub const PR_COLUMNS_OFF: [&str; 3] = ["contributor", "target", "vote"];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TableSettings {
     pub density: TableDensity,
     pub work: TablePrefs,
     pub sprint: TablePrefs,
     pub query: TablePrefs,
+    pub prs: TablePrefs,
+}
+
+impl Default for TableSettings {
+    fn default() -> Self {
+        TableSettings {
+            density: TableDensity::default(),
+            work: TablePrefs::default(),
+            sprint: TablePrefs::default(),
+            query: TablePrefs::default(),
+            prs: TablePrefs {
+                hidden: PR_COLUMNS_OFF.map(str::to_owned).into(),
+                ..TablePrefs::default()
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

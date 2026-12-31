@@ -1,25 +1,28 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use rune::{El, ScrollSpec, Tx, col, icon, row};
-use rune_kit::{Combobox, ComboboxOption, Kit, Menu, MenuItem, TextInput};
+use rune::{El, Tx, col, icon, row};
+use rune_kit::{
+    Cell, Combobox, ComboboxOption, Kit, Menu, MenuItem, SortDir, Table, TextInput,
+};
 use xtstack_core::model::{PrStatus, PullRequest, Vote};
 
-use crate::app::{App, PR_SEARCH_KEY, TABS, Tab, short_time, vote_label};
+use crate::app::{App, PR_SEARCH_KEY, Screen, TABS, Tab, short_time, vote_label};
+use crate::grid::{self, Col};
 use crate::parts::{
-    PrPhase, avatar_at, chevron, dot, field, hint_for, icon_pill, page_tab, pr_badge, rule,
-    screen_title, words,
+    PrPhase, chevron, dot, field, hint_for, icon_pill, page_tab, person_avatar_fit, pr_badge,
+    rule, screen_title, words,
 };
 use crate::theme::{
-    PAGE_TAB_GAP, body_medium_style, body_small_style, body_style, data_style, over, space, tone,
+    PAGE_TAB_GAP, body_medium_style, body_small_style, body_style, data_style, space, tone,
 };
 use crate::work::{empty, no_account, trouble_line};
 
-const ROW_H: f32 = 80.0;
 const ALL_REPOS: &str = "\u{0}all-repositories";
 const ALL_CREATORS: &str = "\u{0}all-creators";
 const ALL_CONTRIBUTORS: &str = "\u{0}all-contributors";
 
-fn vote_mark_with(k: &Kit, vote: Option<Vote>, text_ink: Option<rune::Color>) -> El {
+pub fn vote_mark(k: &Kit, vote: Option<Vote>) -> El {
     let t = tone(k.dark);
     let (mark, ink) = match vote {
         Some(Vote::Approved | Vote::ApprovedWithSuggestions) => (t.active_dot, t.active),
@@ -33,11 +36,7 @@ fn vote_mark_with(k: &Kit, vote: Option<Vote>, text_ink: Option<rune::Color>) ->
         .items_center()
         .min_w(0.0)
         .child(dot(mark))
-        .child(words(name, body_style(), text_ink.unwrap_or(ink)).truncate())
-}
-
-pub fn vote_mark(k: &Kit, vote: Option<Vote>) -> El {
-    vote_mark_with(k, vote, None)
+        .child(words(name, body_style(), ink).truncate())
 }
 
 fn updated_label(s: &App, pr: &PullRequest) -> String {
@@ -55,17 +54,17 @@ fn updated_label(s: &App, pr: &PullRequest) -> String {
     ];
     let when = pr.last_updated();
     let Some(day) = xtstack_core::dates::local_day(when) else {
-        return format!("Updated {}", short_time(when));
+        return short_time(when);
     };
     let days = s.today.since(day);
     if days <= 0 {
-        return "Updated Today".into();
+        return "Today".into();
     }
     if days == 1 {
-        return "Updated Yesterday".into();
+        return "Yesterday".into();
     }
     if days < 7 {
-        return format!("Updated {}", DAYS[day.weekday() as usize]);
+        return DAYS[day.weekday() as usize].to_owned();
     }
     let (year, month, date) = day.civil();
     let month = MONTHS
@@ -73,9 +72,9 @@ fn updated_label(s: &App, pr: &PullRequest) -> String {
         .copied()
         .unwrap_or("");
     if year == s.today.civil().0 {
-        format!("Updated {date:02} {month}")
+        format!("{date:02} {month}")
     } else {
-        format!("Updated {date:02} {month} {year}")
+        format!("{date:02} {month} {year}")
     }
 }
 
@@ -156,51 +155,30 @@ fn flag_label(
     items.join(", ")
 }
 
-fn conflict_indicator(k: &Kit, compact: bool) -> El {
+fn conflict_indicator(k: &Kit) -> El {
     let t = tone(k.dark);
-    let help = "This pull request has merge conflicts and cannot merge until they are resolved";
-    if compact {
-        return row()
-            .key("conflicts")
-            .items_center()
-            .help(help)
-            .child(icon(&crate::icons::WARNING, 14.0).color(t.danger));
-    }
     row()
         .key("conflicts")
         .gap(space::XS)
         .items_center()
-        .help(help)
+        .help("This pull request has merge conflicts and cannot merge until they are resolved")
         .child(icon(&crate::icons::WARNING, 13.0).color(t.danger))
-        .child(words("Merge conflicts", data_style(), t.danger))
+        .child(words("Merge conflicts", body_small_style(), t.danger))
 }
 
-fn compact_vote(k: &Kit, vote: Option<Vote>) -> El {
-    let t = tone(k.dark);
-    let (mark, name) = match vote {
-        Some(Vote::Approved | Vote::ApprovedWithSuggestions) => {
-            (t.active_dot, vote_label(vote.unwrap()))
-        }
-        Some(Vote::Rejected) => (t.danger, vote_label(Vote::Rejected)),
-        Some(Vote::Waiting) => (t.ink, vote_label(Vote::Waiting)),
-        _ => (t.second, "Not a reviewer"),
-    };
-    row()
-        .key("vote")
-        .items_center()
-        .help(format!("Your vote: {name}"))
-        .child(dot(mark))
-}
-
-fn threads_indicator(k: &Kit, open: u32, tinted: bool, compact: bool) -> El {
+fn threads_indicator(k: &Kit, open: u32) -> El {
     let t = tone(k.dark);
     let (glyph, text, ink, help) = if open > 0 {
-        let many = format!("{open} unresolved");
         let help = format!(
             "{open} unresolved comment {}",
             if open == 1 { "thread" } else { "threads" }
         );
-        (&crate::icons::COMMENT, many, t.ink, help)
+        (
+            &crate::icons::COMMENT,
+            format!("{open} unresolved"),
+            t.ink,
+            help,
+        )
     } else {
         (
             &crate::icons::STATUS_RESOLVED,
@@ -209,285 +187,180 @@ fn threads_indicator(k: &Kit, open: u32, tinted: bool, compact: bool) -> El {
             "All comment threads are resolved".to_owned(),
         )
     };
-    let text_ink = if tinted { t.ink } else { ink };
-    let row = row()
+    row()
         .key("threads")
         .gap(space::XS)
         .items_center()
-        .help(help.clone())
-        .child(icon(glyph, 13.0).color(ink));
-    if compact {
-        // At 125% in the smallest window the right side has room for the comment mark (and the
-        // open count) but not its sentence; the row label still announces the same state.
-        if open > 0 {
-            row.child(words(open.to_string(), data_style(), text_ink))
-        } else {
-            row
-        }
-    } else {
-        row.child(words(text, data_style(), text_ink))
-    }
+        .help(help)
+        .child(icon(glyph, 13.0).color(ink))
+        .child(words(text, data_style(), ink))
 }
 
-fn row_el(s: &App, k: &Kit, index: usize, last: bool, compact: bool) -> El {
-    let t = tone(k.dark);
-    let pr = &s.prs[index];
-    let key = s.pr_key(index);
-    let selected = s.pr_table.selected().next() == Some(key.as_str());
-    let unsent = s.unsent_in(&key);
+/// What a screen reader hears for the title: the title, its people and every flag of the row.
+fn spoken(s: &App, pr: &PullRequest, unsent: usize) -> String {
     let active = pr.status == PrStatus::Active;
     let news = if active { s.pr_news(pr) } else { None };
     let checks = if active { s.check_state(pr) } else { None };
-    let labels = flag_label(pr, unsent, news, checks);
-    let when = updated_label(s, pr);
-    let contributor =
-        (pr.contributors_loaded && !pr.main_contributor.trim().is_empty()).then(|| {
-            (
-                pr.main_contributor.trim().to_owned(),
-                pr.main_contributor_commits,
-            )
-        });
-    let place = if pr.target_branch.is_empty() {
-        format!("{} / {} !{}", pr.org, pr.repo, pr.id)
-    } else {
-        format!(
-            "{} / {} !{} into {}",
-            pr.org, pr.repo, pr.id, pr.target_branch
-        )
-    };
-    let branch = match &contributor {
-        Some((name, _)) => format!(
-            "{} \u{00B7} main contributor: {name} \u{00B7} {place}",
-            pr.author
-        ),
-        None => format!("{} \u{00B7} {place}", pr.author),
-    };
-    let branch_help = match &contributor {
-        Some((name, count)) => {
-            let count = if *count > 0 {
-                format!(
-                    " ({} {})",
-                    count,
-                    if *count == 1 { "commit" } else { "commits" }
-                )
-            } else {
-                String::new()
-            };
-            format!(
-                "{} \u{2192} {} \u{00B7} Main contributor: {name}{count}",
-                pr.source_branch, pr.target_branch
-            )
-        }
-        None => format!("{} \u{2192} {}", pr.source_branch, pr.target_branch),
-    };
-    // The repo, PR number and target branch are the row's small label at the top;
-    // the title is the subject and the author / main contributor sit below it.
-    let place_label = words(place.clone(), data_style(), t.second)
-        .key("pr-place")
-        .truncate()
-        .help(branch_help.clone());
-    // The status badge leads the title line, the way Azure DevOps puts its status pill before
-    // the PR title. It is a fixed left column in every row, so the status is readable at a
-    // glance instead of being hidden in a row tint or tooltip.
-    let status_badge =
-        pr_badge(k, PrPhase::of(pr.status, pr.draft, pr.auto_complete)).key("pr-badge");
-    let subtitle = match &contributor {
-        Some((name, _)) => row()
-            .w_full()
-            .min_w(0.0)
-            .gap(space::SM)
-            .items_center()
-            .help(branch_help)
-            .child(
-                words(
-                    format!("{} \u{00B7}", pr.author),
-                    body_small_style(),
-                    t.second,
-                )
-                .max_w(150.0)
-                .truncate(),
-            )
-            .child(
-                row()
-                    .key("contributor-avatar")
-                    .size(18.0, 18.0)
-                    .child(avatar_at(s, k, name, 18.0)),
-            )
-            .child(
-                words(
-                    format!("main contributor: {name}"),
-                    body_small_style(),
-                    t.second,
-                )
-                .key("contributor")
-                .max_w(220.0)
-                .truncate(),
-            ),
-        None => words(pr.author.clone(), body_small_style(), t.second)
-            .truncate()
-            .help(branch_help),
-    };
-    let vote_shown = s.tab == Tab::Active
-        && active
-        && !s.holds_mine(pr)
-        && !matches!(pr.my_vote, None | Some(Vote::NoVote));
-    let vote_text = if vote_shown {
-        pr.my_vote.map(vote_label).unwrap_or_default()
-    } else {
-        ""
-    };
-    let threads_note = if !pr.threads_loaded {
-        String::new()
-    } else if pr.open_threads > 0 {
-        format!(
-            "{} unresolved {}",
-            pr.open_threads,
-            if pr.open_threads == 1 {
-                "comment thread"
-            } else {
-                "comment threads"
-            }
-        )
-    } else {
-        "comments resolved".into()
-    };
-    let spoken = format!(
-        "{} {} {} {} {} {}",
-        pr.title, branch, labels, vote_text, threads_note, when,
-    );
-    let open = key.clone();
-    let pick = key.clone();
-    let phase = PrPhase::of(pr.status, pr.draft, pr.auto_complete);
-    let status = match phase {
-        PrPhase::Completed | PrPhase::Abandoned => Some((phase.label(), t.second)),
-        PrPhase::Draft => Some((phase.label(), t.marker)),
-        PrPhase::AutoComplete => Some((phase.label(), t.active)),
-        PrPhase::Active => None,
-    };
-    let mut meta = row().min_w(0.0).gap(space::LG).items_center();
-    if vote_shown {
-        meta = meta.child(if compact {
-            compact_vote(k, pr.my_vote)
-        } else {
-            vote_mark_with(k, pr.my_vote, status.is_some().then_some(t.ink)).key("vote")
-        });
-    }
-    if active && pr.conflicts {
-        meta = meta.child(conflict_indicator(k, compact));
-    }
-    // Fixed right-hand cells keep the comment-state and Updated columns aligned row to row.
-    meta = meta.child(
-        row()
-            .w(if compact { 72.0 } else { 124.0 })
-            .justify_end()
-            .items_center()
-            .children(
-                pr.threads_loaded
-                    .then(|| threads_indicator(k, pr.open_threads, status.is_some(), compact)),
-            ),
-    );
-    let when = if compact {
-        when.strip_prefix("Updated ").unwrap_or(&when).to_owned()
-    } else {
-        when
-    };
-    meta = meta.child(
-        row()
-            .w(if compact { 104.0 } else { 156.0 })
-            .justify_end()
-            .items_center()
-            .child(
-                words(when, data_style(), t.second)
-                    .key("updated")
-                    .help(format!("Last updated {}", short_time(pr.last_updated()))),
-            ),
-    );
-    let mut out = row()
-        .key(key)
-        .w_full()
-        .h(ROW_H)
-        .px(space::XL)
-        .gap(space::LG)
-        .items_center()
-        .role("option")
-        .label(spoken)
-        .a11y_selected(selected)
-        .hover_fill(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }))
-        .on_press(move |s: &mut App, tx: &mut Tx| {
-            s.pr_table.select(&pick);
-            s.open_pr_key(&open);
-            s.focus_screen(tx);
-        })
-        .child(avatar_at(s, k, &pr.author, 36.0))
-        .child(
-            col()
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(space::SM)
-                .child(place_label)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(space::MD)
-                        .items_center()
-                        .child(status_badge)
-                        .child(
-                            words(pr.title.clone(), body_medium_style(), t.ink)
-                                .w(0.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .help(pr.title.clone()),
-                        ),
-                )
-                .child(subtitle),
-        )
-        .child(meta);
-    let ground = if selected { t.chosen } else { t.panel };
-    if let Some((name, tint)) = status {
-        out = out
-            .fill(over(tint.alpha(if t.dark { 0.08 } else { 0.07 }), ground))
-            .help(format!("{name} pull request"));
-    } else if selected {
-        out = out.fill(ground);
-    }
-    if selected {
-        // The current row carries the same 2px marker rule as the active rail cell and tab.
-        out = out.border_sides([0.0, 0.0, 0.0, 2.0], t.marker);
-    } else if !last {
-        out = out.border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
-    }
-    out
+    let flags = flag_label(pr, unsent, news, checks);
+    format!("{} by {}, {flags}", pr.title, pr.author)
 }
 
-fn list(s: &App, k: &Kit, compact: bool) -> El {
+fn known_contributor(pr: &PullRequest) -> Option<&str> {
+    let name = pr.main_contributor.trim();
+    (pr.contributors_loaded && !name.is_empty()).then_some(name)
+}
+
+fn cell(s: &App, k: &Kit, index: usize, column: &str) -> Cell {
     let t = tone(k.dark);
-    let mut rows = col()
-        .key("table")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .role("listbox")
-        .label("Pull requests")
-        .focusable(true)
-        .on_key_preview(|s: &mut App, ev, tx| s.pr_list_key(ev, tx));
-    let last = s.pr_visible.len();
-    for (at, &index) in s.pr_visible.iter().enumerate() {
-        rows = rows.child(row_el(s, k, index, at + 1 == last, compact));
+    let pr = &s.prs[index];
+    let active = pr.status == PrStatus::Active;
+    match column {
+        "org" => Cell::text(pr.org.clone()).muted(),
+        "id" => Cell::text(pr.id.to_string()).mono(),
+        "title" => {
+            let unsent = s.unsent_in(&s.pr_key(index));
+            let mut line = row().w_full().min_w(0.0).gap(space::SM).items_center();
+            if unsent > 0 {
+                line = line.child(dot(t.marker).key("unsent").label("Unsent changes"));
+            }
+            Cell::el(
+                line.child(
+                    words(pr.title.clone(), body_medium_style(), t.ink)
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help(format!(
+                            "{}\n{} \u{2192} {}",
+                            pr.title, pr.source_branch, pr.target_branch
+                        )),
+                ),
+            )
+            .label(spoken(s, pr, unsent))
+        }
+        "repo" => Cell::text(pr.repo.clone()).muted(),
+        "author" => Cell::el(person_avatar_fit(
+            s,
+            k,
+            &pr.author,
+            body_style(),
+            t.second,
+            22.0,
+        )),
+        "contributor" => match known_contributor(pr) {
+            Some(name) => {
+                let commits = match pr.main_contributor_commits {
+                    0 => String::new(),
+                    1 => " (1 commit)".to_owned(),
+                    count => format!(" ({count} commits)"),
+                };
+                Cell::el(
+                    person_avatar_fit(s, k, name, body_style(), t.second, 22.0)
+                        .key("contributor")
+                        .help(format!("Main contributor: {name}{commits}")),
+                )
+            }
+            None => Cell::text(""),
+        },
+        "target" => Cell::text(pr.target_branch.clone()).mono().muted(),
+        "status" => {
+            let phase = PrPhase::of(pr.status, pr.draft, pr.auto_complete);
+            Cell::el(
+                col()
+                    .min_w(0.0)
+                    .items_start()
+                    .child(pr_badge(k, phase).key("pr-badge"))
+                    .children((active && pr.conflicts).then(|| conflict_indicator(k))),
+            )
+        }
+        "vote" => {
+            let shown = active
+                && !s.holds_mine(pr)
+                && !matches!(pr.my_vote, None | Some(Vote::NoVote));
+            if shown {
+                Cell::el(vote_mark(k, pr.my_vote).key("vote"))
+            } else {
+                Cell::text("")
+            }
+        }
+        "threads" if pr.threads_loaded => Cell::el(threads_indicator(k, pr.open_threads)),
+        "threads" => Cell::text(""),
+        _ => Cell::el(
+            words(updated_label(s, pr), data_style(), t.second)
+                .key("updated")
+                .help(format!("Last updated {}", short_time(pr.last_updated()))),
+        ),
     }
-    col()
-        .key("pr-board")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .fill(t.panel)
-        .border(1.0, t.hairline)
-        .child(rows)
+}
+
+/// The columns that are on and fit. Narrow windows drop the least useful ones first.
+fn columns(s: &App, room: f32) -> Vec<Col> {
+    let made = |id: &str| {
+        let (title, width, drop) = match id {
+            "org" => ("ORG", 104.0, 6),
+            "id" => ("ID", 64.0, 0),
+            "title" => ("TITLE", 0.0, 0),
+            "repo" => ("REPOSITORY", 136.0, 3),
+            "author" => ("AUTHOR", 148.0, 4),
+            "contributor" => ("MAIN CONTRIBUTOR", 164.0, 5),
+            "target" => ("TARGET", 112.0, 8),
+            "status" => ("STATUS", 136.0, 0),
+            "vote" => ("MY VOTE", 132.0, 7),
+            "threads" => ("THREADS", 124.0, 2),
+            _ => ("UPDATED", 104.0, 1),
+        };
+        Col::new(id, title, width, drop)
+    };
+    let cols = grid::PR_COLUMNS
+        .iter()
+        .map(|(id, _, _)| *id)
+        .filter(|id| *id != "org" || s.project.is_none())
+        .filter(|id| s.table_column_visible(Screen::Inbox, id))
+        .map(made)
+        .collect();
+    grid::fit(cols, room).0
+}
+
+fn list(s: &App, k: &Kit, room: f32) -> El {
+    let (kc, marker) = (k.clone(), tone(k.dark).marker);
+    let open = |s: &mut App, key: &str, tx: &mut Tx| {
+        s.open_pr_key(key);
+        s.focus_screen(tx);
+    };
+    let mut table = Table::new(
+        |s: &App| &s.pr_table,
+        |s: &mut App| &mut s.pr_table,
+        |s: &App| s.pr_visible.len(),
+        |s: &App, i| Cow::Owned(s.pr_key(s.pr_visible[i])),
+    )
+    .name(grid::table_name(Screen::Inbox))
+    .cell(move |s: &App, i, column| cell(s, &kc, s.pr_visible[i], column))
+    .row(move |s: &App, i, el| {
+        let key = s.pr_key(s.pr_visible[i]);
+        // The current row carries the same 2px marker rule as the active rail cell and tab.
+        let el = if s.pr_table.is_selected(&key) {
+            el.border_sides([0.0, 0.0, 0.0, 2.0], marker)
+        } else {
+            el
+        };
+        el.on_press(move |s: &mut App, tx: &mut Tx| {
+            s.pr_table.select(&key);
+            open(s, &key, tx);
+        })
+    })
+    .on_open(move |s: &mut App, key, tx| open(s, key, tx))
+    .on_sort(|s: &mut App, column, dir, _| {
+        s.sort_list(Screen::Inbox, column, dir == SortDir::Descending)
+    })
+    .on_column_resize_end(|s: &mut App, widths, _| s.table_resized(Screen::Inbox, widths))
+    .on_column_fit(|s: &mut App, column, _| s.table_width_reset(Screen::Inbox, column))
+    .on_reorder(|s: &mut App, _, _, _| s.table_reordered(Screen::Inbox))
+    .style(grid::list_style(s, k))
+    .scroll_bar(true);
+    for col in columns(s, room) {
+        table = table.column(col.column().sortable());
+    }
+    table.build(s, k).px(space::MD).grow(1.0).min_h(0.0)
 }
 
 fn multi_caption(
@@ -923,7 +796,9 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
                         .key("inbox-meta")
                         .truncate(),
                 ),
-        );
+        )
+        .child(row().grow(1.0))
+        .child(grid::columns_control(s, k, Screen::Inbox, layer));
     let hint = match s.tab {
         Tab::Mine => "Pull requests one of your accounts opened.",
         Tab::Active => "All active pull requests in this scope.",
@@ -1048,10 +923,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .px(space::XL)
-            .pt(space::DENSE)
-            .pb(space::LG)
-            .child(list(s, k, window <= 1020.0))
+            .child(list(s, k, span - 16.0))
     };
     let foot = row()
         .key("inbox-foot")

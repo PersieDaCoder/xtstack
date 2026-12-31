@@ -5,7 +5,7 @@ use rune_kit::{Combobox, ComboboxOption, Dialog, Kit, glyphs};
 
 use crate::app::{App, FontSlot, InstallState, SCALES, TableTab, UpdateState};
 use crate::grid;
-use crate::parts::{Look, chevron, label, pill, rule, section_title, words};
+use crate::parts::{Look, chevron, label, never_enter, pill, rule, section_title, words};
 use crate::theme::{
     body_medium_style, body_small_style, body_style, data_style, font_options, font_present,
     font_sample_style, item_title_style, space, tone, tone_for,
@@ -173,7 +173,7 @@ fn table_section(s: &App, k: &Kit) -> El {
         densities = densities.child(
             pill(k, density_name(option), look)
                 .help(format!(
-                    "{} rows: {row_h} px high with a {header_h} px header, for Work, Sprint backlog and Query results",
+                    "{} rows: {row_h} px high with a {header_h} px header, for Work, Sprint backlog, Query results and Pull requests",
                     density_name(option)
                 ))
                 .on_press(move |s: &mut App, _: &mut Tx| s.set_table_density(option))
@@ -297,6 +297,7 @@ fn table_section(s: &App, k: &Kit) -> El {
     } else {
         match home {
         crate::app::Screen::Work => "ID and Title always show. Org only shows while viewing all projects. Missing plan replaces Changed while the missing-plan filter is on. On narrow windows optional columns fold away. Drag a header to reorder, drag its edge to resize, or double-click an edge to reset its width.".to_owned(),
+        crate::app::Screen::Inbox => "ID and Title always show. Org only shows while viewing all projects. Drag a header to reorder, or drag its edge to resize; double-click an edge to reset its width. On narrow windows optional columns fold away.".to_owned(),
         crate::app::Screen::Sprint => "ID and Title always show. Drag a header to reorder, or drag its edge to resize; double-click an edge to reset its width. On narrow windows optional columns fold away.".to_owned(),
         _ if query.is_empty() => "ID and Title always show. These columns belong to the unsaved query: changing them edits its definition and updates the table; run it again to refresh live data. Drag a header to reorder, drag its edge to resize, or double-click an edge to reset its width.".to_owned(),
         _ => format!("ID and Title always show. These columns belong to the query \"{query}\": changing them edits its definition and updates the table; run it again to refresh live data. Drag a header to reorder, drag its edge to resize, or double-click an edge to reset its width."),
@@ -970,6 +971,80 @@ fn notification_section(s: &App, k: &Kit) -> El {
     section(k, "settings-notifications", "Notifications", "", lines)
 }
 
+fn agent_section(s: &App, k: &Kit) -> El {
+    let t = tone(k.dark);
+    let on = s.dash.settings.agents;
+    let hint = if on {
+        "On. Agents use the xtstack gui commands. Click to turn it off at once."
+    } else {
+        "Off. The xtstack gui commands do nothing in this window."
+    };
+    section(
+        k,
+        "settings-agents",
+        "Agents",
+        "Claude Code, Codex and other command line agents.",
+        col()
+            .w_full()
+            .gap(space::XS)
+            .child(check_line(
+                k,
+                "agents-switch".into(),
+                "Let agents move this window",
+                on,
+                |s: &mut App, _| s.flip_agents(),
+            ))
+            .child(words(hint, body_small_style(), t.second).key("agents-hint").wrap()),
+    )
+}
+
+/// The warning before agents may move the window.
+fn agents_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
+    if !s.settings.as_ref().is_some_and(|form| form.ask_agents) {
+        return;
+    }
+    let t = tone(k.dark);
+    let mut body = col()
+        .key("agents-body")
+        .w_full()
+        .px(space::XXL)
+        .pb(space::XXL)
+        .gap(space::LG);
+    for line in [
+        "Every program that runs as you on this computer can then move this window and read the IDs, titles and states that it shows.",
+        "A move looks the same as your own click. There is no notice, it can occur while you type, and an item or pull request that an agent opens counts as seen.",
+        "Agents cannot send changes to Azure DevOps from this window. Your unsent text is kept.",
+    ] {
+        body = body.child(words(line, body_style(), t.ink).wrap());
+    }
+    let foot = row()
+        .w_full()
+        .gap(space::MD)
+        .child(row().grow(1.0))
+        .child(
+            pill(k, "Keep it off", Look::Quiet)
+                .on_press(|s: &mut App, tx: &mut Tx| s.answer_agents(false, tx))
+                .build(k)
+                .key("agents-cancel")
+                .autofocus(),
+        )
+        .child(never_enter(
+            pill(k, "Let agents move it", Look::Danger)
+                .on_press(|s: &mut App, tx: &mut Tx| s.answer_agents(true, tx))
+                .build(k)
+                .key("agents-confirm"),
+        ));
+    Dialog::new("agents", "LET AGENTS MOVE THIS WINDOW")
+        .open(true)
+        .width(560.0)
+        .fit()
+        .body_scrollable(true)
+        .child(body)
+        .footer(foot)
+        .on_close_tx(|s: &mut App, tx: &mut Tx| s.answer_agents(false, tx))
+        .build(k, layer);
+}
+
 pub fn dialog(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) {
     if s.settings.is_none() {
         return;
@@ -990,6 +1065,7 @@ pub fn dialog(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) {
             table_section(s, k),
         ),
         notification_section(s, k),
+        agent_section(s, k),
         section(k, "settings-updates", "Updates", "", update_block(s, k)),
     ];
     let mut body = col()
@@ -1015,4 +1091,5 @@ pub fn dialog(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) {
         .on_close_tx(|s: &mut App, tx: &mut Tx| s.close_settings(tx))
         .build(k, layer);
     layer.append(&mut lists);
+    agents_dialog(s, k, layer);
 }

@@ -32,6 +32,7 @@ pub struct Board {
     pub cards: Vec<usize>,
     pub over: Option<String>,
     pub table: TableState,
+    pub sort: Option<(String, bool)>,
     members: Vec<(String, Option<String>)>,
     closed: BTreeSet<String>,
     wait: Option<u32>,
@@ -56,6 +57,7 @@ impl Default for Board {
             cards: Vec::new(),
             over: None,
             table: TableState::new(),
+            sort: None,
             members: Vec::new(),
             closed: BTreeSet::new(),
             wait: None,
@@ -143,7 +145,7 @@ impl App {
     fn clear_members(&mut self) {
         self.leave_selection();
         self.board.members.clear();
-        self.board.table = TableState::new();
+        self.fresh_table(super::Screen::Sprint);
         self.rebuild_board();
     }
 
@@ -240,8 +242,17 @@ impl App {
                 .then_with(|| items[*a].id.cmp(&items[*b].id))
                 .then_with(|| items[*a].org.cmp(&items[*b].org))
         };
-        tops.sort_by(newest);
-        below.values_mut().for_each(|children| children.sort_by(newest));
+        // A column sort orders the stories, and the tasks inside each story.
+        let sort = self.board.sort.clone();
+        let order = |a: &usize, b: &usize| match &sort {
+            Some((column, down)) => {
+                let order = xtstack_core::wiql::compare(&items[*a], &items[*b], column);
+                (if *down { order.reverse() } else { order }).then_with(|| newest(a, b))
+            }
+            None => newest(a, b),
+        };
+        tops.sort_by(order);
+        below.values_mut().for_each(|children| children.sort_by(order));
         let path = self.board.current().map(|s| s.path.clone());
         let wanted = |index: usize| {
             let item = &self.items[index];
@@ -295,6 +306,11 @@ impl App {
             cards.push(index);
         }
         true
+    }
+
+    pub fn sort_board(&mut self, column: &str, down: bool) {
+        self.board.sort = Some((column.to_owned(), down));
+        self.rebuild_board();
     }
 
     pub fn toggle_row(&mut self, key: &str, open: bool) {

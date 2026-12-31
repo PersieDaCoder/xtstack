@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
 use rune::{Align, El, Tx, col, icon, row};
-use rune_kit::{Cell, Kit, Menu, MenuItem, SortDir, Table, TableColumn, TableRowNesting};
-use xtstack_core::store::TableDensity;
+use rune_kit::{Cell, Kit, Menu, MenuItem, SortDir, Table, TableColumn, TableRowNesting, TableStyle};
+use xtstack_core::store::{PR_COLUMNS_OFF, TableDensity};
 use xtstack_core::wiql;
 
 use crate::app::{App, Screen, TableColumnChoice, missing_plan, plan_gaps, short_time};
@@ -79,6 +79,52 @@ pub const SPRINT_COLUMNS: [(&str, &str, &str); 8] = [
     ),
 ];
 
+pub const PR_IDENTITY: [&str; 2] = ["id", "title"];
+
+pub const PR_COLUMNS: [(&str, &str, &str); 11] = [
+    (
+        "org",
+        "Org",
+        "Shown while viewing all projects. It stays hidden when one project is selected.",
+    ),
+    ("id", "ID", "Always shown: row identity."),
+    ("title", "Title", "Always shown: row identity."),
+    ("repo", "Repository", "Repository of the pull request."),
+    ("author", "Author", "Person who opened the pull request."),
+    (
+        "contributor",
+        "Main contributor",
+        "Person with the most commits in the pull request.",
+    ),
+    ("target", "Target branch", "Branch the pull request merges into."),
+    (
+        "status",
+        "Status",
+        "Active, Draft, Auto-complete, Completed or Abandoned, and merge conflicts.",
+    ),
+    ("vote", "My vote", "Your vote on an active pull request."),
+    ("threads", "Threads", "Unresolved comment threads."),
+    ("updated", "Updated", "Last update."),
+];
+
+/// Columns a table hides until the user shows them.
+pub fn hidden_by_default(home: Screen) -> std::collections::BTreeSet<String> {
+    match home {
+        Screen::Inbox => PR_COLUMNS_OFF.map(str::to_owned).into(),
+        _ => Default::default(),
+    }
+}
+
+/// The name of a table, for its label and its Columns menu.
+pub fn table_name(home: Screen) -> &'static str {
+    match home {
+        Screen::Sprint => "Sprint backlog",
+        Screen::Query => "Query results",
+        Screen::Inbox => "Pull requests",
+        _ => "Work items",
+    }
+}
+
 pub fn default_query_columns() -> Vec<String> {
     DEFAULT_QUERY_COLUMNS
         .iter()
@@ -91,6 +137,7 @@ pub fn is_identity(home: Screen, id: &str) -> bool {
         Screen::Work => WORK_IDENTITY.contains(&id),
         Screen::Sprint => SPRINT_IDENTITY.contains(&id),
         Screen::Query => QUERY_IDENTITY.contains(&id),
+        Screen::Inbox => PR_IDENTITY.contains(&id),
         _ => false,
     }
 }
@@ -109,6 +156,10 @@ pub fn column_specs(home: Screen) -> Vec<(String, &'static str, &'static str)> {
         Screen::Query => wiql::FIELDS
             .iter()
             .map(|f| (f.reference.to_owned(), f.label, ""))
+            .collect(),
+        Screen::Inbox => PR_COLUMNS
+            .iter()
+            .map(|(id, label, note)| ((*id).to_owned(), *label, *note))
             .collect(),
         _ => Vec::new(),
     }
@@ -373,6 +424,7 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
     let key = match home {
         Screen::Sprint => "sprint-columns",
         Screen::Query => "query-columns",
+        Screen::Inbox => "pr-columns",
         _ => "work-columns",
     };
     let open = s.open_menu == Some(key);
@@ -403,11 +455,7 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
         .child(icon(&icons::COLUMNS, 14.0).color(ink))
         .child(words(format!("Columns {shown}"), body_medium_style(), ink))
         .child(chevron(if open { t.ink } else { t.second }));
-    let name = match home {
-        Screen::Sprint => "Sprint backlog",
-        Screen::Query => "Query results",
-        _ => "Work items",
-    };
+    let name = table_name(home);
     let mut menu = Menu::new(format!("{key}-menu"))
         .label(format!("{name} columns"))
         .trigger(trigger)
@@ -424,7 +472,7 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
             // Work's optional columns follow the current context: Org only exists with all
             // projects, and Missing plan replaces Changed while the missing-plan filter is on.
             match (home, choice.id.as_str()) {
-                (Screen::Work, "org") => s.project.is_none(),
+                (Screen::Work | Screen::Inbox, "org") => s.project.is_none(),
                 (Screen::Work, "changed") => !s.missing_plan,
                 (Screen::Work, "missing") => s.missing_plan,
                 _ => true,
@@ -480,16 +528,8 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
     menu.build(k, layer)
 }
 
-pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool) -> El {
-    let kc = k.clone();
-    let kr = k.clone();
-    let plan = home == Screen::Sprint;
-    let sortable = home != Screen::Sprint;
-    let title = if cols.iter().any(|c| c.id == "title") {
-        "title"
-    } else {
-        "System.Title"
-    };
+/// The look every data table shares: density, header height and the selected row.
+pub fn list_style(s: &App, k: &Kit) -> TableStyle {
     let t = tone(k.dark);
     let mut style = table_style(k);
     let (row_height, header_height) = density_metrics(s.dash.settings.tables.density);
@@ -498,17 +538,25 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
     // The selected row is a Night Band lift on the canvas; on daylight that is Ice (`t.lift`),
     // on night the chosen Navy Ink. A 2px marker rule at the left edge carries the cursor.
     style.selected = if k.dark { t.chosen } else { t.lift };
+    style
+}
+
+pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool) -> El {
+    let kc = k.clone();
+    let kr = k.clone();
+    let plan = home == Screen::Sprint;
+    let title = if cols.iter().any(|c| c.id == "title") {
+        "title"
+    } else {
+        "System.Title"
+    };
     let mut table = Table::new(
         move |s: &App| s.grid(home),
         move |s: &mut App| s.grid_mut(home),
         move |s: &App| s.rows_in(home),
         move |s: &App, i| Cow::Owned(s.item_key(s.row_in(home, i))),
     )
-    .name(match home {
-        Screen::Sprint => "Sprint backlog",
-        Screen::Query => "Query results",
-        _ => "Work items",
-    })
+    .name(table_name(home))
     .cell(move |s: &App, i, column| {
         cell(
             s,
@@ -541,7 +589,7 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
     })
     .on_column_resize_end(move |s: &mut App, widths, _| s.table_resized(home, widths))
     .on_column_fit(move |s: &mut App, column, _| s.table_width_reset(home, column))
-    .style(style)
+    .style(list_style(s, k))
     .scroll_bar(true);
     // Header drag is only attached when it can change the table's own state. Query columns are
     // edited through WIQL text in text mode, so dragging must not move headers or rewrite it.
@@ -553,7 +601,7 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
         if number(&col.id) {
             made = made.align(Align::End);
         }
-        table = table.column(if sortable { made.sortable() } else { made });
+        table = table.column(made.sortable());
     }
     let nested = home == Screen::Sprint
         || home == Screen::Query
@@ -576,16 +624,9 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
                 }
             });
     }
-    if sortable {
-        table = table.on_sort(move |s: &mut App, column, dir, _| {
-            let down = dir == SortDir::Descending;
-            if home == Screen::Query {
-                s.sort_results(column, down)
-            } else {
-                s.sort_by(column, down)
-            }
-        });
-    }
+    table = table.on_sort(move |s: &mut App, column, dir, _| {
+        s.sort_list(home, column, dir == SortDir::Descending)
+    });
     table.build(s, k).px(space::MD).grow(1.0).min_h(0.0)
 }
 

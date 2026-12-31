@@ -1,6 +1,6 @@
 ---
 name: xtstack
-description: Use the xtstack CLI for Azure DevOps work items, queries, sprints, pull requests, projects, teams, pipelines and raw REST calls. Use when asked to inspect, create, update, comment on or delete ADO work items, review or create pull requests, check sprint status, run WIQL queries, or automate Azure DevOps from a shell.
+description: Use the xtstack CLI for Azure DevOps work items, queries, sprints, pull requests, projects, teams, pipelines and raw REST calls. Use when asked to inspect, create, update, comment on or delete ADO work items, review or create pull requests, check sprint status, run WIQL queries, show or open something in the running XTStack app, or automate Azure DevOps from a shell.
 ---
 
 # xtstack
@@ -141,6 +141,36 @@ xtstack api PATCH "/_apis/wit/workitems/123?api-version=7.1" --body-file patch.j
 ```
 
 `xtstack api` reaches every Azure DevOps REST endpoint. A path is relative to `https://dev.azure.com/{org}/`, or a full HTTPS Azure DevOps URL. Use `--api-version` to override the default `7.1`, `--content-type` for non-JSON bodies, and `--raw` to print the unparsed response. Writes require preview/`--yes` and are written to the audit log.
+
+## Move the app window
+
+Use `xtstack gui` when the user asks to see something in the XTStack app: "show me", "open it in xtstack", "sort by". To read data for yourself, use the commands above; they do not move the user's window.
+
+```bash
+xtstack gui state --json                 # screen, project, filters, sort, selected row, first 50 rows
+xtstack gui show work                    # home | work | sprint | query | prs
+xtstack gui project "<org>/<project>"    # or a project name, or all
+xtstack gui tab active                   # pull requests: mine | active | completed
+xtstack gui select 25107                 # a row of the current list
+xtstack gui open item 25107              # an ID or a URL
+xtstack gui open pr 123
+xtstack gui sort changed --desc          # work, sprint, query, prs
+xtstack gui filter state=Active state=New assignee="Mai Tran"
+xtstack gui filter --clear
+xtstack gui search "login"               # "" clears it
+xtstack gui page files                   # the open pull request: overview | files | activity
+xtstack gui file src/app.ts --line 42
+xtstack gui thread 55
+xtstack gui back
+```
+
+- These commands only move the window. They never write to Azure DevOps.
+- Off by default. If the reply says that agents cannot move the window, ask the user to turn it on in Settings, Agents. Never edit the settings file to turn it on.
+- Each reply is the new state. After 10 s it comes with `"loading": true`; run `gui state` again. `--no-wait` replies at once.
+- The window stays in the background. Add `--focus` only when the user must look now. `--launch` starts the app. `--demo` moves the demo app.
+- Filters on Work: `account`, `org`, `type`, `state`, `iteration`, `assignee`, `tag`. On pull requests: `repo`, `creator`, `contributor`, `status`. Repeat a filter for OR; `state=` clears one. A wrong name or value changes nothing, and the error lists the choices.
+- `sprint` and `query` need one project. On `query`, `search` looks in the list of saved queries.
+- A refusal about text that is not sent means that the user has work in a dialog. Tell the user; do not try again.
 
 ## Local information
 
