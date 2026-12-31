@@ -406,7 +406,7 @@ fn accounts_headings_align_and_confirm_keeps_the_columns_steady() {
     let all = page.all();
     let heading = |name: &str| {
         all.iter()
-            .find(|e| e.text.as_deref() == Some(name) && e.rect[1] < 260.0)
+            .find(|e| e.text.as_deref() == Some(name) && e.path.contains("/places/"))
             .map(|e| e.rect[0])
             .unwrap_or_else(|| panic!("no {name} heading"))
     };

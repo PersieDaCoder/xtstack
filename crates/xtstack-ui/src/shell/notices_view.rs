@@ -3,7 +3,7 @@ use rune_kit::{Dialog, Keybind, Kit};
 
 use crate::app::{App, Screen};
 use crate::widgets::controls::{Look, never_enter, note, pill, section_title, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_style};
 
 type Line = (&'static [&'static str], &'static str);
@@ -15,6 +15,9 @@ const EVERYWHERE: &[Line] = &[
     (&["\u{2318}", "3"], "Pull requests"),
     (&["\u{2318}", "4"], "Sprint"),
     (&["\u{2318}", "5"], "Query"),
+    (&["\u{2318}", "6"], "Board"),
+    (&["\u{2318}", "7"], "Repos"),
+    (&["\u{2318}", "8"], "Runs"),
     (&["\u{2318}", "P"], "Switch project"),
     (&["\u{2318}", "0"], "All projects"),
     (&["\u{2318}", "R"], "Sync now (also F5)"),
@@ -40,7 +43,7 @@ fn here(screen: Screen) -> (&'static str, &'static [Line]) {
                 (&["/"], "Search. Enter opens the only match, Down goes to the list"),
                 (&["\u{2191}", "\u{2193}"], "Previous and next row"),
                 (&["\u{23CE}"], "Open the item"),
-                (&["X"], "Mark the row, to change several items at once"),
+                (&["X"], "Select the row, to change or start several at once"),
                 (&["\u{2318}", "\u{23CE}"], "Review changes, then update"),
             ],
         ),
@@ -80,7 +83,12 @@ fn here(screen: Screen) -> (&'static str, &'static [Line]) {
             "Accounts",
             &[(&["\u{2318}", "\u{23CE}"], "Next step. On the last step: save"), (&["Esc"], "One step back, then the screen you came from")],
         ),
-        Screen::PrList => ("Pull requests", &[(&["/"], "Search, or paste several URLs"), (&["\u{23CE}"], "Open the review")]),
+        Screen::Board => ("Board", &[(&["+", "\u{2212}"], "Zoom in and out"), (&["0"], "Show the whole board")]),
+        Screen::Repos => ("Repos", &[(&["Tab"], "Next repository"), (&["\u{23CE}"], "Show its pull requests")]),
+        Screen::Runs => ("Runs", &[(&["Tab"], "Next button")]),
+        Screen::PrList => {
+            ("Pull requests", &[(&["/"], "Search, or paste several URLs"), (&["X"], "Select the row"), (&["\u{23CE}"], "Open the review")])
+        }
         Screen::PrReview => (
             "Review",
             &[
@@ -147,7 +155,7 @@ pub fn keys_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .child(row().grow(1.0))
         .child(pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.show_keys = false).build(k).key("keys-close").autofocus());
-    Dialog::new("keys", "KEYS")
+    Dialog::new("keys", "Keys")
         .open(true)
         .width(760.0)
         .fit()
@@ -179,7 +187,7 @@ pub fn leave_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("leave-confirm"),
         ));
-    Dialog::new("leave", "UNSENT CHANGES")
+    Dialog::new("leave", "Unsent changes")
         .open(true)
         .width(520.0)
         .fit()
@@ -203,7 +211,7 @@ pub fn notice(s: &App, k: &Kit) -> Option<El> {
             .py(space::SM)
             .gap(space::LG)
             .items_center()
-            .radius(0.0)
+            .radius(corner::CARD)
             .fill(t.panel)
             .border(1.0, t.hairline)
             .role("status")
@@ -219,7 +227,7 @@ pub fn notice(s: &App, k: &Kit) -> Option<El> {
                     .size(24.0, 24.0)
                     .items_center()
                     .justify_center()
-                    .radius(0.0)
+                    .radius(corner::ROW)
                     .hover_fill(t.ink.alpha(0.08))
                     .role("button")
                     .label("Close the message")

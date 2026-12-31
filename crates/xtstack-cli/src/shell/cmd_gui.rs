@@ -40,6 +40,9 @@ pub enum ScreenArg {
     Sprint,
     Query,
     Prs,
+    Board,
+    Repos,
+    Runs,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -134,6 +137,9 @@ fn act(command: GuiCmd) -> Result<Act, String> {
             ScreenArg::Sprint => Place::Sprint,
             ScreenArg::Query => Place::Query,
             ScreenArg::Prs => Place::Prs,
+            ScreenArg::Board => Place::Board,
+            ScreenArg::Repos => Place::Repos,
+            ScreenArg::Runs => Place::Runs,
         }),
         GuiCmd::Tab { tab } => Act::Tab(match tab {
             TabArg::Mine => PrTab::Mine,

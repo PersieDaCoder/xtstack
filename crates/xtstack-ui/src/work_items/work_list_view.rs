@@ -37,37 +37,34 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
         );
     }
     let room = width - 16.0;
-    let tight = room < 460.0;
+    let tight = room < 500.0;
     let (org_w, id_w, type_w, title_min, assignee_w, state_w) =
-        if tight { (84.0, 44.0, 110.0, 120.0, 150.0, 72.0) } else { (104.0, 56.0, 124.0, 140.0, 172.0, 88.0) };
+        if tight { (84.0, 44.0, 110.0, 120.0, 140.0, 72.0) } else { (104.0, 56.0, 124.0, 140.0, 148.0, 88.0) };
     let hidden = &s.dash.settings.tables.work.hidden;
     let mut cols = Vec::new();
     if s.project.is_none() && !hidden.contains("org") {
-        cols.insert(0, Col::new("org", "ORG", org_w, 1));
+        cols.insert(0, Col::new("org", "Org", org_w, 1));
     }
     cols.push(Col::new("id", "ID", id_w, 0));
     if !hidden.contains("type") {
-        cols.push(Col::new("type", "TYPE", type_w, 4));
+        cols.push(Col::new("type", "Type", type_w, 4));
     }
-    cols.push(Col::new("title", "TITLE", 0.0, 0));
+    cols.push(Col::new("title", "Title", 0.0, 0));
     if !hidden.contains("assignee") {
-        cols.push(Col::new("assignee", "ASSIGNEE", assignee_w, 3));
+        cols.push(Col::new("assignee", "Assignee", assignee_w, 3));
     }
     if !hidden.contains("state") {
-        cols.push(Col::new("state", "STATE", state_w, 2));
+        cols.push(Col::new("state", "State", state_w, 2));
     }
     let mut wide_missing = false;
     if s.missing_plan {
         if !hidden.contains("missing") {
-            // Match the established Work layout rule: the wide Missing plan column shares the
-            // row with Org, ID, Type, Title and Assignee; State and narrow optional columns can
-            // shrink out first. This preserves the design's 1100 px / 125% contract.
+            // The wide Missing plan column shares the row with Org, ID, Title and Assignee. Type,
+            // State and the narrow optional columns drop first: here the names of the empty
+            // fields matter more.
             let mut core = id_w + title_min;
             if s.project.is_none() && !hidden.contains("org") {
                 core += org_w;
-            }
-            if !hidden.contains("type") {
-                core += type_w;
             }
             if !hidden.contains("assignee") {
                 core += assignee_w;
@@ -75,7 +72,7 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
             wide_missing = core + 236.0 <= room;
             cols.push(Col::new(
                 "missing",
-                "MISSING",
+                "Missing",
                 if wide_missing {
                     236.0
                 } else if tight {
@@ -87,12 +84,12 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
             ));
         }
     } else if !hidden.contains("changed") {
-        cols.push(Col::new("changed", "CHANGED", if tight { 96.0 } else { 112.0 }, if tight { 3 } else { 1 }));
+        cols.push(Col::new("changed", "Changed", if tight { 96.0 } else { 106.0 }, if tight { 3 } else { 1 }));
     }
     data_table::table(s, k, Screen::Work, data_table::fit_with(cols, room, title_min).0, wide_missing)
 }
 
-/// The page's own title row: Saira "My work" with a mono count/scope line. It spans the list
+/// The page's own title row: "My work" with a mono count/scope line. It spans the list
 /// and the preview so the screen reads as one bench. (Syncing stays on the top bar's one icon.)
 fn page_head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
@@ -117,7 +114,7 @@ fn page_head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
-    let span = window - s.rail_w();
+    let span = window - s.rail_w(window);
     let width = span - 1.0 - split_panes::shown(s, Pane::Preview, window, span);
     let left =
         col().key("work-list").h_full().child(filters(s, k, width, layer)).child(rule(k)).child(list(s, k, width)).child(sync(s, k, width));

@@ -6,10 +6,10 @@ use xtstack_core::home::home_view_model::{HomeRow, Target};
 use xtstack_core::model::{CheckState, PrKey, PrStatus, Vote};
 
 use crate::app::App;
-use crate::home::home_summary_view::{CARD, card, pad};
+use crate::home::home_summary_view::pad;
 use crate::home::home_view::{LINE_H, age};
 use crate::pull_requests::pr_page_state::PrPage;
-use crate::widgets::controls::{avatar_at, dot, label, person_avatar, person_avatar_fit, section_title, words};
+use crate::widgets::controls::{avatar_at, card, dot, label, person_avatar, person_avatar_fit, section_title, words};
 use crate::widgets::theme::{space, tone};
 use crate::widgets::theme_palettes::Tone;
 use crate::widgets::type_styles::{body_semibold_style, body_small_style, body_style, data_style, figure_small_style};
@@ -38,7 +38,7 @@ fn press(shell: El, t: &Tone, label: String, open: impl Fn(&mut App, &mut Tx) + 
     shell
         .w_full()
         .px(space::XL)
-        .radius(CARD)
+        .focus_ring(2.0, -2.0, t.marker)
         .role("button")
         .label(label)
         .focusable(true)
@@ -100,7 +100,7 @@ pub fn due(s: &App, k: &Kit, tight: bool) -> El {
                 .child(words(name, body_small_style(), t.second).truncate()),
         );
     }
-    let mut out = card(k)
+    let mut out = col()
         .key("home-due")
         .w(0.0)
         .grow(1.0)

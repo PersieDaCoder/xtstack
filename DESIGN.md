@@ -1,5 +1,7 @@
 # Design System: XTStack
 
+> **Partly out of date.** The app does not use the "Night Ascent" look now. For colours, type, radii, the sidebar and the board, read `docs/ui-migration.md` and `crates/xtstack-ui/src/widgets/design_tokens.rs`. The rules below for words, states, keyboard and accessibility still apply.
+
 **Creative North Star: “Night Ascent, instrumented.”**
 
 XTStack is XionTech's desktop workbench for Azure DevOps. The landing page tells the story of the climb; XTStack is the instrument you carry at the top of it. It uses the grammar of [XionTech's Night Ascent](../xt-landing-page/DESIGN.md) — flat Night fields, 1px hairlines, Saira at 125% width, Host Grotesk prose, Martian Mono machine labels, and a rationed amber — and leaves the storytelling apparatus outside the door. There is no mountain wallpaper behind the data, no scroll choreography, no marketing headline where a screen title belongs.

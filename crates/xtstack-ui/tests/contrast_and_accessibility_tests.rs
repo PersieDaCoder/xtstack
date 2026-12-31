@@ -53,6 +53,38 @@ fn all_text_has_enough_contrast() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// The pointer stays on a half after the click, so its hover fill must not hide the selection.
+#[test]
+fn a_switch_keeps_its_selection_under_the_pointer() {
+    let switches = [
+        ("task-start", ["task-fix-bug", "task-build-feature"]),
+        ("query", ["mode-text", "mode-rows"]),
+        ("query", ["shape-tree", "shape-flat"]),
+        ("review", ["mode-split", "mode-unified"]),
+    ];
+    for (scene, halves) in switches {
+        for dark in [true, false] {
+            let mut page = Page::scene(scene, dark);
+            if !page.has(halves[0]) {
+                page.click("page-files");
+            }
+            let widths = halves.map(|key| page.get(key).unwrap().rect[2]);
+            assert!((widths[0] - widths[1]).abs() < 1.0, "{scene}: the halves are not equal: {widths:?}");
+            for key in halves {
+                page.click(key);
+                let [x, y, w, h] = page.get(key).unwrap().rect;
+                page.rt.pointer_move(x + w / 2.0, y + h / 2.0);
+                page.settle();
+                let half = page.get(key).unwrap();
+                let word = page.all().into_iter().find(|e| e.path.starts_with(&format!("{}/", half.path)) && e.text.is_some()).unwrap();
+                let back = over(half.effective_fill.unwrap_or(Color::TRANSPARENT), tone(dark).canvas);
+                let ratio = contrast(word.text_color.unwrap(), back);
+                assert!(ratio >= 4.5, "{scene} {key} dark={dark}: {ratio}");
+            }
+        }
+    }
+}
+
 #[test]
 fn amber_is_never_text_or_a_line_on_light() {
     for (name, _) in scenes::ALL {

@@ -4,6 +4,14 @@ mod accounts {
     pub mod add_account_view;
 }
 
+mod board {
+    pub mod board_canvas;
+    pub mod board_state;
+    pub mod board_view;
+    pub mod connector_lines;
+    pub mod decision_cards_view;
+}
+
 mod data {
     pub mod live_pulse_state;
     pub mod pictures_state;
@@ -35,6 +43,7 @@ mod pull_requests {
     pub mod pr_status_view;
     pub mod pr_submit_state;
     pub mod pr_vote_view;
+    pub mod repo_list_view;
 }
 
 mod query {
@@ -42,10 +51,16 @@ mod query {
     pub mod query_view;
 }
 
+mod runs {
+    pub mod runs_state;
+    pub mod runs_view;
+}
+
 mod settings {
     pub mod app_update_state;
     pub mod appearance_state;
     pub mod settings_appearance_view;
+    pub mod settings_runs_view;
     pub mod settings_state;
     pub mod settings_tables_view;
     pub mod settings_view;
@@ -63,6 +78,7 @@ mod shell {
     pub mod notifications_view;
     pub mod project_scope_state;
     pub mod read_errors_state;
+    pub mod sidebar_view;
     pub mod split_panes_state;
     pub mod sync_view;
     pub mod urls;
@@ -75,11 +91,19 @@ mod sprint {
     pub mod sprint_view;
 }
 
+mod tasks {
+    pub mod selection_bar_view;
+    pub mod start_task_state;
+    pub mod start_task_view;
+}
+
 mod widgets {
+    pub mod bot_icons;
     pub mod browse;
     pub mod buttons;
     pub mod controls;
     pub mod data_table;
+    pub mod design_tokens;
     pub mod html_blocks;
     pub mod icons;
     pub mod prose_editor;
@@ -119,5 +143,6 @@ pub mod app;
 pub mod demo;
 
 pub use demo::scenes;
-pub use shell::window_view::{SIZE, VERSION, spec, view};
+pub use shell::window_view::{SIZE, TOP_H, VERSION, spec, view};
+pub use widgets::bot_icons::BotKind;
 pub use widgets::theme;

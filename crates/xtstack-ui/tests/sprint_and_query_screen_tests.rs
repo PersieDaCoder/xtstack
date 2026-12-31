@@ -39,8 +39,13 @@ fn middle(page: &Page, key: &str) -> (f32, f32) {
 #[test]
 fn the_rail_has_only_screens_that_work() {
     let mut page = Page::demo();
-    let rail = page.under("rail").to_lowercase();
-    assert_eq!(rail.lines().collect::<Vec<_>>(), ["home", "work", "prs", "sprint", "query", "collapse", "settings"]);
+    let screens: Vec<String> = page.all().into_iter().filter_map(|e| e.key).filter(|key| key.starts_with("rail-")).collect();
+    assert_eq!(screens, ["rail-home", "rail-work", "rail-prs", "rail-sprint", "rail-query", "rail-board", "rail-repos", "rail-runs"]);
+    for (key, screen) in [("rail-board", Screen::Board), ("rail-repos", Screen::Repos), ("rail-query", Screen::Query)] {
+        page.click(key);
+        assert_eq!(page.rt.state.screen, screen, "{key}");
+    }
+    assert!(page.has("settings-open") && page.has("sidebar-accounts") && page.has("sidebar-keys"));
     page.click("sidebar-toggle");
     assert_eq!(page.under("rail"), "");
     assert!(!page.says("Not in this prototype"));
@@ -101,7 +106,7 @@ fn the_list_is_complete_at_the_smallest_size() {
             let clear = page.get("clear-filters").unwrap().rect;
             assert!(clear[0] + clear[2] <= edge, "{clear:?}");
         }
-        let last = if page.rt.state.missing_plan { "MISSING" } else { "CHANGED" };
+        let last = if page.rt.state.missing_plan { "Missing" } else { "Changed" };
         let changed = page.all().into_iter().find(|e| e.text.as_deref() == Some(last)).unwrap_or_else(|| panic!("no {last} column")).rect;
         assert!(changed[0] + changed[2] <= edge, "{scene}: {changed:?}");
         if page.rt.state.selected.is_none() {
@@ -345,7 +350,7 @@ fn columns_change_the_table() {
     page.click("query-columns");
     page.click("column-tags");
     page.press(Key::Escape, Mods::default());
-    assert!(page.says("TAGS"));
+    assert!(page.has("System.Tags"));
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use rune::{El, ScrollSpec, Tx, col, el, row};
-use rune_kit::{Kit, Menu, MenuItem, TextArea, TextAreaMetrics, TextInput, Tree, TreeItem, TreeRow, TreeSelectCause, TreeStyle};
+use rune_kit::{Kit, Menu, MenuItem, TextArea, TextAreaMetrics, TextInput, Tree, TreeItem, TreeSelectCause, TreeStyle};
 use xtstack_core::query::wiql::{FIELDS, Op, field};
 
 use crate::app::{App, Screen};
@@ -10,7 +10,7 @@ use crate::widgets::controls::{
     Look, chevron, dot, icon_pill, label, machine, note, pill, rule, screen_title, section_title, send_key, words,
 };
 use crate::widgets::data_table::{Col, fit};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{Role, active, corner, space, tone};
 use crate::widgets::type_styles::{body_medium_style, body_style, code_style, data_style};
 use crate::widgets::{controls, data_table, icons, split_panes, theme};
 use crate::work_items::item_preview_view;
@@ -21,18 +21,17 @@ fn toggle(name: &'static str) -> impl Fn(&mut App) {
     move |s: &mut App| s.open_menu = if s.open_menu == Some(name) { None } else { Some(name) }
 }
 
-/// A quiet underline trigger for a menu: the caption sits on one hairline, with a chevron.
-fn quiet_trigger(k: &Kit, key: String, caption: String, about: String, open: bool, width: f32) -> El {
+/// A menu trigger for one clause: a boxed value at a fixed width, with a chevron.
+fn clause_trigger(k: &Kit, key: String, caption: String, about: String, open: bool, width: f32) -> El {
     let t = tone(k.dark);
-    row()
+    controls::boxed(k, open, row())
         .key(key)
         .w(width)
-        .h(32.0)
-        .px(space::SM)
+        .h(30.0)
+        .px(space::MD)
         .gap(space::SM)
         .items_center()
-        .border_sides([0.0, 0.0, if open { 2.0 } else { 1.0 }, 0.0], if open { t.marker } else { t.hairline })
-        .hover_fill(t.ink.alpha(0.04))
+        .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(about)
         .focusable(true)
@@ -43,6 +42,7 @@ fn quiet_trigger(k: &Kit, key: String, caption: String, about: String, open: boo
 
 fn saved(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
+    let red = Role::Red.tone(active().theme, k.dark);
     let input = TextInput::new(&s.queries.search)
         .plain()
         .width(None)
@@ -59,16 +59,10 @@ fn saved(s: &App, k: &Kit) -> El {
     style.padding = 10.0;
     style.guides = true;
     style.guide = t.hairline;
-    let style = style.radius(0.0).label(body_style(), t.ink, t.ink);
-    let marker = t.marker;
+    let style = style.radius(corner::ROW).label(body_style(), t.ink, t.ink);
     let tree = Tree::new(|s: &App| &s.queries.tree, |s: &mut App| &mut s.queries.tree, QueryNode::label)
         .name("Saved queries")
         .row(|node, _| TreeItem::new(node.name.clone()))
-        .row_el(
-            move |_: &App, _: &QueryNode, row: &TreeRow<'_>, el: El| {
-                if row.selected { el.border_sides([0.0, 0.0, 0.0, 2.0], marker) } else { el }
-            },
-        )
         .on_select_with(|s: &mut App, id, cause, _| {
             if cause == TreeSelectCause::Pointer {
                 s.open_saved(id);
@@ -101,25 +95,23 @@ fn saved(s: &App, k: &Kit) -> El {
     }
     if let Some(error) = &s.queries.error {
         pane = pane.child(
-            col()
-                .key("query-tree-error")
-                .w_full()
-                .gap(space::MD)
-                .items_start()
-                .px(space::LG)
-                .py(space::DENSE)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
-                .child(words(error.clone(), body_style(), t.danger).wrap())
-                .child(
-                    pill(k, "Try again", Look::Outline)
-                        .on_press(|s: &mut App| {
-                            if let Some(place) = s.queries.place.clone() {
-                                s.load_queries(place);
-                            }
-                        })
-                        .build(k)
-                        .key("query-tree-retry"),
-                ),
+            col().w_full().padding(space::MD).child(
+                controls::callout(k, Role::Red)
+                    .key("query-tree-error")
+                    .gap(space::MD)
+                    .items_start()
+                    .child(words(error.clone(), body_style(), red.label).wrap())
+                    .child(
+                        pill(k, "Try again", Look::Outline)
+                            .on_press(|s: &mut App| {
+                                if let Some(place) = s.queries.place.clone() {
+                                    s.load_queries(place);
+                                }
+                            })
+                            .build(k)
+                            .key("query-tree-retry"),
+                    ),
+            ),
         );
     }
     pane
@@ -167,7 +159,7 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
         row()
             .key(format!("clause-join-{i}"))
             .w(48.0)
-            .h(32.0)
+            .h(30.0)
             .center()
             .hover_fill(t.ink.alpha(0.06))
             .role("button")
@@ -178,12 +170,13 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
             .child(words(word, body_medium_style(), if clause.or { t.ink } else { t.second }))
     };
     let group = if i == 0 {
-        row().w(28.0)
+        row().w(30.0)
     } else {
         row()
             .key(format!("clause-group-{i}"))
-            .size(28.0, 28.0)
+            .size(30.0, 30.0)
             .center()
+            .radius(corner::ROW)
             .hover_fill(t.ink.alpha(0.06))
             .role("checkbox")
             .checked(clause.grouped)
@@ -191,15 +184,17 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
             .help("Put this row in brackets with the row above")
             .focusable(true)
             .on_press(move |s: &mut App| s.queries.toggle_group(i))
-            .child(words("( )", body_style(), if clause.grouped { t.ink } else { t.second }))
+            .child(controls::check_box(k, clause.grouped, true))
     };
     let field_key = menu_key(0);
     let mut fields = Menu::new(format!("clause-fields-{i}"))
         .trigger(match field_key {
             Some(key) => {
-                quiet_trigger(k, key.to_owned(), name.clone(), format!("Field: {name}"), is_open(field_key), 124.0).on_press(toggle(key))
+                clause_trigger(k, key.to_owned(), name.clone(), format!("Field: {name}"), is_open(field_key), 124.0).on_press(toggle(key))
             }
-            None => quiet_trigger(k, format!("clause-field-{i}"), name.clone(), format!("Field: {name}"), false, 124.0).aria_disabled(true),
+            None => {
+                clause_trigger(k, format!("clause-field-{i}"), name.clone(), format!("Field: {name}"), false, 124.0).aria_disabled(true)
+            }
         })
         .open(is_open(field_key))
         .on_close(|s: &mut App| s.open_menu = None);
@@ -220,7 +215,7 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
     let op_key = menu_key(1);
     let mut ops = Menu::new(format!("clause-ops-{i}"))
         .trigger(match op_key {
-            Some(key) => quiet_trigger(
+            Some(key) => clause_trigger(
                 k,
                 key.to_owned(),
                 clause.op.label().into(),
@@ -229,7 +224,7 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
                 108.0,
             )
             .on_press(toggle(key)),
-            None => quiet_trigger(
+            None => clause_trigger(
                 k,
                 format!("clause-op-{i}"),
                 clause.op.label().into(),
@@ -277,12 +272,11 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
         let choices = if is_open(menu_key(2)) { s.value_choices(&clause.field) } else { Vec::new() };
         if let Some(key) = menu_key(2) {
             let open = is_open(Some(key));
-            let trigger = row()
+            let trigger = controls::boxed(k, open, row())
                 .key(key)
-                .size(28.0, 28.0)
+                .size(30.0, 30.0)
                 .center()
-                .border_sides([0.0, 0.0, if open { 2.0 } else { 1.0 }, 0.0], if open { t.marker } else { t.hairline })
-                .hover_fill(t.ink.alpha(0.04))
+                .hover_fill(t.ink.alpha(0.06))
                 .role("button")
                 .label(format!("Choose a value for {name}"))
                 .focusable(true)
@@ -313,12 +307,9 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
     );
     let next = s.queries.clauses.get(i + 1).is_some_and(|c| c.grouped);
     let accent = clause.grouped || next;
-    row()
-        .w_full()
-        .py(space::XS)
-        .pl(if accent { space::MD } else { space::DENSE })
-        .border_sides([0.0, 0.0, 0.0, if accent { 2.0 } else { 0.0 }], t.marker)
-        .child(line)
+    let band = row().w_full().py(space::XS).px(space::XS).radius(corner::ROW);
+    let band = if accent { band.fill(t.chosen) } else { band };
+    band.child(line)
 }
 
 fn column_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -340,7 +331,7 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let local = q.local_of(&q.name.text);
     let empty_name = q.name.text.trim().is_empty();
     let compact = width < 780.0;
-    // The Saira page title shares the toolbar row, so the collapsed editor never grows a tall band
+    // The page title shares the toolbar row, so the collapsed editor never grows a tall band
     // and the results keep their room at 1100x640 with 125% text.
     let mut head = row()
         .key("query-head")
@@ -390,7 +381,7 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
                 .key("query-run"),
         );
     // Rows/WIQL and Flat/Tree are view toggles, so they stay compact pill segmented controls;
-    // page-level Backlog/Taskboard in Sprint are the underline tabs.
+    // page-level Backlog/Taskboard in Sprint are page tabs.
     let modes = controls::segmented(
         k,
         "query-mode",
@@ -493,9 +484,6 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         let mut out = col().key("query-clauses").w_full();
         for (i, row) in q.clauses.iter().enumerate() {
             out = out.child(clause(s, k, i, row, layer));
-            if i + 1 < q.clauses.len() {
-                out = out.child(rule(k));
-            }
         }
         if q.clauses.is_empty() {
             out = out.child(col().px(space::LG).py(space::MD).child(note(k, "No rows: the query returns every item.")));
@@ -513,20 +501,10 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(space::XS)
                 .py(space::XXS)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
                 .child(row().w_full().min_h(28.0).gap(space::MD).items_center().child(lead).child(row().grow(1.0)))
                 .child(row().w_full().min_h(28.0).items_center().child(row().grow(1.0)).child(modes))
         } else {
-            row()
-                .key("query-tools")
-                .w_full()
-                .h(42.0)
-                .gap(space::LG)
-                .items_center()
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
-                .child(lead)
-                .child(row().grow(1.0))
-                .child(modes)
+            row().key("query-tools").w_full().h(42.0).gap(space::LG).items_center().child(lead).child(row().grow(1.0)).child(modes)
         }
     } else {
         let mut lead = row().gap(space::MD).items_center();
@@ -545,20 +523,10 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(space::XS)
                 .py(space::XXS)
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
                 .child(row().w_full().min_h(28.0).gap(space::MD).items_center().child(lead).child(row().grow(1.0)))
                 .child(row().w_full().min_h(28.0).items_center().child(row().grow(1.0)).child(modes))
         } else {
-            row()
-                .key("query-tools")
-                .w_full()
-                .h(42.0)
-                .gap(space::LG)
-                .items_center()
-                .border_sides([1.0, 0.0, 0.0, 0.0], t.hairline)
-                .child(lead)
-                .child(row().grow(1.0))
-                .child(modes)
+            row().key("query-tools").w_full().h(42.0).gap(space::LG).items_center().child(lead).child(row().grow(1.0)).child(modes)
         }
     };
     col()
@@ -614,15 +582,19 @@ fn foot(s: &App, k: &Kit, dropped: usize, room: f32) -> El {
 }
 
 fn results(s: &App, k: &Kit, room: f32) -> El {
-    let t = tone(k.dark);
+    let red = Role::Red.tone(active().theme, k.dark);
     let q = &s.queries;
     let cols: Vec<Col> = data_table::effective_query_columns(&q.columns).iter().filter_map(|c| Col::field(c)).collect();
     let (cols, dropped) = fit(cols, room - 16.0);
+    let table_shown = !q.running && q.run_error.is_none() && q.ran.is_some() && !q.rows.is_empty();
     let body = if q.running {
         empty(k, "Running the query", "The items show when Azure DevOps answers.")
     } else if let Some(error) = &q.run_error {
         empty(k, "The query did not run", "The reason is below.").child(
-            col().key("query-error").max_w(640.0).px(space::XL).child(words(error.clone(), body_style(), t.danger).wrap().selectable(true)),
+            controls::callout(k, Role::Red)
+                .key("query-error")
+                .max_w(640.0)
+                .child(words(error.clone(), body_style(), red.label).wrap().selectable(true)),
         )
     } else if q.ran.is_none() {
         empty(k, "No results yet", "Choose a saved query, or set the rows and press Run.")
@@ -631,7 +603,12 @@ fn results(s: &App, k: &Kit, room: f32) -> El {
     } else {
         data_table::table(s, k, Screen::Query, cols, true)
     };
-    col().key("query-results").w_full().grow(1.0).min_h(0.0).child(body).child(foot(s, k, dropped, room))
+    // A table brings its own card. Every other body sits under the rule that closes the editor.
+    let mut out = col().key("query-results").w_full().grow(1.0).min_h(0.0);
+    if !table_shown {
+        out = out.child(rule(k));
+    }
+    out.child(body).child(foot(s, k, dropped, room))
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
@@ -639,7 +616,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     if s.project.is_none() {
         return page.child(data_table::choose_project(s, k, "Queries belong to one project."));
     }
-    let span = window - s.rail_w();
+    let span = window - s.rail_w(window);
     let main = span - 1.0 - split_panes::shown(s, Pane::Saved, window, span);
     let list = if s.selected.is_some() && !s.queries.rows.is_empty() {
         let pane = split_panes::shown(s, Pane::Preview, window, main);
@@ -648,6 +625,6 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     } else {
         results(s, k, main).w_full().grow(1.0).min_h(0.0)
     };
-    let work = col().key("query-main").w_full().grow(1.0).min_h(0.0).h_full().child(editor(s, k, main, layer)).child(rule(k)).child(list);
+    let work = col().key("query-main").w_full().grow(1.0).min_h(0.0).h_full().child(editor(s, k, main, layer)).child(list);
     page.child(split_panes::split(s, k, Pane::Saved, window, span, work, saved(s, k)))
 }

@@ -7,7 +7,7 @@ use crate::settings::settings_state::TableTab;
 use crate::settings::settings_view::check_control;
 use crate::widgets::controls::{Look, label, pill, words};
 use crate::widgets::data_table;
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_small_style, body_style};
 
 /// A column every table keeps: shown as a static locked row rather than a disabled checkbox, so
@@ -43,7 +43,7 @@ fn move_button(
         .size(28.0, 28.0)
         .items_center()
         .justify_center()
-        .radius(999.0)
+        .radius(corner::PILL)
         .hover_fill(t.ink.alpha(if enabled { 0.06 } else { 0.0 }))
         .role("button")
         .label(name.to_owned())

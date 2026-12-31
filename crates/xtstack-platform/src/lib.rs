@@ -1,5 +1,6 @@
 pub mod channel;
 pub mod folders;
+pub mod rex_sessions;
 pub mod updater;
 pub mod vault;
 

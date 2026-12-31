@@ -1,11 +1,11 @@
-use rune::{Color, El, ScrollSpec, Tx, col, el, row};
+use rune::{El, ScrollSpec, Tx, col, row};
 use rune_kit::{Dialog, Kit, TextInput};
 use xtstack_core::work_items::search_items::parse_link;
 
 use crate::app::App;
 use crate::shell::command_palette_state::{Hit, PALETTE_KEY};
 use crate::widgets::controls::{dot, field, note, words};
-use crate::widgets::theme::{ROW_H, space, tone};
+use crate::widgets::theme::{ROW_H, corner, space, tone};
 use crate::widgets::type_styles::{body_long_style, data_style, item_title_style, search_style};
 
 pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
@@ -27,8 +27,14 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     // Keep the option list inside the panel when a large text size shrinks the window's layout
     // height: at 125% in the smallest window the dialog is capped, so the list gets what is left.
     let room = rune::memo::window_height().map_or(460.0, |h| (h - 160.0).clamp(160.0, 460.0));
-    let mut list =
-        col().key("palette-list").w_full().px(1.0).max_h(room).scroll(ScrollSpec { stick_bottom: false }).role("listbox").label("Results");
+    let mut list = col()
+        .key("palette-list")
+        .w_full()
+        .px(space::SM)
+        .max_h(room)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .role("listbox")
+        .label("Results");
     let hits = s.palette_hits();
     let typed = palette.text.text.trim();
     let local = hits.iter().any(|(hit, ..)| matches!(hit, Hit::Item(_) | Hit::Pr(_) | Hit::FoundItem(_) | Hit::FoundPr(_)));
@@ -40,14 +46,13 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             .key(format!("hit-{i}"))
             .w_full()
             .h(ROW_H)
+            .radius(corner::ROW)
             .items_center()
             .role("option")
             .focusable(true)
             .label(format!("{name}, {about}"))
             .hover_fill(t.ink.alpha(0.04))
-            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
             .on_press(move |s: &mut App, tx: &mut Tx| s.run_hit(i, tx))
-            .child(el().w(2.0).h(ROW_H).fill(if on { t.marker } else { Color::TRANSPARENT }))
             .child(
                 row()
                     .w(0.0)
@@ -61,7 +66,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     .child(col().max_w(260.0).child(words(about, data_style(), t.second).truncate())),
             );
         if on {
-            line = line.fill(if k.dark { t.chosen } else { t.panel }).a11y_selected(true);
+            line = line.fill(t.ink.alpha(if k.dark { 0.10 } else { 0.06 })).a11y_selected(true);
         }
         list = list.child(line);
     }
@@ -107,7 +112,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     for (i, text) in palette.notes.iter().enumerate() {
         body = body.child(col().key(format!("palette-note-{i}")).w_full().px(space::XXL).child(note(k, text.clone())));
     }
-    Dialog::new("palette", "GO TO")
+    Dialog::new("palette", "Go to")
         .open(true)
         .width(680.0)
         .fit()

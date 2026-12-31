@@ -4,7 +4,7 @@ use crate::accounts::accounts_state::left_text;
 use crate::app::{App, Screen};
 use crate::widgets::controls;
 use crate::widgets::controls::words;
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::body_style;
 
 fn account_info(s: &App) -> (String, Option<String>, Option<String>, String) {
@@ -51,7 +51,7 @@ pub(crate) fn account_button_limit(s: &App, k: &rune_kit::Kit, max_w: f32) -> El
         .gap(space::SM)
         .min_w(0.0)
         .items_center()
-        .radius(2.0)
+        .radius(corner::ROW)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("Accounts: {who}{spoken}"))

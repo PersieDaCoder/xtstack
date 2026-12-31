@@ -21,6 +21,8 @@ impl App {
         if ev.key == Key::Enter && ev.mods.cmd {
             if let Some(form) = &self.create {
                 if form.review.is_some() { self.confirm_create() } else { self.review_create() }
+            } else if self.runs.start.is_some() {
+                self.confirm_task(tx);
             } else if self.plan.is_some() {
                 self.confirm_plan();
             } else if self.many.is_some() {
@@ -112,9 +114,16 @@ impl App {
             self.copy_link(tx);
             return true;
         }
-        for (digit, screen) in
-            [('1', Screen::Home), ('2', Screen::Work), ('3', Screen::PrList), ('4', Screen::Sprint), ('5', Screen::Query)]
-        {
+        for (digit, screen) in [
+            ('1', Screen::Home),
+            ('2', Screen::Work),
+            ('3', Screen::PrList),
+            ('4', Screen::Sprint),
+            ('5', Screen::Query),
+            ('6', Screen::Board),
+            ('7', Screen::Repos),
+            ('8', Screen::Runs),
+        ] {
             if ev.is_command(digit) {
                 self.show(screen, tx);
                 return true;
@@ -126,12 +135,13 @@ impl App {
             self.show_keys = true;
             return true;
         }
-        if plain
-            && ev.key == Key::Text("x".into())
-            && self.can_write()
-            && matches!(self.screen, Screen::Work | Screen::Sprint | Screen::Query)
+        if plain && ev.key == Key::Text("x".into()) && matches!(self.screen, Screen::Work | Screen::Sprint | Screen::Query | Screen::PrList)
         {
-            if let Some(key) = self.selected.clone() {
+            if self.screen == Screen::PrList {
+                if let Some(key) = self.picked_pr() {
+                    self.flip_pr_mark(&key);
+                }
+            } else if let Some(key) = self.selected.clone() {
                 self.flip_mark(&key);
             }
             return true;

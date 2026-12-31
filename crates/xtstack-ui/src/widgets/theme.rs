@@ -10,21 +10,16 @@ use rune_kit::{
 };
 use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
 
-use crate::widgets::theme_fonts::{DISPLAY, Faces, MONO, SANS, faces};
+use crate::widgets::theme_fonts::{Faces, MONO, SANS, faces};
 use crate::widgets::theme_palettes::Tone;
 use crate::widgets::type_styles::{
     body_long_medium_style, body_long_style, body_medium_style, body_small_medium_style, body_small_style, body_style, code_style,
     data_style, field_style, label_style, panel_title_style,
 };
 
+pub use crate::widgets::design_tokens::{Role, RoleTone, corner};
 pub use crate::widgets::theme_fonts::{FONTS, font_options, register_fonts};
 pub use crate::widgets::theme_palettes::{AMBER, AMBER_HI, BRAND_NAVY, contrast, over, tone_for};
-
-/// Saira is the display face of the default look; a picked text family also sets the titles, so
-/// the whole interface changes together.
-pub(crate) fn display_family(faces: Faces) -> &'static str {
-    faces.text.unwrap_or(DISPLAY)
-}
 
 pub(crate) fn sans_family(faces: Faces) -> &'static str {
     faces.text.unwrap_or(SANS)
@@ -105,8 +100,8 @@ pub const FACT_LABEL_W: f32 = 128.0;
 pub const FACT_ROW_H: f32 = 34.0;
 pub const FACT_GAP: f32 = 14.0;
 
-/// Underline page tabs keep the existing 22px optical gap.
-pub const PAGE_TAB_GAP: f32 = 22.0;
+/// The gap between page tabs. Each tab has its own padding.
+pub const PAGE_TAB_GAP: f32 = 4.0;
 
 pub fn tone(dark: bool) -> Tone {
     tone_for(active().theme, dark)
@@ -178,9 +173,7 @@ fn build(dark: bool) -> Kit {
     k.ty.text_xsmall = body_small_style();
     k.ty.text_xsmall_medium = body_small_medium_style();
     k.ty.mono = data_style();
-    k.radius = Radius { xs: 2.0, sm: 0.0, md: 0.0, lg: 0.0, xl: 0.0 };
-    k.elevation.floating = Vec::new();
-    k.elevation.overlay = Vec::new();
+    k.radius = Radius { xs: corner::MARK, sm: corner::ROW, md: corner::WINDOW, lg: corner::CARD, xl: corner::CARD };
     k.elevation.button_neutral = Vec::new();
     k.elevation.button_contrast = Vec::new();
     k.elevation.elements = Vec::new();
@@ -189,7 +182,7 @@ fn build(dark: bool) -> Kit {
     let ui = Easing::cubic(0.445, 0.05, 0.55, 0.95);
     let swift = Anim::new(Curve::tween(0.16, ui));
     k.motion = k.motion.hover_motion(swift, swift).press_motion(swift, swift);
-    let pill = |height: f32, padding_x: f32| ButtonMetrics { height, padding_x, radius: 999.0, icon: 14.0 };
+    let pill = |height: f32, padding_x: f32| ButtonMetrics { height, padding_x, radius: corner::PILL, icon: 14.0 };
     k.metrics.button = Some(BySize {
         mini: pill(20.0, 10.0),
         small: pill(24.0, 12.0),
@@ -198,25 +191,29 @@ fn build(dark: bool) -> Kit {
         extra_large: pill(36.0, 20.0),
     });
     k.metrics.focus_ring = Some(FocusRingMetrics { width: 2.0, offset: 3.0 });
-    // Keycaps are filled mono tags, not 12px Host text on an 11px line. The 18px cap is tall
-    // enough for the 11/16 label and still fits the key column and menu rows.
+    // The 18px cap is tall enough for the 12/16 label and still fits the key column and menu rows.
     k.metrics.keybind = Some(KeybindMetrics {
         height: 18.0,
         padding_x: 5.0,
-        radius: 2.0,
+        radius: corner::CHIP,
         border_width: 0.0,
         label: label_style(),
         fill: Some(t.lift),
         text_color: Some(t.ink),
         ..KeybindMetrics::kit(&k)
     });
-    k.metrics.field =
-        Some(FieldMetrics { height: 28.0, large_height: 32.0, padding_x: 0.0, radius: 0.0, focus_width: 0.0, focus_offset: 0.0 });
+    k.metrics.field = Some(FieldMetrics {
+        height: 28.0,
+        large_height: 32.0,
+        padding_x: space::MD,
+        radius: corner::ROW,
+        focus_width: 0.0,
+        focus_offset: 0.0,
+    });
     // Rune's default multi-line field is 13/17.5, which is tighter than every prose token. Body
-    // areas read and edit at the same 14/22 as rendered prose, and sit flush with their section
-    // heading instead of being inset by an invisible 8px field pad.
-    k.metrics.text_area = Some(TextAreaMetrics { style: body_long_style(), padding: 0.0 });
-    k.metrics.segmented = Some(SegmentedMetrics { height: 28.0, padding_x: 14.0, radius: 999.0, inset: 0.0, gap: 0.0 });
+    // areas read and edit at the same 14/22 as rendered prose, inside the box of the field.
+    k.metrics.text_area = Some(TextAreaMetrics { style: body_long_style(), padding: space::DENSE });
+    k.metrics.segmented = Some(SegmentedMetrics { height: 30.0, padding_x: 14.0, radius: corner::ROW, inset: 2.0, gap: 0.0 });
     k.metrics.segmented_look = Some(SegmentedLook {
         track_fill: t.canvas,
         track_border_width: 1.0,
@@ -229,7 +226,7 @@ fn build(dark: bool) -> Kit {
         ..SegmentedLook::flat(&k)
     });
     k.metrics.dialog = Some(DialogMetrics {
-        radius: 0.0,
+        radius: corner::WINDOW,
         padding: 20.0,
         title: Some(panel_title_style()),
         fill: Some(t.float),
@@ -238,7 +235,7 @@ fn build(dark: bool) -> Kit {
         close_button_size: Some(ControlSize::Regular),
     });
     k.metrics.menu = Some(MenuMetrics { border_width: 1.0, border_color: Some(t.outline), fill: Some(t.float), ..MenuMetrics::kit(&k) });
-    k.metrics.popup_row = Some(PopupRowMetrics { height: 28.0, radius: 0.0, selected_fill: Some(t.lift) });
+    k.metrics.popup_row = Some(PopupRowMetrics { height: 28.0, radius: corner::ROW, selected_fill: Some(t.lift) });
     k
 }
 

@@ -18,6 +18,7 @@ use xtstack_core::home::read_home;
 use xtstack_core::home::read_home::HomeAsk;
 use xtstack_core::model::{ItemRef, PrKey, Project, PullRequest, Snapshot};
 use xtstack_core::pull_requests::read_pr_files;
+use xtstack_core::runs::run_model::RunAsk;
 use xtstack_core::storage::store::Shelf;
 use xtstack_core::storage::{store, write_log};
 use xtstack_core::work_items::{read_item, read_item_lists};
@@ -309,6 +310,13 @@ impl Hub {
             hub.run("xtstack-update-download", move |hub| {
                 let result = xtstack_platform::updater::stage_download(&hub.data, &version, &assets);
                 Some(Box::new(move |s, _| s.receive_update_staged(&version, result)))
+            });
+        }));
+        let hub = self.clone();
+        s.runs.sender = Some(Arc::new(move |ask: RunAsk| {
+            hub.run("xt-runs", move |_| {
+                let reply = xtstack_platform::rex_sessions::answer(ask);
+                Some(Box::new(move |s, tx| s.receive_runs(reply, tx)))
             });
         }));
         s.update_restarter = Some(Arc::new(|staged: &std::path::Path, version: &str| xtstack_platform::updater::restart(staged, version)));

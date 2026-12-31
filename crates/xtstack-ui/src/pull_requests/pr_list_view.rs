@@ -9,7 +9,7 @@ use crate::app::{App, Screen, short_time, vote_label};
 use crate::pull_requests::pr_filter_state::{PR_SEARCH_KEY, TABS, Tab};
 use crate::shell::sync_view::{empty, no_account, trouble_line};
 use crate::widgets::controls::{
-    PrPhase, chevron, dot, field, hint_for, icon_pill, page_tab, person_avatar_fit, pr_badge, rule, screen_title, words,
+    PrPhase, boxed, chevron, dot, field, hint_for, icon_pill, page_tab, person_avatar_fit, pr_badge, screen_title, words,
 };
 use crate::widgets::data_table;
 use crate::widgets::data_table::Col;
@@ -160,6 +160,12 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str) -> Cell {
     let pr = &s.prs[index];
     let active = pr.status == PrStatus::Active;
     match column {
+        data_table::BOX if active => {
+            let key = s.pr_key(index);
+            let (on, name) = (s.pr_marked.contains(&key), format!("Select {}", pr.id));
+            Cell::el(data_table::row_box(k, format!("box-{key}"), name, on, move |s| s.flip_pr_mark(&key)))
+        }
+        data_table::BOX => Cell::text(""),
         "org" => Cell::text(pr.org.clone()).muted(),
         "id" => Cell::text(pr.id.to_string()).mono(),
         "title" => {
@@ -226,17 +232,17 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str) -> Cell {
 fn columns(s: &App, room: f32) -> Vec<Col> {
     let made = |id: &str| {
         let (title, width, drop) = match id {
-            "org" => ("ORG", 104.0, 6),
+            "org" => ("Org", 104.0, 6),
             "id" => ("ID", 64.0, 0),
-            "title" => ("TITLE", 0.0, 0),
-            "repo" => ("REPOSITORY", 136.0, 3),
-            "author" => ("AUTHOR", 148.0, 4),
-            "contributor" => ("MAIN CONTRIBUTOR", 164.0, 5),
-            "target" => ("TARGET", 112.0, 8),
-            "status" => ("STATUS", 136.0, 0),
-            "vote" => ("MY VOTE", 132.0, 7),
-            "threads" => ("THREADS", 124.0, 2),
-            _ => ("UPDATED", 104.0, 1),
+            "title" => ("Title", 0.0, 0),
+            "repo" => ("Repository", 136.0, 3),
+            "author" => ("Author", 148.0, 4),
+            "contributor" => ("Main contributor", 164.0, 5),
+            "target" => ("Target", 112.0, 8),
+            "status" => ("Status", 136.0, 0),
+            "vote" => ("My vote", 132.0, 7),
+            "threads" => ("Threads", 124.0, 2),
+            _ => ("Updated", 104.0, 1),
         };
         Col::new(id, title, width, drop)
     };
@@ -251,7 +257,7 @@ fn columns(s: &App, room: f32) -> Vec<Col> {
 }
 
 fn list(s: &App, k: &Kit, room: f32) -> El {
-    let (kc, marker) = (k.clone(), tone(k.dark).marker);
+    let (kc, line) = (k.clone(), tone(k.dark).hairline);
     let open = |s: &mut App, key: &str, tx: &mut Tx| {
         s.open_pr_key(key);
         s.focus_screen(tx);
@@ -266,8 +272,8 @@ fn list(s: &App, k: &Kit, room: f32) -> El {
     .cell(move |s: &App, i, column| cell(s, &kc, s.pr_visible[i], column))
     .row(move |s: &App, i, el| {
         let key = s.pr_key(s.pr_visible[i]);
-        // The current row carries the same 2px marker rule as the active rail cell and tab.
-        let el = if s.pr_table.is_selected(&key) { el.border_sides([0.0, 0.0, 0.0, 2.0], marker) } else { el };
+        // The last row has no rule: the card border closes the table.
+        let el = if i + 1 == s.pr_visible.len() { el } else { el.border_sides([0.0, 0.0, 1.0, 0.0], line) };
         el.on_press(move |s: &mut App, tx: &mut Tx| {
             s.pr_table.select(&key);
             open(s, &key, tx);
@@ -280,10 +286,11 @@ fn list(s: &App, k: &Kit, room: f32) -> El {
     .on_reorder(|s: &mut App, _, _, _| s.table_reordered(Screen::PrList))
     .style(data_table::list_style(s, k))
     .scroll_bar(true);
+    table = data_table::with_boxes(table, s, k, Screen::PrList);
     for col in columns(s, room) {
         table = table.column(col.column().sortable());
     }
-    table.build(s, k).px(space::MD).grow(1.0).min_h(0.0)
+    data_table::framed(k, table.build(s, k))
 }
 
 fn multi_caption(selected: &BTreeSet<String>, compact: bool, empty_compact: &str, empty_wide: &str, noun: &str) -> String {
@@ -318,15 +325,14 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>, compact: bool) -> El {
     let repo_caption = multi_caption(&s.pr_repos, compact, "Repo", "All repositories", "repositories");
     let repo_open = s.pr_repo_pick.is_open();
     let repo_selected = multi_selected(&s.pr_repos, ALL_REPOS);
-    let repo_trigger = row()
+    let repo_trigger = boxed(k, repo_open, row())
         .key("pr-repo")
-        .h(28.0)
+        .h(30.0)
         .max_w(if compact { 120.0 } else { 240.0 })
         .min_w(0.0)
-        .px(space::XXS)
+        .px(space::MD)
         .gap(space::XS)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if repo_open || !s.pr_repos.is_empty() { t.ink } else { t.hairline })
         .hover_fill(t.ink.alpha(0.04))
         .role("button")
         .label(format!("Filter by repository: {repo_caption}"))
@@ -364,15 +370,14 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>, compact: bool) -> El {
         let creator_caption = multi_caption(&s.pr_creators, compact, "Creator", "All creators", "creators");
         let creator_open = s.pr_creator_pick.is_open();
         let creator_selected = multi_selected(&s.pr_creators, ALL_CREATORS);
-        let creator_trigger = row()
+        let creator_trigger = boxed(k, creator_open, row())
             .key("pr-creator")
-            .h(28.0)
+            .h(30.0)
             .max_w(if compact { 120.0 } else { 240.0 })
             .min_w(0.0)
-            .px(space::XXS)
+            .px(space::MD)
             .gap(space::XS)
             .items_center()
-            .border_sides([0.0, 0.0, 1.0, 0.0], if creator_open || !s.pr_creators.is_empty() { t.ink } else { t.hairline })
             .hover_fill(t.ink.alpha(0.04))
             .role("button")
             .label(format!("Filter by creator: {creator_caption}"))
@@ -413,15 +418,14 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>, compact: bool) -> El {
     let contributor_caption = multi_caption(&s.pr_contributors, compact, "Contributor", "All contributors", "contributors");
     let contributor_open = s.pr_contributor_pick.is_open();
     let contributor_selected = multi_selected(&s.pr_contributors, ALL_CONTRIBUTORS);
-    let contributor_trigger = row()
+    let contributor_trigger = boxed(k, contributor_open, row())
         .key("pr-contributor")
-        .h(28.0)
+        .h(30.0)
         .max_w(if compact { 140.0 } else { 240.0 })
         .min_w(0.0)
-        .px(space::XXS)
+        .px(space::MD)
         .gap(space::XS)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if contributor_open || !s.pr_contributors.is_empty() { t.ink } else { t.hairline })
         .hover_fill(t.ink.alpha(0.04))
         .role("button")
         .label(format!("Filter by main contributor: {contributor_caption}"))
@@ -465,15 +469,14 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>, compact: bool) -> El {
         format!("Status: {selected_statuses}")
     };
     let status_open = s.open_menu == Some("pr-status");
-    let status_trigger = row()
+    let status_trigger = boxed(k, status_open, row())
         .key("pr-status")
-        .h(28.0)
+        .h(30.0)
         .max_w(if compact { 120.0 } else { 220.0 })
         .min_w(0.0)
-        .px(space::XXS)
+        .px(space::MD)
         .gap(space::XS)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if status_open || selected_statuses > 0 { t.ink } else { t.hairline })
         .hover_fill(t.ink.alpha(0.04))
         .role("button")
         .label(format!("Filter by pull request status: {status_caption}"))
@@ -526,7 +529,7 @@ fn filters(s: &App, k: &Kit, layer: &mut Vec<El>, compact: bool) -> El {
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
-    let span = window - s.rail_w();
+    let span = window - s.rail_w(window);
     let meta = if s.needs_account() {
         "Connect an account to read pull requests".to_owned()
     } else if s.loading {
@@ -570,18 +573,8 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
     let search = field(k, s.pr_search.focused, input).w(0.0).grow(1.0).min_w(140.0).max_w(380.0).clip_x();
     let filters = filters(s, k, layer, span < 1120.0);
     let bar = if span >= 900.0 {
-        row().key("inbox-bar").w_full().px(space::XL).gap(space::LG).items_end().child(tabs(s, k)).child(
-            row()
-                .key("pr-controls")
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .pb(space::SM)
-                .gap(space::LG)
-                .items_center()
-                .justify_end()
-                .child(filters)
-                .child(search),
+        row().key("inbox-bar").w_full().px(space::XL).pb(space::XS).gap(space::LG).items_end().child(tabs(s, k)).child(
+            row().key("pr-controls").w(0.0).grow(1.0).min_w(0.0).gap(space::LG).items_center().justify_end().child(filters).child(search),
         )
     } else {
         col()
@@ -592,7 +585,7 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
             .pb(space::XXS)
             .gap(space::XS)
             .child(row().w_full().h(30.0).gap(space::LG).items_end().child(tabs(s, k)).child(row().grow(1.0).min_w(0.0)))
-            .child(row().key("pr-controls").w_full().h(34.0).pb(space::SM).gap(space::LG).items_center().child(filters).child(search))
+            .child(row().key("pr-controls").w_full().h(34.0).gap(space::LG).items_center().child(filters).child(search))
     };
     let searching = !s.pr_search.text.trim().is_empty();
     let filtering = s.pr_filtered();
@@ -640,5 +633,5 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .child(trouble_line(s, k).unwrap_or_else(|| row().grow(1.0)))
         .child(words(format!("{} of {}", s.pr_visible.len(), s.prs_searched()), data_style(), t.second).key("pr-count"))
         .child(crate::shell::account_button_view::account_button(s, k));
-    col().key("inbox").w_full().grow(1.0).min_h(0.0).child(head).child(bar).child(rule(k)).child(body).child(foot)
+    col().key("inbox").w_full().grow(1.0).min_h(0.0).child(head).child(bar).child(body).child(foot)
 }

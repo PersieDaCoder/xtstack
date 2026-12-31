@@ -9,18 +9,14 @@ use crate::home::home_state::row_id;
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::shell::project_scope_state::ALL_PROJECTS;
 use crate::widgets::controls::{dot, section_title, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_small_style, body_style, data_style, figure_big_style, figure_small_style, figure_style};
 
-/// Home fields are square. Depth comes from field changes and hairlines, never rounded cards.
-pub const CARD: f32 = 0.0;
+/// Home fields are rounded cards with a hairline.
+pub const CARD: f32 = corner::CARD;
 
 pub const GAP: f32 = 16.0;
 const SPAN: f32 = 2880.0;
-
-pub fn card(k: &Kit) -> El {
-    col().radius(CARD).fill(tone(k.dark).panel)
-}
 
 pub fn pad(_tight: bool) -> f32 {
     16.0
@@ -59,7 +55,7 @@ fn waiting(s: &App) -> Vec<&HomeRow> {
 }
 
 /// Time waited as a survey strip: one baseline, log ticks and a 2px mark per waiting pull request.
-/// Error marks are failing tests/conflicts; the rest take the on-navy marker. Equal heights:
+/// Error marks are failing tests/conflicts; the rest take the hero marker colour. Equal heights:
 /// height is not a value. Marks that land on the same moment stack left of the “now” end.
 fn waits(marks: Vec<(f32, bool)>, dark: bool) -> El {
     canvas_with(move |[w, h], _| {
@@ -157,7 +153,7 @@ fn hero(s: &App, k: &Kit, tight: bool) -> El {
                 .px(if tight { space::MD } else { space::DENSE })
                 .gap(space::SM)
                 .items_center()
-                .radius(2.0)
+                .radius(corner::CHIP)
                 .fill(t.on_hero.alpha(0.07))
                 .border(1.0, t.on_hero.alpha(0.16))
                 .hover_fill(t.on_hero.alpha(0.14))
@@ -185,7 +181,7 @@ fn hero(s: &App, k: &Kit, tight: bool) -> El {
                 .h(26.0)
                 .px(if tight { space::MD } else { space::DENSE })
                 .items_center()
-                .radius(2.0)
+                .radius(corner::CHIP)
                 .hover_fill(t.on_hero.alpha(0.14))
                 .role("button")
                 .label(text.clone())
@@ -198,7 +194,10 @@ fn hero(s: &App, k: &Kit, tight: bool) -> El {
                 .child(words(text, body_style(), pale)),
         );
     }
-    col().key("home-hero").w(0.0).grow(1.55).h_full().fill(t.hero).role("group").label("Needs you").child(
+    let band = col().key("home-hero").w(0.0).grow(1.55).h_full();
+    // The same fill as the strip would hide the rounded border of the strip.
+    let band = if t.hero == t.panel { band } else { band.fill(t.hero) };
+    band.role("group").label("Needs you").child(
         col()
             .w_full()
             .h_full()
@@ -241,7 +240,7 @@ fn flow(s: &App, k: &Kit, tight: bool) -> El {
     let total = steps.iter().map(|s| s.count).sum::<usize>() + drafts;
     let total =
         if drafts == 0 { format!("{total} open") } else { format!("{total} open, {drafts} draft{}", if drafts == 1 { "" } else { "s" }) };
-    let out = card(k)
+    let out = col()
         .key("home-flow")
         .w(0.0)
         .grow(1.0)
@@ -272,7 +271,6 @@ fn flow(s: &App, k: &Kit, tight: bool) -> El {
             .min_h(0.0)
             .gap(space::DENSE)
             .items_center()
-            .radius(CARD)
             .border_sides(if i == 0 { [0.0, 0.0, 0.0, 0.0] } else { [1.0, 0.0, 0.0, 0.0] }, t.hairline)
             .child(words(count.to_string(), figure_small_style(), ink).w(44.0))
             .child(words(name, body_style(), if count == 0 { t.second } else { t.ink }).truncate())
@@ -295,12 +293,15 @@ fn flow(s: &App, k: &Kit, tight: bool) -> El {
 
 pub fn strip(s: &App, k: &Kit, window: (f32, f32)) -> El {
     let t = tone(k.dark);
-    let tight = window.0 < 1200.0 || window.1 < 760.0;
+    let tight = window.0 - s.rail_w(window.0) < 1056.0 || window.1 < 760.0;
     let height = if window.1 >= 720.0 { 256.0 } else { 228.0 };
     row()
         .key("home-strip")
         .w_full()
         .h(height)
+        .padding(1.0)
+        .radius(CARD)
+        .clip_rounded(CARD)
         .fill(t.panel)
         .border(1.0, t.hairline)
         .child(hero(s, k, tight))

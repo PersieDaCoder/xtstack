@@ -2,7 +2,7 @@ mod support;
 
 use support::Page;
 use xtstack_ui::app::PrPage;
-use xtstack_ui::theme::{self, tone};
+use xtstack_ui::theme::tone;
 
 fn inside(outer: [f32; 4], inner: [f32; 4]) -> bool {
     inner[0] >= outer[0] - 0.5
@@ -12,7 +12,7 @@ fn inside(outer: [f32; 4], inner: [f32; 4]) -> bool {
 }
 
 #[test]
-fn rail_carries_the_xt_mark_and_a_marker_rule() {
+fn rail_carries_the_xt_mark_and_fills_the_active_row() {
     for dark in [true, false] {
         let page = Page::scene("pr-overview", dark);
         let brand = page.get("brand").unwrap_or_else(|| panic!("dark={dark}: no XT brand mark on the rail"));
@@ -21,20 +21,17 @@ fn rail_carries_the_xt_mark_and_a_marker_rule() {
         assert!(brand.rect[3] >= 28.0 && brand.rect[3] <= 48.0, "dark={dark}: brand is not a rail mark: {:?}", brand.rect);
 
         let active = page.get("rail-prs").unwrap();
-        let marker = tone(dark).marker.hex();
-        let rule = page.all().into_iter().find(|e| {
-            e.path.starts_with(&active.path)
-                && e.path != active.path
-                && e.fill.hex() == marker
-                && (e.rect[2] - 2.0).abs() <= 0.6
-                && e.rect[3] >= 16.0
-        });
-        assert!(rule.is_some(), "dark={dark}: no 2px marker rule inside the active rail cell ({marker})");
-        assert!(
-            page.under("rail").to_lowercase().lines().eq(["home", "work", "prs", "sprint", "query", "collapse", "settings"]),
-            "dark={dark}: the rail text changed: {:?}",
-            page.under("rail")
-        );
+        let fill = tone(dark).ink.alpha(if dark { 0.10 } else { 0.06 });
+        assert_eq!(active.fill.hex(), fill.hex(), "dark={dark}: the active row has no fill");
+        assert_eq!(active.radius, 8.0, "dark={dark}");
+        assert_eq!(page.get("rail-home").unwrap().fill.a, 0.0, "dark={dark}: a second row looks active");
+        let text = page.under("rail");
+        let at: Vec<usize> = ["Search", "Home", "Work", "PRs", "Sprint", "Query", "Board", "Repos", "Projects"]
+            .iter()
+            .map(|name| text.lines().position(|l| l == *name).unwrap_or_else(|| panic!("dark={dark}: no {name} in {text:?}")))
+            .collect();
+        assert!(at.is_sorted(), "dark={dark}: the order of the rail changed: {text:?}");
+        assert!(!text.lines().any(|l| l == "Bots" || l == "Skills"), "dark={dark}: a disabled group shows: {text:?}");
     }
 }
 
@@ -49,7 +46,7 @@ fn a_collapsed_rail_keeps_its_mark_without_text() {
 }
 
 #[test]
-fn review_header_carries_a_route_tag_and_saira_title_without_overlap() {
+fn review_header_carries_a_route_tag_and_title_without_overlap() {
     for dark in [true, false] {
         for scale in [100, 110, 125] {
             let mut page = Page::scene_at("pr-overview", dark, (1100.0, 640.0));
@@ -80,10 +77,6 @@ fn review_header_carries_a_route_tag_and_saira_title_without_overlap() {
             assert!(page.overflows().is_empty(), "dark={dark} {scale}%: {:?}", page.overflows());
         }
     }
-    // On daylight the route tag must be Brand Navy, never amber.
-    let light = Page::scene("pr-overview", false);
-    assert_eq!(light.get("pr-route").unwrap().text_color.map(|c| c.hex()), Some(theme::BRAND_NAVY.color().hex()));
-    assert_ne!(light.get("pr-route").unwrap().text_color.map(|c| c.hex()), Some(theme::AMBER.color().hex()));
 }
 
 #[test]
@@ -109,12 +102,12 @@ fn review_pages_are_underline_tabs_with_the_same_keys() {
 }
 
 #[test]
-fn overview_sections_use_the_night_ascent_section_voice_and_keep_their_rules() {
+fn overview_sections_keep_their_rules() {
     let page = Page::scene("pr-overview", true);
     let comments = page.under("pr-comments-head");
     assert!(comments.contains("Comments") && comments.contains("4 threads, 3 open"), "{comments}");
     let reviewers = page.get("pr-reviewers").unwrap();
-    assert_eq!(reviewers.radius, 0.0, "a Night Ascent field is square");
+    assert_eq!(reviewers.radius, 12.0, "the reviewers are a card");
     assert!(reviewers.border_color.is_some(), "reviewer field has no hairline");
     let main = page.get("pr-main").unwrap();
     let description = page.get("pr-description").unwrap();

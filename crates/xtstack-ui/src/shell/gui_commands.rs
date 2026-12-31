@@ -117,6 +117,9 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::PrList => "prs",
         Screen::PrReview => "pr",
         Screen::Accounts => "accounts",
+        Screen::Board => "board",
+        Screen::Repos => "repos",
+        Screen::Runs => "runs",
     }
 }
 
@@ -230,11 +233,15 @@ impl App {
             return Err("XTStack sends a change to Azure DevOps now. Try again when it is done.".into());
         }
         if self.many.as_ref().is_some_and(|many| !many.is_empty()) {
-            return Err("A dialog has changes for the marked items that are not sent. The user must finish or close it.".into());
+            return Err("A dialog has changes for the selected items that are not sent. The user must finish or close it.".into());
         }
         if self.pulls.merge.as_ref().is_some_and(|merge| !merge.message.text.trim().is_empty()) {
             return Err("A dialog has a merge message that is not sent. The user must finish or close it.".into());
         }
+        if self.runs.start.as_ref().is_some_and(|form| form.busy || !form.extra.text.trim().is_empty()) {
+            return Err("A dialog has instructions for a task that did not start. The user must finish or close it.".into());
+        }
+        self.runs.start = None;
         self.close_plan();
         self.close_review();
         self.close_delete();
@@ -269,6 +276,9 @@ impl App {
             Place::Sprint => Screen::Sprint,
             Place::Query => Screen::Query,
             Place::Prs => Screen::PrList,
+            Place::Board => Screen::Board,
+            Place::Repos => Screen::Repos,
+            Place::Runs => Screen::Runs,
         };
         self.show(screen, tx);
         // A list opens on its last open item. A second click on the rail shows the list.
@@ -282,7 +292,7 @@ impl App {
         match self.screen {
             Screen::Item => self.show(self.home, tx),
             Screen::PrReview => self.show(Screen::PrList, tx),
-            Screen::Home | Screen::Accounts => {
+            Screen::Home | Screen::Accounts | Screen::Board | Screen::Repos | Screen::Runs => {
                 return Err("This screen has no table. Show one first: xtstack gui show work, sprint, query or prs.".into());
             }
             _ => {}
@@ -584,14 +594,14 @@ impl App {
         self.loading
             || self.agent.due.is_some()
             || match self.screen {
-                Screen::Home => self.is_reading_home() && self.dash.data.is_none(),
+                Screen::Home | Screen::Board | Screen::Repos => self.is_reading_home() && self.dash.data.is_none(),
                 Screen::Work => self.work_filter.running,
                 Screen::Item => self.selected.as_ref().is_some_and(|key| self.item_loading.contains(key)),
                 Screen::Sprint => self.board.loading,
                 Screen::Query => self.queries.loading || self.queries.running,
                 Screen::PrList => self.is_reading_queue(),
                 Screen::PrReview => self.pr_loading || self.agent_reads_overview(),
-                Screen::Accounts => false,
+                Screen::Accounts | Screen::Runs => false,
             }
     }
 
@@ -721,7 +731,7 @@ impl App {
                 });
                 trouble = self.pr_error.clone().or_else(|| self.pulls.error.clone());
             }
-            Screen::Accounts => {}
+            Screen::Accounts | Screen::Board | Screen::Repos | Screen::Runs => {}
         }
         if matches!(self.screen, Screen::PrList | Screen::PrReview) {
             view.tab = Some(

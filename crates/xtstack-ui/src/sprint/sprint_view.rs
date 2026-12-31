@@ -9,7 +9,7 @@ use crate::widgets::controls::{
     Look, chevron, dot, label, note, person_avatar_fit, pill, rule, screen_title, section_title, status_mark, words,
 };
 use crate::widgets::data_table::{Col, fit};
-use crate::widgets::theme::{PAGE_TAB_GAP, space, tone};
+use crate::widgets::theme::{PAGE_TAB_GAP, Role, active, corner, space, tone};
 use crate::widgets::type_styles::{body_medium_style, body_small_style, body_style, data_style, figure_small_style};
 use crate::widgets::{controls, data_table, split_panes};
 use crate::work_items::item_preview_view;
@@ -18,9 +18,9 @@ use crate::work_items::item_preview_view::{pending, review_button};
 #[derive(Clone)]
 struct CardKey(String);
 
-/// A quiet picker: the value sits on a single hairline and opens the same menu as the shared picker.
+/// A header picker: a boxed value that opens the same menu as the shared picker.
 #[allow(clippy::too_many_arguments)]
-fn quiet_picker(
+fn head_picker(
     s: &App,
     k: &Kit,
     key: &'static str,
@@ -32,15 +32,14 @@ fn quiet_picker(
 ) -> El {
     let t = tone(k.dark);
     let open = s.open_menu == Some(key);
-    let trigger = row()
+    let trigger = controls::boxed(k, open, row())
         .key(key)
-        .h(28.0)
+        .h(30.0)
         .max_w(280.0)
-        .px(space::XS)
+        .px(space::MD)
         .gap(space::SM)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.hairline })
-        .hover_fill(t.ink.alpha(0.04))
+        .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("{name}: {caption}"))
         .focusable(true)
@@ -68,14 +67,14 @@ fn status_filter(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let selected = s.board.states.len();
     let caption = if selected == 0 { "Status".to_owned() } else { format!("Status {selected}") };
     let open = s.open_menu == Some("sprint-status");
-    let trigger = row()
+    let trigger = controls::boxed(k, open, row())
         .key("sprint-status")
-        .h(28.0)
-        .px(space::SM)
+        .h(30.0)
+        .px(space::MD)
         .gap(space::SM)
         .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if selected > 0 || open { t.marker } else { t.hairline })
-        .hover_fill(t.ink.alpha(0.04))
+        .fill(if selected > 0 { t.chosen } else { t.canvas })
+        .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(if selected == 0 { "Filter by status".to_owned() } else { format!("Filter by status: {selected} selected") })
         .focusable(true)
@@ -117,14 +116,15 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.choose_team(team);
             }
         };
-        pickers = pickers.child(quiet_picker(s, k, "team-picker", "Team", caption, options, choose, layer));
+        pickers = pickers.child(head_picker(s, k, "team-picker", "Team", caption, options, choose, layer));
     }
     let step = |key: &'static str, name: &'static str, help: &'static str, forward: bool, glyph: &'static rune::Icon| {
         let on = s.can_step_sprint(forward);
         row()
             .key(key)
-            .size(28.0, 28.0)
+            .size(30.0, 30.0)
             .center()
+            .radius(corner::ROW)
             .hover_fill(t.ink.alpha(if on { 0.06 } else { 0.0 }))
             .role("button")
             .label(name)
@@ -142,7 +142,7 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let options = plan.sprints.iter().enumerate().map(|(i, sprint)| (sprint.name.clone(), s.board.sprint == Some(i))).collect();
     pickers = pickers
         .child(step("sprint-previous", "Previous sprint", "Previous sprint ([)", false, &glyphs::CHEVRON_LEFT))
-        .child(quiet_picker(s, k, "sprint-picker", "Sprint", caption, options, App::choose_sprint, layer))
+        .child(head_picker(s, k, "sprint-picker", "Sprint", caption, options, App::choose_sprint, layer))
         .child(step("sprint-next", "Next sprint", "Next sprint (])", true, &glyphs::CHEVRON_RIGHT));
 
     // Title, pickers, view tabs and the status filter share one compact header block: every control
@@ -172,6 +172,7 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .px(space::XL)
         .pt(space::MD)
+        .pb(space::XS)
         .child(col().key("sprint-head").w_full().gap(space::XS).child(first).child(second))
 }
 
@@ -216,20 +217,21 @@ fn totals(s: &App, k: &Kit) -> El {
         )
         .child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
         .child(
-            row()
+            controls::boxed(k, false, row())
                 .key("sprint-missing")
-                .h(28.0)
-                .px(space::SM)
+                .h(30.0)
+                .px(space::MD)
                 .gap(space::SM)
                 .items_center()
-                .border_sides([0.0, 0.0, 1.0, 0.0], if on { t.marker } else { t.hairline })
-                .hover_fill(t.ink.alpha(0.04))
+                .fill(if on { t.chosen } else { t.canvas })
+                .hover_fill(t.ink.alpha(0.06))
                 .role("checkbox")
                 .checked(on)
                 .focusable(true)
                 .label(format!("{} with a missing plan", total.missing))
                 .help("Show only open items with no remaining work, estimate, start date or finish date")
                 .on_press(|s: &mut App| s.toggle_board_missing())
+                .child(controls::check_box(k, on, true))
                 .child(dot(if total.missing > 0 { t.danger } else { t.active_dot }))
                 .child(words(format!("{} with a missing plan", total.missing), body_small_style(), if on { t.ink } else { t.second })),
         );
@@ -316,7 +318,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
         .w_full()
         .padding(space::CARD)
         .gap(space::DENSE)
-        .radius(0.0)
+        .radius(corner::CARD)
         .fill(if on { t.chosen } else { t.float })
         .border(1.0, if on { t.marker } else { t.hairline })
         .hover_fill(if on { t.chosen } else { t.lift })
@@ -391,21 +393,7 @@ fn taskboard(s: &App, k: &Kit) -> El {
                 .min_w(0.0)
                 .h_full()
                 .fill(if over { t.chosen } else { lane_fill })
-                .border_sides(
-                    [
-                        0.0,
-                        if last && !over {
-                            0.0
-                        } else if over {
-                            2.0
-                        } else {
-                            1.0
-                        },
-                        0.0,
-                        0.0,
-                    ],
-                    if over { t.marker } else { t.hairline },
-                )
+                .border_sides([0.0, if last { 0.0 } else { 1.0 }, 0.0, 0.0], t.hairline)
                 .role("group")
                 .label(format!("{state}, {} cards", cards.len()))
                 .accepts_payload(|_: &App, payload| payload.is::<CardKey>())
@@ -442,9 +430,8 @@ fn taskboard(s: &App, k: &Kit) -> El {
     col().w_full().grow(1.0).min_h(0.0).child(board).child(board_foot(s, k))
 }
 
-/// One footer bar for the taskboard: the drag/keyboard hint when nothing is selected, the
-/// selected card and its quiet actions when one is, then the account chip. It replaces the old
-/// separate hint row plus footer.
+/// One footer bar for the taskboard: the drag hint when nothing is selected, otherwise the
+/// selected card and its actions, then the account chip.
 fn board_foot(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
     let selected = s.selected_index();
@@ -524,7 +511,7 @@ fn board_foot(s: &App, k: &Kit) -> El {
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
-    let t = tone(k.dark);
+    let red = Role::Red.tone(active().theme, k.dark);
     let page = col().key("sprint").w_full().grow(1.0).min_h(0.0);
     if s.project.is_none() {
         return page.child(data_table::choose_project(s, k, "A sprint belongs to one project."));
@@ -533,29 +520,28 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         return page.child(
             empty(k, "The sprint did not load", "The reason is below.")
                 .child(
-                    col()
+                    controls::callout(k, Role::Red)
                         .key("sprint-error")
                         .max_w(720.0)
-                        .px(space::XL)
-                        .child(words(error.clone(), body_style(), t.danger).wrap().selectable(true)),
+                        .child(words(error.clone(), body_style(), red.label).wrap().selectable(true)),
                 )
                 .child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.reload_board()).build(k).key("sprint-retry")),
         );
     }
-    let page = page.child(head(s, k, layer)).child(rule(k)).child(totals(s, k)).child(rule(k));
+    let page = page.child(head(s, k, layer)).child(rule(k)).child(totals(s, k));
     if s.board.loading && s.board.rows.is_empty() {
-        return page.child(empty(k, "Reading the sprint", "The items show when Azure DevOps answers."));
+        return page.child(rule(k)).child(empty(k, "Reading the sprint", "The items show when Azure DevOps answers."));
     }
     if s.board.current().is_none() {
-        return page.child(empty(k, "No sprints", "This team has no sprints in Azure DevOps."));
+        return page.child(rule(k)).child(empty(k, "No sprints", "This team has no sprints in Azure DevOps."));
     }
     if s.board.rows.is_empty() {
-        return page.child(nothing(s, k)).child(foot(s, k));
+        return page.child(rule(k)).child(nothing(s, k)).child(foot(s, k));
     }
     if s.board.taskboard {
-        return page.child(taskboard(s, k));
+        return page.child(rule(k)).child(taskboard(s, k));
     }
-    let span = window - s.rail_w();
+    let span = window - s.rail_w(window);
     let room = span - 1.0 - split_panes::shown(s, Pane::Preview, window, span);
     let (cols, _) = columns(s, room - 16.0);
     let list = col().key("sprint-list").h_full().child(data_table::table(s, k, Screen::Sprint, cols, true)).child(foot(s, k));

@@ -7,9 +7,9 @@ use xtstack_core::storage::saved_settings::{PR_COLUMNS_OFF, TableDensity};
 
 use crate::app::{App, Screen, missing_plan, plan_gaps, short_time};
 use crate::settings::settings_state::TableColumnChoice;
-use crate::widgets::controls::{chevron, combo, dot, kind_chip, person_avatar_fit, status, words};
+use crate::widgets::controls::{boxed, check_box, chevron, combo, dot, kind_chip, person_avatar_fit, status, words};
 use crate::widgets::icons;
-use crate::widgets::theme::{space, table_style, tone};
+use crate::widgets::theme::{corner, space, table_style, tone};
 use crate::widgets::type_styles::{body_medium_style, body_style};
 
 /// Identity columns stay visible so every row remains recognisable in every table.
@@ -176,8 +176,55 @@ impl Col {
             "System.ChangedDate" | "System.CreatedDate" => (112.0, 9),
             _ => (100.0, 8),
         };
-        Some(Col::new(reference, &label.to_uppercase(), width, drop))
+        Some(Col::new(reference, &header_case(label), width, drop))
     }
+}
+
+/// Column headers are sentence case, like the Columns menu. Words written in capitals (ID) stay so.
+fn header_case(label: &str) -> String {
+    let joined = label
+        .split(' ')
+        .map(|word| if word.len() > 1 && word.chars().all(|c| c.is_ascii_uppercase()) { word.to_owned() } else { word.to_lowercase() })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => joined,
+    }
+}
+
+/// The first column of each table: a box that selects the row. It is not a column that the user can
+/// move, hide or resize, so the settings do not know it.
+pub const BOX: &str = "box";
+const BOX_W: f32 = 40.0;
+
+/// The saved order with the boxes in front. An empty order stays empty: the declared order.
+pub fn boxes_first(order: Vec<String>) -> Vec<String> {
+    if order.is_empty() { order } else { std::iter::once(BOX.to_owned()).chain(order).collect() }
+}
+
+pub fn without_boxes(order: &[String]) -> Vec<String> {
+    order.iter().filter(|id| *id != BOX).cloned().collect()
+}
+
+/// Adds the boxes to a table, with a box in the header for all listed rows.
+pub fn with_boxes(table: Table<App>, s: &App, k: &Kit, home: Screen) -> Table<App> {
+    let all = row_box(k, "box-all".into(), "Select all listed rows".into(), s.all_marked(home), move |s| s.flip_all_marks(home));
+    table.column(TableColumn::new(BOX, "").label("Select").width(BOX_W).min(BOX_W).max(BOX_W).resizable(false)).header_el(BOX, all)
+}
+
+pub fn row_box(k: &Kit, key: String, name: String, on: bool, flip: impl Fn(&mut App) + 'static) -> El {
+    row()
+        .key(key)
+        .size(24.0, 28.0)
+        .items_center()
+        .role("checkbox")
+        .label(name)
+        .checked(on)
+        .focusable(true)
+        .on_press(move |s: &mut App, _: &mut Tx| flip(s))
+        .child(check_box(k, on, true))
 }
 
 const TITLE_MIN: f32 = 200.0;
@@ -187,6 +234,7 @@ pub fn fit(cols: Vec<Col>, room: f32) -> (Vec<Col>, usize) {
 }
 
 pub fn fit_with(mut cols: Vec<Col>, room: f32, title_min: f32) -> (Vec<Col>, usize) {
+    let room = room - TABLE_INSET - BOX_W;
     let need = |cols: &[Col]| cols.iter().map(|c| if c.width == 0.0 { title_min } else { c.width }).sum::<f32>();
     let mut dropped = 0;
     while cols.len() > 1 && need(&cols) > room {
@@ -199,9 +247,9 @@ pub fn fit_with(mut cols: Vec<Col>, room: f32, title_min: f32) -> (Vec<Col>, usi
     (cols, dropped)
 }
 
-/// Row and header heights for a data table. Compact is the original 44 px Night Ascent row;
+/// Row and header heights for a data table. Compact is the original 44 px row;
 /// Comfortable gives each row 60 px and Spacious opens it to 80 px, so the three choices read as
-/// clearly different densities rather than small steps around the old default.
+/// clearly different densities.
 pub const COMPACT_METRICS: (f32, f32) = (44.0, 44.0);
 
 pub const COMFORTABLE_METRICS: (f32, f32) = (60.0, 48.0);
@@ -228,7 +276,6 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
     let item = &s.items[index];
     let key = s.item_key(index);
     let edited = s.is_edited(&key);
-    let marked = s.marked.contains(&key);
     let hours = |value: Option<xtstack_core::model::Hours>, name: &str| {
         if s.home == Screen::Sprint && crate::sprint::sprint_state::is_done(&item.state) {
             return Cell::text("");
@@ -243,16 +290,16 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
         "org" => Cell::text(item.org.clone()).muted(),
         "id" | "System.Id" => Cell::text(item.id.to_string()).mono(),
         "type" | "System.WorkItemType" => Cell::el(kind_chip(k, item.kind.clone())),
-        "title" | "System.Title" if edited || marked => {
-            let mut line = row().w_full().min_w(0.0).gap(space::SM).items_center();
-            if marked {
-                line = line.child(words("\u{2713}", body_style(), t.ink).key("marked").label("Marked"));
-            }
-            if edited {
-                line = line.child(dot(t.marker).key("unsent").label("Unsent changes"));
-            }
-            line = line.child(words(item.title.clone(), body_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate());
-            Cell::el(line).label(if edited { format!("{} (unsent changes)", item.title) } else { item.title.clone() })
+        BOX => {
+            let (on, name) = (s.marked.contains(&key), format!("Select {}", item.id));
+            Cell::el(row_box(k, format!("box-{key}"), name, on, move |s| s.flip_mark(&key)))
+        }
+        "title" | "System.Title" if edited => {
+            let line = row().w_full().min_w(0.0).gap(space::SM).items_center();
+            let line = line
+                .child(dot(t.marker).key("unsent").label("Unsent changes"))
+                .child(words(item.title.clone(), body_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate());
+            Cell::el(line).label(format!("{} (unsent changes)", item.title))
         }
         "title" | "System.Title" => Cell::el(
             row().w_full().min_w(0.0).child(words(item.title.clone(), body_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate()),
@@ -292,7 +339,7 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
     }
 }
 
-/// The quiet `Columns N` button and its checklist popover: the same settings as Settings > Tables,
+/// The `Columns N` button and its checklist popover: the same settings as Settings > Tables,
 /// one click away from the list it changes. Toggling keeps the popover open; Escape closes it.
 pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
@@ -306,13 +353,12 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
     let shown = s.table_visible_count(home);
     let active = open || s.table_customized(home);
     let ink = if active { t.ink } else { t.second };
-    let trigger = row()
+    let trigger = boxed(k, open, row())
         .key(key)
-        .h(28.0)
-        .px(space::DENSE)
+        .h(30.0)
+        .px(space::MD)
         .gap(space::SM)
         .items_center()
-        .radius(999.0)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("Columns, {shown} shown"))
@@ -392,11 +438,19 @@ pub fn list_style(s: &App, k: &Kit) -> TableStyle {
     let (row_height, header_height) = density_metrics(s.dash.settings.tables.density);
     style.row_height = row_height;
     style.header_height = header_height;
-    // The selected row is a Night Band lift on the canvas; on daylight that is Ice (`t.lift`),
-    // on night the chosen Navy Ink. A 2px marker rule at the left edge carries the cursor.
     style.selected = if k.dark { t.chosen } else { t.lift };
     style
 }
+
+/// The card around a table. Every full-size list uses it, so the lists look like the cards of Home
+/// and Repos. `TABLE_INSET` is the width it takes from the columns.
+pub fn framed(k: &Kit, table: El) -> El {
+    let t = tone(k.dark);
+    let card = col().w_full().grow(1.0).min_h(0.0).radius(corner::CARD).clip_rounded(corner::CARD).border(1.0, t.hairline);
+    col().w_full().grow(1.0).min_h(0.0).px(space::XL).py(space::LG).child(card.child(table.w_full().grow(1.0).min_h(0.0)))
+}
+
+pub const TABLE_INSET: f32 = 2.0 * (space::XL - space::MD);
 
 pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool) -> El {
     let kc = k.clone();
@@ -422,14 +476,10 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
     })
     .row(move |s: &App, i, el| {
         let key = s.item_key(s.row_in(home, i));
-        let marker = tone(kr.dark).marker;
-        let el = if s.selected.as_deref() == Some(key.as_str()) {
-            // `border_sides` paints inside the row and takes no layout space, so the rule
-            // never shifts the columns between rows. Order is [top, right, bottom, left].
-            el.border_sides([0.0, 0.0, 0.0, 2.0], marker)
-        } else {
-            el
-        };
+        // The last row has no rule: the card border closes the table.
+        // `border_sides` paints inside the row and takes no layout space.
+        let last = i + 1 == s.rows_in(home);
+        let el = if last { el } else { el.border_sides([0.0, 0.0, 1.0, 0.0], tone(kr.dark).hairline) };
         el.on_press(move |s: &mut App, tx: &mut Tx| {
             s.open_item_key(&key);
             s.focus_screen(tx);
@@ -449,6 +499,7 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
     if home != Screen::Query || (!s.queries.show_text && s.queries.text_only.is_none()) {
         table = table.on_reorder(move |s: &mut App, _, _, _| s.table_reordered(home));
     }
+    table = with_boxes(table, s, k, home);
     for col in cols {
         let mut made = col.column();
         if number(&col.id) {
@@ -471,7 +522,7 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
             );
     }
     table = table.on_sort(move |s: &mut App, column, dir, _| s.sort_list(home, column, dir == SortDir::Descending));
-    table.build(s, k).px(space::MD).grow(1.0).min_h(0.0)
+    framed(k, table.build(s, k))
 }
 
 pub fn choose_project(s: &App, k: &Kit, why: &'static str) -> El {
@@ -480,17 +531,13 @@ pub fn choose_project(s: &App, k: &Kit, why: &'static str) -> El {
     for (i, choice) in s.projects.iter().take(10).enumerate() {
         let id = choice.id();
         list = list.child(
-            crate::widgets::controls::pill_exact(
-                k,
-                &format!("{} / {}", choice.org, choice.project),
-                crate::widgets::controls::Look::Outline,
-            )
-            .on_press(move |s: &mut App, tx: &mut rune::Tx| {
-                s.choose_project(&id);
-                s.focus_screen(tx);
-            })
-            .build(k)
-            .key(format!("choose-project-{i}")),
+            crate::widgets::controls::pill(k, &format!("{} / {}", choice.org, choice.project), crate::widgets::controls::Look::Outline)
+                .on_press(move |s: &mut App, tx: &mut rune::Tx| {
+                    s.choose_project(&id);
+                    s.focus_screen(tx);
+                })
+                .build(k)
+                .key(format!("choose-project-{i}")),
         );
     }
     if s.projects.len() > 10 {

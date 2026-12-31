@@ -96,11 +96,6 @@ impl App {
         }
     }
 
-    pub fn mark_all(&mut self) {
-        let keys: Vec<String> = (0..self.listed_len().min(200)).filter_map(|at| self.listed_at(at)).map(|i| self.item_key(i)).collect();
-        self.marked.extend(keys);
-    }
-
     pub fn shared_states(&self, items: &[String]) -> Vec<String> {
         let mut out: Option<Vec<String>> = None;
         for index in items.iter().filter_map(|k| self.index_of(k)) {
@@ -121,7 +116,7 @@ impl App {
         let same =
             items.iter().filter_map(|k| self.index_of(k)).all(|i| self.items[i].org == place.org && self.items[i].project == place.project);
         if !same {
-            self.notice = Some("The marked items are in different projects. Mark items of one project.".into());
+            self.notice = Some("The selected items are in different projects. Select items of one project.".into());
             return;
         }
         if let Some(edited) = items.iter().find(|k| self.is_edited(k)) {
@@ -185,12 +180,12 @@ impl App {
             patches.push(patch);
         }
         if patches.is_empty() {
-            self.notice = Some("The marked items already have these values.".into());
+            self.notice = Some("The selected items already have these values.".into());
             return;
         }
         let count = patches.len();
         let mut plan = Plan::new(
-            "CHANGE ITEMS",
+            "Change items",
             format!("{} / {}", place.org, place.project),
             format!("Update {count} {}", if count == 1 { "item" } else { "items" }),
             Write::UpdateMany { patches, before: Vec::new() },
@@ -285,7 +280,7 @@ impl App {
         let count = items.len();
         let about = format!("{} {} \u{00B7} {}", parent.org, parent.id, parent.title);
         let mut plan = Plan::new(
-            "BREAK DOWN",
+            "Break down",
             about,
             format!("Create {count} {}", if count == 1 { "task" } else { "tasks" }),
             Write::Create { place, items, before: Vec::new() },

@@ -19,6 +19,8 @@ pub enum Command {
     MarkAll,
     ChangeMarked,
     BreakDown,
+    StartTask,
+    Resolve,
     CopyLink,
     Accounts,
     Settings,
@@ -35,9 +37,11 @@ impl Command {
             Command::Review => "Review changes of the open item",
             Command::Submit => "Submit the open review",
             Command::Edited => "Show items with unsent changes",
-            Command::MarkAll => "Mark all listed items",
-            Command::ChangeMarked => "Change the marked items",
+            Command::MarkAll => "Select all listed rows",
+            Command::ChangeMarked => "Change fields of the selected items",
             Command::BreakDown => "Break down the open item into tasks",
+            Command::StartTask => "Start task",
+            Command::Resolve => "Resolve the pull requests",
             Command::CopyLink => "Copy the link",
             Command::Accounts => "Accounts, PATs and projects",
             Command::Settings => "Settings",
@@ -70,12 +74,15 @@ pub struct Palette {
     pub notes: Vec<String>,
 }
 
-const SCREENS: [(Screen, &str); 5] = [
+const SCREENS: [(Screen, &str); 8] = [
     (Screen::Home, "Home"),
     (Screen::Work, "My work"),
     (Screen::PrList, "Pull requests"),
     (Screen::Sprint, "Sprint"),
     (Screen::Query, "Query"),
+    (Screen::Board, "Board"),
+    (Screen::Repos, "Repos"),
+    (Screen::Runs, "Runs"),
 ];
 
 impl App {
@@ -182,10 +189,10 @@ impl App {
         if !self.edited_keys().is_empty() {
             out.push(Command::Edited);
         }
-        if self.can_write() && matches!(self.screen, Screen::Work | Screen::Query | Screen::Sprint) {
+        if matches!(self.screen, Screen::Work | Screen::Query | Screen::Sprint | Screen::PrList) {
             out.push(Command::MarkAll);
         }
-        if !self.marked.is_empty() {
+        if self.can_write() && !self.marked.is_empty() {
             out.push(Command::ChangeMarked);
         }
         if self.can_write()
@@ -193,6 +200,9 @@ impl App {
             && self.selected_index().is_some_and(|i| self.items[i].kind != "Task")
         {
             out.push(Command::BreakDown);
+        }
+        if let Some(first) = self.task_subjects().first() {
+            out.push(if first.repo.is_some() { Command::Resolve } else { Command::StartTask });
         }
         if self.selected.is_some() || self.screen == Screen::PrReview {
             out.push(Command::CopyLink);
@@ -290,7 +300,7 @@ impl App {
         }
     }
 
-    fn run_command(&mut self, command: Command, tx: &mut Tx) {
+    pub(crate) fn run_command(&mut self, command: Command, tx: &mut Tx) {
         match command {
             Command::NewPull => {
                 self.show(Screen::PrList, tx);
@@ -305,9 +315,11 @@ impl App {
                 self.show_edited();
                 self.focus_screen(tx);
             }
-            Command::MarkAll => self.mark_all(),
+            Command::MarkAll if !self.all_marked(self.screen) => self.flip_all_marks(self.screen),
+            Command::MarkAll => {}
             Command::ChangeMarked => self.open_many(),
             Command::BreakDown => self.open_split(tx),
+            Command::StartTask | Command::Resolve => self.start_task_here(),
             Command::CopyLink => self.copy_link(tx),
             Command::Accounts => self.open_accounts(tx),
             Command::Settings => self.open_settings(tx),

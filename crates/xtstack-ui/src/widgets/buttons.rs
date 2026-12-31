@@ -3,10 +3,10 @@ use rune_kit::Kit;
 
 use crate::app::App;
 use crate::widgets::controls::{Look, pill, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::body_medium_style;
 
-/// A secondary text action with no pill padding: Host Grotesk sentence case, a cell tint on
+/// A secondary text action with no pill padding: sentence case, a cell tint on
 /// hover, and a 28px row so the touch target stays comfortable while the ink lines up with the
 /// column edge. Decision pills (Resolve, Comment, Submit, Complete) keep their pill outline.
 pub(crate) fn quiet(k: &Kit, key: impl Into<String>, name: &str, help: &str, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
@@ -17,7 +17,7 @@ pub(crate) fn quiet(k: &Kit, key: impl Into<String>, name: &str, help: &str, act
         .h(28.0)
         .px(space::XS)
         .items_center()
-        .radius(2.0)
+        .radius(corner::ROW)
         .hover_fill(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }))
         .role("button")
         .label(name.to_owned())
@@ -46,7 +46,7 @@ pub(crate) fn quiet_if(
             .h(28.0)
             .px(space::XS)
             .items_center()
-            .radius(2.0)
+            .radius(corner::ROW)
             .role("button")
             .label(name.to_owned())
             .disabled(true)

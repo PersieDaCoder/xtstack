@@ -16,23 +16,10 @@ impl Hex {
     }
 }
 
-pub const NIGHT: Hex = Hex(0x030813);
-pub const NIGHT_BAND: Hex = Hex(0x07101F);
-pub const NAVY_INK: Hex = Hex(0x0B1A33);
 pub const SNOW: Hex = Hex(0xFFFFFF);
-pub const ICE: Hex = Hex(0xF3F5F9);
-pub const MIST: Hex = Hex(0xA9B4CC);
-pub const DIM_NIGHT: Hex = Hex(0x76839F);
-pub const SLATE: Hex = Hex(0x4A5670);
 pub const BRAND_NAVY: Hex = Hex(0x103060);
 pub const AMBER: Hex = Hex(0xF8C000);
 pub const AMBER_HI: Hex = Hex(0xFFD23D);
-pub const GLACIER: Hex = Hex(0x2E6BF0);
-pub const GLACIER_INK: Hex = Hex(0x2766EF);
-pub const LIMB_MID: Hex = Hex(0x6F9AF5);
-pub const LIMB_PALE: Hex = Hex(0xDBE6FD);
-pub const ERROR: Hex = Hex(0xFF9A7A);
-pub const DEEP_RED: Hex = Hex(0xB42318);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Tone {
@@ -72,74 +59,77 @@ pub struct Tone {
     pub scrim: Color,
 }
 
-fn night_ascent(dark: bool) -> Tone {
+/// The default family: a white canvas, grey hairlines and one near-black action. Its saved name
+/// stays `night-ascent`, so settings files from before the redesign still load.
+fn studio(dark: bool) -> Tone {
     if dark {
         Tone {
             dark,
-            canvas: NIGHT.color(),
-            panel: NIGHT_BAND.color(),
-            lift: NAVY_INK.color(),
-            float: NIGHT_BAND.color(),
-            chosen: NAVY_INK.color(),
-            ink: SNOW.color(),
-            second: MIST.color(),
-            third: DIM_NIGHT.color(),
-            hairline: SNOW.alpha(0.12),
-            marker: AMBER.color(),
-            danger: ERROR.color(),
-            active: LIMB_MID.color(),
-            active_dot: GLACIER.color(),
-            code: LIMB_MID.color(),
-            fill: SNOW.color(),
-            on_fill: NAVY_INK.color(),
-            fill_hover: LIMB_PALE.color(),
-            fill_pressed: MIST.color(),
-            outline: SNOW.alpha(0.32),
-            hero: BRAND_NAVY.color(),
-            on_hero: SNOW.color(),
-            on_hero_muted: LIMB_PALE.color(),
-            on_hero_marker: AMBER.color(),
-            on_hero_danger: ERROR.color(),
-            avatar: BRAND_NAVY.color(),
-            on_avatar: SNOW.color(),
-            added: GLACIER.color(),
-            diff_add: [0.16, 0.24, 0.38],
+            canvas: Hex(0x121316).color(),
+            panel: Hex(0x17181C).color(),
+            lift: Hex(0x24262B).color(),
+            float: Hex(0x1B1C21).color(),
+            chosen: Hex(0x24262B).color(),
+            ink: Hex(0xF5F6F7).color(),
+            second: Hex(0xB6BAC3).color(),
+            third: Hex(0x9AA0AB).color(),
+            hairline: SNOW.alpha(0.10),
+            marker: Hex(0x7DB0FF).color(),
+            danger: Hex(0xFF8A80).color(),
+            active: Hex(0x7DB0FF).color(),
+            active_dot: Hex(0x3B94FF).color(),
+            code: Hex(0x9CC4FF).color(),
+            fill: Hex(0xF5F6F7).color(),
+            on_fill: Hex(0x111827).color(),
+            fill_hover: Hex(0xDDE0E5).color(),
+            fill_pressed: Hex(0xB6BAC3).color(),
+            outline: SNOW.alpha(0.24),
+            hero: Hex(0x17181C).color(),
+            on_hero: Hex(0xF5F6F7).color(),
+            on_hero_muted: Hex(0xB6BAC3).color(),
+            on_hero_marker: Hex(0x7DB0FF).color(),
+            on_hero_danger: Hex(0xFF8A80).color(),
+            avatar: Hex(0x34373E).color(),
+            on_avatar: Hex(0xF5F6F7).color(),
+            added: Hex(0x2FBF71).color(),
+            diff_add: [0.12, 0.18, 0.30],
             diff_cut: [0.10, 0.15, 0.22],
-            scrim: NIGHT.alpha(0.6),
+            scrim: Hex(0x000000).alpha(0.55),
         }
     } else {
         Tone {
             dark,
             canvas: SNOW.color(),
-            panel: ICE.color(),
-            lift: ICE.color(),
+            panel: Hex(0xFAFAFA).color(),
+            lift: Hex(0xF3F4F6).color(),
             float: SNOW.color(),
-            chosen: SNOW.color(),
-            ink: NAVY_INK.color(),
-            second: SLATE.color(),
-            third: SLATE.color(),
-            hairline: NAVY_INK.alpha(0.12),
-            marker: BRAND_NAVY.color(),
-            danger: DEEP_RED.color(),
-            active: GLACIER_INK.color(),
-            active_dot: GLACIER.color(),
-            code: BRAND_NAVY.color(),
-            fill: BRAND_NAVY.color(),
+            // 6% black over the white canvas.
+            chosen: Hex(0xF0F0F0).color(),
+            ink: Hex(0x111827).color(),
+            second: Hex(0x4B5563).color(),
+            third: Hex(0x5F6673).color(),
+            hairline: Hex(0xE5E7EB).color(),
+            marker: Hex(0x1D5FD6).color(),
+            danger: Hex(0xC81E1E).color(),
+            active: Hex(0x1D5FD6).color(),
+            active_dot: Hex(0x1283FF).color(),
+            code: Hex(0x1D4ED8).color(),
+            fill: Hex(0x111827).color(),
             on_fill: SNOW.color(),
-            fill_hover: BRAND_NAVY.color(),
-            fill_pressed: NAVY_INK.color(),
-            outline: NAVY_INK.alpha(0.32),
-            hero: BRAND_NAVY.color(),
-            on_hero: SNOW.color(),
-            on_hero_muted: LIMB_PALE.color(),
-            on_hero_marker: LIMB_PALE.color(),
-            on_hero_danger: ERROR.color(),
-            avatar: BRAND_NAVY.color(),
-            on_avatar: SNOW.color(),
-            added: GLACIER.color(),
+            fill_hover: Hex(0x1F2937).color(),
+            fill_pressed: Hex(0x374151).color(),
+            outline: Hex(0xD1D5DB).color(),
+            hero: Hex(0xFAFAFA).color(),
+            on_hero: Hex(0x111827).color(),
+            on_hero_muted: Hex(0x4B5563).color(),
+            on_hero_marker: Hex(0x1D5FD6).color(),
+            on_hero_danger: Hex(0xC81E1E).color(),
+            avatar: Hex(0xE5E7EB).color(),
+            on_avatar: Hex(0x374151).color(),
+            added: Hex(0x19A86B).color(),
             diff_add: [0.08, 0.14, 0.24],
-            diff_cut: [0.07, 0.12, 0.20],
-            scrim: NAVY_INK.alpha(0.4),
+            diff_cut: [0.06, 0.11, 0.18],
+            scrim: Hex(0x111827).alpha(0.32),
         }
     }
 }
@@ -363,7 +353,7 @@ fn catppuccin(dark: bool) -> Tone {
 
 pub fn tone_for(theme: ThemeChoice, dark: bool) -> Tone {
     match theme {
-        ThemeChoice::NightAscent => night_ascent(dark),
+        ThemeChoice::NightAscent => studio(dark),
         ThemeChoice::Gruvbox => gruvbox(dark),
         ThemeChoice::Kanagawa => kanagawa(dark),
         ThemeChoice::Catppuccin => catppuccin(dark),

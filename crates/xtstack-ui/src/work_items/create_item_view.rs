@@ -4,10 +4,11 @@ use rune_kit::{Dialog, Kit, TextInput};
 use crate::app::App;
 use crate::shell::write_plan_view::{mark, snag, who};
 use crate::widgets::controls::{
-    Look, Picker, avatar_at, fact, field, icon_pill, never_enter, note, picker_full, pill, rule, section_title, send_key, value, words,
+    Look, Picker, avatar_at, callout, fact, field, icon_pill, never_enter, note, picker_full, pill, rule, section_title, send_key, value,
+    words,
 };
 use crate::widgets::prose_editor;
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{Role, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_style};
 use crate::work_items::create_item_state::{CREATE_TITLE, KINDS, NewItem};
 use crate::work_items::field_picker_state::Slot;
@@ -174,7 +175,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("create-review-open"),
         );
-    let title = if form.parent.is_some() { "ADD TASK" } else { "NEW ITEM" };
+    let title = if form.parent.is_some() { "Add task" } else { "New item" };
     Dialog::new("create", title)
         .open(true)
         .width(720.0)
@@ -201,7 +202,9 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
         .children(snag(s, k));
     if s.create_expired() {
         body = body.child(
-            words("This review is older than 15 minutes. Go back and review it again.", body_style(), t.danger).key("expired").wrap(),
+            callout(k, Role::Red)
+                .key("expired")
+                .child(words("This review is older than 15 minutes. Go back and review it again.", body_style(), t.danger).wrap()),
         );
     }
     let hours = xtstack_core::model::Hours::parse(&form.estimate.text).map_or("Not set".to_owned(), |h| format!("{h} h"));
@@ -264,7 +267,7 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
                 .build(k)
                 .key("create-confirm"),
         ));
-    Dialog::new("create-review", "REVIEW NEW ITEM")
+    Dialog::new("create-review", "Review new item")
         .open(true)
         .width(720.0)
         .fit()

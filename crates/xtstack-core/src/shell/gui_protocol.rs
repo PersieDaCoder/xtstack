@@ -15,6 +15,9 @@ pub enum Place {
     Sprint,
     Query,
     Prs,
+    Board,
+    Repos,
+    Runs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

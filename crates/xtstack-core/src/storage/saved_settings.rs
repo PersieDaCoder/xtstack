@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::home::home_data::Switches;
+use crate::runs::run_model::RunSettings;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +20,8 @@ pub struct Settings {
     pub dark: Option<bool>,
     /// Lets `xtstack gui` move the running app. Off until the user turns it on in Settings.
     pub agents: bool,
+    /// Where the workflows of the work items run.
+    pub runs: RunSettings,
 }
 
 impl Default for Settings {
@@ -34,6 +37,7 @@ impl Default for Settings {
             sidebar_open: true,
             dark: None,
             agents: false,
+            runs: RunSettings::default(),
         }
     }
 }

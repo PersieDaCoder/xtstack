@@ -4,9 +4,10 @@ use rune_kit::{Dialog, Kit};
 use crate::app::App;
 use crate::settings::app_update_state::{InstallState, UpdateState};
 use crate::settings::settings_appearance_view::{font_section, mode_section, size_section, theme_section};
+use crate::settings::settings_runs_view::runs_section;
 use crate::settings::settings_tables_view::table_section;
-use crate::widgets::controls::{Look, never_enter, pill, rule, section_title, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{Look, check_box, never_enter, pill, rule, section_title, words};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_small_style, body_style, data_style};
 
 const WIDTH: f32 = 1120.0;
@@ -28,7 +29,7 @@ const SWITCHES: [&str; 9] = [
     "Comments and new states on my work items",
 ];
 
-/// A flat square checkbox: a hairline square at rest, a marker square and tick when on.
+/// A checkbox with its name.
 pub fn check_line(k: &Kit, key: String, name: &str, on: bool, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     check_control(k, key, name, on, "", true, act)
 }
@@ -44,12 +45,12 @@ pub(crate) fn check_control(
 ) -> El {
     let t = tone(k.dark);
     let ink = if enabled { t.ink } else { t.second };
-    let mark = if enabled { t.marker } else { t.second };
     let mut line = row()
         .key(key)
         .min_h(28.0)
         .gap(space::MD)
         .items_center()
+        .radius(corner::ROW)
         .hover_fill(t.ink.alpha(0.04))
         .role("checkbox")
         .label(name.to_owned())
@@ -62,15 +63,7 @@ pub(crate) fn check_control(
                 act(s, tx);
             }
         })
-        .child(
-            row()
-                .size(16.0, 16.0)
-                .items_center()
-                .justify_center()
-                .radius(2.0)
-                .border(1.0, if on { mark } else { t.hairline })
-                .children(on.then(|| words("\u{2713}", body_style(), mark))),
-        )
+        .child(check_box(k, on, enabled))
         .child(words(name.to_owned(), body_style(), ink));
     if !help.is_empty() {
         line = line.help(help.to_owned());
@@ -297,7 +290,7 @@ fn agents_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("agents-confirm"),
         ));
-    Dialog::new("agents", "LET AGENTS MOVE THIS WINDOW")
+    Dialog::new("agents", "Let agents move this window")
         .open(true)
         .width(560.0)
         .fit()
@@ -322,6 +315,7 @@ pub fn dialog(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) {
         size_section(s, k),
         section(k, "settings-tables", "Tables", "Row height and columns.", table_section(s, k)),
         notification_section(s, k),
+        runs_section(s, k),
         agent_section(s, k),
         section(k, "settings-updates", "Updates", "", update_block(s, k)),
     ];
@@ -339,7 +333,7 @@ pub fn dialog(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) {
         }
         body = body.child(group);
     }
-    Dialog::new("settings", "SETTINGS")
+    Dialog::new("settings", "Settings")
         .open(true)
         .width(width)
         .fit()

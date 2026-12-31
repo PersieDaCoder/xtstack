@@ -3,7 +3,9 @@ use rune_kit::diff::{LineRange, LineRef, Side};
 use xtstack_core::accounts::account_book::{Finding, Reach};
 use xtstack_core::accounts::account_desk::Trouble;
 use xtstack_core::model::{Area, Fault, Hours, PrStatus, Vote};
+use xtstack_core::runs::run_model::{Job, RunState, Wait};
 use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
+use xtstack_core::tasks::task_prompts::TaskKind;
 
 use crate::accounts::accounts_state::{Flow, Goal, Step};
 use crate::app::{App, Mode, Screen};
@@ -11,6 +13,7 @@ use crate::demo;
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::pull_requests::pr_page_state::PrPage;
 use crate::pull_requests::pr_review_state::{DraftComment, Target};
+use crate::tasks::start_task_state::{demo_run, item_subject};
 use crate::widgets::html_blocks::{Fidelity, fidelity};
 use crate::work_items::create_item_state::NewItem;
 
@@ -25,7 +28,14 @@ pub(crate) fn settings(s: &mut App, table: crate::settings::settings_state::Tabl
     ];
     s.dash.settings.theme = theme;
     s.dash.settings.fonts = fonts;
-    s.settings = Some(crate::settings::settings_state::SettingsForm { emails, log: crate::demo::write_log(), table, ask_agents: false });
+    s.settings = Some(crate::settings::settings_state::SettingsForm {
+        emails,
+        log: crate::demo::write_log(),
+        table,
+        ask_agents: false,
+        run_folder: TextEdit::new(""),
+    });
+    s.check_runs();
 }
 
 pub(crate) fn live(s: &mut App) {
@@ -338,4 +348,28 @@ pub(crate) fn drafted(s: &mut App) {
     ];
     s.vote = Vote::ApprovedWithSuggestions;
     s.annotate();
+}
+
+/// One run in each state that asks for something different.
+pub(crate) fn tracked_runs(s: &mut App) {
+    let steps: [(RunState, Option<&str>); 4] = [
+        (RunState::NeedsYou(Wait::Question), Some("02")),
+        (RunState::Working, Some("04")),
+        (RunState::Starting, None),
+        (RunState::Ended, Some("05")),
+    ];
+    let now = s.now();
+    s.runs.list = s
+        .items
+        .iter()
+        .take(steps.len())
+        .zip(steps)
+        .map(|(item, (state, step))| {
+            let subject = item_subject(item);
+            let kind = TaskKind::fit(std::slice::from_ref(&subject));
+            let mut run = demo_run(Job::new(kind, vec![subject], ""), now - 25 * 60_000);
+            (run.state, run.step, run.seen) = (state, step.map(str::to_owned), state != RunState::Starting);
+            run
+        })
+        .collect();
 }

@@ -4,7 +4,7 @@ use rune_kit::{Kit, SplitAxis, SplitPane};
 use crate::app::App;
 use crate::shell::split_panes_state::Pane;
 use crate::widgets::controls::words;
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::data_style;
 
 pub fn split(s: &App, k: &Kit, pane: Pane, window: f32, span: f32, main: El, side: El) -> El {
@@ -42,7 +42,7 @@ pub fn split(s: &App, k: &Kit, pane: Pane, window: f32, span: f32, main: El, sid
 fn icon(leads: bool, ink: rune::Color, on: bool) -> El {
     let bar = el().w(5.0).h_full().fill(if on { ink } else { rune::Color::TRANSPARENT });
     let bar = if leads { bar.border_sides([0.0, 1.0, 0.0, 0.0], ink) } else { bar.border_sides([0.0, 0.0, 0.0, 1.0], ink) };
-    let shell = row().size(16.0, 12.0).radius(2.0).border(1.0, ink).clip_x();
+    let shell = row().size(16.0, 12.0).radius(corner::MARK).border(1.0, ink).clip_x();
     if leads { shell.child(bar).child(row().grow(1.0)) } else { shell.child(row().grow(1.0)).child(bar) }
 }
 
@@ -58,7 +58,7 @@ pub fn hide(k: &Kit, pane: Pane) -> El {
         .size(24.0, 24.0)
         .items_center()
         .justify_center()
-        .radius(2.0)
+        .radius(corner::ROW)
         .hover_fill(t.ink.alpha(0.08))
         .role("button")
         .label(format!("Hide the {name}"))
@@ -77,7 +77,7 @@ pub fn show(k: &Kit, pane: Pane, caption: String) -> El {
         .px(space::DENSE)
         .gap(space::SM)
         .items_center()
-        .radius(999.0)
+        .radius(corner::PILL)
         .border(1.0, t.outline)
         .hover_fill(t.ink.alpha(0.08))
         .role("button")

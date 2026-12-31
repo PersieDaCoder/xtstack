@@ -5,8 +5,11 @@ use xtstack_core::accounts::account_book::{Finding, Holder, Reach};
 use crate::accounts::accounts_state::{WARN_DAYS, days_left, left_text};
 use crate::accounts::add_account_view::{flow_view, list};
 use crate::app::App;
-use crate::widgets::controls::{Look, avatar_at, chip, dot, label, never_enter, note, pill, rule, screen_title, vault, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{
+    Look, avatar_at, callout, card, check_box, chip, dot, label, never_enter, note, pill, rule, screen_title, vault, words,
+};
+use crate::widgets::design_tokens::Role;
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{
     body_long_medium_style, body_long_style, body_medium_style, body_small_style, body_style, data_style, item_title_style,
 };
@@ -61,7 +64,7 @@ pub(crate) fn quiet_danger(
         .px(space::CARD)
         .items_center()
         .justify_center()
-        .radius(999.0)
+        .radius(corner::PILL)
         .role("button")
         .label(title)
         .focusable(true)
@@ -70,7 +73,7 @@ pub(crate) fn quiet_danger(
     if disabled { button } else { button.hover_fill(t.danger.alpha(if k.dark { 0.08 } else { 0.06 })).on_press(press) }
 }
 
-/// A flat square checkbox row: a hairline square at rest, a marker square and tick when on.
+/// A checkbox row with its name.
 pub(crate) fn check_row(k: &Kit, key: String, name: String, on: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     let t = tone(k.dark);
     row()
@@ -79,21 +82,14 @@ pub(crate) fn check_row(k: &Kit, key: String, name: String, on: bool, press: imp
         .min_h(30.0)
         .gap(space::MD)
         .items_center()
+        .radius(corner::ROW)
         .hover_fill(t.ink.alpha(0.04))
         .role("checkbox")
         .label(name.clone())
         .checked(on)
         .focusable(true)
         .on_press(press)
-        .child(
-            row()
-                .size(16.0, 16.0)
-                .items_center()
-                .justify_center()
-                .radius(2.0)
-                .border(1.0, if on { t.marker } else { t.hairline })
-                .children(on.then(|| words("\u{2713}", body_style(), t.marker))),
-        )
+        .child(check_box(k, on, true))
         .child(words(name, body_style(), t.ink))
 }
 
@@ -113,30 +109,30 @@ pub(crate) fn cell(content: El, width: f32) -> El {
     row().w(width).items_center().min_w(0.0).child(content)
 }
 
+/// A failed check: a red callout with its cause and the fix.
 pub(crate) fn trouble(s: &App, k: &Kit) -> Option<El> {
     let t = tone(k.dark);
     let trouble = s.keyring.trouble.as_ref()?;
     Some(
-        row()
-            .key("accounts-trouble")
-            .w_full()
-            .px(space::LG)
-            .py(space::DENSE)
-            .gap(space::LG)
-            .items_start()
-            .fill(t.panel)
-            .border_sides([0.0, 0.0, 0.0, 2.0], t.danger)
-            .child(
-                col()
-                    .w(0.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(space::XS)
-                    .child(words("Could not check the account", item_title_style(), t.ink))
-                    .child(words(trouble.cause.clone(), body_long_style(), t.danger).wrap())
-                    .child(words(trouble.fix.clone(), body_long_style(), t.ink).wrap()),
-            )
-            .child(pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.keyring.trouble = None).build(k).key("accounts-trouble-close")),
+        callout(k, Role::Red).key("accounts-trouble").child(
+            row()
+                .w_full()
+                .gap(space::LG)
+                .items_start()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(space::XS)
+                        .child(words("Could not check the account", item_title_style(), t.ink))
+                        .child(words(trouble.cause.clone(), body_long_style(), t.danger).wrap())
+                        .child(words(trouble.fix.clone(), body_long_style(), t.ink).wrap()),
+                )
+                .child(
+                    pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.keyring.trouble = None).build(k).key("accounts-trouble-close"),
+                ),
+        ),
     )
 }
 
@@ -265,7 +261,7 @@ fn expiry_text(s: &App, k: &Kit, holder: &Holder) -> El {
 
 type Act = fn(&mut App, &str, &str, &mut Tx);
 
-fn card(s: &App, k: &Kit, holder: &Holder) -> El {
+fn account_record(s: &App, k: &Kit, holder: &Holder) -> El {
     let t = tone(k.dark);
     let id = format!("{}/{}", holder.org, holder.account);
     let on = holder.enabled;
@@ -327,15 +323,14 @@ fn card(s: &App, k: &Kit, holder: &Holder) -> El {
         .child(col().w_full().px(space::LG).pt(space::MD).pb(space::DENSE).child(access_rows(k, holder)))
 }
 
-/// One flat Night Band ledger: hairline-divided account records, not stacked cards.
+/// The accounts in one card. A hairline divides each account from the next.
 pub(crate) fn ledger(s: &App, k: &Kit, holders: &[Holder]) -> El {
-    let t = tone(k.dark);
-    let mut out = col().key("accounts-ledger").w_full().gap(0.0).fill(t.panel).border_sides([1.0, 0.0, 1.0, 0.0], t.hairline);
+    let mut out = card(k).key("accounts-ledger").gap(0.0);
     for (i, holder) in holders.iter().enumerate() {
         if i > 0 {
             out = out.child(rule(k));
         }
-        out = out.child(card(s, k, holder));
+        out = out.child(account_record(s, k, holder));
     }
     out
 }
@@ -377,7 +372,7 @@ pub fn remove_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("remove-confirm"),
         ));
-    Dialog::new("remove", "REMOVE ACCOUNT")
+    Dialog::new("remove", "Remove account")
         .open(true)
         .width(520.0)
         .fit()

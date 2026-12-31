@@ -53,17 +53,17 @@ fn replies_nest_under_the_root_with_their_own_header_and_rule() {
     assert!(group_text.to_lowercase().contains("1 reply"), "replies header is missing from the nested group: {group_text}");
 
     // The card and the replies group are visibly delimited: tinted panel with a hairline, and a
-    // tinted reply block with a left thread rule, both with the theme's 2pt radius.
+    // tinted reply block with its own hairline, both with the radii of the design tokens.
     assert!(
         card.fill.a > 0.0 && card.border_color.is_some_and(|c| c.a > 0.0),
         "thread card is not delimited: fill {:?} border {:?}",
         card.fill,
         card.border_color
     );
-    assert_eq!(card.radius, 2.0);
+    assert_eq!(card.radius, 12.0);
     assert!(group.fill.a > 0.0, "replies group has no tint: {:?}", group.fill);
-    assert!(group.border_color.is_some_and(|c| c.a > 0.0), "replies group has no left thread rule: {:?}", group.border_color);
-    assert_eq!(group.radius, 2.0);
+    assert!(group.border_color.is_some_and(|c| c.a > 0.0), "replies group has no hairline: {:?}", group.border_color);
+    assert_eq!(group.radius, 8.0, "a box inside a card has the row radius");
 }
 
 #[test]

@@ -8,8 +8,8 @@ use crate::pull_requests::pr_filter_state::is_open;
 use crate::pull_requests::pr_page_state::thread_name;
 use crate::pull_requests::pr_review_state::{COMPOSE_KEY, Compose, DraftComment, Target};
 use crate::widgets::buttons::{primary_or_outline, quiet};
-use crate::widgets::controls::{Look, chip, dot, field, label, note, person_avatar, pill, section_title, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{Look, card, chip, dot, field, label, note, person_avatar, pill, section_title, words};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_semibold_style, body_small_style, body_style, data_style};
 
 fn composer(k: &Kit, compose: &Compose) -> El {
@@ -155,9 +155,9 @@ fn reply_comment(s: &App, k: &Kit, thread_id: u32, index: usize, comment: &Comme
         .child(crate::widgets::prose_editor::prose(s, k, &comment.body, body_long_style()))
 }
 
-/// The replies of one thread, nested in a tinted block with a left thread rule so a reply never
-/// reads as another top-level comment. The group header and rule only appear when the thread has
-/// replies, a reply draft, or a reply composer.
+/// The replies of one thread, in a tinted block with a hairline border so a reply never reads as
+/// another top-level comment. The block only appears when the thread has replies, a reply draft or
+/// a reply composer. The count header shows only when there are replies.
 fn replies(s: &App, k: &Kit, thread: &Thread) -> Option<El> {
     let t = tone(k.dark);
     let id = thread.id;
@@ -172,12 +172,12 @@ fn replies(s: &App, k: &Kit, thread: &Thread) -> Option<El> {
         .w_full()
         .min_w(0.0)
         .gap(space::MD)
-        .pl(space::LG)
-        .pr(space::MD)
+        .px(space::LG)
         .py(space::MD)
-        .radius(2.0)
+        .radius(corner::ROW)
+        .clip_rounded(corner::ROW)
         .fill(t.ink.alpha(0.035))
-        .border_sides([0.0, 0.0, 0.0, 2.0], t.outline);
+        .border(1.0, t.hairline);
     if count > 0 {
         let name = if count == 1 { "1 reply".to_owned() } else { format!("{count} replies") };
         group =
@@ -206,7 +206,7 @@ fn thread_card(s: &App, k: &Kit, thread: &Thread) -> El {
         .gap(space::SM)
         .px(space::LG)
         .py(space::MD)
-        .radius(2.0)
+        .radius(corner::CARD)
         .fill(t.panel)
         .border(1.0, t.hairline)
         .child(
@@ -295,24 +295,22 @@ pub(crate) fn comments(s: &App, k: &Kit, _layer: &mut Vec<El>) -> El {
     );
     if let Some(compose) = s.compose.as_ref().filter(|c| !matches!(c.target, Target::Reply(_))) {
         out = out.child(
-            col()
+            card(k)
                 .key("compose-pr")
-                .w_full()
                 .gap(space::SM)
+                .px(space::LG)
                 .py(space::MD)
-                .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                 .child(words(compose_place(s, compose), data_style(), t.second))
                 .child(composer(k, compose)),
         );
     }
     for draft in s.drafts.iter().filter(|d| !matches!(d.target, Target::Reply(_))) {
         out = out.child(
-            col()
+            card(k)
                 .key(format!("draft-{}", draft.id))
-                .w_full()
                 .gap(space::XS)
+                .px(space::LG)
                 .py(space::MD)
-                .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                 .child(words(draft_place(draft), data_style(), t.second))
                 .child(draft_card(k, draft)),
         );

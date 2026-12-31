@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::time::SystemTime;
 
-use rune::{App, Chrome, CloseResponse, QuitResponse};
+use rune::{App, CloseResponse, QuitResponse, Titlebar, WindowBackdrop};
 use xtstack_core::accounts::account_desk::Desk;
 use xtstack_core::ado_http::cache::Cached;
 use xtstack_core::ado_http::client::UreqTransport;
@@ -23,13 +23,19 @@ const APP_ID: &str = "dev.xtstack.app";
 
 const LIVE_BY_DEFAULT: bool = !cfg!(debug_assertions);
 
-const WINDOW: Chrome = Chrome { full_size_content: false, ..Chrome::DEFAULT };
-
 const HELP: &str = "xtstack-gui [--demo | --live | --paths | --keychain-smoke]
   --demo            invented data, no network (default in a debug build)
   --live            data from Azure DevOps (default in a release build)
   --paths           print the folders of the app
   --keychain-smoke  write, read and delete a dummy secret in the credential store of the system";
+
+/// The app draws its own title band. macOS blurs the desktop behind the sidebar, Windows 11 uses
+/// Mica, and Linux keeps an opaque window with the plain gradient.
+fn framed(app: App<State>) -> App<State> {
+    let app =
+        app.titlebar(Titlebar::new(xtstack_ui::TOP_H).traffic_lights(16.0, 17.0)).transparent(cfg!(any(target_os = "macos", windows)));
+    if cfg!(windows) { app.window_backdrop(WindowBackdrop::Mica) } else { app }
+}
 
 fn asks_first(app: App<State>) -> App<State> {
     app.on_quit_request(|s, _| if s.may_leave() { QuitResponse::Quit } else { QuitResponse::Defer })
@@ -60,7 +66,7 @@ fn run_live() -> ExitCode {
         web = web.syncing(Some(data.join("sync.json")));
     }
     let desk = Arc::new(Desk::new(Arc::new(Reuse::new(web)), vault, &folder, Some(old_file), stamp));
-    let app = asks_first(App::new(xtstack_ui::spec(|| State::empty(Mode::Live))).chrome(WINDOW));
+    let app = asks_first(framed(App::new(xtstack_ui::spec(|| State::empty(Mode::Live)))));
     let handle = app.handle();
     let front = handle.clone();
     let handle_front = handle.clone();
@@ -134,7 +140,7 @@ fn main() -> ExitCode {
     if has("--live") || (LIVE_BY_DEFAULT && !has("--demo")) {
         return run_live();
     }
-    let app = asks_first(App::new(xtstack_ui::spec(State::demo)).chrome(WINDOW));
+    let app = asks_first(framed(App::new(xtstack_ui::spec(State::demo))));
     let handle = app.handle();
     let staged = has("--scene");
     if let Some(folders) = Folders::find() {

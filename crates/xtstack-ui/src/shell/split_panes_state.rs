@@ -96,10 +96,14 @@ impl Widths {
     }
 
     pub fn get(&self, pane: Pane, window: f32) -> f32 {
-        if pane == Pane::Preview && self.set[pane as usize].is_none() && window < 1400.0 {
-            return 340.0;
-        }
-        let (wide, narrow) = pane.defaults();
+        let (wide, narrow) = match pane {
+            // The open sidebar takes its width from the lists, so these panes start narrower.
+            Pane::Preview if window < 1400.0 => (340.0, 340.0),
+            Pane::Preview if window < 1500.0 => (360.0, 360.0),
+            Pane::Saved if window < 1500.0 => (220.0, 160.0),
+            Pane::Home if window < 1500.0 => (380.0, 380.0),
+            _ => pane.defaults(),
+        };
         self.set[pane as usize].unwrap_or(if window < NARROW { narrow } else { wide })
     }
 

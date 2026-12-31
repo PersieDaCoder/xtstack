@@ -5,8 +5,8 @@ use xtstack_core::model::{CheckState, PrOverview, PrStatus};
 
 use crate::app::App;
 use crate::widgets::buttons::quiet;
-use crate::widgets::controls::{Look, chip, dot, label, pill, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{Look, callout, chip, dot, label, pill, words};
+use crate::widgets::theme::{Role, corner, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_medium_style, body_small_style, body_style, data_style, heading_style};
 
 pub(crate) fn check_color(k: &Kit, state: CheckState) -> (rune::Color, rune::Color) {
@@ -33,7 +33,7 @@ fn quiet_danger(k: &Kit, key: &'static str, name: &'static str, help: &'static s
         .h(28.0)
         .px(space::XS)
         .items_center()
-        .radius(2.0)
+        .radius(corner::CHIP)
         .hover_fill(t.danger.alpha(if k.dark { 0.08 } else { 0.06 }))
         .role("button")
         .label(name.to_owned())
@@ -65,13 +65,13 @@ fn auto_line(s: &App, k: &Kit, o: &PrOverview, blockers: usize, falling: bool) -
         .px(space::MD)
         .gap(space::XS)
         .items_center()
-        .radius(2.0)
+        .radius(corner::CHIP)
         .fill(if on { t.active.alpha(if k.dark { 0.12 } else { 0.09 }) } else { t.ink.alpha(if k.dark { 0.05 } else { 0.04 }) })
         .border(1.0, if on { t.active.alpha(0.42) } else { t.hairline });
     let chip = if on {
         chip.child(dot(t.active))
     } else if active {
-        chip.child(row().size(6.0, 6.0).radius(3.0).border(1.0, t.third))
+        chip.child(row().size(6.0, 6.0).radius(corner::PILL).border(1.0, t.third))
     } else {
         chip.child(row().w(6.0).h(1.5).fill(t.third))
     };
@@ -222,16 +222,9 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
         n => format!("{n} files conflict with {}", o.pr.target_branch),
     };
     let heading_help = heading.clone();
-    let mut panel = col()
+    let mut panel = callout(k, Role::Red)
         .key("pr-conflict-panel")
-        .w_full()
         .gap(space::MD)
-        .px(space::LG)
-        .py(space::DENSE)
-        .fill(t.panel)
-        // A flat Night Band field with the blocker's 2px error rule; no tinted, rounded box.
-        // The hairline rows below carry the bottom edge, so the alarm colour only marks the rule.
-        .border_sides([0.0, 0.0, 0.0, 2.0], t.danger)
         .child(
             row()
                 .w_full()

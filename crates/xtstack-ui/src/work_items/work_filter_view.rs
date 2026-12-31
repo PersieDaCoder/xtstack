@@ -1,12 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 
-use rune::{El, IntoTextStr, TextEdit, Tx, col, el, icon, row};
+use rune::{El, IntoTextStr, TextEdit, Tx, col, icon, row};
 use rune_kit::{Combobox, ComboboxOption, Kit, Menu, MenuItem, TextInput};
 
 use crate::app::App;
-use crate::widgets::controls::{Look, avatar_fallback, chevron, field, hint_for, label, pill, words};
+use crate::widgets::controls::{Look, avatar_fallback, avatar_image, boxed, callout, chevron, fact, field, hint_for, pill, words};
 use crate::widgets::icons;
-use crate::widgets::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, space, tone};
+use crate::widgets::theme::{Role, corner, space, tone};
 use crate::widgets::type_styles::{body_medium_style, body_style};
 use crate::work_items::work_list_state::{Facet, SEARCH_KEY};
 
@@ -30,7 +30,7 @@ pub(crate) fn quiet_action(k: &Kit, name: impl Into<String>) -> El {
         .px(space::SM)
         .gap(space::XS)
         .items_center()
-        .radius(999.0)
+        .radius(corner::PILL)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(spoken)
@@ -38,47 +38,28 @@ pub(crate) fn quiet_action(k: &Kit, name: impl Into<String>) -> El {
         .child(words(name, body_medium_style(), t.second))
 }
 
-/// An underline-only trigger for the filter panel: one hairline under the field (ink when a
-/// value is chosen, 2px marker while its menu is open), no box around it.
-fn flat_trigger(k: &Kit, key: &'static str, width: f32, a11y: String, active: bool, open: bool) -> El {
+/// The trigger of one filter in the filter panel: a boxed picker. Its ink text marks a chosen
+/// value, and its box takes the 2px marker while the menu is open.
+fn filter_trigger(k: &Kit, key: &'static str, width: f32, a11y: String, open: bool) -> El {
     let t = tone(k.dark);
-    row()
+    boxed(k, open, row())
         .key(key)
         .h(30.0)
         .w(width)
         .px(space::MD)
         .gap(space::SM)
         .items_center()
-        .radius(2.0)
-        .border_sides(
-            [0.0, 0.0, if open { 2.0 } else { 1.0 }, 0.0],
-            if open {
-                t.marker
-            } else if active {
-                t.ink
-            } else {
-                t.outline
-            },
-        )
-        .hover_fill(t.ink.alpha(0.04))
+        .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(a11y)
         .focusable(true)
         .expanded(open)
 }
 
-/// A calm field row in the preview and the item sidebar: mono label, Host prose value, one
-/// hairline under the row. The row's rule becomes the 2px marker while its control has focus.
-pub(crate) fn fact_row(k: &Kit, name: impl IntoTextStr, value: El, active: bool) -> El {
-    let t = tone(k.dark);
-    row()
-        .w_full()
-        .min_h(FACT_ROW_H)
-        .gap(FACT_GAP)
-        .items_center()
-        .border_sides([0.0, 0.0, if active { 2.0 } else { 1.0 }, 0.0], if active { t.marker } else { t.hairline })
-        .child(col().w(FACT_LABEL_W).child(label(name, t.second).wrap()))
-        .child(col().w(0.0).grow(1.0).min_w(0.0).child(value))
+/// A field row in the preview and the item sidebar: a label column, then the value or the
+/// control. Rows are spaced by the gap and have no rule, so no line sits under a box.
+pub(crate) fn fact_row(k: &Kit, name: impl IntoTextStr, value: El) -> El {
+    fact(k, name, value)
 }
 
 fn facet_menu(s: &App, facet: Facet, trigger: El, open: bool) -> Menu {
@@ -110,7 +91,7 @@ fn panel_menu(s: &App, k: &Kit, facet: Facet, width: f32, layer: &mut Vec<El>) -
     let on = s.filters.contains_key(&facet);
     let open = s.open_menu == Some(facet.key());
     let caption = facet_caption(s, facet);
-    let trigger = flat_trigger(k, facet.key(), width, format!("Filter by {caption}"), on, open)
+    let trigger = filter_trigger(k, facet.key(), width, format!("Filter by {caption}"), open)
         .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(facet.key()) { None } else { Some(facet.key()) })
         .child(words(caption, body_style(), if on { t.ink } else { t.second }).w(0.0).grow(1.0).min_w(0.0).truncate())
         .child(chevron(if open { t.ink } else { t.second }));
@@ -147,7 +128,7 @@ fn panel_input(
     width: f32,
 ) -> El {
     let input = panel_text_input(k, name, key, hint, edit, get);
-    row().h(30.0).w(width).px(space::MD).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(field(k, edit.focused, input)))
+    row().h(30.0).w(width).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(field(k, edit.focused, input)))
 }
 
 fn panel_tags(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -161,7 +142,7 @@ fn panel_tags(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         many => format!("Tags: {}", many.len()),
     };
     let options: Vec<ComboboxOption> = s.choices(Facet::Tag).into_iter().map(|tag| ComboboxOption::new(tag.clone(), tag)).collect();
-    let trigger = flat_trigger(k, "task-tag", 176.0, format!("Filter by {caption}"), !chosen.is_empty(), open)
+    let trigger = filter_trigger(k, "task-tag", 176.0, format!("Filter by {caption}"), open)
         .child(words(caption, body_style(), if chosen.is_empty() { t.second } else { t.ink }).w(0.0).grow(1.0).min_w(0.0).truncate())
         .child(chevron(if open { t.ink } else { t.second }));
     Combobox::new("task-tag", state, &options, |s: &mut App| &mut s.work_filter.tag_pick)
@@ -198,7 +179,7 @@ fn panel_people(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             if detail.is_empty() { option } else { option.detail(detail) }
         })
         .collect();
-    let trigger = flat_trigger(k, "task-assignee", 184.0, format!("Filter by {caption}"), !chosen.is_empty(), open)
+    let trigger = filter_trigger(k, "task-assignee", 184.0, format!("Filter by {caption}"), open)
         .child(
             words(caption.clone(), body_style(), if chosen.is_empty() { t.second } else { t.ink }).w(0.0).grow(1.0).min_w(0.0).truncate(),
         )
@@ -225,11 +206,7 @@ fn panel_people(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 return None;
             }
             let key = format!("avatar:{}", label.trim().to_lowercase());
-            Some(if let Some(image) = avatars.get(&key) {
-                el().size(18.0, 18.0).radius(0.0).clip_rounded(0.0).a11y_hidden().pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-            } else {
-                avatar_fallback(&kc, label, 18.0)
-            })
+            Some(if let Some(image) = avatars.get(&key) { avatar_image(image, 18.0) } else { avatar_fallback(&kc, label, 18.0) })
         });
     combo.build(k, layer)
 }
@@ -260,7 +237,7 @@ fn filter_panel(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         panel = panel.child(words("Searching tasks in Azure DevOps.", body_style(), t.second).key("task-filter-running"));
     }
     if let Some(error) = &s.work_filter.error {
-        panel = panel.child(words(error.clone(), body_style(), t.danger).key("task-filter-error").wrap());
+        panel = panel.child(callout(k, Role::Red).child(words(error.clone(), body_style(), t.danger).key("task-filter-error").wrap()));
     }
     let hint = if s.work_filter.running {
         "Searching configured projects.".to_owned()
@@ -320,7 +297,7 @@ pub(crate) fn filters(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .px(space::DENSE)
         .gap(space::SM)
         .items_center()
-        .radius(999.0)
+        .radius(corner::PILL)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(label)

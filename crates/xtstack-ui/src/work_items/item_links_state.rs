@@ -91,7 +91,7 @@ impl App {
         let spot = xtstack_core::data::write_edits::Spot { place, id: item.id };
         let write = Write::LinkItems { pr: pr.key().acting_as(&code.account), add: vec![spot], remove: Vec::new(), before: Vec::new() };
         let about = format!("{} pull request {id} \u{00B7} {}", pr.org, pr.title);
-        let mut plan = Plan::new("LINK PULL REQUEST", about, format!("Link {}", item.id), write).then(Then::Item(self.item_key(index)));
+        let mut plan = Plan::new("Link pull request", about, format!("Link {}", item.id), write).then(Then::Item(self.item_key(index)));
         plan.names = vec![format!("{} {}", item.id, item.title)];
         self.linker = None;
         self.open_plan(plan);
@@ -197,7 +197,7 @@ impl App {
         let names: Vec<String> = files.iter().map(|f| format!("{}, {}", f.name, size_text(f.bytes.len() as u64))).collect();
         let button = if files.len() == 1 { "Attach 1 file".to_owned() } else { format!("Attach {} files", files.len()) };
         let write = Write::AttachFiles { spot: xtstack_core::data::write_edits::Spot { place, id: item.id }, rev: item.rev, files };
-        let mut plan = Plan::new("ATTACH FILES", format!("{} {} \u{00B7} {}", item.org, item.id, item.title), button, write)
+        let mut plan = Plan::new("Attach files", format!("{} {} \u{00B7} {}", item.org, item.id, item.title), button, write)
             .then(Then::Item(self.item_key(index)));
         plan.names = names;
         self.open_plan(plan);

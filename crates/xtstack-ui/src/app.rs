@@ -34,6 +34,7 @@ use crate::pull_requests::pr_review_state::{Compose, DraftComment, FileMark, Par
 pub use crate::pull_requests::pr_review_state::{Submit, Target};
 use crate::query::query_state::Queries;
 pub use crate::query::query_state::Saver;
+use crate::runs::runs_state::Runs;
 pub use crate::settings::app_update_state::{InstallState, UpdateState};
 use crate::settings::app_update_state::{UpdateDownloader, UpdateLoader, UpdateRestarter};
 use crate::settings::settings_state::SettingsForm;
@@ -77,6 +78,9 @@ pub enum Screen {
     PrList,
     PrReview,
     Accounts,
+    Board,
+    Repos,
+    Runs,
 }
 
 pub type DetailLoader = Arc<dyn Fn(PullRequest) + Send + Sync>;
@@ -224,15 +228,24 @@ pub struct App {
     pub guests: Vec<PullRequest>,
     pub stale_at: Option<String>,
     pub from_home: bool,
+    /// Where Back goes from an item or a pull request that Home or the board opened.
+    pub base: Screen,
+    /// The view of the board canvas.
+    pub zoom: rune_kit::ZoomPan,
+    /// The pull request that gets an approval when its changes are here.
+    pub(crate) approve_due: Option<String>,
     pub choosers: BTreeMap<Slot, ComboboxState>,
     pub(crate) choosing: Option<Slot>,
     pub marked: BTreeSet<String>,
+    /// The pull requests with a checked box.
+    pub pr_marked: BTreeSet<String>,
     pub many: Option<Many>,
     pub split: Option<Split>,
     pub splits: HashMap<String, Split>,
     pub linker: Option<Linker>,
     pub shots: Shots,
     pub agent: Agent,
+    pub runs: Runs,
 }
 
 pub fn key_of(org: &str, id: u32) -> String {
@@ -430,15 +443,20 @@ impl App {
             guests: Vec::new(),
             stale_at: None,
             from_home: false,
+            base: Screen::Home,
+            zoom: rune_kit::ZoomPan::new(),
+            approve_due: None,
             choosers: BTreeMap::new(),
             choosing: None,
             marked: BTreeSet::new(),
+            pr_marked: BTreeSet::new(),
             many: None,
             split: None,
             splits: HashMap::new(),
             linker: None,
             shots: Shots::default(),
             agent: Agent::default(),
+            runs: Runs::default(),
         }
     }
 
@@ -766,6 +784,7 @@ impl App {
         self.tick_home(tx);
         self.tick_live(tx);
         self.tick_agent(tx);
+        self.tick_runs(tx);
         self.tick_drafts(now, tx);
         self.tick_widths(now, tx);
         self.tick_notice(now, tx)

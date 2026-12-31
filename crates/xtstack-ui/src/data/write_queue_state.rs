@@ -453,7 +453,7 @@ impl App {
 
     pub fn plan_restore(&mut self, spot: Spot, title: String) {
         let (org, id) = (spot.place.org.clone(), spot.id);
-        let plan = Plan::new("RESTORE WORK ITEM", format!("{org} {id} \u{00B7} {title}"), format!("Restore {id}"), Write::Restore(spot))
+        let plan = Plan::new("Restore work item", format!("{org} {id} \u{00B7} {title}"), format!("Restore {id}"), Write::Restore(spot))
             .row("Place", "Recycle Bin", "Project")
             .then(Then::Restored(key_of(&org, id)));
         self.open_plan(plan);

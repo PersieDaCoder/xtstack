@@ -262,6 +262,7 @@ impl App {
         let at = self.kept_details.iter().position(|(k, _)| k == key);
         let same = at.is_some_and(|at| self.kept_details[at].1 == detail);
         if same && self.detail.is_some() {
+            self.settle_approve();
             return;
         }
         if !same {
@@ -299,6 +300,7 @@ impl App {
         self.filter_files();
         self.need_prose_pictures();
         self.need_avatars();
+        self.settle_approve();
     }
 
     pub fn compare_since(&mut self, choice: usize) {

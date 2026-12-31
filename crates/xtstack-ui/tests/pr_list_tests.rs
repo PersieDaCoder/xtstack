@@ -14,7 +14,8 @@ fn pull_request_list_is_ado_like_and_has_no_abandoned_tab() {
     for name in ["Mine", "Active", "Completed"] {
         assert!(page.says(name), "missing tab {name}");
     }
-    assert!(!page.says("To review") && !page.says("Follow-up"));
+    let tabs = page.under("inbox-tabs");
+    assert!(!tabs.contains("To review") && !tabs.contains("Follow-up"), "{tabs}");
     assert!(!page.says("Abandoned"), "the Abandoned tab must stay out of the pull request screen");
     for key in ["tab-mine", "tab-active", "tab-completed"] {
         let tab = page.get(key).unwrap_or_else(|| panic!("missing {key}"));
@@ -27,7 +28,7 @@ fn pull_request_list_is_ado_like_and_has_no_abandoned_tab() {
     assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.prs[i].status == xtstack_core::model::PrStatus::Completed));
     page.click("tab-mine");
     assert!(page.rt.state.pr_visible.iter().all(|&i| page.rt.state.holds_mine(&page.rt.state.prs[i])));
-    for name in ["ID", "TITLE", "REPOSITORY", "AUTHOR", "STATUS", "THREADS", "UPDATED"] {
+    for name in ["ID", "Title", "Repository", "Author", "Status", "Threads", "Updated"] {
         assert!(
             page.all().iter().any(|e| e.role == "columnheader" && e.label.iter().chain(&e.text).any(|t| t.eq_ignore_ascii_case(name))),
             "no column header {name}"
@@ -131,7 +132,7 @@ fn pull_requests_are_sorted_by_latest_update_and_show_last_updated() {
         .expect("no demo pull request with a flag");
     let key = state.pr_key(at);
     let row = page.under(&key);
-    for tag in ["Required", "NEW PUSH", "CHECKS QUEUED"] {
+    for tag in ["Required", "New push", "CHECKS QUEUED"] {
         assert!(!row.contains(tag), "status tag {tag:?} is still on the row: {row}");
     }
     assert!(!row.lines().any(|line| line.ends_with(" d")), "the age is still shown: {row}");

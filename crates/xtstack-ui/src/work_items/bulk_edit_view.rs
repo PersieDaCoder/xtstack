@@ -1,9 +1,9 @@
 use rune::{El, Tx, col, row};
 use rune_kit::{Dialog, Kit, TextInput};
 
-use crate::app::{App, Screen};
+use crate::app::App;
 use crate::widgets::controls::{Look, chip, fact, field, label, note, pill, section_title, send_key, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_style, data_style};
 use crate::work_items::bulk_edit_state::side_tag;
 use crate::work_items::field_picker_state::Slot;
@@ -76,7 +76,7 @@ pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("many-review"),
         );
-    let title = format!("CHANGE {} ITEMS", many.items.len());
+    let title = format!("Change {} items", many.items.len());
     Dialog::new("many", title)
         .open(true)
         .width(640.0)
@@ -162,7 +162,7 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                         .size(24.0, 24.0)
                         .items_center()
                         .justify_center()
-                        .radius(2.0)
+                        .radius(corner::PILL)
                         .hover_fill(t.ink.alpha(0.08))
                         .role("button")
                         .label(format!("Remove task {}", i + 1))
@@ -199,7 +199,7 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("split-review"),
         );
-    Dialog::new("split", "BREAK DOWN")
+    Dialog::new("split", "Break down")
         .open(true)
         .width(860.0)
         .fit()
@@ -208,38 +208,4 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .footer(foot)
         .on_close(|s: &mut App| s.close_split())
         .build(k, layer);
-}
-
-pub fn bar(s: &App, k: &Kit) -> Option<El> {
-    let t = tone(k.dark);
-    if s.marked.is_empty() || !matches!(s.screen, Screen::Work | Screen::Sprint | Screen::Query) {
-        return None;
-    }
-    let count = s.marked.len();
-    let bar = row()
-        .key("marks")
-        .w_full()
-        .h(44.0)
-        .px(space::XL)
-        .gap(space::MD)
-        .items_center()
-        .fill(t.panel)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.outline)
-        .child(words(format!("{count} marked"), body_style(), t.ink))
-        .child(
-            words("X marks the row. The review shows each item before anything is sent.", body_style(), t.second)
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(pill(k, "Clear marks", Look::Quiet).on_press(|s: &mut App| s.marked.clear()).build(k).key("marks-clear"))
-        .child(
-            pill(k, "Change marked", if s.can_write() { Look::Primary } else { Look::Outline })
-                .disabled(!s.can_write())
-                .on_press(|s: &mut App| s.open_many())
-                .build(k)
-                .key("marks-change"),
-        );
-    Some(bar)
 }

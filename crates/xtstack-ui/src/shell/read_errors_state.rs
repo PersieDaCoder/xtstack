@@ -57,10 +57,10 @@ impl App {
 
     fn needed_here(&self, area: Area) -> bool {
         match self.screen {
-            Screen::Home => true,
+            Screen::Home | Screen::Board => true,
             Screen::Work | Screen::Item | Screen::Sprint | Screen::Query => area != Area::Code,
-            Screen::PrList | Screen::PrReview => area != Area::Items,
-            Screen::Accounts => false,
+            Screen::PrList | Screen::PrReview | Screen::Repos => area != Area::Items,
+            Screen::Accounts | Screen::Runs => false,
         }
     }
 

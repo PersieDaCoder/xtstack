@@ -233,7 +233,7 @@ impl App {
         let place = thread.path.clone().map_or("Whole pull request".to_owned(), |p| thread.line.map_or(p.clone(), |l| format!("{p}:{l}")));
         let first = thread.comments.first().map(|c| format!("{}: {}", c.author, c.body)).unwrap_or_default();
         let plan = Plan::new(
-            "SET THREAD STATUS",
+            "Set thread status",
             self.pr_line(),
             format!("Set {}", thread_name(status)),
             Write::Thread { pr, thread: id, status },
@@ -256,7 +256,7 @@ impl App {
     pub fn plan_reviewer(&mut self, person: Person, required: bool) {
         let (Some(pr), Some(key)) = (self.write_or_reader_key(), self.open_key()) else { return };
         let plan = Plan::new(
-            "ADD REVIEWER",
+            "Add reviewer",
             self.pr_line(),
             format!("Add {}", person.name),
             Write::AddReviewer { pr, person: person.clone(), required },
@@ -270,7 +270,7 @@ impl App {
     pub fn plan_remove_reviewer(&mut self, person: Person) {
         let (Some(pr), Some(key)) = (self.write_or_reader_key(), self.open_key()) else { return };
         let plan = Plan::new(
-            "REMOVE REVIEWER",
+            "Remove reviewer",
             self.pr_line(),
             format!("Remove {}", person.name),
             Write::RemoveReviewer { pr, person: person.clone() },
@@ -329,7 +329,7 @@ impl App {
             return;
         }
         let mut plan = Plan::new(
-            "LINK WORK ITEMS",
+            "Link work items",
             self.pr_line(),
             format!("Link {}", add.len()),
             Write::LinkItems { pr, add, remove: Vec::new(), before: Vec::new() },
@@ -348,7 +348,7 @@ impl App {
         });
         let remove = vec![Spot { place, id: item.id }];
         let mut plan = Plan::new(
-            "REMOVE LINK",
+            "Remove link",
             self.pr_line(),
             format!("Unlink {}", item.id),
             Write::LinkItems { pr, add: Vec::new(), remove, before: Vec::new() },
@@ -392,7 +392,7 @@ impl App {
             return;
         }
         let mut plan =
-            Plan::new("EDIT PULL REQUEST", self.pr_line(), "Save the text".into(), Write::EditPr { pr, edit }).then(Then::Pr(key));
+            Plan::new("Edit pull request", self.pr_line(), "Save the text".into(), Write::EditPr { pr, edit }).then(Then::Pr(key));
         if old_title != new_title {
             plan = plan.row("Title", &old_title, &new_title);
         }
@@ -408,7 +408,7 @@ impl App {
         let name = |draft: bool| if draft { "Draft" } else { "Published" };
         let edit = PrEdit { draft: Some(!draft), ..PrEdit::default() };
         let plan = Plan::new(
-            if draft { "PUBLISH PULL REQUEST" } else { "MARK AS DRAFT" },
+            if draft { "Publish pull request" } else { "Mark as draft" },
             self.pr_line(),
             if draft { "Publish" } else { "Mark as draft" }.into(),
             Write::EditPr { pr, edit },
@@ -443,9 +443,9 @@ impl App {
         let seen = overview.latest();
         let yes = |on: bool| if on { "Yes" } else { "No" };
         let (title, button, how) = if merge.auto {
-            ("SET AUTO-COMPLETE", "Set auto-complete", Finish::AutoComplete { seen, options })
+            ("Set auto-complete", "Set auto-complete", Finish::AutoComplete { seen, options })
         } else {
-            ("COMPLETE PULL REQUEST", "Complete", Finish::Complete { seen, options })
+            ("Complete pull request", "Complete", Finish::Complete { seen, options })
         };
         let branch = format!("{} into {}", overview.pr.source_branch, overview.pr.target_branch);
         let waiting: Vec<String> = overview.blockers().map(|c| format!("{} ({})", c.name, check_name(c.state).to_lowercase())).collect();
@@ -483,9 +483,9 @@ impl App {
     pub fn plan_finish(&mut self, how: Finish) {
         let (Some(pr), Some(key)) = (self.write_or_reader_key(), self.open_key()) else { return };
         let (title, button, old, new) = match how {
-            Finish::Abandon => ("ABANDON PULL REQUEST", "Abandon", "Active", "Abandoned"),
-            Finish::Reactivate => ("REACTIVATE PULL REQUEST", "Reactivate", "Abandoned", "Active"),
-            Finish::CancelAutoComplete => ("CANCEL AUTO-COMPLETE", "Cancel auto-complete", "Auto-complete", "Manual"),
+            Finish::Abandon => ("Abandon pull request", "Abandon", "Active", "Abandoned"),
+            Finish::Reactivate => ("Reactivate pull request", "Reactivate", "Abandoned", "Active"),
+            Finish::CancelAutoComplete => ("Cancel auto-complete", "Cancel auto-complete", "Auto-complete", "Manual"),
             _ => return,
         };
         let danger = how == Finish::Abandon;
@@ -741,7 +741,7 @@ impl App {
         let items = new.items.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
         let nobody = |text: String| if text.is_empty() { "None".to_owned() } else { text };
         let mut plan = Plan::new(
-            "CREATE PULL REQUEST",
+            "Create pull request",
             format!("{} / {} \u{00B7} {}", place.org, place.project, new.repo),
             "Create pull request".into(),
             Write::CreatePr(new.clone()),

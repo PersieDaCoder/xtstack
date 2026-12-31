@@ -47,6 +47,11 @@ pub mod query {
     pub mod wiql;
 }
 
+pub mod runs {
+    pub mod read_run_status;
+    pub mod run_model;
+}
+
 pub mod settings {
     pub mod release_check;
 }
@@ -58,6 +63,10 @@ pub mod shell {
 pub mod sprint {
     pub mod read_boards;
     pub mod read_sprints;
+}
+
+pub mod tasks {
+    pub mod task_prompts;
 }
 
 pub mod storage {

@@ -1,10 +1,9 @@
-use rune::text::TextCase;
 use rune::{Color, El, IntoTextStr, Key, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, Kit, Menu, MenuItem};
 use xtstack_core::model::PrStatus;
 
 use crate::app::App;
-use crate::widgets::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, space, tone};
+use crate::widgets::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, Role, active, corner, space, tone};
 use crate::widgets::type_styles::{button_style, data_style, label_style};
 use crate::widgets::{icons, type_styles};
 
@@ -13,7 +12,9 @@ pub enum Look {
     Primary,
     Outline,
     Danger,
-    /// A secondary text action: Host Grotesk sentence case, no outline, a cell tint on hover.
+    /// The second choice beside a primary pill: a grey fill, no outline.
+    Ghost,
+    /// A secondary text action: no outline, a cell tint on hover.
     /// Used for Edit / Open / Unlink / Remove / Status / Reply in the review screen so they do
     /// not compete with the pills that carry a decision.
     Quiet,
@@ -24,22 +25,21 @@ pub fn words(content: impl IntoTextStr, font: TextStyle, color: Color) -> El {
 }
 
 pub fn label(content: impl IntoTextStr, color: Color) -> El {
-    words(content, label_style(), color).text_case(TextCase::Uppercase)
+    words(content, label_style(), color)
 }
 
-/// Section heads in the review screen take Saira's 125% uppercase voice.
+/// The head of a section inside a screen.
 pub fn section_title(content: impl IntoTextStr, color: Color) -> El {
-    words(content, type_styles::section_title_style(), color).text_case(TextCase::Uppercase)
+    words(content, type_styles::section_title_style(), color)
 }
 
-/// The screen's own title: Saira 125%, mixed case, one line.
+/// The screen's own title, one line.
 pub fn screen_title(content: impl IntoTextStr, color: Color) -> El {
     words(content, type_styles::screen_title_style(), color)
 }
 
-/// A page-level underline tab. The caller wraps tabs in a `tablist` row and adds `on_press`.
-/// Active ink is a 2px marker rule (amber on night, Brand Navy on daylight), flush with the
-/// header hairline; counts are machine data and never take the marker colour.
+/// A page tab. The caller wraps tabs in a `tablist` row and adds `on_press`. The active tab is a
+/// grey rounded chip, the same as the active row of the sidebar.
 pub fn page_tab(k: &Kit, key: &'static str, name: impl Into<String>, count: Option<usize>, on: bool) -> El {
     let t = tone(k.dark);
     let name = name.into();
@@ -47,9 +47,11 @@ pub fn page_tab(k: &Kit, key: &'static str, name: impl Into<String>, count: Opti
     let full = count.map_or_else(|| name.clone(), |n| format!("{name} {n}"));
     let mut tab = row()
         .key(key)
-        .h(30.0)
+        .h(28.0)
+        .px(space::DENSE)
         .gap(space::SM)
         .items_center()
+        .radius(corner::ROW)
         .hover_fill(t.ink.alpha(0.04))
         .role("tab")
         .label(full)
@@ -60,18 +62,19 @@ pub fn page_tab(k: &Kit, key: &'static str, name: impl Into<String>, count: Opti
         tab = tab.child(words(n.to_string(), data_style(), t.second));
     }
     if on {
-        tab = tab.border_sides([0.0, 0.0, 2.0, 0.0], t.marker);
+        tab = tab.fill(t.ink.alpha(if k.dark { 0.10 } else { 0.06 }));
     }
     tab
 }
 
-fn pill_with(k: &Kit, name: &str, look: Look, upper: bool) -> Button {
+pub fn pill(k: &Kit, name: &str, look: Look) -> Button {
     let t = tone(k.dark);
     let caption = name.to_owned();
     let (fill, ink, ring) = match look {
         Look::Primary => (t.fill, t.on_fill, None),
         Look::Outline => (Color::TRANSPARENT, t.ink, Some((1.0, t.outline))),
         Look::Danger => (Color::TRANSPARENT, t.danger, Some((1.0, t.danger))),
+        Look::Ghost => (t.ink.alpha(0.06), t.ink, None),
         Look::Quiet => (Color::TRANSPARENT, t.second, None),
     };
     let base = if look == Look::Primary { ButtonVariant::Contrast } else { ButtonVariant::Outline };
@@ -95,18 +98,8 @@ fn pill_with(k: &Kit, name: &str, look: Look, upper: bool) -> Button {
         let quiet = look == Look::Quiet;
         let font = if quiet { type_styles::body_medium_style() } else { button_style() };
         let word = text(caption.clone()).font(font).color(color);
-        let word = if upper && !quiet { word.text_case(TextCase::Uppercase) } else { word };
         if look == Look::Primary { word.group_color(t.on_fill) } else { word }
     })
-}
-
-pub fn pill(k: &Kit, name: &str, look: Look) -> Button {
-    pill_with(k, name, look, true)
-}
-
-/// A button whose caption keeps the original casing of user data and names.
-pub fn pill_exact(k: &Kit, name: &str, look: Look) -> Button {
-    pill_with(k, name, look, false)
 }
 
 /// A compact two-or-more option view toggle. This is the app's own segmented control rather than
@@ -125,10 +118,11 @@ pub fn segmented(
     let width = width.unwrap_or(232.0);
     let mut bar = row()
         .key(key)
-        .h(28.0)
+        .h(30.0)
         .w(width)
+        .px(2.0)
         .items_center()
-        .radius(999.0)
+        .radius(corner::ROW)
         .border(1.0, t.outline)
         .fill(t.canvas)
         .role("radiogroup")
@@ -137,18 +131,20 @@ pub fn segmented(
         let on = i == selected;
         let mut segment = row()
             .key(*segment_key)
-            .h(28.0)
+            .h(26.0)
+            .w(0.0)
             .min_w(0.0)
             .grow(1.0)
             .items_center()
             .justify_center()
-            .radius(999.0)
+            .radius(corner::CHIP)
             .role("radio")
             .label(*name)
             .a11y_selected(on)
             .focusable(true)
             .focus_ring(2.0, 1.0, t.marker)
-            .hover_fill(if on { Color::TRANSPARENT } else { t.ink.alpha(0.06) })
+            // A hover fill replaces the fill, so the selected half needs a solid one.
+            .hover_fill(if on { t.fill_hover } else { t.ink.alpha(0.06) })
             .on_press(move |s: &mut App, tx: &mut Tx| on_pick(s, i, tx))
             .child(words(*name, type_styles::body_medium_style(), if on { t.on_fill } else { t.second }));
         if on {
@@ -159,8 +155,20 @@ pub fn segmented(
     bar
 }
 
+/// The box of a checkbox: an outline at rest, a solid fill with a tick when on.
+pub fn check_box(k: &Kit, on: bool, enabled: bool) -> El {
+    let t = tone(k.dark);
+    let mark = if enabled { t.fill } else { t.second };
+    let shell = row().size(16.0, 16.0).center().radius(corner::MARK);
+    if on {
+        shell.fill(mark).child(words("\u{2713}", label_style(), t.on_fill))
+    } else {
+        shell.border(1.0, if enabled { t.outline } else { t.hairline })
+    }
+}
+
 pub fn dot(color: Color) -> El {
-    el().size(6.0, 6.0).radius(3.0).fill(color)
+    el().size(6.0, 6.0).radius(corner::PILL).fill(color)
 }
 
 fn mark_color(dark: bool, hue: &str) -> Color {
@@ -212,7 +220,7 @@ pub fn kind_chip(k: &Kit, name: impl IntoTextStr) -> El {
         .px(space::SM)
         .gap(space::XS)
         .items_center()
-        .radius(2.0)
+        .radius(corner::CHIP)
         .border(1.0, t.outline)
         .child(icon(glyph, 12.0).color(color))
         .child(label(name, t.second))
@@ -245,9 +253,13 @@ fn initials(name: &str) -> String {
 pub fn avatar_at(s: &App, k: &Kit, name: &str, size: f32) -> El {
     let name = name.trim();
     if let Some(image) = s.avatar(name) {
-        return el().size(size, size).radius(0.0).clip_rounded(0.0).a11y_hidden().pixels_fit(image.pixels(), rune::SurfaceFit::Fill);
+        return avatar_image(image, size);
     }
     avatar_fallback(k, name, size)
+}
+
+pub fn avatar_image(image: &rune::Image, size: f32) -> El {
+    el().size(size, size).radius(corner::PILL).clip_rounded(size / 2.0).a11y_hidden().pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
 }
 
 pub fn avatar_fallback(k: &Kit, name: &str, size: f32) -> El {
@@ -257,7 +269,7 @@ pub fn avatar_fallback(k: &Kit, name: &str, size: f32) -> El {
     row()
         .size(size, size)
         .center()
-        .radius(0.0)
+        .radius(corner::PILL)
         .fill(t.avatar)
         .border(1.0, t.on_avatar.alpha(if k.dark { 0.10 } else { 0.08 }))
         .a11y_hidden()
@@ -293,7 +305,7 @@ pub fn icon_pill(k: &Kit, glyph: &'static rune::Icon, name: impl Into<String>, h
         .h(28.0)
         .w(28.0)
         .center()
-        .radius(999.0)
+        .radius(corner::PILL)
         .hover_fill(t.ink.alpha(0.08))
         .role("button")
         .label(name.into())
@@ -304,7 +316,7 @@ pub fn icon_pill(k: &Kit, glyph: &'static rune::Icon, name: impl Into<String>, h
 
 pub fn chip(k: &Kit, name: impl IntoTextStr) -> El {
     let t = tone(k.dark);
-    row().h(20.0).px(space::SM).items_center().radius(2.0).border(1.0, t.outline).child(label(name, t.ink))
+    row().h(20.0).px(space::SM).items_center().radius(corner::CHIP).border(1.0, t.outline).child(label(name, t.ink))
 }
 
 /// The lifecycle a pull request is in, from the user's point of view. Draft and Auto-complete
@@ -363,7 +375,7 @@ pub fn pr_badge(k: &Kit, phase: PrPhase) -> El {
         .px(space::MD)
         .gap(space::XS)
         .items_center()
-        .radius(2.0)
+        .radius(corner::CHIP)
         .fill(tint.alpha(if k.dark { 0.12 } else { 0.09 }))
         .border(1.0, tint.alpha(if k.dark { 0.42 } else { 0.34 }))
         .help(format!("Pull request status: {}", phase.label()))
@@ -375,14 +387,34 @@ pub fn rule(k: &Kit) -> El {
     el().w_full().h(1.0).fill(tone(k.dark).hairline)
 }
 
+/// The box of a text field: rounded, with a stronger border while the field has the focus.
 pub fn field(k: &Kit, focused: bool, input: El) -> El {
+    boxed(k, focused, col().w_full()).child(input)
+}
+
+/// The box that text fields, pickers and menu triggers share.
+pub fn boxed(k: &Kit, active: bool, inner: El) -> El {
     let t = tone(k.dark);
-    let (width, color) = if focused { (2.0, t.marker) } else { (1.0, t.outline) };
-    col().w_full().border_sides([0.0, 0.0, width, 0.0], color).child(input)
+    let (width, color) = if active { (2.0, t.marker) } else { (1.0, t.outline) };
+    inner.radius(corner::ROW).fill(t.canvas).border(width, color)
+}
+
+/// A panel that holds a group of rows or facts: rounded, with a hairline all around. It clips its
+/// rows, so a row fill never covers a corner.
+pub fn card(k: &Kit) -> El {
+    let t = tone(k.dark);
+    col().w_full().radius(corner::CARD).clip_rounded(corner::CARD).fill(t.panel).border(1.0, t.hairline)
+}
+
+/// A message that needs attention: a tinted card with a stroke of the same hue. Errors and
+/// conflicts take `Role::Red`, information takes `Role::Blue`.
+pub fn callout(k: &Kit, role: Role) -> El {
+    let hue = role.tone(active().theme, k.dark);
+    col().w_full().px(space::LG).py(space::DENSE).gap(space::SM).radius(corner::CARD).fill(hue.tint).border(1.0, hue.stroke)
 }
 
 pub fn value(content: impl IntoTextStr, font: TextStyle, color: Color) -> El {
-    row().w_full().min_w(0.0).px(space::SM).child(words(content, font, color).w(0.0).grow(1.0).min_w(0.0).wrap_anywhere())
+    row().w_full().min_w(0.0).px(space::MD).child(words(content, font, color).w(0.0).grow(1.0).min_w(0.0).wrap_anywhere())
 }
 
 /// Picks the longest hint whose measured text fits inside a single-line field of `width`.
@@ -396,14 +428,16 @@ pub fn hint_for(width: f32, options: &[&'static str]) -> &'static str {
         .unwrap_or("")
 }
 
+/// One form row. The label stays level with the first line of the value, also when the value has an
+/// error line below its box.
 pub fn fact(k: &Kit, name: impl IntoTextStr, value: El) -> El {
     row()
         .w_full()
         .min_h(FACT_ROW_H)
         .gap(FACT_GAP)
-        .items_center()
-        .child(col().w(FACT_LABEL_W).child(label(name, tone(k.dark).second).wrap()))
-        .child(col().w(0.0).grow(1.0).min_w(0.0).child(value))
+        .items_start()
+        .child(col().w(FACT_LABEL_W).min_h(FACT_ROW_H).justify_center().child(label(name, tone(k.dark).second).wrap()))
+        .child(col().w(0.0).grow(1.0).min_w(0.0).min_h(FACT_ROW_H).py(space::XXS).justify_center().child(value))
 }
 
 pub fn note(k: &Kit, content: impl IntoTextStr) -> El {
@@ -470,8 +504,8 @@ pub fn picker(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>) -> El {
     picker_with_role(s, k, picker, layer, "button", None)
 }
 
-/// A form picker that fills the value column, so its underline ends with every other field in the
-/// same form instead of shrinking to the caption's width.
+/// A form picker that fills the value column, so its box ends with every other field in the same
+/// form instead of shrinking to the caption's width.
 pub fn picker_full(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, width: f32) -> El {
     picker_with_role(s, k, picker, layer, "button", Some(width))
 }
@@ -486,14 +520,12 @@ fn picker_with_role(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, role:
     let t = tone(k.dark);
     let Picker { key, name, caption, options, choose } = picker;
     let open = s.open_menu == Some(key);
-    let mut trigger = row()
+    let mut trigger = boxed(k, open, row())
         .key(key)
         .h(30.0)
-        .px(space::SM)
+        .px(space::MD)
         .gap(space::SM)
         .items_center()
-        .radius(0.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline })
         .hover_fill(t.ink.alpha(0.06))
         .role(role)
         .label(format!("{name}: {caption}"))
@@ -501,6 +533,7 @@ fn picker_with_role(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, role:
         .expanded(open)
         .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(key) { None } else { Some(key) })
         .child(words(caption, type_styles::body_style(), t.ink).truncate())
+        .children(full.map(|_| row().grow(1.0)))
         .child(chevron(t.second));
     trigger = match full {
         Some(width) => trigger.w(width),

@@ -8,9 +8,10 @@ use crate::accounts::accounts_view::{
 };
 use crate::app::{App, Mode};
 use crate::widgets::controls::{
-    Look, avatar_at, chevron, dot, field, label, machine, never_enter, note, pill, rule, section_title, send_key, vault, words,
+    Look, avatar_at, boxed, card, chevron, dot, fact, field, label, machine, never_enter, note, pill, rule, section_title, send_key, vault,
+    words,
 };
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, corner, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_style, data_style, item_title_style};
 
 fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>) -> El {
@@ -21,24 +22,27 @@ fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>
     let caption = now.clone().unwrap_or_else(|| "No account".into());
     let open = s.keyring.menu.as_ref() == Some(&key);
     let press = key.clone();
-    let trigger = row()
-        .key(key.clone())
-        .h(30.0)
-        .w_full()
-        .min_w(0.0)
-        .px(space::XS)
-        .gap(space::SM)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline })
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(format!("{kind} of {}: {caption}", place.project))
-        .focusable(true)
-        .expanded(open)
-        .on_press(move |s: &mut App| s.keyring.menu = if s.keyring.menu.as_ref() == Some(&press) { None } else { Some(press.clone()) })
-        .children(now.as_ref().map(|account| avatar_at(s, k, account, 22.0)))
-        .child(row().w(0.0).grow(1.0).min_w(0.0).child(words(caption, body_style(), t.ink).truncate()))
-        .child(chevron(t.second));
+    let trigger = boxed(
+        k,
+        open,
+        row()
+            .key(key.clone())
+            .h(30.0)
+            .w_full()
+            .min_w(0.0)
+            .px(space::MD)
+            .gap(space::SM)
+            .items_center()
+            .hover_fill(t.ink.alpha(0.06))
+            .role("button")
+            .label(format!("{kind} of {}: {caption}", place.project))
+            .focusable(true)
+            .expanded(open)
+            .on_press(move |s: &mut App| s.keyring.menu = if s.keyring.menu.as_ref() == Some(&press) { None } else { Some(press.clone()) })
+            .children(now.as_ref().map(|account| avatar_at(s, k, account, 22.0)))
+            .child(row().w(0.0).grow(1.0).min_w(0.0).child(words(caption, body_style(), t.ink).truncate()))
+            .child(chevron(t.second)),
+    );
     let mut menu = Menu::new(format!("{key}-menu")).trigger(trigger).open(open).on_close(|s: &mut App| s.keyring.menu = None);
     if open {
         let options = s.candidates(place).into_iter().map(Some).chain([None]);
@@ -64,14 +68,7 @@ fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>
 
 fn places(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
-    let mut out = col()
-        .key("places")
-        .w_full()
-        .px(space::LG)
-        .py(space::SM)
-        .gap(0.0)
-        .fill(t.panel)
-        .border_sides([1.0, 0.0, 1.0, 0.0], t.hairline)
+    let mut out = card(k).key("places").px(space::LG).py(space::SM).gap(0.0)
         .child(note(k, "My work, Sprint and Query use the work account. Pull requests use the code account. If that account cannot read, another account of the same organization reads, and the page says so."))
         .child(row().h(2.0));
     if s.keyring.book.places.iter().any(|p| !p.confirmed) {
@@ -142,25 +139,15 @@ pub(crate) fn list(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let mut body = col().w_full().px(space::XL).pt(space::SM).pb(space::MD).gap(space::MD).children(trouble(s, k));
     if !s.keyring.notes.is_empty() {
-        let mut notes = col()
-            .key("accounts-notes")
-            .w_full()
-            .px(space::LG)
-            .py(space::MD)
-            .gap(space::SM)
-            .fill(t.panel)
-            .border_sides([1.0, 0.0, 1.0, 0.0], t.hairline)
-            .child(
-                row()
-                    .w_full()
-                    .gap(space::MD)
-                    .items_center()
-                    .child(section_title("Import notes", t.ink).role("heading"))
-                    .child(row().grow(1.0))
-                    .child(
-                        pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.keyring.notes.clear()).build(k).key("accounts-notes-close"),
-                    ),
-            );
+        let mut notes = card(k).key("accounts-notes").px(space::LG).py(space::MD).gap(space::SM).child(
+            row()
+                .w_full()
+                .gap(space::MD)
+                .items_center()
+                .child(section_title("Import notes", t.ink).role("heading"))
+                .child(row().grow(1.0))
+                .child(pill(k, "Close", Look::Quiet).on_press(|s: &mut App| s.keyring.notes.clear()).build(k).key("accounts-notes-close")),
+        );
         for line in &s.keyring.notes {
             notes = notes.child(words(line.clone(), body_style(), t.ink).wrap());
         }
@@ -210,7 +197,7 @@ fn step_list(k: &Kit, flow: &Flow) -> El {
             .child(words(format!("{}", i + 1), data_style(), if i == now { t.ink } else { t.second }))
             .child(words(step.name(), body_style(), ink));
         if i == now {
-            line = line.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker);
+            line = line.fill(t.chosen).radius(corner::ROW);
         }
         if i < now {
             line = line.child(row().grow(1.0)).child(words("Done", body_style(), t.active));
@@ -333,23 +320,26 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                 let fresh = "A new account".to_owned();
                 let caption = flow.account.as_ref().map_or(fresh.clone(), |a| format!("{a}, with its saved PAT"));
                 let open = s.keyring.menu.as_deref() == Some("flow-account");
-                let trigger = row()
-                    .key("flow-account")
-                    .h(30.0)
-                    .w_full()
-                    .max_w(420.0)
-                    .px(space::XS)
-                    .gap(space::SM)
-                    .items_center()
-                    .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline })
-                    .hover_fill(t.ink.alpha(0.06))
-                    .role("button")
-                    .label(format!("Account: {caption}"))
-                    .focusable(true)
-                    .expanded(open)
-                    .on_press(move |s: &mut App| s.keyring.menu = (!open).then(|| "flow-account".to_owned()))
-                    .child(words(caption, body_style(), t.ink).truncate())
-                    .child(chevron(t.second));
+                let trigger = boxed(
+                    k,
+                    open,
+                    row()
+                        .key("flow-account")
+                        .h(30.0)
+                        .w_full()
+                        .max_w(420.0)
+                        .px(space::MD)
+                        .gap(space::SM)
+                        .items_center()
+                        .hover_fill(t.ink.alpha(0.06))
+                        .role("button")
+                        .label(format!("Account: {caption}"))
+                        .focusable(true)
+                        .expanded(open)
+                        .on_press(move |s: &mut App| s.keyring.menu = (!open).then(|| "flow-account".to_owned()))
+                        .child(words(caption, body_style(), t.ink).truncate())
+                        .child(chevron(t.second)),
+                );
                 let mut menu = Menu::new("flow-account-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.keyring.menu = None);
                 if open {
                     for (i, option) in [None].into_iter().chain(known.into_iter().map(Some)).enumerate() {
@@ -438,8 +428,8 @@ fn token(s: &App, k: &Kit, flow: &Flow) -> El {
     let secret = secret_input(&flow.token, body_style())
         .key("flow-token")
         .w_full()
-        .h(36.0)
-        .px(space::SM)
+        .h(30.0)
+        .px(space::MD)
         .color(t.ink)
         .label("Personal access token")
         .placeholder("Paste the PAT", t.second)
@@ -567,7 +557,7 @@ pub(crate) fn projects(s: &App, k: &Kit, flow: &Flow) -> El {
     if let Some(name) = s.typed_project() {
         out = out.child(
             row().child(
-                crate::widgets::controls::pill_exact(k, &format!("Add {name}"), Look::Quiet)
+                crate::widgets::controls::pill(k, &format!("Add {name}"), Look::Quiet)
                     .on_press(|s: &mut App| s.add_typed_project())
                     .build(k)
                     .key("flow-add-typed"),
@@ -598,33 +588,31 @@ fn summary(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
         (false, Ok(Some(day))) => day.to_string(),
         _ => "Not set".to_owned(),
     };
-    let fact = |name: &'static str, value: String| {
-        row()
-            .w_full()
-            .min_h(34.0)
-            .gap(space::CARD)
-            .items_center()
-            .child(row().w(128.0).child(label(name, t.second)))
-            .child(row().w(0.0).grow(1.0).min_w(0.0).child(words(value, body_style(), t.ink).wrap()))
-    };
+    let storage = if s.mode == Mode::Demo { "Demo: nowhere".to_owned() } else { vault().to_owned() };
     let mut out = col().key("flow-summary").w_full().gap(space::LG).child(
         col()
             .w_full()
             .child(
-                row().w_full().min_h(32.0).gap(space::CARD).items_center().child(row().w(120.0).child(label("Account", t.second))).child(
-                    row()
-                        .w(0.0)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(space::SM)
-                        .items_center()
-                        .child(avatar_at(s, k, &verdict.account, 22.0))
-                        .child(words(verdict.account.clone(), body_style(), t.ink)),
-                ),
+                row()
+                    .w_full()
+                    .min_h(FACT_ROW_H)
+                    .gap(FACT_GAP)
+                    .items_center()
+                    .child(row().w(FACT_LABEL_W).child(label("Account", t.second)))
+                    .child(
+                        row()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(space::SM)
+                            .items_center()
+                            .child(avatar_at(s, k, &verdict.account, 22.0))
+                            .child(words(verdict.account.clone(), body_style(), t.ink)),
+                    ),
             )
-            .child(fact("Organization", verdict.org.clone()))
-            .child(fact("PAT expiry", expires))
-            .child(fact("PAT storage", if s.mode == Mode::Demo { "Demo: nowhere".into() } else { vault().into() })),
+            .child(fact(k, "Organization", words(verdict.org.clone(), body_style(), t.ink).wrap()))
+            .child(fact(k, "PAT expiry", words(expires, body_style(), t.ink).wrap()))
+            .child(fact(k, "PAT storage", words(storage, body_style(), t.ink).wrap())),
     );
     let mut table = col().w_full().child(
         row()
@@ -632,7 +620,7 @@ fn summary(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
             .h(24.0)
             .gap(space::LG)
             .items_center()
-            .child(col().w(0.0).grow(1.3).min_w(0.0).child(label("Project", t.second)))
+            .child(col().w(0.0).grow(0.8).min_w(0.0).child(label("Project", t.second)))
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(label("Work account", t.second)))
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(label("Code account", t.second))),
     );
@@ -643,7 +631,7 @@ fn summary(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(space::LG)
                 .items_center()
-                .child(col().w(0.0).grow(1.3).min_w(0.0).child(words(place.project.clone(), body_style(), t.ink).truncate()))
+                .child(col().w(0.0).grow(0.8).min_w(0.0).child(words(place.project.clone(), body_style(), t.ink).truncate()))
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(route_picker(s, k, place, false, layer)))
                 .child(col().w(0.0).grow(1.0).min_w(0.0).child(route_picker(s, k, place, true, layer))),
         );

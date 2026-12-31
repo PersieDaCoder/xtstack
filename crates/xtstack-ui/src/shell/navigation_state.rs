@@ -1,6 +1,7 @@
 use rune::Tx;
 
 use crate::app::{App, Screen};
+use crate::board::board_canvas::CANVAS_KEY;
 use crate::pull_requests::pr_page_state::PrPage;
 use crate::shell::project_scope_state::{ALL_PROJECTS, PROJECT_KEY, ProjectChoice};
 
@@ -17,7 +18,8 @@ impl App {
             self.item_open = false;
             self.trail.clear();
         }
-        if screen == Screen::Home {
+        if matches!(screen, Screen::Home | Screen::Board | Screen::Repos) {
+            self.base = if screen == Screen::Board { Screen::Board } else { Screen::Home };
             self.visit_home();
         }
         let screen = if screen == Screen::PrReview && self.open_pr.is_none() { Screen::PrList } else { screen };
@@ -74,7 +76,7 @@ impl App {
         // Opening a screen moves keyboard focus there so arrows and Enter work at once. In
         // handlers reachable from both pointer and keyboard, `tx.by_keys()` keeps a pointer
         // click on the rail, a row, a Home chip or a choice from painting Rune's focus ring
-        // around the whole table, list or first row, while keyboard opens (Cmd+1..6, Enter,
+        // around the whole table, list or first row, while keyboard opens (Cmd+1..7, Enter,
         // `/`, Esc) still show it. Programmatic and background opens pass `false` and stay
         // ringless.
         let ring = tx.by_keys();
@@ -126,6 +128,8 @@ impl App {
                 }
             }
             Screen::Home => self.focus_home(tx),
+            Screen::Board => tx.focus(CANVAS_KEY, ring),
+            Screen::Repos => tx.focus("repo-0", ring),
             // The review targets are scrollable documents (`pr-overview`, `diff`, `pr-activity`):
             // a ring around one would frame the whole pane, so focus never shows one there.
             Screen::PrReview => tx.focus(
@@ -136,6 +140,7 @@ impl App {
                 },
                 false,
             ),
+            Screen::Runs => tx.focus(if self.runs.list.is_empty() { "rail-runs" } else { "run-show-0" }, ring),
             Screen::Accounts => self.focus_accounts(tx),
             // Without this, the focus goes to the last control of the top row, and Enter presses it.
             Screen::Item => tx.blur(),
@@ -144,7 +149,7 @@ impl App {
 
     pub fn go_back(&mut self, tx: &mut Tx) {
         let back = match self.screen {
-            _ if self.from_home => Screen::Home,
+            _ if self.from_home => self.base,
             Screen::PrReview => Screen::PrList,
             _ => self.home,
         };
@@ -163,6 +168,7 @@ impl App {
             || self.split.is_some()
             || self.palette.is_some()
             || self.settings.is_some()
+            || self.runs.start.is_some()
             || self.plan.is_some()
             || self.has_pull_dialog()
             || self.delete.is_some()

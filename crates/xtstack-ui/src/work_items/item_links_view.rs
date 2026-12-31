@@ -6,7 +6,7 @@ use xtstack_core::model::{ItemLink, ItemRef, LinkTarget, Relation};
 use crate::app::App;
 use crate::shell::urls::repo_url;
 use crate::widgets::browse::browse;
-use crate::widgets::controls::{Look, Picker, dot, field, note, picker, picture, pill, rule, section_title, status, words};
+use crate::widgets::controls::{Look, Picker, dot, field, note, picker, picture, pill, section_title, status, words};
 use crate::widgets::theme::{space, tone};
 use crate::widgets::type_styles::{body_style, data_style};
 use crate::work_items::item_comments_view::small;
@@ -41,6 +41,7 @@ pub(crate) fn files(s: &App, k: &Kit, index: usize) -> El {
         return line.on_drop_files(|s: &mut App, paths, _| s.attach_paths(paths));
     }
     let mut out = section(k, "Files", Some(form.files.len().to_string()), "item-files");
+    let count = form.files.len();
     for (i, file) in form.files.iter().enumerate() {
         let gone = s.is_removing(&file.url);
         let (url, name, open) = (file.url.clone(), file.name.clone(), file.url.clone());
@@ -69,16 +70,16 @@ pub(crate) fn files(s: &App, k: &Kit, index: usize) -> El {
                 move |s, _| s.flip_link("AttachedFile", &url),
             ));
         }
-        out = out.child(
-            col()
-                .key(format!("file-{i}"))
-                .w_full()
-                .gap(space::SM)
-                .pb(space::DENSE)
-                .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-                .child(line)
-                .children(s.picture(&file.url).map(|p| picture(p, 320.0, 200.0, &file.name))),
-        );
+        // The last file in a read-only list closes on the section rule below it, so it draws no line.
+        let block = col()
+            .key(format!("file-{i}"))
+            .w_full()
+            .gap(space::SM)
+            .pb(space::DENSE)
+            .child(line)
+            .children(s.picture(&file.url).map(|p| picture(p, 320.0, 200.0, &file.name)));
+        let last_read_only = i + 1 == count && !s.can_write();
+        out = out.child(if last_read_only { block } else { block.border_sides([0.0, 0.0, 1.0, 0.0], t.hairline) });
     }
     if !s.can_write() {
         return out;
@@ -280,5 +281,5 @@ pub(crate) fn family(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El 
             children = children.child(row().w_full().gap(space::XS).items_center().child(add).child(split));
         }
     }
-    out.child(children).child(rule(k)).child(links)
+    out.child(children).child(links)
 }

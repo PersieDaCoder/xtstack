@@ -6,11 +6,12 @@ use crate::pull_requests::pr_page_state::strategy_name;
 use crate::pull_requests::pr_status_view::has_conflicts;
 use crate::widgets::buttons::{primary_or_outline, quiet};
 use crate::widgets::controls::{
-    Look, Picker, avatar_at, dot, fact, field, label, note, person_avatar, picker_combobox, picker_full, pill, rule, words,
+    Look, Picker, avatar_at, fact, field, label, note, person_avatar, picker_combobox, picker_full, pill, rule, words,
 };
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_style, data_style};
 
+/// A labelled checkbox row. The square is `controls::check_box`.
 pub fn check_box(k: &Kit, key: &'static str, name: &'static str, on: bool, flip: fn(&mut App)) -> El {
     let t = tone(k.dark);
     row()
@@ -23,15 +24,7 @@ pub fn check_box(k: &Kit, key: &'static str, name: &'static str, on: bool, flip:
         .label(name)
         .focusable(true)
         .on_press(move |s: &mut App| flip(s))
-        .child(
-            row()
-                .size(16.0, 16.0)
-                .items_center()
-                .justify_center()
-                .radius(2.0)
-                .border(1.0, if on { t.ink } else { t.outline })
-                .children(on.then(|| dot(t.marker))),
-        )
+        .child(crate::widgets::controls::check_box(k, on, true))
         .child(words(name, body_style(), t.ink))
 }
 
@@ -153,7 +146,7 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .child(row().grow(1.0))
         .child(quiet(k, "merge-cancel", "Cancel", "", |s, _| s.pulls.merge = None).autofocus())
         .child(pill(k, "Review", Look::Primary).on_press(|s: &mut App| s.plan_merge()).build(k).key("merge-review"));
-    Dialog::new("merge", if merge.auto { "AUTO-COMPLETE" } else { "COMPLETE" })
+    Dialog::new("merge", if merge.auto { "Auto-complete" } else { "Complete" })
         .open(true)
         .width(560.0)
         .fit()
@@ -197,6 +190,7 @@ fn branch_box(s: &App, k: &Kit, key: &'static str, name: &'static str, chosen: &
                 .h(28.0)
                 .px(space::SM)
                 .items_center()
+                .radius(corner::ROW)
                 .hover_fill(t.ink.alpha(0.06))
                 .role("button")
                 .label(branch.clone())
@@ -311,7 +305,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                         .px(space::SM)
                         .gap(space::XS)
                         .items_center()
-                        .radius(2.0)
+                        .radius(corner::CHIP)
                         .border(1.0, t.outline)
                         .hover_fill(t.ink.alpha(0.05))
                         .role("button")
@@ -358,6 +352,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     .px(space::SM)
                     .gap(space::SM)
                     .items_center()
+                    .radius(corner::ROW)
                     .hover_fill(t.ink.alpha(0.06))
                     .role("button")
                     .label(name.clone())
@@ -393,7 +388,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("pull-review"),
         );
-    Dialog::new("pull", "NEW PULL REQUEST")
+    Dialog::new("pull", "New pull request")
         .open(true)
         .width(680.0)
         .fit()

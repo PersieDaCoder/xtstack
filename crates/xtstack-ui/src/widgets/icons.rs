@@ -155,6 +155,41 @@ pub static WARNING: Icon = glyph(
     r#"<path d="M8 1.8L14.7 13.4H1.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M8 5.6V9.5M8 11.3V11.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 );
 
+pub static SEARCH: Icon = glyph(
+    "xt-search",
+    r#"<circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.6 10.6L14 14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+pub static BOARD: Icon = glyph(
+    "xt-board",
+    r#"<path d="M8 1.8L10.9 6.6H5.1Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4.4" cy="11.4" r="2.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><rect x="9" y="8.9" width="5" height="5" rx="1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+pub static REPOS: Icon = glyph(
+    "xt-repos",
+    r#"<circle cx="4" cy="3.4" r="1.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="12.6" r="1.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="4.6" r="1.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 5.1V10.9M12 6.3C12 9.4 4 8.2 4 10.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+pub static GRID: Icon = glyph(
+    "xt-grid",
+    r#"<rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+pub static PAGE: Icon = glyph(
+    "xt-page",
+    r#"<path d="M3.5 1.8H9.8L12.5 4.5V14.2H3.5Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M6 8H10M6 10.8H10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+pub static PEOPLE: Icon = glyph(
+    "xt-people",
+    r#"<circle cx="6" cy="5" r="2.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.6 13.6C1.6 10.8 3.4 9.4 6 9.4C8.6 9.4 10.4 10.8 10.4 13.6M10.6 2.7A2.5 2.5 0 0 1 10.6 7.3M12.2 9.9C13.6 10.5 14.4 11.8 14.4 13.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
+pub static KEYS: Icon = glyph(
+    "xt-keys",
+    r#"<rect x="1.5" y="4" width="13" height="8" rx="1.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.4 6.8H4.5M7.2 6.8H7.3M10 6.8H10.1M5.4 9.4H10.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
 /// The XionTech mark, traced from the landing page (viewBox 0 30 294 162).
 /// The navy parts follow `currentColor`; the amber swoosh never changes.
 /// A non-square, non-zero-origin viewBox is normalised into Rune's square icon box.

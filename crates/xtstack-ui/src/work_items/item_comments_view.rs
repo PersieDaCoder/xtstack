@@ -5,7 +5,7 @@ use xtstack_core::model::{HistoryEntry, ItemDetail};
 use crate::app::{App, short_time};
 use crate::widgets::controls::{Look, note, person_avatar, person_avatar_fit, pill, words};
 use crate::widgets::prose_editor;
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_medium_style, body_semibold_style, body_style, data_style};
 use crate::work_items::item_detail_view::section;
 use crate::work_items::item_open_state::Pad;
@@ -50,7 +50,7 @@ pub(crate) fn history(s: &App, k: &Kit, entries: &[HistoryEntry]) -> El {
     out
 }
 
-/// A quiet text action in a row: Host Grotesk, sentence case, a soft tint on hover.
+/// A quiet text action in a row: sentence case, a soft tint on hover.
 pub(crate) fn small(k: &Kit, name: &str, key: String, spoken: String, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     let t = tone(k.dark);
     row()
@@ -58,7 +58,7 @@ pub(crate) fn small(k: &Kit, name: &str, key: String, spoken: String, act: impl 
         .h(24.0)
         .px(space::SM)
         .items_center()
-        .radius(2.0)
+        .radius(corner::CHIP)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(spoken)

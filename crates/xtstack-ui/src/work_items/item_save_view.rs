@@ -3,8 +3,8 @@ use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::app::App;
 use crate::shell::write_plan_view::{mark, snag, who};
-use crate::widgets::controls::{Look, fact, field, kind_chip, label, never_enter, note, pill, send_key, value, words};
-use crate::widgets::theme::{diff_grounds, space, tone};
+use crate::widgets::controls::{Look, callout, card, fact, field, kind_chip, label, never_enter, note, pill, rule, send_key, value, words};
+use crate::widgets::theme::{Role, corner, diff_grounds, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_style, data_style};
 use crate::work_items::item_draft_state::{Change, is_long};
 use crate::work_items::item_save_state::DELETE_KEY;
@@ -27,15 +27,15 @@ fn marked(k: &Kit, content: &str, mark: Mark, ranges: &[std::ops::Range<usize>])
     let shade = ground(k, mark, true);
     let line = words(content.to_owned(), body_style(), t.ink)
         .wrap()
-        .text_highlights(ranges.iter().map(|r| TextHighlight::new(r.clone(), shade).radius(2.0)));
+        .text_highlights(ranges.iter().map(|r| TextHighlight::new(r.clone(), shade).radius(corner::MARK)));
     if mark == Mark::Removed { line.strikes(ranges.iter().map(|r| (r.start, r.end, Some(t.danger)))) } else { line }
 }
 
 fn text_changes(k: &Kit, old: &str, new: &str) -> El {
     let t = tone(k.dark);
-    let mut out = col().w_full();
-    for line in text_diff::lines(old, new) {
-        let base = row().w_full().items_stretch().border_sides([0.0, 0.0, 1.0, 0.0], t.hairline);
+    let mut out = card(k);
+    for (i, line) in text_diff::lines(old, new).into_iter().enumerate() {
+        let base = row().w_full().items_stretch().border_sides([if i > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], t.hairline);
         let sign = |mark: &'static str, ink| {
             row().w(24.0).px(space::MD).py(space::XS).border_sides([0.0, 1.0, 0.0, 0.0], t.hairline).child(words(mark, data_style(), ink))
         };
@@ -100,13 +100,7 @@ fn short_change(k: &Kit, change: &Change, conflict: bool) -> El {
     } else {
         value_cell(k, marked(k, &change.old, Mark::Removed, &gone), Some(ground(k, Mark::Removed, false)), true)
     };
-    let mut line = row()
-        .key(change_key(change))
-        .w_full()
-        .items_start()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .child(field_cell(k, change))
-        .child(before);
+    let mut line = row().key(change_key(change)).w_full().items_stretch().child(field_cell(k, change)).child(before);
     if conflict {
         line = line.child(match &change.server {
             Some(server) if !server.is_empty() => value_cell(
@@ -138,7 +132,7 @@ fn drop_button(k: &Kit, change: &Change) -> El {
         .size(24.0, 24.0)
         .items_center()
         .justify_center()
-        .radius(2.0)
+        .radius(corner::CHIP)
         .hover_fill(t.ink.alpha(0.08))
         .role("button")
         .label(format!("Take {field} out of this update"))
@@ -155,8 +149,7 @@ fn long_change(k: &Kit, change: &Change) -> El {
     if change.server.is_none() {
         head = head.child(drop_button(k, change));
     }
-    let mut out =
-        col().key(change_key(change)).w_full().py(space::MD).gap(space::SM).border_sides([0.0, 0.0, 1.0, 0.0], t.hairline).child(head);
+    let mut out = col().key(change_key(change)).w_full().py(space::MD).gap(space::SM).child(head);
     if let Some(server) = &change.server {
         out = out.child(row().w_full().pl(space::MD).child(label("On server", t.second))).child(text_changes(k, &change.old, server));
         if change.mine {
@@ -212,21 +205,25 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .children(snag(s, k));
     if let Some(rev) = review.conflict {
         let by = review.by.clone().unwrap_or("Someone".into());
-        body = body.child(
-            words(format!("Nothing was sent. {by} saved rev {rev} while you edited. Your draft is safe."), body_style(), t.danger)
-                .key("conflict")
-                .wrap(),
-        );
+        body = body.child(callout(k, Role::Red).key("conflict").child(
+            words(format!("Nothing was sent. {by} saved rev {rev} while you edited. Your draft is safe."), body_style(), t.danger).wrap(),
+        ));
     } else if expired {
         body = body.child(
-            words("This review is older than 15 minutes. Build it again before you send it.", body_style(), t.danger).key("expired").wrap(),
+            callout(k, Role::Red)
+                .key("expired")
+                .child(words("This review is older than 15 minutes. Build it again before you send it.", body_style(), t.danger).wrap()),
         );
     }
-    let mut table = col().w_full();
     if !short.is_empty() {
-        table = table.child(head).children(short.into_iter().map(|c| short_change(k, c, conflict)));
+        let mut table = card(k).child(head);
+        for (i, change) in short.into_iter().enumerate() {
+            // A separate line, because the tint of a cell would cover a border of its row.
+            table = table.children((i > 0).then(|| rule(k))).child(short_change(k, change, conflict));
+        }
+        body = body.child(table);
     }
-    let body = body.child(table.children(long.into_iter().map(|c| long_change(k, c))));
+    let body = body.child(col().w_full().children(long.into_iter().map(|c| long_change(k, c))));
     let cancel = pill(k, "Cancel", Look::Outline)
         .disabled(s.is_sending())
         .on_press(|s: &mut App| s.close_review())
@@ -250,7 +247,7 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         )
     };
     let foot = row().w_full().gap(space::MD).items_center().child(mark(s, k)).child(row().grow(1.0)).child(cancel).child(send);
-    Dialog::new("review", "REVIEW CHANGES")
+    Dialog::new("review", "Review changes")
         .open(true)
         .width(if conflict { 880.0 } else { 720.0 })
         .fit()
@@ -292,7 +289,7 @@ pub fn delete_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             col()
                 .w_full()
                 .child(fact(k, "ID", value(id.clone(), data_style(), t.ink)))
-                .child(fact(k, "Type", row().w_full().min_w(0.0).px(space::SM).child(kind_chip(k, item.kind.clone()))))
+                .child(fact(k, "Type", row().w_full().min_w(0.0).px(space::MD).child(kind_chip(k, item.kind.clone()))))
                 .child(fact(k, "Title", value(item.title.clone(), body_style(), t.ink)))
                 .child(fact(k, "Children", value(children, body_style(), t.ink))),
         )
@@ -322,7 +319,7 @@ pub fn delete_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("delete-confirm"),
         ));
-    Dialog::new("delete", "DELETE WORK ITEM")
+    Dialog::new("delete", "Delete work item")
         .open(true)
         .width(520.0)
         .fit()

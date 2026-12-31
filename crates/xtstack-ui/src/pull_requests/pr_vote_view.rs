@@ -7,8 +7,8 @@ use crate::pull_requests::pr_files_view::file_name;
 use crate::pull_requests::pr_review_state::{Submit, Target};
 use crate::shell::write_plan_view::{mark, snag, who};
 use crate::widgets::buttons::{primary_or_outline, quiet_if};
-use crate::widgets::controls::{Look, chevron, label, never_enter, pill, send_key, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{Look, boxed, callout, chevron, label, never_enter, pill, send_key, words};
+use crate::widgets::theme::{Role, space, tone};
 use crate::widgets::type_styles::{body_style, data_style};
 
 const VOTES: [Vote; 5] = [Vote::Approved, Vote::ApprovedWithSuggestions, Vote::NoVote, Vote::Waiting, Vote::Rejected];
@@ -16,14 +16,12 @@ const VOTES: [Vote; 5] = [Vote::Approved, Vote::ApprovedWithSuggestions, Vote::N
 pub(crate) fn vote_menu(s: &App, k: &Kit, most: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let open = s.open_menu == Some("vote");
-    let trigger = row()
+    let trigger = boxed(k, open, row())
         .key("vote")
-        .h(28.0)
-        .px(space::CARD)
+        .h(30.0)
+        .px(space::MD)
         .gap(space::MD)
         .items_center()
-        .radius(999.0)
-        .border(1.0, t.outline)
         .hover_fill(t.ink.alpha(0.08))
         .role("button")
         .label(format!("Vote: {}", vote_label(s.vote)))
@@ -63,14 +61,23 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .child(words(format!("{} / {} {} \u{00B7} {}", pr.org, pr.repo, pr.id, pr.title), body_style(), t.second).wrap())
         .children(snag(s, k));
     if let Submit::Behind { seen, latest } = submit {
-        body = body.child(words(format!("Nothing was sent. The author pushed after you read the changes: you read push {seen}, and push {latest} is there now. Your draft is safe."), body_style(), t.danger).key("new-push").wrap());
+        let text = format!(
+            "Nothing was sent. The author pushed after you read the changes: you read push {seen}, and push {latest} is there now. Your draft is safe."
+        );
+        body = body.child(callout(k, Role::Red).child(words(text, body_style(), t.danger).key("new-push").wrap()));
     }
     if let Submit::NewPush(files) = submit {
         body = body
             .child(
-                words("Nothing was sent. The author pushed new changes while you reviewed. Your draft is safe.", body_style(), t.danger)
+                callout(k, Role::Red).child(
+                    words(
+                        "Nothing was sent. The author pushed new changes while you reviewed. Your draft is safe.",
+                        body_style(),
+                        t.danger,
+                    )
                     .key("new-push")
                     .wrap(),
+                ),
             )
             .child(label("Changed since your review", t.second));
         for &file in files {
@@ -101,9 +108,11 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     if expired {
         rows = rows.child(
             col().pt(space::MD).child(
-                words("This review is older than 15 minutes. Check it again before you send it.", body_style(), t.danger)
-                    .key("submit-old")
-                    .wrap(),
+                callout(k, Role::Red).child(
+                    words("This review is older than 15 minutes. Check it again before you send it.", body_style(), t.danger)
+                        .key("submit-old")
+                        .wrap(),
+                ),
             ),
         );
     }
@@ -134,7 +143,7 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key("submit-confirm"),
         ));
     }
-    Dialog::new("submit", if blocked { "NEW PUSH" } else { "SUBMIT REVIEW" })
+    Dialog::new("submit", if blocked { "New push" } else { "Submit review" })
         .open(true)
         .width(640.0)
         .fit()

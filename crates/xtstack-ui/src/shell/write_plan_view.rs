@@ -3,8 +3,8 @@ use rune_kit::{Dialog, Kit};
 
 use crate::app::{App, Mode};
 use crate::data::write_queue_state::{Pen, Snag};
-use crate::widgets::controls::{Look, avatar_at, dot, label, never_enter, pill, send_key, value, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{Look, avatar_at, callout, dot, label, never_enter, pill, send_key, value, words};
+use crate::widgets::theme::{Role, space, tone};
 use crate::widgets::type_styles::{body_long_style, body_style};
 
 pub fn who(s: &App, k: &Kit, places: &[(String, String)], code: bool) -> El {
@@ -73,17 +73,7 @@ pub fn snag(s: &App, k: &Kit) -> Option<El> {
         ""
     };
     let t = tone(k.dark);
-    Some(
-        row()
-            .key("send-error")
-            .w_full()
-            .px(space::LG)
-            .py(space::MD)
-            .items_start()
-            .fill(t.panel)
-            .border_sides([0.0, 0.0, 0.0, 2.0], t.danger)
-            .child(words(format!("{text}{more}"), body_style(), t.danger).wrap().selectable(true)),
-    )
+    Some(callout(k, Role::Red).key("send-error").child(words(format!("{text}{more}"), body_style(), t.danger).wrap().selectable(true)))
 }
 
 pub fn mark(s: &App, k: &Kit) -> El {

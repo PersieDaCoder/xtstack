@@ -5,11 +5,11 @@ use xtstack_core::home::home_view_model::{GroupKind, HomeGroup, HomeRow, Reason,
 
 use crate::app::App;
 use crate::home::home_state::{act_name, group_name, row_id};
-use crate::home::home_summary_view::{CARD, GAP, card};
+use crate::home::home_summary_view::GAP;
 use crate::home::{home_row_cells, home_summary_view};
 use crate::shell::split_panes_state::Pane;
 use crate::shell::sync_view::no_account;
-use crate::widgets::controls::{Look, dot, note, pill, section_title, words};
+use crate::widgets::controls::{Look, card, dot, note, pill, section_title, words};
 use crate::widgets::split_panes;
 use crate::widgets::theme::{space, tone};
 use crate::widgets::type_styles::{body_long_style, body_medium_style, body_semibold_style, body_style, data_style, item_title_style};
@@ -67,7 +67,7 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, _wide: bool, detail: bool) -> El {
         .px(space::XL)
         .gap(space::LG)
         .items_center()
-        .radius(CARD)
+        .focus_ring(2.0, -2.0, t.marker)
         .role("button")
         .label(format!(
             "{}{} {} {}{}{reason}{}",
@@ -100,7 +100,7 @@ fn line(s: &App, k: &Kit, entry: &HomeRow, _wide: bool, detail: bool) -> El {
         t.second,
     )));
     if chosen {
-        shell = shell.fill(t.chosen).border_sides([0.0, 0.0, 0.0, 2.0], t.marker).a11y_selected(true);
+        shell = shell.fill(t.ink.alpha(if k.dark { 0.10 } else { 0.06 })).a11y_selected(true);
     }
     shell.on_press(move |s: &mut App, tx: &mut Tx| s.open_row(&id, tx))
 }
@@ -185,7 +185,7 @@ pub fn view(s: &App, k: &Kit, size: (f32, f32)) -> El {
         return page.child(no_account(k));
     }
     let window = size.0;
-    let wide = window >= 1200.0;
+    let wide = window - s.rail_w(window) >= 1056.0;
     let scroll = |key: &'static str, name: &'static str| {
         col().key(key).w_full().grow(1.0).min_h(0.0).gap(GAP).pb(GAP).scroll(ScrollSpec { stick_bottom: false }).role("region").label(name)
     };
@@ -240,7 +240,7 @@ pub fn view(s: &App, k: &Kit, size: (f32, f32)) -> El {
             .grow(1.0)
             .min_h(0.0)
             .on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx))
-            .child(split_panes::split(s, k, Pane::Home, window, window - s.rail_w() - 2.0 * GAP, main, side))
+            .child(split_panes::split(s, k, Pane::Home, window, window - s.rail_w(window) - 2.0 * GAP, main, side))
     } else {
         col().key("home-rows").w_full().grow(1.0).min_h(0.0).on_key_preview(|s: &mut App, ev, tx: &mut Tx| s.tab_group(ev, tx)).child(
             scroll("home-left", "What needs you")

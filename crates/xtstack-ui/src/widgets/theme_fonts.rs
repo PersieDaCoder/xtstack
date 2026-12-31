@@ -3,23 +3,19 @@ use std::sync::{Mutex, OnceLock};
 
 use xtstack_core::storage::saved_settings::FontPrefs;
 
-pub const SANS: &str = "Host Grotesk Light";
-pub const MONO: &str = "Martian Mono SemiExpanded";
-pub const DISPLAY: &str = "Saira Thin";
+/// The interface face: the platform's own.
+pub const SANS: &str = "'System Font', 'Segoe UI Variable Text', 'Segoe UI', 'Adwaita Sans', Cantarell, 'Noto Sans', Inter";
+/// The face of IDs, paths, dates and code. It ships with the app.
+pub const MONO: &str = "JetBrains Mono";
 
-pub static SAIRA_FONT: &[u8] = include_bytes!("../../../../assets/fonts/saira-latin-wdth-normal.woff2");
-pub static HOST_FONT: &[u8] = include_bytes!("../../../../assets/fonts/host-grotesk-latin-wght-normal.woff2");
-pub static MARTIAN_FONT: &[u8] = include_bytes!("../../../../assets/fonts/martian-mono-latin-wdth-normal.woff2");
 pub static INTER_FONT: &[u8] = include_bytes!("../../../../assets/fonts/inter-latin-wght-normal.woff2");
 pub static JETBRAINS_FONT: &[u8] = include_bytes!("../../../../assets/fonts/jetbrains-mono-latin-wght-normal.woff2");
 pub static PLEX_SANS_FONT: &[u8] = include_bytes!("../../../../assets/fonts/ibm-plex-sans-latin-wght-normal.woff2");
 pub static PLEX_MONO_400_FONT: &[u8] = include_bytes!("../../../../assets/fonts/ibm-plex-mono-latin-400-normal.woff2");
 pub static PLEX_MONO_500_FONT: &[u8] = include_bytes!("../../../../assets/fonts/ibm-plex-mono-latin-500-normal.woff2");
 
-pub static FONTS: &[&[u8]] =
-    &[HOST_FONT, MARTIAN_FONT, SAIRA_FONT, INTER_FONT, JETBRAINS_FONT, PLEX_SANS_FONT, PLEX_MONO_400_FONT, PLEX_MONO_500_FONT];
+pub static FONTS: &[&[u8]] = &[INTER_FONT, JETBRAINS_FONT, PLEX_SANS_FONT, PLEX_MONO_400_FONT, PLEX_MONO_500_FONT];
 
-const SANS_FALLBACK: &str = "system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
 const MONO_FALLBACK: &str = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
 
 /// Faces that ship with XTStack and can be picked like an installed family. The flag is true for
@@ -87,8 +83,8 @@ pub struct Faces {
 /// Each list ends with the default face, so a family that was uninstalled leaves readable text.
 pub fn faces(fonts: &FontPrefs) -> Faces {
     let text = fonts.text.as_deref().map(|name| match name {
-        FontPrefs::SYSTEM_TEXT => SANS_FALLBACK,
-        _ => keep(format!("{}, \"{SANS}\"", quoted(name))),
+        FontPrefs::SYSTEM_TEXT => SANS,
+        _ => keep(format!("{}, {SANS}", quoted(name))),
     });
     let data = fonts.data.as_deref().map(|name| match name {
         FontPrefs::SYSTEM_DATA => MONO_FALLBACK,
@@ -96,17 +92,14 @@ pub fn faces(fonts: &FontPrefs) -> Faces {
     });
     // The included IBM Plex Mono has its medium weight under a second family name.
     let data_medium = match fonts.data.as_deref() {
-        Some("IBM Plex Mono") => Some("\"IBM Plex Mono Medium\", \"IBM Plex Mono\", \"Martian Mono SemiExpanded\""),
+        Some("IBM Plex Mono") => Some("\"IBM Plex Mono Medium\", \"IBM Plex Mono\", \"JetBrains Mono\""),
         _ => data,
     };
     Faces { text, data, data_medium }
 }
 
 pub fn register_fonts() -> Result<(), MissingFont> {
-    let families: [(&'static str, &'static [u8]); 8] = [
-        (SANS, HOST_FONT),
-        (MONO, MARTIAN_FONT),
-        (DISPLAY, SAIRA_FONT),
+    let families: [(&'static str, &'static [u8]); 5] = [
         ("Inter", INTER_FONT),
         ("JetBrains Mono", JETBRAINS_FONT),
         ("IBM Plex Sans", PLEX_SANS_FONT),

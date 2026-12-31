@@ -9,7 +9,7 @@ use crate::home::home_view::age;
 use crate::shell::notifications_state::BELL;
 use crate::widgets::controls::{Look, combo_shift, dot, note, pill, rule, section_title, words};
 use crate::widgets::icons;
-use crate::widgets::theme::{space, tone};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_medium_style, body_small_style, body_style, data_style};
 
 const WIDTH: f32 = 440.0;
@@ -40,6 +40,7 @@ fn line(s: &App, k: &Kit, at: usize, told: &Told) -> El {
         .py(space::MD)
         .gap(space::MD)
         .items_center()
+        .radius(corner::ROW)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("{state}{}. {more}. {when} ago", event.text))
@@ -97,7 +98,7 @@ pub fn bell(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .px(space::SM)
         .gap(space::XS)
         .center()
-        .radius(999.0)
+        .radius(corner::PILL)
         .hover_fill(t.ink.alpha(0.08))
         .role("button")
         .label(name)
@@ -152,6 +153,7 @@ pub fn bell(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
             col()
                 .key("bell-list")
                 .w_full()
+                .px(space::SM)
                 .max_h(HEIGHT)
                 .shrink()
                 .min_h(0.0)

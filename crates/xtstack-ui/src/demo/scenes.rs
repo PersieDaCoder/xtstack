@@ -4,6 +4,7 @@ use rune::TextEdit;
 use xtstack_core::accounts::account_book::{Finding, Place, Reach};
 use xtstack_core::data::write_edits::{Finish, Upload};
 use xtstack_core::model::{Area, FieldRule, Vote};
+use xtstack_core::runs::run_model::{RunState, Wait};
 use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
 
 use crate::accounts::accounts_state::{Goal, Step};
@@ -13,7 +14,7 @@ use crate::demo::demo_reads;
 use crate::demo::scene_steps::{
     abandoned_overview, accounts, add_task, auto_complete_overview, breakdown, commented, completed_overview, conflict, conflict_overview,
     draft_conflict_overview, draft_overview, drafted, edited, failed, fill, flow, item, line, live, long, marked, open, overview, pick,
-    pull, query, refused, reopen, search, select, settings, sprint, taskboard, tested, trouble, typed_address, typed_palette,
+    pull, query, refused, reopen, search, select, settings, sprint, taskboard, tested, tracked_runs, trouble, typed_address, typed_palette,
 };
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::pull_requests::pr_page_state::PrPage;
@@ -27,6 +28,42 @@ pub type Scene = (&'static str, fn(&mut App));
 
 pub const ALL: &[Scene] = &[
     ("home", |s| s.go(Screen::Home)),
+    ("board", |s| s.go(Screen::Board)),
+    ("repos", |s| s.go(Screen::Repos)),
+    ("runs", |s| {
+        tracked_runs(s);
+        s.go(Screen::Runs);
+    }),
+    ("runs-empty", |s| s.go(Screen::Runs)),
+    ("runs-trouble", |s| {
+        tracked_runs(s);
+        s.runs.list.retain(|run| !run.seen);
+        s.runs.list.iter_mut().for_each(|run| run.state = RunState::NeedsYou(Wait::Other));
+        s.runs.trouble = Some("the server is not running".into());
+        s.go(Screen::Runs);
+    }),
+    ("task-start", |s| {
+        marked(s);
+        s.start_task_here();
+    }),
+    ("task-resolve", |s| {
+        s.go(Screen::PrList);
+        s.flip_all_marks(Screen::PrList);
+        s.start_task_here();
+        if let Some(form) = &mut s.runs.start {
+            (form.each, form.show_prompt) = (true, true);
+            form.extra = TextEdit::new("Start with the merge conflicts.");
+        }
+    }),
+    ("task-problem", |s| {
+        item(s, Fidelity::Editable);
+        s.start_task_here();
+        s.runs.ready = Some(Err("Rex is not installed, or its command was not found.".into()));
+    }),
+    ("inbox-selected", |s| {
+        s.go(Screen::PrList);
+        s.flip_all_marks(Screen::PrList);
+    }),
     ("home-kanagawa", |s| {
         s.go(Screen::Home);
         s.dash.settings.theme = ThemeChoice::Kanagawa;

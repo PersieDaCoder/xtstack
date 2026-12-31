@@ -2,8 +2,8 @@ use rune::{Color, El, Tx, col, row};
 use rune_kit::{Dialog, Kit};
 
 use crate::app::App;
-use crate::widgets::controls::{Look, dot, note, pill, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{Look, check_box, dot, note, pill, words};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::type_styles::{body_style, data_style, item_title_style};
 use crate::work_items::work_filter_view::quiet_action;
 use crate::work_items::work_list_state::Facet;
@@ -101,8 +101,8 @@ pub(crate) fn sync(s: &App, k: &Kit, width: f32) -> El {
                 .px(space::SM)
                 .gap(space::SM)
                 .items_center()
-                .radius(2.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], if s.only_edited { t.marker } else { Color::TRANSPARENT })
+                .radius(corner::ROW)
+                .fill(if s.only_edited { t.chosen } else { Color::TRANSPARENT })
                 .hover_fill(t.ink.alpha(0.06))
                 .role("checkbox")
                 .checked(s.only_edited)
@@ -110,7 +110,7 @@ pub(crate) fn sync(s: &App, k: &Kit, width: f32) -> El {
                 .help("Show only the items with unsent changes")
                 .focusable(true)
                 .on_press(|s: &mut App| s.show_edited())
-                .child(dot(t.marker))
+                .child(check_box(k, s.only_edited, true))
                 .child(words(caption, body_style(), t.ink)),
         );
     }
@@ -178,7 +178,7 @@ pub fn errors_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .child(row().grow(1.0))
         .child(pill(k, "Close", Look::Outline).on_press(|s: &mut App| s.show_errors = false).build(k).key("errors-close"));
-    Dialog::new("errors", "CONNECTION ERRORS")
+    Dialog::new("errors", "Connection errors")
         .open(true)
         .width(640.0)
         .fit()

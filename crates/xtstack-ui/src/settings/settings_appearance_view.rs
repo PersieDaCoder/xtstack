@@ -5,8 +5,8 @@ use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
 use crate::app::App;
 use crate::settings::settings_state::{FontSlot, SCALES};
 use crate::settings::settings_view::section;
-use crate::widgets::controls::{Look, chevron, label, pill, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{Look, boxed, chevron, label, pill, words};
+use crate::widgets::theme::{corner, space, tone};
 use crate::widgets::theme_fonts::{font_options, font_present};
 use crate::widgets::theme_palettes::tone_for;
 use crate::widgets::type_styles::{body_medium_style, body_small_style, body_style, data_style, font_sample_style, item_title_style};
@@ -29,16 +29,19 @@ pub(crate) fn mode_section(k: &Kit) -> El {
 /// selected row, a link and a failure.
 fn theme_picture(choice: ThemeChoice, dark: bool) -> El {
     let p = tone_for(choice, dark);
-    let mut rail = col().w(28.0).h_full().py(space::DENSE).gap(space::MD).fill(p.panel).border_sides([0.0, 1.0, 0.0, 0.0], p.hairline);
+    let mut rail =
+        col().w(28.0).h_full().px(space::XS).py(space::DENSE).gap(space::MD).fill(p.panel).border_sides([0.0, 1.0, 0.0, 0.0], p.hairline);
+    // The selected item of the rail sits on a filled chip, as the app marks its current screen.
     for on in [true, false, false, false] {
         rail = rail.child(
             row()
                 .w_full()
-                .h(10.0)
-                .gap(space::SM)
+                .h(14.0)
+                .px(space::XS)
                 .items_center()
-                .child(el().w(2.0).h_full().children(on.then(|| el().w(2.0).h_full().fill(p.marker))))
-                .child(el().size(10.0, 10.0).radius(2.0).fill(if on { p.ink } else { p.third })),
+                .radius(corner::MARK)
+                .fill(if on { p.chosen } else { p.panel })
+                .child(el().size(10.0, 10.0).radius(corner::PILL).fill(if on { p.ink } else { p.third })),
         );
     }
     let title = row()
@@ -48,7 +51,11 @@ fn theme_picture(choice: ThemeChoice, dark: bool) -> El {
         .items_center()
         .child(words("My work", body_medium_style(), p.ink))
         .child(row().grow(1.0))
-        .child(row().h(18.0).px(space::MD).items_center().radius(999.0).fill(p.fill).child(words("New", body_small_style(), p.on_fill)));
+        .child(row().h(18.0).px(space::MD).items_center().radius(corner::PILL).fill(p.fill).child(words(
+            "New",
+            body_small_style(),
+            p.on_fill,
+        )));
     let line = |id: &'static str, name: &'static str, ink, dot| {
         row()
             .w_full()
@@ -59,9 +66,9 @@ fn theme_picture(choice: ThemeChoice, dark: bool) -> El {
             .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
             .child(words(id, data_style(), p.second))
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(name, body_small_style(), ink).truncate()))
-            .child(el().size(8.0, 8.0).radius(999.0).fill(dot))
+            .child(el().size(8.0, 8.0).radius(corner::PILL).fill(dot))
     };
-    row().w_full().h(120.0).fill(p.canvas).clip_rounded(2.0).a11y_hidden().child(rail).child(
+    row().w_full().h(120.0).fill(p.canvas).clip_rounded(corner::ROW).a11y_hidden().child(rail).child(
         col()
             .w(0.0)
             .grow(1.0)
@@ -101,7 +108,7 @@ fn theme_card(k: &Kit, choice: ThemeChoice, on: bool) -> El {
         .focusable(true)
         .a11y_selected(on)
         .on_press(move |s: &mut App, _: &mut Tx| s.set_palette(choice))
-        .child(col().w_full().px(space::XS).py(space::XS).radius(2.0).border(width, edge).child(theme_picture(choice, k.dark)))
+        .child(col().w_full().px(space::XS).py(space::XS).radius(corner::CARD).border(width, edge).child(theme_picture(choice, k.dark)))
         .child(caption)
 }
 
@@ -130,8 +137,8 @@ fn system_font(slot: FontSlot) -> (&'static str, &'static str) {
 
 fn default_font(slot: FontSlot) -> &'static str {
     match slot {
-        FontSlot::Text => "XTStack default (Saira, Host Grotesk)",
-        FontSlot::Data => "XTStack default (Martian Mono)",
+        FontSlot::Text => "XTStack default (system font)",
+        FontSlot::Data => "XTStack default (JetBrains Mono)",
     }
 }
 
@@ -181,20 +188,23 @@ fn font_picker(s: &App, k: &Kit, slot: FontSlot, layer: &mut Vec<El>) -> El {
     let open = state.is_open();
     let options = if open { font_choices(slot) } else { Vec::new() };
     let caption = font_name(s, slot);
-    let trigger = row()
-        .key(slot.key())
-        .w_full()
-        .h(30.0)
-        .px(space::SM)
-        .gap(space::SM)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline })
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(format!("{}: {caption}", slot.label()))
-        .focusable(true)
-        .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(caption, body_style(), t.ink).truncate()))
-        .child(chevron(if open { t.ink } else { t.second }));
+    let trigger = boxed(
+        k,
+        open,
+        row()
+            .key(slot.key())
+            .w_full()
+            .h(30.0)
+            .px(space::MD)
+            .gap(space::SM)
+            .items_center()
+            .hover_fill(t.ink.alpha(0.06))
+            .role("button")
+            .label(format!("{}: {caption}", slot.label()))
+            .focusable(true)
+            .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(caption, body_style(), t.ink).truncate()))
+            .child(chevron(if open { t.ink } else { t.second })),
+    );
     let ink = t.second;
     let picker = Combobox::new(slot.key(), state, &options, move |s: &mut App| &mut s.font_picks[at])
         .label(slot.label())
@@ -238,6 +248,7 @@ pub(crate) fn font_section(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(space::XS)
         .fill(t.canvas)
         .border(1.0, t.hairline)
+        .radius(corner::ROW)
         .child(words("Room picker for the new office", item_title_style(), t.ink).wrap())
         .child(
             words("The list shows free rooms first. Pick a room to see its calendar.", body_style(), t.ink).key("font-sample-text").wrap(),

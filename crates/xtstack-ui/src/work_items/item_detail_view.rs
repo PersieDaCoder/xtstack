@@ -3,8 +3,10 @@ use rune_kit::{Kit, TextArea, TextAreaMetrics};
 
 use crate::app::{App, short_time};
 use crate::shell::split_panes_state::Pane;
-use crate::widgets::controls::{Look, combo, field, icon_pill, kind_chip, note, person_avatar, pill, rule, section_title, status, words};
-use crate::widgets::theme::{space, tone};
+use crate::widgets::controls::{
+    Look, callout, combo, field, icon_pill, kind_chip, note, person_avatar, pill, rule, section_title, status, words,
+};
+use crate::widgets::theme::{Role, corner, space, tone};
 use crate::widgets::type_styles::{
     body_style, data_style, pr_route_narrow_style, pr_route_style, screen_title_narrow_style, screen_title_style,
 };
@@ -73,7 +75,7 @@ fn title_edit(s: &App, k: &Kit, wide: bool) -> El {
     out
 }
 
-/// The work-item route tag: Saira `#<id>` in the marker colour (amber on night, Brand Navy on
+/// The work-item route tag: `#<id>` in the marker colour (light blue on dark, blue on
 /// daylight). Pressing it copies the bare ID, as the old ID button did.
 fn route_tag(s: &App, k: &Kit, index: usize, wide: bool) -> El {
     let t = tone(k.dark);
@@ -84,7 +86,7 @@ fn route_tag(s: &App, k: &Kit, index: usize, wide: bool) -> El {
         .h(if wide { 36.0 } else { 30.0 })
         .min_w(24.0)
         .items_center()
-        .radius(2.0)
+        .radius(corner::CHIP)
         .hover_fill(t.ink.alpha(0.06))
         .role("button")
         .label(format!("{id}, copy the ID"))
@@ -130,7 +132,7 @@ fn heading(s: &App, k: &Kit, index: usize, wide: bool) -> El {
     col().key("item-heading").w_full().px(space::XL).pt(space::XXS).pb(space::LG).gap(space::MD).child(title_line).child(line)
 }
 
-/// A section head: Saira uppercase ink with an optional mono count beside it.
+/// A section head with an optional mono count beside it.
 pub(crate) fn section(k: &Kit, title: &str, count: Option<String>, key: &'static str) -> El {
     let t = tone(k.dark);
     let mut head = row().w_full().min_h(30.0).gap(space::MD).items_center().child(section_title(title, t.ink));
@@ -140,10 +142,9 @@ pub(crate) fn section(k: &Kit, title: &str, count: Option<String>, key: &'static
     col().key(key).w_full().gap(space::MD).child(head)
 }
 
-/// Stacks the reading sections the way the survey sheet rules its sections. A body section
-/// (description, acceptance criteria, repro) already closes on the hairline under its field or
-/// prose, so it only takes the gap; a list section (comments, files, history) opens under its own
-/// rule. `ruled` says whether a hairline sits above the section.
+/// Stacks the reading sections. A body section (description, acceptance criteria, repro) closes
+/// on its own field box or hairline, so it only takes the gap. A list section (comments, files,
+/// history) opens under a rule when `ruled` is set.
 fn stacked(k: &Kit, sections: Vec<(bool, El)>) -> El {
     let mut out = col().w_full();
     for (i, (ruled, section)) in sections.into_iter().enumerate() {
@@ -170,9 +171,8 @@ fn reading(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
     if detail.is_none() || (error.is_some() && s.can_write()) {
         if let Some(error) = error {
             page = page.child(
-                col()
+                callout(k, Role::Red)
                     .key("item-error")
-                    .w_full()
                     .gap(space::MD)
                     .items_start()
                     .child(words(error.clone(), body_style(), t.danger).wrap().selectable(true))
@@ -208,8 +208,8 @@ fn reading(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
         for (i, error) in detail.errors.iter().enumerate() {
             sections.push((true, words(error.clone(), body_style(), t.danger).key(format!("item-part-error-{i}")).wrap()));
         }
-        // Every body section closes on its own rule (the field underline or the hairline under
-        // reading prose), so comments sit right under that line instead of opening a second one.
+        // Every body section closes on its own edge (the field box or the hairline under reading
+        // prose), so comments sit right under it instead of opening a second line.
         sections.push((ruled, comments(s, k, detail, layer)));
         sections.push((true, files(s, k, index)));
         sections.push((true, history(s, k, &detail.history)));
@@ -259,7 +259,8 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         .child(row().grow(1.0))
         .child(crate::shell::account_button_view::account_button(s, k))
         .child(more_menu(s, k, false, layer))
+        .child(pill(k, "Start task", Look::Outline).on_press(|s: &mut App| s.start_task_here()).build(k).key("task-open"))
         .child(review_button(s, k));
     let head = col().key("screen-head").w_full().child(nav(s, k, index)).child(heading(s, k, index, wide));
-    page.child(head).child(rule(k)).child(split_panes::split(s, k, Pane::Side, window, window - s.rail_w(), main, side)).child(foot)
+    page.child(head).child(rule(k)).child(split_panes::split(s, k, Pane::Side, window, window - s.rail_w(window), main, side)).child(foot)
 }
