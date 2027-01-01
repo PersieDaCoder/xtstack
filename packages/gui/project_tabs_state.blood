@@ -70,6 +70,8 @@ pub struct ProjectTabs {
     /// The active tab must come into view.
     pub reveal: bool = false
     pub width: f32 = 0.0
+    /// How far the project tabs are scrolled to the left, when they need more room than the strip has.
+    pub scroll: f32 = 0.0
 }
 
 
@@ -84,6 +86,8 @@ pub struct TabsDrag {
     pub active: bool = false
     /// The strip place that the held tab would take now.
     pub to: u64 = 0
+    /// How far the held tab is from its own place.
+    pub delta: f32 = 0.0
 }
 
 /// The travel in points before a press becomes a drag (rune's `TAB_DRAG_SLOP`).
@@ -96,15 +100,50 @@ pub const TABS_ALL_W: f32 = 156.0
 pub const TABS_ALL_TIGHT_W: f32 = 36.0
 /// The gap between tabs (the value of `kit.SPACE_XS`).
 pub const TABS_GAP: f32 = 4.0
-/// The part of the top band that is not the strip on the right: the bell, at its minimum width of 28 points.
-pub const TABS_BELL_MIN_W: f32 = 28.0
+/// The width of the buttons at the end of the top row, and of the grip that always moves the window.
+pub const TABS_TOOLS_W: f32 = 164.0
+/// The part of it that the row does not need. Tabs at their least width take it too.
+const TABS_TOOLS_SPARE: f32 = 32.0
 /// The height of a tab (`kit.TAB_H`), also the width of the picker button.
 pub const TABS_H: f32 = 32.0
 
-/// The room for the strip: the window less the rail and the bell.
+/// The room for the strip and its "+" button: the window less the rail, the ends of the top row and its buttons.
 pub fn App.tabs_room(s: App) -> f32 {
-    let room = s.window - s.rail_w(s.window) - TABS_BELL_MIN_W - TABS_GAP
-    if room > 0.0 { room } else { 0.0 }
+    std.f32.max(s.window - s.rail_w(s.window) - s.top_lead(s.window) - kit.SPACE_XL - TABS_TOOLS_W, 0.0)
+}
+
+/// The width of all the tabs with the gaps between them.
+pub fn App.tabs_content_w(s: App) -> f32 {
+    let out: f32 = 0.0 - TABS_GAP
+    for pitch in s.tabs_pitches() { out += pitch }
+    out
+}
+
+/// The width that the strip shows of its tabs. The "+" button comes after it.
+pub fn App.tabs_view_w(s: App) -> f32 { std.f32.min(s.tabs_content_w(), std.f32.max(s.tabs_room() + TABS_TOOLS_SPARE - TABS_H - TABS_GAP, 0.0)) }
+
+/// Moves the tabs under the pointer. They stop at both ends.
+pub fn App.tabs_scroll_by(mut s: App, by: f32) {
+    s.tabs.scroll = std.f32.clamp(s.tabs.scroll + by, 0.0, s.tabs_content_w() - s.tabs_view_w())
+}
+
+/// Brings the active tab into view after a choice or a new window width, and keeps the offset inside the tabs.
+/// The tab stops beside All projects and not behind it. True when the tabs moved.
+pub fn App.place_tabs(mut s: App) -> bool {
+    let reveal = s.tabs.reveal || s.tabs.width != s.window
+    s.tabs.reveal = false
+    s.tabs.width = s.window
+    let old = s.tabs.scroll
+    let at = s.tabs.active_at()
+    if reveal && at > 0 {
+        let pitches = s.tabs_pitches()
+        let x: f32 = 0.0
+        for i in 0..at { x += pitches[i] }
+        let end = x + pitches[at] - TABS_GAP + pitches[0]
+        s.tabs.scroll = std.f32.min(std.f32.max(old, end - s.tabs_view_w()), x - pitches[0])
+    }
+    s.tabs_scroll_by(0.0)
+    s.tabs.scroll != old
 }
 
 /// The width of All projects, the width of the other tabs, and whether the tabs show only their icons.
@@ -147,8 +186,9 @@ pub fn App.tabs_drag_move(mut s: App, x: f32, mut tx: Tx) {
         s.tabs.drag.active = true
     }
     let pitches = s.tabs_pitches()
-    let (to, _delta) = tab_resolve_slot(pitches.view_of(), s.tabs.drag.from, 1, pitches.len(), along)
+    let (to, delta) = tab_resolve_slot(pitches.view_of(), s.tabs.drag.from, 1, pitches.len(), along)
     s.tabs.drag.to = to
+    s.tabs.drag.delta = delta
 }
 
 /// The pointer let go: a moved tab takes its place, and a press without a drag chooses its tab.
@@ -623,15 +663,64 @@ pub fn App.search_everywhere(mut s: App, mut tx: Tx) {
     s.refilter(mut tx)
 }
 
-pub fn App.tick_tabs(mut s: App, mut tx: Tx) {
-    let resized = s.tabs.width != s.window
-    s.tabs.width = s.window
-    let reveal = s.tabs.reveal
-    s.tabs.reveal = false
-    if reveal || resized {
-        tx.reveal(tab_key(s.tabs.active_at()))
+/// One row of the list of projects that the "+" button opens.
+pub struct ProjectOption { pub id: str, pub name: str, pub detail: str }
+
+/// The list of the "+" button: All projects, the projects that were used last first, and the way to add an account.
+pub fn App.project_options(s: App) -> Vec<ProjectOption> {
+    let counts = s.project_counts()
+    let strip = s.tabs.strip()
+    let out: Vec<ProjectOption> = [ProjectOption { id: ALL_PROJECTS, name: "All projects", detail: "${s.projects.len()} projects" }]
+    let order: Vec<u64> = []
+    for i in 0..s.projects.len() { order.push(i) }
+    std.sort.sort_by_key(mut order, |i| project_rank(s, i) * 1000000 + i)
+    for i in order {
+        let p = s.projects[i].clone()
+        let id = project_id(p.clone())
+        let (items, reviews) = counts[i]
+        let provider = core.Provider.of(p.org.clone())
+        let review_text: str = if core.Provider.abilities(provider).code { " · ${reviews} to review" } else { "" }
+        let open_text: str = if strip.any({ have => have.lower() == id.lower() }) { " · open" } else { "" }
+        let detail = "${std.text.join(p.accounts.clone(), ", ")} · ${core.Provider.name(provider)} · ${items} items${review_text}${open_text}"
+        out.push(ProjectOption { id, name: core.place_name(p.org.clone(), p.project.clone()), detail })
+    }
+    out.push(ProjectOption { id: ADD_PLACE, name: ADD_LABEL, detail: "A new account, organization or project" })
+    out
+}
+
+/// The options that have every word of the search in their name, their accounts or their service. The last one always shows.
+pub fn project_hits(options: [ProjectOption], query: str) -> Vec<u64> {
+    let words = query.lower().split_whitespace()
+    let out: Vec<u64> = []
+    for i in 0..options.len() {
+        let about = options[i].detail.split(" · ")
+        let line = "${options[i].name} ${about[0]} ${if about.len() > 1 { about[1] } else { "" }}".lower()
+        if options[i].name == ADD_LABEL || words.all({ word => line.contains(word) }) { out.push(i) }
+    }
+    out
+}
+
+/// One step of the list of projects.
+priv fn App.switcher_act(mut s: App, move act: ComboAct, mut tx: Tx) {
+    match act {
+        .Toggle => s.open_switcher(mut tx),
+        .Close => {
+            s.switcher = combobox_close(s.switcher.clone())
+            tx.focus(PROJECT_KEY)
+        },
+        .Typed { change } => s.switcher = combobox_typed(s.switcher.clone(), change),
+        .Step { down, hits } => {
+            s.switcher = combobox_step(s.switcher.clone(), hits, down)
+            tx.reveal("project-option-${s.switcher.at}")
+        },
+        .Pick { at } => {
+            let options = s.project_options()
+            if at < options.len() { on_tabs(mut s, TabsMsg.Pick(options[at].id.clone()), mut tx) }
+        },
     }
 }
+
+pub fn App.tick_tabs(mut s: App, mut _tx: Tx) { let _ = s.place_tabs() }
 
 /// What the project tabs, their picker and the command palette send to the state.
 pub enum TabsMsg {
@@ -641,8 +730,12 @@ pub enum TabsMsg {
     Close(str),
     /// Moves a project tab from one place of the strip to another.
     Move { from: u64, to: u64 },
+    /// The wheel moved over the tabs.
+    Scroll { by: f32 },
     /// Opens the list of projects.
     Picker,
+    /// A key, a text or a press in the list of projects.
+    Switch(ComboAct),
     /// Chooses a project from the list, or adds an account.
     Pick(str),
     /// The text of the command palette changed.
@@ -687,7 +780,9 @@ pub fn on_tabs(mut s: App, move msg: TabsMsg, mut tx: Tx) {
             if front { s.focus_screen(mut tx) }
         },
         TabsMsg.Move { from, to } => s.move_tab(from, to, mut tx),
+        TabsMsg.Scroll { by } => s.tabs_scroll_by(by),
         TabsMsg.Picker => s.open_switcher(mut tx),
+        TabsMsg.Switch(act) => s.switcher_act(act, mut tx),
         TabsMsg.Pick(id) => {
             if id == ADD_PLACE {
                 s.add_account(mut tx)

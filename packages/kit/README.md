@@ -104,7 +104,7 @@ Each returns a `ui.Font` for `ui.Style { font: ... }`: `kit.body_font()` (13/20)
 
 | Call | Does |
 |---|---|
-| `kit.tab_chip(mut v, key, label, name, count, width, icon_only, selected, closable, theme, |mut v| mark, move msg)` | one tab of a strip (32 pt) |
+| `kit.tab_chip(mut v, key, label, name, count, width, icon_only, selected, closable, theme, |mut v| mark, |mut v| keys and drag of its button, move msg)` | one tab of a strip (32 pt) |
 | `kit.tab_close(mut v, key, name, selected, theme, move msg)` | the cross of a tab |
 | `kit.Col.new(id, title, width, drop)`, `kit.table_fit([cols], room, title_min) -> (Vec<kit.Col>, u64)` | columns, and the fit of them in a room |
 | `kit.Density.metrics(d) -> (row, header)`; `kit.Density.Compact`, `Comfortable`, `Spacious` | row heights |
