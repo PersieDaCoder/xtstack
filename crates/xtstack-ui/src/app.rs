@@ -3,15 +3,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rune::{TextEdit, Tx};
-use rune_kit::diff::DiffState;
-use rune_kit::{ComboboxState, FileNode, FileTree, TableState, TreeModel};
+use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::data::write_errors::WriteError;
 use xtstack_core::dates::Day;
 use xtstack_core::model::{Account, Fault, ItemDetail, ItemForm, ItemRef, Person, PrDetail, PullRequest, Snapshot, Thread, Vote, WorkItem};
 use xtstack_core::storage::saved_settings::FontPrefs;
+use xtstack_kit::base::diff::DiffState;
+use xtstack_kit::base::{ComboboxState, FileNode, FileTree, TableState, TreeModel};
 
 use crate::demo;
+use crate::demo::components_state::Showcase;
 use crate::demo::demo_home;
 use crate::shell::project_scope_state::project_choices;
 use crate::work_items::work_list_state::haystack;
@@ -34,6 +36,7 @@ use crate::pull_requests::pr_review_state::{Compose, DraftComment, FileMark, Par
 pub use crate::pull_requests::pr_review_state::{Submit, Target};
 use crate::query::query_state::Queries;
 pub use crate::query::query_state::Saver;
+use crate::runs::runs_state::Runs;
 pub use crate::settings::app_update_state::{InstallState, UpdateState};
 use crate::settings::app_update_state::{UpdateDownloader, UpdateLoader, UpdateRestarter};
 use crate::settings::settings_state::SettingsForm;
@@ -43,6 +46,7 @@ use crate::shell::gui_commands::Agent;
 pub use crate::shell::notifications_state::BELL;
 pub use crate::shell::project_scope_state::ALL_PROJECTS;
 use crate::shell::project_scope_state::ProjectChoice;
+use crate::shell::project_tabs_state::ProjectTabs;
 pub use crate::shell::read_errors_state::Known;
 pub use crate::shell::split_panes_state::Pane;
 use crate::shell::split_panes_state::Widths;
@@ -77,6 +81,11 @@ pub enum Screen {
     PrList,
     PrReview,
     Accounts,
+    Board,
+    Repos,
+    Runs,
+    /// Every component of the UI package. Only the demo has it.
+    Components,
 }
 
 pub type DetailLoader = Arc<dyn Fn(PullRequest) + Send + Sync>;
@@ -224,15 +233,27 @@ pub struct App {
     pub guests: Vec<PullRequest>,
     pub stale_at: Option<String>,
     pub from_home: bool,
+    /// Where Back goes from an item or a pull request that Home or the board opened.
+    pub base: Screen,
+    /// The view of the board canvas.
+    pub zoom: xtstack_kit::base::ZoomPan,
+    /// The pull request that gets an approval when its changes are here.
+    pub(crate) approve_due: Option<String>,
     pub choosers: BTreeMap<Slot, ComboboxState>,
     pub(crate) choosing: Option<Slot>,
     pub marked: BTreeSet<String>,
+    /// The pull requests with a checked box.
+    pub pr_marked: BTreeSet<String>,
     pub many: Option<Many>,
     pub split: Option<Split>,
     pub splits: HashMap<String, Split>,
     pub linker: Option<Linker>,
     pub shots: Shots,
     pub agent: Agent,
+    pub runs: Runs,
+    pub tabs: ProjectTabs,
+    /// What the Components screen of the demo keeps.
+    pub showcase: Showcase,
 }
 
 pub fn key_of(org: &str, id: u32) -> String {
@@ -253,6 +274,10 @@ pub(crate) fn local_clock() -> String {
 }
 
 pub fn plan_gaps(item: &WorkItem) -> Vec<&'static str> {
+    // A service without these fields has no gap in them.
+    if !Provider::of(&item.org).abilities().plan {
+        return Vec::new();
+    }
     [
         ("Remaining", item.remaining_work.is_none()),
         ("Estimate", item.original_estimate.is_none()),
@@ -430,15 +455,22 @@ impl App {
             guests: Vec::new(),
             stale_at: None,
             from_home: false,
+            base: Screen::Home,
+            zoom: xtstack_kit::base::ZoomPan::new(),
+            approve_due: None,
             choosers: BTreeMap::new(),
             choosing: None,
             marked: BTreeSet::new(),
+            pr_marked: BTreeSet::new(),
             many: None,
             split: None,
             splits: HashMap::new(),
             linker: None,
             shots: Shots::default(),
             agent: Agent::default(),
+            runs: Runs::default(),
+            tabs: ProjectTabs::default(),
+            showcase: Showcase::default(),
         }
     }
 
@@ -527,6 +559,7 @@ impl App {
     pub fn receive(&mut self, snapshot: Snapshot) {
         self.refreshing = false;
         self.work_filter.reset_results();
+        self.tabs.drop_results();
         self.learn_health(&snapshot);
         if snapshot.work_items.is_empty()
             && snapshot.pull_requests.is_empty()
@@ -546,7 +579,7 @@ impl App {
         self.synced = Some(at);
         self.stale_at = None;
         let edited = self.edited_keys();
-        let project = self.current_project().map(ProjectChoice::id);
+        let waited = self.waits_for_project();
         self.loading = false;
         self.accounts = snapshot.accounts;
         self.take_items(snapshot.work_items, &edited);
@@ -596,12 +629,15 @@ impl App {
             .collect::<Vec<_>>();
         self.library.learn(me);
         self.projects = project_choices(&snapshot.projects, &self.items, &self.prs);
-        self.project = project.and_then(|id| self.projects.iter().position(|p| p.id() == id));
+        self.project = self.project_at(self.tabs.active());
         self.show_taken_items();
         self.refilter_prs();
         self.place_kept();
         self.relook();
         self.reread_if_changed();
+        if waited && self.project.is_some() {
+            self.enter_project();
+        }
         if self.screen != Screen::Home {
             self.need_avatars();
         }
@@ -763,9 +799,11 @@ impl App {
         self.tick_pr_contributors();
         self.tick_work_people();
         self.tick_shots(tx);
+        self.tick_tabs(tx);
         self.tick_home(tx);
         self.tick_live(tx);
         self.tick_agent(tx);
+        self.tick_runs(tx);
         self.tick_drafts(now, tx);
         self.tick_widths(now, tx);
         self.tick_notice(now, tx)

@@ -88,7 +88,7 @@ fn overview(page: &mut Page, fits: impl Fn(&PullRequest) -> bool) -> PrKey {
 
 fn confirm(page: &mut Page, says: &[&str]) {
     let plan = page.under("plan-dialog");
-    let writer = if says[0].contains("WORK ITEMS") { "alex" } else { "robin" };
+    let writer = if says[0].contains("work items") { "alex" } else { "robin" };
     assert!(plan.contains(&format!("Writing as {writer}.demo@example.com")), "{plan}");
     for word in says {
         assert!(plan.contains(word), "{word}: {plan}");
@@ -129,13 +129,13 @@ fn a_reviewer_is_added_as_required_and_removed() {
         state.match_people(&pr.place, "le").into_iter().find(|p| !p.id.is_empty() && !have.contains(&p.id)).expect("no new person")
     };
     page.click("add-required");
-    confirm(&mut page, &["ADD REVIEWER", &wanted.unique, "Required"]);
+    confirm(&mut page, &["Add reviewer", &wanted.unique, "Required"]);
     assert_eq!(last(), Write::AddReviewer { pr: pr.clone(), person: wanted, required: true });
     answer(&mut page, Ok(Receipt::Pr(state(&pr, PrStatus::Active, None))));
     feed(&mut page);
     let first = page.rt.state.pulls.overview.as_ref().unwrap().reviewers[0].person.clone();
     page.click("reviewer-remove");
-    confirm(&mut page, &["REMOVE REVIEWER", &first.name]);
+    confirm(&mut page, &["Remove reviewer", &first.name]);
     assert_eq!(last(), Write::RemoveReviewer { pr, person: first });
 }
 
@@ -149,7 +149,7 @@ fn items_are_linked_and_unlinked() {
         s.plan_link_items();
     });
     page.settle();
-    confirm(&mut page, &["LINK WORK ITEMS", &item.id.to_string()]);
+    confirm(&mut page, &["Link work items", &item.id.to_string()]);
     let place = Project { org: item.org.clone(), project: item.project.clone(), account: "alex.demo@example.com".into() };
     assert_eq!(last(), Write::LinkItems { pr: pr.clone(), add: vec![Spot { place, id: item.id }], remove: Vec::new(), before: Vec::new() });
     answer(&mut page, Ok(Receipt::Links(vec![Row::Done(item.id)])));
@@ -207,7 +207,7 @@ fn auto_complete_names_the_open_policies_and_can_be_cancelled() {
     page.click("pr-auto-set");
     page.click("merge-close");
     page.click("merge-review");
-    confirm(&mut page, &["SET AUTO-COMPLETE", "Minimum number of reviewers", "Squash"]);
+    confirm(&mut page, &["Set auto-complete", "Minimum number of reviewers", "Squash"]);
     let options = MergeOptions { strategy: MergeStrategy::Squash, delete_source: true, close_items: true, message: None };
     assert_eq!(last(), Write::Finish { pr: pr.clone(), how: Finish::AutoComplete { seen: 3, options } });
     let robin = Person { id: "robin".into(), name: "Robin Demo".into(), unique: "robin.demo@example.com".into() };
@@ -218,7 +218,7 @@ fn auto_complete_names_the_open_policies_and_can_be_cancelled() {
     assert!(page.has("pr-auto-cancel") && !page.has("pr-auto-set"), "auto-complete on must offer Turn off");
     assert!(page.under("pr-auto").to_lowercase().contains("turn off"), "{:?}", page.under("pr-auto"));
     page.click("pr-auto-cancel");
-    confirm(&mut page, &["CANCEL AUTO-COMPLETE"]);
+    confirm(&mut page, &["Cancel auto-complete"]);
     assert_eq!(last(), Write::Finish { pr: pr.clone(), how: Finish::CancelAutoComplete });
     answer(&mut page, Ok(Receipt::Pr(state(&pr, PrStatus::Active, None))));
     assert!(page.under("pr-badge").to_uppercase().contains("ACTIVE"), "{:?}", page.under("pr-badge"));
@@ -245,7 +245,7 @@ fn complete_needs_passed_policies_and_a_new_push_stops_it() {
     });
     page.settle();
     page.click("merge-review");
-    confirm(&mut page, &["COMPLETE PULL REQUEST", "Merged by DEMO"]);
+    confirm(&mut page, &["Complete pull request", "Merged by DEMO"]);
     let options = MergeOptions {
         strategy: MergeStrategy::NoFastForward,
         delete_source: true,
@@ -272,7 +272,7 @@ fn a_pull_request_is_abandoned_and_reactivated() {
     if !page.has("plan-dialog") {
         page.click("pr-abandon");
     }
-    confirm(&mut page, &["ABANDON PULL REQUEST", "Abandoned"]);
+    confirm(&mut page, &["Abandon pull request", "Abandoned"]);
     assert_eq!(last(), Write::Finish { pr: pr.clone(), how: Finish::Abandon });
     answer(&mut page, Ok(Receipt::Pr(state(&pr, PrStatus::Abandoned, None))));
     assert!(!page.rt.state.prs.iter().any(|p| p.id == pr.id && p.org == pr.place.org));
@@ -285,7 +285,7 @@ fn a_pull_request_is_abandoned_and_reactivated() {
         assert!(!page.has(key), "abandoned PR still offers {key}");
     }
     page.click("pr-reactivate");
-    confirm(&mut page, &["REACTIVATE"]);
+    confirm(&mut page, &["Reactivate pull request"]);
     assert_eq!(last(), Write::Finish { pr: pr.clone(), how: Finish::Reactivate });
     answer(&mut page, Ok(Receipt::Pr(state(&pr, PrStatus::Active, None))));
     assert!(page.under("pr-badge").to_uppercase().contains("ACTIVE"), "{:?}", page.under("pr-badge"));
@@ -354,7 +354,7 @@ fn a_new_pull_request_sends_the_whole_form_and_is_kept_when_it_fails() {
     });
     page.settle();
     page.click("pull-review");
-    confirm(&mut page, &["CREATE PULL REQUEST", "feature/demo into main", "Draft", "41, 42"]);
+    confirm(&mut page, &["Create pull request", "feature/demo into main", "Draft", "41, 42"]);
     let place = Project { org: "north-demo".into(), project: "Orchard".into(), account: "robin.demo@example.com".into() };
     let new = NewPr {
         place: place.clone(),

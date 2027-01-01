@@ -7,7 +7,7 @@ use xtstack_core::data::write_edits::{Note, NoteTarget};
 use xtstack_core::html::{can_write, edit_loses, join, mention, parts};
 use xtstack_core::model::*;
 use xtstack_core::pull_requests::read_pr::*;
-use xtstack_core::storage::saved_settings::{FontPrefs, Settings, TableDensity, TablePrefs, TableSettings, ThemeChoice};
+use xtstack_core::storage::saved_settings::{FontPrefs, Settings, TabSettings, TableDensity, TablePrefs, TableSettings, ThemeChoice};
 use xtstack_core::storage::store::{Draft, Shelf};
 use xtstack_core::work_items::read_item_form::*;
 use xtstack_core::work_items::search_items::*;
@@ -68,7 +68,7 @@ fn a_git_remote_names_the_repository() {
         ("git@ssh.dev.azure.com:v3/contoso/Alpha%20B/web", at("Alpha B", "web")),
         ("ssh://git@ssh.dev.azure.com/v3/contoso/Alpha/web", at("Alpha", "web")),
         ("contoso@vs-ssh.visualstudio.com:v3/contoso/Alpha/web", at("Alpha", "web")),
-        ("https://github.com/contoso/web.git", None),
+        ("https://example.com/contoso/web.git", None),
         ("git@ssh.dev.azure.com:v3/contoso/web", None),
         ("https://dev.azure.com/contoso/Alpha/_git/", None),
     ] {
@@ -391,6 +391,7 @@ fn drafts_settings_and_the_cache_live_in_the_given_folder() {
     let old: Settings = serde_json::from_str("{}").unwrap();
     assert!(old.sidebar_open && old.dark.is_none(), "older settings open the sidebar and keep following the system theme");
     assert_eq!(old.tables, TableSettings::default(), "older settings files gain the default table preferences");
+    assert_eq!(old.tabs, TabSettings::default(), "older settings open on All projects without tabs");
     assert_eq!(
         (old.theme, old.fonts),
         (ThemeChoice::NightAscent, FontPrefs::default()),
@@ -421,11 +422,13 @@ fn drafts_settings_and_the_cache_live_in_the_given_folder() {
         tables: tables.clone(),
         theme: ThemeChoice::Kanagawa,
         fonts: FontPrefs::new("Avenir Next", "Menlo"),
+        tabs: TabSettings { open: vec!["github:o/r/r".into(), "contoso/Alpha".into()], active: Some("contoso/Alpha".into()) },
         ..settings.clone()
     };
     shelf.save_settings(&tuned).unwrap();
     let kept = shelf.settings().unwrap();
     assert_eq!(kept.tables, tables, "table preferences round-trip through the shelf");
+    assert_eq!(kept.tabs, tuned.tabs, "the open tabs and their order round-trip through the shelf");
     assert_eq!(
         (kept.theme, kept.fonts),
         (ThemeChoice::Kanagawa, FontPrefs::new("Avenir Next", "Menlo")),

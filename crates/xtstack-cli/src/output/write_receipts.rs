@@ -1,14 +1,21 @@
 use serde_json::{Value, json};
+use xtstack_core::connectors::dispatch::typed_markdown;
+use xtstack_core::connectors::provider::{item_name, revision};
 use xtstack_core::data::write_dispatch::{Receipt, ReviewReport, Row};
 use xtstack_core::data::write_errors::WriteError;
 
 use crate::context::Context;
 
-pub fn html_from_text(text: &str) -> String {
+/// The HTML of typed text. GitHub and GitLab keep Markdown, so there it is read as Markdown.
+pub fn html_from_text(org: &str, text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.starts_with('<') && text.ends_with('>') {
-        return text.to_string();
+        return Ok(text.to_string());
     }
+    Ok(typed_markdown(org, text)?.unwrap_or_else(|| paragraphs(text)))
+}
+
+fn paragraphs(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -82,7 +89,10 @@ fn review_value(report: &ReviewReport) -> Value {
 pub fn receipt_line(receipt: &Receipt) -> String {
     match receipt {
         Receipt::Item { item, notes } => {
-            let mut line = format!("Saved item {} revision {}", item.id, item.rev);
+            let mut line = format!("Saved item {}", item_name(&item.org, item.id));
+            if let Some(rev) = revision(&item.org, item.rev) {
+                line.push_str(&format!(" revision {rev}"));
+            }
             for note in notes {
                 line.push_str(&format!("\n{note}"));
             }

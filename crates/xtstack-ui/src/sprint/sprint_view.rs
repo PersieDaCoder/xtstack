@@ -1,26 +1,31 @@
+use crate::widgets::data_table::is_plan;
 use rune::{El, PayloadHoverPhase, ScrollSpec, Tx, col, el, icon, row};
-use rune_kit::{Kit, Menu, MenuItem, glyphs};
+use xtstack_core::connectors::provider::item_name;
+use xtstack_kit::base::{Kit, Menu, MenuItem, glyphs};
+use xtstack_kit::form_controls::menu_trigger;
 
 use crate::app::{App, Screen, missing_plan};
 use crate::shell::split_panes_state::Pane;
-use crate::shell::sync_view::empty;
 use crate::sprint::sprint_state::is_done;
-use crate::widgets::controls::{
-    Look, chevron, dot, label, note, person_avatar_fit, pill, rule, screen_title, section_title, status_mark, words,
-};
-use crate::widgets::data_table::{Col, fit};
-use crate::widgets::theme::{PAGE_TAB_GAP, space, tone};
-use crate::widgets::type_styles::{body_medium_style, body_small_style, body_style, data_style, figure_small_style};
-use crate::widgets::{controls, data_table, split_panes};
+use crate::widgets::data_table::query_col;
+use crate::widgets::{data_table, split_panes};
 use crate::work_items::item_preview_view;
 use crate::work_items::item_preview_view::{pending, review_button};
+use xtstack_kit::controls;
+use xtstack_kit::controls::{
+    Look, chevron, dot, label, note, person_avatar_fit, pill, rule, screen_title, section_title, status_mark, words,
+};
+use xtstack_kit::surfaces::empty;
+use xtstack_kit::table_frame::{Col, fit};
+use xtstack_kit::theme::{PAGE_TAB_GAP, Role, active, corner, space, tone};
+use xtstack_kit::type_styles::{body_medium_style, body_small_style, body_style, data_style, figure_small_style};
 
 #[derive(Clone)]
 struct CardKey(String);
 
-/// A quiet picker: the value sits on a single hairline and opens the same menu as the shared picker.
+/// A header picker: a boxed value that opens the same menu as the shared picker.
 #[allow(clippy::too_many_arguments)]
-fn quiet_picker(
+fn head_picker(
     s: &App,
     k: &Kit,
     key: &'static str,
@@ -32,19 +37,8 @@ fn quiet_picker(
 ) -> El {
     let t = tone(k.dark);
     let open = s.open_menu == Some(key);
-    let trigger = row()
-        .key(key)
-        .h(28.0)
+    let trigger = menu_trigger(k, key, format!("{name}: {caption}"), open)
         .max_w(280.0)
-        .px(space::XS)
-        .gap(space::SM)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.hairline })
-        .hover_fill(t.ink.alpha(0.04))
-        .role("button")
-        .label(format!("{name}: {caption}"))
-        .focusable(true)
-        .expanded(open)
         .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(key) { None } else { Some(key) })
         .child(label(name, t.third))
         .child(words(caption, body_style(), t.ink).truncate())
@@ -68,21 +62,16 @@ fn status_filter(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let selected = s.board.states.len();
     let caption = if selected == 0 { "Status".to_owned() } else { format!("Status {selected}") };
     let open = s.open_menu == Some("sprint-status");
-    let trigger = row()
-        .key("sprint-status")
-        .h(28.0)
-        .px(space::SM)
-        .gap(space::SM)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], if selected > 0 || open { t.marker } else { t.hairline })
-        .hover_fill(t.ink.alpha(0.04))
-        .role("button")
-        .label(if selected == 0 { "Filter by status".to_owned() } else { format!("Filter by status: {selected} selected") })
-        .focusable(true)
-        .expanded(open)
-        .on_press(|s: &mut App| s.open_menu = if s.open_menu == Some("sprint-status") { None } else { Some("sprint-status") })
-        .child(words(caption, body_style(), if selected > 0 { t.ink } else { t.second }))
-        .child(chevron(t.second));
+    let trigger = menu_trigger(
+        k,
+        "sprint-status",
+        if selected == 0 { "Filter by status".to_owned() } else { format!("Filter by status: {selected} selected") },
+        open,
+    )
+    .fill(if selected > 0 { t.chosen } else { t.canvas })
+    .on_press(|s: &mut App| s.open_menu = if s.open_menu == Some("sprint-status") { None } else { Some("sprint-status") })
+    .child(words(caption, body_style(), if selected > 0 { t.ink } else { t.second }))
+    .child(chevron(t.second));
     let mut menu = Menu::new("sprint-status-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
     if open {
         menu = menu.item(MenuItem::new("All statuses").key("status-all").checked(selected == 0).on_select_tx(|s: &mut App, _: &mut Tx| {
@@ -117,14 +106,15 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.choose_team(team);
             }
         };
-        pickers = pickers.child(quiet_picker(s, k, "team-picker", "Team", caption, options, choose, layer));
+        pickers = pickers.child(head_picker(s, k, "team-picker", "Team", caption, options, choose, layer));
     }
     let step = |key: &'static str, name: &'static str, help: &'static str, forward: bool, glyph: &'static rune::Icon| {
         let on = s.can_step_sprint(forward);
         row()
             .key(key)
-            .size(28.0, 28.0)
+            .size(30.0, 30.0)
             .center()
+            .radius(corner::ROW)
             .hover_fill(t.ink.alpha(if on { 0.06 } else { 0.0 }))
             .role("button")
             .label(name)
@@ -142,7 +132,7 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let options = plan.sprints.iter().enumerate().map(|(i, sprint)| (sprint.name.clone(), s.board.sprint == Some(i))).collect();
     pickers = pickers
         .child(step("sprint-previous", "Previous sprint", "Previous sprint ([)", false, &glyphs::CHEVRON_LEFT))
-        .child(quiet_picker(s, k, "sprint-picker", "Sprint", caption, options, App::choose_sprint, layer))
+        .child(head_picker(s, k, "sprint-picker", "Sprint", caption, options, App::choose_sprint, layer))
         .child(step("sprint-next", "Next sprint", "Next sprint (])", true, &glyphs::CHEVRON_RIGHT));
 
     // Title, pickers, view tabs and the status filter share one compact header block: every control
@@ -172,6 +162,7 @@ fn head(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .px(space::XL)
         .pt(space::MD)
+        .pb(space::XS)
         .child(col().key("sprint-head").w_full().gap(space::XS).child(first).child(second))
 }
 
@@ -194,17 +185,18 @@ fn totals(s: &App, k: &Kit) -> El {
     let on = s.board.missing;
     let (shown, one, many) = if s.board.taskboard { (s.board.cards.len(), "Card", "Cards") } else { (total.items, "Item", "Items") };
     let remaining = (total.remaining * 100.0).round() / 100.0;
-    bar = bar
-        .child(row().grow(1.0))
-        .child(
-            row()
-                .key("sprint-count")
-                .gap(space::SM)
-                .items_baseline()
-                .child(words(shown.to_string(), figure_small_style(), t.ink))
-                .child(label(count(shown, one, many), t.second)),
-        )
-        .child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
+    bar = bar.child(row().grow(1.0)).child(
+        row()
+            .key("sprint-count")
+            .gap(space::SM)
+            .items_baseline()
+            .child(words(shown.to_string(), figure_small_style(), t.ink))
+            .child(label(count(shown, one, many), t.second)),
+    );
+    if !s.has_plan() {
+        return bar;
+    }
+    bar.child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
         .child(
             row()
                 .key("sprint-hours")
@@ -216,24 +208,24 @@ fn totals(s: &App, k: &Kit) -> El {
         )
         .child(el().w(1.0).h(18.0).fill(t.hairline).a11y_hidden())
         .child(
-            row()
+            controls::boxed(k, false, row())
                 .key("sprint-missing")
-                .h(28.0)
-                .px(space::SM)
+                .h(30.0)
+                .px(space::MD)
                 .gap(space::SM)
                 .items_center()
-                .border_sides([0.0, 0.0, 1.0, 0.0], if on { t.marker } else { t.hairline })
-                .hover_fill(t.ink.alpha(0.04))
+                .fill(if on { t.chosen } else { t.canvas })
+                .hover_fill(t.ink.alpha(0.06))
                 .role("checkbox")
                 .checked(on)
                 .focusable(true)
                 .label(format!("{} with a missing plan", total.missing))
                 .help("Show only open items with no remaining work, estimate, start date or finish date")
                 .on_press(|s: &mut App| s.toggle_board_missing())
+                .child(controls::check_box(k, on, true))
                 .child(dot(if total.missing > 0 { t.danger } else { t.active_dot }))
                 .child(words(format!("{} with a missing plan", total.missing), body_small_style(), if on { t.ink } else { t.second })),
-        );
-    bar
+        )
 }
 
 fn columns(s: &App, room: f32) -> (Vec<Col>, usize) {
@@ -241,7 +233,9 @@ fn columns(s: &App, room: f32) -> (Vec<Col>, usize) {
     let wanted: Vec<Col> = data_table::SPRINT_COLUMNS
         .iter()
         .filter(|(id, _, _)| data_table::is_identity(Screen::Sprint, id) || !hidden.contains(*id))
-        .filter_map(|(id, _, _)| Col::field(id))
+        .filter(|(id, _, _)| s.has_plan() || !is_plan(id))
+        .filter_map(|(id, _, _)| query_col(id))
+        .map(|c| if c.id == "System.Id" { c.at_least(s.id_width()) } else { c })
         .collect();
     fit(wanted, room)
 }
@@ -316,7 +310,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
         .w_full()
         .padding(space::CARD)
         .gap(space::DENSE)
-        .radius(0.0)
+        .radius(corner::CARD)
         .fill(if on { t.chosen } else { t.float })
         .border(1.0, if on { t.marker } else { t.hairline })
         .hover_fill(if on { t.chosen } else { t.lift })
@@ -330,7 +324,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
             s.focus_screen(tx);
         });
     let mut name: Vec<String> = s.card_parent(index).map(|p| s.items[p].title.clone()).into_iter().collect();
-    name.extend([item.title.clone(), item.id.to_string(), person.clone(), hours.clone()]);
+    name.extend([item.title.clone(), item_name(&item.org, item.id), person.clone(), hours.clone()]);
     if edited {
         name.push(format!("Unsent, was {}", item.state));
     }
@@ -346,7 +340,7 @@ fn card(s: &App, k: &Kit, index: usize) -> El {
             .min_h(22.0)
             .gap(space::MD)
             .items_center()
-            .child(words(item.id.to_string(), data_style(), t.second))
+            .child(words(item_name(&item.org, item.id), data_style(), t.second))
             .child(row().w(0.0).grow(1.0).min_w(0.0).child(person_avatar_fit(s, k, &person, body_small_style(), t.second, 22.0)))
             .child(words(hours.clone(), data_style(), if hours == "No hours" { t.danger } else { t.second })),
     );
@@ -391,21 +385,7 @@ fn taskboard(s: &App, k: &Kit) -> El {
                 .min_w(0.0)
                 .h_full()
                 .fill(if over { t.chosen } else { lane_fill })
-                .border_sides(
-                    [
-                        0.0,
-                        if last && !over {
-                            0.0
-                        } else if over {
-                            2.0
-                        } else {
-                            1.0
-                        },
-                        0.0,
-                        0.0,
-                    ],
-                    if over { t.marker } else { t.hairline },
-                )
+                .border_sides([0.0, if last { 0.0 } else { 1.0 }, 0.0, 0.0], t.hairline)
                 .role("group")
                 .label(format!("{state}, {} cards", cards.len()))
                 .accepts_payload(|_: &App, payload| payload.is::<CardKey>())
@@ -442,9 +422,8 @@ fn taskboard(s: &App, k: &Kit) -> El {
     col().w_full().grow(1.0).min_h(0.0).child(board).child(board_foot(s, k))
 }
 
-/// One footer bar for the taskboard: the drag/keyboard hint when nothing is selected, the
-/// selected card and its quiet actions when one is, then the account chip. It replaces the old
-/// separate hint row plus footer.
+/// One footer bar for the taskboard: the drag hint when nothing is selected, otherwise the
+/// selected card and its actions, then the account chip.
 fn board_foot(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
     let selected = s.selected_index();
@@ -524,7 +503,7 @@ fn board_foot(s: &App, k: &Kit) -> El {
 }
 
 pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
-    let t = tone(k.dark);
+    let red = Role::Red.tone(active().theme, k.dark);
     let page = col().key("sprint").w_full().grow(1.0).min_h(0.0);
     if s.project.is_none() {
         return page.child(data_table::choose_project(s, k, "A sprint belongs to one project."));
@@ -533,29 +512,28 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         return page.child(
             empty(k, "The sprint did not load", "The reason is below.")
                 .child(
-                    col()
+                    controls::callout(k, Role::Red)
                         .key("sprint-error")
                         .max_w(720.0)
-                        .px(space::XL)
-                        .child(words(error.clone(), body_style(), t.danger).wrap().selectable(true)),
+                        .child(words(error.clone(), body_style(), red.label).wrap().selectable(true)),
                 )
                 .child(pill(k, "Try again", Look::Outline).on_press(|s: &mut App| s.reload_board()).build(k).key("sprint-retry")),
         );
     }
-    let page = page.child(head(s, k, layer)).child(rule(k)).child(totals(s, k)).child(rule(k));
+    let page = page.child(head(s, k, layer)).child(rule(k)).child(totals(s, k));
     if s.board.loading && s.board.rows.is_empty() {
-        return page.child(empty(k, "Reading the sprint", "The items show when Azure DevOps answers."));
+        return page.child(rule(k)).child(empty(k, "Reading the sprint", format!("The items show when {} answers.", s.service())));
     }
     if s.board.current().is_none() {
-        return page.child(empty(k, "No sprints", "This team has no sprints in Azure DevOps."));
+        return page.child(rule(k)).child(empty(k, "No sprints", format!("This team has no sprints in {}.", s.service())));
     }
     if s.board.rows.is_empty() {
-        return page.child(nothing(s, k)).child(foot(s, k));
+        return page.child(rule(k)).child(nothing(s, k)).child(foot(s, k));
     }
     if s.board.taskboard {
-        return page.child(taskboard(s, k));
+        return page.child(rule(k)).child(taskboard(s, k));
     }
-    let span = window - s.rail_w();
+    let span = window - s.rail_w(window);
     let room = span - 1.0 - split_panes::shown(s, Pane::Preview, window, span);
     let (cols, _) = columns(s, room - 16.0);
     let list = col().key("sprint-list").h_full().child(data_table::table(s, k, Screen::Sprint, cols, true)).child(foot(s, k));

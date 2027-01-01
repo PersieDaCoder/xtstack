@@ -1,10 +1,10 @@
 use std::collections::{BTreeSet, HashSet};
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use rune_kit::FileTree;
-use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineRange};
 use xtstack_core::model::{ChangedFile, PrDetail, PullRequest, Vote};
 use xtstack_core::work_items::search_items::Link;
+use xtstack_kit::base::FileTree;
+use xtstack_kit::base::diff::{DiffMode, DiffState, FileDiff, LineRange};
 
 use crate::app::{App, Mode, Screen};
 use crate::demo;
@@ -60,11 +60,13 @@ pub struct ParkedReview {
     pub vote: Option<Vote>,
     pub read: BTreeSet<String>,
     pub pushed: BTreeSet<String>,
+    /// The title and the description that the user writes.
+    pub words: Option<(TextEdit, TextEdit)>,
 }
 
 impl ParkedReview {
     fn unsent(&self) -> usize {
-        self.drafts.len() + usize::from(self.compose.is_some()) + usize::from(self.vote.is_some())
+        self.drafts.len() + usize::from(self.compose.is_some()) + usize::from(self.vote.is_some()) + usize::from(self.words.is_some())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -149,6 +151,7 @@ impl App {
             self.drafts.len()
                 + usize::from(self.compose.as_ref().is_some_and(|c| !c.body.text.trim().is_empty()))
                 + usize::from(self.vote != self.old_vote())
+                + usize::from(self.pulls.words.is_some())
         } else {
             self.reviews.get(key).map_or(0, ParkedReview::unsent)
         }
@@ -176,10 +179,40 @@ impl App {
             Target::Lines(range) => self.path_at(range.file).or_else(|| self.compose_path.clone()),
             Target::Reply(_) | Target::Pr => None,
         });
-        let parked = ParkedReview { drafts: std::mem::take(&mut self.drafts), compose, compose_path, vote, read, pushed };
+        let parked = ParkedReview {
+            drafts: std::mem::take(&mut self.drafts),
+            compose,
+            compose_path,
+            vote,
+            read,
+            pushed,
+            words: self.pulls.words.take(),
+        };
         if !parked.is_empty() {
             self.reviews.insert(key, parked);
         }
+    }
+
+    /// Closes the open pull request. What is not sent stays in `reviews`.
+    pub(crate) fn forget_review(&mut self) {
+        self.park_review();
+        self.clear_review();
+        self.open_pr = None;
+        self.pr_loading = false;
+        self.pulls = Pulls { new: self.pulls.new.take(), open: self.pulls.open, ..Pulls::default() };
+    }
+
+    fn clear_review(&mut self) {
+        self.submitted = None;
+        self.open_thread = None;
+        self.thread_at = None;
+        self.detail = None;
+        self.pr_error = None;
+        self.reviewed.clear();
+        self.pushed.clear();
+        self.since.clear();
+        self.read_upto = 0;
+        self.threads.clear();
     }
 
     pub fn open_pr_key(&mut self, key: &str) {
@@ -199,16 +232,7 @@ impl App {
         }
         self.park_review();
         self.notice = None;
-        self.submitted = None;
-        self.open_thread = None;
-        self.thread_at = None;
-        self.detail = None;
-        self.pr_error = None;
-        self.reviewed.clear();
-        self.pushed.clear();
-        self.since.clear();
-        self.read_upto = 0;
-        self.threads.clear();
+        self.clear_review();
         let parked = self.reviews.remove(key).unwrap_or_default();
         self.vote = parked.vote.or(pr.my_vote).unwrap_or(Vote::NoVote);
         self.drafts = parked.drafts;
@@ -217,7 +241,8 @@ impl App {
         self.waiting_read = parked.read;
         self.waiting_pushed = parked.pushed;
         self.open_pr = Some(pr.clone());
-        self.pulls = Pulls { new: self.pulls.new.take(), page: PrPage::Overview, open: self.pulls.open, ..Pulls::default() };
+        self.pulls =
+            Pulls { new: self.pulls.new.take(), page: PrPage::Overview, open: self.pulls.open, words: parked.words, ..Pulls::default() };
         if let Some(at) = self.kept_details.iter().position(|(k, _)| k == key) {
             let (_, kept) = self.kept_details[at].clone();
             self.receive_detail(key, Ok(kept));
@@ -262,6 +287,7 @@ impl App {
         let at = self.kept_details.iter().position(|(k, _)| k == key);
         let same = at.is_some_and(|at| self.kept_details[at].1 == detail);
         if same && self.detail.is_some() {
+            self.settle_approve();
             return;
         }
         if !same {
@@ -299,6 +325,7 @@ impl App {
         self.filter_files();
         self.need_prose_pictures();
         self.need_avatars();
+        self.settle_approve();
     }
 
     pub fn compare_since(&mut self, choice: usize) {

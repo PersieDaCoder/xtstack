@@ -419,7 +419,7 @@ pub(crate) fn web(pr: &PullRequest) -> String {
 
 /// The page of a pull request in the browser.
 pub fn web_of(key: &PrKey) -> String {
-    format!("{BASE}/{}/{}/_git/{}/pullrequest/{}", key.place.org, segment(&key.place.project), segment(&key.repo), key.id)
+    crate::connectors::provider::pull_page_of(key)
 }
 
 pub fn load_compare_with(

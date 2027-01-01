@@ -181,7 +181,7 @@ fn project_switcher_and_pickers_have_keys_and_show_keyboard_focus() {
             && e.key.as_deref() == Some("project")
         {
             assert!(e.focus_visible, "project switcher has no focus indicator");
-            assert_eq!(e.label.as_deref(), Some("Project: All projects"));
+            assert_eq!(e.label.as_deref(), Some("Open a project in a tab"));
             found = true;
             break;
         }
@@ -406,7 +406,7 @@ fn accounts_headings_align_and_confirm_keeps_the_columns_steady() {
     let all = page.all();
     let heading = |name: &str| {
         all.iter()
-            .find(|e| e.text.as_deref() == Some(name) && e.rect[1] < 260.0)
+            .find(|e| e.text.as_deref() == Some(name) && e.path.contains("/places/"))
             .map(|e| e.rect[0])
             .unwrap_or_else(|| panic!("no {name} heading"))
     };

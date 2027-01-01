@@ -1,28 +1,25 @@
 use rune::{El, Tx, col, row};
-use rune_kit::{Dialog, Kit, TextInput};
+use xtstack_core::connectors::provider::item_name;
+use xtstack_kit::base::Kit;
+use xtstack_kit::form_controls::text_input;
+use xtstack_kit::surfaces::dialog;
+use xtstack_kit::surfaces::dialog_body;
 
-use crate::app::{App, Screen};
-use crate::widgets::controls::{Look, chip, fact, field, label, note, pill, section_title, send_key, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_style, data_style};
+use crate::app::App;
+use crate::shell::urls::item_tag;
 use crate::work_items::bulk_edit_state::side_tag;
 use crate::work_items::field_picker_state::Slot;
 use crate::work_items::field_picker_view::chooser;
+use xtstack_kit::controls::{Look, chip, fact, field, label, note, pill, section_title, send_key, words};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_style, data_style};
 
 pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let t = tone(k.dark);
     let Some(many) = &s.many else { return };
     let mut menus = Vec::new();
     let hours = |name: &'static str, key: &'static str, edit: &rune::TextEdit, get: fn(&mut App) -> Option<&mut rune::TextEdit>| {
-        let input = TextInput::new(edit)
-            .plain()
-            .width(None)
-            .label(name)
-            .placeholder("Keep")
-            .on_edit_opt(move |s: &mut App| get(s))
-            .on_key(App::on_confirm_key)
-            .build(k)
-            .key(key);
+        let input = text_input(edit, name, "Keep").on_edit_opt(move |s: &mut App| get(s)).on_key(App::on_confirm_key).build(k).key(key);
         fact(k, name, field(k, edit.focused, input))
     };
     let mut facts = col().w_full().gap(space::XS);
@@ -42,7 +39,7 @@ pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     .gap(space::LG)
                     .items_center()
                     .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-                    .child(row().w(64.0).child(words(item.id.to_string(), data_style(), t.second)))
+                    .child(row().w(64.0).child(words(item_name(&item.org, item.id), data_style(), t.second)))
                     .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(item.title.clone(), body_style(), t.ink).truncate())),
             );
         }
@@ -51,12 +48,7 @@ pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         names = names.child(note(k, format!("{} more", many.items.len() - 12)));
     }
     let items = col().w_full().gap(space::SM).child(section_title("Items", t.ink)).child(names);
-    let body = col()
-        .key("many-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let body = dialog_body("many-body")
         .child(note(k, "Only the fields that you set here change. The next step shows each item."))
         .child(facts)
         .child(items);
@@ -76,16 +68,8 @@ pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("many-review"),
         );
-    let title = format!("CHANGE {} ITEMS", many.items.len());
-    Dialog::new("many", title)
-        .open(true)
-        .width(640.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.many = None)
-        .build(k, layer);
+    let title = format!("Change {} items", many.items.len());
+    dialog("many", title, 640.0).child(body).footer(foot).on_close(|s: &mut App| s.many = None).build(k, layer);
     layer.append(&mut menus);
 }
 
@@ -119,11 +103,7 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                          hint: &'static str,
                          edit: &rune::TextEdit,
                          of: fn(&mut crate::work_items::bulk_edit_state::SplitRow) -> &mut rune::TextEdit| {
-            let input = TextInput::new(edit)
-                .plain()
-                .width(None)
-                .label(format!("{name}, task {}", i + 1))
-                .placeholder(hint)
+            let input = text_input(edit, format!("{name}, task {}", i + 1), hint)
                 .on_edit_opt(move |s: &mut App| s.split.as_mut().and_then(|p| p.rows.get_mut(i)).map(of))
                 .on_change(|s: &mut App, _| s.grow_split())
                 .on_key(App::on_confirm_key)
@@ -162,7 +142,7 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                         .size(24.0, 24.0)
                         .items_center()
                         .justify_center()
-                        .radius(2.0)
+                        .radius(corner::PILL)
                         .hover_fill(t.ink.alpha(0.08))
                         .role("button")
                         .label(format!("Remove task {}", i + 1))
@@ -172,13 +152,8 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 ),
         );
     }
-    let body = col()
-        .key("split-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
-        .child(words(format!("{} {} \u{00B7} {}", parent.org, parent.id, parent.title), body_style(), t.second).key("split-parent").wrap())
+    let body = dialog_body("split-body")
+        .child(words(format!("{} \u{00B7} {}", item_tag(&parent.org, parent.id), parent.title), body_style(), t.second).key("split-parent").wrap())
         .child(note(k, "Each row becomes a task. It takes the sprint and area of this item, and you as assignee. FE, BE or AI at the start of a title becomes a tag."))
         .child(table);
     let problem = split.problem();
@@ -199,47 +174,5 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("split-review"),
         );
-    Dialog::new("split", "BREAK DOWN")
-        .open(true)
-        .width(860.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.close_split())
-        .build(k, layer);
-}
-
-pub fn bar(s: &App, k: &Kit) -> Option<El> {
-    let t = tone(k.dark);
-    if s.marked.is_empty() || !matches!(s.screen, Screen::Work | Screen::Sprint | Screen::Query) {
-        return None;
-    }
-    let count = s.marked.len();
-    let bar = row()
-        .key("marks")
-        .w_full()
-        .h(44.0)
-        .px(space::XL)
-        .gap(space::MD)
-        .items_center()
-        .fill(t.panel)
-        .border_sides([1.0, 0.0, 0.0, 0.0], t.outline)
-        .child(words(format!("{count} marked"), body_style(), t.ink))
-        .child(
-            words("X marks the row. The review shows each item before anything is sent.", body_style(), t.second)
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(pill(k, "Clear marks", Look::Quiet).on_press(|s: &mut App| s.marked.clear()).build(k).key("marks-clear"))
-        .child(
-            pill(k, "Change marked", if s.can_write() { Look::Primary } else { Look::Outline })
-                .disabled(!s.can_write())
-                .on_press(|s: &mut App| s.open_many())
-                .build(k)
-                .key("marks-change"),
-        );
-    Some(bar)
+    dialog("split", "Break down", 860.0).child(body).footer(foot).on_close(|s: &mut App| s.close_split()).build(k, layer);
 }

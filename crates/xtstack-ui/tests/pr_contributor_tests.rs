@@ -78,7 +78,7 @@ fn inbox_rows_name_the_main_contributor() {
     let mut page = Page::scene_at("inbox-active", true, (WIDE.0, 9000.0));
     assert!(!page.has("contributor"), "the column is off until the user shows it");
     with_column(&mut page);
-    assert!(page.says("MAIN CONTRIBUTOR"));
+    assert!(page.says("Main contributor"));
     let (mut distinct, mut same) = (0, 0);
     let mut with_commits = 0;
     for &index in &page.rt.state.pr_visible {

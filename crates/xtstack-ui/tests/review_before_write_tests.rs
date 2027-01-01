@@ -5,9 +5,9 @@ use std::time::Duration;
 use std::sync::{Arc, Mutex};
 
 use rune::{Key, Mods, TextEdit};
-use rune_kit::diff::DiffMode;
 use support::Page;
 use xtstack_core::model::{Hours, ItemRef, LinkTarget, Vote};
+use xtstack_kit::base::diff::DiffMode;
 use xtstack_ui::app::{ALL_PROJECTS, App, Facet, Mode, Screen, Submit, item_url, parse_target};
 use xtstack_ui::demo;
 

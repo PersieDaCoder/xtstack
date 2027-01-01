@@ -9,6 +9,7 @@ use crate::data::write_edits::{ItemPatch, NewItem, NewPr, Note};
 use crate::home::home_data::HomeData;
 use crate::home::home_events::{Marks, Told};
 use crate::model::{PrKey, Project, Snapshot, Vote};
+use crate::runs::run_model::Run;
 use crate::storage::saved_settings::Settings;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -136,6 +137,14 @@ impl Shelf {
 
     pub fn save_settings(&self, settings: &Settings) -> Result<(), String> {
         self.put("settings.json", settings)
+    }
+
+    pub fn runs(&self) -> Result<Vec<Run>, String> {
+        self.get("task-runs.json").map(Option::unwrap_or_default)
+    }
+
+    pub fn save_runs(&self, runs: &[Run]) -> Result<(), String> {
+        self.put("task-runs.json", &runs)
     }
 
     pub fn drafts(&self) -> Result<Vec<Draft>, String> {

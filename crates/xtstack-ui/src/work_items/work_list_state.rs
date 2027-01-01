@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use rune_kit::{SortDir, TableState};
+use xtstack_core::connectors::provider::{Provider, item_name};
 use xtstack_core::model::WorkItem;
+use xtstack_kit::base::{SortDir, TableState};
 
 use crate::app::{App, Screen, missing_plan, plan_gaps};
 use crate::shell::urls::parse_target;
@@ -77,7 +78,8 @@ pub struct Row {
 }
 
 pub(crate) fn haystack(item: &WorkItem) -> String {
-    format!("{} {} {}", item.title, item.assigned_to, item.kind).to_lowercase()
+    let key = if Provider::of(&item.org) == Provider::Jira { item_name(&item.org, item.id) } else { String::new() };
+    format!("{} {} {} {key}", item.title, item.assigned_to, item.kind).to_lowercase()
 }
 
 impl App {

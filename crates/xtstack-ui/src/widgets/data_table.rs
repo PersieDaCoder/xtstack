@@ -1,16 +1,19 @@
 use std::borrow::Cow;
 
 use rune::{Align, El, Tx, col, icon, row};
-use rune_kit::{Cell, Kit, Menu, MenuItem, SortDir, Table, TableColumn, TableRowNesting, TableStyle};
+use xtstack_core::connectors::provider::{item_name, org_name, place_name};
 use xtstack_core::query::wiql;
-use xtstack_core::storage::saved_settings::{PR_COLUMNS_OFF, TableDensity};
+use xtstack_core::storage::saved_settings::PR_COLUMNS_OFF;
+use xtstack_kit::base::{Cell, Kit, Menu, MenuItem, SortDir, Table, TableRowNesting};
 
 use crate::app::{App, Screen, missing_plan, plan_gaps, short_time};
 use crate::settings::settings_state::TableColumnChoice;
-use crate::widgets::controls::{chevron, combo, dot, kind_chip, person_avatar_fit, status, words};
-use crate::widgets::icons;
-use crate::widgets::theme::{space, table_style, tone};
-use crate::widgets::type_styles::{body_medium_style, body_style};
+use xtstack_kit::controls::{chevron, combo, dot, kind_chip, person_avatar_fit, status, words};
+use xtstack_kit::form_controls::menu_trigger;
+use xtstack_kit::icons;
+use xtstack_kit::table_frame::{BOX, Col, framed, list_style, row_box, with_boxes};
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::{body_medium_style, body_style};
 
 /// Identity columns stay visible so every row remains recognisable in every table.
 pub const WORK_IDENTITY: [&str; 2] = ["id", "title"];
@@ -143,75 +146,37 @@ pub fn effective_query_columns(columns: &[String]) -> Vec<String> {
     out
 }
 
-pub struct Col {
-    pub id: String,
-    title: String,
-    width: f32,
-    drop: u8,
+/// A column of a query, with its name, its width and how soon it goes when the room is small.
+pub fn query_col(reference: &str) -> Option<Col> {
+    let label = wiql::field(reference)?.label;
+    let (width, drop) = match reference {
+        "System.Id" => (64.0, 0),
+        "System.Title" => (0.0, 0),
+        "System.State" => (104.0, 1),
+        "System.WorkItemType" => (124.0, 4),
+        "System.AssignedTo" => (148.0, 5),
+        "Microsoft.VSTS.Scheduling.RemainingWork" => (92.0, 2),
+        "Microsoft.VSTS.Scheduling.OriginalEstimate" => (92.0, 3),
+        "Microsoft.VSTS.Common.Priority" => (80.0, 6),
+        "System.TeamProject" => (104.0, 10),
+        "System.IterationPath" => (116.0, 7),
+        "System.ChangedDate" | "System.CreatedDate" => (112.0, 9),
+        _ => (100.0, 8),
+    };
+    Some(Col::new(reference, &header_case(label), width, drop))
 }
 
-impl Col {
-    pub fn new(id: &str, title: &str, width: f32, drop: u8) -> Col {
-        Col { id: id.into(), title: title.into(), width, drop }
-    }
-
-    pub fn column(&self) -> TableColumn {
-        let made = TableColumn::new(&self.id, &self.title);
-        if self.width == 0.0 { made.flex(1.0).min(140.0) } else { made.width(self.width).min(self.width.min(56.0)) }
-    }
-
-    pub fn field(reference: &str) -> Option<Col> {
-        let label = wiql::field(reference)?.label;
-        let (width, drop) = match reference {
-            "System.Id" => (64.0, 0),
-            "System.Title" => (0.0, 0),
-            "System.State" => (104.0, 1),
-            "System.WorkItemType" => (124.0, 4),
-            "System.AssignedTo" => (148.0, 5),
-            "Microsoft.VSTS.Scheduling.RemainingWork" => (92.0, 2),
-            "Microsoft.VSTS.Scheduling.OriginalEstimate" => (92.0, 3),
-            "Microsoft.VSTS.Common.Priority" => (80.0, 6),
-            "System.TeamProject" => (104.0, 10),
-            "System.IterationPath" => (116.0, 7),
-            "System.ChangedDate" | "System.CreatedDate" => (112.0, 9),
-            _ => (100.0, 8),
-        };
-        Some(Col::new(reference, &label.to_uppercase(), width, drop))
-    }
-}
-
-const TITLE_MIN: f32 = 200.0;
-
-pub fn fit(cols: Vec<Col>, room: f32) -> (Vec<Col>, usize) {
-    fit_with(cols, room, TITLE_MIN)
-}
-
-pub fn fit_with(mut cols: Vec<Col>, room: f32, title_min: f32) -> (Vec<Col>, usize) {
-    let need = |cols: &[Col]| cols.iter().map(|c| if c.width == 0.0 { title_min } else { c.width }).sum::<f32>();
-    let mut dropped = 0;
-    while cols.len() > 1 && need(&cols) > room {
-        let Some((at, _)) = cols.iter().enumerate().filter(|(_, c)| c.drop > 0).max_by_key(|(_, c)| c.drop) else {
-            break;
-        };
-        cols.remove(at);
-        dropped += 1;
-    }
-    (cols, dropped)
-}
-
-/// Row and header heights for a data table. Compact is the original 44 px Night Ascent row;
-/// Comfortable gives each row 60 px and Spacious opens it to 80 px, so the three choices read as
-/// clearly different densities rather than small steps around the old default.
-pub const COMPACT_METRICS: (f32, f32) = (44.0, 44.0);
-
-pub const COMFORTABLE_METRICS: (f32, f32) = (60.0, 48.0);
-pub const SPACIOUS_METRICS: (f32, f32) = (80.0, 56.0);
-
-pub fn density_metrics(density: TableDensity) -> (f32, f32) {
-    match density {
-        TableDensity::Compact => COMPACT_METRICS,
-        TableDensity::Comfortable => COMFORTABLE_METRICS,
-        TableDensity::Spacious => SPACIOUS_METRICS,
+/// Column headers are sentence case, like the Columns menu. Words written in capitals (ID) stay so.
+fn header_case(label: &str) -> String {
+    let joined = label
+        .split(' ')
+        .map(|word| if word.len() > 1 && word.chars().all(|c| c.is_ascii_uppercase()) { word.to_owned() } else { word.to_lowercase() })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = joined.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => joined,
     }
 }
 
@@ -228,7 +193,6 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
     let item = &s.items[index];
     let key = s.item_key(index);
     let edited = s.is_edited(&key);
-    let marked = s.marked.contains(&key);
     let hours = |value: Option<xtstack_core::model::Hours>, name: &str| {
         if s.home == Screen::Sprint && crate::sprint::sprint_state::is_done(&item.state) {
             return Cell::text("");
@@ -240,19 +204,19 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
         }
     };
     match column {
-        "org" => Cell::text(item.org.clone()).muted(),
-        "id" | "System.Id" => Cell::text(item.id.to_string()).mono(),
+        "org" => Cell::text(org_name(&item.org).to_owned()).muted(),
+        "id" | "System.Id" => Cell::text(item_name(&item.org, item.id)).mono(),
         "type" | "System.WorkItemType" => Cell::el(kind_chip(k, item.kind.clone())),
-        "title" | "System.Title" if edited || marked => {
-            let mut line = row().w_full().min_w(0.0).gap(space::SM).items_center();
-            if marked {
-                line = line.child(words("\u{2713}", body_style(), t.ink).key("marked").label("Marked"));
-            }
-            if edited {
-                line = line.child(dot(t.marker).key("unsent").label("Unsent changes"));
-            }
-            line = line.child(words(item.title.clone(), body_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate());
-            Cell::el(line).label(if edited { format!("{} (unsent changes)", item.title) } else { item.title.clone() })
+        BOX => {
+            let (on, name) = (s.marked.contains(&key), format!("Select {}", item_name(&item.org, item.id)));
+            Cell::el(row_box(k, format!("box-{key}"), name, on, move |s: &mut App| s.flip_mark(&key)))
+        }
+        "title" | "System.Title" if edited => {
+            let line = row().w_full().min_w(0.0).gap(space::SM).items_center();
+            let line = line
+                .child(dot(t.marker).key("unsent").label("Unsent changes"))
+                .child(words(item.title.clone(), body_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate());
+            Cell::el(line).label(format!("{} (unsent changes)", item.title))
         }
         "title" | "System.Title" => Cell::el(
             row().w_full().min_w(0.0).child(words(item.title.clone(), body_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate()),
@@ -292,7 +256,12 @@ fn cell(s: &App, k: &Kit, index: usize, column: &str, plan: bool, missing_names:
     }
 }
 
-/// The quiet `Columns N` button and its checklist popover: the same settings as Settings > Tables,
+/// Hours and dates, which only some services have.
+pub(crate) fn is_plan(column: &str) -> bool {
+    column.starts_with("Microsoft.VSTS.Scheduling.")
+}
+
+/// The `Columns N` button and its checklist popover: the same settings as Settings > Tables,
 /// one click away from the list it changes. Toggling keeps the popover open; Escape closes it.
 pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
@@ -306,20 +275,9 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
     let shown = s.table_visible_count(home);
     let active = open || s.table_customized(home);
     let ink = if active { t.ink } else { t.second };
-    let trigger = row()
-        .key(key)
-        .h(28.0)
-        .px(space::DENSE)
-        .gap(space::SM)
-        .items_center()
-        .radius(999.0)
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(format!("Columns, {shown} shown"))
+    let trigger = menu_trigger(k, key, format!("Columns, {shown} shown"), open)
         .help("Choose which columns show. Narrow windows may fold optional columns away.")
-        .focusable(true)
         .focus_ring(2.0, 1.0, t.marker)
-        .expanded(open)
         .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(key) { None } else { Some(key) })
         .child(icon(&icons::COLUMNS, 14.0).color(ink))
         .child(words(format!("Columns {shown}"), body_medium_style(), ink))
@@ -344,6 +302,7 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
                 (Screen::Work | Screen::PrList, "org") => s.project.is_none(),
                 (Screen::Work, "changed") => !s.missing_plan,
                 (Screen::Work, "missing") => s.missing_plan,
+                (Screen::Sprint, id) => s.has_plan() || !is_plan(id),
                 _ => true,
             }
         }) {
@@ -385,19 +344,6 @@ pub fn columns_control(s: &App, k: &Kit, home: Screen, layer: &mut Vec<El>) -> E
     menu.build(k, layer)
 }
 
-/// The look every data table shares: density, header height and the selected row.
-pub fn list_style(s: &App, k: &Kit) -> TableStyle {
-    let t = tone(k.dark);
-    let mut style = table_style(k);
-    let (row_height, header_height) = density_metrics(s.dash.settings.tables.density);
-    style.row_height = row_height;
-    style.header_height = header_height;
-    // The selected row is a Night Band lift on the canvas; on daylight that is Ice (`t.lift`),
-    // on night the chosen Navy Ink. A 2px marker rule at the left edge carries the cursor.
-    style.selected = if k.dark { t.chosen } else { t.lift };
-    style
-}
-
 pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool) -> El {
     let kc = k.clone();
     let kr = k.clone();
@@ -422,14 +368,10 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
     })
     .row(move |s: &App, i, el| {
         let key = s.item_key(s.row_in(home, i));
-        let marker = tone(kr.dark).marker;
-        let el = if s.selected.as_deref() == Some(key.as_str()) {
-            // `border_sides` paints inside the row and takes no layout space, so the rule
-            // never shifts the columns between rows. Order is [top, right, bottom, left].
-            el.border_sides([0.0, 0.0, 0.0, 2.0], marker)
-        } else {
-            el
-        };
+        // The last row has no rule: the card border closes the table.
+        // `border_sides` paints inside the row and takes no layout space.
+        let last = i + 1 == s.rows_in(home);
+        let el = if last { el } else { el.border_sides([0.0, 0.0, 1.0, 0.0], tone(kr.dark).hairline) };
         el.on_press(move |s: &mut App, tx: &mut Tx| {
             s.open_item_key(&key);
             s.focus_screen(tx);
@@ -442,13 +384,14 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
     })
     .on_column_resize_end(move |s: &mut App, widths, _| s.table_resized(home, widths))
     .on_column_fit(move |s: &mut App, column, _| s.table_width_reset(home, column))
-    .style(list_style(s, k))
+    .style(list_style(k, s.dash.settings.tables.density))
     .scroll_bar(true);
     // Header drag is only attached when it can change the table's own state. Query columns are
     // edited through WIQL text in text mode, so dragging must not move headers or rewrite it.
     if home != Screen::Query || (!s.queries.show_text && s.queries.text_only.is_none()) {
         table = table.on_reorder(move |s: &mut App, _, _, _| s.table_reordered(home));
     }
+    table = with_boxes(table, k, s.all_marked(home), move |s: &mut App| s.flip_all_marks(home));
     for col in cols {
         let mut made = col.column();
         if number(&col.id) {
@@ -471,30 +414,28 @@ pub fn table(s: &App, k: &Kit, home: Screen, cols: Vec<Col>, missing_names: bool
             );
     }
     table = table.on_sort(move |s: &mut App, column, dir, _| s.sort_list(home, column, dir == SortDir::Descending));
-    table.build(s, k).px(space::MD).grow(1.0).min_h(0.0)
+    framed(k, table.build(s, k))
 }
 
+/// The projects that have this screen. One press opens a tab.
 pub fn choose_project(s: &App, k: &Kit, why: &'static str) -> El {
     let t = tone(k.dark);
     let mut list = col().gap(space::MD).items_center();
-    for (i, choice) in s.projects.iter().take(10).enumerate() {
+    let projects = s.projects_for(s.screen);
+    for (i, choice) in projects.iter().take(10).enumerate() {
         let id = choice.id();
         list = list.child(
-            crate::widgets::controls::pill_exact(
-                k,
-                &format!("{} / {}", choice.org, choice.project),
-                crate::widgets::controls::Look::Outline,
-            )
-            .on_press(move |s: &mut App, tx: &mut rune::Tx| {
-                s.choose_project(&id);
-                s.focus_screen(tx);
-            })
-            .build(k)
-            .key(format!("choose-project-{i}")),
+            xtstack_kit::controls::pill(k, &place_name(&choice.org, &choice.project), xtstack_kit::controls::Look::Outline)
+                .on_press(move |s: &mut App, tx: &mut rune::Tx| {
+                    s.choose_project(&id);
+                    s.focus_screen(tx);
+                })
+                .build(k)
+                .key(format!("choose-project-{i}")),
         );
     }
-    if s.projects.len() > 10 {
-        list = list.child(words(format!("More projects are in the switcher ({}).", combo("P")), body_style(), t.second));
+    if projects.len() > 10 {
+        list = list.child(words(format!("Open more projects with {}.", combo("T")), body_style(), t.second));
     }
-    crate::shell::sync_view::empty(k, "Choose a project", why).key("choose-project").child(list)
+    xtstack_kit::surfaces::empty(k, "Choose a project", why).key("choose-project").child(list)
 }

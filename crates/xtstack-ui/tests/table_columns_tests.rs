@@ -181,7 +181,7 @@ fn header_reorder_callbacks_fold_into_saved_order_without_losing_hidden_columns(
         page.rt.state.dash.settings.tables.work.order, saved,
         "the hidden Type slot and auto-dropped Missing slot must survive a header drag"
     );
-    assert_eq!(page.rt.state.table.column_order(), saved.as_slice(), "the live table state must keep the full merged order too");
+    assert_eq!(page.rt.state.table.column_order()[1..], saved, "the live table state must keep the full merged order too");
     page.rt.update(|s, _| s.set_table_column(Screen::Work, "type", true));
     page.settle();
     let (org, kind, id) = (page.get("org").unwrap().rect[0], page.get("type").unwrap().rect[0], page.get("id").unwrap().rect[0]);
@@ -254,8 +254,8 @@ fn header_reorder_callbacks_fold_into_saved_order_without_losing_hidden_columns(
         "moved columns should fill their old slots while folded columns keep theirs"
     );
     assert_eq!(
-        folded.rt.state.queries.table.column_order(),
-        columns.as_slice(),
+        folded.rt.state.queries.table.column_order()[1..],
+        columns[..],
         "the live Query state needs the full order so folded columns return to their slots"
     );
 }
@@ -267,7 +267,7 @@ fn query_columns_menu_and_settings_edit_the_current_query() {
     assert!(page.has("column-tags") && page.has("column-priority"));
     assert!(!page.has("column-id") && !page.has("column-title"), "Query identity columns are locked");
     page.click("column-tags");
-    assert!(page.says("TAGS"), "Tags was added to the query columns but not to the table");
+    assert!(page.has("System.Tags"), "Tags was added to the query columns but not to the table");
     assert!(page.rt.state.queries.columns.iter().any(|column| column == "System.Tags"));
     assert!(page.has("column-tags"), "the Query Columns menu should stay open");
     page.press(Key::Escape, Mods::default());
@@ -278,7 +278,7 @@ fn query_columns_menu_and_settings_edit_the_current_query() {
     page.click_scrolled("table-col-query-tags");
     assert!(!page.rt.state.queries.columns.iter().any(|column| column == "System.Tags"));
     close_settings(&mut page);
-    assert!(!page.says("TAGS"), "hiding Tags in Settings did not remove the column");
+    assert!(!page.has("System.Tags"), "hiding Tags in Settings did not remove the column");
     assert!(page.get("System.Id").is_some() && page.get("System.Title").is_some(), "Query identity columns must remain");
 }
 
@@ -296,7 +296,7 @@ fn query_settings_show_all_and_reset_the_query_projection() {
     assert_eq!(page.rt.state.queries.columns.len(), 6);
     assert!(!page.rt.state.queries.columns.iter().any(|column| column == "System.Tags"));
     close_settings(&mut page);
-    assert!(page.says("ID") && page.says("TYPE") && page.says("TITLE"), "the default query columns did not come back");
+    assert!(page.says("ID") && page.says("Type") && page.says("Title"), "the default query columns did not come back");
 }
 
 #[test]

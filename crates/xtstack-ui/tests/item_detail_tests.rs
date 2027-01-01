@@ -309,7 +309,7 @@ fn own_comments_can_be_changed_and_deleted_and_others_cannot() {
     assert_eq!(page.all().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("comment-change-"))).count(), 1);
     page.click(&format!("comment-change-{at}"));
     page.typed("X");
-    page.click("comment-save");
+    page.click_scrolled("comment-save");
     page.click("plan-confirm");
     let Write::EditComment { spot: at_item, comment, version, html } = last() else { panic!("{:?}", last()) };
     assert_eq!((at_item, comment, version), (spot(&item), comments[at].id, 1));
@@ -540,7 +540,7 @@ fn marked_items_change_in_one_review() {
         page.settle();
         page.press(Key::Text("x".into()), Mods::default());
     }
-    assert!(page.under("marks").contains("2 marked"));
+    assert!(page.under("marks").contains("2 selected"));
     page.click("marks-change");
     assert!(page.disabled("many-review"));
     pick(&mut page, "many-sprint", "Sprint 43");

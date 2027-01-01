@@ -1,17 +1,18 @@
 //! The acts of `xtstack gui`. Each one takes the same path as the click or key it stands for, so
-//! the window cannot tell an agent from the user. No act writes to Azure DevOps.
+//! the window cannot tell an agent from the user. No act writes to a service.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use rune::Tx;
-use rune_kit::diff::{LineRef, Side};
-use rune_kit::{ComboboxState, SortDir};
+use xtstack_core::connectors::provider::place_name;
 use xtstack_core::data::read_dispatch::Read;
 use xtstack_core::home::home_view_model::{HomeRow, Target as Subject};
 use xtstack_core::model::PullRequest;
 use xtstack_core::shell::gui_protocol::{Act, Line, OpenPr, Page, Place, PrTab, Sorted, View};
-use xtstack_core::work_items::search_items::{Link, Matches, parse_link};
+use xtstack_core::work_items::search_items::{Link, Matches};
+use xtstack_kit::base::diff::{LineRef, Side};
+use xtstack_kit::base::{ComboboxState, SortDir};
 
 use crate::app::{App, Screen};
 use crate::data::read_queue_state::Want;
@@ -19,9 +20,10 @@ use crate::home::home_state::{group_name, row_id};
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::pull_requests::pr_page_state::PrPage;
 use crate::shell::project_scope_state::{ALL_PROJECTS, ProjectChoice};
-use crate::widgets::controls::PrPhase;
+use crate::shell::urls::any_link;
 use crate::widgets::data_table;
 use crate::work_items::work_list_state::{FACETS, Facet};
+use xtstack_kit::controls::PrPhase;
 
 const OFF: &str = "Agents cannot move this window. The user can turn this on in XTStack: Settings, Agents.";
 const NO_PROJECT: &str = "This screen needs one project: xtstack gui project <org>/<project>.";
@@ -117,6 +119,10 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::PrList => "prs",
         Screen::PrReview => "pr",
         Screen::Accounts => "accounts",
+        Screen::Board => "board",
+        Screen::Repos => "repos",
+        Screen::Runs => "runs",
+        Screen::Components => "components",
     }
 }
 
@@ -227,14 +233,18 @@ impl App {
     /// Closes what is open over the screen, as Esc does. Refuses when that would lose text.
     fn make_way(&mut self) -> Result<(), String> {
         if self.is_sending() {
-            return Err("XTStack sends a change to Azure DevOps now. Try again when it is done.".into());
+            return Err("XTStack sends a change now. Try again when it is done.".into());
         }
         if self.many.as_ref().is_some_and(|many| !many.is_empty()) {
-            return Err("A dialog has changes for the marked items that are not sent. The user must finish or close it.".into());
+            return Err("A dialog has changes for the selected items that are not sent. The user must finish or close it.".into());
         }
         if self.pulls.merge.as_ref().is_some_and(|merge| !merge.message.text.trim().is_empty()) {
             return Err("A dialog has a merge message that is not sent. The user must finish or close it.".into());
         }
+        if self.runs.start.as_ref().is_some_and(|form| form.busy || !form.extra.text.trim().is_empty()) {
+            return Err("A dialog has instructions for a task that did not start. The user must finish or close it.".into());
+        }
+        self.runs.start = None;
         self.close_plan();
         self.close_review();
         self.close_delete();
@@ -269,6 +279,9 @@ impl App {
             Place::Sprint => Screen::Sprint,
             Place::Query => Screen::Query,
             Place::Prs => Screen::PrList,
+            Place::Board => Screen::Board,
+            Place::Repos => Screen::Repos,
+            Place::Runs => Screen::Runs,
         };
         self.show(screen, tx);
         // A list opens on its last open item. A second click on the rail shows the list.
@@ -282,7 +295,7 @@ impl App {
         match self.screen {
             Screen::Item => self.show(self.home, tx),
             Screen::PrReview => self.show(Screen::PrList, tx),
-            Screen::Home | Screen::Accounts => {
+            Screen::Home | Screen::Accounts | Screen::Board | Screen::Repos | Screen::Runs | Screen::Components => {
                 return Err("This screen has no table. Show one first: xtstack gui show work, sprint, query or prs.".into());
             }
             _ => {}
@@ -308,6 +321,11 @@ impl App {
             return Ok(ALL_PROJECTS.into());
         }
         let ids: Vec<String> = self.projects.iter().map(ProjectChoice::id).collect();
+        // A place as it shows, such as `owner/repo`.
+        let shown = |p: &&ProjectChoice| same(&place_name(&p.org, &p.project).replace(' ', ""), &name.replace(' ', ""));
+        if let ([one], true) = (self.projects.iter().filter(shown).collect::<Vec<_>>().as_slice(), name.contains('/')) {
+            return Ok(one.id());
+        }
         if !name.contains('/') {
             let named: Vec<&ProjectChoice> = self.projects.iter().filter(|p| same(&p.project, name)).collect();
             match named.as_slice() {
@@ -407,7 +425,7 @@ impl App {
     }
 
     fn agent_open(&mut self, typed: &str, item: bool, tx: &mut Tx) -> Result<(), String> {
-        let link = parse_link(typed).ok_or_else(|| format!("{typed} is not an ID or an Azure DevOps URL."))?;
+        let link = any_link(typed).ok_or_else(|| format!("{typed} is not an ID or the URL of an item or a pull request."))?;
         let (org, id) = match (&link, item) {
             (Link::Item { org, id }, true) | (Link::Pr { org, id }, false) => (Some(org.clone()), *id),
             (Link::Bare(id), _) => (None, *id),
@@ -439,7 +457,7 @@ impl App {
                 self.want(Want::Agent(typed), Read::Any(link));
                 Ok(())
             }
-            _ => Err(format!("{id} is in more than one organization. Use its URL.")),
+            _ => Err(format!("{id} is in more than one place. Use its URL.")),
         }
     }
 
@@ -490,7 +508,7 @@ impl App {
         match found.items.len() + found.prs.len() {
             0 => self.agent.trouble = Some(found.notes.into_iter().next().unwrap_or_else(|| format!("{typed} was not found."))),
             1 => self.agent.due = Some(Due::Open(Box::new(found))),
-            _ => self.agent.trouble = Some(format!("{typed} is in more than one organization. Use its URL.")),
+            _ => self.agent.trouble = Some(format!("{typed} is in more than one place. Use its URL.")),
         }
     }
 
@@ -584,14 +602,14 @@ impl App {
         self.loading
             || self.agent.due.is_some()
             || match self.screen {
-                Screen::Home => self.is_reading_home() && self.dash.data.is_none(),
+                Screen::Home | Screen::Board | Screen::Repos => self.is_reading_home() && self.dash.data.is_none(),
                 Screen::Work => self.work_filter.running,
                 Screen::Item => self.selected.as_ref().is_some_and(|key| self.item_loading.contains(key)),
                 Screen::Sprint => self.board.loading,
                 Screen::Query => self.queries.loading || self.queries.running,
                 Screen::PrList => self.is_reading_queue(),
                 Screen::PrReview => self.pr_loading || self.agent_reads_overview(),
-                Screen::Accounts => false,
+                Screen::Accounts | Screen::Runs | Screen::Components => false,
             }
     }
 
@@ -721,7 +739,7 @@ impl App {
                 });
                 trouble = self.pr_error.clone().or_else(|| self.pulls.error.clone());
             }
-            Screen::Accounts => {}
+            Screen::Accounts | Screen::Board | Screen::Repos | Screen::Runs | Screen::Components => {}
         }
         if matches!(self.screen, Screen::PrList | Screen::PrReview) {
             view.tab = Some(

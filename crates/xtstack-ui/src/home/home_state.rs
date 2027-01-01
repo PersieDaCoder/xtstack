@@ -9,6 +9,7 @@ use xtstack_core::home::home_schedule::{Due, Pace};
 use xtstack_core::home::home_view_model::{GroupKind, HomeRow, HomeView, Lens, Reason, Target as Subject, view};
 use xtstack_core::home::read_home::{HomeAsk, HomeLoad};
 use xtstack_core::model::{PrKey, PullRequest, Snapshot};
+use xtstack_core::runs::run_model::Run;
 use xtstack_core::storage::saved_settings::Settings;
 use xtstack_core::storage::store;
 use xtstack_core::storage::store::{Cached, CachedHome, Shelf};
@@ -35,11 +36,12 @@ pub trait Notifier: Send + Sync {
 pub enum Keep {
     Marks(Marks),
     Told(Vec<Told>),
-    Settings(Settings),
+    Settings(Box<Settings>),
     Draft(store::Draft),
     Drop(String),
     Home(Box<HomeData>, String),
     Snapshot(Box<Snapshot>, String),
+    Runs(Vec<Run>),
 }
 
 pub fn keep(shelf: &Shelf, what: &Keep) -> Result<(), String> {
@@ -51,6 +53,7 @@ pub fn keep(shelf: &Shelf, what: &Keep) -> Result<(), String> {
         Keep::Drop(key) => shelf.drop_draft(key),
         Keep::Home(data, at) => shelf.save_home(data, at),
         Keep::Snapshot(snapshot, at) => shelf.save_snapshot(snapshot, at),
+        Keep::Runs(runs) => shelf.save_runs(runs),
     }
 }
 
@@ -62,6 +65,7 @@ pub struct Stored {
     pub drafts: Vec<store::Draft>,
     pub snapshot: Option<Cached>,
     pub home: Option<CachedHome>,
+    pub runs: Vec<Run>,
     pub problems: Vec<String>,
 }
 
@@ -81,6 +85,7 @@ impl Stored {
             drafts: take(shelf.drafts(), &mut problems),
             snapshot: take(shelf.snapshot(), &mut problems),
             home: take(shelf.home(), &mut problems),
+            runs: take(shelf.runs(), &mut problems),
             problems,
         }
     }
@@ -175,7 +180,7 @@ impl App {
             now: self.now(),
             day_start: self.day_start(),
             today: self.today,
-            project: self.current_project().map(|p| (p.org.clone(), p.project.clone())),
+            project: self.scope().map(|(org, project)| (org.to_owned(), project.to_owned())),
             focus: self.open_pr.as_ref().filter(|_| self.screen == Screen::PrReview).map(PullRequest::key),
             switches: self.dash.settings.switches,
         }
@@ -190,9 +195,12 @@ impl App {
     pub fn restore(&mut self, stored: Stored) {
         self.dash.marks = stored.marks;
         self.dash.told = stored.told;
+        self.runs.list = stored.runs;
+        self.drop_closed_runs();
         self.dash.since = self.dash.marks.visited.as_deref().and_then(xtstack_core::dates::millis).map(clock_at);
         self.widths.load(&stored.settings.widths);
         self.dash.settings = stored.settings;
+        self.tabs.load(&self.dash.settings.tabs);
         self.font_applied = None;
         self.apply_all_table_prefs();
         self.theme = self.dash.settings.dark;
@@ -536,12 +544,17 @@ impl App {
         true
     }
 
-    pub fn jump_row(&mut self, id: &str, tx: &mut Tx) {
+    /// Opens the group of a row when the group hides it.
+    pub(crate) fn open_group_of(&mut self, id: &str) {
         if !self.home_rows().iter().any(|r| row_id(r) == id)
             && let Some(kind) = self.dash.view.groups.iter().find(|g| g.rows.iter().any(|r| row_id(r) == id)).map(|g| g.kind)
         {
             self.dash.opened.insert(kind as u8);
         }
+    }
+
+    pub fn jump_row(&mut self, id: &str, tx: &mut Tx) {
+        self.open_group_of(id);
         self.dash.chosen = Some(id.to_owned());
         // Reachable from a pointer click on the Home glance strip and from the keyboard; only
         // the keyboard should light the row.
@@ -645,6 +658,6 @@ impl App {
 
     pub(crate) fn keep_settings(&mut self) {
         self.dash.settings.widths = self.widths.save();
-        self.keep(Keep::Settings(self.dash.settings.clone()));
+        self.keep(Keep::Settings(Box::new(self.dash.settings.clone())));
     }
 }

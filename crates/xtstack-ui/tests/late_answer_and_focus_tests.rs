@@ -3,9 +3,9 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use rune::{Key, Mods, TextEdit};
-use rune_kit::diff::{LineRange, LineRef, Side};
 use support::Page;
 use xtstack_core::model::Vote;
+use xtstack_kit::base::diff::{LineRange, LineRef, Side};
 use xtstack_ui::app::{App, Facet, Mode, PrPage, Screen, Target};
 use xtstack_ui::demo;
 

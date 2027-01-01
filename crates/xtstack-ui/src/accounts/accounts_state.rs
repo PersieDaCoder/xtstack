@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
 use rune::{Key, KeyEvent, SecretInput, TextEdit, Tx};
-use xtstack_core::accounts::account_book::{Address, Book, Holder, Place, parse_address};
-use xtstack_core::accounts::account_desk::{Done, Order, Trouble};
+use xtstack_core::accounts::account_book::{Book, Holder, Place};
+use xtstack_core::accounts::account_desk::{Done, Order, Trouble, vault_name};
 use xtstack_core::accounts::check_access::Verdict;
 use xtstack_core::accounts::credentials::Secret;
+use xtstack_core::connectors::provider::{Provider, Spot, guess, host_and_path, org_name, parse_spot, place_name, token_scope};
 use xtstack_core::dates::{Day, typed};
 
+use crate::accounts::service_words;
 use crate::app::{App, Mode, Screen, clock_of, local_clock};
 use crate::demo;
 use crate::demo::demo_home;
@@ -27,11 +29,14 @@ pub enum Step {
 }
 
 impl Step {
-    pub fn name(self) -> &'static str {
+    pub fn name(self, provider: Provider) -> &'static str {
+        let pat = provider == Provider::AzureDevOps;
         match self {
-            Step::Address => "Organization",
-            Step::Scopes => "Create a PAT",
-            Step::Token => "Paste the PAT",
+            Step::Address => "Service",
+            Step::Scopes if pat => "Create a PAT",
+            Step::Scopes => "Create a token",
+            Step::Token if pat => "Paste the PAT",
+            Step::Token => "Paste the token",
             Step::Access => "Check access",
             Step::Projects => "Choose projects",
             Step::Summary => "Save",
@@ -49,9 +54,12 @@ pub enum Goal {
 pub struct Flow {
     pub goal: Goal,
     pub step: Step,
+    pub provider: Provider,
     pub address: TextEdit,
     pub org: String,
     pub account: Option<String>,
+    /// Jira cannot sign in with a token alone.
+    pub email: TextEdit,
     pub token: SecretInput,
     pub expires: TextEdit,
     pub verdict: Option<Verdict>,
@@ -65,9 +73,11 @@ impl Flow {
         Flow {
             goal,
             step,
+            provider: Provider::AzureDevOps,
             address: TextEdit::new(""),
             org: String::new(),
             account: None,
+            email: TextEdit::new(""),
             token: SecretInput::empty().single_line(),
             expires: TextEdit::new(""),
             verdict: None,
@@ -81,8 +91,15 @@ impl Flow {
         self.goal == Goal::Project || self.goal == Goal::New && self.account.is_some()
     }
 
+    /// In Azure DevOps one PAT reads many projects. Elsewhere the address is the project.
+    pub fn chooses_projects(&self) -> bool {
+        self.provider == Provider::AzureDevOps
+    }
+
     pub fn steps(&self) -> &'static [Step] {
         match self.goal {
+            Goal::New if !self.chooses_projects() && self.uses_saved_pat() => &[Step::Address, Step::Access, Step::Summary],
+            Goal::New if !self.chooses_projects() => &[Step::Address, Step::Scopes, Step::Token, Step::Access, Step::Summary],
             Goal::New if self.uses_saved_pat() => &[Step::Address, Step::Access, Step::Projects, Step::Summary],
             Goal::New => &[Step::Address, Step::Scopes, Step::Token, Step::Access, Step::Projects, Step::Summary],
             Goal::Replace => &[Step::Scopes, Step::Token, Step::Access, Step::Summary],
@@ -94,8 +111,25 @@ impl Flow {
         self.steps().iter().position(|s| *s == self.step).unwrap_or(0)
     }
 
-    pub fn parsed(&self) -> Result<Address, &'static str> {
-        parse_address(&self.address.text)
+    pub fn parsed(&self) -> Result<Spot, &'static str> {
+        parse_spot(self.provider, &self.address.text)
+    }
+
+    pub fn needs_email(&self) -> bool {
+        self.provider == Provider::Jira && self.account.is_none()
+    }
+
+    fn typed_email(&self) -> Option<&str> {
+        let email = self.email.text.trim();
+        let good = email.split_once('@').is_some_and(|(name, host)| !name.is_empty() && host.contains('.'));
+        (good && !email.contains(char::is_whitespace)).then_some(email)
+    }
+
+    fn serve(&mut self, provider: Provider) {
+        if self.provider != provider {
+            self.provider = provider;
+            self.account = None;
+        }
     }
 
     fn tested(&self) -> bool {
@@ -118,7 +152,7 @@ impl Wait {
     pub fn text(self) -> &'static str {
         match self {
             Wait::Load => "Reading the saved accounts",
-            Wait::Verify => "Testing the PAT with read-only calls",
+            Wait::Verify => "Testing the access with read-only calls",
             Wait::Save => "Saving",
             Wait::Check => "Checking the access",
             Wait::Change(_) => "Saving the change",
@@ -138,6 +172,8 @@ pub struct Keyring {
     pub notes: Vec<String>,
     pub flow: Option<Flow>,
     pub removing: Option<(String, String)>,
+    /// Set when the dialog of `removing` is for the whole project, with all its accounts.
+    pub dropping: Option<String>,
     pub menu: Option<String>,
     back: Option<Screen>,
     again: bool,
@@ -182,6 +218,14 @@ impl App {
         let mut out: Vec<_> =
             self.keyring.book.holders.iter().filter(|h| h.enabled).filter_map(left).filter(|(_, days)| *days <= WARN_DAYS).collect();
         out.sort_by_key(|(_, days)| *days);
+        // Several repositories can use one token.
+        let mut seen: Vec<String> = Vec::new();
+        out.retain(|(h, _)| {
+            let name = vault_name(&h.org, &h.account);
+            let new = !seen.contains(&name);
+            seen.push(name);
+            new
+        });
         out
     }
 
@@ -247,9 +291,10 @@ impl App {
             Wait::Load => {}
             Wait::Save => {
                 let flow = self.keyring.flow.take();
-                let name = flow.and_then(|f| f.verdict).map(|v| format!("{} on {}", v.account, v.org)).unwrap_or_default();
+                let token = flow.as_ref().map_or("token", |f| f.provider.token_name());
+                let name = flow.and_then(|f| f.verdict).map(|v| format!("{} on {}", v.account, org_name(&v.org))).unwrap_or_default();
                 self.notice = Some(if demo.is_empty() {
-                    format!("Saved {name}. The PAT is in the {}.", crate::widgets::controls::vault())
+                    format!("Saved {name}. The {token} is in the {}.", xtstack_kit::controls::vault())
                 } else {
                     format!("{demo}{name} is in this window only.")
                 });
@@ -321,6 +366,7 @@ impl App {
     pub fn replace_pat(&mut self, org: &str, account: &str, tx: &mut Tx) {
         let Some(holder) = self.keyring.book.holder(org, account) else { return };
         let flow = Flow {
+            provider: Provider::of(&holder.org),
             org: holder.org.clone(),
             account: Some(holder.account.clone()),
             picked: holder.projects(),
@@ -332,6 +378,18 @@ impl App {
 
     pub fn add_project(&mut self, org: &str, account: &str, tx: &mut Tx) {
         let Some(holder) = self.keyring.book.holder(org, account) else { return };
+        let provider = Provider::of(&holder.org);
+        if provider != Provider::AzureDevOps {
+            // The next one is probably beside this one.
+            let (host, path) = host_and_path(&holder.org);
+            let near = path.rsplit_once('/').map(|(near, _)| format!("{near}/")).unwrap_or_default();
+            let start = if provider == Provider::GitHub { near } else { format!("{host}/{near}") };
+            let mut flow = Flow { provider, account: Some(holder.account.clone()), ..Flow::new(Goal::New, Step::Address) };
+            flow.address.replace_text_recorded(start);
+            self.start_flow(flow);
+            self.focus_screen(tx);
+            return;
+        }
         let flow = Flow { org: holder.org.clone(), account: Some(holder.account.clone()), ..Flow::new(Goal::Project, Step::Projects) };
         self.start_flow(flow);
         self.focus_screen(tx);
@@ -343,23 +401,60 @@ impl App {
     }
 
     pub fn enable_account(&mut self, org: &str, account: &str, on: bool, tx: &mut Tx) {
-        let done = if on { "The account is on." } else { "The account is off. Its PAT is kept." };
+        let done = match (on, Provider::of(org)) {
+            (true, _) => "The account is on.",
+            (false, Provider::AzureDevOps) => "The account is off. Its PAT is kept.",
+            (false, _) => "The account is off. Its token is kept.",
+        };
         self.request(Order::Enable { org: org.into(), account: account.into(), on }, Wait::Change(done), tx);
     }
 
-    pub fn confirm_remove(&mut self, tx: &mut Tx) {
-        if let Some((org, account)) = self.keyring.removing.take() {
-            self.request(Order::Remove { org, account }, Wait::Change("The account and its PAT are removed from this app."), tx);
-            self.focus_screen(tx);
-        }
+    /// The accounts that the open dialog removes.
+    pub fn leaving(&self) -> Vec<&Holder> {
+        let Some((org, account)) = &self.keyring.removing else { return Vec::new() };
+        let whole = self.keyring.dropping.is_some();
+        self.keyring.book.holders.iter().filter(|h| h.is(org, account) || whole && h.org.eq_ignore_ascii_case(org)).collect()
     }
 
+    /// The places that still need the token of an account that goes.
+    pub fn keeps_token(&self, holder: &Holder) -> Vec<String> {
+        let leaving = self.leaving();
+        let sharers = self.keyring.book.sharers(&holder.org, &holder.account).into_iter();
+        sharers.filter(|h| !leaving.contains(h)).map(|h| place_name(&h.org, "")).collect()
+    }
+
+    pub fn ask_remove(&mut self, org: &str, account: &str) {
+        self.keyring.removing = Some((org.to_owned(), account.to_owned()));
+        self.keyring.dropping = None;
+    }
+
+    pub fn confirm_remove(&mut self, tx: &mut Tx) {
+        let leaving = self.leaving();
+        let pat = leaving.iter().any(|h| Provider::of(&h.org) == Provider::AzureDevOps);
+        let done = match leaving.iter().any(|h| !self.keeps_token(h).is_empty()) {
+            true => "The account is removed there. Its token stays, because another place uses it.",
+            false if pat => "The account and its PAT are removed from this app.",
+            false => "The account and its token are removed from this app.",
+        };
+        let Some((org, account)) = self.keyring.removing.take() else { return };
+        let order = match self.keyring.dropping.take() {
+            Some(project) => Order::DropProject { org, project },
+            None => Order::Remove { org, account },
+        };
+        self.request(order, Wait::Change(done), tx);
+        self.focus_screen(tx);
+    }
+
+    /// Elsewhere than in Azure DevOps the accounts go with the project, so the app asks first.
     pub fn drop_place(&mut self, org: &str, project: &str, tx: &mut Tx) {
-        self.request(
-            Order::DropProject { org: org.into(), project: project.into() },
-            Wait::Change("The project is removed from this app."),
-            tx,
-        );
+        let (org, project) = (org.to_owned(), project.to_owned());
+        if Provider::of(&org) == Provider::AzureDevOps {
+            self.request(Order::DropProject { org, project }, Wait::Change("The project is removed from this app."), tx);
+        } else if let Some(account) = self.keyring.book.holders.iter().find(|h| h.org.eq_ignore_ascii_case(&org)).map(|h| h.account.clone())
+        {
+            self.keyring.removing = Some((org, account));
+            self.keyring.dropping = Some(project);
+        }
     }
 
     pub fn route(&mut self, place: Place, tx: &mut Tx) {
@@ -400,9 +495,11 @@ impl App {
             return Some(wait.text());
         }
         match flow.step {
-            Step::Address if flow.address.text.trim().is_empty() => Some("Enter the organization name or its URL."),
+            Step::Address if flow.address.text.trim().is_empty() => Some(service_words::address(flow.provider).missing),
             Step::Address => flow.parsed().err(),
-            Step::Token if flow.token.is_empty() => Some("Paste the PAT."),
+            Step::Token if flow.needs_email() && flow.typed_email().is_none() => Some("Enter the email of the Atlassian account."),
+            Step::Token if flow.token.is_empty() && flow.chooses_projects() => Some("Paste the PAT."),
+            Step::Token if flow.token.is_empty() => Some("Paste the token."),
             Step::Token => self.flow_expiry().err(),
             Step::Projects if flow.verdict.is_none() => Some("Verify the PAT first."),
             Step::Projects if flow.picked.is_empty() => Some("Choose one project or more."),
@@ -418,16 +515,16 @@ impl App {
         let Some(flow) = &mut self.keyring.flow else { return };
         match flow.step {
             Step::Address => {
-                let Ok(address) = flow.parsed() else { return };
-                if !flow.org.eq_ignore_ascii_case(&address.org) {
+                let Ok(Spot { org, project }) = flow.parsed() else { return };
+                if token_scope(&flow.org) != token_scope(&org) {
                     flow.token = SecretInput::empty().single_line();
+                }
+                if !flow.org.eq_ignore_ascii_case(&org) {
                     flow.picked.clear();
                     flow.verdict = None;
                 }
-                flow.org = address.org;
-                if let Some(project) = address.project
-                    && !flow.picked.iter().any(|p| p.eq_ignore_ascii_case(&project))
-                {
+                flow.org = org;
+                if !project.is_empty() && !flow.picked.iter().any(|p| p.eq_ignore_ascii_case(&project)) {
                     flow.picked.push(project);
                 }
                 if flow.uses_saved_pat() {
@@ -441,7 +538,7 @@ impl App {
                 self.verify(tx);
                 return;
             }
-            Step::Access if flow.goal == Goal::Replace => self.summarise(),
+            Step::Access if flow.goal == Goal::Replace || !flow.chooses_projects() => self.summarise(),
             Step::Access => flow.step = Step::Projects,
             Step::Projects if flow.tested() => self.summarise(),
             Step::Projects => {
@@ -484,7 +581,8 @@ impl App {
     pub fn verify(&mut self, tx: &mut Tx) {
         let Some(flow) = &self.keyring.flow else { return };
         let typed = (!flow.uses_saved_pat()).then(|| flow.token.expose_secret(|text| Secret::new(text.trim().to_owned())));
-        let order = Order::Verify { org: flow.org.clone(), projects: flow.picked.clone(), token: typed, expect: flow.account.clone() };
+        let expect = flow.account.clone().or_else(|| flow.needs_email().then(|| flow.typed_email()).flatten().map(str::to_owned));
+        let order = Order::Verify { org: flow.org.clone(), projects: flow.picked.clone(), token: typed, expect };
         self.request(order, Wait::Verify, tx);
     }
 
@@ -515,7 +613,7 @@ impl App {
     fn flow_holder(&self) -> Option<Holder> {
         let flow = self.keyring.flow.as_ref()?;
         let verdict = flow.verdict.as_ref()?;
-        let old = self.keyring.book.holder(&verdict.org, &verdict.account).and_then(|h| h.expires.clone());
+        let old = self.keyring.book.token_expiry(&verdict.org, &verdict.account);
         let expires = if flow.uses_saved_pat() { old } else { self.flow_expiry().ok()?.map(|d| d.to_string()) };
         Some(self.keyring.book.holder_after(verdict, expires, &self.stamp()))
     }
@@ -596,11 +694,44 @@ impl App {
         }
     }
 
+    pub fn choose_service(&mut self, provider: Provider, tx: &mut Tx) {
+        if let Some(flow) = &mut self.keyring.flow {
+            flow.serve(provider);
+        }
+        self.offer_saved_token();
+        tx.focus("flow-address", false);
+    }
+
+    /// The host of a pasted address selects the service.
+    pub fn flow_address_typed(&mut self) {
+        if let Some(flow) = &mut self.keyring.flow
+            && let Some(provider) = guess(&flow.address.text)
+        {
+            flow.serve(provider);
+        }
+        self.offer_saved_token();
+    }
+
+    /// One token serves all repositories of an account, so the app selects the saved one when there
+    /// is one only. In Azure DevOps a new address starts with a new account.
+    fn offer_saved_token(&mut self) {
+        self.keyring.menu = None;
+        let Some(flow) = &mut self.keyring.flow else { return };
+        if flow.provider == Provider::AzureDevOps {
+            flow.account = None;
+        } else if let Ok(spot) = flow.parsed() {
+            let known = self.keyring.book.accounts_for(&spot.org);
+            let still = flow.account.take().filter(|now| known.iter().any(|k| k.eq_ignore_ascii_case(now)));
+            flow.account = still.or_else(|| known.first().filter(|_| known.len() == 1).cloned());
+        }
+    }
+
     pub(crate) fn focus_accounts(&self, tx: &mut Tx) {
         let key = match &self.keyring.flow {
             None => "accounts-add",
             Some(flow) => match flow.step {
                 Step::Address => "flow-address",
+                Step::Token if flow.needs_email() => "flow-email",
                 Step::Token => "flow-token",
                 Step::Projects => "flow-find",
                 Step::Scopes => "flow-open-page",

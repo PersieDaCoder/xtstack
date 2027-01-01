@@ -55,6 +55,9 @@ pub struct Reads<'a> {
 
 impl Transport for Reads<'_> {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        if request.is_foreign() {
+            return self.through.send(request);
+        }
         let path = request.url.split('?').next().unwrap_or_default();
         let read =
             request.method == Method::Get || (request.method == Method::Post && READ_ONLY_POSTS.iter().any(|end| path.ends_with(end)));

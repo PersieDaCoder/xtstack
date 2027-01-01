@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use rune::{TextEdit, Tx};
-use rune_kit::TableState;
 use xtstack_core::home::home_data::Switches;
 use xtstack_core::storage::saved_settings::{TableDensity, TablePrefs};
 use xtstack_core::storage::write_log::WriteLog;
+use xtstack_kit::base::TableState;
 
 use crate::app::{App, Mode, Screen};
 use crate::demo;
 use crate::widgets::data_table;
+use xtstack_kit::table_frame::{boxes_first, without_boxes};
 
 pub type Auditor = Arc<dyn Fn() -> Vec<WriteLog> + Send + Sync>;
 
@@ -18,12 +19,17 @@ pub struct SettingsForm {
     pub table: TableTab,
     /// The warning before agents may move the window.
     pub ask_agents: bool,
+    pub run_folder: TextEdit,
+    /// By the id of the project.
+    pub project_folders: Vec<(String, TextEdit)>,
 }
 
 pub const SCALES: [u16; 6] = [70, 80, 90, 100, 110, 125];
 const DEFAULT_SCALE: u16 = 100;
 const SIDEBAR_CLOSED: f32 = 48.0;
-const SIDEBAR_OPEN: f32 = 144.0;
+const SIDEBAR_OPEN: f32 = 240.0;
+/// A narrower window shows the closed sidebar, so the lists keep their columns.
+pub const SIDEBAR_ROOM: f32 = 1200.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TableTab {
@@ -116,8 +122,12 @@ fn split(text: &str) -> Vec<String> {
 }
 
 impl App {
-    pub fn rail_w(&self) -> f32 {
-        if self.dash.settings.sidebar_open { SIDEBAR_OPEN } else { SIDEBAR_CLOSED }
+    pub fn rail_is_open(&self, window: f32) -> bool {
+        self.dash.settings.sidebar_open && window >= SIDEBAR_ROOM
+    }
+
+    pub fn rail_w(&self, window: f32) -> f32 {
+        if self.rail_is_open(window) { SIDEBAR_OPEN } else { SIDEBAR_CLOSED }
     }
 
     pub fn toggle_sidebar(&mut self) {
@@ -157,7 +167,9 @@ impl App {
         };
         self.open_menu = None;
         self.font_picks = Default::default();
-        self.settings = Some(SettingsForm { emails, log, table, ask_agents: false });
+        let (run_folder, project_folders) = (self.run_folder_edit(), self.project_folder_edits());
+        self.settings = Some(SettingsForm { emails, log, table, ask_agents: false, run_folder, project_folders });
+        self.check_runs();
         // The ring is for keyboard use: a click on the gear moves focus here without it.
         let ring = tx.by_keys();
         tx.focus_when_shown(focus, ring);
@@ -313,6 +325,9 @@ impl App {
         if home == Screen::PrList && self.project.is_some() && self.table_column_visible(home, "org") {
             count -= 1;
         }
+        if home == Screen::Sprint && !self.has_plan() {
+            count -= choices.iter().filter(|choice| choice.visible && data_table::is_plan(&choice.id)).count();
+        }
         if home == Screen::Work {
             let visible = |id: &str| choices.iter().any(|choice| choice.id == id && choice.visible);
             if self.project.is_some() && visible("org") {
@@ -369,7 +384,7 @@ impl App {
             self.queries.toggle_column(id);
             let order = data_table::effective_query_columns(&self.queries.columns);
             self.queries.columns = order.clone();
-            self.queries.table.set_column_order(order);
+            self.queries.table.set_column_order(boxes_first(order));
         } else {
             let prefs = self.table_prefs_mut(home);
             if visible {
@@ -378,7 +393,7 @@ impl App {
                 prefs.hidden.insert(id.to_owned());
             }
             let order: Vec<String> = self.table_columns(home).into_iter().map(|choice| choice.id).collect();
-            self.grid_mut(home).set_column_order(order);
+            self.grid_mut(home).set_column_order(boxes_first(order));
             self.keep_settings();
         }
     }
@@ -443,7 +458,7 @@ impl App {
             order.swap(at, to);
             self.queries.columns = order.clone();
             self.queries.rows_changed();
-            self.queries.table.set_column_order(order);
+            self.queries.table.set_column_order(boxes_first(order));
         } else {
             let mut order: Vec<String> = self.table_columns(home).into_iter().map(|choice| choice.id).collect();
             let Some(at) = order.iter().position(|column| column == id) else {
@@ -452,7 +467,7 @@ impl App {
             let to = if up { at - 1 } else { at + 1 };
             order.swap(at, to);
             self.table_prefs_mut(home).order = order.clone();
-            self.grid_mut(home).set_column_order(order);
+            self.grid_mut(home).set_column_order(boxes_first(order));
             self.keep_settings();
         }
     }
@@ -464,7 +479,7 @@ impl App {
             if self.queries.show_text || self.queries.text_only.is_some() {
                 return;
             }
-            let moved = self.queries.table.column_order().to_vec();
+            let moved = without_boxes(self.queries.table.column_order());
             if moved.is_empty() {
                 return;
             }
@@ -482,11 +497,11 @@ impl App {
                 full[slot] = id;
             }
             self.queries.columns = full.clone();
-            self.queries.table.set_column_order(full);
+            self.queries.table.set_column_order(boxes_first(full));
             self.queries.rows_changed();
             return;
         }
-        let moved = self.grid(home).column_order().to_vec();
+        let moved = without_boxes(self.grid(home).column_order());
         if moved.is_empty() {
             return;
         }
@@ -500,7 +515,7 @@ impl App {
             full[slot] = id;
         }
         self.table_prefs_mut(home).order = full.clone();
-        self.grid_mut(home).set_column_order(full);
+        self.grid_mut(home).set_column_order(boxes_first(full));
         self.keep_settings();
     }
 
@@ -542,7 +557,7 @@ impl App {
             _ => prefs.order.clone(),
         };
         let state = self.grid_mut(home);
-        state.set_column_order(order);
+        state.set_column_order(boxes_first(order));
         for (id, width) in prefs.widths {
             state.set_column_width(id, width);
         }

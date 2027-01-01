@@ -1,45 +1,36 @@
 use rune::{El, ScrollSpec, col, row};
-use rune_kit::Kit;
 use xtstack_core::model::{PrOverview, PrStatus, Vote};
+use xtstack_kit::base::Kit;
 
 use crate::app::{App, vote_label};
 use crate::pull_requests::pr_activity_view::items;
 use crate::pull_requests::pr_dialogs_view::{area, input};
 use crate::pull_requests::pr_list_view::vote_mark;
 use crate::pull_requests::pr_status_view::{conflict_panel, has_conflicts, state_line};
-use crate::shell::sync_view::empty;
-use crate::widgets::buttons::{primary_or_outline, quiet};
-use crate::widgets::controls::{Look, avatar_at, chip, note, pill, rule, section_title, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_long_style, body_style, data_style};
+use xtstack_kit::buttons::{primary_or_outline, quiet};
+use xtstack_kit::controls::{Look, avatar_at, chip, note, pill, rule, words};
+use xtstack_kit::surfaces::empty;
+use xtstack_kit::surfaces::{card_rows, section_card};
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_style};
 
-/// A Saira section head with an optional mono count, plus trailing quiet tools. The head sits on
-/// the canvas so the hairline rows or field below carry the separation.
-pub(crate) fn section(k: &Kit, title: &str, count: Option<usize>, key: &'static str, tools: Vec<El>) -> El {
-    let t = tone(k.dark);
-    let mut head = row().w_full().min_h(30.0).gap(space::MD).items_center().child(section_title(title.to_owned(), t.ink));
-    if let Some(n) = count {
-        head = head.child(words(n.to_string(), data_style(), t.second));
-    }
-    col().key(key).w_full().gap(space::MD).child(head.child(row().grow(1.0)).children(tools))
+/// One row of a card: its text and actions. `rows` adds the hairline between rows.
+pub(crate) fn line(key: String) -> El {
+    row().key(key).w_full().min_h(36.0).px(space::LG).py(space::SM).gap(space::LG).items_center()
 }
 
-pub(crate) fn line(k: &Kit, key: String) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .min_h(32.0)
-        .py(space::XS)
-        .gap(space::LG)
-        .items_center()
-        .border_sides([0.0, 0.0, 1.0, 0.0], tone(k.dark).hairline)
+/// Inset content of a card that is not a row: a field, a note or a text block.
+pub(crate) fn padded(child: El) -> El {
+    col().w_full().px(space::LG).py(space::MD).child(child)
 }
 
 pub(crate) fn text(s: &App, k: &Kit, o: &PrOverview) -> El {
     let t = tone(k.dark);
     if let Some((title, body)) = &s.pulls.words {
         let problem = s.words_problem();
-        return section(k, "Title and description", None, "pr-text", Vec::new())
+        let fields = col()
+            .w_full()
+            .gap(space::MD)
             .child(input(k, "pr-title-edit", "Title", "Enter a title", title, |s| s.pulls.words.as_mut().map(|w| &mut w.0), |_| (), |_| ()))
             .child(area(
                 k,
@@ -61,45 +52,25 @@ pub(crate) fn text(s: &App, k: &Kit, o: &PrOverview) -> El {
                             .build(k)
                             .key("pr-words-review"),
                     )
-                    .child(quiet(k, "pr-words-cancel", "Discard", "", |s, _| s.pulls.words = None)),
+                    .child(quiet(k, "pr-words-cancel", "Discard", "", |s: &mut App, _| s.pulls.words = None)),
             );
+        return section_card(k, "Title and description", None, "pr-text", Vec::new(), padded(fields));
     }
-    let edit = (s.can_write() && o.status == PrStatus::Active).then(|| quiet(k, "pr-words", "Edit", "", |s, _| s.edit_words()));
+    let edit = (s.can_write() && o.status == PrStatus::Active).then(|| quiet(k, "pr-words", "Edit", "", |s: &mut App, _| s.edit_words()));
     if o.description.trim().is_empty() {
-        let mut line = row()
-            .key("pr-text")
-            .w_full()
-            .min_h(28.0)
-            .gap(space::MD)
-            .items_center()
-            .child(section_title("Description", t.ink))
-            .child(note(k, "No text."))
-            .child(row().grow(1.0));
-        if let Some(edit) = edit {
-            line = line.child(edit);
-        }
-        return line;
+        return section_card(k, "Description", None, "pr-text", edit.into_iter().collect(), padded(note(k, "No text.")));
     }
-    let out = section(k, "Description", None, "pr-text", edit.into_iter().collect());
-    out.child(crate::widgets::prose_editor::prose(s, k, &o.description, body_long_style()).key("pr-description"))
+    let description =
+        crate::widgets::prose_editor::prose(s, k, &o.description, body_long_style()).px(space::LG).py(space::MD).key("pr-description");
+    section_card(k, "Description", None, "pr-text", edit.into_iter().collect(), description)
 }
 
 fn reviewers(s: &App, k: &Kit, o: &PrOverview) -> El {
     let t = tone(k.dark);
     let open = s.can_write() && o.status == PrStatus::Active;
-    let mut out = col().key("pr-reviewers").w_full().fill(t.panel).border(1.0, t.hairline).child(
-        row()
-            .w_full()
-            .px(space::LG)
-            .py(space::MD)
-            .gap(space::SM)
-            .items_center()
-            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-            .child(section_title("Reviewers", t.ink))
-            .child(words(o.reviewers.len().to_string(), data_style(), t.second)),
-    );
+    let mut entries: Vec<El> = Vec::new();
     if o.reviewers.is_empty() {
-        out = out.child(row().w_full().px(space::LG).py(space::MD).child(note(k, "No reviewers.")));
+        entries.push(padded(note(k, "No reviewers.")));
     }
     for (i, reviewer) in o.reviewers.iter().enumerate() {
         let person = reviewer.person.clone();
@@ -111,16 +82,9 @@ fn reviewers(s: &App, k: &Kit, o: &PrOverview) -> El {
             .child(avatar_at(s, k, &person.name, 22.0))
             .child(words(shown, body_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate());
         if open {
-            top = top.child(quiet(k, "reviewer-remove", "Remove", "", move |s, _| s.plan_remove_reviewer(person.clone())));
+            top = top.child(quiet(k, "reviewer-remove", "Remove", "", move |s: &mut App, _| s.plan_remove_reviewer(person.clone())));
         }
-        let mut entry = col()
-            .key(format!("reviewer-{i}"))
-            .w_full()
-            .gap(space::XS)
-            .px(space::LG)
-            .py(space::MD)
-            .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-            .child(top);
+        let mut entry = col().key(format!("reviewer-{i}")).w_full().gap(space::XS).px(space::LG).py(space::MD).child(top);
         let mut vote = row().w_full().gap(space::SM).items_center();
         if reviewer.required {
             vote = vote.child(chip(k, "Required"));
@@ -133,63 +97,70 @@ fn reviewers(s: &App, k: &Kit, o: &PrOverview) -> El {
             vote_mark(k, Some(reviewer.vote))
         });
         entry = entry.child(vote);
-        out = out.child(entry);
+        entries.push(entry);
     }
-    if !open {
-        return out;
-    }
-    out = out.child(row().w_full().px(space::LG).py(space::MD).child(input(
-        k,
-        "reviewer-search",
-        "Add a reviewer",
-        "Type a name",
-        &s.pulls.person,
-        |s| Some(&mut s.pulls.person),
-        App::seek_reviewer,
-        |_| (),
-    )));
-    let typed = s.pulls.person.text.trim();
-    if typed.chars().count() >= 2 {
-        let place = o.pr.key().place;
-        let hits = s.match_people(&place, typed);
-        if hits.is_empty() {
-            out = out.child(row().w_full().px(space::LG).pb(space::MD).child(note(k, s.people_note(&place, typed)).key("reviewer-none")));
-        }
-        for (i, person) in
-            hits.into_iter().filter(|p| !p.id.is_empty() && !o.reviewers.iter().any(|r| r.person.id == p.id)).take(6).enumerate()
-        {
-            let (must, may) = (person.clone(), person.clone());
-            out = out.child(
-                col()
-                    .key(format!("reviewer-hit-{i}"))
-                    .w_full()
-                    .gap(space::SM)
-                    .px(space::LG)
-                    .py(space::MD)
-                    .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-                    .child(
-                        row().w_full().gap(space::SM).items_center().child(avatar_at(s, k, &person.name, 22.0)).child(
-                            col()
-                                .w(0.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(words(person.name.clone(), body_style(), t.ink).truncate())
-                                .child(words(person.unique, body_style(), t.second).truncate()),
+    let mut body = col().w_full().child(card_rows(k, entries));
+    if open {
+        body = body.child(rule(k)).child(padded(input(
+            k,
+            "reviewer-search",
+            "Add a reviewer",
+            "Type a name",
+            &s.pulls.person,
+            |s| Some(&mut s.pulls.person),
+            App::seek_reviewer,
+            |_| (),
+        )));
+        let typed = s.pulls.person.text.trim();
+        if typed.chars().count() >= 2 {
+            let place = o.pr.key().place;
+            let hits = s.match_people(&place, typed);
+            let mut found: Vec<El> = Vec::new();
+            if hits.is_empty() {
+                found.push(padded(note(k, s.people_note(&place, typed)).key("reviewer-none")));
+            }
+            for (i, person) in
+                hits.into_iter().filter(|p| !p.id.is_empty() && !o.reviewers.iter().any(|r| r.person.id == p.id)).take(6).enumerate()
+            {
+                let (must, may) = (person.clone(), person.clone());
+                found.push(
+                    col()
+                        .key(format!("reviewer-hit-{i}"))
+                        .w_full()
+                        .gap(space::SM)
+                        .px(space::LG)
+                        .py(space::MD)
+                        .child(
+                            row().w_full().gap(space::SM).items_center().child(avatar_at(s, k, &person.name, 22.0)).child(
+                                col()
+                                    .w(0.0)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(words(person.name.clone(), body_style(), t.ink).truncate())
+                                    .child(words(person.unique, body_style(), t.second).truncate()),
+                            ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(space::SM)
+                                .items_center()
+                                .flex_wrap()
+                                .child(quiet(k, "add-optional", "Add optional", "", move |s: &mut App, _| {
+                                    s.plan_reviewer(may.clone(), false)
+                                }))
+                                .child(quiet(k, "add-required", "Add required", "", move |s: &mut App, _| {
+                                    s.plan_reviewer(must.clone(), true)
+                                })),
                         ),
-                    )
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(space::SM)
-                            .items_center()
-                            .flex_wrap()
-                            .child(quiet(k, "add-optional", "Add optional", "", move |s, _| s.plan_reviewer(may.clone(), false)))
-                            .child(quiet(k, "add-required", "Add required", "", move |s, _| s.plan_reviewer(must.clone(), true))),
-                    ),
-            );
+                );
+            }
+            if !found.is_empty() {
+                body = body.child(card_rows(k, found));
+            }
         }
     }
-    out
+    section_card(k, "Reviewers", Some(o.reviewers.len()), "pr-reviewers", Vec::new(), body)
 }
 
 pub(crate) fn overview_missing(s: &App, k: &Kit) -> Option<El> {
@@ -226,9 +197,7 @@ pub fn overview(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(space::XL)
-        .child(rule(k))
         .child(text(s, k, o))
-        .child(rule(k))
         .child(items(s, k, o))
         .child(crate::pull_requests::pr_comments_view::comments(s, k, layer));
     let columns = row()

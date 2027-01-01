@@ -1,13 +1,15 @@
-use rune::{El, Tx, col, icon, row};
-use rune_kit::Kit;
+use rune::{El, col, icon, row};
+use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::write_edits::Finish;
 use xtstack_core::model::{CheckState, PrOverview, PrStatus};
+use xtstack_kit::base::Kit;
 
 use crate::app::App;
-use crate::widgets::buttons::quiet;
-use crate::widgets::controls::{Look, chip, dot, label, pill, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_long_style, body_medium_style, body_small_style, body_style, data_style, heading_style};
+use xtstack_kit::buttons::quiet;
+use xtstack_kit::buttons::quiet_danger;
+use xtstack_kit::controls::{Look, callout, chip, dot, label, pill, words};
+use xtstack_kit::theme::{Role, corner, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_small_style, body_style, data_style, heading_style};
 
 pub(crate) fn check_color(k: &Kit, state: CheckState) -> (rune::Color, rune::Color) {
     let t = tone(k.dark);
@@ -23,32 +25,13 @@ pub(crate) fn has_conflicts(o: &PrOverview) -> bool {
     if o.merge.is_empty() { o.pr.conflicts } else { o.merge == "conflicts" }
 }
 
-/// A quiet destructive action: sentence case, danger ink, no ring, with a soft danger tint on
-/// hover. Abandon stays a secondary action but is visibly different from neutral chrome.
-fn quiet_danger(k: &Kit, key: &'static str, name: &'static str, help: &'static str, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let t = tone(k.dark);
-    let action = row()
-        .key(key)
-        .min_w(28.0)
-        .h(28.0)
-        .px(space::XS)
-        .items_center()
-        .radius(2.0)
-        .hover_fill(t.danger.alpha(if k.dark { 0.08 } else { 0.06 }))
-        .role("button")
-        .label(name.to_owned())
-        .focusable(true)
-        .on_press(act)
-        .child(words(name.to_owned(), body_medium_style(), t.danger));
-    if help.is_empty() { action } else { action.help(help) }
-}
-
 /// The explicit Auto-complete row. It always states On/Off/Not available — the old state line
 /// only drew a chip when auto-complete was on, so its absence was indistinguishable from "off".
 /// The button is a real Turn on / Turn off control: Turn on opens the merge-options dialog and
 /// then the write preview; Turn off opens the cancel preview. Completed and abandoned pull
 /// requests say why the control is unavailable, and draft pull requests say to publish first.
 fn auto_line(s: &App, k: &Kit, o: &PrOverview, blockers: usize, falling: bool) -> El {
+    let service = Provider::of(&o.pr.org).name();
     let t = tone(k.dark);
     let active = o.status == PrStatus::Active;
     let on = active && !o.pr.draft && o.auto_complete.is_some();
@@ -65,13 +48,13 @@ fn auto_line(s: &App, k: &Kit, o: &PrOverview, blockers: usize, falling: bool) -
         .px(space::MD)
         .gap(space::XS)
         .items_center()
-        .radius(2.0)
+        .radius(corner::CHIP)
         .fill(if on { t.active.alpha(if k.dark { 0.12 } else { 0.09 }) } else { t.ink.alpha(if k.dark { 0.05 } else { 0.04 }) })
         .border(1.0, if on { t.active.alpha(0.42) } else { t.hairline });
     let chip = if on {
         chip.child(dot(t.active))
     } else if active {
-        chip.child(row().size(6.0, 6.0).radius(3.0).border(1.0, t.third))
+        chip.child(row().size(6.0, 6.0).radius(corner::PILL).border(1.0, t.third))
     } else {
         chip.child(row().w(6.0).h(1.5).fill(t.third))
     };
@@ -86,11 +69,11 @@ fn auto_line(s: &App, k: &Kit, o: &PrOverview, blockers: usize, falling: bool) -
             } else if blockers > 0 {
                 format!("Set by {by}. {blockers} required {} still pending.", if blockers == 1 { "check is" } else { "checks are" })
             } else {
-                format!("Set by {by}. Azure DevOps completes it when its policies pass.")
+                format!("Set by {by}. {service} completes it when its policies pass.")
             }
         }
         PrStatus::Active if o.pr.draft => "Publish this draft before setting auto-complete.".to_owned(),
-        PrStatus::Active => "Off. Turn it on to let Azure DevOps complete this pull request when its policies pass.".to_owned(),
+        PrStatus::Active => format!("Off. Turn it on to let {service} complete this pull request when its policies pass."),
     };
     if active && !s.can_write() {
         help.push_str(" This window cannot write.");
@@ -165,13 +148,14 @@ pub(crate) fn state_line(s: &App, k: &Kit, o: &PrOverview) -> El {
     if s.can_write() {
         match o.status {
             PrStatus::Active => {
-                out = out.child(quiet(k, "pr-draft", if o.pr.draft { "Publish" } else { "Mark as draft" }, "", |s, _| s.plan_draft()));
+                out = out
+                    .child(quiet(k, "pr-draft", if o.pr.draft { "Publish" } else { "Mark as draft" }, "", |s: &mut App, _| s.plan_draft()));
                 out = out.child(quiet_danger(
                     k,
                     "pr-abandon",
                     "Abandon",
                     "Abandon this pull request. It can be reactivated while it stays open here.",
-                    |s, _| s.plan_finish(Finish::Abandon),
+                    |s: &mut App, _| s.plan_finish(Finish::Abandon),
                 ));
                 if !o.pr.draft {
                     let ready = blockers == 0 && !falling;
@@ -215,6 +199,7 @@ const CONFLICT_FILES_SHOWN: usize = 5;
 
 pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
     let t = tone(k.dark);
+    let service = Provider::of(&o.pr.org).name();
     let total = o.conflicts.total.max(o.conflicts.files.len() as u32);
     let heading = match total {
         0 => "Merge conflicts".to_owned(),
@@ -222,30 +207,23 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
         n => format!("{n} files conflict with {}", o.pr.target_branch),
     };
     let heading_help = heading.clone();
-    let mut panel = col()
+    let mut panel = callout(k, Role::Red)
         .key("pr-conflict-panel")
-        .w_full()
         .gap(space::MD)
-        .px(space::LG)
-        .py(space::DENSE)
-        .fill(t.panel)
-        // A flat Night Band field with the blocker's 2px error rule; no tinted, rounded box.
-        // The hairline rows below carry the bottom edge, so the alarm colour only marks the rule.
-        .border_sides([0.0, 0.0, 0.0, 2.0], t.danger)
         .child(
             row()
                 .w_full()
                 .gap(space::MD)
                 .items_center()
-                .child(icon(&crate::widgets::icons::WARNING, 15.0).color(t.danger))
+                .child(icon(&xtstack_kit::icons::WARNING, 15.0).color(t.danger))
                 .child(words(heading, heading_style(), t.danger).key("pr-conflict-heading").w(0.0).grow(1.0).min_w(0.0).wrap_anywhere().help(heading_help)),
         )
         .child(words("This pull request cannot merge until the conflicts are resolved.", body_style(), t.ink).key("pr-conflict-summary").wrap())
         .child(
             words(
                 format!(
-                    "Resolve the conflicts on {} against {}, commit the resolution and push the branch. Azure DevOps checks the merge again automatically.",
-                    o.pr.source_branch, o.pr.target_branch
+                    "Resolve the conflicts on {} against {}, commit the resolution and push the branch. {} checks the merge again automatically.",
+                    o.pr.source_branch, o.pr.target_branch, service
                 ),
                 body_style(),
                 t.second,
@@ -277,13 +255,13 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
     };
     let mut actions = row().w_full().gap(space::MD).items_center().child(row().grow(1.0));
     if let Some((label, open_all)) = toggle {
-        actions = actions.child(quiet(k, "pr-conflicts-toggle", &label, "", move |s, _| s.pulls.conflicts_open = open_all));
+        actions = actions.child(quiet(k, "pr-conflicts-toggle", &label, "", move |s: &mut App, _| s.pulls.conflicts_open = open_all));
     }
     let url = o.url.clone();
     actions = actions.child(quiet(
         k,
         "pr-conflicts-open",
-        "Open in Azure DevOps",
+        &format!("Open in {service}"),
         "Resolve the merge conflicts on the source branch, then push it",
         move |s, tx| crate::widgets::browse::browse(s, tx, &url),
     ));
@@ -311,7 +289,7 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
         panel = panel.child(
             words(
                 format!(
-                    "Only the first {} of {total} conflicting files could be read. Open the pull request in Azure DevOps for the rest.",
+                    "Only the first {} of {total} conflicting files could be read. Open the pull request in {service} for the rest.",
                     files.len()
                 ),
                 body_small_style(),

@@ -1,6 +1,6 @@
 # Third-party software
 
-Fonts: Host Grotesk, Martian Mono and Saira; Inter, JetBrains Mono and IBM Plex Sans/Mono, SIL Open Font License 1.1 (see the OFL files in `assets/fonts/`).
+Fonts: Inter, JetBrains Mono and IBM Plex Sans/Mono, SIL Open Font License 1.1 (see the OFL files in `assets/fonts/`).
 
 Icons: Carbon Icons 11.94.0 (https://github.com/carbon-design-system/carbon), Apache License 2.0, Copyright IBM Corp. (see LICENSE-carbon.txt).
 

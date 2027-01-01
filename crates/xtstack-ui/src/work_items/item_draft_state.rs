@@ -6,7 +6,7 @@ use xtstack_core::dates::{Day, typed};
 use xtstack_core::html::to_text;
 use xtstack_core::model::{Hours, ItemForm, Person, WorkItem};
 
-use crate::widgets::rich_text::Rich;
+use xtstack_kit::rich_text::Rich;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {
@@ -439,7 +439,7 @@ impl Draft {
             .find_map(|f| self.problem_in(f, today));
         let lossy = || {
             BODIES.into_iter().filter_map(|b| self.body(b)).any(Rich::loses).then_some(
-                "This text has formatting that the app cannot send without a loss. Undo the last change, or edit it in Azure DevOps.",
+                "This text has formatting that the app cannot send without a loss. Undo the last change, or edit it in the browser.",
             )
         };
         let number = || {

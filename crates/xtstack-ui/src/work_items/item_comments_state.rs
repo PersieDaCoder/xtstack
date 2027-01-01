@@ -7,8 +7,9 @@ use xtstack_core::model::{ItemComment, Project};
 use crate::app::App;
 use crate::data::write_queue_state::{Plan, Then};
 use crate::demo::demo_reads;
-use crate::widgets::rich_text::{can_edit, export, read};
+use crate::shell::urls::item_tag;
 use crate::work_items::item_open_state::Pad;
+use xtstack_kit::rich_text::{can_edit, export, read};
 
 #[derive(Default)]
 pub struct Talk {
@@ -44,7 +45,7 @@ impl App {
 
     fn item_line(&self) -> String {
         self.selected_index()
-            .map(|i| format!("{} {} \u{00B7} {}", self.items[i].org, self.items[i].id, self.items[i].title))
+            .map(|i| format!("{} \u{00B7} {}", item_tag(&self.items[i].org, self.items[i].id), self.items[i].title))
             .unwrap_or_default()
     }
 
@@ -55,7 +56,7 @@ impl App {
     pub fn plan_comment(&mut self) {
         let (Some(spot), Some(key), true) = (self.spot(), self.selected.clone(), self.may_comment()) else { return };
         let Some(text) = self.talk().map(|t| t.text.clone()) else { return };
-        let plan = Plan::new("ADD COMMENT", self.item_line(), "Add comment".into(), Write::Comment { spot, html: export(&text) })
+        let plan = Plan::new("Add comment", self.item_line(), "Add comment".into(), Write::Comment { spot, html: export(&text) })
             .text("Comment", &text.text)
             .then(Then::Item(key));
         self.open_plan(plan);
@@ -63,7 +64,7 @@ impl App {
 
     pub fn edit_comment(&mut self, comment: &ItemComment, tx: &mut Tx) {
         let Some(html) = comment.source.clone().filter(|h| can_edit(h)) else {
-            self.notice = Some("This comment has formatting that the app cannot keep. Edit it in Azure DevOps.".into());
+            self.notice = Some("This comment has formatting that the app cannot keep. Edit it in the browser.".into());
             return;
         };
         let (id, version) = (comment.id, comment.version);
@@ -83,7 +84,7 @@ impl App {
         }
         let old = self.comment(comment).map(|c| xtstack_core::html::to_text(&c.html)).unwrap_or_default();
         let plan =
-            Plan::new("CHANGE COMMENT", self.item_line(), "Save comment".into(), Write::EditComment { spot, comment, version, html })
+            Plan::new("Change comment", self.item_line(), "Save comment".into(), Write::EditComment { spot, comment, version, html })
                 .text("Before", &old)
                 .text("After", &text.text)
                 .then(Then::Item(key));
@@ -93,7 +94,7 @@ impl App {
     pub fn plan_delete_comment(&mut self, comment: u32) {
         let (Some(spot), Some(key)) = (self.spot(), self.selected.clone()) else { return };
         let old = self.comment(comment).map(|c| xtstack_core::html::to_text(&c.html)).unwrap_or_default();
-        let plan = Plan::new("DELETE COMMENT", self.item_line(), "Delete comment".into(), Write::DeleteComment { spot, comment })
+        let plan = Plan::new("Delete comment", self.item_line(), "Delete comment".into(), Write::DeleteComment { spot, comment })
             .text("Comment", &old)
             .warn("A deleted comment does not come back.")
             .danger()

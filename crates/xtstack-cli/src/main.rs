@@ -65,14 +65,14 @@ use crate::work_items::cmd_items;
 #[command(
     name = "xtstack",
     version,
-    about = "Azure DevOps command line client",
-    long_about = "XTStack CLI: work items, pull requests, sprints, queries, admin and any Azure DevOps REST endpoint."
+    about = "Command line client for Azure DevOps, GitHub, GitLab and Jira",
+    long_about = "XTStack CLI: work items, pull requests and sprints of Azure DevOps, GitHub, GitLab and Jira. Queries, admin commands and `api` work with Azure DevOps only."
 )]
 pub struct Cli {
-    /// Azure DevOps organization name or URL
+    /// Azure DevOps organization, github:owner/repo, gitlab:host/group/repo, jira:host/KEY, or a web address
     #[arg(long, global = true, env = "XTSTACK_ORG")]
     pub org: Option<String>,
-    /// Project name (defaults when only one is configured)
+    /// Azure DevOps project name (defaults when only one is configured)
     #[arg(long, global = true, env = "XTSTACK_PROJECT")]
     pub project: Option<String>,
     /// Account sign-in name (defaults to the configured route)
@@ -122,7 +122,7 @@ impl Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Manage accounts and PATs
+    /// Manage accounts and tokens
     Auth {
         #[command(subcommand)]
         command: cmd_auth::AuthCmd,
@@ -132,7 +132,7 @@ pub enum Command {
         #[command(subcommand)]
         command: cmd_items::ItemCmd,
     },
-    /// Saved and ad hoc queries
+    /// Saved and ad hoc queries (Azure DevOps)
     Query {
         #[command(subcommand)]
         command: cmd_queries::QueryCmd,
@@ -147,7 +147,7 @@ pub enum Command {
         #[command(subcommand)]
         command: cmd_sprint::BoardCmd,
     },
-    /// Backlogs
+    /// Backlogs (Azure DevOps)
     Backlog {
         #[command(subcommand)]
         command: cmd_sprint::BacklogCmd,

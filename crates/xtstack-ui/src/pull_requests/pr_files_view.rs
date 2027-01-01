@@ -1,16 +1,17 @@
-use rune::{El, Tx, col, el, row};
-use rune_kit::diff::DiffView;
-use rune_kit::syntax::{Syntax, SyntaxTheme};
-use rune_kit::{FileNode, Kit, Tree, TreeItem, TreeStyle};
+use rune::{El, Tx, col, row};
+use xtstack_kit::base::diff::DiffView;
+use xtstack_kit::base::{FileNode, Kit, Tree, TreeItem};
 
 use crate::app::{App, short_time};
 use crate::pull_requests::pr_review_state::{FileMark, Target};
 use crate::shell::split_panes_state::Pane;
-use crate::widgets::buttons::quiet;
-use crate::widgets::controls::{Look, Picker, label, picker, pill, section_title, words};
-use crate::widgets::theme::{diff_look, space, tone};
-use crate::widgets::type_styles::{body_small_style, body_style, code_style, data_style};
-use crate::widgets::{split_panes, theme, type_styles};
+use crate::widgets::split_panes;
+use xtstack_kit::base::tree_style;
+use xtstack_kit::buttons::quiet;
+use xtstack_kit::controls::{Look, Picker, check_box, label, picker, pill, section_title, words};
+use xtstack_kit::theme::{corner, diff_look, space, syntax_theme, tone};
+use xtstack_kit::type_styles;
+use xtstack_kit::type_styles::{body_small_style, body_style, code_style, data_style};
 
 pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -20,10 +21,7 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
     let t = tone(k.dark);
     let read = s.reviewed.clone();
     let new = s.since.clone();
-    let mut style = TreeStyle::from_kit(k);
-    style.selected = t.chosen;
-    style.row_height = theme::ROW_H;
-    style = style.hover(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }));
+    let style = tree_style(k).hover(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }));
     let tree = Tree::new(|s: &App| &s.tree, |s: &mut App| &mut s.tree, |n: &FileNode<FileMark>| n.name.as_str())
         .name("Changed files")
         .row(move |n, r| {
@@ -32,7 +30,7 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
                 Some(mark) if read.contains(&mark.index) => {
                     item.label_color(t.second).trailing(words("Read", data_style(), t.second).key("read"))
                 }
-                Some(mark) if new.contains(&mark.index) => item.trailing(words("NEW", data_style(), t.marker).key("new")),
+                Some(mark) if new.contains(&mark.index) => item.trailing(words("New", data_style(), t.marker).key("new")),
                 Some(mark) => item.changes(mark.added as u32, mark.removed as u32),
                 None => item,
             }
@@ -45,14 +43,9 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
             s.diff.scroll_to_file(index, tx);
         })
         .style(style)
-        .row_el(move |s: &App, n, r, el| {
+        .row_el(move |s: &App, n, _, el| {
             let new = n.data.is_some_and(|mark| s.since.contains(&mark.index) && !s.reviewed.contains(&mark.index));
-            let mut el = if new { el.label(format!("{} NEW", n.name)) } else { el };
-            if r.selected {
-                // The selected file carries the same 2px marker rule as the active tab and row.
-                el = el.border_sides([0.0, 0.0, 0.0, 2.0], t.marker);
-            }
-            el
+            if new { el.label(format!("{} NEW", n.name)) } else { el }
         })
         .scroll_bar(true)
         .build(s, k)
@@ -73,7 +66,7 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
     let read_full_w = measure(&read_full, data_style());
     let read_compact_w = measure(&read_compact, data_style());
     let title_w = measure("Files", type_styles::section_title_style());
-    let unread_w = |name: &str| 12.0 + 5.0 + measure(name, body_small_style()) + 4.0;
+    let unread_w = |name: &str| 16.0 + 5.0 + measure(name, body_small_style()) + 4.0;
     let fits = |read_w: f32, unread: f32| title_w + read_w + unread + hide_w + gap * 4.0 + 1.5 <= inner;
     let (read_text, unread_label, unread_icon_only) = if fits(read_full_w, unread_w("Unread only")) {
         (read_full, "Unread only", false)
@@ -84,13 +77,6 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
     } else {
         (read_compact, "Unread", true)
     };
-    let unread_mark = row()
-        .size(12.0, 12.0)
-        .items_center()
-        .justify_center()
-        .radius(2.0)
-        .border(1.0, if s.unread_only { t.marker } else { t.outline })
-        .children(s.unread_only.then(|| el().size(6.0, 6.0).fill(t.marker)));
     col()
         .key("tree-pane")
         .h_full()
@@ -115,7 +101,7 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
                         .px(space::XS)
                         .gap(space::SM)
                         .items_center()
-                        .radius(2.0)
+                        .radius(corner::ROW)
                         .hover_fill(t.ink.alpha(0.05))
                         .role("checkbox")
                         .checked(s.unread_only)
@@ -123,7 +109,7 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
                         .help("Show unread files only")
                         .focusable(true)
                         .on_press(|s: &mut App| s.set_unread_only(!s.unread_only))
-                        .child(unread_mark)
+                        .child(check_box(k, s.unread_only, true))
                         .children(
                             (!unread_icon_only)
                                 .then(|| words(unread_label.to_owned(), body_small_style(), if s.unread_only { t.ink } else { t.second })),
@@ -132,28 +118,6 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
                 .child(split_panes::hide(k, Pane::Files)),
         )
         .child(tree)
-}
-
-pub fn syntax(dark: bool) -> SyntaxTheme {
-    let t = tone(dark);
-    let quiet = t.second;
-    SyntaxTheme::neutral(dark)
-        .with(Syntax::Keyword, t.code)
-        .with(Syntax::Function, t.ink)
-        .with(Syntax::Type, t.ink)
-        .with(Syntax::Property, t.ink)
-        .with(Syntax::Variable, t.ink)
-        .with(Syntax::String, quiet)
-        .with(Syntax::Number, t.code)
-        .with(Syntax::Comment, quiet)
-        .with(Syntax::Punctuation, quiet)
-        .with(Syntax::Operator, quiet)
-        .with(Syntax::Attribute, quiet)
-        .with(Syntax::Heading, t.ink)
-        .with(Syntax::Link, t.code)
-        .with(Syntax::Regex, quiet)
-        .with(Syntax::Inserted, t.code)
-        .with(Syntax::Deleted, t.ink)
 }
 
 pub(crate) fn diff(s: &App, k: &Kit) -> El {
@@ -177,7 +141,7 @@ pub(crate) fn diff(s: &App, k: &Kit) -> El {
         .header_height(36.0)
         .focusable(true)
         .look(diff_look(k))
-        .syntax_theme(syntax(k.dark))
+        .syntax_theme(syntax_theme(k.dark))
         .code_font(code_style())
         .scroll_bar(true)
         .build(s, k);
@@ -204,14 +168,14 @@ pub(crate) fn compare_bar(s: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         .iter()
         .map(|&id| (if id == 0 { "All changes".to_owned() } else { format!("Since {}", name(id).to_lowercase()) }, id == detail.from))
         .collect();
-    let choice = Picker { key: "compare", name: "Compare", caption, options, choose: |s, i| s.compare_since(i) };
+    let choice = Picker { key: "compare", name: "Compare", caption, options, choose: |s: &mut App, i| s.compare_since(i) };
     let news: Vec<u32> = iterations.iter().map(|i| i.id).filter(|id| *id > detail.from).collect();
     let until = Picker {
         key: "compare-to",
         name: "Compare to",
         caption: format!("Push {} of {latest}", detail.seen),
         options: news.iter().map(|&id| (name(id), id == detail.seen)).collect(),
-        choose: |s, i| s.compare_until(i),
+        choose: |s: &mut App, i| s.compare_until(i),
     };
     let mut bar = row()
         .key("compare-bar")
@@ -237,9 +201,9 @@ pub(crate) fn compare_bar(s: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 )
                 .key("behind"),
             )
-            .child(quiet(k, "show-new", "Show the new changes", "", move |s, _| s.compare(seen, latest)));
+            .child(quiet(k, "show-new", "Show the new changes", "", move |s: &mut App, _| s.compare(seen, latest)));
     } else if let Some(reviewed) = s.pulls.overview.as_ref().and_then(|o| o.reviewed).filter(|r| *r < latest && *r != detail.from) {
-        bar = bar.child(quiet(k, "since-mine", "Changes since my last comment", "", move |s, _| s.compare(reviewed, latest)));
+        bar = bar.child(quiet(k, "since-mine", "Changes since my last comment", "", move |s: &mut App, _| s.compare(reviewed, latest)));
     }
     Some(bar)
 }

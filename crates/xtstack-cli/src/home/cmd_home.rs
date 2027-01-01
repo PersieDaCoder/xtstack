@@ -1,9 +1,10 @@
 use clap::Subcommand;
 use serde_json::json;
+use xtstack_core::connectors::dispatch;
 use xtstack_core::dates::{day_at, day_start as local_day_start, iso, local_iso, now as now_millis};
 use xtstack_core::home::home_events::look;
 use xtstack_core::home::home_view_model::Lens;
-use xtstack_core::home::read_home::{HomeAsk, load_home_with};
+use xtstack_core::home::read_home::HomeAsk;
 use xtstack_core::storage::store::Shelf;
 use xtstack_core::storage::write_log::last_writes;
 
@@ -88,7 +89,7 @@ pub fn run_home(deep: bool, ctx: &Context) -> Result<(), String> {
     let today = day_at(now);
     let day_start = local_day_start(now);
     let ask = HomeAsk { emails: settings.emails.clone(), since: iso(day_start), deep, ..HomeAsk::default() };
-    let load = load_home_with(ctx.transport(), found, &ask);
+    let load = dispatch::home(ctx.transport(), found, &ask);
     let data = load.data;
     let lens = Lens { now, day_start, today, project: None, focus: None, switches: settings.switches };
     let marks = shelf.marks().unwrap_or_default();

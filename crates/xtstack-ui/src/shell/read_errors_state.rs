@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rune::Tx;
 use xtstack_core::accounts::account_book::token_page;
+use xtstack_core::connectors::provider::org_name;
 use xtstack_core::model::{Area, Fault, Snapshot};
 
 use crate::app::{App, Mode, Screen};
@@ -49,18 +50,19 @@ impl App {
     }
 
     pub fn loaded_line(&self, org: &str) -> String {
+        let name = org_name(org);
         match self.last_read(org) {
-            Some(at) if self.synced.as_deref() != Some(at) => format!("{org} loaded {at}"),
-            _ => format!("{org} loaded"),
+            Some(at) if self.synced.as_deref() != Some(at) => format!("{name} loaded {at}"),
+            _ => format!("{name} loaded"),
         }
     }
 
     fn needed_here(&self, area: Area) -> bool {
         match self.screen {
-            Screen::Home => true,
+            Screen::Home | Screen::Board => true,
             Screen::Work | Screen::Item | Screen::Sprint | Screen::Query => area != Area::Code,
-            Screen::PrList | Screen::PrReview => area != Area::Items,
-            Screen::Accounts => false,
+            Screen::PrList | Screen::PrReview | Screen::Repos => area != Area::Items,
+            Screen::Accounts | Screen::Runs | Screen::Components => false,
         }
     }
 
@@ -96,7 +98,7 @@ impl App {
             let faults: Vec<&Fault> = self.faults.iter().filter(|f| f.org.eq_ignore_ascii_case(&org)).collect();
             let mut line = format!(
                 "{}: items {}, code {}",
-                faults[0].org,
+                org_name(&faults[0].org),
                 self.state_word(&org, Area::Items, &faults),
                 self.state_word(&org, Area::Code, &faults)
             );

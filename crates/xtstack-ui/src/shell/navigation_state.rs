@@ -1,11 +1,18 @@
 use rune::Tx;
 
-use crate::app::{App, Screen};
+use crate::app::{App, Mode, Screen};
+use crate::board::board_canvas::CANVAS_KEY;
 use crate::pull_requests::pr_page_state::PrPage;
-use crate::shell::project_scope_state::{ALL_PROJECTS, PROJECT_KEY, ProjectChoice};
+use crate::shell::project_scope_state::PROJECT_KEY;
 
 impl App {
     pub fn go(&mut self, screen: Screen) {
+        if screen == Screen::Components && self.mode != Mode::Demo {
+            return;
+        }
+        if screen == Screen::Components {
+            self.showcase.load_picture();
+        }
         self.open_menu = None;
         self.switcher.close();
         self.notice = None;
@@ -17,7 +24,8 @@ impl App {
             self.item_open = false;
             self.trail.clear();
         }
-        if screen == Screen::Home {
+        if matches!(screen, Screen::Home | Screen::Board | Screen::Repos) {
+            self.base = if screen == Screen::Board { Screen::Board } else { Screen::Home };
             self.visit_home();
         }
         let screen = if screen == Screen::PrReview && self.open_pr.is_none() { Screen::PrList } else { screen };
@@ -74,12 +82,21 @@ impl App {
         // Opening a screen moves keyboard focus there so arrows and Enter work at once. In
         // handlers reachable from both pointer and keyboard, `tx.by_keys()` keeps a pointer
         // click on the rail, a row, a Home chip or a choice from painting Rune's focus ring
-        // around the whole table, list or first row, while keyboard opens (Cmd+1..6, Enter,
+        // around the whole table, list or first row, while keyboard opens (Cmd+1..7, Enter,
         // `/`, Esc) still show it. Programmatic and background opens pass `false` and stay
         // ringless.
         let ring = tx.by_keys();
+        if !matches!(self.screen, Screen::Accounts | Screen::Runs | Screen::Components) {
+            // A page that explains takes the place of the screen.
+            if self.waits_for_project() {
+                return tx.focus(if self.loading || self.refreshing { PROJECT_KEY } else { "tab-accounts" }, ring);
+            }
+            if self.gap_on(self.screen).is_some() {
+                return tx.focus("tab-gap-work", ring);
+            }
+        }
         if matches!(self.screen, Screen::Sprint | Screen::Query) && self.project.is_none() {
-            if self.projects.is_empty() {
+            if self.projects_for(self.screen).is_empty() {
                 tx.focus(PROJECT_KEY, ring);
             } else {
                 tx.focus("choose-project-0", ring);
@@ -126,6 +143,8 @@ impl App {
                 }
             }
             Screen::Home => self.focus_home(tx),
+            Screen::Board => tx.focus(CANVAS_KEY, ring),
+            Screen::Repos => tx.focus("repo-0", ring),
             // The review targets are scrollable documents (`pr-overview`, `diff`, `pr-activity`):
             // a ring around one would frame the whole pane, so focus never shows one there.
             Screen::PrReview => tx.focus(
@@ -136,6 +155,8 @@ impl App {
                 },
                 false,
             ),
+            Screen::Runs => tx.focus(if self.runs.list.is_empty() { "rail-runs" } else { "run-show-0" }, ring),
+            Screen::Components => tx.focus(self.showcase.group.key(), ring),
             Screen::Accounts => self.focus_accounts(tx),
             // Without this, the focus goes to the last control of the top row, and Enter presses it.
             Screen::Item => tx.blur(),
@@ -144,7 +165,7 @@ impl App {
 
     pub fn go_back(&mut self, tx: &mut Tx) {
         let back = match self.screen {
-            _ if self.from_home => Screen::Home,
+            _ if self.from_home => self.base,
             Screen::PrReview => Screen::PrList,
             _ => self.home,
         };
@@ -153,8 +174,8 @@ impl App {
 
     pub fn open_switcher(&mut self, tx: &mut Tx) {
         self.open_menu = None;
-        let current = self.current_project().map_or(ALL_PROJECTS.to_owned(), ProjectChoice::id);
-        rune_kit::headless::toggle_combobox(&mut self.switcher, Some(&current), PROJECT_KEY, tx);
+        let current = self.tabs.active().to_owned();
+        xtstack_kit::base::toggle_combobox(&mut self.switcher, Some(&current), PROJECT_KEY, tx);
     }
 
     pub fn has_dialog(&self) -> bool {
@@ -163,6 +184,7 @@ impl App {
             || self.split.is_some()
             || self.palette.is_some()
             || self.settings.is_some()
+            || self.runs.start.is_some()
             || self.plan.is_some()
             || self.has_pull_dialog()
             || self.delete.is_some()
@@ -170,6 +192,7 @@ impl App {
             || self.create.is_some()
             || self.show_errors
             || self.show_keys
+            || self.showcase.dialog
             || self.leaving
             || self.keyring.removing.is_some()
     }

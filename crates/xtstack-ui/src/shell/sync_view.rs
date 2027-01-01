@@ -1,29 +1,18 @@
 use rune::{Color, El, Tx, col, row};
-use rune_kit::{Dialog, Kit};
+use xtstack_kit::base::Kit;
+use xtstack_kit::surfaces::dialog;
 
 use crate::app::App;
-use crate::widgets::controls::{Look, dot, note, pill, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_style, data_style, item_title_style};
-use crate::work_items::work_filter_view::quiet_action;
 use crate::work_items::work_list_state::Facet;
+use xtstack_kit::buttons::quiet_action;
+use xtstack_kit::controls::{Look, check_box, dot, pill, words};
+use xtstack_kit::surfaces::empty;
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_style, data_style};
 
 pub fn no_account(k: &Kit) -> El {
-    empty(k, "No account is on", "Add an Azure DevOps account, or enable a saved one.")
+    empty(k, "No account is on", "Add an account, or enable a saved one.")
         .child(pill(k, "Open accounts", Look::Quiet).on_press(|s: &mut App, tx: &mut Tx| s.open_accounts(tx)).build(k).key("open-accounts"))
-}
-
-pub fn empty(k: &Kit, title: &'static str, hint: &'static str) -> El {
-    let t = tone(k.dark);
-    col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .items_center()
-        .justify_center()
-        .gap(space::MD)
-        .child(words(title, item_title_style(), t.ink))
-        .child(note(k, hint))
 }
 
 pub fn trouble_line(s: &App, k: &Kit) -> Option<El> {
@@ -101,8 +90,8 @@ pub(crate) fn sync(s: &App, k: &Kit, width: f32) -> El {
                 .px(space::SM)
                 .gap(space::SM)
                 .items_center()
-                .radius(2.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], if s.only_edited { t.marker } else { Color::TRANSPARENT })
+                .radius(corner::ROW)
+                .fill(if s.only_edited { t.chosen } else { Color::TRANSPARENT })
                 .hover_fill(t.ink.alpha(0.06))
                 .role("checkbox")
                 .checked(s.only_edited)
@@ -110,7 +99,7 @@ pub(crate) fn sync(s: &App, k: &Kit, width: f32) -> El {
                 .help("Show only the items with unsent changes")
                 .focusable(true)
                 .on_press(|s: &mut App| s.show_edited())
-                .child(dot(t.marker))
+                .child(check_box(k, s.only_edited, true))
                 .child(words(caption, body_style(), t.ink)),
         );
     }
@@ -178,13 +167,5 @@ pub fn errors_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         .w_full()
         .child(row().grow(1.0))
         .child(pill(k, "Close", Look::Outline).on_press(|s: &mut App| s.show_errors = false).build(k).key("errors-close"));
-    Dialog::new("errors", "CONNECTION ERRORS")
-        .open(true)
-        .width(640.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.show_errors = false)
-        .build(k, layer);
+    dialog("errors", "Connection errors", 640.0).child(body).footer(foot).on_close(|s: &mut App| s.show_errors = false).build(k, layer);
 }

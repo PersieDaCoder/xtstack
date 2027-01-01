@@ -14,13 +14,23 @@ fn text_at(page: &Page, wanted: &str, x_min: f32) -> [f32; 4] {
         .rect
 }
 
+/// The first drawn box above `path` that has the row radius: the box of a field.
+fn box_around(page: &Page, path: &str) -> [f32; 4] {
+    page.all()
+        .into_iter()
+        .filter(|e| path.starts_with(&format!("{}/", e.path)) && e.radius == 8.0 && e.border_color.is_some())
+        .max_by_key(|e| e.path.len())
+        .unwrap_or_else(|| panic!("no field box around {path}"))
+        .rect
+}
+
 #[test]
 fn every_rendered_text_uses_a_named_type_role() {
     // Every size / weight / line height / tracking tuple that the design tokens can produce.
     // A stray inline size, an unthemed kit default or a fractional avatar size fails here.
     let allowed = [
-        // Host Grotesk: standard copy, medium/strong emphasis, reading prose, compact meta,
-        // single-line fields, record titles, the callout heading and the command-palette query.
+        // System sans: standard copy, medium/strong emphasis, reading prose, compact meta,
+        // single-line fields, the callout heading and the command-palette query.
         (1300, 40000, 2000, 0),
         (1300, 50000, 2000, 0),
         (1300, 60000, 2000, 0),
@@ -31,33 +41,32 @@ fn every_rendered_text_uses_a_named_type_role() {
         (1500, 50000, 2200, 0),
         (1300, 40000, 1800, 0),
         (1600, 40000, 2400, 0),
-        // Martian Mono: labels, buttons, machine data, code, and the diff's small labels.
-        (1100, 40000, 1600, 0),
-        (1100, 50000, 1600, 44),
-        (1200, 50000, 1600, 36),
-        (1100, 40000, 2000, 0),
+        // Labels and buttons.
+        (1200, 50000, 1600, 0),
+        (1300, 50000, 1600, 0),
+        // JetBrains Mono: machine data, repository paths, slash commands and code.
         (1200, 40000, 1600, 0),
-        // Saira display: screens, routes, PR titles, item titles, panel/section titles, figures.
-        (3000, 78000, 3600, -30),
-        (2400, 78000, 3000, -20),
-        (3000, 80000, 3600, -35),
-        (2400, 80000, 3000, -25),
-        (2400, 76000, 3000, -20),
-        (2000, 76000, 2600, -15),
-        (2200, 76000, 2800, -15),
-        (1400, 76000, 2000, 32),
-        (1300, 70000, 1800, 45),
-        (2800, 76000, 3200, -40),
-        (8800, 76000, 9200, -260),
-        (6000, 76000, 6400, -160),
-        // Avatar initials: one fixed step per canonical square size (18/20, 22/24, 28, 36).
-        (800, 76000, 1000, 0),
-        (900, 76000, 1100, 0),
-        (1000, 76000, 1200, 0),
-        (1300, 76000, 1500, 0),
+        (1200, 40000, 2000, 0),
+        // Titles: screens, routes, pull requests, items, panels, sections; then the figures.
+        (2600, 70000, 3600, -40),
+        (2200, 70000, 3000, -30),
+        (1900, 70000, 2600, -20),
+        (2000, 70000, 2800, -30),
+        (1500, 60000, 2000, -10),
+        (1400, 60000, 1800, -10),
+        (2600, 70000, 3200, -50),
+        (7200, 70000, 9200, -240),
+        (5200, 70000, 6400, -160),
+        // Avatar initials: one fixed step for each size of the avatar.
+        (800, 60000, 1000, 0),
+        (900, 60000, 1100, 0),
+        (1000, 60000, 1200, 0),
+        (1300, 60000, 1500, 0),
     ];
     let scenes = [
         "home",
+        "board",
+        "repos",
         "work",
         "work-selected",
         "work-missing",
@@ -129,11 +138,13 @@ fn prose_editors_share_the_reading_rhythm_and_left_edge() {
             "{scene}: an editor should use BODY_LONG 14/22 regular"
         );
         let heading = text_at(&page, heading, 150.0);
+        let shell = box_around(&page, &input.path);
+        assert!((shell[0] - heading[0]).abs() < 0.6, "{scene}: the box starts at {}, heading at {}", shell[0], heading[0]);
         assert!(
-            (input.rect[0] - heading[0]).abs() < 0.6,
-            "{scene}: body starts at {}, heading at {} — the editor is inset",
+            (input.rect[0] - shell[0] - 10.0).abs() < 0.6,
+            "{scene}: text starts at {}, its box at {} — every editor has the same inset",
             input.rect[0],
-            heading[0]
+            shell[0]
         );
     }
 }
@@ -144,12 +155,12 @@ fn screen_headers_share_one_baseline() {
         let page = Page::scene(scene, true);
         let title = page.get("screen-title").unwrap_or_else(|| panic!("{scene}: missing screen title"));
         assert!((title.rect[1] - 59.0).abs() < 0.6, "{scene}: title starts at y={}", title.rect[1]);
-        assert!((title.rect[0] - 160.0).abs() < 0.6, "{scene}: title starts at x={}", title.rect[0]);
+        assert!((title.rect[0] - 256.0).abs() < 0.6, "{scene}: title starts at x={}", title.rect[0]);
     }
     let query = Page::scene("query-results", true);
     let title = query.get("screen-title").unwrap();
     assert!((title.rect[1] - 59.0).abs() < 0.6, "Query: title starts at y={}", title.rect[1]);
-    assert_eq!(title.rect[0], 401.0, "Query sits after its saved-query pane");
+    assert_eq!(title.rect[0], 477.0, "Query sits after its saved-query pane");
 
     for scene in ["review", "pr-overview"] {
         let page = Page::scene(scene, true);
@@ -160,13 +171,14 @@ fn screen_headers_share_one_baseline() {
 
 #[test]
 fn table_cells_sit_on_the_screen_gutter() {
-    for (scene, header) in [("work", "ORG"), ("sprint", "ID"), ("query-results", "ID")] {
+    for scene in ["work", "sprint", "query-results", "inbox"] {
         let page = Page::scene(scene, true);
         let title = page.get("screen-title").unwrap().rect;
-        let first = text_at(&page, header, 0.0);
+        let first = page.get("box-all").unwrap().rect;
+        // The card of the table sits on the gutter, and its cells have an 8pt inset.
         assert!(
-            (first[0] - title[0]).abs() < 0.6,
-            "{scene}: {header} starts at {}, title at {} — the table is not on the gutter",
+            (first[0] - title[0] - 8.0).abs() < 0.6,
+            "{scene}: the first column starts at {}, title at {} — the table is not on the gutter",
             first[0],
             title[0]
         );
@@ -189,12 +201,18 @@ fn forms_share_one_row_pitch_and_value_column() {
     let kind = create.get("create-kind").unwrap().rect;
     let title = create.get("create-title").unwrap().rect;
     assert!((kind[0] - title[0]).abs() < 0.6, "Type and Title start at different x: {kind:?} {title:?}");
-    assert!((kind[2] - title[2]).abs() < 0.6, "Type underline is shorter than the field column: {kind:?} {title:?}");
+    assert!((kind[2] - title[2]).abs() < 0.6, "The Type box is shorter than the field column: {kind:?} {title:?}");
     assert!(kind[2] > 500.0, "Type should span the full form column, got {}", kind[2]);
 
     let create_label = text_at(&create, "Type", 370.0);
     let create_value = text_at(&create, "Task", 500.0);
-    let create_title_label = text_at(&create, "Title", 370.0);
+    // The list behind the dialog also has a "Title" column.
+    let create_title_label = create
+        .all()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some("Title") && e.path.contains("/create-body/"))
+        .expect("no Title label")
+        .rect;
     assert!(
         ((create_title_label[1] - create_label[1]) - 34.0).abs() < 0.6,
         "Create rows should have a 34px pitch: Type at {}, Title at {}",
@@ -245,7 +263,8 @@ fn footers_use_the_shared_info_and_action_heights() {
 
 #[test]
 fn taskboard_cards_keep_one_height_per_structure() {
-    let page = Page::scene("sprint-taskboard", true);
+    // Wide enough that no title of these four cards takes one more line than its pair.
+    let page = Page::scene_at("sprint-taskboard", true, (1560.0, 900.0));
     let height = |key: &str| page.get(key).unwrap_or_else(|| panic!("no card {key}")).rect[3];
     assert_eq!(height("card-north-demo/1064"), height("card-north-demo/1113"), "single-line cards with and without an avatar should match");
     assert_eq!(height("card-north-demo/1006"), height("card-north-demo/1031"), "two-line cards with and without an avatar should match");

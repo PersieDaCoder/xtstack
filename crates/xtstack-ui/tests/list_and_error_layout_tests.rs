@@ -101,7 +101,7 @@ fn missing_plan_names_the_empty_fields_in_place_of_the_date() {
         s.refilter();
     });
     page.settle();
-    assert!(page.says("CHANGED") && !page.says("MISSING"));
+    assert!(page.says("Changed") && !page.says("Missing"));
     let count = page.rt.state.in_plan_gap;
     assert!(count > 0);
     page.rt.update(|s, _| {
@@ -109,7 +109,7 @@ fn missing_plan_names_the_empty_fields_in_place_of_the_date() {
         s.refilter();
     });
     page.settle();
-    assert!(page.says("MISSING") && !page.says("CHANGED"));
+    assert!(page.says("Missing") && !page.says("Changed"));
     assert_eq!(page.rt.state.visible.len(), count);
     assert!(page.says("Remaining, Start"));
 }
@@ -151,10 +151,11 @@ fn pr_tabs_are_mine_active_and_completed() {
     let tabs: Vec<String> = ["tab-mine", "tab-active", "tab-completed"].into_iter().map(|key| page.under(key)).collect();
     assert_eq!(tabs.iter().map(|s| s.split_whitespace().next().unwrap_or_default()).collect::<Vec<_>>(), ["Mine", "Active", "Completed"]);
     assert!(page.says("Pull requests") && page.has("inbox-tabs") && !page.says("Abandoned"));
-    assert!(!page.says("To review") && !page.says("Follow-up"));
+    let tabs = page.under("inbox-tabs");
+    assert!(!tabs.contains("To review") && !tabs.contains("Follow-up"), "{tabs}");
     let state = &page.rt.state;
     let key = state.pr_key(state.pr_visible[0]);
-    assert!(page.under(&key).contains(&state.prs[state.pr_visible[0]].title) && page.says("UPDATED"));
+    assert!(page.under(&key).contains(&state.prs[state.pr_visible[0]].title) && page.says("Updated"));
     assert!(page.under("pr-filters").contains("All repositories") && !page.has("pr-creator"), "Mine has no creator filter");
     page.click("tab-active");
     assert!(page.under("pr-filters").contains("All repositories") && page.under("pr-filters").contains("All creators"));
@@ -274,7 +275,7 @@ fn a_new_push_opens_a_mode_with_only_the_changed_files() {
     assert!(!changed.is_empty() && changed.len() < old.len());
     assert_eq!(state.since.len(), changed.len());
     assert!(state.reviewed.is_empty() && state.vote == Vote::Approved);
-    assert!(page.under("tree-pane").contains("NEW"));
+    assert!(page.under("tree-pane").contains("New"));
     assert!(page.under("draft-bar").contains(&format!("Changed since your review: {} files", changed.len())));
     page.press(Key::Text("v".into()), Mods::default());
     assert_eq!(page.rt.state.reviewed.len(), 1);
@@ -303,7 +304,7 @@ fn in_the_changed_mode_v_goes_through_the_new_files_only() {
     assert!(page.rt.state.reviewed.contains(&0) && page.rt.state.reviewed.contains(&1));
     assert_eq!(page.rt.state.notice.as_deref(), Some("All changed files are read."));
     page.click("show-all");
-    assert!(page.rt.state.since.is_empty() && !page.under("tree-pane").contains("NEW"));
+    assert!(page.rt.state.since.is_empty() && !page.under("tree-pane").contains("New"));
     page.click("submit-review");
     page.click("submit-confirm");
     assert!(page.rt.state.submit.is_none());

@@ -6,6 +6,7 @@ use crate::accounts::credentials::Import;
 use crate::accounts::session::Session;
 use crate::ado_http::client::{AdoError, Transport};
 use crate::ado_http::read_helpers::{WORK, is_expected, list, number, par_map};
+use crate::connectors::provider::{Provider, guess, parse_page, parse_spot};
 use crate::model::{ItemComment, ItemRef, ItemSet, Project, PullRequest, WorkItem};
 use crate::pull_requests::read_pr::raw_pr;
 use crate::pull_requests::read_pr_lists::pull_request;
@@ -41,7 +42,7 @@ pub fn parse_link(typed: &str) -> Option<Link> {
     let org = match host.strip_suffix(".visualstudio.com") {
         Some(org) => org.to_string(),
         None if host == "dev.azure.com" && !path.is_empty() => path.remove(0).to_string(),
-        None => return None,
+        None => return parse_page(typed).map(|(org, id, pr)| if pr { Link::Pr { org, id } } else { Link::Item { org, id } }),
     };
     let after =
         |name: &str| path.iter().position(|p| p.eq_ignore_ascii_case(name)).and_then(|at| path.get(at + 1)).and_then(|id| id.parse().ok());
@@ -60,9 +61,20 @@ pub struct Remote {
     pub repo: String,
 }
 
-/// Reads an Azure DevOps git remote, HTTPS or SSH.
+/// Reads a git remote of Azure DevOps, GitHub or GitLab, HTTPS or SSH.
 pub fn parse_remote(remote: &str) -> Option<Remote> {
     let remote = remote.trim().trim_end_matches('/');
+    match guess(remote)? {
+        Provider::AzureDevOps => azure_remote(remote),
+        Provider::Jira => None,
+        provider => {
+            let spot = parse_spot(provider, remote).ok()?;
+            Some(Remote { org: spot.org, repo: spot.project.clone(), project: spot.project })
+        }
+    }
+}
+
+fn azure_remote(remote: &str) -> Option<Remote> {
     let bare = remote.strip_prefix("ssh://").unwrap_or(remote);
     let ssh = bare.split_once('@').and_then(|(_, at)| {
         let path = at.strip_prefix("ssh.dev.azure.com").or_else(|| at.strip_prefix("vs-ssh.visualstudio.com"))?;

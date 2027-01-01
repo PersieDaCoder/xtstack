@@ -2,12 +2,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use rune::TextEdit;
-use rune_kit::{TableState, TreeModel};
 use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::model::{Project, QueryTree, SavedQuery};
 use xtstack_core::query::wiql;
 use xtstack_core::query::wiql::{Clause, FIELDS, Op, Query, field};
 use xtstack_core::storage::store::LocalQuery;
+use xtstack_kit::base::{TableState, TreeModel};
 
 use crate::app::{App, Mode};
 use crate::widgets::data_table;
@@ -273,11 +273,7 @@ impl Queries {
 
     pub fn fill_tree(&mut self) {
         let mut tree = TreeModel::new().key("query-tree");
-        tree.insert_branch(
-            None,
-            "local",
-            QueryNode { name: format!("On {}", crate::widgets::controls::machine()), wiql: None, local: true },
-        );
+        tree.insert_branch(None, "local", QueryNode { name: format!("On {}", xtstack_kit::controls::machine()), wiql: None, local: true });
         if let Some(place) = &self.place {
             let here = |q: &&LocalQuery| q.org.eq_ignore_ascii_case(&place.org) && q.project.eq_ignore_ascii_case(&place.project);
             for query in self.locals.iter().filter(here) {
@@ -315,17 +311,21 @@ impl Queries {
 }
 
 impl App {
-    pub(crate) fn reset_queries(&mut self) {
-        let old = std::mem::take(&mut self.queries);
-        self.queries = Queries { locals: old.locals, saver: old.saver, ..Queries::default() };
-        if self.home == crate::app::Screen::Query {
-            self.open_queries();
+    /// Asks again for the replies that came while another tab was in front.
+    pub(crate) fn resume_queries(&mut self) {
+        if self.queries.wait_tree.is_some()
+            && let Some(place) = self.queries.place.clone()
+        {
+            self.load_queries(place);
+        }
+        if self.queries.wait_run.is_some() {
+            self.run_query();
         }
     }
 
     pub fn open_queries(&mut self) {
         let Some(place) = self.place() else { return };
-        if self.queries.place.is_some() {
+        if self.queries.place.is_some() || self.gap_on(crate::app::Screen::Query).is_some() {
             return;
         }
         self.queries.place = Some(place.clone());
@@ -456,8 +456,9 @@ impl App {
             None => self.queries.locals.push(made),
         }
         self.keep_locals(&format!(
-            "Saved \u{201C}{name}\u{201D} on {}. Azure DevOps was not changed.",
-            crate::widgets::controls::machine()
+            "Saved \u{201C}{name}\u{201D} on {}. {} was not changed.",
+            xtstack_kit::controls::machine(),
+            self.service()
         ));
         self.queries.tree.select(&format!("local/{name}"));
     }
@@ -470,7 +471,7 @@ impl App {
         self.keep_locals(&format!(
             "Removed \u{201C}{}\u{201D} from {}. The rows are still here, so Save puts it back.",
             gone.name,
-            crate::widgets::controls::machine()
+            xtstack_kit::controls::machine()
         ));
     }
 

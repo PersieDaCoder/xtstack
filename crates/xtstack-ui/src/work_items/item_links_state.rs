@@ -1,4 +1,5 @@
 use rune::{FileDialogOptions, TextEdit, Tx};
+use xtstack_core::connectors::provider::{item_name, org_name};
 use xtstack_core::data::write_dispatch::Write;
 use xtstack_core::data::write_edits::{ItemRel, LinkEdit, Upload};
 use xtstack_core::model::{ItemLink, LinkTarget, Project, Relation};
@@ -7,6 +8,7 @@ use xtstack_core::work_items::search_items::{Link, parse_link};
 use crate::app::{App, key_of};
 use crate::data::read_queue_state::Want;
 use crate::data::write_queue_state::{Plan, Then};
+use crate::shell::urls::item_tag;
 use crate::work_items::create_item_state::CREATE_TITLE;
 use crate::work_items::item_draft_state::RELS;
 
@@ -78,7 +80,7 @@ impl App {
         let (Some(at), Some(index)) = (self.known_pr(org, id), self.selected_index()) else {
             self.notice = Some(format!(
                 "Pull request {id} is not loaded. Open it with {}, then link the item on its Overview.",
-                crate::widgets::controls::combo("K")
+                xtstack_kit::controls::combo("K")
             ));
             return;
         };
@@ -90,9 +92,10 @@ impl App {
         };
         let spot = xtstack_core::data::write_edits::Spot { place, id: item.id };
         let write = Write::LinkItems { pr: pr.key().acting_as(&code.account), add: vec![spot], remove: Vec::new(), before: Vec::new() };
-        let about = format!("{} pull request {id} \u{00B7} {}", pr.org, pr.title);
-        let mut plan = Plan::new("LINK PULL REQUEST", about, format!("Link {}", item.id), write).then(Then::Item(self.item_key(index)));
-        plan.names = vec![format!("{} {}", item.id, item.title)];
+        let about = format!("{} pull request {id} \u{00B7} {}", org_name(&pr.org), pr.title);
+        let mut plan = Plan::new("Link pull request", about, format!("Link {}", item_name(&item.org, item.id)), write)
+            .then(Then::Item(self.item_key(index)));
+        plan.names = vec![format!("{} {}", item_name(&item.org, item.id), item.title)];
         self.linker = None;
         self.open_plan(plan);
     }
@@ -146,6 +149,10 @@ impl App {
             return true;
         }
         let Some(image) = content.image() else { return false };
+        let org = self.selected_index().map(|at| self.items[at].org.clone());
+        if !self.takes_files(org.as_deref()) {
+            return true;
+        }
         let file = Upload { name: self.shot_name(), bytes: image.png().into(), url: None };
         self.plan_attach(vec![file]);
         true
@@ -197,7 +204,7 @@ impl App {
         let names: Vec<String> = files.iter().map(|f| format!("{}, {}", f.name, size_text(f.bytes.len() as u64))).collect();
         let button = if files.len() == 1 { "Attach 1 file".to_owned() } else { format!("Attach {} files", files.len()) };
         let write = Write::AttachFiles { spot: xtstack_core::data::write_edits::Spot { place, id: item.id }, rev: item.rev, files };
-        let mut plan = Plan::new("ATTACH FILES", format!("{} {} \u{00B7} {}", item.org, item.id, item.title), button, write)
+        let mut plan = Plan::new("Attach files", format!("{} \u{00B7} {}", item_tag(&item.org, item.id), item.title), button, write)
             .then(Then::Item(self.item_key(index)));
         plan.names = names;
         self.open_plan(plan);

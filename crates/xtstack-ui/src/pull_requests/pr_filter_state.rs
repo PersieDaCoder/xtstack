@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
+use xtstack_core::connectors::provider::{org_name, parse_page};
 use xtstack_core::model::{PrStatus, PullRequest, ThreadStatus, Vote};
 
 use crate::app::{App, Screen, vote_label};
@@ -32,7 +33,7 @@ fn by_latest_update(prs: &[PullRequest], a: usize, b: usize) -> std::cmp::Orderi
 fn by_column(prs: &[PullRequest], a: usize, b: usize, column: &str, down: bool) -> std::cmp::Ordering {
     let (x, y) = (&prs[a], &prs[b]);
     let words = |one: &str, other: &str| one.to_lowercase().cmp(&other.to_lowercase());
-    let status = |pr: &PullRequest| (crate::widgets::controls::PrPhase::of(pr.status, pr.draft, pr.auto_complete).label(), pr.conflicts);
+    let status = |pr: &PullRequest| (xtstack_kit::controls::PrPhase::of(pr.status, pr.draft, pr.auto_complete).label(), pr.conflicts);
     let threads = |pr: &PullRequest| pr.threads_loaded.then_some(pr.open_threads);
     let contributor = |pr: &PullRequest| if pr.contributors_loaded { pr.main_contributor.to_lowercase() } else { String::new() };
     let vote = |pr: &PullRequest| pr.my_vote.filter(|v| *v != Vote::NoVote).map_or("", vote_label);
@@ -64,6 +65,9 @@ impl Wanted {
         if let Ok(id) = word.trim_start_matches('!').parse() {
             return Some(Wanted { org: None, repo: None, id });
         }
+        if let Some((org, id, true)) = parse_page(word) {
+            return Some(Wanted { org: Some(org), repo: None, id });
+        }
         let rest = word.strip_prefix("https://")?.split(['?', '#']).next()?;
         let parts: Vec<&str> = rest.split('/').collect();
         let at = parts.iter().position(|p| p.eq_ignore_ascii_case("pullrequest"))?;
@@ -86,6 +90,7 @@ impl Wanted {
     pub(crate) fn name(&self) -> String {
         match (&self.org, &self.repo) {
             (Some(org), Some(repo)) => format!("{org}/{repo} {}", self.id),
+            (Some(org), None) => format!("{} {}", org_name(org), self.id),
             _ => self.id.to_string(),
         }
     }

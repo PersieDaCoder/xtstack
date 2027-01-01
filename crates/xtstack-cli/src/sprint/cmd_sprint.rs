@@ -2,9 +2,8 @@ use clap::Subcommand;
 use serde_json::Value;
 use xtstack_core::ado_http::client::{Method, Payload};
 use xtstack_core::ado_http::raw_api::{ApiRequest, api_with};
+use xtstack_core::data::read_dispatch::{Data, Read, Reply, Request};
 use xtstack_core::dates::Day;
-use xtstack_core::sprint::read_boards::load_boards_with;
-use xtstack_core::sprint::read_sprints::{load_sprint_items_with, load_sprints_with};
 
 use crate::context::Context;
 use crate::output::output_format::text_columns;
@@ -29,8 +28,10 @@ pub enum BoardCmd {
 
 pub fn run_sprint(command: SprintCmd, ctx: &Context) -> Result<(), String> {
     let place = ctx.place(false)?;
-    let found = ctx.found()?;
-    let plan = load_sprints_with(ctx.transport(), found.clone(), &place, ctx.options.team.as_deref())?;
+    let team = ctx.options.team.clone();
+    let Reply::Sprints(plan) = ctx.answer(&Request::Sprints { place: place.clone(), team: team.clone() })? else {
+        return Err("unexpected sprint reply".into());
+    };
     match command {
         SprintCmd::List => {
             if ctx.format.json {
@@ -88,7 +89,9 @@ pub fn run_sprint(command: SprintCmd, ctx: &Context) -> Result<(), String> {
                         .clone()
                 }
             };
-            let set = load_sprint_items_with(ctx.transport(), found, &place, ctx.options.team.as_deref(), &chosen)?;
+            let Reply::Items(set) = ctx.answer(&Request::SprintItems { place, team, sprint: chosen.clone() })? else {
+                return Err("unexpected sprint reply".into());
+            };
             if ctx.format.json {
                 ctx.format.data(&set)?;
             } else {
@@ -125,8 +128,9 @@ pub fn run_board(command: BoardCmd, ctx: &Context) -> Result<(), String> {
     match command {
         BoardCmd::List => {
             let place = ctx.place(false)?;
-            let found = ctx.found()?;
-            let boards = load_boards_with(ctx.transport(), found, &place, ctx.options.team.as_deref())?;
+            let Data::Boards(boards) = ctx.read(&Read::Boards { place, team: ctx.options.team.clone() })? else {
+                return Err("unexpected board reply".into());
+            };
             if ctx.format.json {
                 ctx.format.data(&boards)?;
             } else {
@@ -171,8 +175,8 @@ pub enum BacklogCmd {
 }
 
 pub fn run_backlog(command: BacklogCmd, ctx: &Context) -> Result<(), String> {
+    let org = ctx.azure_org()?;
     let team = ctx.options.team.clone().ok_or("--team is required for backlog commands")?;
-    let org = crate::context::normalise_org(&ctx.org()?)?;
     let project = ctx.project(&org)?;
     let path = match command {
         BacklogCmd::List => format!("{}/_apis/work/backlogs?api-version=7.1", xtstack_core::ado_http::client::segment(&team)),

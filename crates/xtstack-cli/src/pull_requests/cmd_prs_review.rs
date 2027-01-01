@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
+use xtstack_core::data::read_dispatch::{Data, Read};
 use xtstack_core::data::write_dispatch::Write;
 use xtstack_core::data::write_edits::{Note, NoteTarget, Review};
 use xtstack_core::model::{Side, ThreadStatus, Vote};
-use xtstack_core::pull_requests::read_pr::load_compare_with;
 
 use crate::context::Context;
 use crate::output::write_receipts::{write_error, write_ok};
@@ -37,8 +37,9 @@ pub(crate) fn diff(id: String, from: Option<u32>, to: Option<u32>, file: Option<
     let view = overview(ctx, &key)?;
     let to = to.unwrap_or_else(|| view.latest());
     let from = from.unwrap_or(0);
-    let found = ctx.found()?;
-    let detail = load_compare_with(ctx.transport(), found, &view.pr, from, to, Default::default())?;
+    let Data::Compare(detail) = ctx.read(&Read::Compare { pr: Box::new(view.pr), from, to })? else {
+        return Err("unexpected diff reply".into());
+    };
     if ctx.format.json {
         ctx.format.data(&detail)?;
         return Ok(());

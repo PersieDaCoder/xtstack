@@ -10,7 +10,7 @@ use xtstack_core::model::{
 use xtstack_core::work_items::search_items::{Link, Matches};
 
 use crate::app::{App, key_of};
-use crate::demo::{CODE_ACCOUNT, NEW_ACCOUNT, PEOPLE, WORK_ACCOUNT, detail, item_detail, next_states};
+use crate::demo::{CODE_ACCOUNT, NEW_ACCOUNT, PEOPLE, WORK_ACCOUNT, demo_services, detail, item_detail, next_states};
 
 const KINDS: [&str; 5] = ["User Story", "Task", "Bug", "Feature", "Epic"];
 
@@ -81,11 +81,12 @@ fn form(app: &App, item: &WorkItem) -> ItemForm {
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
     .collect();
-    if item.kind == "Bug" {
+    let here = demo_services::is_here(&item.org);
+    if item.kind == "Bug" && !here {
         fields.insert(field::REPRO.into(), "<p>DEMO text. Open the page.</p><ol><li>Choose a filter</li><li>Save</li></ol>".into());
         fields.insert(field::SEVERITY.into(), "3 - Medium".into());
     }
-    if item.kind == "Task" {
+    if item.kind == "Task" && !here {
         fields.insert(field::ACTIVITY.into(), "Development".into());
     }
     let file = FileRef {
@@ -120,7 +121,7 @@ fn form(app: &App, item: &WorkItem) -> ItemForm {
         };
         relations.push(Relation { rel: rel.into(), url, name: link.relation.clone(), comment: String::new(), item: wanted });
     }
-    let files = if item.id.is_multiple_of(2) { vec![file] } else { Vec::new() };
+    let files = if item.id.is_multiple_of(2) && !here { vec![file] } else { Vec::new() };
     ItemForm {
         item: item.clone(),
         assignee: (!item.assigned_to.is_empty()).then(|| person(&item.assigned_to)),
@@ -315,6 +316,8 @@ pub fn overview(app: &App, pr: &PullRequest) -> PrOverview {
 
 pub fn read(app: &App, read: &Read) -> Result<Data, String> {
     Ok(match read {
+        Read::Kinds(place) if demo_services::is_here(&place.org) => Data::Kinds(demo_services::kinds(&place.org)),
+        Read::Kind { place, kind } if demo_services::is_here(&place.org) => Data::Kind(demo_services::kind(&place.org, kind)),
         Read::Kinds(_) => Data::Kinds(KINDS.iter().map(|k| kind(k)).collect()),
         Read::Kind { kind: name, .. } => Data::Kind(kind(name)),
         Read::Form(wanted) => {

@@ -208,7 +208,7 @@ fn picking_a_palette_does_not_lock_the_system_mode() {
 #[test]
 fn picked_fonts_resolve_to_their_faces_and_fit_the_screens() {
     let cases = [
-        (FontPrefs::default(), ThemeChoice::NightAscent, true, Some(("Saira Thin", "Host Grotesk Light", "Martian Mono SemiExpanded"))),
+        (FontPrefs::default(), ThemeChoice::NightAscent, true, None),
         (FontPrefs::new("Inter", "JetBrains Mono"), ThemeChoice::Gruvbox, true, Some(("Inter", "Inter", "JetBrains Mono"))),
         (
             FontPrefs::new("IBM Plex Sans", "IBM Plex Mono"),
@@ -235,7 +235,10 @@ fn picked_fonts_resolve_to_their_faces_and_fit_the_screens() {
             assert!(display.as_deref().is_some_and(|f| !f.is_empty()), "System: no display family resolved");
             assert!(body.as_deref().is_some_and(|f| !f.is_empty()), "System: no body family resolved");
             assert!(data.as_deref().is_some_and(|f| !f.is_empty()), "System: no data family resolved");
-            assert_ne!(display.as_deref(), Some("Saira Thin"), "System should not fall back to the bundled display face");
+            assert_eq!(display, body, "titles and text share the system sans");
+        }
+        if font == FontPrefs::default() {
+            assert_eq!(data.as_deref(), Some("JetBrains Mono"), "the default data face is the bundled one");
         }
         for scene in [
             "home",
@@ -305,8 +308,9 @@ fn a_family_that_is_gone_shows_the_default_face_and_says_so() {
     page.settle();
     assert!(page.under("font-text-missing").contains("not installed"));
     assert!(page.under("font-data-missing").contains("not installed"));
-    assert_eq!(family_of(&page, "font-sample-text").as_deref(), Some("Host Grotesk Light"));
-    assert_eq!(family_of(&page, "font-sample-data").as_deref(), Some("Martian Mono SemiExpanded"));
+    let default = Page::scene("settings", true);
+    assert_eq!(family_of(&page, "font-sample-text"), family_of(&default, "font-sample-text"));
+    assert_eq!(family_of(&page, "font-sample-data").as_deref(), Some("JetBrains Mono"));
     assert!(page.overflows().is_empty(), "{:?}", page.overflows());
 }
 

@@ -1,34 +1,27 @@
 use rune::{El, Tx, col, row};
-use rune_kit::{Dialog, Kit, Menu, MenuItem};
 use xtstack_core::model::Vote;
+use xtstack_kit::base::{Kit, Menu, MenuItem};
+use xtstack_kit::form_controls::menu_trigger;
+use xtstack_kit::surfaces::dialog;
+use xtstack_kit::surfaces::dialog_body;
 
 use crate::app::{App, vote_label};
 use crate::pull_requests::pr_files_view::file_name;
 use crate::pull_requests::pr_review_state::{Submit, Target};
+use crate::shell::urls::repo_name;
 use crate::shell::write_plan_view::{mark, snag, who};
-use crate::widgets::buttons::{primary_or_outline, quiet_if};
-use crate::widgets::controls::{Look, chevron, label, never_enter, pill, send_key, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_style, data_style};
+use xtstack_kit::buttons::{primary_or_outline, quiet_if};
+use xtstack_kit::controls::{Look, callout, chevron, label, never_enter, pill, send_key, words};
+use xtstack_kit::theme::{Role, space, tone};
+use xtstack_kit::type_styles::{body_style, data_style};
 
 const VOTES: [Vote; 5] = [Vote::Approved, Vote::ApprovedWithSuggestions, Vote::NoVote, Vote::Waiting, Vote::Rejected];
 
 pub(crate) fn vote_menu(s: &App, k: &Kit, most: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let open = s.open_menu == Some("vote");
-    let trigger = row()
-        .key("vote")
-        .h(28.0)
-        .px(space::CARD)
+    let trigger = menu_trigger(k, "vote", format!("Vote: {}", vote_label(s.vote)), open)
         .gap(space::MD)
-        .items_center()
-        .radius(999.0)
-        .border(1.0, t.outline)
-        .hover_fill(t.ink.alpha(0.08))
-        .role("button")
-        .label(format!("Vote: {}", vote_label(s.vote)))
-        .focusable(true)
-        .expanded(open)
         .on_press(|s: &mut App| s.open_menu = if s.open_menu == Some("vote") { None } else { Some("vote") })
         .max_w(most)
         .child(label(format!("Vote: {}", vote_label(s.vote)), t.ink).grow(1.0).min_w(0.0).truncate())
@@ -53,24 +46,28 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let (Some(submit), Some(pr)) = (&s.submit, &s.open_pr) else {
         return;
     };
-    let mut body = col()
-        .key("submit-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let mut body = dialog_body("submit-body")
         .child(who(s, k, &[(pr.org.clone(), pr.project.clone())], true))
-        .child(words(format!("{} / {} {} \u{00B7} {}", pr.org, pr.repo, pr.id, pr.title), body_style(), t.second).wrap())
+        .child(words(format!("{} {} \u{00B7} {}", repo_name(&pr.org, &pr.repo), pr.id, pr.title), body_style(), t.second).wrap())
         .children(snag(s, k));
     if let Submit::Behind { seen, latest } = submit {
-        body = body.child(words(format!("Nothing was sent. The author pushed after you read the changes: you read push {seen}, and push {latest} is there now. Your draft is safe."), body_style(), t.danger).key("new-push").wrap());
+        let text = format!(
+            "Nothing was sent. The author pushed after you read the changes: you read push {seen}, and push {latest} is there now. Your draft is safe."
+        );
+        body = body.child(callout(k, Role::Red).child(words(text, body_style(), t.danger).key("new-push").wrap()));
     }
     if let Submit::NewPush(files) = submit {
         body = body
             .child(
-                words("Nothing was sent. The author pushed new changes while you reviewed. Your draft is safe.", body_style(), t.danger)
+                callout(k, Role::Red).child(
+                    words(
+                        "Nothing was sent. The author pushed new changes while you reviewed. Your draft is safe.",
+                        body_style(),
+                        t.danger,
+                    )
                     .key("new-push")
                     .wrap(),
+                ),
             )
             .child(label("Changed since your review", t.second));
         for &file in files {
@@ -101,15 +98,17 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     if expired {
         rows = rows.child(
             col().pt(space::MD).child(
-                words("This review is older than 15 minutes. Check it again before you send it.", body_style(), t.danger)
-                    .key("submit-old")
-                    .wrap(),
+                callout(k, Role::Red).child(
+                    words("This review is older than 15 minutes. Check it again before you send it.", body_style(), t.danger)
+                        .key("submit-old")
+                        .wrap(),
+                ),
             ),
         );
     }
     let body = body.child(rows);
     let mut foot = row().w_full().gap(space::MD).items_center().child(mark(s, k)).child(row().grow(1.0)).child(
-        quiet_if(k, "submit-cancel", if blocked { "Keep draft" } else { "Cancel" }, "", !s.is_sending(), |s, _| s.close_submit())
+        quiet_if(k, "submit-cancel", if blocked { "Keep draft" } else { "Cancel" }, "", !s.is_sending(), |s: &mut App, _| s.close_submit())
             .autofocus(),
     );
     if s.is_behind().is_some() {
@@ -126,7 +125,7 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         foot = foot.child(pill(k, "Check again", Look::Primary).on_press(|s: &mut App| s.renew_submit()).build(k).key("submit-renew"));
     } else if !blocked {
         let ready = s.may_send(&pr.org, &pr.project, true);
-        foot = foot.child(never_enter(
+        foot = foot.child(never_enter::<App>(
             primary_or_outline(k, &format!("{}  {}", s.submit_name(), send_key()), ready)
                 .disabled(!ready)
                 .on_press(|s: &mut App| s.confirm_submit())
@@ -134,11 +133,7 @@ pub fn submit_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key("submit-confirm"),
         ));
     }
-    Dialog::new("submit", if blocked { "NEW PUSH" } else { "SUBMIT REVIEW" })
-        .open(true)
-        .width(640.0)
-        .fit()
-        .body_scrollable(true)
+    dialog("submit", if blocked { "New push" } else { "Submit review" }, 640.0)
         .child(body)
         .footer(foot)
         .on_close(|s: &mut App| s.close_submit())

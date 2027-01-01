@@ -1,5 +1,6 @@
+use xtstack_core::connectors::dispatch;
 use xtstack_core::home::home_data::PrWatch;
-use xtstack_core::home::read_home::{HomeAsk, load_home_with};
+use xtstack_core::home::read_home::HomeAsk;
 use xtstack_core::model::PrStatus;
 use xtstack_core::storage::store::Shelf;
 
@@ -202,7 +203,7 @@ pub(crate) fn list(filters: PrListFilters, top: Option<usize>, ctx: &Context) ->
     let found = ctx.found()?;
     let emails = Shelf::new(&ctx.folders.data).settings().map(|s| s.emails).unwrap_or_default();
     let ask = HomeAsk { emails, prs_only: true, include_closed: filters.needs_closed(), ..HomeAsk::default() };
-    let data = load_home_with(ctx.transport(), found, &ask).data;
+    let data = dispatch::home(ctx.transport(), found, &ask).data;
     let mut prs: Vec<&PrWatch> = data
         .prs
         .iter()

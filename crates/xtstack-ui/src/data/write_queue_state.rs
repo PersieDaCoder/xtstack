@@ -3,12 +3,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rune::{TextEdit, Tx};
 use xtstack_core::accounts::account_book::Place;
+use xtstack_core::connectors::provider::revision;
 use xtstack_core::data::write_dispatch::{Receipt, Row, Write};
 use xtstack_core::data::write_edits::{ItemPatch, Spot};
 use xtstack_core::data::write_errors::WriteError;
 use xtstack_core::model::{Project, WorkItem};
 
 use crate::app::{App, Mode, key_of};
+use crate::shell::urls::item_tag;
 use crate::work_items::item_draft_state::{Change, Draft, differences};
 use crate::work_items::item_save_state::REVIEW_LIMIT;
 
@@ -160,6 +162,11 @@ fn count_done<T>(rows: &[Row<T>]) -> (usize, Option<&WriteError>) {
     let done = rows.iter().filter(|r| r.done().is_some()).count();
     let first = rows.iter().find_map(|r| if let Row::Failed(e) | Row::Unsure(e) = r { Some(e) } else { None });
     (done, first)
+}
+
+fn saved_line(item: &WorkItem) -> String {
+    let rev = revision(&item.org, item.rev).map(|rev| format!(", revision {rev}")).unwrap_or_default();
+    format!("Saved {}{rev}.", item_tag(&item.org, item.id))
 }
 
 impl App {
@@ -344,7 +351,7 @@ impl App {
     fn saved(&mut self, key: &str, mut item: WorkItem, notes: &[String], tx: &mut Tx) {
         let Some(index) = self.index_of(key) else { return };
         item.account.clone_from(&self.items[index].account);
-        let mut line = format!("Saved {} {}, revision {}.", item.org, item.id, item.rev);
+        let mut line = saved_line(&item);
         for note in notes {
             line.push_str(&format!(" {note}."));
         }
@@ -386,7 +393,10 @@ impl App {
                     let spot = Spot { place, id: item.id };
                     self.out.bin.push((spot.clone(), item.title.clone()));
                     self.focus_screen(tx);
-                    self.tell(format!("Deleted {} {}. It is in the Recycle Bin.", item.org, item.id), Act::Restore(spot, item.title));
+                    self.tell(
+                        format!("Deleted {}. It is in the Recycle Bin.", item_tag(&item.org, item.id)),
+                        Act::Restore(spot, item.title),
+                    );
                 }
             }
             Err(WriteError::Stale(stale)) => {
@@ -453,7 +463,7 @@ impl App {
 
     pub fn plan_restore(&mut self, spot: Spot, title: String) {
         let (org, id) = (spot.place.org.clone(), spot.id);
-        let plan = Plan::new("RESTORE WORK ITEM", format!("{org} {id} \u{00B7} {title}"), format!("Restore {id}"), Write::Restore(spot))
+        let plan = Plan::new("Restore work item", format!("{org} {id} \u{00B7} {title}"), format!("Restore {id}"), Write::Restore(spot))
             .row("Place", "Recycle Bin", "Project")
             .then(Then::Restored(key_of(&org, id)));
         self.open_plan(plan);
@@ -661,9 +671,9 @@ impl App {
         self.follow_up(&plan.then, tx);
         self.notice = Some(match receipt {
             Receipt::Restored(id) => format!("Restored {id}."),
-            Receipt::Item { item, notes } if notes.is_empty() => format!("Saved {} {}, revision {}.", item.org, item.id, item.rev),
+            Receipt::Item { item, notes } if notes.is_empty() => saved_line(item),
             Receipt::Item { notes, .. } => format!("{}.", notes.join(". ")),
-            _ => "Saved in Azure DevOps.".into(),
+            _ => "Saved.".into(),
         });
     }
 

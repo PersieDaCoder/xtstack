@@ -1,5 +1,7 @@
 # Design System: XTStack
 
+> **Partly out of date.** The app does not use the "Night Ascent" look now. For colours, type, radii, the sidebar and the board, read `docs/ui-migration.md` and `crates/xtstack-kit/src/design_tokens.rs`. The rules below for words, states, keyboard and accessibility still apply.
+
 **Creative North Star: “Night Ascent, instrumented.”**
 
 XTStack is XionTech's desktop workbench for Azure DevOps. The landing page tells the story of the climb; XTStack is the instrument you carry at the top of it. It uses the grammar of [XionTech's Night Ascent](../xt-landing-page/DESIGN.md) — flat Night fields, 1px hairlines, Saira at 125% width, Host Grotesk prose, Martian Mono machine labels, and a rationed amber — and leaves the storytelling apparatus outside the door. There is no mountain wallpaper behind the data, no scroll choreography, no marketing headline where a screen title belongs.
@@ -70,7 +72,7 @@ Green is not a UI colour. Success and additions are Limb/Glacier; approved and r
 
 ### 3.2 Theme tokens
 
-The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-ui/src/widgets/theme.rs). Components must not reach for raw brand hexes when a tone token exists.
+The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-kit/src/theme.rs). Components must not reach for raw brand hexes when a tone token exists.
 
 | Token | Night | Daylight | Use |
 |---|---|---|---|
@@ -127,7 +129,7 @@ The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-ui/s
 ### 4.1 Faces
 
 - **Default pairing (Night Ascent):** **Saira Variable** (self-hosted, width 125%, weights 700–800) is the display and structural voice: screen titles, PR routes and titles, item titles, section heads and figures. Saira at 125% has the squared, rounded-corner forms of the XIONTECH wordmark. **Host Grotesk Variable** (400/500/600) is the human voice: prose, row titles, names, explanations, quiet actions, empty-state hints. **Martian Mono Variable** (400/500, 100% width) is the machine voice: labels, controls, statuses, counts, IDs, dates, paths, keycaps, code. **11px is the mono floor; 13px is the UI-copy floor; 14px is reading prose.**
-- **Picked fonts:** Settings has two font lists, **Titles and text** and **Data and code**. Each list offers the XTStack default, the system font, every family installed on the computer (`rune::text::installed_families`) and the faces that ship with XTStack (Inter, JetBrains Mono, IBM Plex Sans, IBM Plex Mono). A picked text family sets the display role too. Each picked family is a list that ends with the default face, so a font that was uninstalled, or has no Latin letters, leaves readable text. All bundled faces ship in `assets/fonts` with their OFL files and register once in [theme.rs](crates/xtstack-ui/src/widgets/theme.rs); `AppSpec.fonts` lists every file. Type roles keep the same sizes, line heights and tracking for every family.
+- **Picked fonts:** Settings has two font lists, **Titles and text** and **Data and code**. Each list offers the XTStack default, the system font, every family installed on the computer (`rune::text::installed_families`) and the faces that ship with XTStack (Inter, JetBrains Mono, IBM Plex Sans, IBM Plex Mono). A picked text family sets the display role too. Each picked family is a list that ends with the default face, so a font that was uninstalled, or has no Latin letters, leaves readable text. All bundled faces ship in `assets/fonts` with their OFL files and register once in [theme.rs](crates/xtstack-kit/src/theme.rs); `AppSpec.fonts` lists every file. Type roles keep the same sizes, line heights and tracking for every family.
 - **Dynamic tokens:** typography tokens are functions (`body_style()`, `body_medium_style()`, `label_style()`, `screen_title_style()`, …) resolved against the active `Faces` (built from `FontPrefs`), and palette tokens resolve against the active `ThemeChoice`. `view` brackets each build in `theme::with_appearance`; `kit(dark)` keeps one Kit per theme × fonts × mode. `FontPrefs` also updates Rune's `Family::Sans` / `Family::Mono` slots through `tx.set_font_families` so kit controls using the default slots follow the same fonts. Single-line fields use `field_style()` so Rune's kit field geometry resolves to 30px; Rune's default multi-line field (13/17.5) is replaced by `body_long_style()` at 14/22 so editing a description never changes its rhythm. The Rune kit's segmented control (13/13 labels) is replaced by `controls::segmented` at 13/20.
 
 ### 4.2 Roles

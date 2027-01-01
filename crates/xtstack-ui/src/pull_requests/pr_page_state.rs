@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use rune::{TextEdit, Tx};
+use xtstack_core::connectors::provider::org_name;
+use xtstack_core::connectors::provider::{Provider, place_name};
 use xtstack_core::data::read_dispatch::Read;
 use xtstack_core::data::write_dispatch::{PrState, Write};
 use xtstack_core::data::write_edits::{Finish, MergeOptions, NewPr, PR_TEXT_LIMIT, PrEdit, Spot, Swap};
@@ -11,11 +13,12 @@ use xtstack_core::model::{
 };
 use xtstack_core::work_items::search_items::{Link, parse_link};
 
-use crate::app::App;
+use crate::app::{App, Screen};
 use crate::data::read_queue_state::{Want, at};
 use crate::data::write_queue_state::{Act, Plan, Then};
 use crate::pull_requests::pr_filter_state::is_open;
 use crate::pull_requests::pr_review_state::Target;
+use crate::shell::urls::repo_name;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PrPage {
@@ -207,7 +210,7 @@ impl App {
     pub fn compare(&mut self, from: u32, to: u32) {
         self.open_menu = None;
         let Some((key, pr)) = self.open_key().zip(self.open_pr.clone()) else { return };
-        let old = |target: &Target| matches!(target, Target::Lines(range) if range.end.side == rune_kit::diff::Side::Old);
+        let old = |target: &Target| matches!(target, Target::Lines(range) if range.end.side == xtstack_kit::base::diff::Side::Old);
         if self.detail.as_ref().is_some_and(|d| d.from != from) && self.drafts.iter().any(|d| old(&d.target)) {
             self.notice = Some("A draft is on a removed line. Send or remove it first: the old side changes with the comparison.".into());
             return;
@@ -233,7 +236,7 @@ impl App {
         let place = thread.path.clone().map_or("Whole pull request".to_owned(), |p| thread.line.map_or(p.clone(), |l| format!("{p}:{l}")));
         let first = thread.comments.first().map(|c| format!("{}: {}", c.author, c.body)).unwrap_or_default();
         let plan = Plan::new(
-            "SET THREAD STATUS",
+            "Set thread status",
             self.pr_line(),
             format!("Set {}", thread_name(status)),
             Write::Thread { pr, thread: id, status },
@@ -250,13 +253,13 @@ impl App {
     }
 
     pub fn pr_line(&self) -> String {
-        self.open_pr.as_ref().map(|p| format!("{} / {} {} \u{00B7} {}", p.org, p.repo, p.id, p.title)).unwrap_or_default()
+        self.open_pr.as_ref().map(|p| format!("{} {} \u{00B7} {}", repo_name(&p.org, &p.repo), p.id, p.title)).unwrap_or_default()
     }
 
     pub fn plan_reviewer(&mut self, person: Person, required: bool) {
         let (Some(pr), Some(key)) = (self.write_or_reader_key(), self.open_key()) else { return };
         let plan = Plan::new(
-            "ADD REVIEWER",
+            "Add reviewer",
             self.pr_line(),
             format!("Add {}", person.name),
             Write::AddReviewer { pr, person: person.clone(), required },
@@ -270,7 +273,7 @@ impl App {
     pub fn plan_remove_reviewer(&mut self, person: Person) {
         let (Some(pr), Some(key)) = (self.write_or_reader_key(), self.open_key()) else { return };
         let plan = Plan::new(
-            "REMOVE REVIEWER",
+            "Remove reviewer",
             self.pr_line(),
             format!("Remove {}", person.name),
             Write::RemoveReviewer { pr, person: person.clone() },
@@ -301,8 +304,8 @@ impl App {
                 });
                 Ok((Spot { place, id }, format!("{} {} {}", item.kind, item.id, item.title)))
             }
-            [] => Err(format!("{id} is not read yet. Open it one time with {}, then link it.", crate::widgets::controls::combo("K"))),
-            _ => Err(format!("{id} is in more than one organization. Paste the URL.")),
+            [] => Err(format!("{id} is not read yet. Open it one time with {}, then link it.", xtstack_kit::controls::combo("K"))),
+            _ => Err(format!("{id} is in more than one place. Paste the URL.")),
         }
     }
 
@@ -329,7 +332,7 @@ impl App {
             return;
         }
         let mut plan = Plan::new(
-            "LINK WORK ITEMS",
+            "Link work items",
             self.pr_line(),
             format!("Link {}", add.len()),
             Write::LinkItems { pr, add, remove: Vec::new(), before: Vec::new() },
@@ -348,7 +351,7 @@ impl App {
         });
         let remove = vec![Spot { place, id: item.id }];
         let mut plan = Plan::new(
-            "REMOVE LINK",
+            "Remove link",
             self.pr_line(),
             format!("Unlink {}", item.id),
             Write::LinkItems { pr, add: Vec::new(), remove, before: Vec::new() },
@@ -392,7 +395,7 @@ impl App {
             return;
         }
         let mut plan =
-            Plan::new("EDIT PULL REQUEST", self.pr_line(), "Save the text".into(), Write::EditPr { pr, edit }).then(Then::Pr(key));
+            Plan::new("Edit pull request", self.pr_line(), "Save the text".into(), Write::EditPr { pr, edit }).then(Then::Pr(key));
         if old_title != new_title {
             plan = plan.row("Title", &old_title, &new_title);
         }
@@ -408,7 +411,7 @@ impl App {
         let name = |draft: bool| if draft { "Draft" } else { "Published" };
         let edit = PrEdit { draft: Some(!draft), ..PrEdit::default() };
         let plan = Plan::new(
-            if draft { "PUBLISH PULL REQUEST" } else { "MARK AS DRAFT" },
+            if draft { "Publish pull request" } else { "Mark as draft" },
             self.pr_line(),
             if draft { "Publish" } else { "Mark as draft" }.into(),
             Write::EditPr { pr, edit },
@@ -443,14 +446,15 @@ impl App {
         let seen = overview.latest();
         let yes = |on: bool| if on { "Yes" } else { "No" };
         let (title, button, how) = if merge.auto {
-            ("SET AUTO-COMPLETE", "Set auto-complete", Finish::AutoComplete { seen, options })
+            ("Set auto-complete", "Set auto-complete", Finish::AutoComplete { seen, options })
         } else {
-            ("COMPLETE PULL REQUEST", "Complete", Finish::Complete { seen, options })
+            ("Complete pull request", "Complete", Finish::Complete { seen, options })
         };
         let branch = format!("{} into {}", overview.pr.source_branch, overview.pr.target_branch);
         let waiting: Vec<String> = overview.blockers().map(|c| format!("{} ({})", c.name, check_name(c.state).to_lowercase())).collect();
         let conflicts = overview.merge == "conflicts";
-        let message_shown = if message.is_empty() { "Azure DevOps default" } else { message.as_str() };
+        let service = Provider::of(&overview.pr.org).name();
+        let message_shown = if message.is_empty() { "Default message" } else { message.as_str() };
         let mut plan = Plan::new(title, self.pr_line(), button.into(), Write::Finish { pr, how })
             .row("Merge", "", &branch)
             .row("Merge type", "", strategy_name(merge.strategy))
@@ -465,10 +469,10 @@ impl App {
         if merge.auto {
             if waiting.is_empty() {
                 if !conflicts {
-                    warn.push("All policies pass now, so Azure DevOps can merge at once.".into());
+                    warn.push(format!("All policies pass now, so {service} can merge at once."));
                 }
             } else {
-                warn.push(format!("Azure DevOps merges when these pass: {}.", waiting.join(", ")));
+                warn.push(format!("{service} merges when these pass: {}.", waiting.join(", ")));
             }
         }
         if !warn.is_empty() {
@@ -483,9 +487,9 @@ impl App {
     pub fn plan_finish(&mut self, how: Finish) {
         let (Some(pr), Some(key)) = (self.write_or_reader_key(), self.open_key()) else { return };
         let (title, button, old, new) = match how {
-            Finish::Abandon => ("ABANDON PULL REQUEST", "Abandon", "Active", "Abandoned"),
-            Finish::Reactivate => ("REACTIVATE PULL REQUEST", "Reactivate", "Abandoned", "Active"),
-            Finish::CancelAutoComplete => ("CANCEL AUTO-COMPLETE", "Cancel auto-complete", "Auto-complete", "Manual"),
+            Finish::Abandon => ("Abandon pull request", "Abandon", "Active", "Abandoned"),
+            Finish::Reactivate => ("Reactivate pull request", "Reactivate", "Abandoned", "Active"),
+            Finish::CancelAutoComplete => ("Cancel auto-complete", "Cancel auto-complete", "Auto-complete", "Manual"),
             _ => return,
         };
         let danger = how == Finish::Abandon;
@@ -607,7 +611,7 @@ impl App {
                 .current_project()
                 .cloned()
                 .or_else(|| self.projects.iter().find(|p| self.prs.iter().any(|r| r.org == p.org && r.project == p.project)).cloned())
-                .or_else(|| self.projects.first().cloned());
+                .or_else(|| self.projects_for(Screen::PrList).first().map(|p| (*p).clone()));
             let Some(choice) = choice else { return };
             self.pulls.new = Some(NewPull {
                 place: Project { org: choice.org, project: choice.project, account: choice.accounts.first().cloned().unwrap_or_default() },
@@ -644,7 +648,9 @@ impl App {
     }
 
     pub fn set_pull_place(&mut self, choice: usize) {
-        let (Some(choice), Some(new)) = (self.projects.get(choice).cloned(), &mut self.pulls.new) else { return };
+        let (Some(choice), Some(new)) = (self.projects_for(Screen::PrList).get(choice).map(|p| (*p).clone()), &mut self.pulls.new) else {
+            return;
+        };
         new.place = Project { org: choice.org, project: choice.project, account: choice.accounts.first().cloned().unwrap_or_default() };
         for text in [&mut new.repo, &mut new.source, &mut new.target] {
             text.clear();
@@ -703,7 +709,7 @@ impl App {
             return Some(format!("The description has {long} characters. The limit is {PR_TEXT_LIMIT}."));
         }
         let bad = new.items.text.split([' ', ',', ';', '\n']).filter(|w| !w.is_empty()).find(|w| self.pull_item(w).is_none());
-        bad.map(|word| format!("{word} is not a work item ID of {}.", new.place.org))
+        bad.map(|word| format!("{word} is not a work item ID of {}.", org_name(&new.place.org)))
     }
 
     fn pull_item(&self, word: &str) -> Option<u32> {
@@ -741,8 +747,8 @@ impl App {
         let items = new.items.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
         let nobody = |text: String| if text.is_empty() { "None".to_owned() } else { text };
         let mut plan = Plan::new(
-            "CREATE PULL REQUEST",
-            format!("{} / {} \u{00B7} {}", place.org, place.project, new.repo),
+            "Create pull request",
+            format!("{} \u{00B7} {}", place_name(&place.org, &place.project), new.repo),
             "Create pull request".into(),
             Write::CreatePr(new.clone()),
         )

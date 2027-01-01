@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::TextEdit;
-use rune_kit::ComboboxState;
 use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::model::Project;
 use xtstack_core::work_items::read_item_lists::TaskFilter;
+use xtstack_kit::base::ComboboxState;
 
 use crate::app::{App, Screen};
 use crate::data::read_queue_state::{Want, at};
@@ -220,7 +220,7 @@ impl App {
             return "Looking for people.".into();
         }
         if places.iter().all(|p| self.library.failed.contains_key(&Want::People(at(&p.org, &p.project), words.clone()))) {
-            return "The people search is not allowed for this PAT. Type a full sign-in name, or choose a person that the app has seen."
+            return "The people search is not allowed for this account. Type a full sign-in name, or choose a person that the app has seen."
                 .into();
         }
         "Nobody matches.".into()

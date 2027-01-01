@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
 use rune::{El, Tx, col, row};
-use rune_kit::{Combobox, ComboboxOption, ComboboxState, Kit};
+use xtstack_kit::base::{Combobox, ComboboxOption, ComboboxState, Kit};
 
 use crate::app::App;
-use crate::widgets::controls::{avatar_at, avatar_fallback, chevron, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::body_style;
 use crate::work_items::field_picker_state::Slot;
+use xtstack_kit::controls::{avatar_at, avatar_fallback, avatar_image, boxed, chevron, words};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::body_style;
 
 pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
@@ -24,8 +24,8 @@ pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
     let name = s.slot_name(slot);
     let person = slot.is_person();
     let has_person = person && !caption.is_empty() && caption != "Nobody" && caption != "Not set";
-    // A quiet field-style trigger: one bottom hairline (marker while its list is open), a soft
-    // hover tint, and a square avatar for people. No box, no outline.
+    // A field-style trigger: a rounded box like the other pickers (the marker edge while its list
+    // is open), a soft hover tint, and a small avatar for people.
     let mut trigger = row()
         .key(slot.key())
         .items_center()
@@ -35,14 +35,13 @@ pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
         .hover_fill(t.ink.alpha(0.06))
         .label(format!("{name}: {caption}"));
     trigger = if small {
-        trigger.h(24.0).min_w(24.0).justify_center().radius(2.0).label("Mention a person").help("Mention a person").child(words(
+        trigger.h(24.0).min_w(24.0).justify_center().radius(corner::CHIP).label("Mention a person").help("Mention a person").child(words(
             caption,
             body_style(),
             t.second,
         ))
     } else {
-        let mut trigger =
-            trigger.w_full().h(30.0).px(space::SM).border_sides([0.0, 0.0, 1.0, 0.0], if open { t.marker } else { t.outline });
+        let mut trigger = boxed(k, open, trigger).w_full().h(30.0).px(space::MD);
         if has_person {
             trigger = trigger.child(avatar_at(s, k, &caption, 22.0));
         }
@@ -72,11 +71,7 @@ pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
                 return None;
             }
             let key = format!("avatar:{}", label.trim().to_lowercase());
-            Some(if let Some(image) = avatars.get(&key) {
-                rune::el().size(18.0, 18.0).radius(0.0).clip_rounded(0.0).a11y_hidden().pixels_fit(image.pixels(), rune::SurfaceFit::Fill)
-            } else {
-                avatar_fallback(&leading_k, label, 18.0)
-            })
+            Some(if let Some(image) = avatars.get(&key) { avatar_image(image, 18.0) } else { avatar_fallback(&leading_k, label, 18.0) })
         });
     }
     combo.build(k, layer)
@@ -94,7 +89,7 @@ pub fn tags(s: &App, k: &Kit, slot: Slot, have: &[String], layer: &mut Vec<El>) 
                 .px(space::SM)
                 .gap(space::SM)
                 .items_center()
-                .radius(2.0)
+                .radius(corner::CHIP)
                 .border(1.0, t.hairline)
                 .hover_fill(t.ink.alpha(0.06))
                 .role("button")
@@ -106,5 +101,5 @@ pub fn tags(s: &App, k: &Kit, slot: Slot, have: &[String], layer: &mut Vec<El>) 
                 .child(words("\u{00D7}", body_style(), t.second)),
         );
     }
-    col().w_full().child(line).child(chooser(s, k, slot, layer))
+    col().w_full().children((!have.is_empty()).then_some(line)).child(chooser(s, k, slot, layer))
 }

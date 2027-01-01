@@ -14,13 +14,35 @@ impl App {
         ev.key == Key::Enter && ev.mods.cmd && self.on_key(ev, tx)
     }
 
+    /// The keys of the project tabs. All projects does not close, so Cmd+W closes the window there.
+    fn on_tab_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let of = |plain: char, shifted: char| ev.mods.shift && (ev.is_command(plain) || ev.is_command(shifted));
+        let turn = ev.key == Key::Tab && ev.mods.ctrl && !ev.mods.alt;
+        if turn || of(']', '}') || of('[', '{') {
+            self.step_tab(if turn { !ev.mods.shift } else { of(']', '}') });
+        } else if ev.is_command('w') && !ev.mods.shift && self.tabs.active() != ALL_PROJECTS {
+            self.close_active_tab();
+        } else {
+            return false;
+        }
+        self.focus_screen(tx);
+        true
+    }
+
     pub fn on_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let covered = self.has_dialog() || self.is_choosing() || self.switcher.is_open();
+        // Without this, Cmd+W in a dialog of a project tab closes the window.
+        if covered && ev.is_command('w') && self.tabs.active() != ALL_PROJECTS {
+            return true;
+        }
         if self.show_errors || self.show_keys || self.leaving || self.keyring.removing.is_some() || self.is_choosing() {
             return false;
         }
         if ev.key == Key::Enter && ev.mods.cmd {
             if let Some(form) = &self.create {
                 if form.review.is_some() { self.confirm_create() } else { self.review_create() }
+            } else if self.runs.start.is_some() {
+                self.confirm_task(tx);
             } else if self.plan.is_some() {
                 self.confirm_plan();
             } else if self.many.is_some() {
@@ -86,8 +108,17 @@ impl App {
             self.open_switcher(tx);
             return true;
         }
+        if ev.is_command('t') && !ev.mods.shift {
+            if !self.switcher.is_open() {
+                self.open_switcher(tx);
+            }
+            return true;
+        }
         if self.switcher.is_open() {
             return false;
+        }
+        if self.on_tab_key(ev, tx) {
+            return true;
         }
         if ev.is_command('0') {
             self.choose_project(ALL_PROJECTS);
@@ -112,9 +143,16 @@ impl App {
             self.copy_link(tx);
             return true;
         }
-        for (digit, screen) in
-            [('1', Screen::Home), ('2', Screen::Work), ('3', Screen::PrList), ('4', Screen::Sprint), ('5', Screen::Query)]
-        {
+        for (digit, screen) in [
+            ('1', Screen::Home),
+            ('2', Screen::Work),
+            ('3', Screen::PrList),
+            ('4', Screen::Sprint),
+            ('5', Screen::Query),
+            ('6', Screen::Board),
+            ('7', Screen::Repos),
+            ('8', Screen::Runs),
+        ] {
             if ev.is_command(digit) {
                 self.show(screen, tx);
                 return true;
@@ -126,12 +164,13 @@ impl App {
             self.show_keys = true;
             return true;
         }
-        if plain
-            && ev.key == Key::Text("x".into())
-            && self.can_write()
-            && matches!(self.screen, Screen::Work | Screen::Sprint | Screen::Query)
+        if plain && ev.key == Key::Text("x".into()) && matches!(self.screen, Screen::Work | Screen::Sprint | Screen::Query | Screen::PrList)
         {
-            if let Some(key) = self.selected.clone() {
+            if self.screen == Screen::PrList {
+                if let Some(key) = self.picked_pr() {
+                    self.flip_pr_mark(&key);
+                }
+            } else if let Some(key) = self.selected.clone() {
                 self.flip_mark(&key);
             }
             return true;

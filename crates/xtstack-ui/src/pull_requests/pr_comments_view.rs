@@ -1,18 +1,20 @@
 use rune::{El, Tx, col, row};
-use rune_kit::{Kit, TextArea};
 use xtstack_core::model::{Comment, Thread, ThreadStatus};
+use xtstack_kit::base::Kit;
+use xtstack_kit::form_controls::text_area;
 
 use crate::app::{App, short_time};
 use crate::pull_requests::pr_files_view::file_name;
 use crate::pull_requests::pr_filter_state::is_open;
 use crate::pull_requests::pr_page_state::thread_name;
 use crate::pull_requests::pr_review_state::{COMPOSE_KEY, Compose, DraftComment, Target};
-use crate::widgets::buttons::{primary_or_outline, quiet};
-use crate::widgets::controls::{Look, chip, dot, field, label, note, person_avatar, pill, section_title, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_long_style, body_semibold_style, body_small_style, body_style, data_style};
+use crate::work_items::item_comments_view::comment_hint;
+use xtstack_kit::buttons::{primary_or_outline, quiet};
+use xtstack_kit::controls::{Look, card, chip, dot, field, label, note, person_avatar, pill, section_title, words};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_semibold_style, body_small_style, body_style, data_style};
 
-fn composer(k: &Kit, compose: &Compose) -> El {
+fn composer(s: &App, k: &Kit, compose: &Compose) -> El {
     let t = tone(k.dark);
     let name = match &compose.target {
         Target::Lines(range) if range.start.line != range.end.line => {
@@ -22,13 +24,8 @@ fn composer(k: &Kit, compose: &Compose) -> El {
         Target::Reply(_) => "Reply".into(),
         Target::Pr => "Comment on the pull request".into(),
     };
-    let input = TextArea::new(&compose.body)
-        .plain()
-        .width(None)
-        .auto_grow(2, 8)
+    let input = text_area(&compose.body, name.clone(), s.open_pr.as_ref().map_or("Write a comment.", |pr| comment_hint(&pr.org)), (2, 8))
         .return_inserts_newline(true)
-        .label(name.clone())
-        .placeholder("Write a comment. Paste a screenshot here.")
         .on_edit_opt(|s: &mut App| s.compose.as_mut().map(|c| &mut c.body))
         .on_input_paste(|s: &mut App, content: &rune::ClipboardContent, _: &mut Tx| s.paste_markdown(content))
         .on_key(App::on_confirm_key)
@@ -53,7 +50,7 @@ fn composer(k: &Kit, compose: &Compose) -> El {
                 "compose-cancel",
                 if compose.editing.is_some() { "Undo edit" } else { "Discard" },
                 "Esc keeps the text as a draft",
-                |s, _| s.cancel_compose(),
+                |s: &mut App, _| s.cancel_compose(),
             )),
     )
 }
@@ -79,8 +76,8 @@ fn draft_card(k: &Kit, draft: &DraftComment) -> El {
                     .key("draft-place"),
                 )
                 .child(row().grow(1.0))
-                .child(quiet(k, format!("edit-draft-{id}"), "Edit", "", move |s, tx| s.edit_draft(id, tx)))
-                .child(quiet(k, format!("remove-draft-{id}"), "Remove", "", move |s, _| s.drop_draft(id))),
+                .child(quiet(k, format!("edit-draft-{id}"), "Edit", "", move |s: &mut App, tx| s.edit_draft(id, tx)))
+                .child(quiet(k, format!("remove-draft-{id}"), "Remove", "", move |s: &mut App, _| s.drop_draft(id))),
         )
         .child(words(draft.body.clone(), body_long_style(), t.ink).wrap().selectable(true))
 }
@@ -119,7 +116,7 @@ fn status_row(s: &App, k: &Kit, thread: &Thread) -> El {
             .build(k)
             .key(format!("thread-quick-{id}")),
     )
-    .child(quiet(k, format!("thread-status-{id}"), "Status", "Choose another status", move |s, _| s.status_for = Some(id)))
+    .child(quiet(k, format!("thread-status-{id}"), "Status", "Choose another status", move |s: &mut App, _| s.status_for = Some(id)))
 }
 
 fn comment_head(s: &App, k: &Kit, author: &str, verb: &str, when: &str) -> El {
@@ -155,9 +152,9 @@ fn reply_comment(s: &App, k: &Kit, thread_id: u32, index: usize, comment: &Comme
         .child(crate::widgets::prose_editor::prose(s, k, &comment.body, body_long_style()))
 }
 
-/// The replies of one thread, nested in a tinted block with a left thread rule so a reply never
-/// reads as another top-level comment. The group header and rule only appear when the thread has
-/// replies, a reply draft, or a reply composer.
+/// The replies of one thread, in a tinted block with a hairline border so a reply never reads as
+/// another top-level comment. The block only appears when the thread has replies, a reply draft or
+/// a reply composer. The count header shows only when there are replies.
 fn replies(s: &App, k: &Kit, thread: &Thread) -> Option<El> {
     let t = tone(k.dark);
     let id = thread.id;
@@ -172,12 +169,12 @@ fn replies(s: &App, k: &Kit, thread: &Thread) -> Option<El> {
         .w_full()
         .min_w(0.0)
         .gap(space::MD)
-        .pl(space::LG)
-        .pr(space::MD)
+        .px(space::LG)
         .py(space::MD)
-        .radius(2.0)
+        .radius(corner::ROW)
+        .clip_rounded(corner::ROW)
         .fill(t.ink.alpha(0.035))
-        .border_sides([0.0, 0.0, 0.0, 2.0], t.outline);
+        .border(1.0, t.hairline);
     if count > 0 {
         let name = if count == 1 { "1 reply".to_owned() } else { format!("{count} replies") };
         group =
@@ -190,7 +187,7 @@ fn replies(s: &App, k: &Kit, thread: &Thread) -> Option<El> {
         group = group.child(draft_card(k, draft).key(format!("reply-{}", draft.id)));
     }
     if let Some(compose) = s.compose.as_ref().filter(|c| c.target == Target::Reply(id)) {
-        group = group.child(composer(k, compose));
+        group = group.child(composer(s, k, compose));
     }
     Some(group)
 }
@@ -206,7 +203,7 @@ fn thread_card(s: &App, k: &Kit, thread: &Thread) -> El {
         .gap(space::SM)
         .px(space::LG)
         .py(space::MD)
-        .radius(2.0)
+        .radius(corner::CARD)
         .fill(t.panel)
         .border(1.0, t.hairline)
         .child(
@@ -227,8 +224,11 @@ fn thread_card(s: &App, k: &Kit, thread: &Thread) -> El {
         card = card.child(group);
     }
     if !composing {
-        card = card
-            .child(row().w_full().child(quiet(k, format!("reply-{id}"), "Reply", "", move |s, tx| s.start_compose(Target::Reply(id), tx))));
+        card = card.child(
+            row()
+                .w_full()
+                .child(quiet(k, format!("reply-{id}"), "Reply", "", move |s: &mut App, tx| s.start_compose(Target::Reply(id), tx))),
+        );
     }
     card
 }
@@ -295,24 +295,22 @@ pub(crate) fn comments(s: &App, k: &Kit, _layer: &mut Vec<El>) -> El {
     );
     if let Some(compose) = s.compose.as_ref().filter(|c| !matches!(c.target, Target::Reply(_))) {
         out = out.child(
-            col()
+            card(k)
                 .key("compose-pr")
-                .w_full()
                 .gap(space::SM)
+                .px(space::LG)
                 .py(space::MD)
-                .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                 .child(words(compose_place(s, compose), data_style(), t.second))
-                .child(composer(k, compose)),
+                .child(composer(s, k, compose)),
         );
     }
     for draft in s.drafts.iter().filter(|d| !matches!(d.target, Target::Reply(_))) {
         out = out.child(
-            col()
+            card(k)
                 .key(format!("draft-{}", draft.id))
-                .w_full()
                 .gap(space::XS)
+                .px(space::LG)
                 .py(space::MD)
-                .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
                 .child(words(draft_place(draft), data_style(), t.second))
                 .child(draft_card(k, draft)),
         );

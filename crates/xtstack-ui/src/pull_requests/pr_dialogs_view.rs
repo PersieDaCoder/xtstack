@@ -1,39 +1,20 @@
 use rune::{El, TextEdit, Tx, col, row};
-use rune_kit::{Dialog, Kit, TextArea, TextInput};
+use xtstack_core::connectors::provider::place_name;
+use xtstack_kit::base::Kit;
+use xtstack_kit::surfaces::dialog;
+use xtstack_kit::surfaces::dialog_body;
+use xtstack_kit::surfaces::dialog_foot;
 
 use crate::app::App;
 use crate::pull_requests::pr_page_state::strategy_name;
 use crate::pull_requests::pr_status_view::has_conflicts;
-use crate::widgets::buttons::{primary_or_outline, quiet};
-use crate::widgets::controls::{
-    Look, Picker, avatar_at, dot, fact, field, label, note, person_avatar, picker_combobox, picker_full, pill, rule, words,
+use xtstack_kit::buttons::{primary_or_outline, quiet};
+use xtstack_kit::controls::{
+    Look, Picker, avatar_at, fact, field, label, note, person_avatar, picker_combobox, picker_full, pill, rule, words,
 };
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_long_style, body_style, data_style};
-
-pub fn check_box(k: &Kit, key: &'static str, name: &'static str, on: bool, flip: fn(&mut App)) -> El {
-    let t = tone(k.dark);
-    row()
-        .key(key)
-        .h(28.0)
-        .gap(space::MD)
-        .items_center()
-        .role("checkbox")
-        .checked(on)
-        .label(name)
-        .focusable(true)
-        .on_press(move |s: &mut App| flip(s))
-        .child(
-            row()
-                .size(16.0, 16.0)
-                .items_center()
-                .justify_center()
-                .radius(2.0)
-                .border(1.0, if on { t.ink } else { t.outline })
-                .children(on.then(|| dot(t.marker))),
-        )
-        .child(words(name, body_style(), t.ink))
-}
+use xtstack_kit::form_controls::{check_line, text_area, text_input};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_style, data_style};
 
 #[allow(clippy::too_many_arguments)]
 pub fn input(
@@ -46,11 +27,7 @@ pub fn input(
     changed: fn(&mut App),
     enter: fn(&mut App),
 ) -> El {
-    let input = TextInput::new(edit)
-        .plain()
-        .width(None)
-        .placeholder(hint)
-        .label(name)
+    let input = text_input(edit, name, hint)
         .on_edit_opt(move |s: &mut App| get(s))
         .on_change(move |s: &mut App, _| changed(s))
         .on_key_preview(move |s: &mut App, ev, _: &mut Tx| {
@@ -75,13 +52,8 @@ pub fn area(
     get: fn(&mut App) -> Option<&mut TextEdit>,
     rows: (usize, usize),
 ) -> El {
-    let input = TextArea::new(edit)
-        .plain()
-        .width(None)
-        .auto_grow(rows.0, rows.1)
+    let input = text_area(edit, name, hint, (rows.0, rows.1))
         .return_inserts_newline(true)
-        .label(name)
-        .placeholder(hint)
         .on_edit_opt(move |s: &mut App| get(s))
         .build(k)
         .key(key)
@@ -103,7 +75,7 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         name: "Merge type",
         caption: strategy_name(merge.strategy).into(),
         options: choices,
-        choose: |s, i| {
+        choose: |s: &mut App, i| {
             if let (Some(strategy), Some(merge)) =
                 (s.pulls.overview.as_ref().and_then(|o| o.strategies.get(i).copied()), &mut s.pulls.merge)
             {
@@ -114,12 +86,7 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let kind = picker_combobox(s, k, choose, layer);
     let waiting = o.blockers().map(|c| c.name.clone()).collect::<Vec<_>>();
     let conflicts = has_conflicts(o);
-    let body = col()
-        .key("merge-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let body = dialog_body("merge-body")
         .child(words(format!("{} into {}", o.pr.source_branch, o.pr.target_branch), body_long_style(), t.ink).wrap())
         .children(conflicts.then(|| {
             words("Merge conflicts: this pull request cannot merge until they are resolved.", body_style(), t.danger)
@@ -128,12 +95,12 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         }))
         .children((!waiting.is_empty()).then(|| words(format!("Not passed yet: {}.", waiting.join(", ")), body_style(), t.second).wrap()))
         .child(fact(k, "Merge type", row().child(kind)))
-        .child(check_box(k, "merge-delete", "Delete source branch", merge.delete_source, |s| {
+        .child(check_line(k, "merge-delete", "Delete source branch", merge.delete_source, |s: &mut App, _| {
             if let Some(m) = &mut s.pulls.merge {
                 m.delete_source = !m.delete_source;
             }
         }))
-        .child(check_box(k, "merge-close", "Complete linked work items", merge.close_items, |s| {
+        .child(check_line(k, "merge-close", "Complete linked work items", merge.close_items, |s: &mut App, _| {
             if let Some(m) = &mut s.pulls.merge {
                 m.close_items = !m.close_items;
             }
@@ -142,22 +109,15 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             k,
             "merge-message",
             "Merge message",
-            "Empty uses the message of Azure DevOps",
+            "Empty uses the usual message of the service",
             &merge.message,
             |s| s.pulls.merge.as_mut().map(|m| &mut m.message),
             (2, 8),
         )));
-    let foot = row()
-        .w_full()
-        .gap(space::MD)
-        .child(row().grow(1.0))
-        .child(quiet(k, "merge-cancel", "Cancel", "", |s, _| s.pulls.merge = None).autofocus())
+    let foot = dialog_foot()
+        .child(quiet(k, "merge-cancel", "Cancel", "", |s: &mut App, _| s.pulls.merge = None).autofocus())
         .child(pill(k, "Review", Look::Primary).on_press(|s: &mut App| s.plan_merge()).build(k).key("merge-review"));
-    Dialog::new("merge", if merge.auto { "AUTO-COMPLETE" } else { "COMPLETE" })
-        .open(true)
-        .width(560.0)
-        .fit()
-        .body_scrollable(true)
+    dialog("merge", if merge.auto { "Auto-complete" } else { "Complete" }, 560.0)
         .child(body)
         .footer(foot)
         .on_close(|s: &mut App| s.pulls.merge = None)
@@ -167,7 +127,7 @@ pub fn merge_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
 fn branch_box(s: &App, k: &Kit, key: &'static str, name: &'static str, chosen: &str, edit: &TextEdit, source: bool) -> El {
     let t = tone(k.dark);
     if !chosen.is_empty() {
-        let change = quiet(k, format!("{key}-change"), "Change", "", move |s, tx| {
+        let change = quiet(k, format!("{key}-change"), "Change", "", move |s: &mut App, tx| {
             if let Some(new) = &mut s.pulls.new {
                 if source { new.source.clear() } else { new.target.clear() }
             }
@@ -197,6 +157,7 @@ fn branch_box(s: &App, k: &Kit, key: &'static str, name: &'static str, chosen: &
                 .h(28.0)
                 .px(space::SM)
                 .items_center()
+                .radius(corner::ROW)
                 .hover_fill(t.ink.alpha(0.06))
                 .role("button")
                 .label(branch.clone())
@@ -215,9 +176,9 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let t = tone(k.dark);
     let Some(new) = &s.pulls.new else { return };
     let places = s
-        .projects
-        .iter()
-        .map(|p| (format!("{} / {}", p.org, p.project), p.org == new.place.org && p.project == new.place.project))
+        .projects_for(crate::app::Screen::PrList)
+        .into_iter()
+        .map(|p| (place_name(&p.org, &p.project), p.org == new.place.org && p.project == new.place.project))
         .collect();
     let place = picker_full(
         s,
@@ -225,7 +186,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         Picker {
             key: "pull-place",
             name: "Project",
-            caption: format!("{} / {}", new.place.org, new.place.project),
+            caption: place_name(&new.place.org, &new.place.project),
             options: places,
             choose: |s, i| s.set_pull_place(i),
         },
@@ -251,14 +212,11 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         layer,
         498.0,
     );
-    let mut body = col()
-        .key("pull-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
-        .child(fact(k, "Project", row().w_full().child(place)))
-        .child(fact(k, "Repository", row().w_full().child(repo)));
+    let mut body = dialog_body("pull-body").child(fact(k, "Project", row().w_full().child(place))).child(fact(
+        k,
+        "Repository",
+        row().w_full().child(repo),
+    ));
     if let Some(error) = s.repos_problem() {
         body = body.child(words(error, body_style(), t.danger).key("pull-repos-error").wrap());
     }
@@ -311,7 +269,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                         .px(space::SM)
                         .gap(space::XS)
                         .items_center()
-                        .radius(2.0)
+                        .radius(corner::CHIP)
                         .border(1.0, t.outline)
                         .hover_fill(t.ink.alpha(0.05))
                         .role("button")
@@ -324,7 +282,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                         })
                         .child(label(kind, t.ink)),
                 )
-                .child(quiet(k, "pull-person-remove", "Remove", "", move |s, _| {
+                .child(quiet(k, "pull-person-remove", "Remove", "", move |s: &mut App, _| {
                     if let Some(new) = &mut s.pulls.new {
                         new.reviewers.remove(i);
                     }
@@ -358,6 +316,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                     .px(space::SM)
                     .gap(space::SM)
                     .items_center()
+                    .radius(corner::ROW)
                     .hover_fill(t.ink.alpha(0.06))
                     .role("button")
                     .label(name.clone())
@@ -368,7 +327,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             );
         }
     }
-    body = body.child(fact(k, "Reviewers", people)).child(check_box(k, "pull-draft", "Create as draft", new.draft, |s| {
+    body = body.child(fact(k, "Reviewers", people)).child(check_line(k, "pull-draft", "Create as draft", new.draft, |s: &mut App, _| {
         if let Some(new) = &mut s.pulls.new {
             new.draft = !new.draft;
         }
@@ -385,7 +344,7 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .min_w(0.0)
                 .children(problem.as_ref().map(|p| words(p.clone(), body_style(), t.second).key("pull-problem").wrap())),
         )
-        .child(quiet(k, "pull-close", "Close", "The text is kept", |s, _| s.hide_pull()))
+        .child(quiet(k, "pull-close", "Close", "The text is kept", |s: &mut App, _| s.hide_pull()))
         .child(
             primary_or_outline(k, "Review", problem.is_none())
                 .disabled(problem.is_some())
@@ -393,13 +352,5 @@ pub fn create_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("pull-review"),
         );
-    Dialog::new("pull", "NEW PULL REQUEST")
-        .open(true)
-        .width(680.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.hide_pull())
-        .build(k, layer);
+    dialog("pull", "New pull request", 680.0).child(body).footer(foot).on_close(|s: &mut App| s.hide_pull()).build(k, layer);
 }

@@ -548,9 +548,13 @@ fn the_loader_reads_home_with_get_and_queries_only() {
     assert_eq!(rows(&shown.view, GroupKind::DoneToday), [row("web 11", "Merged")]);
 
     let before = fake.urls().len();
-    let quick = HomeAsk { deep: false, marks: shown.marks, before: Some(Box::new(data.clone())), ..ask };
+    let mut shown_before = data.clone();
+    let mut foreign = data.sprints[0].clone();
+    foreign.place.org = "github:acme/rocket".into();
+    shown_before.sprints.push(foreign);
+    let quick = HomeAsk { deep: false, marks: shown.marks, before: Some(Box::new(shown_before)), ..ask };
     let again = load_home_with(&fake, found, &quick).data;
-    assert_eq!((&again.prs, &again.sprints), (&data.prs, &data.sprints));
+    assert_eq!((&again.prs, &again.sprints), (&data.prs, &data.sprints), "GitHub gives its own sprints");
     let urls = fake.urls().split_off(before);
     assert!(
         !urls.iter().any(|u| u.contains("/threads") || u.contains("/commits") || u.contains("policy") || u.contains("timeframe")),

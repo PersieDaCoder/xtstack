@@ -287,10 +287,10 @@ fn open_review(page: &mut Page) {
         s.open_pr_key(&key);
         let detail = demo::detail(s.open_pr.as_ref().unwrap());
         s.receive_detail(&key, Ok(detail));
-        let range = rune_kit::diff::LineRange {
+        let range = xtstack_kit::base::diff::LineRange {
             file: 0,
-            start: rune_kit::diff::LineRef::new(rune_kit::diff::Side::New, 19),
-            end: rune_kit::diff::LineRef::new(rune_kit::diff::Side::New, 20),
+            start: xtstack_kit::base::diff::LineRef::new(xtstack_kit::base::diff::Side::New, 19),
+            end: xtstack_kit::base::diff::LineRef::new(xtstack_kit::base::diff::Side::New, 20),
         };
         s.start_compose(xtstack_ui::app::Target::Lines(range), tx);
         s.compose.as_mut().unwrap().body = TextEdit::new("Is this right?");
