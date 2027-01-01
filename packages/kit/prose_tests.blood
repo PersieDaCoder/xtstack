@@ -1,28 +1,90 @@
 namespace kit
 
-test "markdown blocks: headings, paragraphs, items, quotes, rules and code" {
-    let src = "# Title\nFirst line\nsecond line\n\n- one\n* two\n> quoted\n---\n```\nlet x = 1\n```\n### Deep"
-    let b = kit.markdown_blocks(src)
-    assert b.len() == 8
-    assert b[0] == kit.MdBlock.Heading { level: 1, text: "Title" }
-    assert b[1] == kit.MdBlock.Paragraph { text: "First line second line" }
-    assert b[2] == kit.MdBlock.Item { text: "one" }
-    assert b[3] == kit.MdBlock.Item { text: "two" }
-    assert b[4] == kit.MdBlock.Quote { text: "quoted" }
-    assert b[5] == kit.MdBlock.Rule
-    assert b[6] == kit.MdBlock.Code { text: "let x = 1" }
-    assert b[7] == kit.MdBlock.Heading { level: 3, text: "Deep" }
+priv struct ProsePage { source: str, width: f32, opened: Vec<str> = [] }
+
+priv fn prose_page_draw(s: ProsePage, mut v: ui.View<str>) {
+    v.col("root", ui.Box { w: .Fixed { pt: s.width }, h: .Hug }, |mut v| {
+        kit.prose(mut v, "text", s.source, s.width, kit.default_theme(true), |url: str| -> str { url.clone() }, |mut v: ui.View<str>, move key: str, move src: str, move _alt: str| -> bool {
+            if src != "known.png" { return false }
+            v.rect(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 30.0 } })
+            true
+        })
+    })
 }
 
-test "a code block that is not closed still shows its text" {
-    let b = kit.markdown_blocks("```\nopen code")
-    assert b.len() == 1
-    assert b[0] == kit.MdBlock.Code { text: "open code" }
+priv fn prose_page_on(mut s: ProsePage, move url: str, move cmds: ui.Cmds<str>) -> ui.Cmds<str> {
+    s.opened.push(url)
+    cmds
 }
 
-test "two levels of heading are level 2 and 2 hashes are not a title" {
-    let b = kit.markdown_blocks("## Section\n\n#Top")
-    assert b.len() == 2
-    assert b[0] == kit.MdBlock.Heading { level: 2, text: "Section" }
-    assert b[1] == kit.MdBlock.Heading { level: 1, text: "Top" }
+/// The drawn texts, each with its place and its font, in the order of the drawing.
+priv fn prose_page_texts(w: ui.Scene<str>) -> Vec<(str, ui.Rect, ui.Font)> {
+    let out: Vec<(str, ui.Rect, ui.Font)> = []
+    let d = w.slab.v.decl
+    for i in 0..d.id.len() {
+        if d.text_len[i] == 0 { continue }
+        let from = d.text_at[i].to_u64()
+        let words = std.text.from_utf8_lossy(d.bytes.view_of()[from..from + d.text_len[i].to_u64()])
+        out.push((words, w.rect_of(d.id[i]) ?? ui.Rect.zero(), d.font[i]))
+    }
+    out
+}
+
+priv fn prose_page_open(app: ProsePage) -> ui.Scene<str> {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<str>(512u64, 900.0, 900.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, text, prose_page_draw)
+    w
+}
+
+test "prose: bold and code have their own font, and a press of a link sends its address" {
+    let app = ProsePage { source: "Show the **newest** entry, see [the plan](https://x.test/plan) and `limit`.", width: 600.0 }
+    let w = prose_page_open(app)
+    let texts = prose_page_texts(w)
+    let line: str = ""
+    for (words, _, _) in texts { line.push(words) }
+    assert line == "Show the newest entry, see the plan and limit."
+    for (words, at, font) in texts {
+        if words == "newest" { assert font.face == ui.FACE_SEMIBOLD }
+        if words == "limit" { assert font.face == kit.FACE_CODE }
+        if words == "the plan" {
+            let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
+            w.input_with(mut app, ui.Input.Move { x, y }, prose_page_draw, prose_page_on)
+            w.input_with(mut app, ui.Input.Down { x, y }, prose_page_draw, prose_page_on)
+            w.input_with(mut app, ui.Input.Up { x, y }, prose_page_draw, prose_page_on)
+        }
+    }
+    assert app.opened == ["https://x.test/plan"]
+}
+
+test "prose: a line with many looks wraps inside its width and keeps its words" {
+    let source = "One **two three** four [five six seven](https://x.test) eight nine **ten** eleven twelve https://x.test/a/very/long/address/that/has/no/space/at/all end"
+    for width in [90.0f32, 150.0, 333.0] {
+        let w = prose_page_open(ProsePage { source: source.clone(), width })
+        let all: str = ""
+        let rows: Vec<f32> = []
+        for (words, at, _) in prose_page_texts(w) {
+            all.push(words)
+            assert at.x + at.w <= width + 6.0
+            if !rows.contains(at.y) { rows.push(at.y) }
+        }
+        assert all.replace(" ", "") == "Onetwothreefourfivesixseveneightnineteneleventwelvehttps://x.test/a/very/long/address/that/has/no/space/at/allend"
+        assert rows.len() > 1
+    }
+}
+
+test "prose: numbers, boxes, breaks, a picture and the words of a missing picture are drawn" {
+    let w = prose_page_open(ProsePage { source: "9. nine\n10. ten\n\n- [x] done\n\n**a**\nb\n\n![one](known.png)\n\n![two](gone.png)", width: 400.0 })
+    let texts = prose_page_texts(w)
+    let seen: Vec<str> = []
+    for (words, _, _) in texts { seen.push(words.clone()) }
+    for want in ["9.", "10.", "nine", "ten", "done", "a", "b", "two"] { assert seen.contains(want) }
+    assert !seen.contains("one")
+}
+
+test "prose: a wide table stays inside the text" {
+    let w = prose_page_open(ProsePage { source: "| Name | What it does |\n| --- | --- |\n| **Filter** | It keeps the rows that the user asked for, and nothing else |", width: 260.0 })
+    for (_, at, _) in prose_page_texts(w) { assert at.x + at.w <= 266.0 }
 }
