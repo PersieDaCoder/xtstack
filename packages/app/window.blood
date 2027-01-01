@@ -136,15 +136,25 @@ priv fn give_focus(mut st: Stage, mut scene: ui.Scene<gui.Msg>, id: ui.Id) {
     ui.dispatch_with(mut scene, mut st, .Nothing, stage_draw, stage_on)
 }
 
-priv fn do_act(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, move act: gui.WindowAct) needs { ui.WindowHost } {
+priv fn do_act(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, move act: gui.WindowAct) needs { ui.WindowHost, ui.desktop.Host } {
     match move act {
         .Focus(key) => if gui.find_key(scene.slab.v.decl, key) is .Some(at) { give_focus(mut st, mut scene, scene.slab.v.decl.id[at]) },
         .FocusId(id) => give_focus(mut st, mut scene, id),
         .Blur => give_focus(mut st, mut scene, ui.Id.none()),
         .Reveal(key) => show_element(mut scene, key),
         .Copy(text) => if !sh.clipboard_write(text) { st.app.notice = .Some("The text was not copied: the clipboard is not available.") },
-        .Paste(pad) => if sh.clipboard_read() is .Some(text) { st.send(mut scene, gui.Msg.Items(.CreatePasted(pad, text.clone()))) },
-        .PasteForm(key) => if sh.clipboard_read() is .Some(text) { st.send(mut scene, gui.Msg.Area(.Pasted(key, text.clone()))) },
+        .Paste(pad) => {
+            st.app.paste_pad(pad, pasted_now(sh, false), mut st.tx)
+            scene.invalidate()
+        },
+        .PasteForm(key) => {
+            st.app.paste_form(key, pasted_now(sh, false), mut st.tx)
+            scene.invalidate()
+        },
+        .PasteFile => {
+            st.app.paste_here(pasted_now(sh, true), mut st.tx)
+            scene.invalidate()
+        },
         .Raise => sh.set_visible(true),
         .FullScreen => { let _ = ui.WindowHost.toggle_fullscreen(sh.host_handle()) },
         .Quit => st.quit = true,
@@ -176,7 +186,7 @@ priv fn Stage.keep_exits(mut st: Stage, mut scene: ui.Scene<gui.Msg>) {
 }
 
 /// Draws, and does what the state asked of the window, until nothing is left to do.
-pub fn Stage.settle(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>) needs { ui.WindowHost } {
+pub fn Stage.settle(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>) needs { ui.WindowHost, ui.desktop.Host } {
     for _ in 0..8 {
         st.watch_hover(scene)
         st.keep_exits(mut scene)
@@ -232,7 +242,7 @@ priv fn Stage.event(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Ms
 
 /// One turn of the window: the timers, the clock of the state, a frame, and the events that came. `longest` limits the
 /// wait for an event, in milliseconds. False when the window must close.
-pub fn Stage.turn(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, longest: u64) -> bool needs { ui.WindowHost, std.sys.Clock } {
+pub fn Stage.turn(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, longest: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Clock } {
     st.look(scene, false)
     st.app.glide = st.tx.now < st.glide_until
     if st.help_due != 0 && st.tx.now >= st.help_due {
@@ -282,8 +292,8 @@ pub fn open_window(mut st: Stage, mode: ui.SurfaceMode, fonts: str) -> Option<ui
 
 pub fn window_mode() -> ui.SurfaceMode { .Standard { tabbed: true, min_w_pt: MIN_W, min_h_pt: MIN_H } }
 
-/// Runs the demo until its window closes. Links open in the browser; nothing else leaves the window.
-pub fn run_demo(fonts: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+/// Runs the demo until its window closes. Links open in the browser, and `xtstack gui --demo` moves the window.
+pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     let st = demo_stage()
     if system_dark() is .Some(dark) { st.app.was_dark = dark }
     st.fonts = fonts.clone()
@@ -299,14 +309,36 @@ pub fn run_demo(fonts: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sy
     // pickers take them when they are there (see `scanned_choices`).
     let folders = platform.font_folders()
     let found = std.sync.Channel.new<Vec<platform.FontFamily>>(1)
+    let asks = std.sync.Channel.unbounded<gui.Msg>()
+    let lanes = agent_lanes()
+    let stop = std.sync.Atomic.new(0u32)
+    let wake = make_wake()
+    let watch = sh.watch_fd(wake.read)
+    let longest = if watch.is_some() { TICK_MS.to_u64() } else { LOOK_EACH_MS }
+    // Without a home folder the demo has no place to listen.
+    let at: Option<platform.ChannelAddress> = match platform.Folders.find() { .Some(own) => .Some(platform.ChannelAddress.new(own.data, true)), .None => .None }
+    let own = at.clone()
     scope {
+        let agents = fork {
+            let post = asks.sink()
+            if at is .Some(place) { serve_agents(place, lanes, post, wake, stop) }
+            post.release()
+        }
         let sink = found.sink()
         let scan = fork {
             let mine = sink.share()
             let _sent = mine.send(platform.installed_font_families_in(folders.clone()))
             mine.release()
         }
-        while st.turn(mut sh, mut scene, TICK_MS.to_u64()) {
+        while st.turn(mut sh, mut scene, longest) {
+            if wake.answer() && watch is .Some(w) { let _ = w.rearm() }
+            loop {
+                let got = asks.try_recv()
+                let .Ok(msg) = move got else { break }
+                st.look(scene, false)
+                st.send(mut scene, move msg)
+            }
+            st.tell_agents(lanes)
             if found.try_recv() is .Ok(list) {
                 st.send(mut scene, gui.Msg.Settings(.FontsFound(scanned_choices(list))))
             }
@@ -315,12 +347,23 @@ pub fn run_demo(fonts: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sy
             for job in move jobs {
                 if job is .OpenUrl(url) {
                     if platform.open_link(url) is .Err(text) { st.send(mut scene, .Host(.Trouble(text.clone()))) }
+                    continue
                 }
+                let DeskStep { replies, rest } = desk_job(move job)
+                for reply in move replies { st.send(mut scene, .Host(move reply)) }
+                if rest is .Some(other) { for reply in program_job(other) { st.send(mut scene, .Host(reply.clone())) } }
             }
+            st.read_orders(mut scene)
         }
         let _done = scan.join()
         sink.release()
+        if own is .Some(place) { end_agents(place, lanes, stop) }
+        std.tasks.Task.join_ok(move agents)
     }
+    if watch is .Some(w) { w.close() }
+    wake.close()
+    for lane in move lanes { lane.release() }
+    asks.release()
     found.release()
     true
 }

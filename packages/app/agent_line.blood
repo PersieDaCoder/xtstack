@@ -1,0 +1,73 @@
+/// Ported from `gui_channel.rs`: answers `xtstack gui`. A caller waits on its own lane, and every act runs on the window's
+/// thread, in the order it arrives there (`gui_step` of the state).
+namespace app
+
+/// How many callers wait at the same time.
+pub const AGENT_LANES: u64 = 4
+/// A window that does not answer this long after the wait of the caller hangs, or closes. In seconds.
+const HANG_SECS: u64 = 5
+/// The tickets stay below the limit of `u32`, with room for the lane.
+const TICKETS: u64 = 1000000000
+
+/// The reply for one caller, as the line that goes out.
+pub struct AgentReply { pub ticket: u32, pub text: str }
+
+/// One reply line for each lane.
+pub fn agent_lanes() -> Vec<std.sync.Channel<AgentReply>> {
+    let out: Vec<std.sync.Channel<AgentReply>> = []
+    for _ in 0..AGENT_LANES { out.push(std.sync.Channel.unbounded<AgentReply>()) }
+    out
+}
+
+/// Gives one request to the window, and waits for its reply.
+pub fn agent_answer(lane: u64, asked: str, post: std.sync.Sink<gui.Msg>, wake: WakePipe, back: std.sync.Channel<AgentReply>) -> str needs { Posix } {
+    let read: Result<core.GuiAsk, std.json.Bad> = try std.json.decode<core.GuiAsk>(asked)
+    let .Ok(ask) = read else {
+        return std.json.encode(core.GuiReply.Error("This XTStack does not know the command. Use the same version of xtstack and the app."))
+    }
+    let patience = (HANG_SECS + (if ask.wait { core.WAIT_SECS } else { 0 })) * 1000000000
+    let ticket = (std.sync.next_unique_id() % TICKETS * AGENT_LANES + lane).to_u32()
+    let _ = post.send(gui.Msg.Host(.Gui { ticket, ask: ask.clone() }))
+    wake.call()
+    // A reply that came too late for the caller before this one is not for this one.
+    while back.recv_timeout(patience) is .Ok(reply) {
+        if reply.ticket == ticket { return reply.text.clone() }
+    }
+    std.json.encode(core.GuiReply.Error("XTStack does not answer. Look at its window."))
+}
+
+priv fn serve_at(at: platform.ChannelAddress, lanes: [std.sync.Channel<AgentReply>], post: std.sync.Sink<gui.Msg>, wake: WakePipe, stop: std.sync.Atomic<u32>) -> Result<(), platform.ChannelError> needs { Posix, platform.XtPipe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // The named pipe of Windows makes a new end for each caller by itself, in one lane.
+    if std.os.target() is .Windows {
+        return try platform.win_channel_serve(at.path, stop, { asked => agent_answer(0, asked, post, wake, lanes[0]) })
+    }
+    let bound = try platform.channel_bind(at)
+    match move bound {
+        .Ok(listener) => {
+            std.tasks.for_n_unordered(AGENT_LANES, AGENT_LANES) { lane => platform.serve_lane(listener, stop, { asked => agent_answer(lane, asked, post, wake, lanes[lane]) }) }
+            let _ = try std.sys.Fs.close(move listener)
+            .Ok(())
+        },
+        .Err(error) => .Err(error),
+    }
+}
+
+/// Answers the callers until `end_agents`. Says on the error output when they cannot reach this window.
+pub fn serve_agents(at: platform.ChannelAddress, lanes: [std.sync.Channel<AgentReply>], post: std.sync.Sink<gui.Msg>, wake: WakePipe, stop: std.sync.Atomic<u32>) needs { Posix, platform.XtPipe, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if serve_at(at, lanes, post, wake, stop) is .Err(error) { std.sys.Stdio.eprintln("xtstack: agents cannot reach this window: ${error.text}") }
+}
+
+/// Sends the replies of the state to their callers.
+pub fn Stage.tell_agents(mut st: Stage, lanes: [std.sync.Channel<AgentReply>]) {
+    let done = move st.tx.gui
+    st.tx.gui = []
+    for (ticket, reply) in move done {
+        let _ = lanes[ticket.to_u64() % AGENT_LANES].send(AgentReply { ticket, text: std.json.encode(reply) })
+    }
+}
+
+/// Lets `serve_agents` end. A caller that still waits is told that the window does not answer.
+pub fn end_agents(at: platform.ChannelAddress, lanes: [std.sync.Channel<AgentReply>], stop: std.sync.Atomic<u32>) needs { platform.XtPipe, std.os.Libc, std.sys.Fs } {
+    for lane in lanes { lane.close() }
+    platform.channel_stop(at, AGENT_LANES, stop)
+}

@@ -29,7 +29,7 @@ priv fn day_now(now: i64, offset: i64) -> core.Day {
     core.Day.from_iso(core.iso_at(now + offset)) ?? gui.today()
 }
 
-/// Says to the state what the hub does for it. The notifications of the system are not ported yet.
+/// Says to the state what the hub does for it.
 priv fn switch_on(mut s: gui.App) {
     s.loader = true
     s.item_loader = true
@@ -42,6 +42,7 @@ priv fn switch_on(mut s: gui.App) {
     s.dash.keeper = true
     s.dash.flusher = true
     s.dash.auditor = true
+    s.dash.notifier = true
     s.live.loader = true
     s.live.lister = true
     s.out.writer = true
@@ -90,7 +91,7 @@ priv fn flush(chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, tick
 
 /// Starts one effect of the state. What must keep its order is done here: a list that is asked for after `Forget`
 /// must not get an old reply, and the app may end after `Flush`.
-priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, folders: platform.Folders) needs { core.Web, std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     match move job {
         .OpenUrl(url) => if platform.open_link(url) is .Err(text) { st.send(mut scene, .Host(.Trouble(text.clone()))) },
         .Forget => core.Web.stale(),
@@ -102,19 +103,23 @@ priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect
             .Some(reply) => st.send(mut scene, .Host(move reply)),
             .None => {},
         },
-        other => { let _ = jobs.send(move other) },
+        other => {
+            let DeskStep { replies, rest } = desk_job(move other)
+            for reply in move replies { st.send(mut scene, .Host(move reply)) }
+            if rest is .Some(later) { let _ = jobs.send(move later) }
+        },
     }
 }
 
 /// Starts all that the state asked for in the last turn.
-priv fn Stage.start_jobs(mut st: Stage, mut scene: ui.Scene<gui.Msg>, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, folders: platform.Folders) needs { core.Web, std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn Stage.start_jobs(mut st: Stage, mut scene: ui.Scene<gui.Msg>, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let todo = move st.jobs
     st.jobs = []
     for job in move todo { do_job(mut st, mut scene, move job, jobs, chores, acks, folders) }
 }
 
 /// One worker: does the effects that come, one after the other, until there are no more.
-priv fn work(hub: Hub, wake: WakePipe, env: std.sys.EnvMap, jobs: std.sync.Receiver<gui.Effect>) needs { Direct, Posix, core.Desk, core.Web, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+priv fn work(hub: Hub, wake: WakePipe, env: std.sys.EnvMap, jobs: std.sync.Receiver<gui.Effect>) needs { Direct, Posix, core.Desk, core.Web, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, platform.XtBanner } {
     provide { std.sys.Env.Fixed(env.clone()) } {
         loop {
             let got: Result<gui.Effect, std.sync.ChannelClosed> = try jobs.recv()
@@ -129,7 +134,7 @@ priv fn work(hub: Hub, wake: WakePipe, env: std.sys.EnvMap, jobs: std.sync.Recei
 
 /// Runs the window on live data while `go_on` says so. All that was kept is on the disk when it ends. `hard` then ends
 /// the program at once, as the Rust app does: a read that is still on its way keeps nobody waiting.
-pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, folders: platform.Folders, hard: bool, go_on: |mut Stage| -> bool) needs { Direct, Posix, core.Desk, core.Web, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, folders: platform.Folders, hard: bool, go_on: |mut Stage| -> bool) needs { Direct, Posix, core.Desk, core.Web, platform.XtBanner, platform.XtPipe, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let answers = std.sync.Channel.unbounded<gui.Msg>()
     let jobs = std.sync.Channel.unbounded<gui.Effect>()
     let chores = std.sync.Channel.unbounded<Chore>()
@@ -140,7 +145,15 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
     let shelf = core.Shelf.new(folders.data)
     // A worker cannot ask the system for the environment, so it gets a copy.
     let env = std.sys.Env.snapshot()
+    let lanes = agent_lanes()
+    let at = platform.ChannelAddress.new(folders.data, false)
+    let stop = std.sync.Atomic.new(0u32)
     scope {
+        let agents = fork {
+            let post = answers.sink()
+            serve_agents(at, lanes, post, wake, stop)
+            post.release()
+        }
         let crew = fork {
             let hub = Hub { data: folders.data.clone(), audit: std.path.join(folders.config, "audit.jsonl"), post: answers.sink(), chores: chores.sink() }
             jobs.with_receiver({ line => std.tasks.for_n_unordered(CREW, CREW) { _i => work(hub, wake, env, line) } })
@@ -163,7 +176,10 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
                 let .Ok(msg) = move got else { break }
                 st.send(mut scene, move msg)
             }
+            st.take_clicks(mut scene)
+            st.tell_agents(lanes)
             st.start_jobs(mut scene, jobs, chores, acks, folders)
+            st.read_orders(mut scene)
         }
         // The last turn may still have asked for something, such as to keep a draft.
         let last = move st.tx.effects
@@ -172,6 +188,8 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
         st.start_jobs(mut scene, jobs, chores, acks, folders)
         flush(chores, acks, std.sync.next_unique_id())
         if hard { std.os.exit(0) }
+        end_agents(at, lanes, stop)
+        std.tasks.Task.join_ok(move agents)
         jobs.close()
         std.tasks.Task.join_ok(move crew)
         chores.close()
@@ -179,6 +197,7 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
     }
     if watch is .Some(w) { w.close() }
     wake.close()
+    for lane in move lanes { lane.release() }
     answers.release()
     jobs.release()
     chores.release()
@@ -186,11 +205,14 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
 }
 
 /// Opens the window with the accounts of this user, until it closes. False when the window cannot open.
-pub fn run_live(fonts: str, folders: platform.Folders) -> bool needs { Direct, Posix, core.Desk, core.Web, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+pub fn run_live(fonts: str, folders: platform.Folders) -> bool needs { Direct, Posix, core.Desk, core.Web, platform.XtBanner, platform.XtPipe, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let st = live_stage(folders)
     if st.app.theme.is_none() && system_dark() is .Some(dark) { st.app.was_dark = dark }
     st.fonts = fonts.clone()
+    // macOS gives the click that started the app only to a program that listens before its window opens.
+    let _ = try ui.desktop.poll_notification_click()
     let .Some(opened) = open_window(mut st, window_mode(), fonts) else { return false }
+    platform.ask_for_banners()
     let sh = opened
     defer sh.close()
     let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)

@@ -45,7 +45,7 @@ priv fn lw_folders(root: str) -> platform.Folders {
 }
 
 /// Runs the live window without a screen until `go_on` stops it. The state is given back to look at.
-priv fn lw_run(folders: platform.Folders, go_on: |mut Stage| -> bool) -> Option<Stage> needs { core.Web, core.Vault, Posix, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+priv fn lw_run(folders: platform.Folders, go_on: |mut Stage| -> bool) -> Option<Stage> needs { std.sys.Stdio, core.Web, core.Vault, Posix, platform.XtBanner, platform.XtPipe, ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     provide { core.Web.Cached(.Off), core.Web.Reuse, core.Connector.Route } {
         provide { core.Desk.Live(folders.config.clone(), .None), Direct.Live } {
             provide { core.Web.Shared(SHARE_MS) } {
@@ -73,7 +73,7 @@ priv fn lw_count(asked: [core.HttpRequest], part: str) -> u64 {
 }
 
 test "the live window starts on Home with the items of the account, and keeps them for the next start" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, ui.WindowHost, core.Vault.MadeUp, core.Web.Fake([], lw_routes()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, platform.XtBanner, platform.XtPipe, ui.WindowHost, ui.desktop.Host.Memory, core.Vault.MadeUp, core.Web.Fake([], lw_routes()) } {
         let dir = std.r#test.TempDir.with_prefix("xtstack-live")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let folders = lw_folders(dir.path())
@@ -99,7 +99,7 @@ test "the live window starts on Home with the items of the account, and keeps th
 }
 
 test "a confirmed change in the live window is written once and logged" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, ui.WindowHost, core.Vault.MadeUp, core.Web.Fake([], lw_routes()) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, platform.XtBanner, platform.XtPipe, ui.WindowHost, ui.desktop.Host.Memory, core.Vault.MadeUp, core.Web.Fake([], lw_routes()) } {
         let dir = std.r#test.TempDir.with_prefix("xtstack-live-write")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let folders = lw_folders(dir.path())
@@ -152,5 +152,53 @@ test "a call wakes one time, also when two workers call" {
         wake.call()
         assert wake.answer()
         assert !wake.answer()
+    }
+}
+
+/// What a caller of `xtstack gui` gets. It waits until the window listens.
+priv fn lw_ask(at: platform.ChannelAddress, line: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    for _ in 0..500 {
+        let got: Result<str, platform.ChannelError> = try platform.channel_call(at, line)
+        if got is .Ok(reply) { return reply.clone() }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    "nobody listens"
+}
+
+test "xtstack gui reads and moves the live window, and a wrong line gets the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, platform.XtBanner, platform.XtPipe, ui.WindowHost, ui.desktop.Host.Memory, core.Vault.MadeUp, core.Web.Fake([], lw_routes()) } {
+        // The path of a socket must be short, so this folder is not in the long temporary folder of macOS.
+        let dir = std.r#test.TempDir.new_in("/tmp", "xa")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folders = lw_folders(dir.path())
+        std.sys.Fs.make_dir_all(folders.config)?
+        core.save_book(std.path.join(folders.config, "accounts.json"), lw_book())?
+        let at = platform.ChannelAddress.new(folders.data, false)
+        let replies = std.sync.Channel.unbounded<str>()
+        let opened = true
+        let screen: Option<gui.Screen> = .None
+        scope {
+            let caller = fork {
+                for line in [std.json.encode(core.GuiAsk { act: .Show(.Work), wait: true, focus: false }), "{}", std.json.encode(core.GuiAsk { act: .State, wait: false, focus: false })] {
+                    let _ = replies.send(lw_ask(at, line))
+                }
+            }
+            let run = lw_run(folders, { mut s =>
+                // The user allows it in the settings.
+                s.app.dash.settings.agents = true
+                replies.len() < 3
+            })
+            if run is .Some(st) { screen = .Some(st.app.screen) } else { opened = false }
+            std.tasks.Task.join_ok(move caller)
+        }
+        let got = replies.into_vec()
+        if !opened { return }
+        assert screen == .Some(.Work)
+        assert got.len() == 3
+        assert std.json.decode<core.GuiReply>(got[0])? is .Ok(_)
+        assert got[1].contains("does not know the command")
+        assert std.json.decode<core.GuiReply>(got[2])? is .Ok(_)
+        // The window is closed, so nobody listens there now.
+        assert !platform.channel_is_live(at)
     }
 }
