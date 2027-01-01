@@ -4,7 +4,7 @@
 The icons are read from the Rust sources of the app with regular expressions (no Rust toolchain):
   crates/xtstack-kit/src/icons.rs      carbon(...) / glyph(...) / Icon { ... } statics
   crates/xtstack-kit/src/bot_icons.rs  the six mascot body paths and the eyes of figure()
-  rune-kit-core/src/tokens/glyphs.rs   LOCK, CHEVRON_DOWN and CHECK
+  rune-kit-core/src/tokens/glyphs.rs   LOCK, CHEVRON_DOWN and CHECK_SMALL
 Strokes become outlines with skia-pathops (Path.stroke); fills are simplified; the path data is
 converted to TrueType quadratic outlines with fontTools; FontBuilder writes the font.
 
@@ -67,7 +67,7 @@ GLYPH_SOURCES = {
     "StatusRemoved": "STATUS_REMOVED", "Auto": "AUTO", "Draft": "DRAFT", "Comment": "COMMENT",
     "Bell": "BELL", "Warning": "WARNING", "Search": "SEARCH", "Board": "BOARD", "Repos": "REPOS",
     "Grid": "GRID", "Page": "PAGE", "People": "PEOPLE", "Keys": "KEYS", "AppMark": "XT_MARK",
-    "Lock": "LOCK", "ChevronDown": "CHEVRON_DOWN", "Check": "CHECK",
+    "Lock": "LOCK", "ChevronDown": "CHEVRON_DOWN", "Check": "CHECK_SMALL",
 }
 
 ICON_RE = re.compile(
