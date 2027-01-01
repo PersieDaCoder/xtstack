@@ -1,0 +1,208 @@
+/// The header of a table: the divider that the user drags, the header that the user moves, and the order of the columns.
+/// Port of the resize and the reorder of rune's table, which `widgets/data_table.rs` draws. A divider trades width between
+/// the columns at its two sides, so the table keeps its width.
+namespace gui
+
+/// A column beside a divider: its width when the drag starts, and its least width.
+pub struct TableEdge { pub column: str, pub width: f32, pub least: f32 }
+
+/// The divider that the user drags: the column at each side, and the widths that the user had set before.
+/// The last column has nothing at its right.
+pub struct TableGrip {
+    pub left: TableEdge
+    pub right: Option<TableEdge> = .None
+    pub before: std.BTreeMap<str, f32> = std.BTreeMap.new()
+}
+
+/// The header that the user moves, and how far it is from its place.
+pub struct TableLift { pub column: str, pub dx: f32 }
+
+/// A press that moves less than this is a press and not a drag.
+pub const TABLE_SLOP: f32 = 4.0
+/// The least width of the column that takes the free room.
+pub const TABLE_FREE_MIN: f32 = 140.0
+/// The least width of each other column, when its own width is not less.
+const TABLE_FIXED_MIN: f32 = 56.0
+/// The width of the place that takes the drag of a divider.
+const TABLE_GRIP_W: f32 = 9.0
+
+/// The room of the columns in a list of `room` points: without the padding of the card and the boxes.
+pub fn table_inner(room: f32) -> f32 { room - kit.TABLE_INSET - TABLE_BOX_W }
+
+/// The columns in the order that the user set.
+pub fn table_arrange(s: TableState, cols: [kit.Col]) -> Vec<kit.Col> {
+    let out: Vec<kit.Col> = []
+    for id in table_order(s, table_col_ids(cols)) {
+        for i in 0..cols.len() {
+            if cols[i].id == id { out.push(cols[i].clone()) }
+        }
+    }
+    out
+}
+
+/// The width of each column on the screen: the free column takes what the others leave of `inner`.
+pub fn table_laid(s: TableState, cols: [kit.Col], inner: f32) -> Vec<f32> {
+    let widths: Vec<f32> = []
+    let taken: f32 = 0.0
+    for i in 0..cols.len() {
+        let w = table_width(s, cols[i].clone())
+        widths.push(w)
+        taken += w
+    }
+    let out: Vec<f32> = []
+    for w in widths { out.push(if w > 0.0 { w } else { std.f32.max(inner - taken, TABLE_FREE_MIN) }) }
+    out
+}
+
+/// The least width of a column.
+pub fn table_least(col: kit.Col) -> f32 {
+    if col.width > 0.0 { std.f32.min(col.width, TABLE_FIXED_MIN) } else { TABLE_FREE_MIN }
+}
+
+/// How far a divider really moves for a drag of `dx`: no column gets less than its least width.
+fn table_pull_by(g: TableGrip, dx: f32) -> f32 {
+    let least = g.left.least - g.left.width
+    match g.right.clone() {
+        .Some(r) => {
+            let most = r.width - r.least
+            if least > most { 0.0 } else { std.f32.clamp(dx, least, most) }
+        },
+        .None => std.f32.max(dx, least),
+    }
+}
+
+/// The widths while a divider is `dx` from its start. Back at its start, they are the widths from before.
+pub fn table_pull(move s: TableState, dx: f32) -> TableState {
+    let .Some(g) = s.grip.clone() else { return s }
+    let by = table_pull_by(g, dx)
+    s.widths = g.before.clone()
+    if by != 0.0 {
+        s.widths.insert(g.left.column.clone(), g.left.width + by)
+        if g.right.clone() is .Some(r) { s.widths.insert(r.column.clone(), r.width - by) }
+    }
+    s
+}
+
+/// The columns beside the divider whose width is not the one from before the drag.
+pub fn table_pulled(s: TableState, g: TableGrip) -> Vec<(str, f32)> {
+    let ids: Vec<str> = [g.left.column.clone()]
+    if g.right.clone() is .Some(r) { ids.push(r.column.clone()) }
+    let out: Vec<(str, f32)> = []
+    for id in ids {
+        let now = s.widths.get_cloned(id.clone())
+        if now == g.before.get_cloned(id.clone()) { continue }
+        if now is .Some(w) { out.push((id.clone(), w)) }
+    }
+    out
+}
+
+/// Where the column at `from` lands when its header is dropped `dx` from its place: past each column whose middle it crossed.
+pub fn table_slot(laid: [f32], from: u64, dx: f32) -> u64 {
+    let starts: Vec<f32> = []
+    let x: f32 = 0.0
+    for i in 0..laid.len() {
+        starts.push(x)
+        x += laid[i]
+    }
+    let middle = starts[from] + laid[from] / 2.0 + dx
+    let slot: u64 = 0
+    for i in 0..laid.len() {
+        if i != from && starts[i] + laid[i] / 2.0 < middle { slot += 1 }
+    }
+    slot
+}
+
+/// The list with the column at `from` moved to `to`.
+pub fn table_moved(ids: [str], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..ids.len() {
+        if i != from { out.push(ids[i].clone()) }
+    }
+    let _ = try out.insert(to, ids[from].clone())
+    out
+}
+
+/// What a drag of the header at `at` does: it moves the column. A press that did not move sorts by the column.
+pub fn table_head_act(s: TableState, cols: [kit.Col], laid: [f32], at: u64, ev: ui.DragEvent) -> Option<TableAct> {
+    let id = cols[at].id.clone()
+    let moved = s.lift.is_some() || ev.dx > TABLE_SLOP || ev.dx < -TABLE_SLOP
+    match ev.kind {
+        // A drag that lost its release still holds a header.
+        .Start => if s.lift.is_some() { .Some(TableAct.LiftCancel) } else { .None },
+        .Move => if moved { .Some(TableAct.Lift { column: id, dx: ev.dx }) } else { .None },
+        .End => {
+            if !moved { return .Some(TableAct.Sort { column: id }) }
+            let to = table_slot(laid, at, ev.dx)
+            if to == at { return .Some(TableAct.LiftCancel) }
+            .Some(TableAct.Reorder { columns: table_moved(table_col_ids(cols), at, to) })
+        },
+        .Cancel => .Some(TableAct.LiftCancel),
+    }
+}
+
+/// What a drag of the divider at the right of the column at `at` does.
+pub fn table_grip_act(cols: [kit.Col], laid: [f32], at: u64, ev: ui.DragEvent) -> TableAct {
+    match ev.kind {
+        .Start => {
+            let left = TableEdge { column: cols[at].id.clone(), width: laid[at], least: table_least(cols[at].clone()) }
+            let next = at + 1
+            let right: Option<TableEdge> = if next < cols.len() {
+                .Some(TableEdge { column: cols[next].id.clone(), width: laid[next], least: table_least(cols[next].clone()) })
+            } else {
+                .None
+            }
+            TableAct.Grip { left, right }
+        },
+        .Move => TableAct.Pull { dx: ev.dx },
+        .End => TableAct.PullEnd { dx: ev.dx },
+        .Cancel => TableAct.PullCancel,
+    }
+}
+
+/// Makes the element that was just closed the divider of the column at `at`: a drag sizes it, a double press gives it its default width.
+pub fn table_grip_on<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, cols: [kit.Col], laid: [f32], at: u64, send: |TableAct| -> Msg) {
+    v.cursor(.ResizeEW)
+    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { .Some(send(table_grip_act(cols, laid, at, ev))) })
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Down { clicks, .. } => if clicks >= 2 { .Send(send(TableAct.Reset { column: cols[at].id.clone() })) } else { .Pass },
+            _ => .Pass,
+        }
+    })
+}
+
+/// The divider of a header cell, as a layer over the cell: it takes no room from the title.
+pub fn table_grip_layer<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, cols: [kit.Col], laid: [f32], at: u64, send: |TableAct| -> Msg) {
+    v.row("${key}-layer", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+        v.row(key, ui.Box { w: .Fixed { pt: TABLE_GRIP_W }, h: .Fill }, |mut _v| {})
+        table_grip_on(mut v, cols, laid, at, send)
+    })
+}
+
+/// The ink of the title of a header: none while the user moves it, because it is drawn at the pointer.
+pub fn table_title_ink(s: TableState, id: str, theme: kit.Theme) -> ui.Color {
+    if s.lift.clone() is .Some(lift) {
+        if lift.column == id { return ui.Color.clear() }
+    }
+    theme.tone.second
+}
+
+/// The header that the user moves, at the pointer and over the other headers. `lead` is the room before the first column.
+pub fn table_lift_layer<Msg>(mut v: ui.View<Msg>, key: str, s: TableState, cols: [kit.Col], laid: [f32], lead: f32, theme: kit.Theme) {
+    let .Some(lift) = s.lift.clone() else { return }
+    let card = v.style(ui.Style { bg: .Some(theme.tone.canvas), opacity: 0.9 })
+    let ink = v.style(ui.Style { font: kit.label_font(), color: .Some(theme.tone.second) })
+    let x = lead + lift.dx
+    for i in 0..cols.len() {
+        if cols[i].id == lift.column {
+            v.row("${key}-lift", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center }, |mut v| {
+                v.spacer("${key}-lift-lead", ui.Sizing.Fixed { pt: std.f32.max(x, 0.0) }, ui.Sizing.Fixed { pt: 1.0 })
+                v.row("${key}-lift-card", ui.Box { style: card, w: .Fixed { pt: laid[i] }, h: .Fill, pad: ui.Insets.xy(8.0, 0.0), align: .Center }, |mut v| {
+                    v.text("${key}-lift-title", cols[i].title.clone(), ink)
+                })
+            })
+            return
+        }
+        x += laid[i]
+    }
+}

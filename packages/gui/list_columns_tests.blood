@@ -1,0 +1,202 @@
+/// Ported from `xtstack-ui/tests/table_columns_tests.rs`: the columns of the four lists, moved and sized with the pointer, and
+/// what the settings keep of them.
+namespace gui
+
+priv fn columns_page(screen: Screen) -> Page needs { std.sys.Clock } {
+    let app = App.demo()
+    let tx = Tx {}
+    if screen == .Sprint || screen == .Query { app.choose_project("north-demo/Orchard", mut tx) }
+    app.go(screen, mut tx)
+    if screen == .Query {
+        app.new_query(mut tx)
+        app.run_query(mut tx)
+    }
+    Page.sized(move app, 1440.0, 900.0)
+}
+
+/// The start of the keys of a header on a screen: its cell, and its divider.
+priv fn head_keys(screen: Screen, id: str) -> (str, str) {
+    match screen {
+        .Work => ("head-${id}", "head-${id}-grip"),
+        .PrList => ("pr-head-${id}", "pr-head-${id}-grip"),
+        .Sprint => ("sprint-table-col-${id}", "sprint-table-grip-${id}"),
+        _ => ("query-table-col-${id}", "query-table-grip-${id}"),
+    }
+}
+
+/// Two columns beside each other on each list. The first one is the ID.
+priv fn head_pairs() -> Vec<(Screen, str, str)> {
+    [(Screen.Work, "id", "type"), (Screen.PrList, "id", "title"), (Screen.Sprint, "System.Id", "System.Title"), (Screen.Query, "System.Id", "System.WorkItemType")].to_vec()
+}
+
+priv fn saved(p: Page, screen: Screen) -> core.TablePrefs {
+    let tables = p.seat.app.dash.settings.tables.clone()
+    match screen {
+        .Sprint => tables.sprint,
+        .Query => tables.query,
+        .PrList => tables.prs,
+        _ => tables.work,
+    }
+}
+
+priv fn close_to(a: f32, b: f32) -> bool { a - b < 0.6 && b - a < 0.6 }
+
+test "a divider trades width between its two columns on each list, and the settings keep both" {
+    provide { std.sys.Clock.Fixed } {
+        for (screen, left, right) in head_pairs() {
+            let p = columns_page(screen)
+            let (left_key, grip) = head_keys(screen, left.clone())
+            let (right_key, _) = head_keys(screen, right.clone())
+            let (a, b) = (p.rect(left_key.clone()), p.rect(right_key.clone()))
+            let from = p.rect(grip.clone())
+            p.pull(grip.clone(), 30.0)
+            // The columns follow the pointer before it lets go, and nothing is kept yet.
+            assert close_to(p.rect(left_key.clone()).w, a.w + 30.0)
+            assert saved(p, screen).widths.is_empty()
+            p.let_go(from, 30.0)
+            assert close_to(p.rect(left_key.clone()).w, a.w + 30.0)
+            assert close_to(p.rect(right_key.clone()).w, b.w - 30.0)
+            let kept = saved(p, screen).widths.clone()
+            assert close_to(kept.get_cloned(left.clone()) ?? 0.0, a.w + 30.0) && close_to(kept.get_cloned(right.clone()) ?? 0.0, b.w - 30.0)
+            // A double press gives the left column its own width again, and the settings forget it.
+            p.click(grip.clone())
+            p.click(grip.clone())
+            assert close_to(p.rect(left_key.clone()).w, a.w)
+            assert saved(p, screen).widths.get_cloned(left.clone()).is_none()
+        }
+    }
+}
+
+test "a header moves its column on each list, and the order stays" {
+    provide { std.sys.Clock.Fixed } {
+        for (screen, left, right) in head_pairs() {
+            let p = columns_page(screen)
+            let (left_key, _) = head_keys(screen, left.clone())
+            let (right_key, _) = head_keys(screen, right.clone())
+            let (a, b) = (p.rect(left_key.clone()), p.rect(right_key.clone()))
+            assert a.x < b.x
+            p.drag(left_key.clone(), b.x + b.w / 2.0 - a.x - a.w / 2.0 + 8.0)
+            assert p.rect(left_key.clone()).x > p.rect(right_key.clone()).x
+            assert p.seat.app.sort.is_none() && p.seat.app.list_table(screen).sort.is_none()
+            if screen == .Query {
+                assert p.seat.app.queries.columns[0] == right && p.seat.app.queries.columns[1] == left
+            } else {
+                let order = saved(p, screen).order.clone()
+                assert order.len() == column_specs(screen).len()
+            }
+        }
+    }
+}
+
+test "a header that goes back to its place neither moves nor sorts" {
+    provide { std.sys.Clock.Fixed } {
+        let p = columns_page(.Work)
+        let from = p.rect("head-id")
+        p.pull("head-id", 40.0)
+        assert p.has("work-head-lift-card")
+        p.let_go(from, 2.0)
+        assert !p.has("work-head-lift-card")
+        assert p.seat.app.sort.is_none() && saved(p, .Work).order.is_empty()
+    }
+}
+
+test "a hidden column of the sprint leaves the table, and Work keeps its columns" {
+    provide { std.sys.Clock.Fixed } {
+        let p = columns_page(.Sprint)
+        let tx = Tx {}
+        let (key, _) = head_keys(.Sprint, "System.AssignedTo")
+        assert p.has(key.clone())
+        p.seat.app.set_table_column(.Sprint, "System.AssignedTo", false, mut tx)
+        p.settle()
+        assert !p.has(key)
+        assert p.has("sprint-table-col-System.Id") && p.has("sprint-table-col-System.Title")
+        assert saved(p, .Work).hidden.is_empty()
+        assert saved(p, .Sprint).hidden.contains("System.AssignedTo")
+    }
+}
+
+test "the order that the settings change shows in the list, and Reset brings the usual one back" {
+    provide { std.sys.Clock.Fixed } {
+        let p = columns_page(.Work)
+        let tx = Tx {}
+        p.seat.app.move_table_column(.Work, "type", true, mut tx)
+        p.settle()
+        assert std.text.join(saved(p, .Work).order, " ") == "org type id title assignee state changed missing"
+        assert p.rect("head-type").x < p.rect("head-id").x
+        p.seat.app.move_table_column(.Work, "type", false, mut tx)
+        assert !p.seat.app.table_customized(.Work)
+        p.seat.app.move_table_column(.Work, "type", true, mut tx)
+        p.seat.app.table_resized(.Work, [("id", 93.0)], mut tx)
+        p.seat.app.reset_table_layout(.Work, mut tx)
+        p.settle()
+        assert p.rect("head-id").x < p.rect("head-type").x
+        assert saved(p, .Work).widths.is_empty() && p.seat.app.table.widths.is_empty()
+    }
+}
+
+test "a header that moves keeps the places of the columns that do not show" {
+    provide { std.sys.Clock.Fixed } {
+        let app = App.demo()
+        let tx = Tx {}
+        app.set_table_column(.Work, "type", false, mut tx)
+        let _ = app.list_layout(.Work, TableAct.Reorder { columns: ["title", "org", "id", "assignee", "state", "changed"] }, mut tx)
+        let full = "title org type id assignee state changed missing"
+        assert std.text.join(app.dash.settings.tables.work.order, " ") == full
+        assert std.text.join(app.table.order, " ") == full
+        let p = Page.sized(move app, 1440.0, 900.0)
+        p.seat.app.set_table_column(.Work, "type", true, mut tx)
+        p.seat.app.go(.Work, mut tx)
+        p.settle()
+        assert p.rect("head-org").x < p.rect("head-type").x && p.rect("head-type").x < p.rect("head-id").x
+    }
+}
+
+test "a header of the query results changes the query, and the columns without room keep their places" {
+    provide { std.sys.Clock.Fixed } {
+        let p = columns_page(.Query)
+        let tx = Tx {}
+        p.seat.app.show_all_table_columns(.Query, mut tx)
+        let moved = ["System.Title", "System.Id", "System.WorkItemType", "System.State", "System.AssignedTo", "Microsoft.VSTS.Scheduling.RemainingWork"]
+        let _ = p.seat.app.list_layout(.Query, TableAct.Reorder { columns: moved.to_vec() }, mut tx)
+        let columns = p.seat.app.queries.columns.clone()
+        assert columns.len() == 16
+        assert columns[0] == "System.Title" && columns[1] == "System.Id" && columns[5] == "System.TeamProject" && columns[15] == "System.CreatedDate"
+        assert p.seat.app.queries.table.order == columns
+    }
+}
+
+test "the columns of a query are locked while its text shows" {
+    provide { std.sys.Clock.Fixed } {
+        let p = columns_page(.Query)
+        let tx = Tx {}
+        p.seat.app.queries.show_text = true
+        let before = p.seat.app.queries.columns.clone()
+        let _ = p.seat.app.list_layout(.Query, TableAct.Reorder { columns: ["System.Title", "System.Id"] }, mut tx)
+        p.seat.app.set_table_column(.Query, "System.Tags", true, mut tx)
+        p.seat.app.move_table_column(.Query, "System.Id", false, mut tx)
+        p.seat.app.reset_table_layout(.Query, mut tx)
+        assert p.seat.app.queries.columns == before
+    }
+}
+
+test "the widths, the order and the hidden columns come back after a restart" {
+    provide { std.sys.Clock.Fixed } {
+        let first = App.demo()
+        let tx = Tx {}
+        first.set_table_column(.Work, "type", false, mut tx)
+        first.move_table_column(.Work, "assignee", true, mut tx)
+        first.table_resized(.Work, [("id", 93.0)], mut tx)
+        first.table_resized(.Query, [("System.Title", 280.0)], mut tx)
+        let text = std.json.encode(first.dash.settings)
+        let settings = std.json.decode<core.Settings>(text)?
+        assert settings.tables == first.dash.settings.tables
+        let app = App.demo()
+        app.restore(Stored { settings: settings }, mut tx)
+        app.go(.Work, mut tx)
+        assert app.queries.table.widths.get_cloned("System.Title") == .Some(280.0)
+        let p = Page.sized(move app, 1440.0, 900.0)
+        assert !p.has("head-type")
+        assert close_to(p.rect("head-id").w, 93.0)
+        assert p.rect("head-assignee").x < p.rect("head-title").x
+    }
+}
