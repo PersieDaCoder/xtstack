@@ -242,25 +242,295 @@ pub enum PrCmd {
     },
 }
 
-/// `pr`: a `pr list` checks its statuses first, as in Rust, before anything else. The other commands and the
-/// list itself need the pull request connectors (the next wave).
-pub fn run_prs(command: PrCmd, ctx: Context) -> () fails { core.Problem } {
+
+/// `pr`: the pull request commands of Azure DevOps, GitHub, GitLab and Jira, as the Rust program runs them.
+/// Each command checks its arguments in the order of the Rust program, before any request.
+pub fn run_prs(command: PrCmd, ctx: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     match command {
         PrCmd.List { mine, to_review, repo, creator, contributor, reviewer, status, all, search, top } => {
-            let _ = PrListFilters.new(PrListArgs {
-                mine: mine,
-                to_review: to_review,
-                repo: repo.clone(),
-                creator: creator.clone(),
-                contributor: contributor.clone(),
-                reviewer: reviewer.clone(),
-                status: status.clone(),
-                all: all,
-                search: search.clone(),
-            })?
-            let _ = top
-            fail core.Problem { text: "pr list: not ported to Blood yet. Run this command with the Rust xtstack." }
-        }
-        _ => fail core.Problem { text: "pr: not ported to Blood yet. Run this command with the Rust xtstack." },
+            let filters: PrListFilters = PrListFilters.new(PrListArgs { mine: mine, to_review: to_review, repo: repo.clone(), creator: creator.clone(), contributor: contributor.clone(), reviewer: reviewer.clone(), status: status.clone(), all: all, search: search.clone() })?
+            pr_list(filters, top.clone(), ctx)?
+        },
+        PrCmd.Show { id } => prs_show(ctx, id)?,
+        PrCmd.Diff { id, from, to, file } => prv_diff(ctx, id, from, to, file)?,
+        PrCmd.Threads { id } => prs_threads(ctx, id)?,
+        PrCmd.Comment { id, text, text_file, reply, file, line, side } => prv_comment(ctx, id, text, text_file, reply, file, line, side)?,
+        PrCmd.Vote { id, vote } => prv_vote(ctx, id, vote)?,
+        PrCmd.Resolve { id, thread, status } => prv_resolve(ctx, id, thread, status)?,
+        PrCmd.Create { repo, source, target, title, description, description_file, draft, reviewer, required_reviewer, work_item } => prw_create(ctx, repo, source, target, title, description, description_file, draft, reviewer, required_reviewer, work_item)?,
+        PrCmd.Edit { id, title, description, description_file, target, draft, publish } => prw_edit(ctx, id, title, description, description_file, target, draft, publish)?,
+        PrCmd.Complete { id, strategy, delete_source, close_items, message, auto } => prw_complete(ctx, id, strategy, delete_source, close_items, message, auto)?,
+        PrCmd.Abandon { id } => prw_finish(ctx, id, core.Finish.Abandon)?,
+        PrCmd.Reactivate { id } => prw_finish(ctx, id, core.Finish.Reactivate)?,
+        PrCmd.ReviewerAdd { id, person, required } => prw_reviewer_add(ctx, id, person, required)?,
+        PrCmd.ReviewerRemove { id, person } => prw_reviewer_remove(ctx, id, person)?,
+        PrCmd.Link { id, add, remove } => prw_link(ctx, id, add, remove)?,
+        PrCmd.Checks { id } => prs_checks(ctx, id)?,
+        PrCmd.Builds { id } => prs_builds(ctx, id)?,
+        PrCmd.Repos => prs_repos(ctx)?,
+        PrCmd.Branches { repo, wanted } => prs_branches(ctx, repo, wanted)?,
     }
+}
+
+/// The pull request that the typed text names, in the scope of this run (--org, --project and --account).
+/// An error names what was typed and why it was not found, or which pull requests matched.
+pub fn prs_resolve(c: Context, typed: str) -> core.PrKey needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let link: core.Link = match c.link_of(typed, true) {
+        .Some(found) => found,
+        .None => fail core.Problem { text: "${typed} is not a pull request ID or URL" },
+    }
+    let matches: core.Matches = match c.read(core.Read.Any(link))? {
+        core.Data.Any(found) => found,
+        _ => fail core.Problem { text: "unexpected search reply" },
+    }
+    let kept: Vec<core.PullRequest> = []
+    for p in matches.prs.clone() {
+        let org_ok: bool = match c.options.org.clone() {
+            .Some(o) => {
+                let name: str = prs_org_name(o.clone())
+                std.text.eq_ignore_ascii_case(p.org, o) || std.text.eq_ignore_ascii_case(p.org, name)
+            },
+            .None => true,
+        }
+        let project_ok: bool = match c.options.project.clone() {
+            .Some(project) => std.text.eq_ignore_ascii_case(p.project, project),
+            .None => true,
+        }
+        let account_ok: bool = match c.options.account.clone() {
+            .Some(account) => std.text.eq_ignore_ascii_case(p.account, account),
+            .None => true,
+        }
+        if org_ok && project_ok && account_ok { kept.push(p.clone()) }
+    }
+    if kept.len() == 0 {
+        let detail: str = if matches.notes.len() == 0 { "it was not found, or the PR is hidden from your accounts" } else { std.text.join(matches.notes.clone(), "; ") }
+        fail core.Problem { text: "pull request ${typed}: ${detail}" }
+    }
+    if kept.len() > 1 {
+        let places: Vec<str> = []
+        for p in kept.clone() {
+            places.push("${p.id} in ${named(p.org.clone(), p.project.clone())}/${p.repo}")
+        }
+        fail core.Problem { text: "${typed} matches several pull requests (${std.text.join(places, ", ")}); pass --org, --project or --account" }
+    }
+    kept[0].key()
+}
+
+/// An organization as the user may type it, in its service's own name (the text itself when it is no address).
+priv fn prs_org_name(typed: str) -> str {
+    normalise_org(typed.clone()) catch { _ => typed.clone() }
+}
+
+/// The overview of a pull request: its details, reviewers, checks, threads and notes.
+pub fn prs_overview(c: Context, key: core.PrKey) -> core.PrOverview needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    match c.read(core.Read.Overview(key.clone()))? {
+        core.Data.Overview(found) => found,
+        _ => fail core.Problem { text: "unexpected pull request reply" },
+    }
+}
+
+/// The name of a status as Rust's Debug prints it.
+pub fn prs_status_name(status: core.PrStatus) -> str {
+    match status {
+        core.PrStatus.Active => "Active",
+        core.PrStatus.Completed => "Completed",
+        core.PrStatus.Abandoned => "Abandoned",
+    }
+}
+
+/// The name of a vote as Rust's Debug prints it.
+pub fn prs_vote_name(vote: core.Vote) -> str {
+    match vote {
+        core.Vote.Approved => "Approved",
+        core.Vote.ApprovedWithSuggestions => "ApprovedWithSuggestions",
+        core.Vote.NoVote => "NoVote",
+        core.Vote.Waiting => "Waiting",
+        core.Vote.Rejected => "Rejected",
+    }
+}
+
+/// The name of a check state as Rust's Debug prints it.
+pub fn prs_check_name(state: core.CheckState) -> str {
+    match state {
+        core.CheckState.Approved => "Approved",
+        core.CheckState.Queued => "Queued",
+        core.CheckState.Running => "Running",
+        core.CheckState.Rejected => "Rejected",
+        core.CheckState.Broken => "Broken",
+        core.CheckState.NotApplicable => "NotApplicable",
+    }
+}
+
+/// The name of a thread status as Rust's Debug prints it.
+pub fn prs_thread_name(status: core.ThreadStatus) -> str {
+    match status {
+        core.ThreadStatus.Active => "Active",
+        core.ThreadStatus.Fixed => "Fixed",
+        core.ThreadStatus.WontFix => "WontFix",
+        core.ThreadStatus.Closed => "Closed",
+        core.ThreadStatus.ByDesign => "ByDesign",
+        core.ThreadStatus.Pending => "Pending",
+    }
+}
+
+/// `pr show`: the overview of one pull request, as text or as JSON.
+pub fn prs_show(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key)?
+    prs_print_overview(c, view)?
+}
+
+/// Prints an overview: as JSON with --json, else its lines.
+priv fn prs_print_overview(c: Context, o: core.PrOverview) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    if c.format.json {
+        Format.data(c.format, o)?
+    } else {
+        let pr: core.PullRequest = o.pr.clone()
+        let state: str = if pr.draft { "draft" } else { "active" }
+        Format.line(c.format, "PR ${pr.id} [${state}] ${pr.title} ${o.url}")?
+        Format.line(c.format, "  ${named(pr.org.clone(), pr.project.clone())} repo ${pr.repo}: ${pr.source_branch} -> ${pr.target_branch}")?
+        Format.line(c.format, "  status ${prs_status_name(o.status)}, merge ${o.merge}, reader ${o.reader}")?
+        if !pr.main_contributor.is_empty() {
+            let count: str = if pr.main_contributor_commits > 0 {
+                let word: str = if pr.main_contributor_commits == 1 { "commit" } else { "commits" }
+                " (${pr.main_contributor_commits} ${word})"
+            } else {
+                ""
+            }
+            Format.line(c.format, "  main contributor: ${pr.main_contributor}${count}")?
+        }
+        if o.auto_complete is .Some(by) {
+            let name: str = if !by.name.is_empty() { by.name.clone() } else if !by.unique.is_empty() { by.unique.clone() } else { by.id.clone() }
+            let extra: str = if !by.unique.is_empty() && by.unique != name { " (${by.unique})" } else { "" }
+            Format.line(c.format, "  auto-complete: set by ${name}${extra}")?
+        }
+        if pr.my_vote is .Some(vote) {
+            Format.line(c.format, "  my vote: ${prs_vote_name(vote)}")?
+        }
+        for r in o.reviewers.clone() {
+            let required: str = if r.required { " required" } else { "" }
+            let declined: str = if r.declined { " declined" } else { "" }
+            Format.line(c.format, "  reviewer: ${r.person.name} vote ${prs_vote_name(r.vote)}${required}${declined}")?
+        }
+        for check in o.checks.clone() {
+            let blocking: str = if check.blocking { " blocking" } else { "" }
+            let failing: str = if check.passes() { "" } else { " failing" }
+            Format.line(c.format, "  check: ${check.name} ${prs_check_name(check.state)}${blocking}${failing}")?
+        }
+        if o.threads.len() > 0 {
+            Format.line(c.format, "threads:")?
+            for thread in o.threads.clone() {
+                let place: str = thread.path.clone() ?? "whole pull request"
+                let at: str = match thread.first {
+                    .Some(n) => ":${n}",
+                    .None => "",
+                }
+                Format.line(c.format, "  [${thread.id}] ${place}${at} ${prs_thread_name(thread.status)}")?
+                for comment in thread.comments.clone() {
+                    Format.line(c.format, "    ${comment.author.name}: ${comment.body}")?
+                }
+            }
+        }
+        for note in o.notes.clone() {
+            Format.line(c.format, "note: ${note}")?
+        }
+    }
+}
+
+/// `pr threads`: the review threads of a pull request, as text or as JSON.
+pub fn prs_threads(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key)?
+    if c.format.json {
+        Format.data(c.format, view.threads.clone())?
+    } else {
+        for thread in view.threads.clone() {
+            let place: str = thread.path.clone() ?? "whole pull request"
+            Format.line(c.format, "[${thread.id}] ${place} ${prs_thread_name(thread.status)}")?
+            for comment in thread.comments.clone() {
+                Format.line(c.format, "  ${comment.author.name}: ${comment.body}")?
+            }
+        }
+    }
+}
+
+/// `pr checks`: the checks and policies of a pull request, as text or as JSON.
+pub fn prs_checks(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key)?
+    if c.format.json {
+        Format.data(c.format, view.checks.clone())?
+    } else {
+        for check in view.checks.clone() {
+            let blocking: str = if check.blocking { " blocking" } else { "" }
+            Format.line(c.format, "${check.name} [${prs_check_name(check.state)}]${blocking}")?
+        }
+    }
+}
+
+/// `pr builds`: the builds of a pull request, as a table or as JSON.
+pub fn prs_builds(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let builds: Vec<core.BuildInfo> = match c.read(core.Read.Builds(key))? {
+        core.Data.Builds(found) => found,
+        _ => fail core.Problem { text: "unexpected build reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, builds)?
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for b in builds {
+            rows.push(["${b.id}", b.name.clone(), b.number.clone(), b.status.clone(), b.result.clone(), b.url.clone()].to_vec())
+        }
+        Format.line_always(c.format, text_columns(rows, ["ID", "NAME", "NUMBER", "STATUS", "RESULT", "URL"]))?
+    }
+}
+
+/// `pr repos`: the repositories of the project of this run, as a table or as JSON.
+pub fn prs_repos(c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = c.place(true)?
+    let repos: Vec<core.Repo> = match c.read(core.Read.Repos(place))? {
+        core.Data.Repos(found) => found,
+        _ => fail core.Problem { text: "unexpected repository reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, repos)?
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for r in repos {
+            rows.push([r.id.clone(), r.name.clone(), r.default_branch.clone()].to_vec())
+        }
+        Format.line_always(c.format, text_columns(rows, ["ID", "NAME", "DEFAULT BRANCH"]))?
+    }
+}
+
+/// `pr branches`: the branches of a repository whose name contains `wanted`, as a table or as JSON.
+pub fn prs_branches(c: Context, repo: str, wanted: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = c.place(true)?
+    let branches: Vec<core.Branch> = match c.read(core.Read.Branches { place: place.clone(), repo: repo.clone(), wanted: wanted.clone() })? {
+        core.Data.Branches(found) => found,
+        _ => fail core.Problem { text: "unexpected branch reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, branches)?
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for b in branches {
+            rows.push([b.name.clone(), b.commit.clone()].to_vec())
+        }
+        Format.line_always(c.format, text_columns(rows, ["BRANCH", "COMMIT"]))?
+    }
+}
+
+/// The reviewer that a text names: one that has an identity in the project. Fails when none matches.
+pub fn prs_resolve_reviewer(c: Context, place: core.Project, wanted: str) -> core.Person needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let found: Option<core.Person> = resolve_person(c, place, wanted.clone())?
+    let person: core.Person = match found {
+        .Some(p) => p.clone(),
+        .None => fail core.Problem { text: "reviewer ${wanted} not found" },
+    }
+    if person.id.is_empty() {
+        fail core.Problem { text: "${wanted} has no identity ID in this project; use `xtstack meta people` to find the exact account" }
+    }
+    person
 }

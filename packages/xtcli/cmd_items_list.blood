@@ -1,7 +1,7 @@
 namespace xtcli
 
-// The filters of `item list` and the WIQL they make. The list itself needs the work item reads (the next
-// wave); the filters and the query text are ported here with their tests.
+// The filters of `item list` and the WIQL they make, the list and the search of `item list` and `item search`,
+// with their tests. The reads go through the connector (`core.Connector`), the printing through `Format`.
 
 /// The closed states that the services use; their WIQL clause excludes them.
 const ITEM_CLOSED_CLAUSE: str = "[System.State] NOT IN ('Closed', 'Removed', 'Done', 'Completed', 'Cancelled')"
@@ -235,11 +235,158 @@ pub fn item_validate_known_values(filters: ItemListFilters, kinds: [core.KindInf
     }
 }
 
-/// `item list`: not ported to Blood yet. Listing and searching items needs the work item reads (the next wave).
-pub fn run_items_read(command: ItemCmd, ctx: Context) -> () fails { core.Problem } {
-    fail core.Problem { text: "item list: not ported to Blood yet. Run this command with the Rust xtstack until the next wave." }
+/// The closed states of the services that `item list` leaves out (the Rust `CLOSED` list, lower case).
+priv fn ilist_is_closed(name: str) -> bool {
+    let lower: str = name.lower()
+    for closed in ["closed", "removed", "done", "completed", "cancelled", "resolved"] {
+        if closed == lower {
+            return true
+        }
+    }
+    false
 }
 
+/// The last part of an iteration path, in lower case (the sprint name).
+priv fn ilist_short_name(path: str) -> str {
+    let parts: Vec<str> = path.split("\\")
+    parts[parts.len() - 1].lower()
+}
+
+/// The first `limit` items, and the rows of those items only.
+priv fn ilist_top(set: core.ItemSet, limit: u64) -> core.ItemSet {
+    let items: Vec<core.WorkItem> = []
+    for i in 0..set.items.len() {
+        if i < limit { items.push(set.items[i].clone()) }
+    }
+    let ids: Vec<u32> = []
+    for item in items { ids.push(item.id) }
+    let rows: Vec<(u32, Option<u32>)> = []
+    for row in set.rows {
+        if ids.contains(row.0) { rows.push(row.clone()) }
+    }
+    core.ItemSet { items: items, rows: rows, reader: set.reader.clone(), notes: set.notes.clone() }
+}
+
+/// `item list` in a place that is not Azure DevOps: the items of the service, or the filtered tasks of it.
+/// Without a filter it is your open items, as in the app.
+priv fn ilist_elsewhere(c: Context, place: core.Project, args: ItemListArgs) -> core.ItemSet needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let filters: ItemListFilters = ItemListFilters.new(args, place.project.clone())
+    let me: bool = filters.assignee.any { name => name.lower() == "@me" } || (filters.assignee.is_empty() && !filters.all)
+    let assignees: Vec<str> = if me { Vec.new<str>() } else { filters.assignee.clone() }
+    let wanted: core.TaskFilter = core.TaskFilter { assignees: assignees, tags: filters.tags.clone(), states: filters.state.clone(), kinds: filters.kind.clone(), text: "" }
+    let set: core.ItemSet = if me {
+        let found: core.Import = c.found()?
+        let lists: core.ItemLists = services.items(found, [])
+        let mine: Vec<core.WorkItem> = []
+        for item in lists.items {
+            if std.text.eq_ignore_ascii_case(item.org, place.org) && wanted.matches(item.clone()) {
+                mine.push(item.clone())
+            }
+        }
+        core.ItemSet { items: mine }
+    } else if wanted.is_empty() {
+        fail core.Problem { text: "on ${core.Provider.of(place.org).name()} --all needs a filter: pass --state, --type, --assignee, --tags or --search" }
+    } else {
+        let found: core.Import = c.found()?
+        let request: core.Request = core.Request.FilterTasks { places: [place.clone()], filter: wanted.clone() }
+        match core.Connector.answer(found, request)? {
+            core.Reply.Items(found_set) => found_set,
+            _ => fail core.Problem { text: "unexpected list reply" },
+        }
+    }
+    let kept: Vec<core.WorkItem> = []
+    for item in set.items {
+        let sprint: bool = filters.iteration.is_empty() || filters.iteration.any { path => ilist_short_name(path.clone()) == ilist_short_name(item.iteration.clone()) }
+        let open: bool = !filters.state.is_empty() || (filters.all && !filters.open) || !ilist_is_closed(item.state.clone())
+        if sprint && open {
+            kept.push(item.clone())
+        }
+    }
+    core.ItemSet { items: kept, rows: set.rows.clone(), reader: set.reader.clone(), notes: set.notes.clone() }
+}
+
+/// The items that a search finds, read by the service of the place.
+priv fn ilist_search_for(c: Context, place: core.Project, words: str) -> core.ItemSet needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match c.read(core.Read.Search { place: place.clone(), words: words.clone() })? {
+        core.Data.Items(set) => set,
+        _ => fail core.Problem { text: "unexpected search reply" },
+    }
+}
+
+/// Prints the items: the data with --json, else a table, then the notes of the reader.
+priv fn ilist_print(c: Context, set: core.ItemSet) -> () needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    if c.format.json {
+        let ignored: Option<()> = try Format.data(c.format, set)
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    for item in set.items {
+        rows.push([item.org.clone(), item.project.clone(), core.item_name_of(item.org.clone(), item.id), item.kind.clone(), item.state.clone(), item.assigned_to.clone(), item.title.clone()].to_vec())
+    }
+    if rows.len() == 0 {
+        Format.line(c.format, "No work items found.")?
+    } else {
+        Format.line_always(c.format, text_columns(rows, ["ORG", "PROJECT", "ID", "TYPE", "STATE", "ASSIGNEE", "TITLE"]))?
+    }
+    for note in set.notes {
+        Format.line(c.format, note)?
+    }
+}
+
+/// The kinds of the project must know the types and the states that the filters name. An unreadable or empty list
+/// of kinds checks nothing, as the Rust app does.
+priv fn ilist_validate(c: Context, place: core.Project, filters: ItemListFilters) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    if filters.state.is_empty() && filters.kind.is_empty() {
+        return
+    }
+    let attempt: Result<core.Data, core.Problem> = try c.read(core.Read.Kinds(place.clone()))
+    match attempt {
+        .Ok(core.Data.Kinds(kinds)) => item_validate_known_values(filters, kinds, place)?,
+        _ => {},
+    }
+}
+
+/// `item list`: the items of the filters, or of a raw WIQL with --query, or of a search with --search. Each
+/// check runs before its request, as in the Rust app.
+pub fn item_list(c: Context, args: ItemListArgs, query: Option<str>, search_words: Option<str>, top: Option<u64>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = if query.is_some() { c.azure_place()? } else { c.place(false)? }
+    let set: core.ItemSet = if search_words is .Some(words) {
+        ilist_search_for(c, place.clone(), words)?
+    } else if core.Provider.of(place.org.clone()) != core.Provider.AzureDevOps {
+        ilist_elsewhere(c, place.clone(), args)?
+    } else {
+        let filters: ItemListFilters = ItemListFilters.new(args, place.project.clone())
+        if query.is_none() {
+            ilist_validate(c, place.clone(), filters.clone())?
+        }
+        let wiql: str = match query.clone() {
+            .Some(text) => text,
+            .None => item_query_for(filters.clone()),
+        }
+        let found: core.Import = c.found()?
+        let request: core.Request = core.Request.Run { place: place.clone(), team: c.options.team.clone(), text: wiql }
+        match core.Connector.answer(found, request)? {
+            core.Reply.Items(found_set) => found_set,
+            _ => fail core.Problem { text: "unexpected list reply" },
+        }
+    }
+    let shown: core.ItemSet = match top {
+        .Some(limit) => ilist_top(set, limit),
+        .None => set,
+    }
+    ilist_print(c, shown)?
+}
+
+/// `item search`: the items that the words or the ID find in the place of this run, at most `top` of them.
+pub fn item_search(c: Context, words: str, top: Option<u64>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = c.place(false)?
+    let set: core.ItemSet = ilist_search_for(c, place, words)?
+    let shown: core.ItemSet = match top {
+        .Some(limit) => ilist_top(set, limit),
+        .None => set,
+    }
+    ilist_print(c, shown)?
+}
 
 priv fn item_test_kinds() -> Vec<core.KindInfo> {
     let kinds: Vec<core.KindInfo> = Vec.new<core.KindInfo>()

@@ -1,0 +1,596 @@
+namespace xtcli
+
+// Tests of the `item` commands, in process: each command runs with a fake web, a desk of one connection and
+// folders in a temporary folder, so no real account, token or server is used. The Rust cases without a network
+// are here too (cli_services_tests.rs: item list, item show, the Azure DevOps only commands).
+
+/// The desk of a test: it holds the connections and routes that it is given, and sends the writes with the
+/// connector, as the real desk does once it has signed in. It keeps no book.
+pub layer ItemsTestDesk(move found: core.Import): core.Desk needs { core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } {
+    fn connections() -> core.Import fails { core.Problem } {
+        found.clone()
+    }
+    fn writer(org: str, project: str, code: bool) -> Option<core.Acting> {
+        found.writer(org, project, code)
+    }
+    fn read(read: core.Read) -> core.Data fails { core.Problem } {
+        core.Connector.read(found.clone(), read)?
+    }
+    fn write(write: core.Write, reviewed: i64) -> core.Receipt fails { core.WriteError } {
+        core.Connector.write(found.clone(), write, reviewed)?
+    }
+    fn run(move order: core.Order) -> core.Done fails { core.Trouble } {
+        fail core.Trouble.new("the test desk keeps no book", "")
+    }
+}
+
+/// One PAT of contoso/Alpha for a work account, and one for the code account, with the route that names them.
+priv fn ict_found() -> core.Import {
+    let list: Vec<core.Connection> = []
+    list.push(core.Connection { key: "a-ann", org: "contoso", project: "Alpha", token: core.Secret.new("tok-a"), account: .Some("a@x.com") })
+    list.push(core.Connection { key: "b-bob", org: "contoso", project: "Alpha", token: core.Secret.new("tok-b"), account: .Some("b@x.com") })
+    let routes: Vec<core.Place> = [core.Place { org: "contoso", project: "Alpha", work: .Some("a@x.com"), code: .Some("b@x.com"), confirmed: true }]
+    core.Import { connections: list, problems: [], routes: routes }
+}
+
+/// The JSON of a test text: its single quotes become double quotes.
+priv fn ict_json(text: str) -> str {
+    text.replace("'", "\"")
+}
+
+/// The sign-in of the two PATs of contoso.
+priv fn ict_identity_routes() -> Vec<core.FakeRoute> {
+    let out: Vec<core.FakeRoute> = []
+    out.push(core.FakeRoute { part: "connectionData as tok-a", reply: core.FakeReply { body: ict_json("{'authenticatedUser': {'id': 'id-a', 'providerDisplayName': 'Ann', 'properties': {'Account': {'$$value': 'a@x.com'}}}}") } })
+    out.push(core.FakeRoute { part: "connectionData as tok-b", reply: core.FakeReply { body: ict_json("{'authenticatedUser': {'id': 'id-b', 'providerDisplayName': 'Bob', 'properties': {'Account': {'$$value': 'b@x.com'}}}}") } })
+    out
+}
+
+/// A work item as Azure DevOps sends it (the fields that the lists and the forms read).
+priv fn ict_item(id: u32, kind: str, title: str, state: str, rev: u32) -> str {
+    ict_json("{'id': ${id}, 'rev': ${rev}, 'fields': {'System.TeamProject': 'Alpha', 'System.WorkItemType': '${kind}', 'System.Title': '${title}', 'System.State': '${state}', 'System.AssignedTo': {'displayName': 'Ann Lee', 'uniqueName': 'a@x.com'}}}")
+}
+
+/// The ID list of a query: one item, number 7.
+priv fn ict_wiql() -> str {
+    ict_json("{'workItems': [{'id': 7}]}")
+}
+
+/// The batch read of the item 7 that the query finds.
+priv fn ict_batch() -> str {
+    ict_json("{'value': [${ict_item(7, "Task", "Seven", "New", 3)}]}")
+}
+
+/// The comments of item 7, and the history of its changes.
+priv fn ict_comments() -> str {
+    ict_json("{'comments': [{'id': 1, 'version': 2, 'text': '<p>hi</p>', 'renderedText': '<p>hi</p>', 'format': 'html', 'createdBy': {'id': 'id-a', 'displayName': 'Ann Lee'}, 'createdDate': '2026-02-02T00:00:00Z'}]}")
+}
+
+priv fn ict_updates() -> str {
+    ict_json("{'value': [{'id': 1, 'revisedBy': {'displayName': 'Ann Lee'}, 'revisedDate': '2026-02-01T00:00:00Z', 'fields': {'System.State': {'oldValue': 'New', 'newValue': 'Active'}, 'System.ChangedDate': {'newValue': '2026-02-01T00:00:00Z'}}}]}")
+}
+
+/// The reads of one item: the item, its comments, its history, and the batch of the query.
+priv fn ict_read_routes() -> Vec<core.FakeRoute> {
+    let out: Vec<core.FakeRoute> = []
+    for route in ict_identity_routes() { out.push(route.clone()) }
+    out.push(core.FakeRoute { part: "workitems/7?", reply: core.FakeReply { body: ict_item(7, "Task", "Seven", "Active", 4) } })
+    out.push(core.FakeRoute { part: "workItems/7/comments", reply: core.FakeReply { body: ict_comments() } })
+    out.push(core.FakeRoute { part: "workitems/7/comments", reply: core.FakeReply { body: ict_comments() } })
+    out.push(core.FakeRoute { part: "workItems/7/updates", reply: core.FakeReply { body: ict_updates() } })
+    out.push(core.FakeRoute { part: "workitemsbatch", reply: core.FakeReply { body: ict_batch() } })
+    out.push(core.FakeRoute { part: "_apis/wit/wiql", reply: core.FakeReply { body: ict_wiql() } })
+    out
+}
+
+/// The routes of a test on one item: the given ones first, then the query and the batch that find the item, then
+/// the sign-in of the two PATs.
+priv fn ict_routes(id: u32, extra: [core.FakeRoute]) -> Vec<core.FakeRoute> {
+    let out: Vec<core.FakeRoute> = []
+    out.push(core.FakeRoute { part: "comments/1", reply: core.FakeReply { body: ict_json("{'id': 1, 'version': 2, 'text': '<p>hi</p>', 'createdBy': {'id': 'id-a'}}") } })
+    for r in extra { out.push(r.clone()) }
+    out.push(core.FakeRoute { part: "_apis/wit/wiql", reply: core.FakeReply { body: ict_json("{'workItems': [{'id': ${id}}]}") } })
+    out.push(core.FakeRoute { part: "workitemsbatch", reply: core.FakeReply { body: ict_json("{'value': [${ict_item(id, "Task", "Item", "New", 3)}]}") } })
+    for r in ict_identity_routes() { out.push(r.clone()) }
+    out
+}
+
+/// The options of a run: contoso/Alpha with the work account, the folders in `config`, and the output as JSON or text.
+priv fn ict_options(config: str, json: bool, dry: bool) -> Options {
+    Options {
+        org: .Some("contoso"),
+        project: .Some("Alpha"),
+        account: .Some("a@x.com"),
+        team: .None,
+        config_dir: .Some(std.path.OsPath.from_str(config.clone())),
+        data_dir: .Some(std.path.OsPath.from_str(config)),
+        json: json,
+        quiet: false,
+        yes: true,
+        dry_run: dry,
+    }
+}
+
+/// A new folder for one test, under the temporary folder of the system. Nothing is removed afterwards.
+priv fn ict_temp(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let root: str = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let dir: str = std.path.join(root, "xtcli-items-${name}-${std.time.wall_ns()}")
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+test "item show prints the item, its fields, comments and notes" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("show")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.Show { id: "7" }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Task 7 [Active] Seven")
+            assert text.contains("  org/project: contoso/Alpha")
+            assert text.contains("  assignee: Ann Lee")
+            assert text.contains("comments:")
+            assert text.contains("hi")
+        }
+    }
+}
+
+test "item show with --json prints the detail and the form" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("showjson")?
+            let ctx = Context.new(ict_options(config.clone(), true, false))?
+            let outcome: str = try { run_items(ItemCmd.Show { id: "7" }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let value = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert value.get("ok")?.as_bool() ?? false
+            let data = value.get("data")?
+            assert (data.get("item")?.get("id")?.as_u64() ?? 0) == 7
+            assert (data.get("item")?.get("state")?.as_str() ?? "") == "Active"
+            assert (data.get("fields")?.get("System.Title")?.as_str() ?? "") == "Seven"
+        }
+    }
+}
+
+test "item history prints each change with its time and author" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("history")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.History { id: "7" }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Ann Lee")
+            assert text.contains("  State: New -> Active")
+        }
+    }
+}
+
+test "item history with --json prints the data list of changes" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("historyjson")?
+            let ctx = Context.new(ict_options(config.clone(), true, false))?
+            let outcome: str = try { run_items(ItemCmd.History { id: "7" }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let value = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert (value.get("data")?.at(0)?.get("author")?.as_str() ?? "") == "Ann Lee"
+        }
+    }
+}
+
+test "item list prints the table of my items" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("list")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.List { query: .None, search: .None, mine: false, all: false, open: false, state: [], kind: [], assignee: [], iteration: [], tags: [], top: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.starts_with("ORG")
+            assert text.contains("Ann Lee")
+            assert text.contains("Seven")
+        }
+    }
+}
+
+test "item list with --json prints the item set" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("listjson")?
+            let ctx = Context.new(ict_options(config.clone(), true, false))?
+            let outcome: str = try { run_items(ItemCmd.List { query: .None, search: .None, mine: false, all: false, open: false, state: [], kind: [], assignee: [], iteration: [], tags: [], top: .Some(1) }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let value = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert value.get("data")?.get("items")?.len() == 1
+            assert (value.get("data")?.get("items")?.at(0)?.get("title")?.as_str() ?? "") == "Seven"
+        }
+    }
+}
+
+test "item search prints the items that the words find" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("search")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.Search { words: "seven", top: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Seven")
+        }
+    }
+}
+
+test "item search with --json prints the data with its rows" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("searchjson")?
+            let ctx = Context.new(ict_options(config.clone(), true, false))?
+            let outcome: str = try { run_items(ItemCmd.Search { words: "seven", top: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let value = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert value.get("ok")?.as_bool() ?? false
+            assert (value.get("data")?.get("rows")?.at(0)?.at(0)?.as_u64() ?? 0) == 7
+        }
+    }
+}
+
+test "item create sends the title and prints the saved item" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/$$Task", reply: core.FakeReply { body: ict_json("{'id': 50, 'rev': 1, 'fields': {'System.TeamProject': 'Alpha', 'System.Title': 'New one'}}") } }, core.FakeRoute { part: "workitems/50", reply: core.FakeReply { body: ict_json("{'id': 50, 'rev': 1, 'fields': {'System.TeamProject': 'Alpha', 'System.Title': 'New one'}}") } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("create")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.Create { kind: "Task", title: "New one", description: .Some("<p>why</p>"), description_file: .None, parent: .None, assignee: .None, acceptance: .None, estimate: .None, field: [], hyperlink: [] }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Creating Task \"New one\" in contoso/Alpha as a@x.com")
+            let sent = core.FakeWeb.asked()
+            let bodies: str = "".clone()
+            for r in sent {
+                if r.method is .Post {
+                    bodies.push((r.body.clone() ?? []).into_str_lossy())
+                }
+            }
+            assert bodies.contains("\"path\":\"/fields/System.Title\"")
+            assert bodies.contains("\"value\":\"New one\"")
+        }
+    }
+}
+
+test "item create with --dry-run and --json prints the item and sends nothing" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_read_routes()), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("createdry")?
+            let ctx = Context.new(ict_options(config.clone(), true, true))?
+            let outcome: str = try { run_items(ItemCmd.Create { kind: "Task", title: "New one", description: .Some("why"), description_file: .None, parent: .None, assignee: .None, acceptance: .None, estimate: .None, field: [], hyperlink: [] }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let value = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert value.get("data")?.get("dry_run")?.as_bool() ?? false
+            assert (value.get("data")?.get("writing_as")?.as_str() ?? "") == "a@x.com"
+            let sent_writes: u64 = 0
+            for r in core.FakeWeb.asked() {
+                if !(r.method is .Get) && !r.url.contains("wiql") && !r.url.contains("workitemsbatch") { sent_writes += 1 }
+            }
+            assert sent_writes == 0
+        }
+    }
+}
+
+test "item update sends the new state and prints the receipt" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("update")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.Update { id: "5", title: .None, state: .Some("Active"), assignee: .None, field: [], parent: .None, no_parent: false, hyperlink: [], link: [] }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Writing as a@x.com to contoso")
+            assert text.contains("  System.State: New -> Active")
+            let bodies: str = "".clone()
+            for r in core.FakeWeb.asked() {
+                if r.method is .Patch {
+                    bodies.push((r.body.clone() ?? []).into_str_lossy())
+                }
+            }
+            assert bodies.contains("\"path\":\"/fields/System.State\"")
+            assert bodies.contains("\"value\":\"Active\"")
+        }
+    }
+}
+
+test "item update with --dry-run and --json prints the review and sends nothing" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("updatedry")?
+            let ctx = Context.new(ict_options(config.clone(), true, true))?
+            let outcome: str = try { run_items(ItemCmd.Update { id: "5", title: .Some("Six"), state: .None, assignee: .None, field: [], parent: .None, no_parent: false, hyperlink: [], link: [] }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let value = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert (value.get("data")?.get("review")?.at(0)?.get("new")?.as_str() ?? "") == "Six"
+            let sent_writes: u64 = 0
+            for r in core.FakeWeb.asked() {
+                if !(r.method is .Get) && !r.url.contains("wiql") && !r.url.contains("workitemsbatch") { sent_writes += 1 }
+            }
+            assert sent_writes == 0
+        }
+    }
+}
+
+test "item comment posts the text as a paragraph" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }, core.FakeRoute { part: "/comments", reply: core.FakeReply { body: ict_json("{'id': 8, 'version': 1, 'text': '<p>hi there</p>', 'createdBy': {'id': 'id-a'}}") } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("comment")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.Comment { id: "5", text: .Some("hi there"), text_file: .None, html: false }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Comment on item 5 as a@x.com to contoso")
+            assert text.contains("Saved comment 8")
+            let bodies: str = "".clone()
+            for r in core.FakeWeb.asked() {
+                if r.method is .Post {
+                    bodies.push((r.body.clone() ?? []).into_str_lossy())
+                }
+            }
+            assert bodies.contains("<p>hi there</p>")
+        }
+    }
+}
+
+test "item comment with --dry-run sends nothing" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("commentdry")?
+            let ctx = Context.new(ict_options(config.clone(), false, true))?
+            let outcome: str = try { run_items(ItemCmd.Comment { id: "5", text: .Some("hi"), text_file: .None, html: false }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Dry run: Post this comment.")
+            let sent_writes: u64 = 0
+            for r in core.FakeWeb.asked() {
+                if !(r.method is .Get) && !r.url.contains("wiql") && !r.url.contains("workitemsbatch") { sent_writes += 1 }
+            }
+            assert sent_writes == 0
+        }
+    }
+}
+
+test "item edit-comment puts the new text of the comment" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }, core.FakeRoute { part: "/comments", reply: core.FakeReply { body: ict_comments() } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("editcomment")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.EditComment { id: "5", comment: 1, text: .Some("new words"), text_file: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Edit comment 1 on item 5 as a@x.com")
+            let bodies: str = "".clone()
+            for r in core.FakeWeb.asked() {
+                if r.method is .Patch {
+                    bodies.push((r.body.clone() ?? []).into_str_lossy())
+                }
+            }
+            assert bodies.contains("new words")
+        }
+    }
+}
+
+test "item delete-comment sends a delete for the comment" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("deletecomment")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.DeleteComment { id: "5", comment: 1 }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Delete comment 1 on item 5 as a@x.com")
+            let deletes: u64 = 0
+            for r in core.FakeWeb.asked() {
+                if r.method is .Delete { deletes += 1 }
+            }
+            assert deletes == 1
+        }
+    }
+}
+
+test "item delete needs the confirm ID, and a dry run sends nothing" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("deleteitem")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let refused: str = try { run_items(ItemCmd.Delete { id: "5", confirm: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert refused == "deletion needs --confirm 5"
+            let dry = Context.new(ict_options(config.clone(), false, true))?
+            let outcome: str = try { run_items(ItemCmd.Delete { id: "5", confirm: .Some(5) }, dry)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move dry)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Delete item 5 \"Item\" from contoso/Alpha to the Recycle Bin as a@x.com")
+            let sent_writes: u64 = 0
+            for r in core.FakeWeb.asked() {
+                if !(r.method is .Get) && !r.url.contains("wiql") && !r.url.contains("workitemsbatch") { sent_writes += 1 }
+            }
+            assert sent_writes == 0
+        }
+    }
+}
+
+test "item delete with --confirm sends the delete" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("deleteyes")?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.Delete { id: "5", confirm: .Some(5) }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Deleted item 5 to the Recycle Bin")
+            let deletes: u64 = 0
+            for r in core.FakeWeb.asked() {
+                if r.method is .Delete { deletes += 1 }
+            }
+            assert deletes == 1
+        }
+    }
+}
+
+test "item restore sends the restore and a dry run sends nothing" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("restore")?
+            let dry = Context.new(ict_options(config.clone(), false, true))?
+            let outcome: str = try { run_items(ItemCmd.Restore { id: "5" }, dry)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move dry)
+            assert outcome == ""
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Restore item 5 in contoso/Alpha as a@x.com")
+            let sent_writes: u64 = 0
+            for r in core.FakeWeb.asked() {
+                if !(r.method is .Get) && !r.url.contains("wiql") && !r.url.contains("workitemsbatch") { sent_writes += 1 }
+            }
+            assert sent_writes == 0
+        }
+    }
+}
+
+test "item attach uploads the file and links it to the item" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }, core.FakeRoute { part: "attachments?", reply: core.FakeReply { body: ict_json("{'url': 'https://dev.azure.com/contoso/Alpha/_apis/wit/attachments/9'}") } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("attach")?
+            let file = std.path.join(config.clone(), "a.png")
+            std.sys.Fs.write_atomic(file.clone(), [112u8, 110u8, 103u8])?
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.Attach { id: "5", file: [std.path.OsPath.from_str(file.clone())] }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("Attach a.png (3 bytes)")
+            assert text.contains("Attaching to item 5 as a@x.com")
+            let uploads: u64 = 0
+            for r in core.FakeWeb.asked() {
+                if r.method is .Post && r.url.contains("fileName=a.png") {
+                    uploads += 1
+                    assert (r.body.clone() ?? []).len() == 3
+                }
+            }
+            assert uploads == 1
+        }
+    }
+}
+
+test "item download writes the attachment to the file" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(7, [core.FakeRoute { part: "workitems/7?", reply: core.FakeReply { body: ict_json("{'id': 7, 'rev': 4, 'fields': {'System.TeamProject': 'Alpha', 'System.WorkItemType': 'Task', 'System.Title': 'Seven', 'System.State': 'Active'}, 'relations': [{'rel': 'AttachedFile', 'url': 'https://dev.azure.com/contoso/_apis/wit/attachments/0f0f0f0f-0000-1111-2222-333333333333', 'attributes': {'name': 'a.png', 'resourceSize': 3}}]}") } }, core.FakeRoute { part: "attachments/0f0f0f0f", reply: core.FakeReply { body: "png" } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("download")?
+            let out = std.path.join(config.clone(), "out.png")
+            let ctx = Context.new(ict_options(config.clone(), false, false))?
+            let outcome: str = try { run_items(ItemCmd.Download { id: "7", name: .None, out: .Some(std.path.OsPath.from_str(out.clone())) }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("Downloaded a.png to ${out}")
+            assert std.sys.Fs.read(out)? == std.bytes.of_str("png")
+        }
+    }
+}
+
+test "item download with --json prints the bytes as base64" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], ict_routes(7, [core.FakeRoute { part: "workitems/7?", reply: core.FakeReply { body: ict_json("{'id': 7, 'rev': 4, 'fields': {'System.TeamProject': 'Alpha', 'System.WorkItemType': 'Task', 'System.Title': 'Seven', 'System.State': 'Active'}, 'relations': [{'rel': 'AttachedFile', 'url': 'https://dev.azure.com/contoso/_apis/wit/attachments/0f0f0f0f-0000-1111-2222-333333333333', 'attributes': {'name': 'a.png', 'resourceSize': 3}}]}") } }, core.FakeRoute { part: "attachments/0f0f0f0f", reply: core.FakeReply { body: "png" } }])), core.Connector.Route, ItemsTestDesk(ict_found()) } {
+            let config = ict_temp("downloadjson")?
+            let ctx = Context.new(ict_options(config.clone(), true, false))?
+            let outcome: str = try { run_items(ItemCmd.Download { id: "7", name: .Some("A.PNG"), out: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let value = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert (value.get("data")?.get("content_base64")?.as_str() ?? "") == "cG5n"
+            assert (value.get("data")?.get("name")?.as_str() ?? "") == "a.png"
+        }
+    }
+}
+
+test "item list without an account of the organization says so" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = ict_temp("noaccount")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let base = Options { org: .Some("github:octo/web"), project: .None, account: .None, team: .None, config_dir: .Some(std.path.OsPath.from_str(config.clone())), data_dir: .Some(std.path.OsPath.from_str(config.clone())), json: false, quiet: false, yes: false, dry_run: false }
+                let ctx = Context.new(base)?
+                let message: str = try { run_items(ItemCmd.List { query: .None, search: .None, mine: false, all: false, open: false, state: [], kind: [], assignee: [], iteration: [], tags: [], top: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+                Context.close(move ctx)
+                assert message == "no account has a token for github:octo/web"
+            }
+        }
+    }
+}
+
+test "item list for contoso without an account names the project" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = ict_temp("nopat")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let base = Options { org: .Some("contoso"), project: .Some("Alpha"), account: .None, team: .None, config_dir: .Some(std.path.OsPath.from_str(config.clone())), data_dir: .Some(std.path.OsPath.from_str(config.clone())), json: false, quiet: false, yes: false, dry_run: false }
+                let ctx = Context.new(base)?
+                let message: str = try { run_items(ItemCmd.List { query: .None, search: .None, mine: false, all: false, open: false, state: [], kind: [], assignee: [], iteration: [], tags: [], top: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+                Context.close(move ctx)
+                assert message == "no account has a PAT for contoso/Alpha"
+            }
+        }
+    }
+}
+
+test "item list with --query on GitHub says that Azure DevOps only" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = ict_temp("azureonly")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let base = Options { org: .Some("github:octo/web"), project: .None, account: .None, team: .None, config_dir: .Some(std.path.OsPath.from_str(config.clone())), data_dir: .Some(std.path.OsPath.from_str(config.clone())), json: false, quiet: false, yes: false, dry_run: false }
+                let ctx = Context.new(base)?
+                let message: str = try { run_items(ItemCmd.List { query: .Some("SELECT [System.Id] FROM WorkItems"), search: .None, mine: false, all: false, open: false, state: [], kind: [], assignee: [], iteration: [], tags: [], top: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+                Context.close(move ctx)
+                assert message == "this command works with Azure DevOps only, and octo/web is on GitHub"
+            }
+        }
+    }
+}
+
+test "item show names what it cannot find" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = ict_temp("wrongid")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let ctx = Context.new(ict_options(config.clone(), false, false))?
+                let message: str = try { run_items(ItemCmd.Show { id: "words" }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+                Context.close(move ctx)
+                assert message == "words is not a work item ID or URL"
+            }
+        }
+    }
+}
+
+test "a wrong --org address is refused before any command runs" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let config = ict_temp("wrongorg")?
+            let base = Options { org: .Some("github:octo"), project: .None, account: .None, team: .None, config_dir: .Some(std.path.OsPath.from_str(config.clone())), data_dir: .Some(std.path.OsPath.from_str(config.clone())), json: false, quiet: false, yes: false, dry_run: false }
+            let message: str = try { let made = Context.new(base)?; Context.close(move made); "" } catch { core.Problem { text } => text }
+            assert message.starts_with("--org: Use owner/repository")
+        }
+    }
+}

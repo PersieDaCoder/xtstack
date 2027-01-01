@@ -161,3 +161,84 @@ test "gui says that the app is not running when no channel answers" {
         }
     }
 }
+
+/// An account book of two GitHub repositories (api and web) with one account, off, as the Rust test writes it.
+priv fn xs_github_book(config: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let read = "{'reach': 'reads', 'note': ''}"
+    let book = "{'accounts': [{'org': 'github:octo/api', 'account': 'octo', 'name': 'Octo', 'expires': null, 'enabled': false, 'checked': '', 'listing': ${read}, 'access': [{'project': 'api', 'work': ${read}, 'code': ${read}, 'build': ${read}}]}, {'org': 'github:octo/web', 'account': 'octo', 'name': 'Octo', 'expires': null, 'enabled': false, 'checked': '', 'listing': ${read}, 'access': [{'project': 'web', 'work': ${read}, 'code': ${read}, 'build': ${read}}]}], 'projects': [], 'imported': false}"
+    std.sys.write_text(std.path.join(config, "accounts.json"), book.replace("'", "\""))?
+}
+
+test "sprint list names the account that each way to name a project needs" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = xs_temp("forms-sprint")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let pairs: Vec<(str, str)> = [
+                    ("github:octo/web", "github:octo/web"),
+                    ("https://github.com/octo/web/issues", "github:octo/web"),
+                    ("gitlab:gitlab.example.com/group/web", "gitlab:gitlab.example.com/group/web"),
+                    ("https://gitlab.com/group/sub/web/-/issues", "gitlab:gitlab.com/group/sub/web"),
+                    ("jira:example.atlassian.net/key", "jira:example.atlassian.net/KEY"),
+                    ("https://example.atlassian.net/browse/KEY-3", "jira:example.atlassian.net/KEY"),
+                ]
+                for pair in pairs {
+                    let ctx = Context.new(Options { org: .Some(pair.0.clone()), ..xs_options(config.clone(), config.clone(), false) })?
+                    let message: str = try { run_sprint(SprintCmd.List, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+                    Context.close(move ctx)
+                    assert message.contains("no account has a token for ${pair.1}")
+                }
+                let alpha = Context.new(Options { org: .Some("contoso"), project: .Some("Alpha"), ..xs_options(config.clone(), config.clone(), false) })?
+                let alpha_message: str = try { run_sprint(SprintCmd.List, alpha)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+                Context.close(move alpha)
+                assert alpha_message.contains("no account has a PAT for contoso/Alpha")
+            }
+        }
+    }
+}
+
+test "query and backlog say that they work with Azure DevOps only" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = xs_temp("azure-only-rest")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let query = Context.new(Options { org: .Some("github:octo/web"), ..xs_options(config.clone(), config.clone(), false) })?
+                let query_message: str = try { run_queries(QueryCmd.List, query)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+                Context.close(move query)
+                assert query_message == "this command works with Azure DevOps only, and octo/web is on GitHub"
+                let backlog = Context.new(Options { org: .Some("github:octo/web"), team: .Some("Web Team"), ..xs_options(config.clone(), config.clone(), false) })?
+                let backlog_message: str = try { run_backlog(BacklogCmd.List, backlog)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+                Context.close(move backlog)
+                assert backlog_message == "this command works with Azure DevOps only, and octo/web is on GitHub"
+            }
+        }
+    }
+}
+
+test "remove says that a shared token stays, and a token of one place is deleted" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = xs_temp("remove")?
+            xs_github_book(config.clone())?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let shared = Context.new(Options { org: .Some("https://github.com/octo/web"), account: .Some("octo"), dry_run: true, ..xs_options(config.clone(), config.clone(), false) })?
+                let shared_message: str = try { run_auth(AuthCmd.Remove, shared)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure" }
+                Context.close(move shared)
+                assert shared_message == ""
+                assert core.FakeWeb.asked().len() == 0
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("Remove octo on github:octo/web but keep its token, because github:octo/api also uses it.")
+                std.sys.Stdio.Capture.clear_stdout()
+                let drop = Context.new(Options { org: .Some("github:octo/web"), yes: true, ..xs_options(config.clone(), config.clone(), false) })?
+                let drop_outcome: str = try { run_auth(AuthCmd.DropProject { name: .None }, drop)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure" }
+                Context.close(move drop)
+                assert drop_outcome == ""
+                std.sys.Stdio.Capture.clear_stdout()
+                let last = Context.new(Options { org: .Some("github:octo/api"), account: .Some("octo"), dry_run: true, ..xs_options(config.clone(), config.clone(), false) })?
+                let last_message: str = try { run_auth(AuthCmd.Remove, last)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure" }
+                Context.close(move last)
+                assert last_message == ""
+                assert std.sys.Stdio.Capture.stdout_text()?.contains("Remove octo on github:octo/api and delete its stored token.")
+            }
+        }
+    }
+}

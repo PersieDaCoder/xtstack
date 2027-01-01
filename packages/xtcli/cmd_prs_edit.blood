@@ -1,9 +1,308 @@
 namespace xtcli
 
-// The write halves of the `pr` commands (create, edit, complete, reviewers, links).
-// Their argument types are in cmd_prs.blood. Not ported yet.
+// The write commands of the `pr` group: create, edit, complete, abandon, reactivate, reviewers and links.
+// Ported from cmd_prs_edit.rs. Each command checks its arguments first, then asks, then sends the write.
 
-/// `pr write`: not ported to Blood yet. Creating and editing pull requests needs the pull request writes (the next wave).
-pub fn run_prs_write(command: PrCmd, ctx: Context) -> () fails { core.Problem } {
-    fail core.Problem { text: "pr write: not ported to Blood yet. Run this command with the Rust xtstack until the next wave." }
+/// The merge strategy of a word of `pr complete --strategy`: the names with _ and - left out.
+pub fn prw_strategy(text: str) -> core.MergeStrategy fails { core.Problem } {
+    let key: str = text.trim().lower().replace("_", "").replace("-", "")
+    match key {
+        "nofastforward" | "merge" => core.MergeStrategy.NoFastForward,
+        "squash" => core.MergeStrategy.Squash,
+        "rebase" => core.MergeStrategy.Rebase,
+        "rebasemerge" => core.MergeStrategy.RebaseMerge,
+        other => fail core.Problem { text: "unknown merge strategy ${other}" },
+    }
+}
+
+/// The name of a merge strategy in the JSON of the program (serde writes the variant name).
+priv fn prw_strategy_json(s: core.MergeStrategy) -> str {
+    match s {
+        core.MergeStrategy.NoFastForward => "NoFastForward",
+        core.MergeStrategy.Squash => "Squash",
+        core.MergeStrategy.Rebase => "Rebase",
+        core.MergeStrategy.RebaseMerge => "RebaseMerge",
+    }
+}
+
+/// The words of a merge strategy in the text of `pr complete`.
+priv fn prw_strategy_label(s: core.MergeStrategy) -> str {
+    match s {
+        core.MergeStrategy.NoFastForward => "merge commit",
+        core.MergeStrategy.Squash => "squash",
+        core.MergeStrategy.Rebase => "rebase",
+        core.MergeStrategy.RebaseMerge => "rebase with merge commit",
+    }
+}
+
+/// Runs git with the arguments in the current folder: its output without the ends, or its error text.
+priv fn prw_git(move args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    cmd.args = args
+    let out = std.sys.Process.run_status(cmd) catch { e => return .Err("cannot run git: ${e}") }
+    if out.status is .Code { code: 0 } {
+        .Ok(out.stdout.trim().clone())
+    } else {
+        .Err(out.stderr.trim().clone())
+    }
+}
+
+/// The output of a git command, or the failure with the text of the command that a flag names.
+priv fn prw_git_or_fail(move args: Vec<str>, prefix: str) -> str needs { std.sys.Process } fails { core.Problem } {
+    match prw_git(move args) {
+        .Ok(text) => text,
+        .Err(e) => fail core.Problem { text: "${prefix}: ${e}" },
+    }
+}
+
+/// A yes or no word of the text of `pr complete`.
+priv fn prw_yes_no(b: bool) -> str {
+    if b { "yes" } else { "no" }
+}
+
+/// A true or false word of the JSON of a dry run.
+priv fn prw_json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Sends one write and returns its receipt. A failed write is the text of its error.
+priv fn prw_send(c: Context, command: core.Write) -> core.Receipt needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem } {
+    let sent: Result<core.Receipt, core.WriteError> = try c.write(command)
+    match sent {
+        .Ok(receipt) => receipt,
+        .Err(e) => fail core.Problem { text: write_error(e) },
+    }
+}
+
+/// `pr create`: a pull request from the current branch (or --source) in the repository of the origin remote (or --repo).
+pub fn prw_create(c: Context, repo: Option<str>, source: Option<str>, target: str, title: Option<str>, description: Option<str>, description_file: Option<std.path.OsPath>, draft: bool, reviewer: Vec<str>, required_reviewer: Vec<str>, work_item: Vec<u32>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let items: Vec<u32> = work_item.clone()
+    let source_name: str = match source {
+        .Some(s) => s.clone(),
+        .None => {
+            let branch: str = prw_git_or_fail(["branch", "--show-current"].to_vec(), "pass --source")?
+            if branch.is_empty() {
+                fail core.Problem { text: "not on a branch; pass --source" }
+            }
+            if items.len() == 0 {
+                if core.branch_item(branch.clone()) is .Some(found) {
+                    items.push(found)
+                }
+            }
+            branch
+        },
+    }
+    let (place, repo_name): (core.Project, str) = match repo {
+        .Some(r) => (c.write_place(true)?, r.clone()),
+        .None => {
+            let url: str = prw_git_or_fail(["remote", "get-url", "origin"].to_vec(), "pass --repo")?
+            let remote: core.Remote = match core.parse_remote(url) {
+                .Some(found) => found,
+                .None => fail core.Problem { text: "origin is not a repository of Azure DevOps, GitHub or GitLab; pass --repo" },
+            }
+            let org_text: str = c.options.org.clone() ?? remote.org.clone()
+            let org: str = normalise_org(org_text)?
+            let project: str = c.options.project.clone() ?? remote.project.clone()
+            (c.write_place_for(org, project, true)?, remote.repo.clone())
+        },
+    }
+    let title_text: str = match title {
+        .Some(t) => t.clone(),
+        .None => prw_git_or_fail(["log", "-1", "--format=%s", "--end-of-options", source_name.clone(), "--"].to_vec(), "pass --title")?,
+    }
+    let description_text: str = match (description, description_file) {
+        (_, .Some(path)) => read_text_file(path.clone())?,
+        (.Some(t), .None) => t.clone(),
+        (.None, .None) => "",
+    }
+    let reviewers: Vec<(core.Person, bool)> = []
+    for wanted in reviewer.clone() {
+        reviewers.push((prs_resolve_reviewer(c, place.clone(), wanted)?, false))
+    }
+    for wanted in required_reviewer.clone() {
+        reviewers.push((prs_resolve_reviewer(c, place.clone(), wanted)?, true))
+    }
+    let new: core.NewPr = core.NewPr { place: place.clone(), repo: repo_name.clone(), source: source_name.clone(), target: target.clone(), title: title_text.clone(), description: description_text.clone(), draft: draft, reviewers: reviewers, items: items.clone() }
+    if c.format.json && c.options.dry_run {
+        let ids: Vec<str> = []
+        for id in new.items.clone() {
+            ids.push("${id}")
+        }
+        let draft_text: str = prw_json_bool(new.draft)
+        let body: str = "{\"action\":\"create\",\"dry_run\":true,\"draft\":${draft_text},\"org\":${std.json.encode(new.place.org.clone())},\"project\":${std.json.encode(new.place.project.clone())},\"repo\":${std.json.encode(new.repo.clone())},\"source\":${std.json.encode(new.source.clone())},\"target\":${std.json.encode(new.target.clone())},\"title\":${std.json.encode(new.title.clone())},\"work_items\":[${std.text.join(ids, ",")}],\"writing_as\":${std.json.encode(new.place.account.clone())}}"
+        Format.value_text(c.format, body)?
+    } else {
+        Format.line(c.format, "Create pull request ${new.source} -> ${new.target} in ${named(new.place.org.clone(), new.place.project.clone())}/${new.repo} as ${new.place.account}")?
+        Format.line(c.format, "  title: ${new.title}")?
+        if new.items.len() > 0 {
+            let shown: Vec<str> = []
+            for id in new.items.clone() {
+                shown.push("#${id}")
+            }
+            Format.line(c.format, "  work items: ${std.text.join(shown, ", ")}")?
+        }
+        if c.confirm("Create this pull request.")? {
+            let receipt: core.Receipt = prw_send(c, core.Write.CreatePr(new))?
+            write_ok(c, receipt)?
+        }
+    }
+}
+
+/// `pr edit`: changes the title, the description, the target branch or the draft state of a pull request.
+pub fn prw_edit(c: Context, id: str, title: Option<str>, description: Option<str>, description_file: Option<std.path.OsPath>, target: Option<str>, draft: bool, publish: bool) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key.clone())?
+    let new_description: Option<str> = match (description, description_file) {
+        (_, .Some(path)) => .Some(read_text_file(path.clone())?),
+        (.Some(t), .None) => .Some(t.clone()),
+        (.None, .None) => .None,
+    }
+    let new_title: Option<core.Swap> = match title {
+        .Some(t) => .Some(core.Swap { old: view.pr.title.clone(), new: t.clone() }),
+        .None => .None,
+    }
+    let edit: core.PrEdit = core.PrEdit {
+        title: new_title,
+        description: match new_description {
+            .Some(t) => .Some(core.Swap { old: view.description.clone(), new: t.clone() }),
+            .None => .None,
+        },
+        target: match target {
+            .Some(t) => .Some(core.Swap { old: view.pr.target_branch.clone(), new: t.clone() }),
+            .None => .None,
+        },
+        draft: if publish { .Some(false) } else if draft { .Some(true) } else { .None },
+    }
+    if edit.title.is_none() && edit.description.is_none() && edit.target.is_none() && edit.draft.is_none() {
+        fail core.Problem { text: "nothing to change; pass --title, --description, --target, --draft or --publish" }
+    }
+    Format.line(c.format, "Edit pull request ${key.id} as ${key.place.account}")?
+    if c.confirm("Save this pull request edit.")? {
+        let receipt: core.Receipt = prw_send(c, core.Write.EditPr { pr: key, edit: edit })?
+        write_ok(c, receipt)?
+    }
+}
+
+/// `pr complete` and `pr complete --auto`: completes a pull request now, or sets auto-complete.
+pub fn prw_complete(c: Context, id: str, strategy_text: str, delete_source: bool, close_items: bool, message: Option<str>, auto: bool) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key.clone())?
+    let options: core.MergeOptions = core.MergeOptions { strategy: prw_strategy(strategy_text)?, delete_source: delete_source, close_items: close_items, message: message.clone() }
+    let seen: u32 = view.latest()
+    let action: str = if auto { "auto_complete" } else { "complete" }
+    if c.format.json && c.options.dry_run {
+        let message_json: str = match options.message.clone() {
+            .Some(m) => std.json.encode(m),
+            .None => "null",
+        }
+        let close_text: str = prw_json_bool(close_items)
+        let delete_text: str = prw_json_bool(delete_source)
+        let body: str = "{\"action\":\"${action}\",\"dry_run\":true,\"options\":{\"close_items\":${close_text},\"delete_source\":${delete_text},\"message\":${message_json},\"strategy\":\"${prw_strategy_json(options.strategy)}\"},\"org\":${std.json.encode(key.place.org.clone())},\"pr\":${key.id},\"project\":${std.json.encode(key.place.project.clone())},\"repo\":${std.json.encode(key.repo.clone())},\"writing_as\":${std.json.encode(key.place.account.clone())}}"
+        Format.value_text(c.format, body)?
+    } else {
+        let verb: str = if auto { "Set auto-complete on" } else { "Complete" }
+        Format.line(c.format, "${verb} pull request ${key.id} as ${key.place.account}")?
+        Format.line(c.format, "  merge strategy: ${prw_strategy_label(options.strategy)}")?
+        Format.line(c.format, "  delete source branch: ${prw_yes_no(delete_source)}")?
+        Format.line(c.format, "  close work items: ${prw_yes_no(close_items)}")?
+        if options.message.clone() is .Some(m) {
+            if !m.trim().is_empty() {
+                Format.line(c.format, "  merge message: ${m}")?
+            }
+        }
+        if c.confirm("Send this pull request update.")? {
+            let how: core.Finish = if auto {
+                core.Finish.AutoComplete { seen: seen, options: options.clone() }
+            } else {
+                core.Finish.Complete { seen: seen, options: options.clone() }
+            }
+            let receipt: core.Receipt = prw_send(c, core.Write.Finish { pr: key, how: how })?
+            write_ok(c, receipt)?
+        }
+    }
+}
+
+/// The name of a finish as Rust's Debug prints it.
+priv fn prw_finish_name(how: core.Finish) -> str {
+    match how {
+        core.Finish.Complete { .. } => "Complete",
+        core.Finish.AutoComplete { .. } => "AutoComplete",
+        core.Finish.CancelAutoComplete => "CancelAutoComplete",
+        core.Finish.Abandon => "Abandon",
+        core.Finish.Reactivate => "Reactivate",
+    }
+}
+
+/// `pr abandon` and `pr reactivate`: the state of a pull request.
+pub fn prw_finish(c: Context, id: str, how: core.Finish) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key.clone())?
+    match how {
+        core.Finish.Complete { .. } => fail core.Problem { text: "use `pr complete`" },
+        core.Finish.AutoComplete { .. } => fail core.Problem { text: "use `pr complete`" },
+        _ => {},
+    }
+    let _ = view
+    let action: str = match how {
+        core.Finish.Abandon => "abandon",
+        core.Finish.Reactivate => "reactivate",
+        _ => "update",
+    }
+    if c.format.json && c.options.dry_run {
+        let body: str = "{\"action\":\"${action}\",\"dry_run\":true,\"org\":${std.json.encode(key.place.org.clone())},\"pr\":${key.id},\"project\":${std.json.encode(key.place.project.clone())},\"repo\":${std.json.encode(key.repo.clone())},\"writing_as\":${std.json.encode(key.place.account.clone())}}"
+        Format.value_text(c.format, body)?
+    } else {
+        Format.line(c.format, "${prw_finish_name(how.clone())} pull request ${key.id} as ${key.place.account}")?
+        if c.confirm("Update this pull request.")? {
+            let receipt: core.Receipt = prw_send(c, core.Write.Finish { pr: key, how: how.clone() })?
+            write_ok(c, receipt)?
+        }
+    }
+}
+
+/// `pr reviewer-add`: adds a reviewer, required or optional.
+pub fn prw_reviewer_add(c: Context, id: str, person: str, required: bool) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let place: core.Project = c.write_place_for(key.place.org.clone(), key.place.project.clone(), true)?
+    let found: core.Person = prs_resolve_reviewer(c, place.clone(), person)?
+    Format.line(c.format, "Add reviewer ${found.name} to PR ${key.id} as ${place.account}")?
+    if c.confirm("Add this reviewer.")? {
+        let receipt: core.Receipt = prw_send(c, core.Write.AddReviewer { pr: key, person: found, required: required })?
+        write_ok(c, receipt)?
+    }
+}
+
+/// `pr reviewer-remove`: removes a reviewer.
+pub fn prw_reviewer_remove(c: Context, id: str, person: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let place: core.Project = c.write_place_for(key.place.org.clone(), key.place.project.clone(), true)?
+    let found: core.Person = prs_resolve_reviewer(c, place.clone(), person)?
+    Format.line(c.format, "Remove reviewer ${found.name} from PR ${key.id} as ${place.account}")?
+    if c.confirm("Remove this reviewer.")? {
+        let receipt: core.Receipt = prw_send(c, core.Write.RemoveReviewer { pr: key, person: found })?
+        write_ok(c, receipt)?
+    }
+}
+
+/// `pr link`: links and unlinks work items of a pull request.
+pub fn prw_link(c: Context, id: str, add: Vec<u32>, remove: Vec<u32>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let place: core.Project = c.write_place_for(key.place.org.clone(), key.place.project.clone(), false)?
+    let adds: Vec<core.Spot> = []
+    for n in add.clone() {
+        adds.push(core.Spot { place: place.clone(), id: n })
+    }
+    let removes: Vec<core.Spot> = []
+    for n in remove.clone() {
+        removes.push(core.Spot { place: place.clone(), id: n })
+    }
+    if adds.len() == 0 && removes.len() == 0 {
+        fail core.Problem { text: "pass --add and/or --remove with work item IDs" }
+    }
+    Format.line(c.format, "Link work items on PR ${key.id} as ${place.account}")?
+    if c.confirm("Update linked work items.")? {
+        let before: Vec<core.Row<u32>> = []
+        let receipt: core.Receipt = prw_send(c, core.Write.LinkItems { pr: key, add: adds, remove: removes, before: before })?
+        write_ok(c, receipt)?
+    }
 }

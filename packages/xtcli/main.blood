@@ -1,9 +1,9 @@
 namespace xtcli
 
 // The entry point of `xtstack`: parse the command line, run the command, and report how it went.
-// The services a command uses (the desk of the accounts, the network, the connectors, the vault) are provided here.
-// The network, the connectors and the credential store are not wired to the Blood layers yet, so each is a plain
-// layer that says so: a command that reads or writes a service then fails with the reason, and the local commands work.
+// The services a command uses (the desk of the accounts, the network, the connectors, the vault) are provided here:
+// `services.Host` gives the machine and the network, `core.Web.Live` sends, `core.Connector.Route` picks the service of
+// each organization, and `platform.Keychain` keeps the tokens. The local commands need none of them.
 
 /// The program entry. A usage error prints its help or usage and exits 2; a failed command exits 1; a
 /// finished command exits 0.
@@ -11,14 +11,56 @@ pub fn main() -> u8 {
     provide { services.Host, core.Web.Live, core.Web.Cached(core.CacheSync.Off), core.Web.Reuse, core.Connector.Route } {
         let place = platform.VaultPlace.find()
         provide { platform.Keychain(place) } {
+            let args: Vec<str> = help_args(std.os.args())
             try {
-                let parsed: Cli = cli.parse<Cli>(std.os.args())?
+                let parsed: Cli = cli.parse<Cli>(args)?
                 run_cli(parsed)
             } catch {
-                u => cli.report(u),
+                u => report_usage(u, args),
             }
         }
     }
+}
+
+/// The arguments with a leading `help` as the `--help` of the command it names: `help pr create` is `pr create --help`.
+pub fn help_args(args: Vec<str>) -> Vec<str> {
+    if args.len() == 0 || args[0] != "help" {
+        return args.clone()
+    }
+    let asked: Vec<str> = args.slice(1, args.len())
+    asked.push("--help")
+    asked
+}
+
+/// The short help that a command group prints when it is run alone, or nothing when the arguments hold more than
+/// the names of commands.
+pub fn group_help(args: Vec<str>) -> Option<str> {
+    for arg in args {
+        if arg.starts_with("-") {
+            return .None
+        }
+    }
+    let asked: Vec<str> = args.clone()
+    asked.push("-h")
+    try {
+        let _ = cli.parse<Cli>(asked)?
+        .None
+    } catch {
+        u => if u.code == 0 { .Some(cli.show(u)) } else { .None },
+    }
+}
+
+/// Prints a usage error, the help or the version, and returns the exit code. A command group without its command
+/// prints its short help to standard error, with the exit code of the error.
+priv fn report_usage(move u: cli.Usage, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let code: u8 = u.code
+    if u.kind is cli.UsageKind.Error { err: cli.ParseError.MissingSubcommand { .. } } {
+        if group_help(args) is .Some(page) {
+            std.sys.Stdio.eprintln(page.trim_end())
+            return code
+        }
+    }
+    cli.report(move u)
 }
 
 /// The failure of a command, as the Rust program prints it: an error envelope with --json, else a line
@@ -55,7 +97,7 @@ priv fn run_in(json: bool, move ctx: Context, command: Command) -> u8 needs { pl
         0
     } catch {
         core.Problem { text } => report_failure(json, text),
-        std.sys.IoError { .. } => 1,
+        std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.BrokenPipe { 1 } else { report_failure(json, file_reason(kind)) },
         std.json.Bad { .. } => report_failure(json, "the saved settings are not valid JSON"),
     }
     Context.close(move ctx)

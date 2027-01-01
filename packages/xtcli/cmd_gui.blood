@@ -1,8 +1,6 @@
 namespace xtcli
 
-// `xtstack gui`: moves the window of the running app. It never writes to Azure DevOps.
-// The app channel (platform package) comes with the next wave, so the command itself is not ported yet;
-// its argument types and the mapping of each argument to an app act are.
+// `xtstack gui`: moves the window of the running app. It never writes to Azure DevOps. Ported from shell/cmd_gui.rs.
 
 /// The screen to show.
 @derive(std.Eq, std.Show, cli.Value, Copy)
@@ -246,15 +244,153 @@ pub fn gui_summary(view: core.GuiView) -> str {
     std.text.join(parts, " · ")
 }
 
-/// `gui`: moves the window of the running app through its channel, and prints what the window shows. `--launch`
-/// (starting the app) is not ported yet: it needs the detached start of the app.
-pub fn run_gui(args: GuiArgs, c: Context) -> () needs { std.sys.Fs, std.os.Libc, platform.XtPipe, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+/// The folder of this program: the folder of argv[0], made absolute from the working folder when it is relative.
+priv fn gui_own_folder() -> Option<str> needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0 {
+        return .None
+    }
+    let own: str = args[0].clone()
+    if !std.path.is_abs_in(std.path.host_flavor(), own) {
+        let here: str = std.sys.Env.var("PWD") ?? ""
+        if here.len() == 0 {
+            return .None
+        }
+        own = std.path.join(here, own)
+    }
+    let parent: Option<str> = try std.path.parent(own)
+    parent
+}
+
+/// The app beside this command: in the same folder, or one folder up on Windows.
+priv fn gui_beside(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if std.os.target() is .Windows {
+        names.push("xtstack-gui.exe")
+        names.push("../XTStack.exe")
+    } else {
+        names.push("xtstack-gui")
+    }
+    for name in names {
+        let path: str = std.path.join(folder.clone(), name)
+        let there: bool = std.sys.Fs.exists(path.clone()) catch { _ => false }
+        if there {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// The `.app` bundle that holds the app, or the app itself when it is one of the bundle's folders.
+priv fn gui_bundle_of(app: str) -> Option<str> {
+    let at: str = app.clone()
+    for _ in 0..64 {
+        if at.ends_with(".app") {
+            return .Some(at)
+        }
+        let up: Option<str> = try std.path.parent(at.clone())
+        match up {
+            .Some(p) => at = p,
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// A text as one PowerShell string: in single quotes, with each quote doubled.
+priv fn gui_ps_quote(text: str) -> str {
+    "'${text.replace("'", "''")}'"
+}
+
+/// Starts a program without waiting for it, with no input and no output, and it goes on after this command ends. Like
+/// the helper of the updater: the shell returns at once, and on Windows PowerShell starts the program hidden.
+priv fn gui_spawn(program: str, args: Vec<str>) -> () needs { std.sys.Process } fails { core.Problem } {
+    let cmd = std.sys.command(if std.os.target() is .Windows { "powershell.exe" } else { "/bin/sh" })
+    if std.os.target() is .Windows {
+        let quoted: Vec<str> = []
+        for a in args {
+            quoted.push(gui_ps_quote(a))
+        }
+        cmd.args = ["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath ${gui_ps_quote(program)} -ArgumentList @(${std.text.join(quoted, ",")}) -WindowStyle Hidden"].to_vec()
+    } else {
+        let words: Vec<str> = ["-c", "\"$0\" \"$@\" >/dev/null 2>&1 </dev/null &", program.clone()].to_vec()
+        words.append_move(args.clone())
+        cmd.args = words
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail core.Problem { text: "XTStack did not start: ${e}" } }
+    if !(match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }) {
+        fail core.Problem { text: "XTStack did not start." }
+    }
+}
+
+/// Starts the app the way the Rust program does: on macOS through `open` when it is in a bundle, else directly.
+priv fn gui_start_app(demo: bool) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { core.Problem } {
+    let mode: str = if demo { "--demo" } else { "--live" }
+    let folder: Option<str> = gui_own_folder()
+    let app: Option<str> = match folder {
+        .Some(f) => gui_beside(f),
+        .None => .None,
+    }
+    if std.os.target() is .MacOs {
+        let bundle: Option<str> = match app.clone() {
+            .Some(a) => gui_bundle_of(a),
+            .None => .None,
+        }
+        if app is .Some(path) {
+            if bundle is .None {
+                return gui_spawn(path, [mode].to_vec())?
+            }
+        }
+        let args: Vec<str> = ["-g"].to_vec()
+        if demo {
+            args.push("-n")
+        }
+        match bundle {
+            .Some(b) => args.push(b),
+            .None => {
+                args.push("-b")
+                args.push("dev.xtstack.app")
+            },
+        }
+        args.push("--args")
+        args.push(mode)
+        gui_spawn("open", args)?
+    } else {
+        let program: str = match app {
+            .Some(path) => path,
+            .None => "xtstack-gui",
+        }
+        gui_spawn(program, [mode].to_vec())?
+    }
+}
+
+/// Starts the app when its channel does not answer, then waits up to 30 seconds for the channel to answer.
+priv fn gui_start(at: platform.ChannelAddress, demo: bool) -> () needs { platform.XtPipe, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { core.Problem } {
+    if platform.channel_is_live(at.clone()) {
+        return
+    }
+    gui_start_app(demo)?
+    let timer = std.time.Timer.start()
+    while !platform.channel_is_live(at.clone()) {
+        if timer.elapsed_ms() >= 30000 {
+            fail core.Problem { text: "XTStack did not start in 30 seconds." }
+        }
+        std.time.sleep(std.time.millis(200))
+    }
+}
+
+/// `gui`: moves the window of the running app through its channel, and prints what the window shows. `--launch` starts
+/// the app first when it is not running.
+pub fn run_gui(args: GuiArgs, c: Context) -> () needs { std.sys.Fs, std.os.Libc, platform.XtPipe, std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     let state: bool = if args.command is GuiCmd.State { true } else { false }
     let act: core.GuiAct = gui_act(args.command.clone())?
-    if args.launch {
-        fail core.Problem { text: "gui --launch is not ported to Blood yet. Start the app, then run this command without --launch." }
-    }
     let at = platform.ChannelAddress.new(c.folders.data.clone(), args.demo)
+    if args.launch {
+        gui_start(at.clone(), args.demo)?
+    }
     let ask: core.GuiAsk = core.GuiAsk { act: act, wait: !args.no_wait, focus: args.focus }
     let text: str = std.json.encode(ask)
     if !platform.channel_is_live(at.clone()) {

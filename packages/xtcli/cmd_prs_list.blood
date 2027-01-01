@@ -1,7 +1,6 @@
 namespace xtcli
 
-// The `pr list` filters: the arguments as the command line gives them, and their checks. The list itself
-// needs the pull request reads (the next wave).
+// The `pr list` filters: the arguments as the command line gives them, and their checks, and the list itself.
 
 /// The arguments of `pr list`, as the command line gives them.
 pub struct PrListArgs {
@@ -238,6 +237,68 @@ pub fn PrListFilters.matches(f: PrListFilters, w: core.PrWatch) -> bool {
         }
     }
     true
+}
+
+/// Whether a pull request is in the organization and project of this run. An organization typed as an address
+/// counts by its name too.
+priv fn pr_scope_kept(c: Context, org: str, project: str) -> bool {
+    if c.options.org is .Some(wanted) {
+        let name: str = normalise_org(wanted.clone()) catch { _ => "" }
+        if !std.text.eq_ignore_ascii_case(org, wanted.clone()) && !std.text.eq_ignore_ascii_case(org, name) {
+            return false
+        }
+    }
+    if c.options.project is .Some(wanted) {
+        if !std.text.eq_ignore_ascii_case(project, wanted) {
+            return false
+        }
+    }
+    true
+}
+
+/// `pr list`: the pull requests of the services that pass the filters, as a table or as JSON.
+pub fn pr_list(f: PrListFilters, top: Option<u64>, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let found: core.Import = c.found()?
+    let shelf: core.Shelf = core.Shelf.new(c.folders.data.clone())
+    let settings: core.Settings = shelf.settings() catch { core.Problem { .. } => core.Settings {} }
+    let ask: core.HomeAsk = core.HomeAsk { emails: settings.emails.clone(), prs_only: true, include_closed: PrListFilters.needs_closed(f) }
+    let load: core.HomeLoad = services.home(found, ask)
+    let data: core.HomeData = load.data.clone()
+    let prs: Vec<core.PrWatch> = []
+    for w in data.prs.clone() {
+        if pr_scope_kept(c, w.pr.org.clone(), w.pr.project.clone()) && PrListFilters.matches(f, w.clone()) {
+            prs.push(w.clone())
+        }
+    }
+    if top is .Some(n) {
+        let keep: u64 = if n < prs.len() { n } else { prs.len() }
+        prs = prs.slice(0, keep)
+    }
+    if c.format.json {
+        Format.data(c.format, prs)?
+    } else {
+        if prs.len() == 0 {
+            Format.line(c.format, "No pull requests found.")?
+        } else {
+            let rows: Vec<Vec<str>> = []
+            for w in prs {
+                let state: str = match w.pr.status {
+                    core.PrStatus.Completed => "completed",
+                    core.PrStatus.Abandoned => "abandoned",
+                    core.PrStatus.Active => if w.pr.draft { "draft" } else { "active" },
+                }
+                let auto: str = if w.pr.auto_complete || w.auto_complete { "auto" } else { "" }
+                let mine: str = if w.mine { "mine" } else { "" }
+                let review: str = if w.pr.required { "required" } else { "" }
+                let conflict: str = if w.pr.conflicts { "conflict" } else { "" }
+                rows.push([w.pr.org.clone(), w.pr.project.clone(), w.pr.repo.clone(), "${w.pr.id}", w.pr.title.clone(), w.pr.author.clone(), w.pr.main_contributor.clone(), state, auto, mine, review, conflict].to_vec())
+            }
+            Format.line_always(c.format, text_columns(rows, ["ORG", "PROJECT", "REPO", "ID", "TITLE", "AUTHOR", "CONTRIBUTOR", "STATE", "AUTO", "MINE", "REVIEW", "CONFLICT"]))?
+        }
+        for problem in data.problems.clone() {
+            Format.line(c.format, problem)?
+        }
+    }
 }
 
 test "pr status names and aliases parse to filters" {

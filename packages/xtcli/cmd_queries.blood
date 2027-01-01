@@ -1,5 +1,8 @@
 namespace xtcli
 
+// The `query` commands: saved Azure DevOps queries and queries saved on this computer. Ported from query/cmd_queries.rs.
+// A query is WIQL text, which only Azure DevOps reads, so every command starts with the Azure DevOps place.
+
 /// The `query` commands: saved Azure DevOps queries and queries saved on this computer.
 @derive(cli.Command)
 pub enum QueryCmd {
@@ -45,7 +48,248 @@ pub enum QueryCmd {
     },
 }
 
-/// `query`: not ported to Blood yet. It needs the query connectors and the local query store (the next wave).
-pub fn run_queries(command: QueryCmd, ctx: Context) -> () fails { core.Problem } {
-    fail core.Problem { text: "query: not ported to Blood yet. Run this command with the Rust xtstack until the next wave." }
+/// The file of the queries saved on this computer: `queries.json` in the config folder.
+priv fn query_local_path(c: Context) -> str {
+    std.path.join(c.folders.config.clone(), "queries.json")
+}
+
+/// The WIQL text of `--file` or `--wiql`: the file wins when both are given. `what` names the command in the error.
+priv fn query_text_of(wiql: Option<str>, file: Option<std.path.OsPath>, what: str) -> str needs { std.sys.Fs } fails { core.Problem } {
+    if file is .Some(path) {
+        return read_text_file(path)?
+    }
+    match wiql {
+        .Some(text) => text.clone(),
+        .None => fail core.Problem { text: "${what} needs --wiql or --file" },
+    }
+}
+
+/// The first saved query, in the order of the tree, whose name or ID is `wanted` (without case). Folders count too.
+priv fn query_find_remote(nodes: [core.SavedQuery], wanted: str) -> Option<core.SavedQuery> {
+    for node in nodes {
+        if std.text.eq_ignore_ascii_case(node.name, wanted) || std.text.eq_ignore_ascii_case(node.id, wanted) {
+            return .Some(node.clone())
+        }
+        let inside: Option<core.SavedQuery> = query_find_remote(node.children, wanted)
+        if inside is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Two spaces for each level of the tree.
+priv fn query_indent(depth: u64) -> str {
+    let out: str = ""
+    for _ in 0..depth {
+        out.push("  ")
+    }
+    out
+}
+
+/// One row per saved query that is not a folder: its ID, its name with the indent of its folders, and its WIQL.
+priv fn query_rows_of(nodes: [core.SavedQuery], depth: u64) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    for node in nodes {
+        if !node.folder {
+            rows.push([node.id.clone(), "${query_indent(depth)}${node.name}", node.wiql.clone()].to_vec())
+        }
+        rows.append_move(query_rows_of(node.children, depth + 1))
+    }
+    rows
+}
+
+/// The number of parents above an item of a work item query, at most 32 (a cycle stops the climb).
+priv fn query_depth_of(parents: Map<u32, Option<u32>>, id: u32) -> u64 {
+    let at: u32 = id
+    let level: u64 = 0
+    while level < 32 {
+        let .Some(entry) = parents.lookup(at) else { break }
+        let .Some(parent) = entry else { break }
+        if parent == at {
+            break
+        }
+        at = parent
+        level += 1
+    }
+    level
+}
+
+/// The saved query named or identified by `wanted`, as its WIQL text: local first (same organization and project), then Azure DevOps.
+priv fn query_saved_text(c: Context, move found: core.Import, move place: core.Project, wanted: str) -> str needs { core.Web, std.tasks.Tasks, std.sys.Fs } fails { core.Problem } {
+    let local: Vec<core.LocalQuery> = core.load_queries(query_local_path(c))?
+    for q in local {
+        if std.text.eq_ignore_ascii_case(q.org, place.org) && std.text.eq_ignore_ascii_case(q.project, place.project) && std.text.eq_ignore_ascii_case(q.name, wanted) {
+            return q.wiql.clone()
+        }
+    }
+    let tree: core.QueryTree = core.load_queries_with(found, place)?
+    let node: core.SavedQuery = match query_find_remote(tree.roots, wanted) {
+        .Some(n) => n,
+        .None => fail core.Problem { text: "query ${wanted} was not found" },
+    }
+    node.wiql.clone()
+}
+
+/// `query list`: the saved queries of Azure DevOps, as a table or as JSON.
+priv fn query_list(c: Context, move found: core.Import, move place: core.Project) -> () needs { core.Web, std.tasks.Tasks, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let tree: core.QueryTree = core.load_queries_with(found, place)?
+    if c.format.json {
+        Format.data(c.format, tree)?
+    } else {
+        let rows: Vec<Vec<str>> = query_rows_of(tree.roots.clone(), 0)
+        Format.line_always(c.format, text_columns(rows, ["ID", "NAME", "WIQL"]))?
+        for note in tree.notes {
+            Format.line(c.format, note)?
+        }
+    }
+}
+
+/// `query local`: the queries saved on this computer for this organization and project.
+priv fn query_local(c: Context, move place: core.Project) -> () needs { std.sys.Fs, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let queries: Vec<core.LocalQuery> = core.load_queries(query_local_path(c))?
+    let here: Vec<core.LocalQuery> = []
+    for q in queries {
+        if std.text.eq_ignore_ascii_case(q.org, place.org) && std.text.eq_ignore_ascii_case(q.project, place.project) {
+            here.push(q.clone())
+        }
+    }
+    if c.format.json {
+        Format.data(c.format, here)?
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for q in here {
+            rows.push([q.name.clone(), q.wiql.clone()].to_vec())
+        }
+        Format.line_always(c.format, text_columns(rows, ["NAME", "WIQL"]))?
+    }
+}
+
+/// `query run`: runs the WIQL of `--wiql`, `--file`, `--saved` or `--id`, and prints the items with their parents.
+priv fn query_run(c: Context, move found: core.Import, move place: core.Project, wiql: Option<str>, file: Option<std.path.OsPath>, saved: Option<str>, id: Option<str>, top: Option<u64>) -> () needs { core.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let text: str = if wiql is .Some(w) {
+        w.clone()
+    } else if file is .Some(path) {
+        read_text_file(path)?
+    } else if saved is .Some(name) {
+        query_saved_text(c, found.clone(), place.clone(), name)?
+    } else if id is .Some(wanted) {
+        let tree: core.QueryTree = core.load_queries_with(found.clone(), place.clone())?
+        let node: core.SavedQuery = match query_find_remote(tree.roots, wanted) {
+            .Some(n) => n,
+            .None => fail core.Problem { text: "query ${wanted} was not found" },
+        }
+        node.wiql.clone()
+    } else {
+        fail core.Problem { text: "query run needs --wiql, --file, --saved, or --id" }
+    }
+    if text.trim().len() == 0 {
+        fail core.Problem { text: "the query is empty" }
+    }
+    let set: core.ItemSet = core.run_query_with(found, place, c.options.team.clone(), text)?
+    if top is .Some(limit) {
+        let keep: u64 = std.num.min(limit, set.items.len())
+        set.items = set.items.slice(0, keep)
+        let ids: Vec<u32> = []
+        for item in set.items.clone() {
+            ids.push(item.id)
+        }
+        set.rows.retain { r => ids.contains(r.0) }
+    }
+    if c.format.json {
+        Format.data(c.format, set.clone())?
+        return
+    }
+    let lookup: Map<u32, core.WorkItem> = Map.new()
+    for item in set.items.clone() {
+        lookup.insert(item.id, item.clone())
+    }
+    let parents: Map<u32, Option<u32>> = Map.new()
+    for r in set.rows.clone() {
+        parents.insert(r.0, r.1.clone())
+    }
+    let tree: bool = set.rows.any { r => r.1.is_some() }
+    let rows: Vec<Vec<str>> = []
+    for r in set.rows.clone() {
+        let found_item: Option<core.WorkItem> = lookup.lookup(r.0)
+        if found_item is .Some(item) {
+            let parent: str = match r.1 {
+                .Some(p) => "${p}",
+                .None => "",
+            }
+            if tree {
+                let indent: str = query_indent(query_depth_of(parents, r.0))
+                rows.push([item.org.clone(), "${item.id}", parent, item.kind.clone(), item.state.clone(), item.assigned_to.clone(), "${indent}${item.title}"].to_vec())
+            } else {
+                rows.push([item.org.clone(), "${item.id}", item.kind.clone(), item.state.clone(), item.assigned_to.clone(), item.title.clone()].to_vec())
+            }
+        }
+    }
+    if rows.len() == 0 {
+        Format.line(c.format, "No items match the query.")?
+    } else if tree {
+        Format.line_always(c.format, text_columns(rows, ["ORG", "ID", "PARENT", "TYPE", "STATE", "ASSIGNEE", "TITLE"]))?
+    } else {
+        Format.line_always(c.format, text_columns(rows, ["ORG", "ID", "TYPE", "STATE", "ASSIGNEE", "TITLE"]))?
+    }
+    for note in set.notes {
+        Format.line(c.format, note)?
+    }
+}
+
+/// `query save`: keeps the WIQL on this computer under a name, for this organization and project.
+priv fn query_save(c: Context, move place: core.Project, name: str, wiql: Option<str>, file: Option<std.path.OsPath>) -> () needs { std.sys.Fs, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let text: str = query_text_of(wiql, file, "query save")?
+    if text.trim().len() == 0 {
+        fail core.Problem { text: "the query is empty" }
+    }
+    let path: str = query_local_path(c)
+    let queries: Vec<core.LocalQuery> = core.load_queries(path.clone())?
+    let kept: Vec<core.LocalQuery> = []
+    for q in queries {
+        if !(std.text.eq_ignore_ascii_case(q.org, place.org) && std.text.eq_ignore_ascii_case(q.project, place.project) && std.text.eq_ignore_ascii_case(q.name, name)) {
+            kept.push(q.clone())
+        }
+    }
+    kept.push(core.LocalQuery { org: place.org.clone(), project: place.project.clone(), name: name.clone(), wiql: text })
+    core.save_queries(path, kept)?
+    if c.format.json {
+        Format.value_text(c.format, "{\"saved\":${std.json.encode(name)},\"org\":${std.json.encode(place.org)},\"project\":${std.json.encode(place.project)}}")?
+    } else {
+        Format.line(c.format, "Saved query ${name} for ${place.org}/${place.project}")?
+    }
+}
+
+/// `query remove`: forgets a query saved on this computer for this organization and project.
+priv fn query_remove(c: Context, move place: core.Project, name: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let path: str = query_local_path(c)
+    let queries: Vec<core.LocalQuery> = core.load_queries(path.clone())?
+    let kept: Vec<core.LocalQuery> = []
+    for q in queries {
+        if !(std.text.eq_ignore_ascii_case(q.org, place.org) && std.text.eq_ignore_ascii_case(q.project, place.project) && std.text.eq_ignore_ascii_case(q.name, name)) {
+            kept.push(q.clone())
+        }
+    }
+    if kept.len() == queries.len() {
+        fail core.Problem { text: "query ${name} was not found" }
+    }
+    core.save_queries(path, kept)?
+    if c.format.json {
+        Format.value_text(c.format, "{\"removed\":${std.json.encode(name)}}")?
+    } else {
+        Format.line(c.format, "Removed query ${name}")?
+    }
+}
+
+/// The `query` commands. Every one starts with the Azure DevOps place and the connections, as the Rust program does.
+pub fn run_queries(command: QueryCmd, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = c.azure_place()?
+    let found: core.Import = c.found()?
+    match command {
+        QueryCmd.List => query_list(c, move found, move place)?,
+        QueryCmd.Local => query_local(c, move place)?,
+        QueryCmd.Run { wiql, file, saved, id, top } => query_run(c, move found, move place, wiql, file, saved, id, top)?,
+        QueryCmd.Save { name, wiql, file } => query_save(c, move place, name, wiql, file)?,
+        QueryCmd.Remove { name } => query_remove(c, move place, name)?,
+    }
 }

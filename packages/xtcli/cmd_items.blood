@@ -192,7 +192,207 @@ pub enum ItemCmd {
     },
 }
 
-/// `item`: not ported to Blood yet. It needs the work item connectors (the next wave).
-pub fn run_items(command: ItemCmd, ctx: Context) -> () fails { core.Problem } {
-    fail core.Problem { text: "item: not ported to Blood yet. Run this command with the Rust xtstack until the next wave." }
+
+/// The item of a typed ID, KEY-12 of Jira, or URL: the one work item that the read finds, narrowed by --org and
+/// --account. Several matches and no match are both errors, with the words of the Rust app.
+pub fn item_resolve(c: Context, typed: str) -> core.WorkItem needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let link: core.Link = match c.link_of(typed.clone(), false) {
+        .Some(found) => found,
+        .None => fail core.Problem { text: "${typed} is not a work item ID or URL" },
+    }
+    let data: core.Data = c.read(core.Read.Any(link))?
+    let matches: core.Matches = match data {
+        core.Data.Any(found) => found,
+        _ => fail core.Problem { text: "unexpected search reply" },
+    }
+    let items: Vec<core.WorkItem> = []
+    for item in matches.items {
+        let keep: bool = true
+        if c.options.org is .Some(org) {
+            let wanted: str = normalise_org(org.clone()) catch { _ => org.clone() }
+            if !std.text.eq_ignore_ascii_case(item.org, wanted) { keep = false }
+        }
+        if c.options.account is .Some(account) {
+            if !std.text.eq_ignore_ascii_case(item.account, account) { keep = false }
+        }
+        if keep { items.push(item.clone()) }
+    }
+    if items.len() == 0 {
+        let detail: str = if matches.notes.len() == 0 { "it was not found, or it is hidden from your accounts" } else { std.text.join(matches.notes.clone(), "; ") }
+        fail core.Problem { text: "work item ${typed}: ${detail}" }
+    }
+    if items.len() > 1 {
+        let places: Vec<str> = []
+        for item in items { places.push("${item.id} on ${item.org}") }
+        fail core.Problem { text: "${typed} matches several work items (${std.text.join(places, ", ")}); pass --org or --account" }
+    }
+    items[0].clone()
+}
+
+/// The names of the fields that `item show` does not print again, as the Rust app lists them.
+priv fn item_skip_field(name: str) -> bool {
+    for skip in ["System.Title", "System.State", "System.WorkItemType", "System.AssignedTo", "System.IterationPath", "System.AreaPath", "System.Tags", "System.Description", "Microsoft.VSTS.Common.AcceptanceCriteria", "System.TeamProject"] {
+        if skip == name { return true }
+    }
+    false
+}
+
+/// The first ten characters of a text, when the text holds a time after its date (the character at 10 is T).
+priv fn item_date_part(value: str) -> str {
+    if value.len() >= 11 && value.byte(10) == 84 {
+        value[0..10].clone()
+    } else {
+        value.clone()
+    }
+}
+
+/// A field value as `item show` prints it: a scheduling date keeps its day, any other time is read as local time.
+priv fn item_display_field(name: str, value: str) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    if value.len() < 11 || value.byte(10) != 84 {
+        return value.clone()
+    }
+    if name.starts_with("Microsoft.VSTS.Scheduling.") {
+        return item_date_part(value)
+    }
+    core.local_iso(value.clone())?
+}
+
+/// A change in the history: a date keeps its day, anything else is shown as a field is.
+priv fn item_display_change(field: str, value: str) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    if field.lower().ends_with("date") && value.len() >= 11 && value.byte(10) == 84 {
+        return value[0..10].clone()
+    }
+    item_display_field(field, value)?
+}
+
+/// The JSON of the detail with the form's fields, files, Markdown fields and notes added (the Rust app adds them).
+priv fn item_show_json(detail: core.ItemDetail, form: Option<core.ItemForm>) -> str {
+    let base: str = std.json.encode(detail)
+    let extra: Vec<str> = []
+    if form is .Some(found) {
+        extra.push("\"fields\":${std.json.encode(found.fields.clone())}")
+        extra.push("\"files\":${std.json.encode(found.files.clone())}")
+        extra.push("\"markdown\":${std.json.encode(found.markdown.clone())}")
+        extra.push("\"notes\":${std.json.encode(found.notes.clone())}")
+    }
+    if extra.len() == 0 {
+        return base
+    }
+    let head: str = base[0..base.len() - 1].clone()
+    "${head},${std.text.join(extra, ",")}}"
+}
+
+/// `item show`: the work item with its parent, children, fields, description, attachments, comments and notes.
+priv fn item_show(c: Context, typed: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, typed)?
+    let found: core.Import = c.found()?
+    let detail: core.ItemDetail = services.item_detail(found, item.reference())?
+    let form: Option<core.ItemForm> = match c.read(core.Read.Form(item.reference()))? {
+        core.Data.Form(got) => .Some(got),
+        _ => .None,
+    }
+    if c.format.json {
+        Format.value_text(c.format, item_show_json(detail, form))?
+        return
+    }
+    let w: core.WorkItem = detail.item.clone()
+    Format.line(c.format, "${w.kind} ${core.item_name_of(w.org.clone(), w.id)} [${w.state}] ${w.title}")?
+    Format.line(c.format, "  org/project: ${named(w.org.clone(), w.project.clone())}")?
+    if w.assigned_to.len() > 0 {
+        Format.line(c.format, "  assignee: ${w.assigned_to}")?
+    }
+    if w.iteration.len() > 0 {
+        Format.line(c.format, "  iteration: ${w.iteration}")?
+    }
+    if w.area.len() > 0 {
+        Format.line(c.format, "  area: ${w.area}")?
+    }
+    if detail.parent is .Some(parent) {
+        Format.line(c.format, "  parent: ${parent.id} ${parent.title}")?
+    }
+    if detail.children.len() > 0 {
+        Format.line(c.format, "  children:")?
+        for child in detail.children {
+            Format.line(c.format, "    ${child.id} [${child.state}] ${child.title}")?
+        }
+    }
+    if form is .Some(shown) {
+        for entry in shown.fields.entries_cloned() {
+            let name: str = entry.0.clone()
+            let value: str = entry.1.clone()
+            let text: str = item_display_field(name.clone(), value.clone())?
+            if !value.is_empty() && !item_skip_field(name.clone()) {
+                Format.line(c.format, "  ${name}: ${text}")?
+            }
+        }
+        if w.description_html.len() > 0 {
+            Format.line(c.format, "description:")?
+            Format.line_always(c.format, core.html_to_text(w.description_html.clone()))?
+        }
+        if w.acceptance_html.len() > 0 {
+            Format.line(c.format, "acceptance criteria:")?
+            Format.line_always(c.format, core.html_to_text(w.acceptance_html.clone()))?
+        }
+        if shown.files.len() > 0 {
+            Format.line(c.format, "attachments:")?
+            for file in shown.files {
+                Format.line(c.format, "  ${file.name} (${file.size} bytes)")?
+            }
+        }
+    }
+    if detail.comments.len() > 0 {
+        Format.line(c.format, "comments:")?
+        for comment in detail.comments {
+            let when: str = core.local_iso(comment.when.clone())?
+            Format.line(c.format, "  [${when}] ${comment.author}: ${core.html_to_text(comment.body.clone())}")?
+        }
+    }
+    for note in detail.errors {
+        Format.line(c.format, "note: ${note}")?
+    }
+}
+
+/// `item history`: each change of the item, with its time and its author; the data with --json.
+priv fn item_history(c: Context, typed: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, typed)?
+    let found: core.Import = c.found()?
+    let detail: core.ItemDetail = services.item_detail(found, item.reference())?
+    if c.format.json {
+        Format.data(c.format, detail.history)?
+        return
+    }
+    for entry in detail.history {
+        let when: str = core.local_iso(entry.when.clone())?
+        Format.line(c.format, "${when} ${entry.author}")?
+        for change in entry.changes {
+            let old: str = item_display_change(change.field.clone(), change.old.clone())?
+            let new: str = item_display_change(change.field.clone(), change.new.clone())?
+            Format.line(c.format, "  ${change.field}: ${old} -> ${new}")?
+        }
+    }
+}
+
+/// Runs one `item` command. Every command's checks run before its request, as in the Rust app.
+pub fn run_items(command: ItemCmd, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    match command {
+        ItemCmd.Show { id } => item_show(c, id)?,
+        ItemCmd.List { query, search, all, open, state, kind, assignee, iteration, tags, top, .. } => {
+            item_list(c, ItemListArgs { all: all, open: open, state: state.clone(), kind: kind.clone(), assignee: assignee.clone(), iteration: iteration.clone(), tags: tags.clone() }, query.clone(), search.clone(), top)?
+        },
+        ItemCmd.Search { words, top } => item_search(c, words, top)?,
+        ItemCmd.Create { kind, title, description, description_file, parent, assignee, acceptance, estimate, field, hyperlink } => {
+            item_create(c, kind, title, description, description_file, parent, assignee, acceptance, estimate, field, hyperlink)?
+        },
+        ItemCmd.Update { id, title, state, assignee, field, parent, no_parent, hyperlink, link } => {
+            item_update(c, id, title, state, assignee, field, parent, no_parent, hyperlink, link)?
+        },
+        ItemCmd.Comment { id, text, text_file, html } => item_comment(c, id, text, text_file, html)?,
+        ItemCmd.EditComment { id, comment, text, text_file } => item_edit_comment(c, id, comment, text, text_file)?,
+        ItemCmd.DeleteComment { id, comment } => item_delete_comment(c, id, comment)?,
+        ItemCmd.Delete { id, confirm } => item_delete(c, id, confirm)?,
+        ItemCmd.Restore { id } => item_restore(c, id)?,
+        ItemCmd.Attach { id, file } => item_attach(c, id, file)?,
+        ItemCmd.Download { id, name, out } => item_download(c, id, name, out)?,
+        ItemCmd.History { id } => item_history(c, id)?,
+    }
 }
