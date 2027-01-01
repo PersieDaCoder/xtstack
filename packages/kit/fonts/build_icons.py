@@ -68,6 +68,7 @@ GLYPH_SOURCES = {
     "Bell": "BELL", "Warning": "WARNING", "Search": "SEARCH", "Board": "BOARD", "Repos": "REPOS",
     "Grid": "GRID", "Page": "PAGE", "People": "PEOPLE", "Keys": "KEYS", "AppMark": "XT_MARK",
     "Lock": "LOCK", "ChevronDown": "CHEVRON_DOWN", "Check": "CHECK_SMALL",
+    "DialogClose": "RUNE_CLOSE",  # the cross of Rune's dialogs and notices, smaller than CLOSE
 }
 
 ICON_RE = re.compile(
@@ -180,9 +181,7 @@ JOINS = {"miter": pathops.LineJoin.MITER_JOIN, "round": pathops.LineJoin.ROUND_J
 def moved(p, dx, dy):
     if dx == 0 and dy == 0:
         return p
-    q = pathops.Path(p)
-    q.transform(1, 0, 0, 1, dx, dy)
-    return q
+    return p.transform(1, 0, 0, 1, dx, dy)  # a new path: p stays as it is
 
 
 def svg_pieces(body):
@@ -262,8 +261,10 @@ def draw_glyph(path, view, pen):
 
 
 def build_glyph_table(glyph_order_enum, bot_order):
-    icons = read_icons(os.path.join(RUST_KIT, "icons.rs"))
-    icons.update(read_icons(RUNE_GLYPHS))
+    # Both files have a PLUS, a CLOSE and a WARNING. The icons of the app win.
+    rune = read_icons(RUNE_GLYPHS)
+    icons = dict(rune, RUNE_CLOSE=rune["CLOSE"])
+    icons.update(read_icons(os.path.join(RUST_KIT, "icons.rs")))
     consts = read_bot_consts(os.path.join(RUST_KIT, "bot_icons.rs"))
     figures = read_bot_figures(os.path.join(RUST_KIT, "bot_icons.rs"), bot_order)
     glyphs = {}  # code -> (Path, view box size)
