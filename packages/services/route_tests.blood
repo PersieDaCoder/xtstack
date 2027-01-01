@@ -4,12 +4,55 @@ priv fn rt_connection(org: str, project: str) -> core.Connection {
     core.Connection { key: "k-$org", org: org.clone(), project: project.clone(), token: core.Secret.new("tok-made-up") }
 }
 
-test "a GitHub sign-in check says what GitHub has, in the Rust words" {
-    provide { std.tasks.PoolTasks, core.Web.Fake([], []) } {
-        let asked = core.Asked { org: "github:octo/web", token: core.Secret.new("tok-made-up"), account: .None, projects: [] }
-        let r: Result<core.Verdict, core.Trouble> = try verify(asked)
-        assert r.is_err()
-        assert r.err().map { move t => t.cause } == .Some("GitHub has no sign-in check in XTStack.")
+test "each service checks its own token, GitHub too" {
+    provide { std.tasks.PoolTasks, core.Web.Fake([], [core.FakeRoute { part: "", reply: core.FakeReply { status: 401 } }]) } {
+        for org in ["contoso", "github:octo/web", "gitlab:gitlab.com/octo/web", "jira:octo.atlassian.net/WEB"] {
+            let asked = core.Asked { org: org.clone(), token: core.Secret.new("tok-made-up"), account: .Some("a@x.com"), projects: [] }
+            let before = core.FakeWeb.asked().len()
+            let r: Result<core.Verdict, core.Trouble> = try verify(asked)
+            assert r.is_err()
+            assert core.FakeWeb.asked().len() > before
+        }
+    }
+}
+
+test "the lists of all services are one list: an account once, and every error" {
+    let a = core.Snapshot {}
+    a.accounts = [core.Account { sign_in_name: "Ann@example.com", display_name: "Ann" }]
+    a.errors = ["one"]
+    let b = core.Snapshot {}
+    b.accounts = [core.Account { sign_in_name: "ann@example.com", display_name: "Ann" }, core.Account { sign_in_name: "octo", display_name: "octo" }]
+    b.errors = ["two"]
+    let out = join_snapshots([a, b])
+    assert out.accounts.len() == 2
+    assert out.errors == ["one", "two"]
+}
+
+test "Home asks every service with a connection, and keeps what each one says" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, core.Web.Fake([], [core.FakeRoute { part: "", reply: core.FakeReply { status: 401 } }]) } {
+        let found = core.Import { connections: [rt_connection("contoso", "Alpha"), rt_connection("github:octo/web", "web")], problems: [], routes: [] }
+        let _ = home(found, core.HomeAsk {})
+        let asked = core.FakeWeb.asked()
+        assert asked.any({ r => r.url.contains("dev.azure.com/contoso") })
+        assert asked.any({ r => r.url.contains("api.github.com") })
+    }
+}
+
+test "a bare number goes to all services, and a write about two services is refused" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, core.Web.Fake([], [core.FakeRoute { part: "", reply: core.FakeReply { status: 401 } }]) } {
+        let found = core.Import { connections: [rt_connection("contoso", "Alpha"), rt_connection("github:octo/web", "web")], problems: [], routes: [] }
+        let got: Result<core.Data, core.Problem> = try read(found.clone(), core.Read.Any(core.Link.Bare(7)))
+        assert got.is_ok()
+        let asked = core.FakeWeb.asked()
+        assert asked.any({ r => r.url.contains("dev.azure.com/contoso") })
+        assert asked.any({ r => r.url.contains("api.github.com") })
+        let place = core.Project { org: "contoso", project: "Alpha", account: "a@x.com" }
+        let other = core.Project { org: "github:octo/web", project: "web", account: "octo" }
+        let change = core.Write.LinkItems { pr: core.PrKey { place: other, repo: "web", id: 1 }, add: [core.Spot { place: place, id: 7 }], remove: [], before: [] }
+        let sent = core.FakeWeb.asked().len()
+        let refused: Result<core.Receipt, core.WriteError> = try write(found, change, 0)
+        assert refused.err() is .Some(.Setup(_))
+        assert core.FakeWeb.asked().len() == sent
     }
 }
 

@@ -1,5 +1,5 @@
-/// Ported from the proof in w/wake (the pipe that wakes the window). A worker writes one byte after it posts an answer;
-/// the window reads what is there when the fd is ready. Windows has no fd wake in this port: see the report.
+/// The pipe that wakes the window. A worker writes one byte after it posts an answer, and the window reads it when the
+/// system says that it is there. Windows cannot watch a pipe like this, so its window looks for answers by itself.
 namespace app
 
 /// POSIX pipe calls, bound to libc.
@@ -14,26 +14,34 @@ shareable extern service Posix {
 pub struct WakePipe {
     pub read: i32
     pub write: i32
+    /// 1 from the post of an answer until the window takes it, so that the pipe holds one byte at most.
+    pub called: std.sync.Atomic<u32>
 }
 
-/// Makes the pipe. Fails with the text of the reason when the system refuses.
-pub fn make_wake() -> Result<WakePipe, str> needs { Posix } {
-    let fds: Vec<i32> = Vec.filled(2, 0)
-    let rc = Posix.pipe_make(mut fds)
-    if rc != 0 {
-        return .Err("The window cannot be woken: the system refused a pipe.")
-    }
-    .Ok(WakePipe { read: fds[0], write: fds[1] })
+/// Makes the pipe. Both ends are -1 when the system refuses, or has no such pipe.
+pub fn make_wake() -> WakePipe needs { Posix } {
+    let fds: Vec<i32> = Vec.filled(2, -1)
+    if !(std.os.target() is .Windows) && Posix.pipe_make(mut fds) != 0 { fds = Vec.filled(2, -1) }
+    WakePipe { read: fds[0], write: fds[1], called: std.sync.Atomic.new(0u32) }
 }
 
-/// Tells the window that an answer is waiting. One byte is enough: the window reads all it finds.
-pub fn wake_window(wake: WakePipe) -> () needs { Posix } {
+/// Tells the window that an answer is waiting. Call it after the post.
+pub fn WakePipe.call(w: WakePipe) needs { Posix } {
+    if w.write < 0 || w.called.swap(1, .AcqRel) == 1 { return }
     let one: Vec<u8> = Vec.filled(1, 0)
-    let _ = Posix.write_byte(wake.write, one)
+    let _ = Posix.write_byte(w.write, one)
 }
 
-/// Reads what the wake pipe holds, so that the next wake is a new one.
-pub fn drain_wake(wake: WakePipe) -> () needs { Posix } {
-    let buf: Vec<u8> = Vec.filled(4096, 0)
-    let _ = Posix.read_chunk(wake.read, mut buf)
+/// Whether somebody called. Takes the byte of the call, so look for the answers after this.
+pub fn WakePipe.answer(w: WakePipe) -> bool needs { Posix } {
+    if w.called.swap(0, .AcqRel) == 0 { return false }
+    let one: Vec<u8> = Vec.filled(1, 0)
+    let _ = Posix.read_chunk(w.read, mut one)
+    true
+}
+
+pub fn WakePipe.close(w: WakePipe) needs { Posix } {
+    if w.read < 0 { return }
+    let _ = Posix.close_fd(w.read)
+    let _ = Posix.close_fd(w.write)
 }

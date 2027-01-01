@@ -1,5 +1,4 @@
-/// Ported from `main.rs`: the flags, the demo window and the window-free flags of the app.
-/// The live data is not ported yet (it needs the connector): `--live` says so and exits 1.
+/// Ported from `main.rs`: the flags, the two windows (demo and live) and the window-free flags of the app.
 namespace app
 
 /// Prints one line to the standard output, with the line end.
@@ -14,6 +13,37 @@ priv fn demo() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Pro
         return 1u8
     }
     if run_demo(fonts) { return 0u8 }
+    std.sys.Stdio.eprintln("xtstack-gui: the window did not open")
+    1u8
+}
+
+/// The sync of the work items. Off unless asked for: it is not yet proven against a real organization.
+priv fn sync_of(data: str) -> core.CacheSync needs { std.sys.Env } {
+    if (std.sys.Env.var("XTSTACK_SYNC") ?? "") == "1" { .File(std.path.join(data, "sync.json")) } else { .Off }
+}
+
+/// The window with the data of the user's accounts. One at a time: two windows would write the same files.
+priv fn live() -> u8 needs { core.Web, Posix, platform.XtCred, platform.XtPipe, ui.WindowHost, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Some(folders) = platform.Folders.find() else {
+        std.sys.Stdio.eprintln("xtstack: the home folder is not known")
+        return 1u8
+    }
+    if platform.channel_is_live(platform.ChannelAddress.new(folders.data, false)) {
+        std.sys.Stdio.eprintln("xtstack-gui: XTStack is already open. Quit it, then start this one.")
+        return 1u8
+    }
+    let .Some(fonts) = fonts_folder() else {
+        std.sys.Stdio.eprintln("xtstack-gui: the fonts folder of the app is not found")
+        return 1u8
+    }
+    let place = platform.VaultPlace.find()
+    provide { core.Web.Cached(sync_of(folders.data)), core.Web.Reuse, core.Connector.Route, platform.Keychain(place) } {
+        provide { core.Desk.Live(folders.config.clone(), .Some(folders.old_pats.clone())), Direct.Live } {
+            provide { core.Web.Shared(SHARE_MS) } {
+                if run_live(fonts, folders) { return 0u8 }
+            }
+        }
+    }
     std.sys.Stdio.eprintln("xtstack-gui: the window did not open")
     1u8
 }
@@ -35,14 +65,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
             return 1u8
         }
         if has_flag(args, "--keychain-smoke") {
-            // platform/keychain.blood needs XtCred, which only the Windows vault provides. No macOS or Linux
-            // provider exists yet, so the smoke cannot be wired here. No secret is read or printed.
-            print_line(smoke_line(.Err("the credential store is not wired on this system yet (XtCred has no provider here)")))?
-            return 1u8
+            let outcome: Result<(), str> = provide { services.Host } {
+                match try platform.keychain_smoke(platform.VaultPlace.find()) {
+                    .Ok(_) => .Ok(()),
+                    .Err(error) => .Err(error.reason.clone()),
+                }
+            }
+            print_line(smoke_line(outcome))?
+            return if outcome.is_ok() { 0u8 } else { 1u8 }
         }
         if wants_live(args, false) {
-            std.sys.Stdio.eprintln("xtstack-gui: the live data is not ported yet in this build. Use --demo.")
-            return 1u8
+            return provide { services.Host, Posix, ui.WindowHost, core.Web.Live } { live() }
         }
         provide { ui.WindowHost, std.tasks.PoolTasks, std.os.Libc } { demo() }
     } catch {

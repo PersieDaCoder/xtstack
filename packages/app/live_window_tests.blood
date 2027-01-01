@@ -1,0 +1,156 @@
+/// Ported from the tests of `hub.rs`: the real window loop, its workers and its writer, with a network that is invented.
+/// The accounts, the tokens and the folders are made up. Nothing here reads the folders of the user.
+namespace app
+
+const LIVE_ME: str = "work@example.com"
+/// A test that waits longer than this has lost an answer.
+const LIVE_LATE_MS: i64 = 20000
+
+/// One made-up token for each name. It keeps nothing else.
+pub layer core.Vault.MadeUp: core.Vault {
+    fn read_secret(name: str) -> Option<core.Secret> fails { core.VaultError } {
+        if name == core.vault_name("contoso", LIVE_ME) { .Some(core.Secret.new("tok-work")) } else { .None }
+    }
+    fn write_secret(_name: str, _secret: core.Secret) fails { core.VaultError } {}
+    fn delete_secret(_name: str) fails { core.VaultError } {}
+}
+
+priv fn lw_json(text: str) -> str { text.replace("'", "\"") }
+
+priv fn lw_item() -> str {
+    lw_json("{'id': 7, 'rev': 3, 'fields': {'System.WorkItemType': 'Task', 'System.Title': 'Old title', 'System.State': 'Active', 'System.TeamProject': 'Alpha', 'System.IterationPath': 'Alpha', 'System.AreaPath': 'Alpha', 'System.ChangedDate': '2026-02-01T00:00:00Z', 'System.AssignedTo': {'displayName': 'Work', 'uniqueName': 'work@example.com'}}}")
+}
+
+priv fn lw_route(part: str, body: str) -> core.FakeRoute { core.FakeRoute { part: part.clone(), reply: core.FakeReply { body: body.clone() } } }
+
+priv fn lw_routes() -> Vec<core.FakeRoute> {
+    [
+        lw_route("_apis/connectionData", lw_json("{'authenticatedUser': {'id': 'id-work', 'providerDisplayName': 'Work', 'properties': {'Account': {'$$value': 'work@example.com'}}}}")),
+        lw_route("_apis/wit/wiql", lw_json("{'workItems': [{'id': 7}]}")),
+        lw_route("_apis/wit/workitemsbatch", "{\"value\": [${lw_item()}]}"),
+        lw_route("_apis/wit/workitems/7", lw_item()),
+        lw_route("_apis/git/pullrequests", lw_json("{'value': []}")),
+    ].to_vec()
+}
+
+priv fn lw_book() -> core.Book {
+    core.Book {
+        holders: [core.Holder { org: "contoso", account: LIVE_ME, enabled: true, access: [core.Access { project: "Alpha" }] }]
+        places: [core.Place { org: "contoso", project: "Alpha", work: .Some(LIVE_ME), code: .Some(LIVE_ME), confirmed: true }]
+    }
+}
+
+priv fn lw_folders(root: str) -> platform.Folders {
+    platform.Folders { config: "$root/config", data: "$root/data", old_pats: "$root/none.json" }
+}
+
+/// Runs the live window without a screen until `go_on` stops it. The state is given back to look at.
+priv fn lw_run(folders: platform.Folders, go_on: |mut Stage| -> bool) -> Option<Stage> needs { core.Web, core.Vault, Posix, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    provide { core.Web.Cached(.Off), core.Web.Reuse, core.Connector.Route } {
+        provide { core.Desk.Live(folders.config.clone(), .None), Direct.Live } {
+            provide { core.Web.Shared(SHARE_MS) } {
+                let st = live_stage(folders)
+                let .Some(opened) = open_window(st, .Headless {}, "packages/kit/fonts") else { return .None }
+                let sh = opened
+                defer sh.close()
+                let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
+                defer scene.close()
+                scene.prefer(.Instant)
+                let end = core.now_ms() + LIVE_LATE_MS
+                run_hub(mut st, mut sh, mut scene, folders, false, { mut s => core.now_ms() < end && go_on(mut s) })
+                .Some(move st)
+            }
+        }
+    }
+}
+
+priv fn lw_ready(st: Stage) -> bool { !st.app.loading && !st.app.items.is_empty() && st.app.dash.data.is_some() }
+
+priv fn lw_count(asked: [core.HttpRequest], part: str) -> u64 {
+    let n: u64 = 0
+    for r in asked { if r.url.contains(part) { n += 1 } }
+    n
+}
+
+test "the live window starts on Home with the items of the account, and keeps them for the next start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, ui.WindowHost, core.Vault.MadeUp, core.Web.Fake([], lw_routes()) } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folders = lw_folders(dir.path())
+        std.sys.Fs.make_dir_all(folders.config)?
+        core.save_book(std.path.join(folders.config, "accounts.json"), lw_book())?
+        let begin = core.now_ms()
+        // A computer without graphics has no window to test.
+        let .Some(st) = lw_run(folders, { mut s => !lw_ready(s) }) else { return }
+        assert st.app.screen == .Home
+        assert st.app.items.len() == 1 && st.app.items[0].id == 7
+        assert st.app.dash.error.is_none()
+        // The answers wake the window. Without that, each of them waits for the next second.
+        assert core.now_ms() - begin < 3000
+        let asked = core.FakeWeb.asked()
+        assert lw_count(asked, "connectionData") == 1
+        assert asked.all({ r => r.method is .Get || core.read_only_post(core.before(r.url, "?")) })
+        let kept = core.Shelf.new(folders.data).snapshot()?
+        assert kept.is_some()
+        // The next start has no network, and shows what was kept.
+        let st2 = live_stage(folders)
+        assert st2.app.items.len() == 1 && st2.app.items[0].title == "Old title"
+    }
+}
+
+test "a confirmed change in the live window is written once and logged" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, ui.WindowHost, core.Vault.MadeUp, core.Web.Fake([], lw_routes()) } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-live-write")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folders = lw_folders(dir.path())
+        std.sys.Fs.make_dir_all(folders.config)?
+        core.save_book(std.path.join(folders.config, "accounts.json"), lw_book())?
+        let step: u64 = 0
+        let early: u64 = 0
+        let ended = lw_run(folders, { mut s =>
+            if step == 0 && lw_ready(s) && s.app.keyring.loaded {
+                s.app.show(.Work, mut s.tx)
+                s.app.select_item(0, mut s.tx)
+                if s.app.draft.clone() is .Some(draft) {
+                    let next = draft.clone()
+                    next.title = gui.field_of("New title")
+                    s.app.draft = .Some(next)
+                }
+                s.app.open_review(mut s.tx)
+                step = 1
+            } else if step == 1 {
+                // The review alone sends nothing.
+                early = lw_writes()
+                s.app.confirm_review(mut s.tx)
+                step = 2
+            }
+            !(step == 2 && lw_writes() > 0 && !s.app.is_sending())
+        })
+        let .Some(_st) = ended else { return }
+        assert step == 2
+        assert early == 0
+        assert lw_writes() == 1
+        let log = core.last_writes(std.path.join(folders.config, "audit.jsonl"), 50)
+        assert log.len() == 1
+        assert log[0].who.contains(LIVE_ME)
+    }
+}
+
+priv fn lw_writes() -> u64 needs { core.FakeWeb } {
+    let n: u64 = 0
+    for r in core.FakeWeb.asked() { if r.method is .Patch { n += 1 } }
+    n
+}
+
+test "a call wakes one time, also when two workers call" {
+    provide { Posix } {
+        let wake = make_wake()
+        if wake.read < 0 { return }
+        defer wake.close()
+        assert !wake.answer()
+        wake.call()
+        wake.call()
+        assert wake.answer()
+        assert !wake.answer()
+    }
+}

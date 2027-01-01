@@ -1,0 +1,202 @@
+/// Ported from `hub.rs` (`install`) and `main.rs` (`run_live`): the window with the data of the user's accounts.
+/// The window's thread keeps the state. A crew of workers does the effects, and one writer saves what the app keeps.
+namespace app
+
+/// How many effects run at the same time. One effect may send more requests at once by itself.
+const CREW: u64 = 12
+/// Long enough for the two list loads of one tick to meet, short enough for a manual refresh.
+pub const SHARE_MS: i64 = 10000
+/// The app waits at most this long for the writer before it ends.
+const FLUSH_NS: u64 = 3000000000
+/// How often a window that nobody can wake looks for answers, in milliseconds.
+const LOOK_EACH_MS: u64 = 50
+
+/// What the files of the app hold. A file that cannot be read gives its default and a problem for the user.
+pub fn read_stored(shelf: core.Shelf) -> gui.Stored needs { std.sys.Fs } {
+    let out = gui.Stored {}
+    try { out.marks = shelf.marks()? } catch { core.Problem { text } => out.problems.push(text) }
+    try { out.told = shelf.told()? } catch { core.Problem { text } => out.problems.push(text) }
+    try { out.settings = shelf.settings()? } catch { core.Problem { text } => out.problems.push(text) }
+    try { out.drafts = shelf.drafts()? } catch { core.Problem { text } => out.problems.push(text) }
+    try { out.snapshot = shelf.snapshot()? } catch { core.Problem { text } => out.problems.push(text) }
+    try { out.home = shelf.home()? } catch { core.Problem { text } => out.problems.push(text) }
+    try { out.runs = shelf.runs()? } catch { core.Problem { text } => out.problems.push(text) }
+    out
+}
+
+/// The day of the user at this moment.
+priv fn day_now(now: i64, offset: i64) -> core.Day {
+    core.Day.from_iso(core.iso_at(now + offset)) ?? gui.today()
+}
+
+/// Says to the state what the hub does for it. The notifications of the system are not ported yet.
+priv fn switch_on(mut s: gui.App) {
+    s.loader = true
+    s.item_loader = true
+    s.asker = true
+    s.refresher = true
+    s.freshen = true
+    s.fresh = true
+    s.library.reader = true
+    s.dash.loader = true
+    s.dash.keeper = true
+    s.dash.flusher = true
+    s.dash.auditor = true
+    s.live.loader = true
+    s.live.lister = true
+    s.out.writer = true
+    s.keyring.sender = true
+    s.runs.sender = true
+    s.update_loader = true
+    s.update_downloader = true
+    s.update_restarter = true
+}
+
+/// The state of `--live`: what this computer kept from the last time, on the Home screen. It asks for the rest itself.
+pub fn live_stage(folders: platform.Folders) -> Stage needs { std.sys.Clock, std.sys.Fs } {
+    let now = core.now_ms()
+    let zone = gui.read_zone(now) ?? gui.Zone {}
+    let offset = zone.offset_at(now) * 1000
+    let st = Stage { app: gui.App.empty(.Live, day_now(now, offset)) }
+    st.app.zone = zone
+    st.tx.now = now
+    st.tx.offset = offset
+    st.app.sync_clock(st.tx)
+    st.app.restore(read_stored(core.Shelf.new(folders.data)), mut st.tx)
+    switch_on(mut st.app)
+    let kept: Result<Vec<core.LocalQuery>, core.Problem> = try core.load_queries(queries_file(folders))
+    match kept {
+        .Ok(queries) => {
+            st.app.queries.locals = queries.clone()
+            st.app.queries.saver = true
+        },
+        .Err(error) => st.app.notice = .Some(error.text.clone()),
+    }
+    st.app.show(.Home, mut st.tx)
+    st.app.load_accounts(mut st.tx)
+    st.app.check_update(mut st.tx)
+    st
+}
+
+priv fn queries_file(folders: platform.Folders) -> str { std.path.join(folders.config, "queries.json") }
+
+/// Waits until all that was kept is on the disk, but not longer than `FLUSH_NS`.
+priv fn flush(chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, ticket: u64) {
+    if !chores.send(Chore.Flush(ticket)).is_ok() { return }
+    while acks.recv_timeout(FLUSH_NS) is .Ok(done) {
+        if done == ticket { return }
+    }
+}
+
+/// Starts one effect of the state. What must keep its order is done here: a list that is asked for after `Forget`
+/// must not get an old reply, and the app may end after `Flush`.
+priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, folders: platform.Folders) needs { core.Web, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match move job {
+        .OpenUrl(url) => if platform.open_target(url) is .Err(text) { st.send(mut scene, .Host(.Trouble(text.clone()))) },
+        .Forget => core.Web.stale(),
+        .Keep(what) => { let _ = chores.send(Chore.Keep(move what)) },
+        .Flush => flush(chores, acks, std.sync.next_unique_id()),
+        .SaveQueries(queries) => st.send(mut scene, .Host(.QueriesSaved(save_queries_text(queries_file(folders), queries)))),
+        // The app ends right after this, so no worker may have it.
+        .Restart { version, staged } => match move restart_reply(version, staged) {
+            .Some(reply) => st.send(mut scene, .Host(move reply)),
+            .None => {},
+        },
+        other => { let _ = jobs.send(move other) },
+    }
+}
+
+/// Starts all that the state asked for in the last turn.
+priv fn Stage.start_jobs(mut st: Stage, mut scene: ui.Scene<gui.Msg>, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, folders: platform.Folders) needs { core.Web, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let todo = move st.jobs
+    st.jobs = []
+    for job in move todo { do_job(mut st, mut scene, move job, jobs, chores, acks, folders) }
+}
+
+/// One worker: does the effects that come, one after the other, until there are no more.
+priv fn work(hub: Hub, wake: WakePipe, env: std.sys.EnvMap, jobs: std.sync.Receiver<gui.Effect>) needs { Direct, Posix, core.Desk, core.Web, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        loop {
+            let got: Result<gui.Effect, std.sync.ChannelClosed> = try jobs.recv()
+            let .Ok(job) = got else { break }
+            match move perform(hub, wake, move job) {
+                .Some(reply) => hub.tell(wake, move reply),
+                .None => {},
+            }
+        }
+    }
+}
+
+/// Runs the window on live data while `go_on` says so. All that was kept is on the disk when it ends. `hard` then ends
+/// the program at once, as the Rust app does: a read that is still on its way keeps nobody waiting.
+pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, folders: platform.Folders, hard: bool, go_on: |mut Stage| -> bool) needs { Direct, Posix, core.Desk, core.Web, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let answers = std.sync.Channel.unbounded<gui.Msg>()
+    let jobs = std.sync.Channel.unbounded<gui.Effect>()
+    let chores = std.sync.Channel.unbounded<Chore>()
+    let acks = std.sync.Channel.unbounded<u64>()
+    let wake = make_wake()
+    let watch = sh.watch_fd(wake.read)
+    let longest = if watch.is_some() { TICK_MS.to_u64() } else { LOOK_EACH_MS }
+    let shelf = core.Shelf.new(folders.data)
+    // A worker cannot ask the system for the environment, so it gets a copy.
+    let env = std.sys.Env.snapshot()
+    scope {
+        let crew = fork {
+            let hub = Hub { data: folders.data.clone(), audit: std.path.join(folders.config, "audit.jsonl"), post: answers.sink(), chores: chores.sink() }
+            jobs.with_receiver({ line => std.tasks.for_n_unordered(CREW, CREW) { _i => work(hub, wake, env, line) } })
+            let Hub { post, chores: more, .. } = move hub
+            post.release()
+            more.release()
+        }
+        let house = fork {
+            let post = answers.sink()
+            let done = acks.sink()
+            chores.with_receiver({ line => keep_house(shelf, post, line, done) })
+            post.release()
+            done.release()
+        }
+        while go_on(mut st) && st.turn(mut sh, mut scene, longest) {
+            if wake.answer() && watch is .Some(w) { let _ = w.rearm() }
+            st.look(scene, false)
+            loop {
+                let got = answers.try_recv()
+                let .Ok(msg) = move got else { break }
+                st.send(mut scene, move msg)
+            }
+            st.start_jobs(mut scene, jobs, chores, acks, folders)
+        }
+        // The last turn may still have asked for something, such as to keep a draft.
+        let last = move st.tx.effects
+        st.tx.effects = []
+        st.jobs.append_move(last)
+        st.start_jobs(mut scene, jobs, chores, acks, folders)
+        flush(chores, acks, std.sync.next_unique_id())
+        if hard { std.os.exit(0) }
+        jobs.close()
+        std.tasks.Task.join_ok(move crew)
+        chores.close()
+        std.tasks.Task.join_ok(move house)
+    }
+    if watch is .Some(w) { w.close() }
+    wake.close()
+    answers.release()
+    jobs.release()
+    chores.release()
+    acks.release()
+}
+
+/// Opens the window with the accounts of this user, until it closes. False when the window cannot open.
+pub fn run_live(fonts: str, folders: platform.Folders) -> bool needs { Direct, Posix, core.Desk, core.Web, ui.WindowHost, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let st = live_stage(folders)
+    if st.app.theme.is_none() && system_dark() is .Some(dark) { st.app.was_dark = dark }
+    st.fonts = fonts.clone()
+    let .Some(opened) = open_window(st, window_mode(), fonts) else { return false }
+    let sh = opened
+    defer sh.close()
+    let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
+    defer scene.close()
+    if system_calm() { scene.prefer(.Reduced) }
+    st.app.window = gui.WINDOW_W
+    run_hub(mut st, mut sh, mut scene, folders, true, |mut _st| true)
+    true
+}
