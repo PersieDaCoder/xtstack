@@ -1,5 +1,258 @@
-/// Ported from `sprint/sprint_view.rs`.
+/// Ported from `sprint/sprint_view.rs`: the header, the totals, the backlog table and the taskboard.
+/// Not here yet: the item preview beside the table, the account chip and the review button of the footer,
+/// and the project chooser (the empty state stands in for it). They wait for their screens.
 namespace gui
 
-/// Not ported yet.
-pub fn sprint_view(_s: App, _cx: Cx, mut _v: ui.View<Msg>) {}
+/// The columns of the backlog that are shown: the plan columns only when the sprint has a plan.
+pub fn sprint_col_ids(s: App) -> Vec<str> {
+    let ids: Vec<str> = []
+    for c in sprint_columns() {
+        if !s.has_plan() && is_plan(c.0) { continue }
+        ids.push(c.0.clone())
+    }
+    ids
+}
+
+/// The columns of the backlog as the table draws them, fitted into the room of the table.
+priv fn sprint_cols(s: App, room: f32) -> Vec<kit.Col> {
+    let wanted: Vec<kit.Col> = []
+    for id in sprint_col_ids(s) {
+        if query_col(id.clone()) is .Some(c) {
+            let id_col = c.clone()
+            wanted.push(if id == "System.Id" { id_col.at_least(s.id_width()) } else { id_col })
+        }
+    }
+    let (fitted, dropped) = kit.table_fit(wanted, room, kit.TABLE_TITLE_MIN)
+    fitted
+}
+
+/// A menu of the header: its trigger shows the caption; while it is open, the options open under it.
+priv fn sprint_picker(mut v: ui.View<Msg>, cx: Cx, key: str, name: str, caption: str, options: [str], chosen: u64, open: bool, pick: |u64| -> Msg) {
+    kit.menu_trigger(mut v, key, "$name: $caption", caption, open, cx.theme, Msg.Sprint(.Menu(key.clone())))
+    if open {
+        let over = v.style(ui.Style { overlay: true })
+        v.col("$key-menu", ui.Box { style: over, w: .Hug, h: .Hug }, |mut v| {
+            kit.menu_options(mut v, key, options, chosen, cx.theme, pick)
+        })
+    }
+}
+
+priv fn sprint_head(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let plan = s.board.plan.clone()
+    v.col("screen-head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(kit.SPACE_XL, kit.SPACE_MD), gap: kit.SPACE_XS }, |mut v| {
+        v.row("sprint-head-first", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .Center }, |mut v| {
+            let title = v.style(ui.Style { font: kit.screen_title_font(), color: .Some(t.ink) })
+            v.text_box("screen-title", "Sprint", .Hug, .Hug, title)
+            if plan.teams.len() > 1 {
+                let names: Vec<str> = []
+                for team in plan.teams.clone() { names.push(team.name.clone()) }
+                let caption = plan.team.clone() ?? "Team"
+                let chosen: u64 = 0
+                for i in 0..names.len() {
+                    if plan.team == .Some(names[i].clone()) { chosen = i }
+                }
+                let open = s.open_menu == .Some("team-picker")
+                sprint_picker(mut v, cx, "team-picker", "Team", caption, names.clone(), chosen, open, |i: u64| -> Msg { Msg.Sprint(.Team(names[i].clone())) })
+            }
+            kit.quiet_if(mut v, "sprint-previous", "Previous sprint", s.can_step_sprint(false), cx.theme, Msg.Sprint(.Step(false)))
+            let caption = match s.board.current() {
+                .Some(sprint) => sprint.name.clone(),
+                .None => "No sprint",
+            }
+            let names: Vec<str> = []
+            for sprint in plan.sprints.clone() { names.push(sprint.name.clone()) }
+            let chosen: u64 = s.board.sprint ?? 0
+            let open = s.open_menu == .Some("sprint-picker")
+            sprint_picker(mut v, cx, "sprint-picker", "Sprint", caption, names.clone(), chosen, open, |i: u64| -> Msg { Msg.Sprint(.PickSprint(i)) })
+            kit.quiet_if(mut v, "sprint-next", "Next sprint", s.can_step_sprint(true), cx.theme, Msg.Sprint(.Step(true)))
+        })
+        v.row("sprint-views", ui.Box { w: .Fill, h: .Hug, gap: kit.PAGE_TAB_GAP, align: .End }, |mut v| {
+            kit.pill(mut v, "view-backlog", "Backlog", if s.board.taskboard { kit.Look.Quiet } else { kit.Look.Primary }, cx.theme, Msg.Sprint(.Backlog))
+            kit.pill(mut v, "view-taskboard", "Taskboard", if s.board.taskboard { kit.Look.Primary } else { kit.Look.Quiet }, cx.theme, Msg.Sprint(.Taskboard))
+            v.col("sprint-views-gap", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+            sprint_status(s, cx, mut v)
+        })
+    })
+}
+
+/// The status filter: a menu with a check for each state of the board.
+priv fn sprint_status(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let columns = s.board_columns()
+    let selected = s.board.states.len()
+    let caption = if selected == 0 { "Status" } else { "Status $selected" }
+    let open = s.open_menu == .Some("sprint-status")
+    kit.menu_trigger(mut v, "sprint-status", if selected == 0 { "Filter by status" } else { "Filter by status: $selected selected" }, caption, open, cx.theme, Msg.Sprint(.Menu("sprint-status")))
+    if open {
+        let over = v.style(ui.Style { overlay: true })
+        v.col("sprint-status-menu", ui.Box { style: over, w: .Hug, h: .Hug }, |mut v| {
+            kit.check_line(mut v, "status-all", "All statuses", selected == 0, Msg.Sprint(.AllStatuses), cx.theme)
+            for i in 0..columns.len() {
+                let state = columns[i].clone()
+                let count = s.column_cards(state.clone()).len()
+                let on = s.board.states.contains(state.clone())
+                kit.check_line(mut v, "status-$i", "$state ($count)", on, Msg.Sprint(.Status(state.clone())), cx.theme)
+            }
+        })
+    }
+}
+
+priv fn sprint_totals(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let total = s.board.totals.clone()
+    v.row("sprint-totals", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(kit.SPACE_XL, kit.SPACE_SM), gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        let ink = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
+        let second = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+        if s.board_dates() is .Some((dates, left)) {
+            v.row("sprint-dates-row", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                v.text_box("sprint-dates", dates, .Hug, .Hug, ink)
+                v.text_box("sprint-left", left, .Hug, .Hug, second)
+            })
+        } else if s.board.current().is_some() {
+            v.text_box("sprint-dates", "This sprint has no dates", .Hug, .Hug, second)
+        }
+        v.col("sprint-totals-gap", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+        let shown = if s.board.taskboard { s.board.cards.len() } else { total.items }
+        let (one, many) = if s.board.taskboard { ("Card", "Cards") } else { ("Item", "Items") }
+        let noun = if shown == 1 { one } else { many }
+        v.row("sprint-count", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Baseline }, |mut v| {
+            v.text_box("sprint-count-number", "$shown", .Hug, .Hug, ink)
+            v.text_box("sprint-count-label", noun, .Hug, .Hug, second)
+        })
+        if s.has_plan() {
+            let remaining = (total.remaining * 100.0).round() / 100.0
+            v.row("sprint-hours", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Baseline }, |mut v| {
+                v.text_box("sprint-hours-number", "$remaining h", .Hug, .Hug, ink)
+                v.text_box("sprint-hours-label", "Remaining", .Hug, .Hug, second)
+            })
+            kit.check_control(mut v, "sprint-missing", "${total.missing} with a missing plan", s.board.missing, true, Msg.Sprint(.Missing), cx.theme)
+        }
+    })
+}
+
+/// The backlog table, with the rows of the board.
+priv fn sprint_list(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let room = cx.w - s.rail_w(cx.w) - 1.0 - 16.0
+    let cols = sprint_cols(s, room - 16.0)
+    let rows = s.board.rows.clone()
+    let marked: std.BTreeSet<u64> = std.BTreeSet.new()
+    data_table(mut v, "sprint-table", cols, rows.len(), 32.0, cx.h, |row: u64, col: str| -> str { core.wiql_value(s.items[rows[row].index], col) }, s.board.table.clone(), marked, true, cx.theme, |act: TableAct| -> Msg { Msg.Sprint(.Table(act.clone())) })
+}
+
+/// The taskboard: one lane for each state, with its cards in it.
+priv fn sprint_taskboard(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let lanes = s.board_lanes()
+    v.row("taskboard", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_LG }, |mut v| {
+        for i in 0..lanes.len() {
+            let state = lanes[i].clone()
+            let cards = s.column_cards(state.clone())
+            sprint_lane(s, cx, mut v, state, cards)
+        }
+    })
+}
+
+priv fn sprint_lane(s: App, cx: Cx, mut v: ui.View<Msg>, state: str, cards: Vec<u64>) {
+    let t = cx.theme.tone
+    v.col("lane-$state", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_LG }, |mut v| {
+        let head = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.ink) })
+        v.text_box("lane-title-$state", "$state  ${cards.len()}", .Fill, .Hug, head)
+        if cards.is_empty() {
+            kit.note(mut v, "lane-empty-$state", "No cards", cx.theme)
+        }
+        for i in 0..cards.len() {
+            sprint_card(s, cx, mut v, cards[i])
+        }
+    })
+}
+
+/// One card: the title of its story, its own title, its ID, its person and its hours. A press opens it.
+priv fn sprint_card(s: App, cx: Cx, mut v: ui.View<Msg>, index: u64) {
+    let t = cx.theme.tone
+    let item = s.items[index].clone()
+    let key = s.item_key(index)
+    let hours = if is_done(item.state.clone()) {
+        ""
+    } else {
+        match item.remaining_work.clone() {
+            .Some(h) => "${h.get()} h",
+            .None => if missing_plan(item.clone()) { "No hours" } else { "" },
+        }
+    }
+    let person = if item.assigned_to.is_empty() { "Nobody" } else { item.assigned_to.clone() }
+    let parent = s.card_parent(index)
+    kit.press_row(mut v, "card-$key", "${item.title}, ${item.kind}, ${s.shown_state(index)}", cx.theme, Msg.Sprint(.OpenCard(index)), |mut v| {
+        if parent is .Some(p) {
+            let up = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.second) })
+            v.text_box("card-parent-$key", s.items[p].title.clone(), .Fill, .Hug, up)
+        }
+        let title = v.style(ui.Style { font: kit.body_medium_font(), color: .Some(t.ink) })
+        v.text_box("card-title-$key", item.title.clone(), .Fill, .Hug, title)
+        let line = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+        v.text_box("card-line-$key", "${core.item_name_of(item.org.clone(), item.id)}  ${person}  ${hours}", .Fill, .Hug, line)
+    })
+}
+
+/// What the list shows when nothing matches the sprint.
+priv fn sprint_nothing(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    if s.board.missing {
+        kit.empty_state(mut v, "sprint-nothing", "No item with a missing plan", "Every open item here has hours and dates.", cx.theme)
+        kit.pill(mut v, "sprint-show-all", "Show all items", kit.Look.Quiet, cx.theme, Msg.Sprint(.Missing))
+    } else {
+        kit.empty_state(mut v, "sprint-nothing", "No items in this sprint", "Choose another sprint or team.", cx.theme)
+    }
+}
+
+/// The footer: the first note of the sprint, or the keys; the changes that are not sent yet.
+priv fn sprint_foot(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    v.row("sprint-foot", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(kit.SPACE_XL, kit.SPACE_XS), gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        if s.board.notes.is_empty() {
+            let hint = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+            v.text_box("sprint-hint", "B switches the view, [ and ] change the sprint, A adds a task", .Fill, .Hug, hint)
+        } else {
+            let line = if s.board.notes.len() == 1 { s.board.notes[0].clone() } else { "${s.board.notes.len()} notes: ${s.board.notes[0]}" }
+            let danger = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
+            v.text_box("sprint-notes", line, .Fill, .Hug, danger)
+        }
+        let edited = s.edited_keys().len()
+        if edited > 0 {
+            let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+            v.text_box("sprint-unsent", "$edited with unsent changes", .Hug, .Hug, ink)
+        }
+    })
+}
+
+/// The Sprint screen: the header, the totals, and the backlog or the taskboard under them.
+pub fn sprint_view(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    if s.project.is_none() {
+        kit.empty_state(mut v, "sprint-choose", "Choose a project", "A sprint belongs to one project.", cx.theme)
+    } else if s.board.error is .Some(error) {
+        kit.empty_state(mut v, "sprint-error-empty", "The sprint did not load", "The reason is below.", cx.theme)
+        pr_callout(mut v, cx.theme, "sprint-error", error.clone())
+        kit.pill(mut v, "sprint-retry", "Try again", kit.Look.Outline, cx.theme, Msg.Sprint(.Retry))
+    } else {
+        v.col("sprint", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            sprint_head(s, cx, mut v)
+            kit.rule(mut v, "sprint-rule", cx.theme)
+            sprint_totals(s, cx, mut v)
+            if s.board.loading && s.board.rows.is_empty() {
+                kit.rule(mut v, "sprint-rule-2", cx.theme)
+                kit.empty_state(mut v, "sprint-reading", "Reading the sprint", "The items show when ${s.service()} answers.", cx.theme)
+            } else if s.board.current().is_none() {
+                kit.rule(mut v, "sprint-rule-2", cx.theme)
+                kit.empty_state(mut v, "sprint-no-sprints", "No sprints", "This team has no sprints in ${s.service()}.", cx.theme)
+            } else if s.board.rows.is_empty() {
+                kit.rule(mut v, "sprint-rule-2", cx.theme)
+                sprint_nothing(s, cx, mut v)
+                sprint_foot(s, cx, mut v)
+            } else if s.board.taskboard {
+                kit.rule(mut v, "sprint-rule-2", cx.theme)
+                sprint_taskboard(s, cx, mut v)
+            } else {
+                kit.rule(mut v, "sprint-rule-2", cx.theme)
+                sprint_list(s, cx, mut v)
+                sprint_foot(s, cx, mut v)
+            }
+        })
+    }
+}

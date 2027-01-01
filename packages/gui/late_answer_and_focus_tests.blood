@@ -1,0 +1,323 @@
+/// Ported from `tests/late_answer_and_focus_tests.rs`.
+namespace gui
+
+priv fn late_pr() -> core.PullRequest {
+    core.PullRequest {
+        org: "north-demo"
+        project: "Orchard"
+        repo: "web"
+        account: "alex@example.com"
+        id: 11
+        title: "Change 11"
+        author: "Alex Demo"
+        source_branch: "feature/demo"
+        target_branch: "main"
+        created: "2026-02-01T08:00:00Z"
+        status: .Active
+        draft: false
+        my_vote: .None
+        required: false
+        conflicts: false
+        open_threads: 0
+    }
+}
+
+priv fn late_detail() -> core.PrDetail {
+    core.PrDetail { pr: late_pr(), files: [], threads: [], errors: [] }
+}
+
+/// A pull request with its changes on the screen.
+priv fn late_review_app() -> App {
+    let app = App.empty(.Demo, core.Day { days: 20487 })
+    app.screen = .PrReview
+    app.open_pr = .Some(late_pr())
+    app.detail = .Some(late_detail())
+    app
+}
+
+test "a late answer for another pull request changes nothing" {
+    let app = late_review_app()
+    let tx = Tx {}
+    on_msg(mut app, Msg.Host(.Detail { key: "other-demo/repo/1", got: .Err("late") }), mut tx)
+    assert app.detail == .Some(late_detail())
+    assert app.pr_error.is_none()
+}
+
+test "command zero shows all projects" {
+    let app = App.empty(.Demo, core.Day { days: 20487 })
+    app.projects = [ProjectChoice { org: "north-demo", project: "Orchard", accounts: ["alex@example.com"] }]
+    // The scene "project-work": one project is chosen.
+    let page = Page.new(app)
+    page.seat.app.choose_project("north-demo/Orchard", mut page.seat.tx)
+    page.settle()
+    assert page.seat.app.project == .Some(0)
+    page.cmd(ui.KeyIn.Char { ch: '0' })
+    assert page.seat.app.project.is_none()
+}
+
+test "a message goes away by itself" {
+    let app = App.empty(.Demo, core.Day { days: 20487 })
+    app.notice = .Some("DEMO")
+    let page = Page.new(app)
+    assert page.has("notice")
+    // The Rust page runs 15 times 40 frames of 1/60 s: 10 seconds.
+    let _ = page.seat.app.tick(0.0, mut page.seat.tx)
+    let _ = page.seat.app.tick(10.0, mut page.seat.tx)
+    page.settle()
+    assert page.seat.app.notice.is_none()
+}
+
+// The tests "in the state" are the part of a Rust test that does not draw. Each key or press of the Rust test is
+// the method that it runs. The Rust asserts on the drawn window are still to port with the views.
+
+priv fn late_demo_prs() -> App needs { std.sys.Clock } {
+    let app = App.demo()
+    let tx = Tx {}
+    app.go(.PrList, mut tx)
+    app
+}
+
+priv fn late_open(mut app: App, at: u64, mut tx: Tx) -> str {
+    let key = app.pr_key(app.pr_visible[at])
+    app.open_pr_key(key, mut tx)
+    key
+}
+
+/// The scene "review": the first pull request of the list, on its files.
+priv fn late_review_scene(mut tx: Tx) -> App needs { std.sys.Clock } {
+    let app = late_demo_prs()
+    let _ = late_open(mut app, 0, mut tx)
+    app.show_page(.Files, mut tx)
+    app
+}
+
+priv fn late_retype(mut app: App, body: str) {
+    if app.compose.take() is .Some(c) {
+        let next = move c
+        next.body = field_of(body)
+        app.compose = .Some(move next)
+    }
+}
+
+priv fn late_files(app: App) -> Vec<core.ChangedFile> {
+    match app.detail {
+        .Some(d) => d.files.clone(),
+        .None => [],
+    }
+}
+
+priv fn late_write(mut app: App, file: u64, at: u32, body: str, mut tx: Tx) {
+    let path = late_files(app)[file].path.clone()
+    app.start_compose(.Lines(LineRange { path, side: .New, first: at, last: at }), mut tx)
+    late_retype(mut app, body)
+}
+
+priv fn late_composed(app: App) -> str {
+    match app.compose {
+        .Some(c) => c.body.value.clone(),
+        .None => "",
+    }
+}
+
+test "another pull request never deletes the review draft, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_demo_prs()
+        let first = late_open(mut app, 0, mut tx)
+        late_write(mut app, 1, 20, "Is this limit right?", mut tx)
+        app.add_to_draft(mut tx)
+        late_write(mut app, 0, 20, "Still typing", mut tx)
+        app.set_vote(.ApprovedWithSuggestions, mut tx)
+        app.toggle_reviewed(2, mut tx)
+        let marks = app.drafts.clone()
+        let _ = late_open(mut app, 1, mut tx)
+        assert app.drafts.is_empty() && app.compose.is_none() && app.reviewed.len() == 0
+        app.go_back(mut tx)
+        assert app.screen == .PrList
+        assert app.unsent_in(first) == 3
+        app.open_pr_key(first, mut tx)
+        app.show_page(.Overview, mut tx)
+        assert app.drafts == marks
+        assert late_composed(app) == "Still typing"
+        assert app.vote == .ApprovedWithSuggestions
+        assert app.reviewed.len() == 1 && app.reviewed.contains(2)
+    }
+}
+
+test "a typed comment is kept by escape and by another composer, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_review_scene(mut tx)
+        late_write(mut app, 0, 20, "First", mut tx)
+        late_write(mut app, 1, 20, "Second", mut tx)
+        assert app.drafts.len() == 1
+        // Escape in a composer keeps what is typed.
+        app.keep_compose(mut tx)
+        assert app.compose.is_none()
+        assert app.drafts.map({ d => d.body.clone() }) == ["First", "Second"]
+        assert app.screen == .PrReview
+        let id = app.drafts[1].id
+        app.edit_draft(id, mut tx)
+        late_retype(mut app, "Other")
+        app.cancel_compose(mut tx)
+        assert app.drafts[1].body == "Second"
+        app.edit_draft(id, mut tx)
+        late_retype(mut app, "Second and more")
+        app.add_to_draft(mut tx)
+        assert app.drafts.len() == 2 && app.drafts[1].id == id
+        assert app.drafts[1].body.contains("and more")
+    }
+}
+
+test "a sent review offers the next one, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_demo_prs()
+        let second = app.pr_key(app.pr_visible[1])
+        let _ = late_open(mut app, 0, mut tx)
+        app.set_vote(.Approved, mut tx)
+        app.open_submit(mut tx)
+        app.confirm_submit(mut tx)
+        let notice = app.notice ?? ""
+        assert notice.contains("nothing was sent")
+        // The key "n".
+        app.step_pr(true, mut tx)
+        assert app.open_key() == .Some(second)
+        assert app.pulls.page == .Overview
+    }
+}
+
+test "a thread on the whole pull request takes a reply, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_review_scene(mut tx)
+        let id: u32 = 0
+        let closed = false
+        let found = false
+        for t in app.threads {
+            if !found && t.line.is_none() {
+                id = t.id
+                found = true
+            }
+            // Open threads are first.
+            assert !(is_open(t.status) && closed)
+            if !is_open(t.status) { closed = true }
+        }
+        assert found
+        app.start_compose(.Reply(id), mut tx)
+        late_retype(mut app, "Done")
+        app.add_to_draft(mut tx)
+        assert app.drafts[0].target == Target.Reply(id)
+    }
+}
+
+test "the inbox search looks in every tab and takes several urls, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_demo_prs()
+        let hidden: u64 = 0
+        for i in 0..app.prs.len() {
+            if !app.in_tab(app.prs[i], app.tab) {
+                hidden = i
+                break
+            }
+        }
+        app.pr_search = field_of("${app.prs[hidden].id}")
+        app.refilter_prs(mut tx)
+        assert app.pr_visible.contains(hidden)
+        let pasted = "${core.pull_page_of(app.prs[7].key())} ${core.pull_page_of(app.prs[2].key())} https://dev.azure.com/north-demo/Orchard/_git/gone/pullrequest/99999"
+        app.pr_search = field_of(pasted)
+        app.refilter_prs(mut tx)
+        // Newest-updated first, not the order of the paste.
+        let a = core.millis(core.PullRequest.last_updated(app.prs[7])) ?? 0
+        let b = core.millis(core.PullRequest.last_updated(app.prs[2])) ?? 0
+        let expected: Vec<u64> = if b > a { [2, 7] } else { [7, 2] }
+        assert app.pr_visible == expected
+        assert app.pr_missing.any { m => m.contains("north-demo/gone 99999") }
+        let _ = late_open(mut app, 0, mut tx)
+        assert app.open_key() == .Some(app.pr_key(expected[0]))
+        app.step_pr(true, mut tx)
+        assert app.open_key() == .Some(app.pr_key(expected[1]))
+    }
+}
+
+test "v marks a file read and goes to the next unread file, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_review_scene(mut tx)
+        app.toggle_reviewed(1, mut tx)
+        app.read_on(0, mut tx)
+        assert app.reviewed.contains(0)
+        // The diff of the window goes there when it is drawn next.
+        assert app.diff.reveal == .Some((late_files(app)[2].path.clone(), .None))
+    }
+}
+
+// The tests below are not in the Rust file: they hold the way of each answer of the hub to the state.
+
+priv fn hub_app() -> App { App.empty(.Demo, core.Day { days: 20487 }) }
+
+priv fn hub_answer(mut app: App, move reply: HostReply, mut tx: Tx) { on_msg(mut app, Msg.Host(move reply), mut tx) }
+
+priv fn hub_timers(tx: Tx) -> u64 {
+    let n: u64 = 0
+    for act in tx.window {
+        if act is .After { .. } { n += 1 }
+    }
+    n
+}
+
+test "hub answer: saved queries, and what could not be saved" {
+    let app = hub_app()
+    let tx = Tx {}
+    hub_answer(mut app, .Queries(.Err("queries.json is broken")), mut tx)
+    assert !app.queries.saver && app.notice == .Some("queries.json is broken")
+    hub_answer(mut app, .Queries(.Ok([])), mut tx)
+    assert app.queries.saver
+    hub_answer(mut app, .QueriesSaved(.Err("no room")), mut tx)
+    assert app.notice == .Some("no room")
+    hub_answer(mut app, .QueriesSaved(.Ok(())), mut tx)
+    assert app.notice == .Some("no room")
+    hub_answer(mut app, .Trouble("Drafts and settings are not saved: no room"), mut tx)
+    assert app.notice == .Some("Drafts and settings are not saved: no room")
+}
+
+test "hub answer: a failed restart and the banners of the system" {
+    let app = hub_app()
+    let tx = Tx {}
+    hub_answer(mut app, .Restart { version: "2.0.0", staged: "staged/2.0.0", error: "no helper" }, mut tx)
+    assert app.update_restart_error == .Some("no helper")
+    assert app.install == .Ready { version: "2.0.0", staged: "staged/2.0.0" }
+    assert app.notice == .Some("The update did not finish: no helper")
+    hub_answer(mut app, .Banners(.Some(false)), mut tx)
+    assert app.dash.banners == .Some(false)
+    app.settings = .Some(SettingsForm {})
+    app.notice = .None
+    hub_answer(mut app, .Restart { version: "2.0.0", staged: "staged/2.0.0", error: "again" }, mut tx)
+    assert app.update_restart_error == .Some("again") && app.notice.is_none()
+    hub_answer(mut app, .Log([]), mut tx)
+    assert app.settings.is_some()
+}
+
+test "hub answer: an act of an agent is refused when agents are off" {
+    let app = hub_app()
+    let tx = Tx {}
+    hub_answer(mut app, .Gui { ticket: 7, ask: core.GuiAsk { act: .State, wait: true, focus: true } }, mut tx)
+    assert tx.gui.len() == 1 && tx.gui[0].0 == 7
+    assert tx.gui[0].1 == core.GuiReply.Error("Agents cannot move this window. The user can turn this on in XTStack: Settings, Agents.")
+    assert !tx.window.any { act => act is .Raise }
+}
+
+test "hub answer: an act of an agent waits for the first load, not longer than the limit" {
+    let app = hub_app()
+    app.loading = true
+    app.dash.settings.agents = true
+    let tx = Tx { now: 1000 }
+    let ask = core.GuiAsk { act: .ClearFilters, wait: true, focus: false }
+    hub_answer(mut app, .Gui { ticket: 3, ask: move ask }, mut tx)
+    assert tx.gui.is_empty() && hub_timers(tx) == 1
+    tx.now = 11000
+    tx.window = []
+    hub_answer(mut app, .GuiWait { ticket: 3, ask: core.GuiAsk { act: .ClearFilters, wait: true, focus: false }, end: 11000, obeyed: false }, mut tx)
+    assert tx.gui.len() == 1 && tx.gui[0].0 == 3 && hub_timers(tx) == 0
+}

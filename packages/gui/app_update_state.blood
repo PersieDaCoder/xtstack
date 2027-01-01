@@ -19,11 +19,172 @@ pub enum InstallState {
     Failed { version: str, error: str },
 }
 
-// Stubs of the functions that other files call. Replace each one with its port; remove this line with the last one.
-pub fn App.check_update(mut _s: App, mut _tx: Tx) {}
-pub fn App.receive_update(mut _s: App, move _result: Result<core.Report, str>, mut _tx: Tx) {}
-pub fn App.install_update(mut _s: App, mut _tx: Tx) {}
-pub fn App.receive_update_staged(mut _s: App, _version: str, move _result: Result<str, str>, mut _tx: Tx) {}
-pub fn App.restart_update(mut _s: App, mut _tx: Tx) {}
-pub fn App.open_update(mut _s: App, mut _tx: Tx) {}
-pub fn App.update_open_failed(mut _s: App, _url: str, _error: str, mut _tx: Tx) {}
+/// True while the check runs.
+pub fn UpdateState.checking(move u: UpdateState) -> bool {
+    match u {
+        .Checking => true,
+        _ => false,
+    }
+}
+
+/// The version that a newer release has, or none.
+pub fn UpdateState.available_version(move u: UpdateState) -> Option<str> {
+    match u {
+        .Newer { version, .. } => .Some(version),
+        _ => .None,
+    }
+}
+
+/// The page of the release that the last check found, or none.
+pub fn UpdateState.url(move u: UpdateState) -> Option<str> {
+    match u {
+        .Latest { url, .. } => .Some(url),
+        .Newer { url, .. } => .Some(url),
+        _ => .None,
+    }
+}
+
+/// True while a package is downloaded or installed.
+pub fn InstallState.busy(move i: InstallState) -> bool {
+    match i {
+        .Downloading { .. } => true,
+        .Installing { .. } => true,
+        _ => false,
+    }
+}
+
+/// The version and the staged package, when the update is ready.
+pub fn InstallState.ready(move i: InstallState) -> Option<(str, str)> {
+    match i {
+        .Ready { version, staged } => .Some((version, staged)),
+        _ => .None,
+    }
+}
+
+/// Checks for a newer release. Only the live app can do it.
+pub fn App.check_update(mut s: App, mut tx: Tx) {
+    if UpdateState.checking(s.update.clone()) { return }
+    s.update_open_error = .None
+    if !s.update_loader {
+        s.update = .Failed("update checks need the live app")
+        return
+    }
+    s.update = .Checking
+    tx.run(.CheckUpdate)
+}
+
+/// Takes the answer of the check. A newer release is kept with its packages.
+pub fn App.receive_update(mut s: App, move result: Result<core.Report, str>, mut tx: Tx) {
+    s.update_open_error = .None
+    let next: UpdateState = match move result {
+        .Ok(report) => {
+            let version = report.latest.version.clone()
+            let url = report.latest.url.clone()
+            if report.newer {
+                UpdateState.Newer { version, url, assets: report.latest.assets.clone() }
+            } else {
+                UpdateState.Latest { version, url }
+            }
+        }
+        .Err(error) => UpdateState.Failed(error),
+    }
+    s.update = next
+    if s.update.clone() is .Newer { version, .. } {
+        if s.settings.is_none() && s.notice.is_none() {
+            s.notice = .Some("XTStack ${version} is available. Open Settings to update.")
+        }
+    }
+}
+
+/// Starts downloading, verifying and staging the newest release for this computer.
+pub fn App.install_update(mut s: App, mut tx: Tx) {
+    if s.install is .Downloading { return }
+    if s.install is .Ready { return }
+    if s.install is .Installing { return }
+    let .Newer { version, assets, .. } = s.update.clone() else { return }
+    if !s.update_downloader {
+        s.install = .Failed { version, error: "updates need the live app" }
+        return
+    }
+    s.update_open_error = .None
+    s.update_restart_error = .None
+    s.install = .Downloading { version: version.clone() }
+    s.notice = .None
+    tx.run(.Download { version, assets })
+}
+
+/// Takes the staged package of the download. An answer for another version is dropped.
+pub fn App.receive_update_staged(mut s: App, version: str, move result: Result<str, str>, mut tx: Tx) {
+    let current = match s.install.clone() {
+        .Downloading { version: v } => v == version,
+        _ => false,
+    }
+    if !current { return }
+    match result {
+        .Ok(staged) => {
+            s.install = .Ready { version: version.clone(), staged }
+            s.update_open_error = .None
+            s.update_restart_error = .None
+            if s.settings.is_none() {
+                let text = "XTStack ${version} is ready to install."
+                s.tell(text, .Update, mut tx)
+            }
+        }
+        .Err(error) => {
+            s.update_restart_error = .None
+            s.install = .Failed { version: version.clone(), error: error.clone() }
+            if s.settings.is_none() {
+                s.notice = .Some("The update did not finish: ${error}")
+            }
+        }
+    }
+}
+
+/// Starts the helper that swaps in the staged update. The app quits after it starts.
+pub fn App.restart_update(mut s: App, mut tx: Tx) {
+    let .Ready { version, staged } = s.install.clone() else { return }
+    s.update_restart_error = .None
+    if !s.unsent().is_empty() {
+        let error = "Finish or discard your unsent changes before restarting to update."
+        s.update_restart_error = .Some(error.clone())
+        if s.settings.is_none() {
+            s.notice = .Some(error)
+        }
+        return
+    }
+    if !s.update_restarter {
+        s.update_restart_error = .Some("updates need the live app")
+        return
+    }
+    s.install = .Installing { version: version.clone() }
+    s.notice = .None
+    tx.run(.Restart { version, staged })
+    tx.window.push(.Quit)
+}
+
+/// The helper did not start: the error shows, and the staged update stays ready.
+pub fn App.restart_update_failed(mut s: App, move version: str, move staged: str, error: str) {
+    s.install = .Ready { version: version.clone(), staged }
+    s.update_restart_error = .Some(error.clone())
+    if s.settings.is_none() {
+        s.notice = .Some("The update did not finish: ${error}")
+    }
+}
+
+/// Opens the release page in the browser. In the demo it only says so.
+pub fn App.open_update(mut s: App, mut tx: Tx) {
+    let .Some(url) = UpdateState.url(s.update.clone()) else { return }
+    s.update_open_error = .None
+    if s.mode == .Demo {
+        s.notice = .Some("DEMO: this would open ${url}")
+        return
+    }
+    tx.run(.OpenUrl(url))
+}
+
+/// The browser did not open: the page address is shown, so the user can open it.
+pub fn App.update_open_failed(mut s: App, url: str, error: str, mut tx: Tx) {
+    let message = "The browser did not open (${error}). Go to ${url}"
+    s.update_open_error = .Some(message.clone())
+    s.notice = .Some(message)
+}

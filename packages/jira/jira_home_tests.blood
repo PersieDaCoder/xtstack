@@ -1,0 +1,178 @@
+namespace jira
+
+/// One message of the talk of an issue, written by an author.
+priv fn home_talk(author: str, body: std.json.Value) -> std.json.Value {
+    jira_obj([("id", jira_text_value("7")), ("author", jira_test_person(author, "Bob")), ("body", body.clone()), ("created", jira_text_value("2026-01-05T02:00:00.000+0000")), ("updated", jira_text_value("2026-01-05T02:00:00.000+0000"))].to_vec())
+}
+
+/// The comments of an issue, as the search of Jira gives them.
+priv fn home_talked(comments: Vec<std.json.Value>) -> std.json.Value {
+    jira_obj([("total", std.json.Value.from_u64(comments.len())), ("comments", jira_array(comments.clone()))].to_vec())
+}
+
+/// A user who saw KEY-12 with this many comments.
+priv fn home_ask(comments: u64) -> core.HomeAsk {
+    let org = JIRA_ORG.lower()
+    let marks: core.Marks = std.json.decode<core.Marks>("{\"looked\":1,\"orgs\":[\"${org}\"],\"prs\":{},\"visited\":null,\"items\":{\"${org}/12\":{\"comments\":${comments},\"comments_at\":0,\"state\":\"\",\"reopened\":false,\"fresh\":false,\"viewed\":\"\",\"hidden\":null,\"last\":0,\"told_at\":null,\"away\":false}}}") catch { _ => core.Marks {} }
+    core.HomeAsk { since: "2026-01-04T00:00:00Z", deep: true, marks, ..core.HomeAsk {} }
+}
+
+/// The changes of KEY-12 by Bob: the status moved.
+priv fn home_history(author: str) -> core.FakeReply {
+    let moved = jira_json("[{'field': 'status', 'fromString': 'To Do', 'toString': 'In Progress'}]")
+    let entry = jira_obj([("created", jira_text_value("2026-01-05T02:00:00.000+0000")), ("author", jira_test_person(author, "Bob")), ("items", moved)].to_vec())
+    jira_reply(jira_obj([("total", std.json.Value.from_u64(1)), ("values", jira_array([entry].to_vec()))].to_vec()))
+}
+
+priv fn home_no_routes() -> Vec<JiraRoute> {
+    let none: Vec<JiraRoute> = []
+    none
+}
+
+priv fn home_empty() -> Vec<std.json.Value> {
+    let none: Vec<std.json.Value> = []
+    none
+}
+
+priv fn home_pulse_items() -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    out.push((JIRA_ORG, 13))
+    out
+}
+
+/// How many searches the site got.
+priv fn home_queries() -> u64 needs { JiraFakeWeb } {
+    let n: u64 = 0
+    for r in JiraFakeWeb.asked() {
+        if r.url.ends_with("/search/jql") { n += 1 }
+    }
+    n
+}
+
+priv fn home_boards() -> core.FakeReply {
+    jira_reply(jira_json("{'isLast': true, 'values': [{'id': 1, 'name': 'A', 'type': 'scrum'}]}"))
+}
+
+priv fn home_sprint() -> core.FakeReply {
+    jira_reply(jira_json("{'isLast': true, 'values': [{'id': 5, 'name': 'Sprint 5'}]}"))
+}
+
+/// The routes of a home page of the test site with the searches that it gets.
+priv fn home_routes(first: core.FakeReply, mentioned: core.FakeReply) -> Vec<JiraRoute> {
+    jira_site([
+        jira_on(core.Method.Post, "/search/jql", first),
+        jira_on(core.Method.Post, "/search/jql", mentioned),
+        jira_on(core.Method.Get, "/changelog?", home_history("712020:bob")),
+        jira_on(core.Method.Get, "/board?projectKeyOrId=KEY", home_boards()),
+        jira_on(core.Method.Get, "/board/1/sprint?state=active", home_sprint()),
+    ].to_vec())
+}
+
+test "home shows what other people did" {
+    let mention = jira_doc(jira_array([jira_json("{'type': 'paragraph', 'content': [{'type': 'mention', 'attrs': {'id': '${JIRA_ME}', 'text': '@Ann'}}]}")].to_vec()))
+    let mine = jira_array([
+        jira_issue(12, jira_obj([("comment", home_talked([home_talk(JIRA_ME, jira_said("me")), home_talk("712020:bob", mention)].to_vec()))].to_vec())),
+        jira_issue(13, jira_obj([("status", jira_status_value("Done")), ("statuscategorychangedate", jira_text_value("2026-01-05T01:00:00.000+0000"))].to_vec())),
+        jira_issue(14, jira_obj([("status", jira_status_value("Done")), ("statuscategorychangedate", jira_text_value("2025-12-01T01:00:00.000+0000"))].to_vec())),
+    ].to_vec())
+    let routes = home_routes(jira_issues(mine), jira_issues(jira_array(home_empty())))
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let data = home(jira_found(), home_ask(1)).data
+        assert data.problems.is_empty()
+        assert data.me[0].id == JIRA_ME
+        assert data.sources[0].state == core.SourceState.NoCode
+        let ids: Vec<u32> = []
+        for w in data.items.clone() { ids.push(w.item.id) }
+        assert ids == [12, 13]
+        let others = data.items[0].others.clone() ?? []
+        assert others.len() == 1
+        assert others[0].by == "Bob" && others[0].mentions_me
+        assert data.items[0].changed_by == .Some("Bob")
+        assert data.items[0].done.is_none() && data.items[1].done.is_some()
+        assert data.sprints[0].sprint.name == "Sprint 5"
+    }
+}
+
+test "a second look without news asks for no comments and no history" {
+    let mine = jira_array([jira_issue(12, jira_obj([("comment", home_talked([home_talk("712020:bob", jira_said("x"))].to_vec()))].to_vec()))].to_vec())
+    let before = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(home_routes(jira_issues(mine.clone()), jira_issues(jira_array(home_empty())))) } {
+        home(jira_found(), home_ask(0)).data
+    }
+    assert before.items[0].others.is_some()
+    let next = core.HomeAsk { deep: false, before: .Some(before.clone()), ..home_ask(1) }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(home_routes(jira_issues(mine), jira_issues(jira_array(home_empty())))) } {
+        let data = home(jira_found(), next).data
+        assert data.items == before.items
+        assert data.sprints == before.sprints
+        for r in JiraFakeWeb.asked() {
+            assert !r.url.contains("/changelog") && !r.url.contains("/board") && !r.url.contains("/comment?")
+        }
+    }
+}
+
+test "a mention query that jira refuses makes no noise" {
+    let routes = jira_site([
+        jira_on(core.Method.Post, "/search/jql", jira_issues(jira_array([jira_issue(12, jira_json("{}"))].to_vec()))),
+        jira_on(core.Method.Post, "/search/jql", jira_status(400)),
+    ].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let data = home(jira_found(), core.HomeAsk { deep: false, ..home_ask(0) }).data
+        assert data.problems.len() == 0
+        assert data.items.len() == 1
+        assert data.mentions.len() == 0
+    }
+}
+
+test "home names an account that cannot sign in" {
+    let routes = [jira_on(core.Method.Get, "/myself", jira_status(401))].to_vec()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let data = home(jira_found(), home_ask(0)).data
+        assert data.problems.len() == 1
+        let failed = data.sources[0].state is core.SourceState.Failed(_)
+        assert failed
+    }
+}
+
+priv fn home_pulse_ask() -> core.PulseAsk {
+    core.PulseAsk { since: "2026-01-05T00:00:00Z", items: home_pulse_items(), ..core.PulseAsk {} }
+}
+
+test "a pulse keeps what the app shows and does not ask too often" {
+    let bob = jira_obj([("assignee", jira_test_person("712020:bob", "Bob")), ("updated", jira_text_value("2026-01-05T09:30:00.000+0700"))].to_vec())
+    let all = jira_array([jira_issue(14, bob.clone()), jira_issue(13, bob), jira_issue(12, jira_json("{}"))].to_vec())
+    let routes = jira_site([jira_on(core.Method.Post, "/search/jql", jira_issues(all))].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let first = pulse(jira_found(), home_pulse_ask())
+        let ids: Vec<u32> = []
+        for w in first.items.clone() { ids.push(w.id) }
+        assert ids == [13, 12]
+        assert first.looked[0].0 == core.reader(JIRA_ORG, jira_connection().key)
+        assert first.looked[0].1 == .Some((JIRA_REV.to_i64() + 1069) * 1000)
+        assert first.prs.is_none() && !first.failed
+        let second = pulse(jira_found(), home_pulse_ask())
+        assert second.looked.is_empty() && second.trouble.is_empty() && !second.failed
+        assert home_queries() == 1
+    }
+}
+
+test "a pulse that fails tells its reader and then rests" {
+    let busy = core.FakeReply { status: 429, retry_after: .Some(90) }
+    let routes = jira_site([jira_on(core.Method.Post, "/search/jql", busy)].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let first = pulse(jira_found(), home_pulse_ask())
+        assert first.failed && first.looked.is_empty()
+        assert first.trouble[0].retry_after == .Some(90) && !first.trouble[0].refused
+        assert !pulse(jira_found(), home_pulse_ask()).failed
+        assert home_queries() == 1
+    }
+}
+
+test "a reader that the app holds is not asked" {
+    let skip = [core.reader(JIRA_ORG, jira_connection().key)].to_vec()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(jira_site(home_no_routes())) } {
+        let ask = core.PulseAsk { skip, ..home_pulse_ask() }
+        let p = pulse(jira_found(), ask)
+        assert p.looked.is_empty()
+        assert JiraFakeWeb.asked().is_empty()
+    }
+}

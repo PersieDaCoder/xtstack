@@ -1,0 +1,392 @@
+/// Tests of saved_drafts_state.blood. The Rust file has none of its own: these cover each kind of draft.
+/// The last one is `drafts_marks_and_lists_come_back_after_a_restart` of the Rust `home_screen_tests.rs`.
+namespace gui
+
+priv fn drafts_test_item(id: u32, rev: u32) -> core.WorkItem {
+    core.WorkItem {
+        org: "river-demo", project: "Lantern", account: "sam@example.com", id, rev, kind: "Task", title: "Old title",
+        state: "Active", assigned_to: "", iteration: "Lantern", area: "Lantern", tags: "", priority: .None, created: "", changed: "",
+        description_html: "<div>Old text</div>", acceptance_html: "", remaining_work: .None, original_estimate: .None,
+        start_date: .None, finish_date: .None,
+    }
+}
+
+priv fn drafts_test_app() -> App {
+    let today = core.Day.new(2026, 12, 25) ?? core.Day { days: 20812 }
+    let app = App.empty(.Live, today)
+    app.dash.keeper = true
+    app
+}
+
+/// One item, as the list of the app holds it.
+priv fn drafts_test_load(mut app: App, rev: u32) {
+    app.items = [drafts_test_item(7u32, rev)]
+    app.places.insert("river-demo/7", 0)
+}
+
+priv fn drafts_test_place() -> core.Project { core.Project { org: "river-demo", project: "Lantern", account: "sam@example.com" } }
+
+/// What the app asked the hub to keep, as the names of the changes.
+priv fn drafts_test_kept(tx: Tx) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in tx.effects {
+        if e is .Keep(what) {
+            match what {
+                .Draft(draft) => out.push("keep ${core.Draft.key(draft)}"),
+                .Drop(key) => out.push("drop $key"),
+                _ => out.push("other"),
+            }
+        }
+    }
+    out
+}
+
+test "saved drafts: each changed field goes into the draft of the item" {
+    let draft = Draft { description: kit.rich_new("<div>Old text</div>"), criteria: kit.rich_new("") }
+    let person = core.Person { id: "1", name: "Ada", unique: "ada@example.com" }
+    draft.apply(core.ItemPatch {
+        place: drafts_test_place(),
+        id: 7u32,
+        rev: 1u32,
+        edits: [
+            core.FieldEdit.text(core.FIELD_STATE, "Resolved"),
+            core.FieldEdit.text(core.FIELD_TITLE, "New title"),
+            core.FieldEdit.new(core.FIELD_REMAINING, .Some(core.FieldValue.Number(2.5))),
+            core.FieldEdit.new(core.FIELD_ESTIMATE, .Some(core.FieldValue.Number(5.0))),
+            core.FieldEdit.new(core.FIELD_START, .Some(core.FieldValue.Date("2026-12-28T00:00:00Z"))),
+            core.FieldEdit.new(core.FIELD_PRIORITY, .Some(core.FieldValue.Number(2.0))),
+            core.FieldEdit.html(core.FIELD_DESCRIPTION, "<div>Kept Old text</div>"),
+            core.FieldEdit.assignee(.Some(person.clone())),
+            core.FieldEdit.tags(["one", "two"]),
+            core.FieldEdit.text("Custom.Team", "Blue"),
+        ],
+        links: [core.LinkEdit.Parent(.Some(3u32)), core.LinkEdit.Web { url: "https://example.com", comment: "" }],
+    })
+    assert draft.state == "Resolved"
+    assert draft.title.value == "New title"
+    assert draft.remaining.value == "2.5"
+    assert draft.estimate.value == "5"
+    assert draft.start.value == "2026-12-28"
+    assert draft.priority == .Some(2u32)
+    assert draft.description.changed()
+    assert draft.description.text().trim() == "Kept Old text"
+    assert draft.assignee == .Some(.Some(person))
+    assert std.text.join(draft.tags, ",") == "one,two"
+    assert draft.picks.get_cloned("Custom.Team") == .Some(Pick { name: "Team", new: "Blue" })
+    assert draft.parent == .Some((.None, .Some(3u32)))
+    assert draft.links.len() == 1
+}
+
+test "saved drafts: an item draft waits for its item and says that the item changed" {
+    let app = drafts_test_app()
+    let tx = Tx {}
+    let patch = core.ItemPatch { place: drafts_test_place(), id: 7u32, rev: 1u32, edits: [core.FieldEdit.text(core.FIELD_STATE, "Resolved")], links: [] }
+    app.take_drafts([core.Draft.Item(patch)], mut tx)
+    assert app.shelved.waiting.len() == 1
+    drafts_test_load(mut app, 0u32)
+    app.place_kept(mut tx)
+    assert app.shelved.waiting.len() == 1
+    drafts_test_load(mut app, 2u32)
+    app.place_kept(mut tx)
+    assert app.shelved.waiting.len() == 0
+    assert app.parked.contains("river-demo/7")
+    assert (app.notice ?? "") == "river-demo 7 changed in Azure DevOps after you wrote your draft. Compare before you send it."
+}
+
+test "saved drafts: a comment is kept when it changes and dropped when it is gone" {
+    let app = drafts_test_app()
+    drafts_test_load(mut app, 1u32)
+    app.comments.insert("river-demo/7", Talk { text: field_of("Looks good") })
+    let tx = Tx {}
+    app.save_drafts(mut tx)
+    assert std.text.join(drafts_test_kept(tx), ",") == "keep comment/river-demo/7"
+
+    // The hub writes the drafts to drafts.json. The next start reads them from there.
+    let stored: Vec<core.Draft> = []
+    for e in tx.effects {
+        if e is .Keep(what) {
+            if what is .Draft(draft) { stored.push(draft.clone()) }
+        }
+    }
+    let read = std.json.decode<Vec<core.Draft>>(std.json.encode(stored)) catch { std.json.Bad { .. } => Vec.new<core.Draft>() }
+    let next = drafts_test_app()
+    drafts_test_load(mut next, 1u32)
+    let next_tx = Tx {}
+    next.take_drafts(move read, mut next_tx)
+    match next.comments.get_view("river-demo/7") {
+        .Some(talk) => assert talk.text.value == "Looks good",
+        .None => assert false,
+    }
+
+    next.save_drafts(mut next_tx)
+    assert next_tx.effects.len() == 0
+    next.comments.insert("river-demo/7", Talk {})
+    next.save_drafts(mut next_tx)
+    assert std.text.join(drafts_test_kept(next_tx), ",") == "drop comment/river-demo/7"
+}
+
+test "saved drafts: nothing is kept without a host for the files" {
+    let app = drafts_test_app()
+    app.dash.keeper = false
+    drafts_test_load(mut app, 1u32)
+    app.comments.insert("river-demo/7", Talk { text: field_of("Looks good") })
+    let tx = Tx {}
+    app.save_drafts(mut tx)
+    app.tick_drafts(100.0, mut tx)
+    assert tx.effects.len() == 0
+    assert tx.window.len() == 0
+}
+
+test "saved drafts: a pasted picture that was not sent is taken out and said" {
+    let app = drafts_test_app()
+    let tx = Tx {}
+    let html = "<div>See <img src=\"local:1\"> here</div>"
+    app.take_drafts([core.Draft.Comment { place: drafts_test_place(), id: 7u32, html }], mut tx)
+    assert (app.notice ?? "") == "A saved draft had a pasted picture that was not sent. The text is back; paste the picture again."
+    match app.comments.get_view("river-demo/7") {
+        .Some(talk) => assert talk.text.value.contains("here") && !talk.text.value.contains("local:"),
+        .None => assert false,
+    }
+}
+
+test "saved drafts: the comments of a review come back and a note on a file does not" {
+    let app = drafts_test_app()
+    let tx = Tx {}
+    let notes: Vec<core.Note> = [
+        core.Note { target: core.NoteTarget.Pr, text: "All of it" },
+        core.Note { target: core.NoteTarget.File("/a.rs"), text: "The file" },
+        core.Note { target: core.NoteTarget.Lines { path: "/a.rs", side: .Old, first: 2u32, last: 4u32, last_width: 3u32 }, text: "These lines" },
+        core.Note { target: core.NoteTarget.Reply(9u32), text: "Yes" },
+    ]
+    let pr = core.PrKey { place: drafts_test_place(), repo: "web", id: 5u32 }
+    app.take_drafts([core.Draft.Review { pr, seen: 1u32, compared_from: .None, notes, vote: .Some(core.Vote.Approved) }], mut tx)
+    assert app.next_draft == 5u32
+    match app.reviews.get_view("river-demo/web/5") {
+        .Some(parked) => {
+            assert parked.drafts.len() == 3
+            assert parked.vote == .Some(core.Vote.Approved)
+            assert parked.drafts[1].path == "/a.rs"
+            assert parked.drafts[1].line == .Some(4u32)
+            assert parked.drafts[1].target == Target.Lines(LineRange { path: "/a.rs", side: .Old, first: 2u32, last: 4u32 })
+            assert parked.drafts[2].target == Target.Reply(9u32)
+            assert parked.drafts[2].id == 5u32
+        },
+        .None => assert false,
+    }
+}
+
+test "saved drafts: new items wait for the projects and a split row goes under its parent" {
+    let app = drafts_test_app()
+    let tx = Tx {}
+    let row = core.NewItem {
+        kind: "Task", title: "Write tests", description: "split:All pass", parent: .Some(7u32), links: [],
+        edits: [core.FieldEdit.text(core.FIELD_ESTIMATE, "3")],
+    }
+    app.take_drafts([core.Draft.New { place: drafts_test_place(), items: [row] }], mut tx)
+    assert app.shelved.waiting.len() == 1
+    app.projects = [ProjectChoice { org: "river-demo", project: "Lantern" }]
+    app.place_kept(mut tx)
+    assert app.shelved.waiting.len() == 0
+    match app.splits.get_view("river-demo/7") {
+        .Some(split) => {
+            assert split.rows.len() == 1
+            assert split.rows[0].title.value == "Write tests"
+            assert split.rows[0].hours.value == "3"
+            assert split.rows[0].done.value == "All pass"
+        },
+        .None => assert false,
+    }
+}
+
+test "saved drafts: a new pull request comes back in its form" {
+    let app = drafts_test_app()
+    let tx = Tx {}
+    let new = core.NewPr {
+        place: drafts_test_place(), repo: "web", source: "feature", target: "main", title: "A change",
+        description: "Why", draft: true, reviewers: [], items: [12u32, 13u32],
+    }
+    app.take_drafts([core.Draft.NewPr(new)], mut tx)
+    match app.pulls.new {
+        .Some(form) => {
+            assert form.title.value == "A change"
+            assert form.description.value == "Why"
+            assert form.items.value == "12, 13"
+            assert form.draft
+        },
+        .None => assert false,
+    }
+}
+
+test "saved drafts: the drafts are saved each three seconds" {
+    let app = drafts_test_app()
+    drafts_test_load(mut app, 1u32)
+    let tx = Tx {}
+    app.tick_drafts(10.0, mut tx)
+    assert tx.window.len() == 0
+    app.comments.insert("river-demo/7", Talk { text: field_of("Looks good") })
+    app.tick_drafts(12.0, mut tx)
+    assert tx.effects.len() == 0
+    app.tick_drafts(13.0, mut tx)
+    assert std.text.join(drafts_test_kept(tx), ",") == "keep comment/river-demo/7"
+    assert tx.window.len() == 1
+    match tx.window[0] {
+        .After { ms, .. } => assert ms == 3000u64,
+        _ => assert false,
+    }
+}
+
+test "saved drafts: the open review is kept with its lines and its vote" {
+    let app = drafts_test_app()
+    let pr = core.PullRequest {
+        org: "river-demo", project: "Lantern", repo: "web", account: "sam@example.com", id: 5u32, title: "A change", author: "Ada",
+        source_branch: "feature", target_branch: "main", created: "", draft: false, my_vote: .None, required: true, conflicts: false,
+        open_threads: 0u32,
+    }
+    app.open_pr = .Some(pr)
+    app.vote = .Approved
+    app.drafts = [DraftComment {
+        id: 1u32, target: .Lines(LineRange { path: "/a.rs", side: .New, first: 4u32, last: 2u32 }), path: "/a.rs", line: .Some(4u32),
+        body: "These lines", quote: "ab",
+    }]
+    let tx = Tx {}
+    app.save_drafts(mut tx)
+    assert std.text.join(drafts_test_kept(tx), ",") == "keep review/river-demo/5"
+    let notes: Vec<core.Note> = [
+        core.Note { target: core.NoteTarget.Lines { path: "/a.rs", side: .New, first: 2u32, last: 4u32, last_width: 2u32 }, text: "These lines" },
+    ]
+    match app.shelved.kept.get_view("review/river-demo/5") {
+        .Some(kept) => match kept {
+            .Review { notes: saved, vote, compared_from, .. } => {
+                assert saved == notes
+                assert vote == .Some(core.Vote.Approved)
+                assert compared_from.is_none()
+            },
+            _ => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "saved drafts: a new item comes back as it was written" {
+    let app = drafts_test_app()
+    app.projects = [ProjectChoice { org: "river-demo", project: "Lantern" }]
+    let form = NewItem {
+        kind: "User Story", place: .Some(drafts_test_place()), title: field_of("A new title"),
+        description: field_of("As a tester"), criteria: field_of("Given a thing"), estimate: field_of("3"),
+        sprint: .Some("Lantern"), tags: ["one", "two"], priority: .Some(2u32),
+    }
+    app.create = .Some(move form)
+    let tx = Tx {}
+    app.save_drafts(mut tx)
+    assert std.text.join(drafts_test_kept(tx), ",") == "keep new/river-demo/lantern"
+    let stored: Vec<core.Draft> = []
+    for e in tx.effects {
+        if e is .Keep(what) {
+            if what is .Draft(draft) { stored.push(draft.clone()) }
+        }
+    }
+    let next = drafts_test_app()
+    next.projects = [ProjectChoice { org: "river-demo", project: "Lantern" }]
+    let next_tx = Tx {}
+    next.take_drafts(move stored, mut next_tx)
+    match next.creations.get_view("") {
+        .Some(back) => {
+            assert back.kind == "User Story"
+            assert back.title.value == "A new title"
+            assert back.description.value.trim() == "As a tester"
+            assert back.criteria.value.trim() == "Given a thing"
+            assert back.estimate.value == "3"
+            assert (back.sprint ?? "") == "Lantern"
+            assert std.text.join(back.tags, ",") == "one,two"
+            assert back.priority == .Some(2u32)
+        },
+        .None => assert false,
+    }
+    next.save_drafts(mut next_tx)
+    assert next_tx.effects.len() == 0
+}
+
+priv fn drafts_restart_live() -> App needs { std.sys.Clock } {
+    let app = App.empty(.Live, today())
+    app.dash.clock = .Some(1798189200000)
+    let tx = Tx {}
+    app.receive(snapshot(), mut tx)
+    app.keyring.book = book()
+    app.keyring.loaded = true
+    app.dash.loader = true
+    app.dash.keeper = true
+    app.dash.notifier = true
+    app
+}
+
+test "saved drafts: drafts marks and lists come back after a restart" {
+    let app = provide { std.sys.Host } { drafts_restart_live() }
+    let tx = Tx {}
+    app.receive(snapshot(), mut tx)
+    app.go(.Work, mut tx)
+    let at = app.items.find_index({ i => i.description_html.contains("scroll position") }) ?? app.items.len()
+    assert at < app.items.len()
+    app.select_item(at, mut tx)
+    let key: str = match app.selected {
+        .Some(k) => k.clone(),
+        .None => "",
+    }
+    let html = ""
+    match std.mem.take(mut app.draft) {
+        .Some(draft) => {
+            draft.state = "Resolved"
+            let first = kit.Rich.first_piece(draft.description)
+            let .Some(piece) = first else { assert false }
+            kit.Rich.apply(mut draft.description, piece, kit.RichOp.Type { text: "Kept " })
+            html = kit.Rich.html(draft.description)
+            app.draft = .Some(move draft)
+        },
+        .None => assert false,
+    }
+    assert html.contains("Kept ")
+    app.choose_project("river-demo/Lantern", mut tx)
+    app.open_new_item(mut tx)
+    match std.mem.take(mut app.create) {
+        .Some(form) => {
+            form.title = field_of("A new title")
+            app.create = .Some(move form)
+        },
+        .None => assert false,
+    }
+    app.save_drafts(mut tx)
+
+    // What the hub writes to the disk, and what the next start reads.
+    let drafts: Vec<core.Draft> = []
+    let cached: Option<core.SavedSnapshot> = .None
+    for e in tx.effects {
+        if e is .Keep(what) {
+            match what {
+                .Draft(draft) => drafts.push(draft.clone()),
+                .Snapshot(saved, when) => cached = .Some(core.SavedSnapshot { at: when.clone(), snapshot: saved.clone() }),
+                _ => {},
+            }
+        }
+    }
+    let text = std.json.encode(drafts)
+    let read = std.json.decode<Vec<core.Draft>>(text) catch { std.json.Bad { .. } => Vec.new<core.Draft>() }
+    assert cached.is_some()
+    assert read.any({ d => d is .Item(_) })
+    assert read.any({ d => d is .New { .. } })
+
+    let next = App.empty(.Live, today())
+    let next_tx = Tx {}
+    next.restore(Stored { drafts: read, snapshot: cached }, mut next_tx)
+    assert !next.items.is_empty() && next.stale_at.is_some()
+    match next.draft_of(key) {
+        .Some(draft) => {
+            assert draft.state == "Resolved"
+            assert kit.Rich.html(draft.description) == html
+        },
+        .None => assert false,
+    }
+    let titles: Vec<str> = []
+    for slot in next.creations.keys_view() {
+        if next.creations.get_view(slot) is .Some(form) { titles.push(form.title.value.clone()) }
+    }
+    assert std.text.join(titles, ",") == "A new title"
+}

@@ -10,29 +10,459 @@ pub enum Pad {
     OldComment,
 }
 
-/// What the user can do in this area. Each worker adds the variants of its screens.
+/// The key of a text field in the state: the body and its piece, or the form that holds it.
+pub fn Pad.tag(p: Pad) -> str {
+    match p {
+        .Body(body, piece) => "${Body.key(body)}-${piece}",
+        .NewDescription => "create-description",
+        .NewCriteria => "create-criteria",
+        .Comment => "comment-new",
+        .OldComment => "comment-edit",
+    }
+}
+
+/// The details of an item in the demo: the item with no children, links or comments.
+/// The demo screens replace this with the demo data of the Rust demo.
+pub fn demo_item_detail(items: Vec<core.WorkItem>, move item: core.WorkItem) -> core.ItemDetail {
+    core.ItemDetail { item, parent: .None, children: [], links: [], comments: [], history: [], errors: [] }
+}
+
+/// How many children a demo item has. The demo data replaces this.
+pub fn demo_child_count(item: core.WorkItem) -> u64 { 0 }
+
+/// The item of a reference, before the service has sent it: what the reference knows.
+pub fn stub_item(target: core.ItemRef) -> core.WorkItem {
+    core.WorkItem {
+        org: target.org.clone(),
+        project: target.project.clone(),
+        account: target.account.clone(),
+        id: target.id,
+        rev: 0,
+        kind: target.kind.clone(),
+        title: target.title.clone(),
+        state: target.state.clone(),
+        assigned_to: target.assigned_to.clone(),
+        iteration: "",
+        area: "",
+        tags: "",
+        priority: .None,
+        created: "",
+        changed: "",
+        description_html: "",
+        acceptance_html: "",
+        remaining_work: target.remaining,
+        original_estimate: .None,
+        start_date: .None,
+        finish_date: .None,
+    }
+}
+
+/// Keeps the draft of the open item, when the user changed it, so that it comes back with the item.
+pub fn App.park(mut s: App, mut tx: Tx) {
+    let today = s.today
+    if s.selected_index() is .Some(index) {
+        if s.draft.clone() is .Some(d) {
+            s.draft = .None
+            let settled = Draft.settle_dates(move d, today)
+            if !Draft.changes(settled.clone(), s.items[index].clone()).is_empty() {
+                let key = s.item_key(index)
+                s.parked.insert(key, move settled)
+            }
+        }
+    }
+}
+
+/// Opens an item in its own screen, and starts the load of its details.
+pub fn App.open_item(mut s: App, index: u64, mut tx: Tx) {
+    s.select_item(index, mut tx)
+    s.open_menu = .None
+    s.trail.clear()
+    let key = s.item_key(index)
+    let at = match s.listed_position(index) {
+        .Some(p) => p,
+        .None => 0,
+    }
+    s.origin = .Some((key, at))
+    s.screen = .Item
+    s.item_open = true
+    s.from_home = false
+    s.load_item(index, mut tx)
+    s.saw_item(index, mut tx)
+}
+
+pub fn App.open_item_key(mut s: App, key: str, mut tx: Tx) {
+    if s.index_of(key) is .Some(index) {
+        s.open_item(index, mut tx)
+    }
+}
+
+/// The position of the open item in the list that opened it.
+pub fn App.item_position(s: App) -> Option<u64> {
+    let (key, at) = match s.origin.clone() {
+        .Some(pair) => pair,
+        .None => return .None,
+    }
+    let index = match s.index_of(key) {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    if s.listed_at(at) is .Some(v) {
+        if v == index { return .Some(at) }
+    }
+    s.listed_position(index)
+}
+
+/// The item before or after the one that is open, in the list that opened it.
+fn item_neighbour(s: App, forward: bool) -> Option<u64> {
+    let last = match s.origin.clone() {
+        .Some((_, at)) => at,
+        .None => return .None,
+    }
+    let at: u64 = match s.item_position() {
+        .Some(p) => {
+            if forward { p + 1 } else if p > 0 { p - 1 } else { return .None }
+        },
+        .None => {
+            if forward { last } else if last > 0 { last - 1 } else { return .None }
+        },
+    }
+    s.listed_at(at)
+}
+
+/// Moves to the next or the previous item of the list that opened the item.
+pub fn App.step_item(mut s: App, forward: bool, mut tx: Tx) {
+    if item_neighbour(s.clone(), forward) is .Some(index) {
+        s.open_item(index, mut tx)
+    }
+}
+
+/// Opens an item that another item links to, and keeps the way back.
+pub fn App.follow(mut s: App, target: core.ItemRef, mut tx: Tx) {
+    let key = key_of(target.org.clone(), target.id)
+    if s.deleted.contains(key.clone()) { return }
+    if s.selected is .Some(k) {
+        if k == key { return }
+    }
+    if s.index_of(key.clone()).is_none() {
+        let _ = s.adopt(stub_item(target.clone()), mut tx)
+    }
+    let index = match s.index_of(key.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if s.selected is .Some(k) { s.trail.push(k.clone()) }
+    s.select_item(index, mut tx)
+    s.load_item(index, mut tx)
+}
+
+/// Goes back to the item that the followed link came from.
+pub fn App.follow_back(mut s: App, mut tx: Tx) {
+    let n = s.trail.len()
+    if n == 0 { return }
+    let key = s.trail[n - 1].clone()
+    s.trail.truncate(n - 1)
+    if s.index_of(key) is .Some(index) {
+        s.select_item(index, mut tx)
+        s.load_item(index, mut tx)
+    }
+}
+
+/// Asks for the details of an item. A demo has them already.
+pub fn App.load_item(mut s: App, index: u64, mut tx: Tx) {
+    let key = s.item_key(index)
+    s.item_errors.remove(key.clone())
+    if s.item_loader {
+        if s.item_loading.insert(key.clone()) {
+            tx.run(.Item(s.items[index].clone().reference()))
+        }
+        s.need_form(index, mut tx)
+        s.need_item_choices(index, mut tx)
+    } else if s.mode == .Demo {
+        let detail = demo_item_detail(s.items[0..s.listed].to_vec(), s.items[index].clone())
+        s.details.insert(key, move detail)
+        s.need_form(index, mut tx)
+        s.need_item_choices(index, mut tx)
+    } else {
+        s.item_errors.insert(key, "No loader for work items.")
+    }
+}
+
+/// The answer of the service for an item: its details, or the error that the screen shows.
+pub fn App.receive_item(mut s: App, org: str, id: u32, move result: Result<core.ItemDetail, str>, mut tx: Tx) {
+    let key = key_of(org.clone(), id)
+    s.item_loading.remove(key.clone())
+    let at = match s.index_of(key.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    match result {
+        .Ok(detail) => {
+            // Read before a change that already shows: read it once more.
+            let old = detail.item.rev < s.items[at].rev
+            if old && s.live.again.insert(key.clone()) {
+                return s.reload_open_item(key, mut tx)
+            }
+            s.live.again.remove(key.clone())
+            let _ = s.adopt(detail.item.clone(), mut tx)
+            s.details.insert(key.clone(), move detail)
+            s.need_detail_pictures(key, mut tx)
+            s.need_avatars(mut tx)
+        },
+        .Err(error) => {
+            s.item_errors.insert(key, move error)
+        },
+    }
+}
+
+/// How many children an item has, when its details are known or a demo shows them.
+pub fn App.child_count(s: App, index: u64) -> Option<u64> {
+    let key = s.item_key(index)
+    if s.details.contains(key.clone()) {
+        return match s.details.lookup(key) {
+            .Some(d) => .Some(d.children.len()),
+            .None => .None,
+        }
+    }
+    if s.mode == .Demo { return .Some(demo_child_count(s.items[index].clone())) }
+    .None
+}
+
+pub fn App.select_key(mut s: App, key: str, mut tx: Tx) {
+    if s.index_of(key) is .Some(index) {
+        s.select_item(index, mut tx)
+    }
+}
+
+/// Copies the link of the screen that is open.
+pub fn App.copy_link(mut s: App, mut tx: Tx) {
+    let link: Option<str> = match s.screen {
+        .Home => match s.chosen_row() {
+            .Some(r) => .Some(r.url.clone()),
+            .None => .None,
+        },
+        .PrReview => match s.open_pr.clone() {
+            .Some(pr) => .Some(core.pull_page(pr.org.clone(), pr.project.clone(), pr.repo.clone(), pr.id)),
+            .None => .None,
+        },
+        .PrList => match s.pr_table.cursor {
+            .Some(at) => .Some(core.pull_page(s.prs[s.pr_visible[at]].org.clone(), s.prs[s.pr_visible[at]].project.clone(), s.prs[s.pr_visible[at]].repo.clone(), s.prs[s.pr_visible[at]].id)),
+            .None => .None,
+        },
+        _ => match s.selected_index() {
+            .Some(i) => .Some(core.item_url(s.items[i].org.clone(), s.items[i].project.clone(), s.items[i].id)),
+            .None => .None,
+        },
+    }
+    if link is .Some(text) {
+        tx.put_clipboard(text.clone())
+        s.notice = .Some("Copied ${text}")
+    }
+}
+
+/// Copies the id of the open item, as the service names it.
+pub fn App.copy_id(mut s: App, mut tx: Tx) {
+    if s.selected_index() is .Some(index) {
+        let id = core.item_name_of(s.items[index].org.clone(), s.items[index].id)
+        tx.put_clipboard(id.clone())
+        s.notice = .Some("Copied ${id}")
+    }
+}
+
+/// The hours that the estimate suggests for the remaining work, when the remaining work is empty.
+pub fn App.suggested_remaining(s: App) -> Option<str> {
+    let d = match s.draft.clone() {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    if !d.remaining.value.trim().is_empty() { return .None }
+    match core.Hours.parse(d.estimate.value.clone()) {
+        .Some(h) => .Some(core.Hours.show(h)),
+        .None => .None,
+    }
+}
+
+/// Takes the suggested hours into the remaining work.
+pub fn App.take_estimate(mut s: App, mut tx: Tx) {
+    if s.suggested_remaining() is .Some(hours) {
+        let taken = std.mem.take(mut s.draft)
+        match taken {
+            .Some(d) => {
+                Draft.set_field(mut d, .Remaining, hours)
+                s.draft = .Some(d)
+            },
+            .None => {},
+        }
+    }
+}
+
+/// When a date or hours field loses the focus: the text is put in its usual form.
+pub fn App.settle_field(mut s: App, move field: Field, mut tx: Tx) {
+    let today = s.today
+    let d = match s.draft.clone() {
+        .Some(d) => d,
+        .None => return,
+    }
+    let d2 = d.clone()
+    match field {
+        .Remaining | .Estimate => {
+            let text = Draft.field_text(d.clone(), field)
+            let plain = plain_hours(text.clone())
+            if plain != text { Draft.set_field(mut d2, field, plain) }
+            s.draft = .Some(d2)
+        },
+        _ => {
+            let settled = Draft.settle_dates(move d, today)
+            s.draft = .Some(settled)
+        },
+    }
+}
+
+/// A copy of the text field of a pad, for a change or for a view; `None` when the pad is gone.
+pub fn App.pad_mut(mut s: App, pad: Pad, mut tx: Tx) -> Option<ui.TextField> {
+    s.pad_field(pad)
+}
+
+/// The text field of a pad: a stored one, or one made from the text it holds.
+pub fn App.pad_field(s: App, pad: Pad) -> Option<ui.TextField> {
+    match pad {
+        .Body(body, piece) => {
+            let d = s.draft.clone()?
+            let rich = d.body(body)?
+            if piece >= rich.pieces.len() { return .None }
+            let key = Pad.tag(pad)
+            if d.pads.get_cloned(key.clone()) is .Some(f) { return .Some(f) }
+            .Some(field_of(kit.Rich.text(rich.clone())))
+        },
+        .NewDescription => match s.create.clone() {
+            .Some(c) => .Some(c.description.clone()),
+            .None => .None,
+        },
+        .NewCriteria => match s.create.clone() {
+            .Some(c) => .Some(c.criteria.clone()),
+            .None => .None,
+        },
+        .Comment => match s.talk() {
+            .Some(t) => .Some(t.text.clone()),
+            .None => .None,
+        },
+        .OldComment => match s.talk() {
+            .Some(t) => match t.edit.clone() {
+                .Some(e) => .Some(e.2.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+}
+
+/// Stores a changed text field of a pad, and puts its text in the body that it belongs to.
+pub fn App.pad_store(mut s: App, pad: Pad, move f: ui.TextField) {
+    match pad {
+        .Body(body, piece) => {
+            let d = match std.mem.take(mut s.draft) {
+                .Some(d) => d,
+                .None => return,
+            }
+            let key = Pad.tag(pad)
+            d.pads.insert(key, f.clone())
+            let rich = match d.body(body) {
+                .Some(r) => r,
+                .None => return,
+            }
+            kit.Rich.set(mut rich, kit.html_from_plain(f.value.clone()))
+            Draft.set_body(mut d, body, rich)
+            s.draft = .Some(d)
+        },
+        .NewDescription => {
+            let taken = std.mem.take(mut s.create)
+            match taken {
+                .Some(c) => {
+                    c.description = f.clone()
+                    s.create = .Some(c)
+                },
+                .None => {},
+            }
+        },
+        .NewCriteria => {
+            let taken = std.mem.take(mut s.create)
+            match taken {
+                .Some(c) => {
+                    c.criteria = f.clone()
+                    s.create = .Some(c)
+                },
+                .None => {},
+            }
+        },
+        .Comment => s.talk_put_text(f.clone()),
+        .OldComment => s.talk_put_edit(f.clone()),
+    }
+}
+
+/// The key of the focus of a pad, as the screen names it.
+pub fn App.pad_key(s: App, pad: Pad) -> str {
+    match pad {
+        .Body(body, piece) => {
+            let first: Option<u64> = match s.draft.clone() {
+                .Some(d) => match d.body(body) {
+                    .Some(r) => first_editable(r),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            if first is .Some(p) {
+                if p == piece { return "${Body.key(body)}-edit" }
+            }
+            "${Body.key(body)}-edit-${piece}"
+        },
+        _ => Pad.tag(pad),
+    }
+}
+
+/// The index of the first piece that can be edited.
+fn first_editable(r: kit.Rich) -> Option<u64> {
+    for i in 0..r.pieces.len() {
+        if r.pieces[i].editable { return .Some(i) }
+    }
+    .None
+}
+
+/// Sets the link of the text that is being edited. Links are not kept by the text of the app yet.
+pub fn App.set_link(mut s: App, focus: str, mut tx: Tx) {
+    if s.linking.is_none() { return }
+    s.linking = .None
+    tx.focus(focus.clone())
+}
+
+/// A key of an open item: the keys that move between items and return to the list.
+pub fn App.on_item_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    if key_char(ev.clone()) == '[' && ev.mods.cmd {
+        s.follow_back(mut tx)
+        return true
+    }
+    if ev.mods.cmd || ev.mods.opt || ev.mods.ctrl { return false }
+    match ev.key {
+        .Escape if !s.trail.is_empty() => s.follow_back(mut tx),
+        .Escape => s.go_back(mut tx),
+        .Char { ch } if ch == 'j' => s.step_item(true, mut tx),
+        .Char { ch } if ch == 'k' => s.step_item(false, mut tx),
+        _ => return false,
+    }
+    true
+}
+
+/// The character of a key press, or a zero character when the key is not a character.
+fn key_char(ev: KeyPress) -> u32 {
+    match ev.key {
+        .Char { ch } => ch,
+        _ => 0,
+    }
+}
+
+/// What the user can do in an open item. Each variant is one action of the item screens.
 pub enum ItemsMsg { Later }
 
-pub fn on_items(mut _s: App, move _msg: ItemsMsg, mut _tx: Tx) {}
-
-// Stubs of the functions that other files call. Replace each one with its port; remove this line with the last one.
-pub fn App.park(mut _s: App, mut _tx: Tx) {}
-pub fn App.open_item(mut _s: App, _index: u64, mut _tx: Tx) {}
-pub fn App.open_item_key(mut _s: App, _key: str, mut _tx: Tx) {}
-pub fn App.item_position(_s: App) -> Option<u64> { .None }
-pub fn App.step_item(mut _s: App, _forward: bool, mut _tx: Tx) {}
-pub fn App.follow(mut _s: App, _target: core.ItemRef, mut _tx: Tx) {}
-pub fn App.follow_back(mut _s: App, mut _tx: Tx) {}
-pub fn App.load_item(mut _s: App, _index: u64, mut _tx: Tx) {}
-pub fn App.receive_item(mut _s: App, _org: str, _id: u32, move _result: Result<core.ItemDetail, str>, mut _tx: Tx) {}
-pub fn App.child_count(_s: App, _index: u64) -> Option<u64> { .None }
-pub fn App.select_key(mut _s: App, _key: str, mut _tx: Tx) {}
-pub fn App.copy_link(mut _s: App, mut _tx: Tx) {}
-pub fn App.copy_id(mut _s: App, mut _tx: Tx) {}
-pub fn App.suggested_remaining(_s: App) -> Option<str> { .None }
-pub fn App.take_estimate(mut _s: App, mut _tx: Tx) {}
-pub fn App.settle_field(mut _s: App, move _field: Field, mut _tx: Tx) {}
-pub fn App.pad_mut(mut _s: App, _pad: Pad, mut _tx: Tx) -> Option<ui.TextField> { .None }
-pub fn App.pad_key(_s: App, _pad: Pad) -> str { "" }
-pub fn App.set_link(mut _s: App, _focus: str, mut _tx: Tx) {}
-pub fn App.on_item_key(mut _s: App, _ev: KeyPress, mut _tx: Tx) -> bool { false }
+pub fn on_items(mut s: App, move msg: ItemsMsg, mut tx: Tx) {
+    match msg {
+        .Later => {},
+    }
+}

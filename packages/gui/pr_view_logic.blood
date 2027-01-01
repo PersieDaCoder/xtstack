@@ -1,0 +1,245 @@
+/// The text, the choices and the messages of the pull request views, without any drawing.
+/// Port of the logic in `pull_requests/pr_list_view.rs`, `pr_status_view.rs`, `pr_activity_view.rs` and `pr_files_view.rs`.
+namespace gui
+
+/// How many conflicting files the panel lists before it asks to show all.
+pub const CONFLICT_FILES_SHOWN: u64 = 5
+
+/// The name of a page tab of the list.
+pub fn pr_list_tab_name(tab: Tab) -> str {
+    match tab {
+        .Mine => "Mine",
+        .Active => "Active",
+        .Completed => "Completed",
+    }
+}
+
+/// The key of a page tab of the list.
+pub fn pr_list_tab_key(tab: Tab) -> str {
+    match tab {
+        .Mine => "tab-mine",
+        .Active => "tab-active",
+        .Completed => "tab-completed",
+    }
+}
+
+/// The tab at this place in the order of the tabs.
+pub fn pr_list_tab_at(k: u64) -> Tab {
+    if k == 0 { .Mine } else if k == 1 { .Active } else { .Completed }
+}
+
+/// The hint under the tab, as the tab says what it shows.
+pub fn pr_list_hint(s: App) -> str {
+    let hint: str = if s.tab == .Mine {
+        "Pull requests one of your accounts opened."
+    } else if s.tab == .Active {
+        "All active pull requests in this scope."
+    } else {
+        "Completed pull requests from your accounts."
+    }
+    if !s.pr_search.value.trim().is_empty() { "Searching all loaded pull requests, in every tab." } else { hint }
+}
+
+/// The text of a field in the bar, as the list shows it: the caption with the count of the choices.
+pub fn pr_list_multi_caption(selected: std.BTreeSet<str>, compact: bool, empty_compact: str, empty_wide: str, noun: str) -> str {
+    let n = selected.len()
+    if n == 0 {
+        return if compact { empty_compact.clone() } else { empty_wide.clone() }
+    }
+    if n == 1 {
+        let one = selected.to_vec_cloned()
+        return one[0].clone()
+    }
+    if compact { "${empty_compact.clone()}: $n" } else { "$n $noun" }
+}
+
+/// Where a status is in the list of the statuses of the tab.
+pub fn pr_list_status_index(statuses: [str], want: str) -> u64 {
+    for k in 0..statuses.len() {
+        if statuses[k] == want {
+            return k
+        }
+    }
+    0
+}
+
+/// The date of the last update as the list shows it: the time of today, Yesterday, the weekday within a week,
+/// then the day and the month, with the year when it is not this year.
+pub fn updated_label(s: App, pr: core.PullRequest) -> str {
+    let when = pr.last_updated()
+    let days_of_week: [str] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    let months: [str] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let .Some(at) = core.millis(when.clone()) else { return short_time(s.zone.clone(), when) }
+    let local = at + s.zone.offset_at(at) * 1000
+    let day = core.Day { days: local / 86400000 }
+    let ago = s.today.since(day)
+    if ago <= 0 {
+        return "Today"
+    }
+    if ago == 1 {
+        return "Yesterday"
+    }
+    if ago < 7 {
+        return days_of_week[day.weekday().to_u64()].clone()
+    }
+    let civil = day.civil()
+    let month: str = if civil.month >= 1 && civil.month <= 12 { months[(civil.month - 1).to_u64()].clone() } else { "" }
+    if civil.year == s.today.civil().year {
+        "${core.pad2(civil.day)} $month"
+    } else {
+        "${core.pad2(civil.day)} $month ${civil.year}"
+    }
+}
+
+/// Whether the contributor of a pull request is known, and the name.
+pub fn pr_list_contributor(pr: core.PullRequest) -> str {
+    if pr.contributors_loaded { pr.main_contributor.trim().clone() } else { "" }
+}
+
+/// The text of one cell of the list. The status cell gives the lifecycle and the conflicts; the vote cell shows your vote.
+pub fn pr_list_cell(s: App, theme: kit.Theme, i: u64, column: str) -> str {
+    let pr = s.prs[s.pr_visible[i]].clone()
+    let active = pr.status == .Active
+    if column == "org" {
+        return core.org_name(pr.org.clone())
+    }
+    if column == "id" {
+        return "${pr.id}"
+    }
+    if column == "title" {
+        return pr.title.clone()
+    }
+    if column == "repo" {
+        return pr.repo.clone()
+    }
+    if column == "author" {
+        return pr.author.clone()
+    }
+    if column == "contributor" {
+        return pr_list_contributor(pr.clone())
+    }
+    if column == "target" {
+        return pr.target_branch.clone()
+    }
+    if column == "status" {
+        let phase = kit.PrPhase.of(pr_status_text(pr.status), pr.draft, pr.auto_complete)
+        let label = kit.PrPhase.label(phase)
+        return if active && pr.conflicts { "$label, Merge conflicts" } else { label }
+    }
+    if column == "vote" {
+        if active && !s.holds_mine(pr.clone()) && pr.my_vote is .Some(mv) && mv != core.Vote.NoVote {
+            return vote_label(mv)
+        }
+        return ""
+    }
+    if column == "threads" {
+        if !pr.threads_loaded {
+            return ""
+        }
+        return if pr.open_threads > 0 { "${pr.open_threads} unresolved" } else { "Resolved" }
+    }
+    updated_label(s, pr)
+}
+
+/// What a table action of the list does. A press opens the pull request; sorting sorts by the column.
+/// The actions that need a message of their own (resize, reset, reorder, checks, keys) send nothing yet.
+pub fn pr_list_table_msg(s: App, move a: TableAct) -> Msg {
+    match a {
+        .Sort { column } => {
+            let down = match s.pr_table.sort.clone() {
+                .Some((c, d)) => if c == column { !d } else { false },
+                .None => false,
+            }
+            Msg.Pulls(.SortPrs(column, down))
+        }
+        .Reset { column } => Msg.Nothing,
+        .Reorder { from, to } => Msg.Nothing,
+        .Cursor { row, extend } => Msg.Pulls(.OpenPr(s.pr_key(s.pr_visible[row]))),
+        .Step { delta, extend } => Msg.Nothing,
+        .OpenCursor => if s.pr_table.cursor is .Some(at) { Msg.Pulls(.OpenPr(s.pr_key(s.pr_visible[at]))) } else { Msg.Nothing },
+        .Open { row } => Msg.Pulls(.OpenPr(s.pr_key(s.pr_visible[row]))),
+        .Check { row, extend } => Msg.Nothing,
+        .Resize { column, width } => Msg.Nothing,
+        .Scroll { top } => Msg.Nothing,
+    }
+}
+
+/// The name of a merge conflict, by the kind that the service gives.
+pub fn conflict_label(kind: str) -> str {
+    match kind {
+        "editEdit" => "Edited in both branches",
+        "addAdd" => "Added in both branches",
+        "renameRename" => "Renamed in both branches",
+        "editDelete" | "deleteEdit" => "Edited on one branch, deleted on the other",
+        "renameDelete" | "deleteRename" => "Renamed on one branch, deleted on the other",
+        "fileDirectory" | "directoryFile" | "folderFile" | "fileFolder" => "File and folder clash",
+        _ => "Conflicting change",
+    }
+}
+
+/// Whether the pull request has merge conflicts: the merge status says so, else the flag of the pull request.
+pub fn has_conflicts(o: core.PrOverview) -> bool {
+    if o.merge.is_empty() { o.pr.conflicts } else { o.merge == "conflicts" }
+}
+
+/// The words that say why auto-complete is on, off or not available.
+pub fn status_auto_help(s: App, o: core.PrOverview, blockers: u64, falling: bool) -> str {
+    let service = core.Provider.of(o.pr.org.clone()).name()
+    let active = o.status == .Active
+    let on = active && !o.pr.draft && o.auto_complete.is_some()
+    let by: str = if o.auto_complete is .Some(p) { p.name.clone() } else { "someone" }
+    let help: str = if o.status == .Completed {
+        "Completed pull requests cannot be auto-completed or abandoned."
+    } else if o.status == .Abandoned {
+        "This pull request is abandoned. Reactivate it to change auto-complete or abandon it."
+    } else if on {
+        if falling {
+            "Set by $by. Blocked by merge conflicts."
+        } else if blockers > 0 {
+            let what: str = if blockers == 1 { "check is" } else { "checks are" }
+            "Set by $by. $blockers required $what still pending."
+        } else {
+            "Set by $by. $service completes it when its policies pass."
+        }
+    } else if o.pr.draft {
+        "Publish this draft before setting auto-complete."
+    } else {
+        "Off. Turn it on to let $service complete this pull request when its policies pass."
+    }
+    if active && !s.can_write() { "$help This window cannot write." } else { help }
+}
+
+/// The order of a check in the list: failed first, then the passing ones last, then the blocking ones first.
+pub fn activity_check_rank(c: core.Check) -> u64 {
+    let failed: u64 = if c.failed() { 0 } else { 1 }
+    let passes: u64 = if c.passes() { 1 } else { 0 }
+    let blocking: u64 = if c.blocking { 0 } else { 1 }
+    failed * 4 + passes * 2 + blocking
+}
+
+/// The build that a check runs, as the link of the build, or none.
+pub fn activity_build_url(s: App, id: u32) -> str {
+    for b in s.pulls.builds.clone() {
+        if b.id == id {
+            return b.url.clone()
+        }
+    }
+    ""
+}
+
+/// The name of a file: the last part of its path.
+pub fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The name of a push in the compare choices: its number and its time.
+pub fn files_push_name(s: App, id: u32) -> str {
+    for i in s.iterations() {
+        if i.id == id {
+            return "Push $id \u{00B7} ${short_time(s.zone.clone(), i.when.clone())}"
+        }
+    }
+    "Push $id"
+}
+

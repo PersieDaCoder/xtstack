@@ -1,5 +1,14 @@
 /// Ported from `data/saved_drafts_state.rs`.
+///
+/// What the user wrote and did not send. It goes to `drafts.json` through `Effect.Keep`, and it comes
+/// back to the screens after a restart. A draft whose subject is not read yet waits.
 namespace gui
+
+/// Seconds between two saves of the drafts.
+pub const DRAFTS_EVERY: f64 = 3.0
+
+/// A new item with this start in its description is a row of a split into tasks.
+priv const DRAFTS_SPLIT: str = "split:"
 
 pub struct Shelved {
     pub waiting: Vec<core.Draft> = []
@@ -7,7 +16,518 @@ pub struct Shelved {
     pub last: f64 = 0.0
 }
 
-// Stubs of the functions that other files call. Replace each one with its port; remove this line with the last one.
-pub fn App.place_kept(mut _s: App, mut _tx: Tx) {}
-pub fn App.save_drafts(mut _s: App, mut _tx: Tx) {}
-pub fn App.tick_drafts(mut _s: App, _now: f64, mut _tx: Tx) {}
+/// The draft comment of a saved note. A note on a whole file has none.
+priv fn drafts_comment(id: u32, note: core.Note) -> Option<DraftComment> {
+    let (target, path, line): (Target, str, Option<u32>) = match note.target {
+        .Pr => (Target.Pr, "", .None),
+        .File(_) => return .None,
+        .Reply(thread) => (Target.Reply(thread), "", .None),
+        .Lines { path, side, first, last, .. } => (Target.Lines(LineRange { path: path.clone(), side, first, last }), path.clone(), .Some(last)),
+    }
+    .Some(DraftComment { id, target, path, line, body: note.text.clone() })
+}
+
+/// The text without the pictures that only this session had. Adds their number to `lost`.
+priv fn drafts_clean(text: str, mut lost: u64) -> str {
+    let (html, gone) = drop_local(text)
+    let (html, marks) = drop_local_marks(html)
+    if gone + marks > 0 {
+        lost += gone + marks
+        html
+    } else {
+        text.clone()
+    }
+}
+
+priv fn drafts_clean_edits(edits: [core.FieldEdit], mut lost: u64) -> Vec<core.FieldEdit> {
+    let out: Vec<core.FieldEdit> = []
+    for e in edits {
+        match e.value {
+            .Some(.Html(html)) => {
+                let text = drafts_clean(html, mut lost)
+                out.push(core.FieldEdit { field: e.field.clone(), value: .Some(core.FieldValue.Html(text)) })
+            },
+            _ => out.push(e.clone()),
+        }
+    }
+    out
+}
+
+/// The draft without its pasted pictures that were not sent, and how many they were.
+priv fn drafts_without_shots(draft: core.Draft) -> (core.Draft, u64) {
+    let lost: u64 = 0
+    let next = draft.clone()
+    match draft {
+        .Item(patch) => {
+            let clean = patch.clone()
+            clean.edits = drafts_clean_edits(patch.edits, mut lost)
+            next = core.Draft.Item(clean)
+        },
+        .Comment { place, id, html } => {
+            let text = drafts_clean(html, mut lost)
+            next = core.Draft.Comment { place: place.clone(), id, html: text }
+        },
+        .Review { pr, seen, compared_from, notes, vote } => {
+            let clean: Vec<core.Note> = []
+            for n in notes {
+                let text = drafts_clean(n.text, mut lost)
+                clean.push(core.Note { target: n.target.clone(), text })
+            }
+            next = core.Draft.Review { pr: pr.clone(), seen, compared_from, notes: clean, vote }
+        },
+        .NewPr(new) => {
+            let clean = new.clone()
+            clean.description = drafts_clean(new.description, mut lost)
+            next = core.Draft.NewPr(clean)
+        },
+        .New { place, items } => {
+            let clean: Vec<core.NewItem> = []
+            for item in items {
+                let one = item.clone()
+                one.edits = drafts_clean_edits(item.edits, mut lost)
+                one.description = drafts_clean(item.description, mut lost)
+                clean.push(one)
+            }
+            next = core.Draft.New { place: place.clone(), items: clean }
+        },
+    }
+    (next, lost)
+}
+
+/// A date field holds the day only.
+priv fn drafts_day_part(text: str) -> str {
+    if text.len() >= 10 && text.is_char_boundary(10) { text[0..10].clone() } else { text.clone() }
+}
+
+priv fn drafts_number(text: str) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    match parsed {
+        .Some(n) => if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// Puts the saved changes of an item into a fresh draft of it.
+pub fn Draft.apply(mut d: Draft, patch: core.ItemPatch) {
+    for edit in patch.edits {
+        let text: str = match edit.value {
+            .Some(value) => match value {
+                .Text(t) => t.clone(),
+                .Date(t) => t.clone(),
+                .Html(t) => t.clone(),
+                .Number(_) => core.FieldEdit.shown(edit),
+                _ => "",
+            },
+            .None => "",
+        }
+        let field = edit.field.clone()
+        if field == core.FIELD_STATE {
+            d.state = text
+        } else if field == core.FIELD_TITLE {
+            d.title = field_of(text)
+        } else if field == core.FIELD_ITERATION {
+            d.sprint = text
+        } else if field == core.FIELD_AREA {
+            d.area = text
+        } else if field == core.FIELD_REMAINING {
+            d.remaining = field_of(text)
+        } else if field == core.FIELD_ESTIMATE {
+            d.estimate = field_of(text)
+        } else if field == core.FIELD_START {
+            d.start = field_of(drafts_day_part(text))
+        } else if field == core.FIELD_FINISH {
+            d.finish = field_of(drafts_day_part(text))
+        } else if field == core.FIELD_PRIORITY {
+            d.priority = drafts_number(text)
+        } else if field == core.FIELD_DESCRIPTION {
+            d.description.set_whole(text)
+        } else if field == core.FIELD_CRITERIA {
+            d.criteria.set_whole(text)
+        } else if field == core.FIELD_REPRO {
+            if d.repro is .Some(repro) {
+                let next = repro.clone()
+                next.set_whole(text)
+                d.repro = .Some(next)
+            }
+        } else if field == core.FIELD_ASSIGNEE {
+            d.assignee = match edit.value {
+                .Some(.Person(person)) => .Some(.Some(person.clone())),
+                _ => .Some(.None),
+            }
+        } else if field == core.FIELD_TAGS {
+            d.tags = match edit.value {
+                .Some(.Tags(tags)) => tags.clone(),
+                _ => [],
+            }
+        } else {
+            let number = match edit.value {
+                .Some(.Number(_)) => true,
+                _ => false,
+            }
+            let parts = field.split(".")
+            let name = parts[parts.len() - 1].clone()
+            d.picks.insert(field, Pick { name, new: text, number })
+        }
+    }
+    for link in patch.links {
+        match link {
+            .Parent(new) => d.parent = .Some((.None, new)),
+            _ => d.links.push(link.clone()),
+        }
+    }
+}
+
+/// The HTML of a long text of a form, or nothing when it is blank.
+priv fn drafts_export(text: str) -> str {
+    if text.trim().is_empty() { "" } else { kit.html_from_plain(text) }
+}
+
+/// What the form of a new item holds, as the draft keeps it.
+priv fn drafts_kept_new(form: NewItem) -> core.NewItem {
+    let edits: Vec<core.FieldEdit> = []
+    if form.sprint is .Some(sprint) { edits.push(core.FieldEdit.text(core.FIELD_ITERATION, sprint)) }
+    if form.area is .Some(area) { edits.push(core.FieldEdit.text(core.FIELD_AREA, area)) }
+    if form.assignee is .Some(name) { edits.push(core.FieldEdit.text(core.FIELD_ASSIGNEE, name)) }
+    if !form.estimate.value.trim().is_empty() {
+        edits.push(core.FieldEdit.text(core.FIELD_ESTIMATE, form.estimate.value.trim()))
+    }
+    if create_has_criteria(form) {
+        edits.push(core.FieldEdit.html(core.FIELD_CRITERIA, drafts_export(form.criteria.value)))
+    }
+    if form.priority is .Some(p) {
+        edits.push(core.FieldEdit.new(core.FIELD_PRIORITY, .Some(core.FieldValue.Number(p.to_f64()))))
+    }
+    if !form.tags.is_empty() { edits.push(core.FieldEdit.tags(form.tags)) }
+    for (name, field) in form.more.entries_cloned() {
+        if !field.value.trim().is_empty() { edits.push(core.FieldEdit.text(name, field.value.trim())) }
+    }
+    let parent: Option<u32> = .None
+    if form.parent is .Some(key) {
+        let parts = key.split("/")
+        parent = drafts_number(parts[parts.len() - 1])
+    }
+    core.NewItem {
+        kind: form.kind.clone(), title: form.title.value.clone(), description: drafts_export(form.description.value),
+        edits, parent, links: [],
+    }
+}
+
+/// Puts a saved new item back in its form.
+priv fn App.drafts_restore_new(mut s: App, place: core.Project, kept: core.NewItem, mut _tx: Tx) {
+    if !create_kinds().contains(kept.kind) { return }
+    let template = create_template(kept.kind)
+    let parent: Option<str> = .None
+    if kept.parent is .Some(id) { parent = .Some(key_of(place.org, id)) }
+    let form = NewItem {
+        kind: kept.kind.clone(), place: .Some(place.clone()), parent: parent.clone(), title: field_of(kept.title),
+        description: field_of(kit.html_to_plain(kept.description)), criteria: field_of(template.1),
+    }
+    for edit in kept.edits {
+        let text = core.FieldEdit.shown(edit)
+        let field = edit.field.clone()
+        if field == core.FIELD_ITERATION {
+            form.sprint = .Some(text)
+        } else if field == core.FIELD_AREA {
+            form.area = .Some(text)
+        } else if field == core.FIELD_ASSIGNEE {
+            form.assignee = .Some(text)
+        } else if field == core.FIELD_ESTIMATE {
+            form.estimate = field_of(text)
+        } else if field == core.FIELD_PRIORITY {
+            form.priority = drafts_number(text)
+        } else if field == core.FIELD_TAGS {
+            let tags: Vec<str> = []
+            for tag in text.split(";") {
+                if !tag.trim().is_empty() { tags.push(tag.trim().clone()) }
+            }
+            form.tags = tags
+        } else if field == core.FIELD_CRITERIA {
+            if edit.value is .Some(.Html(html)) { form.criteria = field_of(kit.html_to_plain(html)) }
+        } else if !field.starts_with("System.") {
+            form.more.insert(field, field_of(text))
+        }
+    }
+    s.creations.insert(parent ?? "", form)
+}
+
+/// The new tasks of a split, as new items under its parent.
+priv fn App.drafts_of_split(s: App, split: Split) -> Option<(core.Project, Vec<core.NewItem>)> {
+    let .Some(at) = s.index_of(split.parent) else { return .None }
+    let place = core.Project { org: s.items[at].org.clone(), project: s.items[at].project.clone(), account: s.items[at].account.clone() }
+    let items: Vec<core.NewItem> = []
+    for r in split.rows {
+        if r.title.value.trim().is_empty() && r.hours.value.trim().is_empty() && r.done.value.trim().is_empty() { continue }
+        items.push(core.NewItem {
+            kind: "Task",
+            title: r.title.value.clone(),
+            description: "${DRAFTS_SPLIT}${r.done.value}",
+            edits: [core.FieldEdit.text(core.FIELD_ESTIMATE, r.hours.value)],
+            parent: .Some(s.items[at].id),
+            links: [],
+        })
+    }
+    .Some((place, items))
+}
+
+priv fn App.drafts_restore_split(mut s: App, place: core.Project, new: core.NewItem, done: str, mut _tx: Tx) {
+    let .Some(id) = new.parent else { return }
+    let parent = key_of(place.org, id)
+    let hours = if new.edits.is_empty() { "" } else { core.FieldEdit.shown(new.edits[0]) }
+    let row = SplitRow { title: field_of(new.title), hours: field_of(hours), done: field_of(done) }
+    let split = s.splits.remove(parent) ?? Split { parent: parent.clone() }
+    split.rows.push(row)
+    s.splits.insert(parent, split)
+}
+
+/// The drafts of the disk. Each one goes to its screen now, or when its subject is read.
+pub fn App.take_drafts(mut s: App, move drafts: Vec<core.Draft>, mut tx: Tx) {
+    for draft in drafts {
+        s.shelved.kept.insert(core.Draft.key(draft), draft.clone())
+    }
+    s.shelved.waiting = drafts
+    s.place_kept(mut tx)
+}
+
+/// Puts each waiting draft on its screen. One whose subject is not here yet waits on.
+pub fn App.place_kept(mut s: App, mut tx: Tx) {
+    let lost: u64 = 0
+    let waiting = std.mem.take(mut s.shelved.waiting)
+    for draft in waiting {
+        let (clean, gone) = drafts_without_shots(draft)
+        lost += gone
+        if !s.drafts_place_one(clean, mut tx) {
+            s.shelved.waiting.push(clean)
+        }
+    }
+    if lost > 0 {
+        s.notice = .Some("A saved draft had a pasted picture that was not sent. The text is back; paste the picture again.")
+    }
+}
+
+priv fn App.drafts_place_one(mut s: App, draft: core.Draft, mut tx: Tx) -> bool {
+    match draft {
+        .Item(patch) => {
+            let key = key_of(patch.place.org, patch.id)
+            let .Some(index) = s.index_of(key) else { return false }
+            if s.items[index].rev == 0 { return false }
+            let next = Draft.new(s.items[index])
+            next.apply(patch)
+            if patch.rev != s.items[index].rev {
+                s.notice = .Some("${item_tag(patch.place.org, patch.id)} changed in ${core.Provider.of(patch.place.org).name()} after you wrote your draft. Compare before you send it.")
+            }
+            let open = match s.selected {
+                .Some(selected) => selected == key,
+                .None => false,
+            }
+            if open {
+                s.draft = .Some(next)
+            } else {
+                s.parked.insert(key, next)
+            }
+        },
+        .Comment { place, id, html } => {
+            let key = key_of(place.org, id)
+            let talk = s.comments.remove(key) ?? Talk {}
+            talk.text = field_of(kit.html_to_plain(html))
+            s.comments.insert(key, talk)
+        },
+        .Review { pr, notes, vote, .. } => {
+            let key = "${pr.place.org}/${pr.repo}/${pr.id}"
+            let drafts: Vec<DraftComment> = []
+            for n in notes {
+                s.next_draft += 1
+                if drafts_comment(s.next_draft, n) is .Some(comment) {
+                    drafts.push(comment)
+                }
+            }
+            let open = match s.open_key() {
+                .Some(other) => other == key,
+                .None => false,
+            }
+            if !open {
+                s.reviews.insert(key, ParkedReview { drafts, vote })
+            }
+        },
+        .New { place, items } => {
+            if s.projects.is_empty() { return false }
+            for new in items {
+                if new.description.starts_with(DRAFTS_SPLIT) {
+                    let done = new.description[DRAFTS_SPLIT.len()..new.description.len()].clone()
+                    s.drafts_restore_split(place, new, done, mut tx)
+                } else {
+                    s.drafts_restore_new(place, new, mut tx)
+                }
+            }
+        },
+        .NewPr(new) => {
+            let numbers: Vec<str> = []
+            for id in new.items { numbers.push("$id") }
+            s.pulls.new = .Some(NewPull {
+                place: new.place.clone(),
+                repo: new.repo.clone(),
+                source: new.source.clone(),
+                target: new.target.clone(),
+                title: field_of(new.title),
+                description: field_of(new.description),
+                items: field_of(std.text.join(numbers, ", ")),
+                draft: new.draft,
+                reviewers: new.reviewers.clone(),
+            })
+        },
+    }
+    true
+}
+
+/// The saved form of a draft comment. It is the note that `pr_note_of` of pr_submit_state.blood sends.
+priv fn drafts_note_of(d: DraftComment) -> core.Note {
+    let target: core.NoteTarget = match d.target {
+        .Pr => core.NoteTarget.Pr,
+        .Reply(id) => core.NoteTarget.Reply(id),
+        .Lines(range) => core.NoteTarget.Lines {
+            path: d.path.clone(),
+            side: range.side,
+            first: std.num.min(range.first, range.last),
+            last: std.num.max(range.first, range.last),
+            last_width: drafts_utf16_len(d.quote),
+        },
+    }
+    core.Note { target, text: d.body.clone() }
+}
+
+priv fn drafts_utf16_len(text: str) -> u32 {
+    let n: u32 = 0
+    for c in text.chars() {
+        let v: u32 = c
+        n += if v >= 65536 { 2 } else { 1 }
+    }
+    n
+}
+
+/// The review of a pull request, when it has a comment or a vote.
+priv fn drafts_review(pr: core.PrKey, comments: [DraftComment], vote: Option<core.Vote>, seen: u32, compared: u32, mut out: Vec<core.Draft>) {
+    if comments.is_empty() && vote.is_none() { return }
+    let notes: Vec<core.Note> = []
+    for d in comments { notes.push(drafts_note_of(d)) }
+    out.push(core.Draft.Review { pr: pr.clone(), seen, compared_from: if compared > 0 { .Some(compared) } else { .None }, notes, vote })
+}
+
+/// Adds the new items of one place to the draft of that place.
+priv fn drafts_add_new(mut fresh: std.BTreeMap<str, (core.Project, Vec<core.NewItem>)>, place: core.Project, move items: Vec<core.NewItem>) {
+    let key = key_of(place.org, 0)
+    key.push(place.project.lower())
+    let (first, all) = fresh.remove(key) ?? (place.clone(), Vec.new<core.NewItem>())
+    for item in items { all.push(item.clone()) }
+    fresh.insert(key, (first, all))
+}
+
+priv fn drafts_add_form(form: NewItem, mut fresh: std.BTreeMap<str, (core.Project, Vec<core.NewItem>)>) {
+    let .Some(place) = form.place else { return }
+    if !create_touched(form) { return }
+    drafts_add_new(mut fresh, place, [drafts_kept_new(form)])
+}
+
+/// Every draft that the app holds now, by its key.
+priv fn App.drafts_now(s: App) -> std.BTreeMap<str, core.Draft> {
+    let out: Vec<core.Draft> = []
+    for key in s.parked.keys_view() {
+        if s.parked.get_view(key) is .Some(draft) {
+            if s.index_of(key) is .Some(at) {
+                let patch = Draft.patch(draft, s.items[at], s.items[at].account)
+                if !patch.edits.is_empty() || !patch.links.is_empty() { out.push(core.Draft.Item(patch)) }
+            }
+        }
+    }
+    if s.selected is .Some(key) {
+        if s.draft is .Some(draft) {
+            if s.index_of(key) is .Some(at) {
+                let patch = Draft.patch(draft, s.items[at], s.items[at].account)
+                if !patch.edits.is_empty() || !patch.links.is_empty() { out.push(core.Draft.Item(patch)) }
+            }
+        }
+    }
+    for key in s.comments.keys_view() {
+        if s.comments.get_view(key) is .Some(talk) {
+            if s.index_of(key) is .Some(at) {
+                if !talk.text.value.trim().is_empty() {
+                    let place = core.Project { org: s.items[at].org.clone(), project: s.items[at].project.clone(), account: s.items[at].account.clone() }
+                    out.push(core.Draft.Comment { place, id: s.items[at].id, html: drafts_export(talk.text.value) })
+                }
+            }
+        }
+    }
+    if s.open_pr is .Some(pr) {
+        let vote: Option<core.Vote> = if s.vote != s.old_vote() { .Some(s.vote) } else { .None }
+        let (seen, compared) = match s.detail {
+            .Some(d) => (d.seen, d.from),
+            .None => (0u32, 0u32),
+        }
+        drafts_review(core.PullRequest.key(pr), s.drafts, vote, seen, compared, mut out)
+    }
+    for key in s.reviews.keys_view() {
+        if s.reviews.get_view(key) is .Some(parked) {
+            for p in s.prs {
+                if "${p.org}/${p.repo}/${p.id}" == key {
+                    drafts_review(core.PullRequest.key(p), parked.drafts, parked.vote, 0, 0, mut out)
+                    break
+                }
+            }
+        }
+    }
+    let fresh: std.BTreeMap<str, (core.Project, Vec<core.NewItem>)> = std.BTreeMap.new()
+    for key in s.creations.keys_view() {
+        if s.creations.get_view(key) is .Some(form) { drafts_add_form(form, mut fresh) }
+    }
+    if s.create is .Some(form) { drafts_add_form(form, mut fresh) }
+    for key in s.splits.keys_view() {
+        if s.splits.get_view(key) is .Some(split) {
+            if s.drafts_of_split(split) is .Some((place, items)) {
+                if !items.is_empty() { drafts_add_new(mut fresh, place, move items) }
+            }
+        }
+    }
+    if s.split is .Some(split) {
+        if s.drafts_of_split(split) is .Some((place, items)) {
+            if !items.is_empty() { drafts_add_new(mut fresh, place, move items) }
+        }
+    }
+    for entry in fresh.into_values() {
+        out.push(core.Draft.New { place: entry.0.clone(), items: entry.1.clone() })
+    }
+    if s.kept_pull() is .Some(new) { out.push(core.Draft.NewPr(new)) }
+    for draft in s.shelved.waiting { out.push(draft.clone()) }
+    let now: std.BTreeMap<str, core.Draft> = std.BTreeMap.new()
+    for draft in out { now.insert(core.Draft.key(draft), draft.clone()) }
+    now
+}
+
+/// Keeps each draft that changed since the last save, and drops each one that is gone.
+pub fn App.save_drafts(mut s: App, mut tx: Tx) {
+    if !s.dash.keeper { return }
+    let now = s.drafts_now()
+    for key in now.keys_cloned() {
+        if now.get_cloned(key) is .Some(draft) {
+            let same = match s.shelved.kept.get_view(key) {
+                .Some(old) => old == draft,
+                .None => false,
+            }
+            if !same { tx.run(.Keep(Keep.Draft(draft.clone()))) }
+        }
+    }
+    for key in s.shelved.kept.keys_cloned() {
+        if !now.contains(key) { tx.run(.Keep(Keep.Drop(key.clone()))) }
+    }
+    s.shelved.kept = now
+}
+
+/// Saves the drafts each few seconds. `now` is in seconds.
+pub fn App.tick_drafts(mut s: App, now: f64, mut tx: Tx) {
+    if !s.dash.keeper { return }
+    if now - s.shelved.last >= DRAFTS_EVERY {
+        s.shelved.last = now
+        s.save_drafts(mut tx)
+        // The next wake is asked for once, at a save: a timer at each tick would make more timers each time.
+        if !s.shelved.kept.is_empty() || s.draft.is_some() || s.create.is_some() || s.open_pr.is_some() {
+            tx.after((DRAFTS_EVERY * 1000.0).to_u64(), .Tick)
+        }
+    }
+}

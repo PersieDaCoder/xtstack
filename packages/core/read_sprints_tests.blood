@@ -110,3 +110,144 @@ test "the sprints of a chosen team come with the kinds of the project" {
         assert plan.notes.is_empty()
     }
 }
+
+priv fn sps_place() -> Project { Project { org: "contoso", project: "Alpha One", account: "work@example.com" } }
+
+priv fn sps_two_accounts() -> Import {
+    let list: Vec<Connection> = []
+    list.push(Connection { key: "a-work", org: "contoso", project: "Alpha", token: Secret.new("tok-work"), account: .None })
+    list.push(Connection { key: "b-code", org: "contoso", project: "Alpha", token: Secret.new("tok-code"), account: .None })
+    Import { connections: list }
+}
+
+priv fn sps_identity_routes() -> Vec<FakeRoute> {
+    let routes: Vec<FakeRoute> = []
+    routes.push(sps_route("connectionData as tok-work", "{'authenticatedUser': {'id': 'id-work', 'providerDisplayName': 'Work', 'properties': {'Account': {'$$value': 'work@example.com'}}}}"))
+    routes.push(sps_route("connectionData as tok-code", "{'authenticatedUser': {'id': 'id-code', 'providerDisplayName': 'Code', 'properties': {'Account': {'$$value': 'code@example.com'}}}}"))
+    routes
+}
+
+priv fn sps_route(part: str, text: str) -> FakeRoute {
+    FakeRoute { part: part.clone(), reply: FakeReply { body: items_json(text) } }
+}
+
+priv fn sps_sprint() -> Sprint {
+    Sprint { id: "s-2", name: "Sprint 2", path: "Alpha One\\Sprint 2", start: .None, finish: .None }
+}
+
+priv fn sps_item_text(id: u32, parent: str) -> str {
+    let s: str = "{'id': ${id}, 'rev': 1, 'fields': {'System.WorkItemType': 'Task', 'System.Title': 't${id}', 'System.State': 'New', 'Microsoft.VSTS.Common.Priority': 2, 'System.AreaPath': 'Alpha One\\\\Web'".clone()
+    if parent.len() > 0 { s.push(", 'System.Parent': ${parent}") }
+    s.push("}}")
+    s
+}
+
+priv fn sps_wrap(items: [str]) -> str {
+    let s: str = "{'value': [".clone()
+    let n: u64 = 0
+    for it in items {
+        if n > 0 { s.push(",") }
+        s.push(it)
+        n += 1
+    }
+    s.push("]}")
+    s
+}
+
+priv fn sps_sent(asked: Vec<HttpRequest>, word: str) -> str {
+    let out: str = "".clone()
+    for r in asked {
+        if r.url.contains(word) {
+            out.push((r.body.clone() ?? []).into_str_lossy())
+        }
+    }
+    out
+}
+
+test "sprints come from the team of the user" {
+    let routes: Vec<FakeRoute> = sps_identity_routes()
+    routes.push(sps_route("teams?$$top=200&$$mine=true", "{'value': [{'id': '2', 'name': 'Web Team'}]}"))
+    routes.push(sps_route("/teams?", "{'value': [{'id': '1', 'name': 'Alpha One Team'}, {'id': '2', 'name': 'Web Team'}]}"))
+    routes.push(sps_route("Alpha%20One/Web%20Team/_apis/work/teamsettings/iterations?", "{'value': [{'id': 's-2', 'name': 'Sprint 2', 'path': 'Alpha One\\\\Sprint 2', 'attributes': {'startDate': '2026-12-14T00:00:00Z', 'finishDate': '2026-12-28T00:00:00Z', 'timeFrame': 'current'}}]}"))
+    routes.push(sps_route("_apis/wit/workitemtypes?", "{'value': [{'name': 'Task', 'states': [{'name': 'New', 'category': 'Proposed'}, {'name': 'Closed', 'category': 'Completed'}]}]}"))
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let plan = load_sprints(sps_two_accounts(), sps_place(), .None)?
+        assert plan.team == .Some("Web Team")
+        assert plan.teams.len() == 2
+        assert plan.reader == "work@example.com"
+        assert plan.sprints.len() == 1
+        assert plan.sprints[0].start == .Some("2026-12-14T00:00:00Z")
+        assert plan.kinds[0].states[1] == ("Closed", "Completed")
+        assert plan.notes.is_empty()
+    }
+}
+
+test "a missing team scope is named and the project sprints are used" {
+    let routes: Vec<FakeRoute> = sps_identity_routes()
+    routes.push(FakeRoute { part: "/teams?", reply: FakeReply { status: 401, body: "{}" } })
+    routes.push(FakeRoute { part: "teamsettings", reply: FakeReply { status: 403, body: "{}" } })
+    routes.push(sps_route("classificationnodes/Iterations", "{'name': 'Alpha One', 'children': [{'identifier': 's-1', 'name': 'Sprint 1', 'attributes': {'startDate': '2026-12-01T00:00:00Z'}}, {'identifier': 'r', 'name': 'Release', 'children': [{'identifier': 's-2', 'name': 'Sprint 2'}]}]}"))
+    routes.push(sps_route("_apis/wit/workitemtypes?", "{'value': []}"))
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let plan = load_sprints(sps_two_accounts(), sps_place(), .None)?
+        assert plan.sprints.len() == 2
+        assert plan.sprints[0].path == "Alpha One\\Sprint 1"
+        assert plan.sprints[1].path == "Alpha One\\Release\\Sprint 2"
+        let joined = std.text.join(plan.notes.clone(), "\n")
+        assert joined.contains("scope Project and Team (read)") && joined.contains("scope Work Items (read)")
+    }
+}
+
+test "a team without sprints shows the project sprints and reads them by path" {
+    let routes: Vec<FakeRoute> = sps_identity_routes()
+    routes.push(sps_route("teams?$$top=200&$$mine=true", "{'value': [{'id': '2', 'name': 'Web Team'}]}"))
+    routes.push(sps_route("/teams?", "{'value': [{'id': '2', 'name': 'Web Team'}]}"))
+    routes.push(sps_route("teamsettings/iterations?", "{'value': []}"))
+    routes.push(sps_route("classificationnodes/Iterations", "{'name': 'Alpha One', 'children': [{'identifier': 's-2', 'name': 'Sprint 2'}]}"))
+    routes.push(sps_route("_apis/wit/workitemtypes?", "{'value': []}"))
+    routes.push(sps_route("_apis/wit/wiql", "{'workItems': [{'id': 7}]}"))
+    routes.push(sps_route("workitemsbatch", sps_wrap([sps_item_text(7, "")])))
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let plan = load_sprints(sps_two_accounts(), sps_place(), .None)?
+        assert plan.sprints.len() == 1
+        assert plan.sprints[0].path == "Alpha One\\Sprint 2"
+        assert plan.notes.len() == 1
+        assert plan.notes[0] == "Web Team has no sprints, so these are the sprints of the project."
+        let set = load_sprint_items_with(sps_two_accounts(), sps_place(), plan.team.clone(), plan.sprints[0].clone())?
+        assert set.rows.len() == 1 && set.rows[0] == (7, .None)
+        assert set.notes.is_empty()
+        let asked = FakeWeb.asked()
+        assert asked.filter { r => r.url.contains("/workitems?") }.is_empty()
+    }
+}
+
+test "sprint items keep parents from another sprint" {
+    let routes: Vec<FakeRoute> = sps_identity_routes()
+    routes.push(sps_route("iterations/s-2/workitems", "{'workItemRelations': [{'target': {'id': 7}}, {'target': {'id': 8}}]}"))
+    let first = items_json(sps_wrap([sps_item_text(7, "3"), sps_item_text(8, "")]))
+    let second = items_json(sps_wrap([sps_item_text(3, "")]))
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body: first }, FakeReply { body: second }], routes) } {
+        let set = load_sprint_items_with(sps_two_accounts(), sps_place(), .Some("Web Team"), sps_sprint())?
+        assert set.rows.len() == 3
+        assert set.rows[0] == (7, .Some(3))
+        assert set.rows[1] == (8, .None)
+        assert set.rows[2] == (3, .None)
+        assert set.items[0].priority == .Some(2)
+        assert set.items[0].area == "Alpha One\\Web"
+    }
+}
+
+test "sprint items fall back to the iteration path" {
+    let routes: Vec<FakeRoute> = sps_identity_routes()
+    routes.push(FakeRoute { part: "iterations/s-2/workitems", reply: FakeReply { status: 401, body: "{}" } })
+    routes.push(sps_route("_apis/wit/wiql", "{'workItems': [{'id': 7}]}"))
+    routes.push(sps_route("workitemsbatch", items_json(sps_wrap([sps_item_text(7, "")]))))
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let set = load_sprint_items_with(sps_two_accounts(), sps_place(), .None, sps_sprint())?
+        assert set.rows.len() == 1 && set.rows[0] == (7, .None)
+        assert set.notes.len() > 0
+        assert set.notes[0].contains("read sprint items")
+        let sent = sps_sent(FakeWeb.asked(), "wiql")
+        assert sent.contains("[System.IterationPath] = 'Alpha One\\\\Sprint 2'")
+    }
+}

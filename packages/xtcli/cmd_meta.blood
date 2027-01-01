@@ -25,7 +25,124 @@ pub enum MetaCmd {
     },
 }
 
-/// `meta`: not ported to Blood yet. It needs the work item metadata reads (the next wave).
-pub fn run_meta(command: MetaCmd, ctx: Context) -> () fails { core.Problem } {
-    fail core.Problem { text: "meta: not ported to Blood yet. Run this command with the Rust xtstack until the next wave." }
+
+/// A text as a JSON string.
+priv fn meta_json(text: str) -> str {
+    std.json.encode(text)
+}
+
+/// `meta types`: the work item types with their states, as the Rust program prints them.
+priv fn meta_types(c: Context, place: core.Project) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let kinds: Vec<core.KindInfo> = match c.read(core.Read.Kinds(place.clone()))? {
+        core.Data.Kinds(found) => found,
+        _ => fail core.Problem { text: "unexpected metadata reply" },
+    }
+    if c.format.json {
+        let items: Vec<str> = []
+        for k in kinds {
+            let states: Vec<str> = []
+            for s in k.states {
+                states.push("{\"category\":${meta_json(s.1)},\"name\":${meta_json(s.0)}}")
+            }
+            items.push("{\"name\":${meta_json(k.name)},\"states\":[${std.text.join(states, ",")}]}")
+        }
+        Format.value_text(c.format, "[${std.text.join(items, ",")}]")?
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for k in kinds {
+            let states: Vec<str> = []
+            for s in k.states {
+                states.push("${s.0} (${s.1})")
+            }
+            rows.push([k.name.clone(), std.text.join(states, ", ")].to_vec())
+        }
+        if rows.len() == 0 {
+            Format.line(c.format, "No work item types found.")?
+        } else {
+            Format.line_always(c.format, text_columns(rows, ["TYPE", "STATES"]))?
+        }
+    }
+}
+
+/// `meta kind NAME`: the fields and the transitions of one work item type.
+priv fn meta_kind(c: Context, place: core.Project, name: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let kind: core.KindInfo = match c.read(core.Read.Kind { place: place.clone(), kind: name.clone() })? {
+        core.Data.Kind(found) => found,
+        _ => fail core.Problem { text: "unexpected metadata reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, kind)?
+    } else {
+        Format.line(c.format, "${kind.name} type")?
+        for rule in kind.fields {
+            let required: str = if rule.required { "required" } else { "optional" }
+            let allowed: str = if rule.allowed.len() == 0 { "" } else { " [${std.text.join(rule.allowed.clone(), ", ")}]" }
+            Format.line(c.format, "  ${rule.field} ${rule.name}${allowed} ${required}")?
+        }
+        for entry in kind.moves.entries_cloned() {
+            let from: str = entry.0.clone()
+            let shown: str = if from.len() == 0 { "(new)" } else { from }
+            Format.line(c.format, "  ${shown} -> ${std.text.join(entry.1.clone(), ", ")}")?
+        }
+    }
+}
+
+/// `meta areas` and `meta iterations`: a tree of paths, one per line, or the tree as JSON.
+priv fn meta_tree(c: Context, read: core.Read) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let tree: core.TreeNode = match c.read(read)? {
+        core.Data.Tree(found) => found,
+        _ => fail core.Problem { text: "unexpected metadata reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, tree)?
+    } else {
+        for path in core.TreeNode.paths(tree) {
+            Format.line_always(c.format, path)?
+        }
+    }
+}
+
+/// `meta tags`: the tags of the project, one per line, or as JSON.
+priv fn meta_tags(c: Context, place: core.Project) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let tags: Vec<str> = match c.read(core.Read.Tags(place.clone()))? {
+        core.Data.Tags(found) => found,
+        _ => fail core.Problem { text: "unexpected metadata reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, tags)?
+    } else {
+        for tag in tags {
+            Format.line_always(c.format, tag)?
+        }
+    }
+}
+
+/// `meta people`: the people of the project whose name contains `wanted`, as a table or as JSON.
+priv fn meta_people(c: Context, place: core.Project, wanted: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let people: Vec<core.Person> = match c.read(core.Read.People { place: place.clone(), wanted: wanted.clone() })? {
+        core.Data.People(found) => found,
+        _ => fail core.Problem { text: "unexpected metadata reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, people)?
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for p in people {
+            rows.push([p.id.clone(), p.name.clone(), p.unique.clone()].to_vec())
+        }
+        Format.line_always(c.format, text_columns(rows, ["ID", "NAME", "UNIQUE"]))?
+    }
+}
+
+/// The metadata commands: types, fields, areas, iterations, tags and people of the project of this run.
+pub fn run_meta(command: MetaCmd, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place = c.place(false)?
+    match command {
+        MetaCmd.Types => meta_types(c, place)?,
+        MetaCmd.Kind { name } => meta_kind(c, place, name)?,
+        MetaCmd.Areas => meta_tree(c, core.Read.Areas(place))?,
+        MetaCmd.Iterations => meta_tree(c, core.Read.Iterations(place))?,
+        MetaCmd.Tags => meta_tags(c, place)?,
+        MetaCmd.People { wanted } => meta_people(c, place, wanted.clone() ?? "")?,
+    }
 }

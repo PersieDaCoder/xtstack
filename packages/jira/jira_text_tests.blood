@@ -100,3 +100,142 @@ test "the editor can change only the mentions of a block" {
     assert text_editable("<p>Hello <a href=\"#\" data-vss-mention=\"version:2.0,712020:bob\">@Bob</a></p>")
     assert !text_editable("<table><tr><td>x</td></tr></table>")
 }
+
+// ---- End to end: the text of a description through read and write, with the test site ----
+
+/// The site of a description that Jira holds, for the read of the form.
+priv fn e2e_shown_routes(desc: std.json.Value) -> Vec<JiraRoute> {
+    jira_site([jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_obj([("description", desc.clone())].to_vec()))))].to_vec())
+}
+
+/// The site of a description that Jira holds, for a write of the description.
+priv fn e2e_routes(before: std.json.Value) -> Vec<JiraRoute> {
+    jira_site([
+        jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_obj([("description", before.clone())].to_vec())))),
+        jira_on(core.Method.Put, "/issue/KEY-12", jira_status(204)),
+    ].to_vec())
+}
+
+/// The description of KEY-12 as the form shows it.
+priv fn e2e_shown() -> str needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match read(jira_found(), core.Read.Form(jira_reference(12)))? {
+        core.Data.Form(form) => form.item.description_html.clone(),
+        _ => "",
+    }
+}
+
+priv fn e2e_none_links() -> Vec<core.LinkEdit> {
+    let none: Vec<core.LinkEdit> = []
+    none
+}
+
+/// The update of the description with this HTML.
+priv fn e2e_patch(html: str) -> core.ItemPatch {
+    core.ItemPatch { place: jira_place(), id: 12, rev: JIRA_REV, edits: [core.FieldEdit.html(core.FIELD_DESCRIPTION, html.clone())].to_vec(), links: e2e_none_links() }
+}
+
+/// Saves the HTML over the description before. None: nothing was sent. Some: the description that Jira got.
+priv fn e2e_save(before: std.json.Value, html: str) -> Option<std.json.Value> needs { core.Web, std.tasks.Tasks, std.sys.Clock, JiraFakeWeb } fails { core.WriteError } {
+    let _ = write(jira_found(), core.Write.Update(e2e_patch(html)), core.now_ms())?
+    for w in wr_writes() {
+        if w.0 == core.Method.Put {
+            let found = match core.value_at(w.2.clone(), "fields/description") {
+                .Some(v) => v.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+/// Why the HTML cannot be saved over the description before, or nothing when it can.
+priv fn e2e_reason(html: str) -> str needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    match try write(jira_found(), core.Write.Update(e2e_patch(html)), core.now_ms()) {
+        .Ok(_) => "",
+        .Err(core.WriteError.Setup(reason)) => reason,
+        .Err(_) => "another error",
+    }
+}
+
+test "a document shows as html and comes back the same" {
+    let html = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_shown_routes(jt_rich())) } { e2e_shown()? }
+    let parts: Vec<str> = [
+        "<h2>Goal</h2>",
+        "<strong>fast</strong> &amp; ",
+        "<br><code>x &lt; y</code>",
+        "<li>one<ol><li>deep</li></ol></li>",
+        "<pre><code>let a = 1;\nlet b = 2;</code></pre>",
+        "<blockquote><p>said</p></blockquote><hr>",
+    ].to_vec()
+    for part in parts {
+        assert html.contains(part)
+    }
+    assert !html.contains("data-adf")
+    let unchanged = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(jt_rich())) } { e2e_save(jt_rich(), html.clone())? }
+    assert unchanged.is_none()
+    let saved = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(jt_rich())) } { e2e_save(jt_rich(), html.replace("Goal", "Aim"))? }
+    let new = match saved {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let items = core.list_at(new.clone(), "content")
+    let wanted = core.list_at(jt_rich(), "content")
+    assert items.len() == 6
+    assert wr_canon(items[0].clone()) == wr_canon(jt_json("{'type':'heading','attrs':{'level':2},'content':[{'type':'text','text':'Aim'}]}"))
+    assert wr_canon(items[3].clone()) == wr_canon(wanted[3].clone())
+    assert wr_canon(jira_array(core.list_at(items[1].clone(), "content"))) == wr_canon(jira_array(core.list_at(wanted[1].clone(), "content")))
+}
+
+test "a block that html cannot hold comes back as it was, through read and write" {
+    let before = jt_doc("[{'type':'paragraph','content':[{'type':'text','text':'Top'}]},{'type':'panel','attrs':{'panelType':'warning'},'content':[{'type':'paragraph','content':[{'type':'text','text':'Careful'}]}]},{'type':'mediaSingle','attrs':{'layout':'center'},'content':[{'type':'media','attrs':{'type':'file','id':'abc','collection':'','alt':'shot.png'}}]}]")
+    let html = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_shown_routes(before.clone())) } { e2e_shown()? }
+    assert html.contains("data-adf=\"1\"") && html.contains("data-adf=\"2\"")
+    assert html.contains("Careful") && html.contains("shot.png")
+    let saved = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(before.clone())) } { e2e_save(before.clone(), html.replace("Top", "New top"))? }
+    let new = match saved {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let items = core.list_at(new, "content")
+    assert items.len() == 3
+    assert wr_canon(items[0].clone()) == wr_canon(jt_json("{'type':'paragraph','content':[{'type':'text','text':'New top'}]}"))
+    assert wr_canon(items[1].clone()) == wr_canon(jt_json("{'type':'panel','attrs':{'panelType':'warning'},'content':[{'type':'paragraph','content':[{'type':'text','text':'Careful'}]}]}"))
+    assert wr_canon(items[2].clone()) == wr_canon(jt_json("{'type':'mediaSingle','attrs':{'layout':'center'},'content':[{'type':'media','attrs':{'type':'file','id':'abc','collection':'','alt':'shot.png'}}]}"))
+}
+
+test "what jira cannot save is refused with a reason, through read and write" {
+    let old = jt_said("Old text")
+    let picture = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(old.clone())) } { e2e_reason("<p><img src=\"https://example.com/a.png\"></p>") }
+    assert picture.contains("picture")
+    let code = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(old.clone())) } { e2e_reason("<p><b><code>x</code></b></p>") }
+    assert code.contains("code")
+    let other = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(old.clone())) } { e2e_reason("<p data-adf=\"9\">x</p>") }
+    assert other.contains("another issue")
+}
+
+test "an empty description can get a text and lose it again" {
+    let html = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_shown_routes(std.json.Value.Null)) } { e2e_shown()? }
+    assert html == ""
+    let added = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(std.json.Value.Null)) } { e2e_save(std.json.Value.Null, "<p>Hello</p>")? }
+    let same = match added {
+        .Some(v) => wr_canon(v) == wr_canon(jt_said("Hello")),
+        .None => false,
+    }
+    assert same
+    let removed = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(jt_said("Hello"))) } { e2e_save(jt_said("Hello"), "")? }
+    assert removed == .Some(std.json.Value.Null)
+}
+
+test "a card stays a card when the text around it changes, through read and write" {
+    let before = jt_doc("[{'type':'paragraph','content':[{'type':'text','text':'See '},{'type':'inlineCard','attrs':{'url':'https://example.com/a?b=1&c=2'}}]}]")
+    let html = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_shown_routes(before.clone())) } { e2e_shown()? }
+    let saved = provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(e2e_routes(before.clone())) } { e2e_save(before.clone(), html.replace("See", "Read"))? }
+    let new = match saved {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    let paragraph = core.list_at(new, "content")
+    let expected = jt_json("{'type':'paragraph','content':[{'type':'text','text':'Read '},{'type':'inlineCard','attrs':{'url':'https://example.com/a?b=1&c=2'}}]}")
+    assert wr_canon(jira_array(core.list_at(paragraph[0].clone(), "content"))) == wr_canon(jira_array(core.list_at(expected, "content")))
+}

@@ -1,0 +1,171 @@
+namespace kit
+
+/// A participant of a sequence diagram: its id and the label drawn in its box.
+pub struct MmdActor {
+    pub id: str
+    pub label: str
+}
+
+/// A row of a sequence diagram. `kind` 0 is a message from actor `from` to actor `to` with text;
+/// 1 is a block marker (`alt`, `else`) with its text; 2 is an `end` marker.
+pub struct MmdRow {
+    pub kind: u64
+    pub from: u64
+    pub to: u64
+    pub text: str
+    pub dashed: bool
+    pub head: bool
+}
+
+/// A sequence diagram: its participants in order of appearance, and its rows.
+pub struct MmdSeq {
+    pub actors: Vec<kit.MmdActor>
+    pub rows: Vec<kit.MmdRow>
+}
+
+/// The index of the participant with this id, adding it (labelled with its id) when it is new.
+pub fn mmd_actor_index(mut q: kit.MmdSeq, id: str) -> u64 {
+    for k in 0..q.actors.len() {
+        if q.actors[k].id == id { return k }
+    }
+    q.actors.push(kit.MmdActor { id: id.clone(), label: id.clone() })
+    q.actors.len() - 1
+}
+
+/// The sequence diagram of a `sequenceDiagram` text, or none when a line does not parse.
+pub fn mmd_parse_sequence(source: str) -> Option<kit.MmdSeq> {
+    let lines = kit.mmd_lines(source)
+    if lines.len() == 0 { return .None }
+    if lines[0] != "sequenceDiagram" { return .None }
+    let q = kit.MmdSeq { actors: Vec.new(), rows: Vec.new() }
+    for k in 1..lines.len() {
+        let line = lines[k].clone()
+        if line.starts_with("participant ") || line.starts_with("actor ") {
+            let rest = if line.starts_with("actor ") { line[6..line.len()].trim().clone() } else { line[12..line.len()].trim().clone() }
+            let as_at: Option<u64> = try rest.find_from(" as ", 0)
+            if as_at is .Some(at) {
+                let id = rest[0..at].trim().clone()
+                let label = kit.mmd_unquote(rest[at + 4..rest.len()])
+                let idx = kit.mmd_actor_index(mut q, id)
+                q.actors[idx].label = label
+            } else {
+                kit.mmd_actor_index(mut q, rest)
+            }
+            continue
+        }
+        if line == "end" {
+            q.rows.push(kit.MmdRow { kind: 2, from: 0, to: 0, text: "", dashed: false, head: false })
+            continue
+        }
+        let keyword = line.split(" ")[0].clone()
+        if keyword == "alt" || keyword == "else" || keyword == "loop" || keyword == "opt" || keyword == "par" {
+            q.rows.push(kit.MmdRow { kind: 1, from: 0, to: 0, text: line.clone(), dashed: false, head: false })
+            continue
+        }
+        // A message: `from ARROW to: text`.
+        let body = line.clone()
+        let text = ""
+        let colon: Option<u64> = try line.find_from(":", 0)
+        if colon is .Some(c) {
+            body = line[0..c].clone()
+            text = line[c + 1..line.len()].trim().clone()
+        }
+        let arrow = ""
+        if body.contains("-->>") { arrow = "-->>" } else if body.contains("->>") { arrow = "->>" } else if body.contains("-->") { arrow = "-->" } else if body.contains("->") { arrow = "->" }
+        if arrow.len() == 0 { return .None }
+        let at: Option<u64> = try body.find_from(arrow, 0)
+        if !(at.is_some()) { return .None }
+        let stop = at ?? 0
+        let from_name = body[0..stop].trim().clone()
+        let to_name = body[stop + arrow.len()..body.len()].trim().clone()
+        if to_name.starts_with("+") || to_name.starts_with("-") { to_name = to_name[1..to_name.len()].trim().clone() }
+        if from_name.len() == 0 || to_name.len() == 0 { return .None }
+        let from = kit.mmd_actor_index(mut q, from_name)
+        let to = kit.mmd_actor_index(mut q, to_name)
+        q.rows.push(kit.MmdRow { kind: 0, from, to, text, dashed: arrow.starts_with("--"), head: arrow.contains(">>") })
+    }
+    if q.actors.len() == 0 { return .None }
+    .Some(q)
+}
+
+/// The scene of a sequence diagram. `measure` gives the width of a label in points.
+pub fn mmd_seq_scene(q: kit.MmdSeq, measure: |str| -> f32) -> kit.MmdScene {
+    let n = q.actors.len()
+    let aw: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        aw[i] = std.f32.max(measure(q.actors[i].label) + 28.0, 90.0)
+    }
+    let gaps: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        if i + 1 < n { gaps[i] = std.f32.max(150.0, (aw[i] + aw[i + 1]) / 2.0 + 24.0) }
+    }
+    for r in 0..q.rows.len() {
+        let row = q.rows[r]
+        if row.kind != 0 || row.from == row.to { continue }
+        let a = std.num.min(row.from, row.to)
+        let b = std.num.max(row.from, row.to)
+        let need = measure(row.text) + 36.0
+        let span: f32 = 0.0
+        for g in a..b { span = span + gaps[g] }
+        if span < need { gaps[b - 1] = gaps[b - 1] + need - span }
+    }
+    let xs: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n {
+        xs[i] = if i == 0 { kit.MMD_MARGIN + aw[0] / 2.0 } else { xs[i - 1] + gaps[i - 1] }
+    }
+    // Rows: the height of each row, from the header down.
+    let ys: Vec<f32> = Vec.filled(q.rows.len(), 0.0)
+    let cursor = kit.MMD_MARGIN + 30.0 + 16.0
+    for r in 0..q.rows.len() {
+        let kind = q.rows[r].kind
+        if kind == 0 {
+            ys[r] = cursor + 18.0
+            cursor = cursor + 36.0
+        } else if kind == 1 {
+            ys[r] = cursor + 12.0
+            cursor = cursor + 28.0
+        } else {
+            ys[r] = cursor
+            cursor = cursor + 12.0
+        }
+    }
+    let bottom = cursor + 12.0
+    let right = xs[n - 1] + aw[n - 1] / 2.0 + kit.MMD_MARGIN
+    let s = kit.MmdScene.new(right, bottom + kit.MMD_MARGIN)
+    for i in 0..n {
+        s.seg(ui.canvas.Pt.new(xs[i], kit.MMD_MARGIN + 30.0), ui.canvas.Pt.new(xs[i], bottom), kit.MmdInk.Hairline, true)
+    }
+    for r in 0..q.rows.len() {
+        let row = q.rows[r]
+        let y = ys[r]
+        if row.kind == 1 {
+            s.seg(ui.canvas.Pt.new(kit.MMD_MARGIN, y), ui.canvas.Pt.new(right - kit.MMD_MARGIN, y), kit.MmdInk.Second, true)
+            s.text(kit.MMD_MARGIN + 4.0, y + 2.0, row.text, kit.MmdInk.Second)
+        }
+        if row.kind != 0 { continue }
+        let xf = xs[row.from]
+        let xt = xs[row.to]
+        if row.from == row.to {
+            s.seg(ui.canvas.Pt.new(xf, y), ui.canvas.Pt.new(xf + 28.0, y), kit.MmdInk.Second, row.dashed)
+            s.seg(ui.canvas.Pt.new(xf + 28.0, y), ui.canvas.Pt.new(xf + 28.0, y + 10.0), kit.MmdInk.Second, row.dashed)
+            s.seg(ui.canvas.Pt.new(xf + 28.0, y + 10.0), ui.canvas.Pt.new(xf, y + 10.0), kit.MmdInk.Second, row.dashed)
+            if row.head { s.fill(kit.mmd_pts([ui.canvas.Pt.new(xf, y + 10.0), ui.canvas.Pt.new(xf + 9.0, y + 5.5), ui.canvas.Pt.new(xf + 9.0, y + 14.5)]), kit.MmdInk.Second) }
+            s.text(xf + 34.0, y - 6.0, row.text, kit.MmdInk.Ink)
+            continue
+        }
+        s.seg(ui.canvas.Pt.new(xf, y), ui.canvas.Pt.new(xt, y), kit.MmdInk.Second, row.dashed)
+        if row.head {
+            let d = if xt > xf { 1.0 } else { -1.0 }
+            s.fill(kit.mmd_pts([ui.canvas.Pt.new(xt, y), ui.canvas.Pt.new(xt - d * 9.0, y - 4.5), ui.canvas.Pt.new(xt - d * 9.0, y + 4.5)]), kit.MmdInk.Second)
+        }
+        let mid = (xf + xt) / 2.0
+        s.text(mid - measure(row.text) / 2.0, y - 16.0, row.text, kit.MmdInk.Ink)
+    }
+    for i in 0..n {
+        let x0 = xs[i] - aw[i] / 2.0
+        s.fill(kit.mmd_rect_pts(x0, kit.MMD_MARGIN, aw[i], 30.0), kit.MmdInk.Lift)
+        s.ring(kit.mmd_rect_pts(x0, kit.MMD_MARGIN, aw[i], 30.0), kit.MmdInk.Outline)
+        s.text(xs[i] - measure(q.actors[i].label) / 2.0, kit.MMD_MARGIN + 8.0, q.actors[i].label, kit.MmdInk.Ink)
+    }
+    s
+}

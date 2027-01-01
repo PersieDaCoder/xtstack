@@ -1,0 +1,432 @@
+// The connector of GitHub: github.com with a fine-grained or a classic token. Ported from `github.rs`.
+// The functions below are the contract of packages/core/connector.blood, one per operation.
+namespace github
+
+/// What is shown when the token cannot sign in.
+pub fn gh_no_sign_in(error: core.AdoError) -> core.Trouble {
+    let fix = match error.kind.clone() {
+        core.ErrorKind.Unauthorized => "Copy the token again, or make a new one on GitHub: Settings, Developer settings, Personal access tokens.",
+        core.ErrorKind.Network => "core.Check the network connection, then verify again.",
+        core.ErrorKind.Throttled => "Wait some minutes, then verify again.",
+        _ => "Try again later.",
+    }
+    core.Trouble.new("${core.AdoError.text(error)}.", fix)
+}
+
+/// The reach of one read, from its error. No error: the reads work.
+pub fn gh_finding(error: Option<core.AdoError>, permission: str) -> core.Finding {
+    match error {
+        .None => core.Finding.reads(),
+        .Some(e) => {
+            if e.status == Option<u16>.Some(401) || e.status == Option<u16>.Some(403) {
+                core.Finding { reach: core.Reach.NoAccess, note: "The token may not read this. A fine-grained token needs ${permission}: read." }
+            } else if e.status == Option<u16>.Some(404) {
+                core.Finding { reach: core.Reach.NotFound, note: "Not found. The token needs access to this repository, with ${permission}: read." }
+            } else if e.status == Option<u16>.Some(410) {
+                core.Finding { reach: core.Reach.NoAccess, note: "The repository has this switched off." }
+            } else {
+                core.Finding { reach: core.Reach.Failed, note: "${e.hint}." }
+            }
+        }
+    }
+}
+
+/// The error of a reply, if it failed.
+pub fn gh_error_of(move reply: Result<std.json.Value, core.AdoError>) -> Option<core.AdoError> {
+    match reply {
+        .Ok(_) => .None,
+        .Err(e) => Option.Some(e),
+    }
+}
+
+/// The last part of a text with slashes.
+pub fn gh_last_part(text: str) -> str {
+    let parts = std.text.split(text, "/")
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+pub fn provider() -> core.Provider { core.Provider.GitHub }
+
+/// Whether the token reads this organization, and what it reaches. Ported from `verify`.
+pub fn verify(asked: core.Asked) -> core.Verdict needs { core.Web, std.tasks.Tasks } fails { core.Trouble } {
+    let project = gh_last_part(core.org_name(asked.org.clone()))
+    let no_account: Option<str> = .None
+    let connection = core.Connection { key: asked.org.clone(), org: asked.org.clone(), project: project.clone(), token: asked.token.clone(), account: no_account }
+    let signed: Result<Hub, core.AdoError> = try gh_sign_in(gh_client(connection.clone()), connection.clone())
+    let hub = match signed {
+        .Ok(h) => h,
+        .Err(e) => fail gh_no_sign_in(e),
+    }
+    let (repo, work, code) = scope {
+        let repo_task = fork { core.RestClient.get(hub.client.clone(), Hub.at(hub.clone(), ""), "read repository")? }
+        let work_task = fork { core.RestClient.get(hub.client.clone(), Hub.at(hub.clone(), "/issues?per_page=1"), "test issues")? }
+        let code: Result<std.json.Value, core.AdoError> = try core.RestClient.get(hub.client.clone(), Hub.at(hub.clone(), "/pulls?per_page=1"), "test pull requests")
+        let repo = std.tasks.Task.join(move repo_task)
+        let work = std.tasks.Task.join(move work_task)
+        (repo, work, code)
+    }
+    let repo_value: Result<std.json.Value, core.AdoError> = match repo.clone() {
+        .Ok(v) => Result.Ok(v),
+        .Err(e) => Result.Err(e),
+    }
+    let work_value: Result<std.json.Value, core.AdoError> = match work {
+        .Ok(v) => Result.Ok(v),
+        .Err(e) => Result.Err(e),
+    }
+    let work_finding = gh_finding(gh_error_of(work_value), "Issues")
+    let switched_off = match repo_value.clone() {
+        .Ok(r) => match core.value_at(r, "/has_issues") {
+            .Some(v) => v.as_bool() == Option<bool>.Some(false),
+            .None => false,
+        },
+        .Err(_) => false,
+    }
+    let work_final = if switched_off { core.Finding { reach: core.Reach.NoAccess, note: "The repository has its issues switched off." } } else { work_finding }
+    let projects: Vec<str> = []
+    if repo_value.is_ok() { projects.push(project.clone()) }
+    let listing = gh_finding(gh_error_of(repo_value), "Metadata")
+    core.Verdict {
+        id: hub.login.clone(),
+        org: asked.org.clone(),
+        account: hub.login.clone(),
+        display_name: hub.name.clone(),
+        listing: listing,
+        projects: projects,
+        access: [core.Access {
+            project: project,
+            work: work_final,
+            code: gh_finding(gh_error_of(code), "Pull requests"),
+            build: core.Finding.untested("The checks of a pull request show when the token has Checks and Commit statuses: read."),
+        }].to_vec(),
+    }
+}
+
+/// The items of the repository that are in the order of Rust: changed newest first.
+priv fn gh_work_before(a: core.WorkItem, b: core.WorkItem) -> bool { a.changed > b.changed }
+
+priv fn gh_pull_before(a: core.PullRequest, b: core.PullRequest) -> bool {
+    (a.required && !b.required) || (a.required == b.required && a.created > b.created)
+}
+
+priv fn gh_sorted_work(items: Vec<core.WorkItem>) -> Vec<core.WorkItem> {
+    let out: Vec<core.WorkItem> = []
+    for item in items {
+        let at = out.len()
+        while at > 0 && gh_work_before(item.clone(), out[at - 1].clone()) { at -= 1 }
+        let next: Vec<core.WorkItem> = []
+        let j: u64 = 0
+        while j < at {
+            next.push(out[j].clone())
+            j += 1
+        }
+        next.push(item.clone())
+        while j < out.len() {
+            next.push(out[j].clone())
+            j += 1
+        }
+        out = next
+    }
+    out
+}
+
+priv fn gh_sorted_pulls(items: Vec<core.PullRequest>) -> Vec<core.PullRequest> {
+    let out: Vec<core.PullRequest> = []
+    for item in items {
+        let at = out.len()
+        while at > 0 && gh_pull_before(item.clone(), out[at - 1].clone()) { at -= 1 }
+        let next: Vec<core.PullRequest> = []
+        let j: u64 = 0
+        while j < at {
+            next.push(out[j].clone())
+            j += 1
+        }
+        next.push(item.clone())
+        while j < out.len() {
+            next.push(out[j].clone())
+            j += 1
+        }
+        out = next
+    }
+    out
+}
+
+/// Records a fault of one account in the snapshot: the error line and the fault.
+priv fn gh_fault(move snap: core.Snapshot, connection: core.Connection, account: str, area: core.Area, error: core.AdoError) -> core.Snapshot {
+    let out = snap
+    out.errors.push(core.AdoError.text(error.clone()))
+    out.faults.push(core.Fault { org: connection.org.clone(), account: account.clone(), area: area, refused: core.is_refused(error.clone()), text: core.AdoError.text(error) })
+    out
+}
+
+/// The reads of one account for the snapshot: its items, and its pull requests that are open and that are merged.
+priv fn gh_snapshot_reads(hub: Hub) -> (Result<Vec<core.WorkItem>, core.AdoError>, Vec<Result<Vec<(core.PullRequest, GhExtra)>, core.AdoError>>) needs { core.Web, std.tasks.Tasks } {
+    let (items, done) = scope {
+        let items_task = fork { gh_my_items(hub.clone())? }
+        let done_task = fork { gh_find(hub.clone(), gh_my_done(hub.clone(), true, ""), GhWith { threads: false, commits: false }, "list merged pull requests")? }
+        let items = std.tasks.Task.join(move items_task)
+        let done = std.tasks.Task.join(move done_task)
+        (items, done)
+    }
+    let open: Result<Vec<(core.PullRequest, GhExtra)>, core.AdoError> = try gh_find(hub.clone(), gh_my_open(hub.clone()), GhWith { threads: true, commits: true }, "list pull requests")
+    (items, [open, done].to_vec())
+}
+
+/// What the screens need at the start. Ported from `load_snapshot`.
+pub fn snapshot(found: core.Import, early: Option<fn(core.Snapshot)>) -> core.Snapshot needs { core.Web, std.tasks.Tasks } {
+    let connections: Vec<core.Connection> = []
+    for c in found.connections.clone() { connections.push(c.clone()) }
+    let (hubs, refused) = gh_sign_in_all(connections)
+    let out = core.Snapshot { errors: found.problems.clone(), ..core.Snapshot {} }
+    for pair in refused {
+        out = gh_fault(out, pair.0.clone(), pair.0.account.clone() ?? "", core.Area.SignIn, pair.1.clone())
+    }
+    for hub in hubs.clone() {
+        let known = out.accounts.any({ a => hub.is_me(a.sign_in_name.clone()) })
+        // GitHub names people by their login in every list, so the app must know you by it.
+        if !known { out.accounts.push(core.Account { sign_in_name: hub.login.clone(), display_name: hub.login.clone() }) }
+        out.projects.push(hub.place())
+    }
+    let reads: Vec<(Result<Vec<core.WorkItem>, core.AdoError>, Vec<Result<Vec<(core.PullRequest, GhExtra)>, core.AdoError>>)> = std.tasks.for_n_bounded(hubs.len(), core.WIDTH) { i => gh_snapshot_reads(hubs[i].clone()) }
+    let items_seen: Vec<(str, u32)> = []
+    let pulls_seen: Vec<(str, u32)> = []
+    let k: u64 = 0
+    while k < hubs.len() {
+        let hub = hubs[k].clone()
+        let (issues, prs) = reads[k].clone()
+        k += 1
+        let org = hub.connection.org.lower()
+        match issues {
+            .Ok(list) => {
+                for i in list {
+                    if !items_seen.contains((org.clone(), i.id)) {
+                        items_seen.push((org.clone(), i.id))
+                        out.work_items.push(i.clone())
+                    }
+                }
+            }
+            .Err(error) => {
+                // The account is not the one for this place, so that it sees nothing is no news.
+                if !(core.is_expected(error.clone()) && !gh_is_chosen(found.clone(), hub.clone(), false)) {
+                    out = gh_fault(out, hub.connection.clone(), hub.login.clone(), core.Area.Items, error)
+                }
+            }
+        }
+        let told = false
+        for part in prs {
+            match part {
+                .Ok(list) => {
+                    for pair in list {
+                        if !pulls_seen.contains((org.clone(), pair.0.id)) {
+                            pulls_seen.push((org.clone(), pair.0.id))
+                            out.pull_requests.push(pair.0.clone())
+                        }
+                    }
+                }
+                .Err(error) => {
+                    if core.is_expected(error.clone()) && !gh_is_chosen(found.clone(), hub.clone(), true) {
+                    } else if !told {
+                        told = true
+                        out = gh_fault(out, hub.connection.clone(), hub.login.clone(), core.Area.Code, error)
+                    }
+                }
+            }
+        }
+    }
+    out.errors = gh_consecutive_unique(out.errors.clone())
+    out.work_items = gh_sorted_work(out.work_items.clone())
+    out.pull_requests = gh_sorted_pulls(out.pull_requests.clone())
+    if early is .Some(f) { f(out.clone()) }
+    out
+}
+
+/// A list without the texts that repeat the one before them.
+priv fn gh_consecutive_unique(texts: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in texts {
+        if out.is_empty() || out[out.len() - 1] != t { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The work items of the lists of the screens. Ported from `items`.
+pub fn items(found: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks } {
+    gh_load_items(found, skip)
+}
+
+/// Home. Ported from `home`.
+pub fn home(found: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    gh_load_home(found, ask)
+}
+
+/// The small question of every few seconds. Ported from `pulse`.
+pub fn pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    gh_load_pulse(found, ask)
+}
+
+/// The changes of a pull request. Ported from `pr_detail`.
+pub fn pr_detail(found: core.Import, pr: core.PullRequest, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let none: Option<(u32, u32)> = .None
+    gh_load_files(found, pr, none, limits)?
+}
+
+/// One item with its links, comments and history. Ported from `item_detail`.
+pub fn item_detail(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    gh_load_detail(found, wanted)?
+}
+
+/// The answer to a request of the screens. Ported from `answer`.
+pub fn answer(found: core.Import, request: core.Request) -> core.Reply needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    match request {
+        core.Request.Sprints { place, team: _ } => gh_load_plan(found, place)?,
+        core.Request.SprintItems { place, team: _, sprint } => gh_load_sprint_items(found, place, sprint)?,
+        core.Request.FilterTasks { places, filter } => gh_load_filtered(found, places, filter)?,
+        core.Request.Queries { place: _ } => fail core.problem(core.has_no(provider(), "saved queries")),
+        core.Request.Run { place: _, team: _, text: _ } => fail core.problem(core.has_no(provider(), "saved queries")),
+    }
+}
+
+priv fn gh_no_bytes() -> Vec<u8> { [] }
+
+/// The kinds of a place: the first reader answers, since the kinds do not fail.
+priv fn gh_kinds_of(found: core.Import, place: core.Project) -> Vec<core.KindInfo> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    gh_kinds(hubs[0].clone())
+}
+
+priv fn gh_kind_of(found: core.Import, place: core.Project, wanted: str) -> core.KindInfo needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    gh_kind(hubs[0].clone(), wanted)
+}
+
+/// The milestones as a tree. The first reader that answers.
+priv fn gh_tree_read(found: core.Import, place: core.Project) -> core.TreeNode needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<core.TreeNode, core.AdoError> = try gh_iteration_tree(hub.clone())
+        match got {
+            .Ok(tree) => return tree,
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+priv fn gh_tags_read(found: core.Import, place: core.Project) -> Vec<str> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Vec<str>, core.AdoError> = try gh_tags(hub.clone())
+        match got {
+            .Ok(names) => return names,
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+priv fn gh_people_read(found: core.Import, place: core.Project, wanted: str) -> Vec<core.Person> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Vec<core.Person>, core.AdoError> = try gh_people(hub.clone(), wanted.clone())
+        match got {
+            .Ok(people) => return people,
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+priv fn gh_repos_read(found: core.Import, place: core.Project) -> Vec<core.Repo> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Vec<core.Repo>, core.AdoError> = try gh_repos(hub.clone())
+        match got {
+            .Ok(repos) => return repos,
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+priv fn gh_branches_read(found: core.Import, place: core.Project, wanted: str) -> Vec<core.Branch> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Vec<core.Branch>, core.AdoError> = try gh_branches(hub.clone(), wanted.clone())
+        match got {
+            .Ok(found_branches) => return found_branches,
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+priv fn gh_builds_read(found: core.Import, key: core.PrKey) -> Vec<core.BuildInfo> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, key.place.clone())?
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Vec<core.BuildInfo>, core.AdoError> = try gh_builds(hub.clone(), key.clone())
+        match got {
+            .Ok(runs) => return runs,
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+/// One read of the screens. Ported from `read`.
+pub fn read(found: core.Import, read: core.Read) -> core.Data needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match read {
+        core.Read.Any(link) => core.Data.Any(gh_load_any(found, link)),
+        core.Read.Form(item) => core.Data.Form(gh_load_form(found, item)?),
+        core.Read.Kinds(place) => core.Data.Kinds(gh_kinds_of(found, place)?),
+        core.Read.Kind { place, kind: wanted } => core.Data.Kind(gh_kind_of(found, place, wanted)?),
+        core.Read.Areas(_) => fail core.problem(core.has_no(provider(), "areas")),
+        core.Read.Iterations(place) => core.Data.Tree(gh_tree_read(found, place)?),
+        core.Read.Tags(place) => core.Data.Tags(gh_tags_read(found, place)?),
+        core.Read.People { place, wanted } => core.Data.People(gh_people_read(found, place, wanted)?),
+        // The pictures are on another host, and the token goes only to the API. An empty file shows initials.
+        core.Read.Avatar { org: _, wanted: _ } => core.Data.File(gh_no_bytes()),
+        core.Read.File { place: _, url: _, max_bytes: _ } => fail core.problem(core.has_no(provider(), "pictures and files, which are on another host,")),
+        core.Read.Search { place, words } => core.Data.Items(gh_load_words(found, place, words)?),
+        core.Read.Changed { place, since, known } => core.Data.Items(gh_load_changed(found, place, since, known)?),
+        core.Read.Mentions { place, days } => core.Data.Mentions(gh_load_mentions(found, place, days)?),
+        core.Read.Boards { place: _, team: _ } => fail core.problem(core.has_no(provider(), "boards")),
+        core.Read.Overview(key) => core.Data.Overview(gh_load_overview(found, key)?),
+        core.Read.Compare { pr, from, to } => core.Data.Compare(gh_load_files(found, pr, Option.Some((from, to)), core.Limits {})?),
+        core.Read.Repos(place) => core.Data.Repos(gh_repos_read(found, place)?),
+        core.Read.Branches { place, repo: _, wanted } => core.Data.Branches(gh_branches_read(found, place, wanted)?),
+        core.Read.Builds(key) => core.Data.Builds(gh_builds_read(found, key)?),
+        core.Read.Contributors(keys) => core.Data.Contributors(gh_contributors(found, keys)),
+    }
+}
+
+/// One write, sent once, with the receipt of GitHub. The review lasts for 15 minutes. Ported from `write`.
+pub fn write(found: core.Import, change: core.Write, reviewed: i64) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    if core.now_ms() - reviewed > core.REVIEW_LIFETIME_MS { fail core.WriteError.Expired }
+    match change {
+        core.Write.Update(patch) => gh_update(found, patch)?,
+        core.Write.UpdateMany { patches, before } => gh_update_many(found, patches, before)?,
+        core.Write.Create { place, items, before } => gh_create(found, place, items, before)?,
+        core.Write.Delete { spot: _, rev: _, typed: _ } => fail core.WriteError.Setup("GitHub has no Recycle Bin, so a deleted issue cannot come back. Close it instead."),
+        core.Write.Restore(_) => fail core.WriteError.Setup(core.has_no(provider(), "Recycle Bin")),
+        core.Write.Comment { spot, html } => gh_add_comment(found, spot, html)?,
+        core.Write.EditComment { spot, comment, version, html } => gh_edit_comment(found, spot, comment, version, html)?,
+        core.Write.DeleteComment { spot, comment } => gh_delete_comment(found, spot, comment)?,
+        core.Write.UploadFile { place: _, file: _ } => fail core.WriteError.Setup("GitHub takes files only on its own page, not with a token."),
+        core.Write.AttachFiles { spot: _, rev: _, files: _ } => fail core.WriteError.Setup("GitHub takes files only on its own page, not with a token."),
+        core.Write.UploadPrFile { pr: _, file: _ } => fail core.WriteError.Setup("GitHub takes files only on its own page, not with a token."),
+        core.Write.Review(review) => gh_pull_review(found, review)?,
+        core.Write.Vote { pr, seen, vote } => gh_pull_vote(found, pr, seen, vote)?,
+        core.Write.Thread { pr, thread, status } => gh_pull_thread(found, pr, thread, status)?,
+        core.Write.LinkItems { pr, add, remove, before } => gh_pull_links(found, pr, add, remove, before)?,
+        core.Write.CreatePr(new) => gh_pull_create(found, new)?,
+        core.Write.EditPr { pr, edit } => gh_pull_edit(found, pr, edit)?,
+        core.Write.AddReviewer { pr, person, required: _ } => gh_pull_add_reviewer(found, pr, person)?,
+        core.Write.RemoveReviewer { pr, person } => gh_pull_remove_reviewer(found, pr, person)?,
+        core.Write.Finish { pr, how } => gh_pull_finish(found, pr, how)?,
+    }
+}

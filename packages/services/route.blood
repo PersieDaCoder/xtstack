@@ -1,0 +1,235 @@
+/// The dispatch of XTStack over its services (Connector.Route): each operation picks the service of an org by its `Provider`
+/// and calls that service's entry point. A service without a function for an operation answers with `has_no` (the Rust text).
+/// `app` and `xtcli` depend on this package.
+namespace services
+
+/// The services that have a connection, each with the part of the import it reads. Without any connection it is
+/// Azure DevOps, which then says what is missing. The problems of the import go with the first part.
+pub fn parts_of(found: core.Import) -> Vec<(core.Provider, core.Import)> {
+    let out: Vec<(core.Provider, core.Import)> = []
+    for p in core.all_providers() {
+        let part = only(found.clone(), p)
+        if !part.connections.is_empty() { out.push((p, part)) }
+    }
+    if out.is_empty() { out.push((core.Provider.AzureDevOps, only(found.clone(), core.Provider.AzureDevOps))) }
+    out[0].1.problems = found.problems.clone()
+    out
+}
+
+/// The part of an import that one service reads: its connections and its routes, and no problems.
+pub fn only(found: core.Import, p: core.Provider) -> core.Import {
+    let connections: Vec<core.Connection> = []
+    for c in found.connections { if core.Provider.of(c.org.clone()) == p { connections.push(c.clone()) } }
+    let routes: Vec<core.Place> = []
+    for r in found.routes { if core.Provider.of(r.org.clone()) == p { routes.push(r.clone()) } }
+    core.Import { connections, problems: [], routes }
+}
+
+/// The problem of a service that has no such function yet, with the Rust sentence.
+pub fn not_wired(p: core.Provider, what: str) -> core.Problem { core.problem(core.has_no(p, what)) }
+
+/// The org of a read. `.None` for a read that names no org: a bare link, or the contributors of many pull requests.
+pub fn read_org(read: core.Read) -> Option<str> {
+    match read {
+        .Any(link) => match link {
+            .Item { org, .. } => .Some(org.clone()),
+            .Pr { org, .. } => .Some(org.clone()),
+            _ => .None,
+        },
+        .Form(item) => .Some(item.org.clone()),
+        .Kinds(place) | .Areas(place) | .Iterations(place) | .Tags(place) | .Repos(place) => .Some(place.org.clone()),
+        .Kind { place, .. } | .People { place, .. } | .File { place, .. } | .Search { place, .. } => .Some(place.org.clone()),
+        .Changed { place, .. } | .Mentions { place, .. } | .Boards { place, .. } => .Some(place.org.clone()),
+        .Branches { place, .. } => .Some(place.org.clone()),
+        .Avatar { org, .. } => .Some(org.clone()),
+        .Overview(key) | .Builds(key) => .Some(key.place.org.clone()),
+        .Compare { pr, .. } => .Some(pr.org.clone()),
+        .Contributors(_) => .None,
+    }
+}
+
+/// Who the token belongs to, and what it reaches. Azure DevOps, GitLab and Jira check it; GitHub says so.
+pub fn verify(asked: core.Asked) -> core.Verdict needs { core.Web, std.tasks.Tasks } fails { core.Trouble } {
+    match core.Provider.of(asked.org.clone()) {
+        .AzureDevOps => core.verify_with(asked.org.clone(), asked.token.clone(), asked.projects.clone())?,
+        .GitLab => gitlab.verify(asked.clone())?,
+        .Jira => jira.verify(asked.clone())?,
+        p => fail core.Trouble.new(core.has_no(p, "sign-in check"), ""),
+    }
+}
+
+/// Everything on the lists, for every service, joined. The early lists of Azure DevOps come from `snapshot_listed`.
+pub fn snapshot(found: core.Import) -> core.Snapshot needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let all: Vec<core.Snapshot> = []
+    for part in parts_of(found) {
+        match part.0 {
+            .AzureDevOps => {
+                let (lists, _) = core.load_snapshot_with(part.1.clone())
+                all.push(lists)
+            },
+            .GitLab => all.push(gitlab.snapshot(part.1.clone(), .None)),
+            .Jira => all.push(jira.snapshot(part.1.clone(), .None)),
+            .GitHub => {
+                let none = core.Snapshot {}
+                none.errors.push(core.has_no(.GitHub, "lists"))
+                all.push(none)
+            },
+        }
+    }
+    join_snapshots(all)
+}
+
+/// The first lists of Azure DevOps, before its threads are read, for a screen that shows them early.
+/// Give the result to `snapshot_finish` to read the threads.
+pub fn snapshot_listed(found: core.Import) -> core.ListedSnapshot needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    core.list_snapshot(only(found, .AzureDevOps))
+}
+
+/// The threads of the listed pull requests, and the rest of the Azure DevOps snapshot.
+pub fn snapshot_finish(listed: core.ListedSnapshot) -> core.Snapshot needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let (lists, _) = core.finish_snapshot(listed)
+    lists
+}
+
+/// The lists of all services, one after the other. Faults and errors keep their order.
+pub fn join_snapshots(all: Vec<core.Snapshot>) -> core.Snapshot {
+    let out = core.Snapshot {}
+    for s in all {
+        out.accounts.append_move(s.accounts.clone())
+        out.projects.append_move(s.projects.clone())
+        out.work_items.append_move(s.work_items.clone())
+        out.pull_requests.append_move(s.pull_requests.clone())
+        out.errors.append_move(s.errors.clone())
+        out.faults.append_move(s.faults.clone())
+    }
+    out.work_items.sort_by({ a, b => if a.changed > b.changed { .Less } else if a.changed == b.changed { .Equal } else { .Greater } })
+    out
+}
+
+/// Only the work items of the lists. A list that a service does not give is named as missing.
+pub fn items(found: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let out = core.ItemLists {}
+    for part in parts_of(found.clone()) {
+        let lists = match part.0 {
+            .AzureDevOps => core.load_items_with(part.1.clone(), skip),
+            .GitHub => github.gh_load_items(part.1.clone(), skip),
+            .GitLab => gitlab.items(part.1.clone(), skip),
+            .Jira => jira.items(part.1.clone(), skip),
+        }
+        out.items.append_move(lists.items.clone())
+        out.missing.append_move(lists.missing.clone())
+        out.again = out.again || lists.again
+    }
+    out
+}
+
+/// The home of the signed-in account. GitLab and Jira have one; Azure DevOps and GitHub do not have one in Blood yet.
+pub fn home(found: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let out = core.HomeLoad {}
+    for part in parts_of(found) {
+        out = match part.0 {
+            .GitLab => gitlab.home(part.1.clone(), ask.clone()),
+            .Jira => jira.home(part.1.clone(), ask.clone()),
+            _ => core.HomeLoad {},
+        }
+    }
+    out
+}
+
+/// What changed since the last pulse. Azure DevOps and Jira have one; the others are quiet.
+pub fn pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let out = core.Pulse {}
+    for part in parts_of(found) {
+        let one = match part.0 {
+            .AzureDevOps => core.load_pulse_with(part.1.clone(), ask.clone()),
+            .Jira => jira.pulse(part.1.clone(), ask.clone()),
+            _ => core.Pulse {},
+        }
+        out.items.append_move(one.items.clone())
+        out.whole.append_move(one.whole.clone())
+        out.threads.append_move(one.threads.clone())
+        out.looked.append_move(one.looked.clone())
+        out.trouble.append_move(one.trouble.clone())
+        if one.prs is .Some(mine) {
+            let joined: Vec<(core.PullRequest, u64)> = out.prs.clone().unwrap_or([])
+            joined.append_move(mine.clone())
+            out.prs = .Some(joined)
+        }
+    }
+    out
+}
+
+/// The detail of one pull request. GitHub, GitLab and Jira have one in their package.
+pub fn pr_detail(found: core.Import, pr: core.PullRequest, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match core.Provider.of(pr.org.clone()) {
+        .AzureDevOps => core.load_pr_detail_with(only(found, .AzureDevOps), pr.clone(), limits)?,
+        .GitHub => github.gh_load_files(only(found, .GitHub), pr.clone(), .None, limits)?,
+        .GitLab => gitlab.pr_detail(only(found, .GitLab), pr.clone(), limits)?,
+        .Jira => jira.pr_detail(only(found, .Jira), pr.clone(), limits)?,
+    }
+}
+
+/// One work item in detail.
+pub fn item_detail(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match core.Provider.of(wanted.org.clone()) {
+        .AzureDevOps => core.load_item_detail_with(only(found, .AzureDevOps), wanted.clone())?,
+        .GitHub => github.gh_load_detail(only(found, .GitHub), wanted.clone())?,
+        .GitLab => gitlab.item_detail(only(found, .GitLab), wanted.clone())?,
+        .Jira => jira.item_detail(only(found, .Jira), wanted.clone())?,
+    }
+}
+
+/// One read, sent to the service of its org. A read that names no org goes to Azure DevOps.
+pub fn read(found: core.Import, read: core.Read) -> core.Data needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let p = match read_org(read.clone()) { .Some(org) => core.Provider.of(org), .None => core.Provider.AzureDevOps }
+    match p {
+        .AzureDevOps => core.read_with(only(found, .AzureDevOps), read.clone())?,
+        .GitHub => match read {
+            .Form(item) => .Form(github.gh_load_form(only(found, .GitHub), item.clone())?),
+            .Contributors(keys) => .Contributors(github.gh_contributors(only(found, .GitHub), keys.clone())),
+            _ => fail not_wired(.GitHub, "this read"),
+        },
+        .GitLab => gitlab.read(only(found, .GitLab), read.clone())?,
+        .Jira => jira.read(only(found, .Jira), read.clone())?,
+    }
+}
+
+/// One answer to a request of a panel, from the service of its first place. Azure DevOps answers all of them.
+pub fn answer(found: core.Import, request: core.Request) -> core.Reply needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let p = match request {
+        .Sprints { place, .. } => core.Provider.of(place.org.clone()),
+        .SprintItems { place, .. } => core.Provider.of(place.org.clone()),
+        .Queries { place } => core.Provider.of(place.org.clone()),
+        .Run { place, .. } => core.Provider.of(place.org.clone()),
+        .FilterTasks { places, .. } => if places.is_empty() { core.Provider.AzureDevOps } else { core.Provider.of(places[0].org.clone()) },
+    }
+    match p {
+        .AzureDevOps => core.answer_with(only(found, .AzureDevOps), request.clone())?,
+        .GitHub => match request {
+            .Sprints { place, .. } => github.gh_load_plan(only(found, .GitHub), place.clone())?,
+            .SprintItems { place, sprint, .. } => github.gh_load_sprint_items(only(found, .GitHub), place.clone(), sprint.clone())?,
+            _ => fail not_wired(.GitHub, "this list"),
+        },
+        .GitLab => gitlab.answer(only(found, .GitLab), request.clone())?,
+        .Jira => jira.answer(only(found, .Jira), request.clone())?,
+    }
+}
+
+/// One change, sent to the service of its places. A change about more than one service is refused, with the reason.
+pub fn write(found: core.Import, write: core.Write, reviewed: i64) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    let services: Vec<core.Provider> = []
+    for place in core.Write.places(write.clone()) {
+        let p = core.Provider.of(place.org.clone())
+        if !services.contains(p) { services.push(p) }
+    }
+    match services.len() {
+        0 => fail core.WriteError.Plan(core.PlanError.NoChanges),
+        1 => match services[0] {
+            .AzureDevOps => core.write_with(only(found, .AzureDevOps), write.clone(), reviewed)?,
+            .GitLab => gitlab.write(only(found, .GitLab), write.clone(), reviewed)?,
+            .Jira => jira.write(only(found, .Jira), write.clone(), reviewed)?,
+            p => fail core.WriteError.Setup(core.has_no(p, "writes")),
+        },
+        _ => fail core.WriteError.Setup("this change is about more than one service. Do it for each service."),
+    }
+}

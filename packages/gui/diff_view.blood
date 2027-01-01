@@ -21,6 +21,8 @@ pub enum DiffAct {
     Pick { path: str, side: core.Side, line: u32, extend: bool },
     /// The mode changed: true for side by side.
     Split { on: bool },
+    /// A comment thread under a line was pressed.
+    Thread { id: u32 },
 }
 
 /// Longest product of the line counts that the line diff computes with a table; bigger files show as all removed then all added.
@@ -251,19 +253,74 @@ fn diff_ink(tok: DiffTok, t: kit.Tone) -> ui.Color {
     }
 }
 
-/// Lines of the viewer as a list. Each item is a file header or a line of an open file.
-/// Returns the items as `(block, row)`; a header has `row` equal to `std.u64.MAX`.
-pub fn diff_items(s: DiffState, blocks: [DiffBlock]) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
+/// A comment thread on one line of a file, on one side. `id` is what a press on the thread sends.
+pub struct DiffThread { pub id: u32, pub path: str, pub side: core.Side, pub line: u32, pub count: u32 }
+
+/// One item of the viewer: a file header, a line (unified) or a pair of lines (side by side), or the thread under a line.
+/// An index of `std.u64.MAX` means no row (or no thread) in that place.
+pub struct DiffItem { pub block: u64, pub left: u64, pub right: u64, pub header: bool, pub thread: u64 }
+
+/// Whether the row shows this line number on either side.
+fn diff_row_has_line(row: DiffRow, line: u32) -> bool {
+    row.old == line || row.new == line
+}
+
+/// The index of the thread on this row, or `std.u64.MAX` when the row has none.
+pub fn diff_thread_for(threads: [DiffThread], path: str, row: DiffRow) -> u64 {
+    let i: u64 = 0
+    let on_old = row.kind == .Removed
+    while i < threads.len() {
+        let t = threads[i].clone()
+        if t.path == path {
+            if (t.side == .Old && on_old && t.line == row.old) || (t.side == .New && !on_old && t.line == row.new) {
+                return i
+            }
+        }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+/// The items of the viewer for the state: each file header, then its lines when it is open. In side by side mode a
+/// line is a pair. A thread sits under the line it is on.
+pub fn diff_items(s: DiffState, blocks: [DiffBlock], threads: [DiffThread]) -> Vec<DiffItem> {
     let none = std.u64.MAX
+    let out: Vec<DiffItem> = []
     let b: u64 = 0
     while b < blocks.len() {
-        out.push((b, none))
-        if !s.collapsed.contains(blocks[b].path.clone()) {
-            let r: u64 = 0
-            while r < blocks[b].rows.len() {
-                out.push((b, r))
-                r += 1
+        let path = blocks[b].path.clone()
+        out.push(DiffItem { block: b, left: none, right: none, header: true, thread: none })
+        if !s.collapsed.contains(path.clone()) {
+            if s.mode == .Split {
+                let pairs = diff_split(blocks[b].rows.clone())
+                let k: u64 = 0
+                while k < pairs.len() {
+                    let (l, r) = pairs[k]
+                    out.push(DiffItem { block: b, left: l, right: r, header: false, thread: none })
+                    if l != none {
+                        let t = diff_thread_for(threads, path.clone(), blocks[b].rows[l].clone())
+                        if t != none {
+                            out.push(DiffItem { block: b, left: none, right: none, header: false, thread: t })
+                        }
+                    }
+                    if r != none {
+                        let t = diff_thread_for(threads, path.clone(), blocks[b].rows[r].clone())
+                        if t != none {
+                            out.push(DiffItem { block: b, left: none, right: none, header: false, thread: t })
+                        }
+                    }
+                    k += 1
+                }
+            } else {
+                let r: u64 = 0
+                while r < blocks[b].rows.len() {
+                    out.push(DiffItem { block: b, left: r, right: none, header: false, thread: none })
+                    let t = diff_thread_for(threads, path.clone(), blocks[b].rows[r].clone())
+                    if t != none {
+                        out.push(DiffItem { block: b, left: none, right: none, header: false, thread: t })
+                    }
+                    r += 1
+                }
             }
         }
         b += 1
@@ -271,45 +328,120 @@ pub fn diff_items(s: DiffState, blocks: [DiffBlock]) -> Vec<(u64, u64)> {
     out
 }
 
-/// The diff: every file with its header, then its lines when the file is open. A line press sends `Pick`.
-pub fn diff_view<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, blocks: [DiffBlock], row_h: f32, viewport_h: f32, top: f32, theme: kit.Theme, send: |DiffAct| -> Msg) {
+/// Opens the file of the reveal, finds the revealed line (or the file's header when the line is absent), and scrolls so
+/// that it sits a third of the way down the viewer. The reveal is cleared, so the scroll stays where it was put.
+pub fn diff_reveal_scroll(move s: DiffState, blocks: [DiffBlock], threads: [DiffThread], row_h: f32, viewport_h: f32) -> DiffState {
+    let (path, line) = match s.reveal.clone() {
+        .Some((p, l)) => (p, l),
+        .None => return s,
+    }
+    s.reveal = .None
+    let _ = s.collapsed.remove(path.clone())
+    s.visible = .Some(path.clone())
+    let items = diff_items(s.clone(), blocks.clone(), threads)
+    let at: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < items.len() {
+        let it = items[i].clone()
+        if !found && it.header && blocks[it.block].path == path && line.is_none() {
+            at = i
+            found = true
+        }
+        if !found && !it.header && it.thread == std.u64.MAX && it.left != std.u64.MAX && line.is_some() {
+            let n = line ?? 0
+            if blocks[it.block].path == path && diff_row_has_line(blocks[it.block].rows[it.left].clone(), n) {
+                at = i
+                found = true
+            }
+        }
+        i += 1
+    }
+    let top = at.to_f32() * row_h - viewport_h / 3.0
+    s.scroll = if top > 0.0 { top } else { 0.0 }
+    s
+}
+
+/// One cell of a diff line: the number and the text in their colours. A press picks the line on its side.
+fn diff_cell<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, row: DiffRow, present: bool, side: core.Side, path: str, row_h: f32, t: kit.Tone, send: |DiffAct| -> Msg) {
+    let line: u32 = if side == .Old { row.old } else { row.new }
+    let bg: Option<ui.Color> = if !present {
+        .None
+    } else {
+        match row.kind {
+            .Added => .Some(ui.Color.with_alpha(t.added, t.diff_add_line)),
+            .Removed => .Some(ui.Color.with_alpha(t.danger, t.diff_cut_line)),
+            .Same => .None,
+        }
+    }
+    let gutter = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second), bg })
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center }, |mut v| {
+        v.text("${key}-no", if present && line > 0 { "${line}" } else { "" }, gutter)
+        let pieces = diff_tokens(row.text.clone())
+        let k: u64 = 0
+        while k < pieces.len() {
+            let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(diff_ink(pieces[k].tok, t)), bg })
+            v.text("${key}-tok-${k}", pieces[k].text.clone(), ink)
+            k += 1
+        }
+    })
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Down { button, .. } => if button == .Left && present && line > 0 {
+                .Send(send(DiffAct.Pick { path: path.clone(), side, line, extend: ev.mods.shift }))
+            } else {
+                .Pass
+            },
+            _ => .Pass,
+        }
+    })
+}
+
+/// The viewer: every file with its header, then its lines when the file is open, unified or side by side. A header
+/// press opens or closes the file, a line press picks it, a thread press sends `Thread`. The scroll is `s.scroll`.
+pub fn diff_view<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, blocks: [DiffBlock], threads: [DiffThread], row_h: f32, viewport_h: f32, theme: kit.Theme, send: |DiffAct| -> Msg) {
     let t = theme.tone
-    let items = diff_items(s.clone(), blocks)
-    let (first, end) = table_window(top, row_h, viewport_h, items.len())
-    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - top, sticky: .None, count: items.len() }
+    let none = std.u64.MAX
+    let items = diff_items(s.clone(), blocks.clone(), threads.clone())
+    let (first, end) = table_window(s.scroll, row_h, viewport_h, items.len())
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - s.scroll, sticky: .None, count: items.len() }
     v.list(key, ui.Box { w: .Fill, h: .Fixed { pt: viewport_h } }, at, |mut v| {
         let i = first
         while i < end {
-            let (b, r) = items[i]
-            if r == std.u64.MAX {
-                let path = blocks[b].path.clone()
+            let it = items[i].clone()
+            let b = it.block
+            let path = blocks[b].path.clone()
+            if it.header {
                 let head = v.style(ui.Style { font: kit.label_font(), color: .Some(t.ink), bg: .Some(t.panel) })
-                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center }, |mut v| {
+                v.row("${key}-item-${i}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center }, |mut v| {
                     v.text("${key}-file-${i}", path.clone(), head)
-                    v.on_click(send(DiffAct.Collapse { path: path.clone() }))
+                })
+                v.on_click(send(DiffAct.Collapse { path: path.clone() }))
+            } else if it.thread != none {
+                let second = v.style(ui.Style { font: kit.label_font(), color: .Some(t.marker) })
+                let th = threads[it.thread].clone()
+                v.row("${key}-thread-${i}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center }, |mut v| {
+                    v.text("${key}-thread-text-${i}", "${th.count} comments", second)
+                })
+                v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                    match ev.kind {
+                        .Down { button, .. } => if button == .Left { .Send(send(DiffAct.Thread { id: th.id })) } else { .Pass },
+                        _ => .Pass,
+                    }
+                })
+            } else if s.mode == .Split {
+                let none_row = DiffRow { kind: .Same, old: 0, new: 0, text: "" }
+                let left = if it.left != none { blocks[b].rows[it.left].clone() } else { none_row.clone() }
+                let right = if it.right != none { blocks[b].rows[it.right].clone() } else { none_row }
+                v.row("${key}-item-${i}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
+                    diff_cell(mut v, "${key}-l-${i}", left.clone(), it.left != none, .Old, path.clone(), row_h, t, send)
+                    diff_cell(mut v, "${key}-r-${i}", right.clone(), it.right != none, .New, path.clone(), row_h, t, send)
                 })
             } else {
-                let row = blocks[b].rows[r].clone()
-                let bg: Option<ui.Color> = match row.kind {
-                    .Added => .Some(ui.Color.with_alpha(t.added, t.diff_add_line)),
-                    .Removed => .Some(ui.Color.with_alpha(t.danger, t.diff_cut_line)),
-                    .Same => .None,
-                }
-                let gutter = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second), bg })
-                let path = blocks[b].path.clone()
+                let row = blocks[b].rows[it.left].clone()
                 let side: core.Side = if row.kind == .Removed { .Old } else { .New }
-                let line: u32 = if side == .Old { row.old } else { row.new }
-                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center }, |mut v| {
-                    v.text("${key}-old-${i}", if row.old == 0 { "" } else { "${row.old}" }, gutter)
-                    v.text("${key}-new-${i}", if row.new == 0 { "" } else { "${row.new}" }, gutter)
-                    let pieces = diff_tokens(row.text.clone())
-                    let k: u64 = 0
-                    while k < pieces.len() {
-                        let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(diff_ink(pieces[k].tok, t)), bg })
-                        v.text("${key}-tok-${i}-${k}", pieces[k].text.clone(), ink)
-                        k += 1
-                    }
-                    v.on_click(send(DiffAct.Pick { path: path.clone(), side, line, extend: false }))
+                v.row("${key}-item-${i}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
+                    diff_cell(mut v, "${key}-c-${i}", row.clone(), true, side, path.clone(), row_h, t, send)
                 })
             }
             i += 1

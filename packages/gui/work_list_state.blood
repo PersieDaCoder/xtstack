@@ -12,6 +12,71 @@ pub enum Facet {
     Tag,
 }
 
+pub fn facets() -> Vec<Facet> { [Facet.Account, Facet.Org, Facet.Kind, Facet.State, Facet.Sprint, Facet.Person, Facet.Tag] }
+
+pub fn Facet.label(f: Facet) -> str {
+    match f {
+        .Account => "Account",
+        .Org => "Org",
+        .Kind => "Work item type",
+        .State => "State",
+        .Sprint => "Iteration",
+        .Person => "Assigned to",
+        .Tag => "Tags",
+    }
+}
+
+pub fn Facet.key(f: Facet) -> str {
+    match f {
+        .Account => "filter-account",
+        .Org => "filter-org",
+        .Kind => "filter-type",
+        .State => "filter-state",
+        .Sprint => "filter-sprint",
+        .Person => "filter-assignee",
+        .Tag => "filter-tag",
+    }
+}
+
+/// The values of an item for one facet.
+pub fn Facet.of(f: Facet, item: core.WorkItem) -> Vec<str> {
+    let out: Vec<str> = []
+    match f {
+        .Account => out.push(item.account.clone()),
+        .Org => out.push(item.org.clone()),
+        .Kind => out.push(item.kind.clone()),
+        .State => out.push(item.state.clone()),
+        .Sprint => out.push(last_segment(item.iteration.clone(), "\\")),
+        .Person => if item.assigned_to.is_empty() { out.push("Nobody") } else { out.push(item.assigned_to.clone()) },
+        .Tag => return tags_list(item.tags.clone()),
+    }
+    out
+}
+
+/// The part of a path after its last separator.
+pub fn last_segment(path: str, sep: str) -> str {
+    let parts = path.split(sep)
+    parts[parts.len() - 1].clone()
+}
+
+/// The tags of an item, trimmed, without the empty ones.
+pub fn tags_list(tags: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in tags.split(";") {
+        let c = t.trim()
+        if !c.is_empty() { out.push(c.clone()) }
+    }
+    out
+}
+
+/// Whether one of the values of the item is wanted.
+pub fn Facet.fits(f: Facet, item: core.WorkItem, want: std.BTreeSet<str>) -> bool {
+    for v in Facet.of(f, item) {
+        if want.contains(v.clone()) { return true }
+    }
+    false
+}
+
 @derive(Eq, Copy)
 pub struct Row {
     pub index: u64 = 0
@@ -19,29 +84,471 @@ pub struct Row {
     pub open: Option<bool> = .None
 }
 
-/// What the user can do in this area. Each worker adds the variants of its screens.
+/// The text that the search finds in an item: title, assignee, type and, for Jira, the key.
+pub fn haystack(item: core.WorkItem) -> str {
+    let key = if core.Provider.of(item.org.clone()) == core.Provider.Jira { core.item_name_of(item.org.clone(), item.id) } else { "" }
+    "${item.title} ${item.assigned_to} ${item.kind} ${key}".lower()
+}
+
+/// The gaps in the plan of an item, for a service that has a plan.
+pub fn work_plan_gaps(item: core.WorkItem) -> Vec<str> {
+    let out: Vec<str> = []
+    if !core.Provider.abilities(core.Provider.of(item.org.clone())).plan { return out }
+    if item.remaining_work.is_none() { out.push("Remaining") }
+    if item.original_estimate.is_none() { out.push("Estimate") }
+    if item.start_date.is_none() { out.push("Start") }
+    if item.finish_date.is_none() { out.push("Finish") }
+    out
+}
+
+pub fn work_missing_plan(item: core.WorkItem) -> bool {
+    work_plan_gaps(item).len() > 0
+}
+
+/// A typed search that names one item: a number or an item page. `None` for plain words.
+pub fn target_of_query(query: str) -> Option<(Option<str>, u32)> {
+    let digits = if query.starts_with("#") { query[1..query.len()].clone() } else { query.clone() }
+    let id: Option<u64> = try std.num.parse_u64(digits.clone())
+    if id is .Some(n) { return .Some((.None, n.to_u32())) }
+    if core.parse_page(query.clone()) is .Some((org, n, false)) { return .Some((.Some(org), n.to_u32())) }
+    .None
+}
+
+fn text_order(a: str, b: str) -> std.Ordering {
+    if a == b { .Equal } else if a < b { .Less } else { .Greater }
+}
+
+fn num_order(a: i64, b: i64) -> std.Ordering {
+    if a == b { .Equal } else if a < b { .Less } else { .Greater }
+}
+
+/// What the sort needs of one row of the list.
+pub struct WorkSortKey {
+    pub org: str = ""
+    pub id: i64 = 0
+    pub kind: str = ""
+    pub title: str = ""
+    pub state: str = ""
+    pub assignee: str = ""
+    pub gaps: i64 = 0
+    pub changed: i64 = 0
+}
+
+fn sort_key_of(item: core.WorkItem) -> WorkSortKey {
+    let when: i64 = core.millis(item.changed.clone()) ?? 0
+    WorkSortKey {
+        org: item.org.clone(),
+        id: item.id.to_i64(),
+        kind: item.kind.clone(),
+        title: item.title.clone(),
+        state: item.state.clone(),
+        assignee: item.assigned_to.clone(),
+        gaps: work_plan_gaps(item.clone()).len().to_i64(),
+        changed: when,
+    }
+}
+
+/// The order of two rows of the list, for the sort of one column.
+fn row_order(a: WorkSortKey, b: WorkSortKey, column: str) -> std.Ordering {
+    if column == "org" { return text_order(a.org.clone(), b.org.clone()) }
+    if column == "id" { return num_order(a.id, b.id) }
+    if column == "type" { return text_order(a.kind.clone(), b.kind.clone()) }
+    if column == "title" { return text_order(a.title.clone(), b.title.clone()) }
+    if column == "state" { return text_order(a.state.clone(), b.state.clone()) }
+    if column == "assignee" { return text_order(a.assignee.clone(), b.assignee.clone()) }
+    if column == "missing" { return num_order(a.gaps, b.gaps) }
+    let by_time = num_order(a.changed, b.changed)
+    if by_time != .Equal { return by_time }
+    let by_id = num_order(a.id, b.id)
+    if by_id != .Equal { return by_id }
+    text_order(a.org.clone(), b.org.clone())
+}
+
+/// The comparison of the sort, reversed for a descending sort.
+fn row_sorted(a: WorkSortKey, b: WorkSortKey, column: str, down: bool) -> std.Ordering {
+    let order = row_order(a, b, column)
+    if !down { return order }
+    match order {
+        .Less => .Greater,
+        .Greater => .Less,
+        .Equal => .Equal,
+    }
+}
+
+/// The list sorted by its column. Without a sort: the latest change first.
+pub fn resort_visible(mut s: App) {
+    let (column, down) = match s.sort.clone() {
+        .Some(pair) => pair,
+        .None => ("changed", true),
+    }
+    let keys: Vec<WorkSortKey> = []
+    for item in s.items.clone() {
+        keys.push(sort_key_of(item))
+    }
+    s.visible.sort_by({ a, b => row_sorted(keys[a].clone(), keys[b].clone(), column.clone(), down) })
+}
+
+
+/// What the user can do in the work list. Each variant is one action of the list.
 pub enum WorkMsg { Later }
 
-pub fn on_work(mut _s: App, move _msg: WorkMsg, mut _tx: Tx) {}
+pub fn on_work(mut s: App, move msg: WorkMsg, mut tx: Tx) {
+    match msg {
+        .Later => {},
+    }
+}
 
-// Stubs of the functions that other files call. Replace each one with its port; remove this line with the last one.
-pub fn App.deselect(mut _s: App, mut _tx: Tx) {}
-pub fn App.refilter(mut _s: App, mut _tx: Tx) {}
-pub fn App.is_outside(_s: App) -> bool { false }
-pub fn App.is_lookup(_s: App) -> bool { false }
-pub fn App.ignores_filters(_s: App) -> bool { false }
-pub fn App.show_edited(mut _s: App, mut _tx: Tx) {}
-pub fn App.search_key(mut _s: App, _ev: KeyPress, mut _tx: Tx) -> bool { false }
-pub fn App.sort_list(mut _s: App, _home: Screen, _column: str, _down: bool, mut _tx: Tx) {}
-pub fn App.sort_by(mut _s: App, _column: str, _down: bool, mut _tx: Tx) {}
-pub fn App.choices(_s: App, _facet: Facet) -> Vec<str> { [] }
-pub fn App.set_filter(mut _s: App, _facet: Facet, move _value: Option<str>, mut _tx: Tx) {}
-pub fn App.toggle_filter(mut _s: App, _facet: Facet, _value: str, mut _tx: Tx) {}
-pub fn App.clear_filters(mut _s: App, mut _tx: Tx) {}
-pub fn App.is_filtered(_s: App) -> bool { false }
-pub fn App.listed_len(_s: App) -> u64 { 0 }
-pub fn App.rows_in(_s: App, _home: Screen) -> u64 { 0 }
-pub fn App.row_in(_s: App, _home: Screen, _at: u64) -> u64 { 0 }
-pub fn App.listed_at(_s: App, _at: u64) -> Option<u64> { .None }
-pub fn App.listed_position(_s: App, _index: u64) -> Option<u64> { .None }
-pub fn App.select_item(mut _s: App, _index: u64, mut _tx: Tx) {}
+/// Puts the cursor of a list on the row that the item is in, or clears it.
+pub fn App.list_cursor(mut s: App, home: Screen, cursor: Option<u64>) {
+    match home {
+        .Sprint => s.board.table.cursor = cursor,
+        .Query => s.queries.table.cursor = cursor,
+        .PrList => s.pr_table.cursor = cursor,
+        _ => s.table.cursor = cursor,
+    }
+}
+
+/// Clears the selection of a list, as a new list does.
+pub fn App.list_reset(mut s: App, home: Screen) {
+    match home {
+        .Sprint => {
+            s.board.table.cursor = .None
+            s.board.table.anchor = .None
+        },
+        .Query => {
+            s.queries.table.cursor = .None
+            s.queries.table.anchor = .None
+        },
+        .PrList => {
+            s.pr_table.cursor = .None
+            s.pr_table.anchor = .None
+        },
+        _ => {
+            s.table.cursor = .None
+            s.table.anchor = .None
+        },
+    }
+}
+
+/// Gives a list its sort, as a click on a column does.
+pub fn App.list_set_sort(mut s: App, home: Screen, column: str, down: bool) {
+    match home {
+        .Sprint => s.board.table.sort = .Some((column.clone(), down)),
+        .Query => s.queries.table.sort = .Some((column.clone(), down)),
+        .PrList => s.pr_table.sort = .Some((column.clone(), down)),
+        _ => s.table.sort = .Some((column.clone(), down)),
+    }
+}
+
+/// Leaves the open item: it is kept as a draft, and the list keeps no row of it.
+pub fn App.deselect(mut s: App, mut tx: Tx) {
+    s.park(mut tx)
+    s.selected = .None
+    s.origin = .None
+    s.trail.clear()
+    s.item_open = false
+    let home = s.home
+    s.list_reset(home)
+    if s.screen == .Item {
+        s.screen = s.home
+    }
+}
+
+/// Filters and sorts the list again. The open item stays in view, or the next row takes its place.
+pub fn App.refilter(mut s: App, mut tx: Tx) {
+    let query = s.search.value.trim().lower()
+    let target = target_of_query(query.clone())
+    let old: Vec<u64> = s.visible.clone()
+    s.visible = []
+    let scope: Vec<u64> = []
+    if s.work_filter.keys is .Some(keys) {
+        for i in 0..s.items.len() {
+            let key = s.item_key(i)
+            let item = s.items[i].clone()
+            if !s.deleted.contains(key.clone()) && keys.contains(key.clone()) && s.in_project(item.org.clone(), item.project.clone()) {
+                scope.push(i)
+            }
+        }
+    } else {
+        for i in 0..s.listed {
+            if s.item_in_scope(i) { scope.push(i) }
+        }
+    }
+    s.in_scope = scope.len()
+    let edited: std.BTreeSet<str> = if s.only_edited { s.edited_keys() } else { std.BTreeSet.new() }
+    s.only_edited = s.only_edited && !edited.is_empty()
+    let pool: Vec<u64> = []
+    if target.is_some() || s.only_edited {
+        for i in 0..s.items.len() {
+            if !s.deleted.contains(s.item_key(i)) { pool.push(i) }
+        }
+    } else {
+        pool = scope
+    }
+    let gaps: u64 = 0
+    for i in pool {
+        let item = s.items[i].clone()
+        let key = s.item_key(i)
+        if s.only_edited {
+            if edited.contains(key.clone()) { s.visible.push(i) }
+            continue
+        }
+        if target is .Some((org, id)) {
+            let org_ok = match org {
+                .Some(o) => item.org.eq_ignore_ascii_case(o),
+                .None => true,
+            }
+            if item.id == id && org_ok { s.visible.push(i) }
+            continue
+        }
+        let fits_all = true
+        for (facet, want) in s.filters.entries_cloned() {
+            if !Facet.fits(facet, item.clone(), want) { fits_all = false }
+        }
+        if !fits_all || (!query.is_empty() && !s.haystack[i].contains(query.clone())) {
+            continue
+        }
+        let gap = work_missing_plan(item.clone())
+        if gap { gaps += 1 }
+        if gap || !s.missing_plan { s.visible.push(i) }
+    }
+    s.in_plan_gap = gaps
+    resort_visible(mut s)
+    s.keep_near(old, mut tx)
+}
+
+
+/// Keeps the open item in view after a filter: the row near it takes its place when it is gone.
+pub fn App.keep_near(mut s: App, old: Vec<u64>, mut tx: Tx) {
+    let index = match s.selected_index() {
+        .Some(i) => i,
+        .None => return,
+    }
+    let key = s.item_key(index)
+    if s.home != .Work || s.screen == .Item || s.visible.contains(index) || s.is_edited(key.clone()) {
+        return
+    }
+    let before: u64 = 0
+    for i in old {
+        if i == index { break }
+        if s.visible.contains(i) { before += 1 }
+    }
+    let near: Option<u64> = if before < s.visible.len() {
+        .Some(s.visible[before])
+    } else if s.visible.len() > 0 {
+        .Some(s.visible[s.visible.len() - 1])
+    } else {
+        .None
+    }
+    match near {
+        .Some(n) => s.select_item(n, mut tx),
+        .None => {
+            s.selected = .None
+            s.draft = .None
+            s.list_reset(.Work)
+        },
+    }
+}
+
+/// The open item is not in the list that the filters show.
+pub fn App.is_outside(s: App) -> bool {
+    if s.home != .Work { return false }
+    match s.selected_index() {
+        .Some(i) => !s.visible.contains(i),
+        .None => false,
+    }
+}
+
+/// The search names one item.
+pub fn App.is_lookup(s: App) -> bool {
+    match target_of_query(s.search.value.trim().lower()) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// A lookup of one item shows it even when the filters would hide it.
+pub fn App.ignores_filters(s: App) -> bool {
+    s.is_lookup() && (!s.filters.is_empty() || s.missing_plan || s.project.is_some())
+}
+
+/// Shows the items that the user changed here, on the list.
+pub fn App.show_edited(mut s: App, mut tx: Tx) {
+    s.only_edited = !s.only_edited
+    if s.screen == .Work {
+        s.refilter(mut tx)
+    } else {
+        s.go(.Work, mut tx)
+        s.only_edited = true
+        s.refilter(mut tx)
+    }
+}
+
+/// Keys of the search field: down or enter moves to the list, escape clears the search.
+pub fn App.search_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    match ev.key {
+        .Down if !ev.mods.cmd => s.search_moves(false, mut tx),
+        .Enter if !ev.mods.cmd => s.search_moves(true, mut tx),
+        .Escape if !s.search.value.is_empty() => {
+            s.search.set("")
+            s.refilter(mut tx)
+        },
+        .Escape => s.focus_screen(mut tx),
+        _ => return false,
+    }
+    true
+}
+
+/// Enter or down in the search: one item found opens, otherwise the first row is selected.
+fn App.search_moves(mut s: App, enter: bool, mut tx: Tx) {
+    if enter && s.visible.len() == 1 {
+        let only = s.visible[0]
+        s.open_item(only, mut tx)
+    }
+    let selected_in = match s.selected_index() {
+        .Some(i) => s.visible.contains(i),
+        .None => false,
+    }
+    if !selected_in && s.visible.len() > 0 {
+        let first = s.visible[0]
+        s.select_item(first, mut tx)
+    }
+    s.focus_screen(mut tx)
+}
+
+/// Sorts one list by a column, as a click on its header does.
+pub fn App.sort_list(mut s: App, home: Screen, column: str, down: bool, mut tx: Tx) {
+    s.list_set_sort(home, column.clone(), down)
+    match home {
+        .Sprint => s.sort_board(column.clone(), down, mut tx),
+        .Query => s.sort_results(column.clone(), down, mut tx),
+        .PrList => s.sort_prs(column.clone(), down, mut tx),
+        _ => s.sort_by(column.clone(), down, mut tx),
+    }
+}
+
+pub fn App.sort_by(mut s: App, column: str, down: bool, mut tx: Tx) {
+    s.sort = .Some((column.clone(), down))
+    resort_visible(mut s)
+}
+
+/// The values of a facet in the items of the project, in order, without repeats.
+pub fn App.choices(s: App, facet: Facet) -> Vec<str> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in s.items.clone() {
+        if s.in_project(item.org.clone(), item.project.clone()) {
+            for v in move Facet.of(facet, item.clone()) {
+                seen.insert(move v)
+            }
+        }
+    }
+    seen.to_vec_cloned()
+}
+
+/// Sets the only value of a facet, or clears the facet.
+pub fn App.set_filter(mut s: App, facet: Facet, move value: Option<str>, mut tx: Tx) {
+    match value {
+        .Some(v) => {
+            let set: std.BTreeSet<str> = std.BTreeSet.new()
+            set.insert(move v)
+            s.filters.insert(facet, move set)
+        },
+        .None => {
+            let _ = s.filters.remove(facet)
+        },
+    }
+    s.open_menu = .None
+    s.refilter(mut tx)
+}
+
+/// Adds or removes one value of a facet.
+pub fn App.toggle_filter(mut s: App, facet: Facet, value: str, mut tx: Tx) {
+    let want: std.BTreeSet<str> = match s.filters.get_cloned(facet) {
+        .Some(w) => w,
+        .None => std.BTreeSet.new(),
+    }
+    let removed = want.remove(value.clone())
+    if !removed { want.insert(value.clone()) }
+    if want.is_empty() {
+        let _ = s.filters.remove(facet)
+    } else {
+        s.filters.insert(facet, move want)
+    }
+    s.refilter(mut tx)
+}
+
+/// Clears every filter and the search, and the filters of the search of people.
+pub fn App.clear_filters(mut s: App, mut tx: Tx) {
+    s.filters.clear()
+    s.missing_plan = false
+    s.only_edited = false
+    s.search.set("")
+    s.work_filter.reset_results()
+    s.clear_work_filter_inputs(mut tx)
+    s.refilter(mut tx)
+}
+
+pub fn App.is_filtered(s: App) -> bool {
+    !s.filters.is_empty() || s.missing_plan || s.only_edited || !s.search.value.is_empty() || s.work_filter.active.is_some()
+}
+
+pub fn App.listed_len(s: App) -> u64 { s.rows_in(s.home) }
+
+/// The rows that a list shows.
+pub fn App.rows_in(s: App, home: Screen) -> u64 {
+    match home {
+        .Sprint => s.board.rows.len(),
+        .Query => s.queries.rows.len(),
+        _ => s.visible.len(),
+    }
+}
+
+/// The row at a position of a list, with its depth and its branch.
+pub fn App.nested_row(s: App, home: Screen, at: u64) -> Row {
+    match home {
+        .Sprint => s.board.rows[at].clone(),
+        .Query => s.queries.rows[at].clone(),
+        _ => Row { index: s.visible[at], depth: 0, open: .None },
+    }
+}
+
+pub fn App.row_in(s: App, home: Screen, at: u64) -> u64 { s.nested_row(home, at).index }
+
+/// The item at a position of the list that is on the screen.
+pub fn App.listed_at(s: App, at: u64) -> Option<u64> {
+    if at < s.listed_len() { .Some(s.row_in(s.home, at)) } else { .None }
+}
+
+/// The position of an item in the list that is on the screen.
+pub fn App.listed_position(s: App, index: u64) -> Option<u64> {
+    let n = s.listed_len()
+    for at in 0..n {
+        if s.listed_at(at) is .Some(v) {
+            if v == index { return .Some(at) }
+        }
+    }
+    .None
+}
+
+/// Opens an item as the selection of the list: the draft of the item comes back, or a new one.
+pub fn App.select_item(mut s: App, index: u64, mut tx: Tx) {
+    let key = s.item_key(index)
+    if s.selected is .Some(k) {
+        if k == key { return }
+    }
+    s.park(mut tx)
+    let parked = s.parked.remove(key.clone())
+    let draft = match parked {
+        .Some(d) => d,
+        .None => Draft.new(s.items[index].clone()),
+    }
+    s.draft = .Some(draft)
+    s.open_menu = .None
+    s.notice = .None
+    let home = s.home
+    let at = s.listed_position(index)
+    s.list_cursor(home, at)
+    s.selected = .Some(key)
+    if s.can_write() { s.need_item_choices(index, mut tx) }
+    s.need_avatars(mut tx)
+}

@@ -65,6 +65,12 @@ pub struct Dash {
     pub moved: Option<f64> = .None
 }
 
+/// Takes the clock of the host and its offset from the context of the message (the hub sets them in Tx).
+pub fn App.sync_clock(mut s: App, tx: Tx) {
+    s.dash.wall = tx.now
+    s.dash.offset = tx.offset
+}
+
 /// A day in milliseconds.
 const HOME_DAY: i64 = 86400000
 
@@ -86,10 +92,13 @@ pub enum HomeMsg {
     OpenItem(core.ItemRef),
     /// Asks for the lists again after a failed read.
     Retry,
+    /// Shows the rows of all projects, for the count of the rows in other projects.
+    Elsewhere,
     Step(bool),
 }
 
 pub fn on_home(mut s: App, move msg: HomeMsg, mut tx: Tx) {
+    s.sync_clock(tx)
     match msg {
         .Choose(id) => s.choose_row(id, mut tx),
         .Open(id) => s.open_row(id, mut tx),
@@ -100,6 +109,14 @@ pub fn on_home(mut s: App, move msg: HomeMsg, mut tx: Tx) {
         .OpenPr { key, thread, page } => s.open_home_pr(key, thread, page, mut tx),
         .OpenItem(item) => s.open_home_item(item, mut tx),
         .Retry => s.read_home(mut tx),
+        .Elsewhere => {
+            s.choose_project(ALL_PROJECTS, mut tx)
+            if s.screen == .Home {
+                s.focus_screen(mut tx)
+            } else {
+                s.show(.Home, mut tx)
+            }
+        },
         .Step(forward) => { let _ = s.step_group(forward, mut tx) },
     }
 }
@@ -266,8 +283,10 @@ pub fn App.restore(mut s: App, move stored: Stored, mut tx: Tx) {
             s.dash.since = .Some(home_clock_at(s, at))
         }
     }
-    // TODO(split panes, tabs, drafts): widths.load, tabs.load and take_drafts are not in the shared folder yet.
+    let widths_now = std.mem.replace(mut s.widths, Widths {})
+    s.widths = Widths.load(move widths_now, stored.settings.widths.clone())
     s.dash.settings = stored.settings
+    ProjectTabs.load(mut s.tabs, s.dash.settings.tabs.clone())
     s.font_applied = .None
     s.apply_all_table_prefs(mut tx)
     s.theme = s.dash.settings.dark
@@ -290,6 +309,7 @@ pub fn App.restore(mut s: App, move stored: Stored, mut tx: Tx) {
         s.dash.data = .Some(cached.data)
         s.relook_prs(mut tx)
     }
+    s.take_drafts(stored.drafts.clone(), mut tx)
     if stored.problems.len() > 0 {
         s.notice = .Some(stored.problems[0].clone())
     }
@@ -341,11 +361,8 @@ priv fn home_ask_with(mut s: App, due: core.Due, move changed: Vec<(str, u32)>, 
     tx.run(.Home(ask))
 }
 
-/// The two demo reads of Home (demo_home.rs::home). Not ported yet: the demo of the app fills the lists here.
-priv fn home_demo_pair(_s: App) -> (core.HomeData, core.HomeData) { (core.HomeData {}, core.HomeData {}) }
-
 pub fn App.demo_home(mut s: App, mut tx: Tx) {
-    let (old, new) = home_demo_pair(s)
+    let (old, new) = home(s)
     let lens = home_lens(s, s.now())
     let earlier = home_lens(s, s.now() - 3600000)
     let first = core.look(old, core.Marks {}, earlier)
@@ -491,7 +508,7 @@ pub fn App.saw_pr(mut s: App, mut tx: Tx) {
         return
     }
     let key = pr.key()
-    // TODO(notifications): read_told takes gui.Target here; the Home target is core.Target.Pr(key).
+    s.read_told(core.Target.Pr(key.clone()), mut tx)
     if s.dash.data is .Some(data) {
         let marks = std.mem.replace(mut s.dash.marks, core.Marks {})
         s.dash.marks = core.Marks.opened_pr(move marks, data.clone(), key)
@@ -512,7 +529,7 @@ pub fn App.acted_on_pr(mut s: App, mut tx: Tx) {
 pub fn App.saw_item(mut s: App, index: u64, mut tx: Tx) {
     let org = s.items[index].org.clone()
     let id = s.items[index].id
-    // TODO(notifications): read_told takes core.Target.Item(item) once the signature is fixed.
+    s.read_told(core.Target.Item(s.items[index].reference()), mut tx)
     if s.dash.data is .Some(data) {
         let marks = std.mem.replace(mut s.dash.marks, core.Marks {})
         s.dash.marks = core.Marks.opened_item(move marks, data.clone(), org, id)
@@ -790,6 +807,7 @@ pub fn App.read_quietly(mut s: App, mut tx: Tx) {
 
 /// Called each second while the window is open. A wait of Pace is over by the next tick.
 pub fn App.tick_home(mut s: App, mut tx: Tx) {
+    s.sync_clock(tx)
     if s.dash.thread_due is .Some(id) && s.detail.is_some() && !s.pr_loading {
         s.dash.thread_due = .None
         s.show_thread(id, mut tx)
@@ -811,7 +829,7 @@ pub fn App.tick_home(mut s: App, mut tx: Tx) {
 
 /// Saves the widths of the panes once they stop moving, for one second.
 pub fn App.tick_widths(mut s: App, now: f64, mut tx: Tx) {
-    if !s.dash.keeper {
+    if !s.dash.keeper || Widths.save(s.widths.clone()) == s.dash.settings.widths {
         s.dash.moved = .None
         return
     }
@@ -829,6 +847,6 @@ pub fn App.tick_widths(mut s: App, now: f64, mut tx: Tx) {
 }
 
 pub fn App.keep_settings(mut s: App, mut tx: Tx) {
-    // TODO(split panes): s.dash.settings.widths = widths.save() once Widths has save.
+    s.dash.settings.widths = Widths.save(s.widths.clone())
     s.keep(.Settings(s.dash.settings.clone()), mut tx)
 }

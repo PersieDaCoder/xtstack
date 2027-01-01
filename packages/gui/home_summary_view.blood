@@ -1,9 +1,228 @@
-/// Ported from `home/home_summary_view.rs`.
+/// Ported from `home/home_summary_view.rs`: the strip with the count of what needs the user, the flow and the due dates.
 namespace gui
 
-pub struct SummaryStep {
-    pub name: str = ""
-    pub count: u64 = 0
-    pub ink: ui.Color
-    pub first: Option<str> = .None
+/// Home fields are rounded cards with a hairline.
+pub const HOME_CARD: f32 = 12.0
+pub const HOME_GAP: f32 = 16.0
+const SUMMARY_SPAN: f32 = 2880.0
+
+/// The padding of a summary field. It is the same on a small window.
+pub fn home_pad(tight: bool) -> f32 {
+    16.0
+}
+
+/// Minutes since the row was last touched, or `None` when the row has no time.
+priv fn summary_minutes(now: i64, row: core.HomeRow) -> Option<f32> {
+    let when = row.when.clone()?
+    let at = core.millis(when)?
+    let m = ((now - at).to_f32()) / 60000.0
+    if m < 0.0 { .Some(0.0) } else { .Some(m) }
+}
+
+/// The place of a time on the scale of the strip: 0 is now, 1 is the end of the scale.
+priv fn summary_place(minutes: f32) -> f32 {
+    1.0 - std.f32.ln(1.0 + std.num.min(minutes, SUMMARY_SPAN)) / std.f32.ln(1.0 + SUMMARY_SPAN)
+}
+
+/// The cause of a row in the strip of causes, by its index in `SUMMARY_CAUSES`.
+priv fn summary_cause(reason: core.Reason) -> Option<u64> {
+    match reason {
+        .Comments { .. } => .Some(0),
+        .CheckFailed { .. } => .Some(1),
+        .Conflict => .Some(2),
+        .AuthorAnswered { .. } => .Some(3),
+        .Required => .Some(4),
+        _ => .None,
+    }
+}
+
+/// The cause names: one word for one row, and the plural for more.
+pub const SUMMARY_CAUSES: [(str, str); 5] = [
+    ("to answer", "to answer"),
+    ("failed check", "failed checks"),
+    ("conflict", "conflicts"),
+    ("author reply", "author replies"),
+    ("to review", "to review"),
+]
+
+/// The rows that wait for the user, in the order of Home.
+priv fn summary_waiting(s: App) -> Vec<core.HomeRow> {
+    let out: Vec<core.HomeRow> = []
+    for group in s.dash.view.groups {
+        for row in group.rows {
+            if row.reason.needs_me() {
+                out.push(row.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn summary_severe(reason: core.Reason) -> bool {
+    match reason {
+        .CheckFailed { .. } | .Conflict => true,
+        _ => false,
+    }
+}
+
+/// The count of what needs the user, the time it waited and the causes.
+pub fn home_hero(s: App, theme: kit.Theme, mut v: ui.View<Msg>, tight: bool) {
+    let t = theme.tone
+    let now = s.now()
+    let rows = summary_waiting(s)
+    let untimed: u64 = 0
+    for row in rows.clone() {
+        if summary_minutes(now, row).is_none() {
+            untimed += 1
+        }
+    }
+    let fresh = if s.dash.view.fresh == 0 {
+        "Nothing new"
+    } else if s.dash.since is .Some(at) {
+        "${s.dash.view.fresh} new since ${at}"
+    } else {
+        "${s.dash.view.fresh} new"
+    }
+    let pad_x: f32 = if tight { 12.0 } else { 16.0 }
+    let pad_y: f32 = if tight { 10.0 } else { 16.0 }
+    let gap: f32 = if tight { 6.0 } else { 8.0 }
+    v.col("home-hero", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(pad_x, pad_y), gap }, |mut v| {
+        let snow = v.style(ui.Style { font: if tight { kit.figure_font() } else { kit.figure_big_font() }, color: .Some(t.on_hero) })
+        let pale = v.style(ui.Style { font: kit.body_font(), color: .Some(t.on_hero_muted) })
+        let title = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.on_hero) })
+        v.text("home-hero-title", "Needs you", title)
+        v.row("home-hero-body", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_XXL, align: .End }, |mut v| {
+            v.col("home-hero-count", ui.Box { w: .Fixed { pt: if tight { 0.0 } else { 140.0 } }, h: .Hug, gap: kit.SPACE_XXS }, |mut v| {
+                v.text("home-need", "${s.dash.view.need_you}", snow)
+                v.text("home-fresh", fresh, pale)
+            })
+            if !tight {
+                v.col("home-hero-side", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
+                    if rows.is_empty() {
+                        v.text("home-hero-empty", "All clear. No pull request waits for you.", pale)
+                    } else {
+                        let waited = if untimed > 0 { "Time waited \u{00B7} ${untimed} untimed" } else { "Time waited" }
+                        v.text("home-hero-waited", waited, pale)
+                        // The scale of the time waited: one mark for each pull request that waits.
+                        v.row("home-waits", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, |mut v| {
+                            for row in rows.clone() {
+                                let place = match summary_minutes(now, row.clone()) {
+                                    .Some(m) => summary_place(m),
+                                    .None => 1.0,
+                                }
+                                let ink = if summary_severe(row.reason.clone()) { t.on_hero_danger } else { t.on_hero_marker }
+                                v.col("home-wait-mark", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, min_h: 0.0 }, |mut v| {
+                                    let _ = place
+                                    let _ = ink
+                                })
+                            }
+                        })
+                    }
+                })
+            }
+        })
+        v.row("home-causes", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+            for i in 0..SUMMARY_CAUSES.len() {
+                let mine: Vec<core.HomeRow> = []
+                for row in rows.clone() {
+                    if summary_cause(row.reason.clone()) == .Some(i) {
+                        mine.push(row.clone())
+                    }
+                }
+                if mine.len() > 0 {
+                    let first = mine[0].clone()
+                    let (one, many) = SUMMARY_CAUSES[i]
+                    let word = if mine.len() == 1 { one } else { many }
+                    let text = "${mine.len()} ${word}"
+                    let id = row_id(first.clone())
+                    let severe = summary_severe(first.reason.clone())
+                    let warm = match first.reason {
+                        .Comments { .. } | .AuthorAnswered { .. } => true,
+                        _ => false,
+                    }
+                    let ink = if severe { t.on_hero_danger } else if warm { t.on_hero_marker } else { t.on_hero_muted }
+                    let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.on_hero) })
+                    kit.pill(mut v, "home-cause-${i}", text, .Quiet, theme, Msg.Home(.Jump(id)))
+                    let _ = (st, ink)
+                }
+            }
+            v.row("home-causes-fill", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+            if s.dash.view.elsewhere > 0 {
+                kit.pill(mut v, "home-elsewhere", "${s.dash.view.elsewhere} in other projects", .Quiet, theme, Msg.Home(.Elsewhere))
+            }
+        })
+    })
+}
+
+priv fn summary_step_count(s: App, check: fn(core.Reason) -> bool) -> u64 {
+    let out: u64 = 0
+    for group in s.dash.view.groups {
+        if group.kind == .MyPrs {
+            for row in group.rows {
+                if check(row.reason.clone()) {
+                    out += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// My open pull requests: the steps of the flow, with a count for each.
+pub fn home_flow(s: App, theme: kit.Theme, mut v: ui.View<Msg>, tight: bool) {
+    let t = theme.tone
+    let waiting = s.dash.view.waiting.len()
+    let blocked = summary_step_count(s, { r => summary_severe(r) })
+    let answer = summary_step_count(s, { r => match r { .Comments { .. } => true, _ => false } })
+    let ready = summary_step_count(s, { r => match r { .Ready => true, _ => false } })
+    let drafts: u64 = 0
+    for group in s.dash.view.groups {
+        drafts += group.idle
+    }
+    drafts = if drafts > waiting { drafts - waiting } else { 0 }
+    let open = waiting + blocked + answer + ready + drafts
+    let total = if drafts == 0 { "${open} open" } else { "${open} open, ${drafts} draft${if drafts == 1 { "" } else { "s" }}" }
+    let heading = if tight { "Pull requests" } else { "My pull requests" }
+    v.col("home-flow", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(home_pad(tight), home_pad(tight)), gap: kit.SPACE_MD }, |mut v| {
+        let title = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.ink) })
+        let quiet = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.second) })
+        v.row("home-flow-head", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+            v.text("home-flow-title", heading, title)
+            v.row("home-flow-fill", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+            v.text("home-flow-total", total, quiet)
+        })
+        let steps: [(str, u64, ui.Color, u64); 4] = [
+            ("In review", waiting, t.ink, 0),
+            ("To answer", answer, t.marker, 1),
+            ("Blocked", blocked, t.danger, 2),
+            ("Ready", ready, t.active, 3),
+        ]
+        for i in 0..steps.len() {
+            let (name, count, ink0, _) = steps[i]
+            let ink = if count == 0 { t.second } else { ink0 }
+            let st = v.style(ui.Style { font: kit.figure_small_font(), color: .Some(ink) })
+            let label = v.style(ui.Style { font: kit.body_font(), color: .Some(if count == 0 { t.second } else { t.ink }) })
+            v.row("home-step-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_DENSE, align: .Center }, |mut v| {
+                v.text("home-step-count-${i}", "${count}", st)
+                v.text("home-step-name-${i}", name, label)
+            })
+        }
+    })
+}
+
+/// The whole strip of Home: what needs the user, the flow and the due dates.
+/// The width of the sidebar, which the Home layout takes from the window.
+priv fn home_rail(s: App) -> f32 {
+    if s.dash.settings.sidebar_open { 240.0 } else { 48.0 }
+}
+
+pub fn home_strip(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let tight = cx.w - home_rail(s) < 1056.0 || cx.h < 760.0
+    let height = if cx.h >= 720.0 { 256.0 } else { 228.0 }
+    v.row("home-strip", ui.Box { w: .Fill, h: .Fixed { pt: height }, gap: 0.0 }, |mut v| {
+        home_hero(s, cx.theme, mut v, tight)
+        home_flow(s, cx.theme, mut v, tight)
+        home_due(s, cx.theme, mut v, tight)
+    })
 }

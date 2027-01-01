@@ -66,10 +66,109 @@ pub struct ProjectTabs {
     pub open: Vec<str> = []
     pub active: str = ALL_PROJECTS
     pub views: Map<str, TabView> = Map.new()
-    pub drag: TabDragState = TabDragState {}
+    pub drag: TabsDrag = TabsDrag {}
     /// The active tab must come into view.
     pub reveal: bool = false
     pub width: f32 = 0.0
+}
+
+
+/// The drag of a project tab by the pointer. `held` is the tab that the pointer pressed.
+pub struct TabsDrag {
+    pub held: Option<str> = .None
+    /// The strip place of the held tab, where All projects is 0.
+    pub from: u64 = 0
+    /// The x of the pointer where it went down.
+    pub press_x: f32 = 0.0
+    /// True once the pointer went past the slop. A press without it is a click.
+    pub active: bool = false
+    /// The strip place that the held tab would take now.
+    pub to: u64 = 0
+}
+
+/// The travel in points before a press becomes a drag (rune's `TAB_DRAG_SLOP`).
+pub const TABS_DRAG_SLOP: f32 = 4.0
+/// The widths of the tabs, as the view draws them (the values of the project tabs view).
+pub const TABS_MIN_W: f32 = 116.0
+pub const TABS_MAX_W: f32 = 236.0
+pub const TABS_FULL_W: f32 = 190.0
+pub const TABS_ALL_W: f32 = 156.0
+pub const TABS_ALL_TIGHT_W: f32 = 36.0
+/// The gap between tabs (the value of `kit.SPACE_XS`).
+pub const TABS_GAP: f32 = 4.0
+/// The part of the top band that is not the strip on the right: the bell, at its minimum width of 28 points.
+pub const TABS_BELL_MIN_W: f32 = 28.0
+/// The height of a tab (`kit.TAB_H`), also the width of the picker button.
+pub const TABS_H: f32 = 32.0
+
+/// The room for the strip: the window less the rail and the bell.
+pub fn App.tabs_room(s: App) -> f32 {
+    let room = s.window - s.rail_w(s.window) - TABS_BELL_MIN_W - TABS_GAP
+    if room > 0.0 { room } else { 0.0 }
+}
+
+/// The width of All projects, the width of the other tabs, and whether the tabs show only their icons.
+pub fn App.tabs_widths(s: App) -> (f32, f32, bool) {
+    let room = s.tabs_room() - TABS_H - TABS_GAP
+    let n: u64 = s.tabs.strip().len() - 1
+    let icon_only = s.tabs.strip().len() > 1 && tab_shrink_width(room, n, 1, TABS_ALL_W, TABS_MIN_W, TABS_MAX_W, TABS_GAP) < TABS_FULL_W
+    let all_w = if icon_only { TABS_ALL_TIGHT_W } else { TABS_ALL_W }
+    (all_w, tab_shrink_width(room, n, 1, all_w, TABS_MIN_W, TABS_MAX_W, TABS_GAP), icon_only)
+}
+
+/// The pitches of the tabs along the strip: each tab's width and the gap after it, All projects first.
+pub fn App.tabs_pitches(s: App) -> Vec<f32> {
+    let (all_w, width, _) = s.tabs_widths()
+    let out: Vec<f32> = [all_w + TABS_GAP]
+    for i in 1..s.tabs.strip().len() {
+        out.push(width + TABS_GAP)
+    }
+    out
+}
+
+/// The pointer went down on a tab. All projects cannot be dragged.
+pub fn App.tabs_press(mut s: App, id: str, x: f32, mut tx: Tx) {
+    if id == ALL_PROJECTS { return }
+    let strip = s.tabs.strip()
+    for i in 0..strip.len() {
+        if strip[i] == id {
+            s.tabs.drag = TabsDrag { held: .Some(id.clone()), from: i, press_x: x, active: false, to: i }
+        }
+    }
+}
+
+/// The pointer moved while it holds a tab: past the slop the tab follows the pointer and takes its new place.
+pub fn App.tabs_drag_move(mut s: App, x: f32, mut tx: Tx) {
+    if s.tabs.drag.held.is_none() { return }
+    let along = x - s.tabs.drag.press_x
+    if !s.tabs.drag.active {
+        let size = if along < 0.0 { 0.0 - along } else { along }
+        if size <= TABS_DRAG_SLOP { return }
+        s.tabs.drag.active = true
+    }
+    let pitches = s.tabs_pitches()
+    let (to, _delta) = tab_resolve_slot(pitches.view_of(), s.tabs.drag.from, 1, pitches.len(), along)
+    s.tabs.drag.to = to
+}
+
+/// The pointer let go: a moved tab takes its place, and a press without a drag chooses its tab.
+pub fn App.tabs_release(mut s: App, mut tx: Tx) {
+    let drag = s.tabs.drag.clone()
+    s.tabs.drag = TabsDrag {}
+    let .Some(id) = drag.held else { return }
+    if drag.active {
+        if drag.to != drag.from {
+            s.move_tab(drag.from, drag.to, mut tx)
+        }
+    } else {
+        s.choose_project(id, mut tx)
+        s.focus_screen(mut tx)
+    }
+}
+
+/// The drag ends without a change, as when the window loses the pointer.
+pub fn App.tabs_cancel(mut s: App) {
+    s.tabs.drag = TabsDrag {}
 }
 
 /// The tabs of the strip with All projects first.
@@ -145,37 +244,13 @@ pub fn screen_gap(able: core.Abilities, screen: Screen) -> Option<str> {
     }
 }
 
-/// The tab that takes the place of a closed tab, as an index of the strip without it:
-/// the tab after it, or the one before it when it was last.
-priv fn tab_after_close(len: u64, closed: u64) -> Option<u64> {
-    if len <= 1 { return .None }
-    if closed + 1 < len { .Some(closed) } else { .Some(closed - 1) }
-}
-
 /// The list without the item at `at`.
-priv fn list_without(list: [str], at: u64) -> Vec<str> {
+priv fn tabs_without(list: [str], at: u64) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..list.len() {
         if i != at { out.push(list[i].clone()) }
     }
     out
-}
-
-/// The list with the item at `from` moved to `to`. None when a place is out of the list or nothing moves.
-priv fn tab_reorder(list: [str], from: u64, to: u64) -> Option<Vec<str>> {
-    if from >= list.len() || to >= list.len() || from == to { return .None }
-    let rest = list_without(list, from)
-    let out: Vec<str> = []
-    let j: u64 = 0
-    for i in 0..list.len() {
-        if i == to {
-            out.push(list[from].clone())
-        } else {
-            out.push(rest[j].clone())
-            j += 1
-        }
-    }
-    .Some(out)
 }
 
 /// The organization and the project of the active tab, also when the project is not loaded yet.
@@ -338,7 +413,7 @@ pub fn App.first_screen(s: App, id: str) -> Screen {
 }
 
 /// A view for a tab that opens now. Its board keeps the task board setting of the app.
-priv fn fresh_view(screen: Screen, taskboard: bool) -> TabView {
+priv fn tabs_fresh_view(screen: Screen, taskboard: bool) -> TabView {
     let view = TabView.new(screen)
     view.board.taskboard = taskboard
     view
@@ -347,7 +422,7 @@ priv fn fresh_view(screen: Screen, taskboard: bool) -> TabView {
 pub fn App.enter_tab(mut s: App, id: str, mut tx: Tx) {
     let next: TabView = match s.tabs.views.remove(id.clone()) {
         .Some(v) => v,
-        .None => fresh_view(s.first_screen(id.clone()), s.board.taskboard),
+        .None => tabs_fresh_view(s.first_screen(id.clone()), s.board.taskboard),
     }
     if s.screen == Screen.Home && next.screen != Screen.Home {
         s.leave_home(mut tx)
@@ -356,18 +431,18 @@ pub fn App.enter_tab(mut s: App, id: str, mut tx: Tx) {
     s.draft = .None
     s.linking = .None
     s.linker = .None
-    let review = s.shut_review(mut tx)
-    s.trade(mut next)
+    let review = s.tabs_shut_review(mut tx)
+    s.tabs_trade(mut next)
     let back = std.mem.replace(mut next.review, review)
     let old = std.mem.replace(mut s.tabs.active, id.clone())
     s.tabs.views.insert(move old, move next)
     s.project = s.project_at(s.tabs.active.clone())
-    s.wake_view(back, mut tx)
+    s.tabs_wake_view(back, mut tx)
 }
 
 /// Puts a view on the screen and takes the present one. Row numbers are not part of a view,
 /// because the lists can change while it waits.
-priv fn App.trade(mut s: App, mut view: TabView) {
+priv fn App.tabs_trade(mut s: App, mut view: TabView) {
     std.mem.swap(mut s.screen, mut view.screen)
     std.mem.swap(mut s.home, mut view.home)
     std.mem.swap(mut s.base, mut view.base)
@@ -404,7 +479,7 @@ priv fn App.trade(mut s: App, mut view: TabView) {
 }
 
 /// Closes the open pull request. Its comments, vote and text that are not sent stay in `reviews`.
-priv fn App.shut_review(mut s: App, mut tx: Tx) -> Option<OpenReview> {
+priv fn App.tabs_shut_review(mut s: App, mut tx: Tx) -> Option<OpenReview> {
     let .Some(key) = s.open_key() else { return .None }
     let shown = s.screen == Screen.PrReview
     let review = OpenReview { key, page: s.pulls.page, queue: std.mem.take(mut s.queue) }
@@ -413,7 +488,7 @@ priv fn App.shut_review(mut s: App, mut tx: Tx) -> Option<OpenReview> {
 }
 
 /// Builds what the view of this tab needs from the lists as they are now.
-priv fn App.wake_view(mut s: App, review: Option<OpenReview>, mut tx: Tx) {
+priv fn App.tabs_wake_view(mut s: App, review: Option<OpenReview>, mut tx: Tx) {
     s.pr_repo_pick.open = false
     s.pr_creator_pick.open = false
     s.pr_contributor_pick.open = false
@@ -436,7 +511,7 @@ priv fn App.wake_view(mut s: App, review: Option<OpenReview>, mut tx: Tx) {
     s.keep_pr_filters(mut tx)
     s.refilter_prs(mut tx)
     s.rebuild_board(mut tx)
-    // Not ported yet: s.queries.fill_tree() (Rust query tree), needs the query tree in query_state.
+    Queries.fill_tree(mut s.queries)
     s.rebuild_results(mut tx)
     s.resume_board(mut tx)
     s.resume_queries(mut tx)
@@ -486,11 +561,11 @@ pub fn App.close_tab(mut s: App, id: str, mut tx: Tx) {
     if !found || at == 0 { return }
     if s.tabs.active == id {
         // The next tab has the number of the closed one after it is gone.
-        let next = tab_after_close(len, at).unwrap_or(0)
+        let next = tab_next_active_after_close(len, at, .Some(at)).unwrap_or(0)
         let target = if next >= at { strip[next + 1].clone() } else { strip[next].clone() }
         s.enter_tab(target, mut tx)
     }
-    s.tabs.open = list_without(s.tabs.open.view_of(), at - 1)
+    s.tabs.open = tabs_without(s.tabs.open.view_of(), at - 1)
     s.tabs.views.remove(id.clone())
     s.tabs.reveal = true
     s.keep_tabs(mut tx)
@@ -513,8 +588,7 @@ pub fn App.step_tab(mut s: App, forward: bool, mut tx: Tx) {
 /// Moves a project tab. Both numbers are places in the strip, where All projects is 0.
 pub fn App.move_tab(mut s: App, from: u64, to: u64, mut tx: Tx) {
     if from == 0 || to == 0 { return }
-    if tab_reorder(s.tabs.open.view_of(), from - 1, to - 1) is .Some(moved) {
-        s.tabs.open = moved
+    if tab_reorder_apply(mut s.tabs.open, from - 1, to - 1) {
         s.tabs.reveal = true
         s.keep_tabs(mut tx)
     }
@@ -577,6 +651,27 @@ pub enum TabsMsg {
     PaletteClose,
     /// Runs the row of the command palette at this place.
     PaletteRun(u64),
+    /// Opens the accounts from the page of a tab that has no account.
+    OpenAccounts,
+    /// Closes the tab that waits for its project.
+    CloseWaiting(str),
+    /// Shows the work items, where a service has no screen of the tab.
+    ShowWork,
+    /// The pointer went down on a tab at this x.
+    DragPress { id: str, x: f32 },
+    /// The pointer moved to this x while it holds a tab.
+    DragMove { x: f32 },
+    /// The pointer let go.
+    DragRelease,
+    /// The drag was cancelled.
+    DragCancel,
+}
+
+/// Closes a tab from its page: when it is in front, the focus goes to the screen.
+priv fn tabs_close_from_page(mut s: App, id: str, mut tx: Tx) {
+    let front = s.tabs.active == id
+    s.close_tab(id, mut tx)
+    if front { s.focus_screen(mut tx) }
 }
 
 /// The only way from a message of the tabs to the state.
@@ -603,5 +698,12 @@ pub fn on_tabs(mut s: App, move msg: TabsMsg, mut tx: Tx) {
         TabsMsg.PaletteTyped => s.palette_typed(mut tx),
         TabsMsg.PaletteClose => s.close_palette(mut tx),
         TabsMsg.PaletteRun(at) => s.run_hit(at, mut tx),
+        TabsMsg.OpenAccounts => s.open_accounts(mut tx),
+        TabsMsg.CloseWaiting(id) => tabs_close_from_page(mut s, id, mut tx),
+        TabsMsg.ShowWork => s.show(Screen.Work, mut tx),
+        TabsMsg.DragPress { id, x } => s.tabs_press(id, x, mut tx),
+        TabsMsg.DragMove { x } => s.tabs_drag_move(x, mut tx),
+        TabsMsg.DragRelease => s.tabs_release(mut tx),
+        TabsMsg.DragCancel => s.tabs_cancel(),
     }
 }

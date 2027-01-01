@@ -1,0 +1,188 @@
+namespace kit
+
+/// What `kit.diagram` reports: whether the Mermaid text was drawn as a diagram, and the height
+/// that the box took in points (the diagram, or the source in its card).
+pub struct DiagramFit {
+    pub drawn: bool
+    pub height: f32
+}
+
+/// The first word of the first line of a diagram text.
+pub fn mmd_head(source: str) -> str {
+    let lines = kit.mmd_lines(source)
+    if lines.len() == 0 { return "" }
+    lines[0].split(" ")[0].clone()
+}
+
+/// The diagram of a Mermaid text as a scene, or none when the kind is not drawn here or the text does
+/// not parse. `measure` gives the width of a label in points.
+pub fn mmd_scene_of(source: str, measure: |str| -> f32) -> Option<kit.MmdScene> {
+    let head = kit.mmd_head(source)
+    if head == "flowchart" || head == "graph" || head == "stateDiagram-v2" || head == "stateDiagram" {
+        let parsed = kit.mmd_parse_graph(source, head == "stateDiagram-v2" || head == "stateDiagram")
+        if parsed is .Some(g) {
+            if g.nodes.len() == 0 { return .None }
+            return .Some(kit.mmd_graph_scene(g, measure))
+        }
+        return .None
+    }
+    if head == "pie" {
+        let parsed = kit.mmd_parse_pie(source)
+        if parsed is .Some(p) { return .Some(kit.mmd_pie_scene(p, measure)) }
+        return .None
+    }
+    if head == "xychart-beta" || head == "xychart" {
+        let parsed = kit.mmd_parse_xy(source)
+        if parsed is .Some(c) { return .Some(kit.mmd_xy_scene(c, measure)) }
+        return .None
+    }
+    if head == "sequenceDiagram" {
+        let parsed = kit.mmd_parse_sequence(source)
+        if parsed is .Some(q) { return .Some(kit.mmd_seq_scene(q, measure)) }
+        return .None
+    }
+    .None
+}
+
+/// The colour of a series role: the solid colour of the i-th role of the theme (eight, in turn).
+pub fn mmd_role(i: u64) -> kit.Role {
+    let k = i % 8
+    if k == 0 { return kit.Role.Purple }
+    if k == 1 { return kit.Role.Green }
+    if k == 2 { return kit.Role.Blue }
+    if k == 3 { return kit.Role.Red }
+    if k == 4 { return kit.Role.Orange }
+    if k == 5 { return kit.Role.Pink }
+    if k == 6 { return kit.Role.Teal }
+    kit.Role.Brown
+}
+
+/// The colour of a mark in `theme`.
+pub fn mmd_ink(ink: kit.MmdInk, theme: kit.Theme) -> ui.Color {
+    match ink {
+        kit.MmdInk.Ink => theme.tone.ink,
+        kit.MmdInk.Second => theme.tone.second,
+        kit.MmdInk.Lift => theme.tone.lift,
+        kit.MmdInk.Panel => theme.tone.panel,
+        kit.MmdInk.Hairline => theme.tone.hairline,
+        kit.MmdInk.Marker => theme.tone.marker,
+        kit.MmdInk.Outline => theme.tone.outline,
+        kit.MmdInk.Slice(i) => kit.Role.tone(kit.mmd_role(i), theme).solid,
+    }
+}
+
+/// The canvas cost of one mark: its strokes and its triangles.
+pub fn mmd_op_cost(op: kit.MmdOp) -> (u64, u64) {
+    match op {
+        kit.MmdOp.Seg { dashed, .. } => if dashed { (20, 0) } else { (1, 0) },
+        kit.MmdOp.Fill { pts, .. } => (0, if pts.len() >= 3 { pts.len() - 2 } else { 0 }),
+        kit.MmdOp.Text { .. } => (0, 0),
+    }
+}
+
+/// The marks cut into runs, one run per canvas: the run `k` is the marks from `bounds[k]` up to
+/// `bounds[k + 1]`. A canvas takes at most 200 strokes and 100 triangles.
+pub fn mmd_chunks(ops: [kit.MmdOp]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    out.push(0)
+    let strokes: u64 = 0
+    let tris: u64 = 0
+    for i in 0..ops.len() {
+        let cost = kit.mmd_op_cost(ops[i].clone())
+        if strokes + cost.0 > 200 || tris + cost.1 > 100 {
+            out.push(i)
+            strokes = 0
+            tris = 0
+        }
+        strokes = strokes + cost.0
+        tris = tris + cost.1
+    }
+    out.push(ops.len())
+    out
+}
+
+/// Paints one canvas mark (a line or a filled polygon). Text is a text node and is not painted here.
+pub fn mmd_paint(mut c: ui.canvas.Ctx, op: kit.MmdOp, theme: kit.Theme) {
+    match op {
+        kit.MmdOp.Seg { a, b, ink, dashed } => {
+            if dashed {
+                kit.connector_dashed(mut c, [a, b], kit.mmd_ink(ink, theme))
+            } else {
+                ui.canvas.Ctx.line(mut c, a, b, ui.canvas.StrokeStyle.plain(kit.mmd_ink(ink, theme)))
+            }
+        }
+        kit.MmdOp.Fill { pts, ink } => {
+            let col = kit.mmd_ink(ink, theme)
+            if pts.len() >= 3 {
+                for i in 1..pts.len() - 1 {
+                    ui.canvas.Ctx.tri_solid(mut c, pts[0], pts[i], pts[i + 1], col, 0u32)
+                }
+            }
+        }
+        kit.MmdOp.Text { .. } => {}
+    }
+}
+
+/// Draws a scene in a box of its size: its canvases, then its label text nodes on top.
+pub fn mmd_draw<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, s: kit.MmdScene, name: str) {
+    let bounds = kit.mmd_chunks(s.ops)
+    let size = ui.Size.new(s.w, s.h)
+    let label = "$name. Diagram"
+    v.stack(key, ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: s.h } }, |mut v| {
+        v.describe_image(label)
+        for ci in 0..bounds.len() - 1 {
+            let lo = bounds[ci]
+            let hi = bounds[ci + 1]
+            v.canvas("$key-paint-$ci", size, |mut c: ui.canvas.Ctx, _t: ui.Time| {
+                for i in lo..hi {
+                    kit.mmd_paint(mut c, s.ops[i].clone(), theme)
+                }
+            })
+        }
+        for i in 0..s.ops.len() {
+            match s.ops[i].clone() {
+                kit.MmdOp.Text { x, y, text, ink } => {
+                    v.row("$key-t-$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }, |mut v| {
+                        let st = v.style(ui.Style { font: kit.body_small_font(), color: .Some(kit.mmd_ink(ink, theme)) })
+                        v.text_box("$key-tt-$i", text, .Hug, .Hug, st)
+                    })
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Shows a Mermaid text that is not drawn here as its source: monospaced lines on a card. Returns the
+/// height of the card.
+pub fn mmd_code<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, source: str) -> f32 {
+    let lines = source.trim().lines()
+    let n = std.num.max(lines.len(), 1)
+    let h = 24.0 + n.to_f32() * kit.MMD_LINE
+    let st = v.style(ui.Style { bg: .Some(theme.tone.panel), radius: 8.0, border_w: 1.0, border: .Some(theme.tone.hairline) })
+    v.stack(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: h } }, |mut v| {
+        for i in 0..lines.len() {
+            let line = lines[i].clone()
+            v.row("$key-l-$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 12.0, top: 12.0 + i.to_f32() * kit.MMD_LINE, right: 12.0, bottom: 0.0 } }, |mut v| {
+                let ls = v.style(ui.Style { font: kit.code_font(), color: .Some(theme.tone.ink) })
+                v.text_box("$key-lt-$i", line, .Hug, .Hug, ls)
+            })
+        }
+    })
+    h
+}
+
+/// Draws a Mermaid diagram in a box of `key` with the theme, labelled `name`. A text that is not a
+/// diagram of a kind drawn here, or that does not parse, is shown as its source in a card instead.
+/// `width` is the width the diagram may take; a diagram wider than it is not scaled (see the report).
+pub fn diagram<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, width: f32, name: str, source: str) -> kit.DiagramFit {
+    let font = kit.body_small_font()
+    let scene = kit.mmd_scene_of(source, |t: str| -> f32 { v.measure_text(t, font) })
+    if scene is .Some(s) {
+        let fit_h = s.h
+        kit.mmd_draw(mut v, key, theme, s, name)
+        return kit.DiagramFit { drawn: true, height: fit_h }
+    }
+    let h = kit.mmd_code(mut v, key, theme, source)
+    kit.DiagramFit { drawn: false, height: h }
+}

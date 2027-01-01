@@ -1,0 +1,211 @@
+namespace github
+
+// The live reads of the GitHub connector, from `github_live_tests.rs`: the pulse, the home and the mentions.
+// The clock of the tests is at 2026-01-06T12:00:00Z, so the times of the fake are fixed. Each test answers
+// from the fake web of `github_fake_web.blood`.
+
+priv const LV_NOW: i64 = 1767700800
+
+/// The time that the fake clock reads, `secs_ago` seconds before it, in ISO time.
+priv fn lv_at(secs_ago: i64) -> str { core.iso_at((LV_NOW - secs_ago) * 1000) }
+
+/// The clock of a test, at the time of the constant above. The test clock starts at the epoch.
+priv fn lv_set_clock() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(LV_NOW))
+}
+
+priv fn lv_other(id: u32, more: [(str, str)]) -> str {
+    let base = fx_merge([("assignees", "[]"), ("milestone", "null"), ("updated_at", fx_s("2026-01-05T11:00:00Z"))], more)
+    fx_issue(id, "Other", base)
+}
+
+priv fn lv_lists(pulls: str) -> str { fx_lists(pulls) }
+
+priv fn lv_pulse_ask() -> core.PulseAsk {
+    core.PulseAsk { since: "2026-01-05T00:00:00Z", prs: true, threads: [fx_key(12)] }
+}
+
+test "a pulse tells what changed" {
+    let rows = fx_list([
+        lv_other(12, [("pull_request", "{}"), ("assignees", fx_q("[{'login': 'ana'}]"))]),
+        lv_other(8, []),
+        lv_other(9, [("milestone", fx_q("{'number': 3, 'title': 'v2'}"))]),
+        lv_other(10, []),
+        fx_issue(7, "Fly", []),
+    ])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", rows))
+    routes.push(fx_graph(FX_LISTS, lv_lists(fx_list([fx_pull(12, [])]))))
+    routes.push(fx_graph(FX_TALK, fx_talk()))
+    provide { std.sys.Clock.Test, core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        lv_set_clock()
+        let ask = core.PulseAsk { since: "2026-01-05T00:00:00Z", prs: true, threads: [fx_key(12)], items: [(FX_ORG, 8)], sprint: .Some((FX_ORG, "v2")) }
+        let pulse = gh_load_pulse(fx_found(), ask)
+        assert pulse.items.len() == 3 && pulse.items[0].id == 8 && pulse.items[1].id == 9 && pulse.items[2].id == 7
+        assert pulse.looked.len() == 1
+        assert pulse.looked[0].0 == "github:acme/rocket/github:github.com/ana"
+        assert pulse.looked[0].1 == .Some(1767610800000)
+        let prs = pulse.prs.clone() ?? []
+        assert prs.len() == 1 && prs[0].0.id == 12
+        assert pulse.whole.len() == 1 && pulse.whole[0] == FX_ORG
+        assert pulse.threads[0].open == 1 && pulse.threads[0].latest == "2026-01-04T00:00:00Z"
+        assert pulse.trouble.is_empty() && !pulse.failed
+        assert fx_count(GhAsked.asked(), "since=2026-01-05T00:00:00Z") == 1
+    }
+}
+
+test "a pulse that comes too early asks nothing" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", "[]"))
+    routes.push(fx_graph(FX_LISTS, fx_lists("[]")))
+    routes.push(fx_graph(FX_TALK, fx_talk()))
+    provide { std.sys.Clock.Test, core.Web.GhFake(routes, true), std.tasks.Tasks.Deterministic } {
+        lv_set_clock()
+        let first = gh_load_pulse(fx_found(), lv_pulse_ask())
+        assert first.prs.is_some() && first.looked.len() == 1
+        let sent = GhAsked.asked().len()
+        let second = gh_load_pulse(fx_found(), lv_pulse_ask())
+        assert GhAsked.asked().len() == sent
+        assert second.prs.is_none() && second.looked.is_empty() && second.whole.is_empty() && !second.failed
+    }
+}
+
+test "a limit holds every repository of the token" {
+    let routes: Vec<GhRoute> = []
+    routes.push(GhRoute { method: core.Method.Get, part: "/issues", replies: [GhReply { status: 403, retry_after: .Some(90), body: "{\"message\": \"You have exceeded a secondary rate limit\"}" }] })
+    routes.push(fx_graph(FX_LISTS, fx_lists("[]")))
+    let two = fx_found()
+    let conns = two.connections.clone()
+    let all_conns: Vec<core.Connection> = []
+    all_conns.push(conns[0].clone())
+    all_conns.push(fx_connection("github:acme/plans", "t-ana", "ana"))
+    let both = core.Import { connections: all_conns, problems: [], routes: [] }
+    provide { std.sys.Clock.Test, core.Web.GhFake(routes, true), std.tasks.Tasks.Deterministic } {
+        lv_set_clock()
+        let only_items = core.PulseAsk { since: "2026-01-05T00:00:00Z", prs: false, threads: [] }
+        let pulse = gh_load_pulse(both.clone(), only_items)
+        assert pulse.failed
+        assert pulse.trouble.len() > 0
+        for t in pulse.trouble {
+            assert !t.refused && t.retry_after.is_some()
+            let wait = t.retry_after ?? 0
+            assert wait >= 85 && wait <= 91
+        }
+        let sent = GhAsked.asked().len()
+        let quiet = gh_load_pulse(both.clone(), lv_pulse_ask())
+        assert GhAsked.asked().len() == sent
+        assert !quiet.failed && quiet.trouble.is_empty()
+    }
+}
+
+test "a pulse does not try again by itself" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_on(core.Method.Get, "/issues", "{}", 503))
+    provide { std.sys.Clock.Test, core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        lv_set_clock()
+        let pulse = gh_load_pulse(fx_found(), core.PulseAsk { since: "2026-01-05T00:00:00Z", prs: false, threads: [] })
+        assert fx_count(GhAsked.asked(), "/issues?") == 1
+        assert pulse.failed && pulse.trouble.len() > 0 && !pulse.trouble[0].refused
+    }
+}
+
+test "a repository is whole only when each account answered" {
+    let both = core.Import {
+        connections: [fx_connection(FX_ORG, "t-ana", "ana"), fx_connection(FX_ORG, "t-old", "bob")],
+    }
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", "[]"))
+    routes.push(fx_graph(FX_LISTS, fx_lists("[]")))
+    provide { std.sys.Clock.Test, core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        lv_set_clock()
+        let pulse = gh_load_pulse(both.clone(), lv_pulse_ask())
+        assert pulse.prs.is_some() && pulse.whole.is_empty()
+        assert pulse.trouble.any { t => t.refused }
+        let routed = core.Import { connections: both.connections.clone(), routes: [core.Place { org: FX_ORG, project: "rocket", work: .Some("ana"), code: .Some("ana"), confirmed: true }] }
+        let pulse2 = gh_load_pulse(routed.clone(), lv_pulse_ask())
+        assert pulse2.whole.len() == 1 && pulse2.whole[0] == FX_ORG
+        let before = GhAsked.asked().len()
+        let skip = core.PulseAsk { since: "2026-01-05T00:00:00Z", prs: true, threads: [fx_key(12)], skip: ["github:acme/rocket/github:github.com/ana"] }
+        let _ = gh_load_pulse(fx_found(), skip)
+        assert GhAsked.asked().len() == before
+    }
+}
+
+priv fn lv_home_routes(comments: str) -> Vec<GhRoute> {
+    let at = lv_at(3600)
+    let done = fx_issue(9, "Done", [("state", fx_s("closed")), ("state_reason", fx_s("completed")), ("closed_at", fx_s(at.clone()))])
+    let dropped = fx_issue(10, "Dropped", [("state", fx_s("closed")), ("state_reason", fx_s("not_planned")), ("closed_at", fx_s(at.clone()))])
+    let links = fx_repo([
+        ("i7", fx_q("{'closedByPullRequestsReferences': {'nodes': [{'number': 12, 'state': 'MERGED', 'closedAt': '2026-01-05T00:00:00Z', 'repository': {'nameWithOwner': 'acme/rocket'}}]}}")),
+        ("i9", fx_q("{'closedByPullRequestsReferences': {'nodes': []}}")),
+    ])
+    let milestones = fx_list([
+        fx_obj([("number", "3"), ("title", fx_s("v2")), ("state", fx_s("open")), ("created_at", fx_s(lv_at(48 * 3600))), ("due_on", fx_s(lv_at(-48 * 3600))), ("closed_at", "null")]),
+        fx_obj([("number", "4"), ("title", fx_s("later")), ("state", fx_s("open")), ("created_at", fx_s(lv_at(48 * 3600))), ("due_on", "null"), ("closed_at", "null")]),
+    ])
+    let routes = fx_with_pull([])
+    routes.push(fx_get("/issues?state=open&assignee=ana", fx_list([fx_issue(7, "Fly", [("comments", "1")])])))
+    routes.push(fx_get("/issues?state=closed&assignee=ana", fx_list([done, dropped])))
+    routes.push(fx_get("/issues?state=all&mentioned=ana", fx_list([fx_issue(20, "Theirs", [("assignees", "[]"), ("comments", "1")])])))
+    routes.push(fx_get("/issues/7/comments", comments.clone()))
+    routes.push(fx_get("/issues/20/comments", comments))
+    routes.push(fx_get("/milestones", milestones))
+    routes.push(fx_graph(FX_LISTS, fx_lists(fx_list([fx_pull(12, [])]))))
+    routes.push(fx_graph("closedByPullRequestsReferences", links))
+    routes.push(fx_graph("p12:pullRequest", fx_repo([("p12", fx_pull(12, []))])))
+    routes
+}
+
+test "home has your work and the mentions" {
+    let comments = fx_list([fx_comment(1, "bob", "Hey @Ana, look")])
+    provide { std.sys.Clock.Test, core.Web.GhFake(lv_home_routes(comments), false), std.tasks.Tasks.Deterministic } {
+        lv_set_clock()
+        let ask = core.HomeAsk { since: lv_at(5 * 3600), deep: true }
+        let load = gh_load_home(fx_found(), ask)
+        let data = load.data.clone()
+        assert data.problems.is_empty()
+        assert data.me[0].account == "ana" && data.me[0].id == "ana" && data.sources[0].state == core.SourceState.Ok
+        assert data.items.len() == 2
+        assert data.items[0].item.id == 7 && data.items[0].category == "InProgress" && data.items[0].done.is_none()
+        assert data.items[1].item.id == 9 && data.items[1].category == "Completed" && data.items[1].done.is_some()
+        let linked = data.items[0].prs.clone() ?? []
+        assert linked[0].org == FX_ORG && linked[0].id == 12 && linked[0].status == .Some(core.PrStatus.Completed)
+        assert data.sprints.len() == 1 && data.sprints[0].sprint.name == "v2"
+        let watch = data.prs[0].clone()
+        assert !watch.mine && watch.checks.is_some() && watch.threads.is_some()
+        assert watch.creator == "bob"
+        assert watch.reviewers[0].vote == core.Vote.NoVote
+        // The first look only counts the comments, so an old one is no news.
+        assert data.mentions[0].item.id == 20 && data.mentions[0].others.is_none()
+
+        let marks = std.json.decode<core.Marks>("{\"looked\": 1, \"orgs\": [\"github:acme/rocket\"], \"items\": {\"github:acme/rocket/7\": {\"comments\": 0}, \"github:acme/rocket/20\": {\"comments\": 0}}}")?
+        let before = data.clone()
+        before.items[0].comments = 0
+        before.mentions[0].comments = 0
+        let again = gh_load_home(fx_found(), core.HomeAsk { since: lv_at(5 * 3600), deep: false, marks: marks, before: .Some(before) })
+        let said = again.data.mentions[0].others.clone() ?? []
+        assert said.len() == 1 && said[0].mentions_me && said[0].by == "bob"
+        assert again.data.items[0].others.is_some()
+        assert again.data.sprints == data.sprints
+        assert fx_count(GhAsked.asked(), "/milestones") == 1
+    }
+}
+
+test "a failure of the code is told and the items stay" {
+    let routes = fx_with_pull([])
+    routes.push(fx_get("/issues", "[]"))
+    routes.push(GhRoute { method: core.Method.Post, part: "/graphql", words: FX_LISTS, replies: [GhReply { status: 500, body: "{}" }] })
+    provide { std.sys.Clock.Test, core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        lv_set_clock()
+        let load = gh_load_home(fx_found(), core.HomeAsk {})
+        assert load.data.sources[0].state is .Failed(_)
+        assert !load.data.problems.is_empty()
+    }
+    let old = core.Import { connections: [fx_connection(FX_ORG, "t-old", "ana")] }
+    provide { std.sys.Clock.Test, core.Web.GhFake([], false), std.tasks.Tasks.Deterministic } {
+        lv_set_clock()
+        let load = gh_load_home(old, core.HomeAsk {})
+        let .Failed(why) = load.data.sources[0].state else { assert false; return }
+        assert why.contains("401")
+    }
+}

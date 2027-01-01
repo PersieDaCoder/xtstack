@@ -1,0 +1,125 @@
+namespace github
+
+// The pull request reads of the GitHub connector, from `github_pull_tests.rs`. The write cases of pull requests
+// are not here: another agent ports them. Each test answers from the fake web of `github_fake_web.blood`.
+
+priv fn pl_png() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    b.push_str("PNG")
+    std.bytes.Bytes.into_vec(b)
+}
+
+priv fn pl_files() -> str {
+    fx_list([
+        fx_obj([("filename", fx_s("src/a.rs")), ("status", fx_s("modified")), ("sha", fx_s("f1"))]),
+        fx_obj([("filename", fx_s("src/new.rs")), ("previous_filename", fx_s("src/old.rs")), ("status", fx_s("renamed")), ("sha", fx_s("f2"))]),
+        fx_obj([("filename", fx_s("logo.png")), ("status", fx_s("added")), ("sha", fx_s("f3"))]),
+    ])
+}
+
+/// The routes of the files of pull request 12, compared with the merge base and with the first push.
+priv fn pl_file_routes() -> Vec<GhRoute> {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/compare/base0...sha2", fx_obj([("merge_base_commit", fx_obj([("sha", fx_s("mb"))])), ("files", "[]")])))
+    routes.push(fx_get("/compare/sha1...sha2", fx_obj([("merge_base_commit", fx_obj([("sha", fx_s("sha1"))])), ("files", fx_list([fx_obj([("filename", fx_s("src/a.rs")), ("status", fx_s("modified"))])]))])))
+    routes.push(fx_get("/pulls/12/files", pl_files()))
+    routes.push(fx_get("/contents/src/a.rs?ref=mb", "old\n"))
+    routes.push(fx_get("/contents/src/a.rs?ref=sha1", "middle\n"))
+    routes.push(fx_get("/contents/src/a.rs?ref=sha2", "new\n"))
+    routes.push(fx_get("/contents/src/old.rs?ref=mb", "same\n"))
+    routes.push(fx_get("/contents/src/new.rs?ref=sha2", "same\n"))
+    routes.push(GhRoute { method: core.Method.Get, part: "/contents/logo.png?ref=sha2", replies: [GhReply { raw: .Some(pl_png()) }] })
+    routes
+}
+
+priv fn pl_with(extra: Vec<GhRoute>, more: [(str, str)]) -> Vec<GhRoute> {
+    let routes = fx_with_pull(more)
+    for r in extra { routes.push(r.clone()) }
+    routes
+}
+
+priv fn pl_overview(routes: Vec<GhRoute>) -> core.PrOverview needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    gh_load_overview(fx_found(), fx_key(12))?
+}
+
+test "an overview has the whole conversation" {
+    provide { core.Web.GhFake(fx_with_pull([]), false), std.tasks.Tasks.Deterministic } {
+        let all = gh_load_overview(fx_found(), fx_key(12))?
+        assert all.pr.status == core.PrStatus.Active && all.creator.unique == "bob" && all.head == "sha2"
+        assert all.url == "https://github.com/acme/rocket/pull/12"
+        assert all.description == "Why.\n\nCloses #7"
+        assert all.iterations.len() == 2 && all.iterations[0].id == 1 && all.iterations[0].commit == "sha1"
+        assert all.iterations[1].id == 2 && all.iterations[1].commit == "sha2"
+        assert all.strategies.len() == 2 && all.strategies[0] == core.MergeStrategy.NoFastForward && all.strategies[1] == core.MergeStrategy.Squash
+        assert all.items[0].id == 7 && all.items[0].org == FX_ORG
+        assert all.reviewers.len() == 2
+        assert all.reviewers[0].person.unique == "ana" && all.reviewers[0].vote == core.Vote.NoVote && all.reviewers[0].required && all.reviewers[0].me
+        assert all.reviewers[1].person.unique == "cleo" && all.reviewers[1].vote == core.Vote.Approved && !all.reviewers[1].required && !all.reviewers[1].me
+        assert all.threads.len() == 3
+        assert all.threads[0].id == 1 && all.threads[0].status == core.ThreadStatus.Closed && all.threads[0].first.is_none() && all.threads[0].last.is_none() && all.threads[0].comments.len() == 1
+        assert all.threads[1].id == 1 && all.threads[1].status == core.ThreadStatus.Active && all.threads[1].first == .Some(4) && all.threads[1].last == .Some(5) && all.threads[1].comments.len() == 2
+        assert all.threads[2].id == 4 && all.threads[2].status == core.ThreadStatus.Fixed && all.threads[2].comments.len() == 1
+        assert all.pr.open_threads == 1
+        assert all.my_last == .Some("2026-01-03T12:00:00Z") && all.reviewed == .Some(1)
+        assert all.checks.len() == 2
+        assert all.checks[0].name == "CI / test" && all.checks[0].state == core.CheckState.Approved && all.checks[0].blocking
+        assert all.checks[1].name == "lint" && all.checks[1].state == core.CheckState.Queued && !all.checks[1].blocking
+        assert all.notes.is_empty()
+    }
+}
+
+test "a force push is a new push" {
+    provide { core.Web.GhFake(fx_with_pull([("timelineItems", fx_q("{'filteredCount': 2}"))]), false), std.tasks.Tasks.Deterministic } {
+        let all = gh_load_overview(fx_found(), fx_key(12))?
+        assert all.latest() == 2002
+    }
+}
+
+test "checks that the token may not read are told" {
+    let hidden = "{\"data\": ${fx_repo([("pullRequest", fx_q("{'reviewDecision': 'REVIEW_REQUIRED', 'mergeStateStatus': 'BLOCKED', 'commits': {'nodes': [{'commit': {'statusCheckRollup': null}}]}}"))])}, \"errors\": [{\"type\": \"FORBIDDEN\", \"message\": \"Resource not accessible by personal access token\"}]}"
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_graph(FX_NOW, fx_repo([("pullRequest", fx_pull(12, []))])))
+    routes.push(fx_graph(FX_TALK, fx_talk()))
+    routes.push(GhRoute { method: core.Method.Post, part: "/graphql", words: FX_CHECKS, replies: [GhReply { body: hidden }] })
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let all = gh_load_overview(fx_found(), fx_key(12))?
+        assert all.notes.len() > 0 && all.notes[0].contains("does not show all checks")
+        let blockers = all.blockers()
+        assert blockers.len() == 1 && blockers[0].name == "Approving review"
+    }
+}
+
+test "a detail compares with the merge base" {
+    provide { core.Web.GhFake(pl_with(pl_file_routes(), []), false), std.tasks.Tasks.Deterministic } {
+        let all = gh_load_overview(fx_found(), fx_key(12))?
+        let detail = gh_load_files(fx_found(), all.pr.clone(), .None, core.Limits {})?
+        assert detail.files.len() == 3
+        assert detail.files[0] == core.ChangedFile { path: "src/a.rs", old_text: "old\n", new_text: "new\n" }
+        assert detail.files[1] == core.ChangedFile { path: "src/new.rs", old_text: "same\n", new_text: "same\n" }
+        assert detail.files[2] == core.ChangedFile { path: "logo.png", old_text: "", new_text: "" }
+        assert detail.from == 0 && detail.seen == 2 && detail.threads.len() == 3
+        assert detail.errors.len() == 1 && detail.errors[0] == "logo.png: binary file, not shown"
+    }
+}
+
+test "a comparison shows what came after a push" {
+    provide { core.Web.GhFake(pl_with(pl_file_routes(), []), false), std.tasks.Tasks.Deterministic } {
+        let all = gh_load_overview(fx_found(), fx_key(12))?
+        let detail = gh_load_files(fx_found(), all.pr.clone(), .Some((1, 2)), core.Limits {})?
+        assert detail.files[0].old_text == "middle\n" && detail.files[0].new_text == "new\n"
+        assert detail.files.len() == 1 && detail.from == 1 && detail.seen == 2
+        let bad = try gh_load_files(fx_found(), all.pr.clone(), .Some((2, 2)), core.Limits {})
+        assert bad.is_err()
+    }
+}
+
+test "contributors take one request" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_graph("p12:pullRequest", fx_repo([("p12", fx_pull(12, [])), ("p13", "null")])))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let all = gh_contributors(fx_found(), [fx_key(12), fx_key(13)])
+        assert all.len() == 2
+        assert fx_count(GhAsked.asked(), "/graphql") == 1
+    }
+}

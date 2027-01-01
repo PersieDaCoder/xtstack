@@ -1,0 +1,411 @@
+namespace gui
+
+const SEEN_AT: i64 = 1766653200000
+
+priv fn lost_reply() -> core.WriteError {
+    core.WriteError.Ado(core.AdoError {
+        kind: .Network
+        status: .None
+        account: "alex"
+        org: "north-demo"
+        key: "work"
+        operation: "save"
+        target: "item"
+        hint: "no reply"
+        retry_after: .None
+        unsure: true
+    })
+}
+
+/// A live window with one project: alex writes work items, robin writes code.
+priv fn queue_app() -> App {
+    let app = App.empty(.Live, core.Day { days: 20514 })
+    app.keyring.loaded = true
+    app.keyring.book.places.push(core.Place {
+        org: "north-demo"
+        project: "orchard"
+        work: .Some("alex.demo@example.com")
+        code: .Some("robin.demo@example.com")
+        confirmed: true
+    })
+    app.out.writer = true
+    app
+}
+
+priv fn queue_spot(id: u32) -> core.Spot {
+    core.Spot { place: core.Project { org: "north-demo", project: "orchard", account: "alex.demo@example.com" }, id }
+}
+
+priv fn queue_item(id: u32, rev: u32) -> core.WorkItem {
+    core.WorkItem {
+        org: "north-demo"
+        project: "orchard"
+        account: "alex.demo@example.com"
+        id
+        rev
+        kind: "Task"
+        title: "Add a button"
+        state: "Active"
+        assigned_to: ""
+        iteration: ""
+        area: ""
+        tags: ""
+        priority: .None
+        created: ""
+        changed: ""
+        description_html: ""
+        acceptance_html: ""
+        remaining_work: .None
+        original_estimate: .None
+        start_date: .None
+        finish_date: .None
+    }
+}
+
+priv fn queue_tx() -> Tx { Tx { now: SEEN_AT } }
+
+/// Every write that went to the host: the ticket, the write and the time of its review.
+priv fn sent_writes(tx: Tx) -> Vec<(u32, core.Write, i64)> {
+    let out: Vec<(u32, core.Write, i64)> = []
+    for effect in tx.effects {
+        if effect is .Write { ticket, write, reviewed } { out.push((ticket, write.clone(), reviewed)) }
+    }
+    out
+}
+
+priv fn open_batch(mut app: App, mut tx: Tx, ids: [u32], move then: Then) {
+    let items: Vec<core.NewItem> = []
+    for id in ids {
+        items.push(core.NewItem { kind: "Task", title: "Item $id", description: "", edits: [], parent: .None, links: [] })
+    }
+    app.open_plan(Plan.new("Create", "about", "Create", .Create { place: queue_spot(1).place, items, before: [] }).then(then), mut tx)
+}
+
+test "the writer of a place is the account of the work items or of the code" {
+    let app = queue_app()
+    assert app.pen("north-demo", "orchard", false) == .Ready("alex.demo@example.com")
+    assert app.pen("north-demo", "orchard", true) == .Ready("robin.demo@example.com")
+    assert app.pen("north-demo", "other", false) == .Missing
+    assert app.writes_as("north-demo", "other", false) == .None
+    assert app.write_place("north-demo", "orchard", true) == .Some(core.Project { org: "north-demo", project: "orchard", account: "robin.demo@example.com" })
+    assert app.may_send("north-demo", "orchard", false)
+    app.keyring.book.places[0].confirmed = false
+    assert app.pen("north-demo", "orchard", false) == .Confirm("alex.demo@example.com")
+    assert app.writes_as("north-demo", "orchard", false) == .Some("alex.demo@example.com")
+    assert !app.may_send("north-demo", "orchard", false)
+}
+
+test "without a writer only the demo may send" {
+    let app = queue_app()
+    app.out.writer = false
+    assert !app.may_send("north-demo", "orchard", false)
+    app.mode = .Demo
+    assert app.may_send("north-demo", "orchard", false)
+}
+
+test "the names of the acts" {
+    assert Act.name(.Restore(queue_spot(7), "A")) == "Restore"
+    assert Act.name(.Open("north-demo/7")) == "Open 7"
+    assert Act.name(.Pr("north-demo/orchard/web/12")) == "Open 12"
+    assert Act.name(.Update) == "Restart"
+}
+
+test "a plan shows the rows that were sent, up to the first one that was not" {
+    let before: Vec<core.Row<core.WorkItem>> = [.Done(queue_item(1, 2)), .Unsure(lost_reply()), .Failed(.Expired), .NotSent, .Done(queue_item(2, 2))]
+    let plan = Plan.new("T", "a", "b", .Create { place: queue_spot(1).place, items: [], before })
+    assert plan.before() == [.None, .Some(lost_reply()), .Some(.Expired)]
+    assert Plan.new("T", "a", "b", .Restore(queue_spot(1))).before().is_empty()
+}
+
+test "a restore goes through the plan with the time of its review" {
+    let (app, tx) = (queue_app(), queue_tx())
+    app.out.bin.push((queue_spot(7), "Old"))
+    app.out.bin.push((queue_spot(8), "Other"))
+    app.tell("Deleted north-demo 7. It is in the Recycle Bin.", .Restore(queue_spot(7), "Old"), mut tx)
+    app.run_act(mut tx)
+    assert app.notice == .None
+    let .Some(plan) = app.plan else { assert false }
+    assert plan.title == "Restore work item"
+    assert plan.about == "north-demo 7 \u{00B7} Old"
+    assert plan.button == "Restore 7"
+    assert plan.rows == [("Place", "Recycle Bin", "Project")]
+    assert plan.then == .Restored("north-demo/7")
+    assert plan.opened == SEEN_AT
+    tx.now = SEEN_AT + 600000
+    app.confirm_plan(mut tx)
+    assert sent_writes(tx) == [(1, core.Write.Restore(queue_spot(7)), SEEN_AT)]
+    assert app.is_sending()
+    app.confirm_plan(mut tx)
+    app.close_plan(mut tx)
+    assert sent_writes(tx).len() == 1
+    assert app.plan.is_some()
+    app.receive_write(9, .Ok(.Restored(7)), mut tx)
+    assert app.is_sending()
+    app.receive_write(1, .Ok(.Restored(7)), mut tx)
+    assert !app.is_sending() && app.plan.is_none()
+    assert app.notice == .Some("Restored 7.")
+    assert app.out.bin == [(queue_spot(8), "Other")]
+}
+
+test "the act belongs to its notice only" {
+    let (app, tx) = (queue_app(), queue_tx())
+    app.tell("one", .Update, mut tx)
+    assert app.notice_act() == .Some(.Update)
+    app.notice = .Some("two")
+    assert app.notice_act() == .None
+}
+
+test "a plan expires after 15 minutes and can be renewed" {
+    let (app, tx) = (queue_app(), queue_tx())
+    app.plan_restore(queue_spot(7), "Old", mut tx)
+    app.out.now = SEEN_AT + 900000
+    assert !app.plan_expired() && app.plan_ready()
+    tx.now = SEEN_AT + 900001
+    app.out.now = tx.now
+    assert app.plan_expired() && !app.plan_ready()
+    app.confirm_plan(mut tx)
+    assert sent_writes(tx).is_empty()
+    app.renew_plan(mut tx)
+    assert app.plan_ready()
+}
+
+test "an expired reply makes the plan old, and an unsure one closes it" {
+    let (app, tx) = (queue_app(), queue_tx())
+    app.plan_restore(queue_spot(7), "Old", mut tx)
+    app.confirm_plan(mut tx)
+    app.receive_write(1, .Err(.Expired), mut tx)
+    assert app.plan_expired() && app.out.snag == .None
+    app.renew_plan(mut tx)
+    app.confirm_plan(mut tx)
+    app.receive_write(2, .Err(.Setup("No account.")), mut tx)
+    assert app.out.snag == .Some(Snag { text: "Nothing was written: No account.", unsure: false })
+    app.confirm_plan(mut tx)
+    app.receive_write(3, .Err(lost_reply()), mut tx)
+    assert app.plan.is_none()
+    let .Some(notice) = app.notice else { assert false }
+    assert notice.ends_with(" The data is read again: look if it is there before you send it again.")
+}
+
+test "a batch that is part saved keeps the rows that are left" {
+    let (app, tx) = (queue_app(), queue_tx())
+    open_batch(mut app, mut tx, [1, 2, 3], .Nothing)
+    app.confirm_plan(mut tx)
+    let rows: Vec<core.Row<core.WorkItem>> = [.Done(queue_item(1, 1)), .Failed(.Setup("No account.")), .NotSent]
+    tx.now = SEEN_AT + 5000
+    app.receive_write(1, .Ok(.Items(rows.clone())), mut tx)
+    assert app.out.snag == .Some(Snag { text: "1 of 3 are saved. Nothing was written: No account.", unsure: false })
+    let .Some(plan) = app.plan else { assert false }
+    assert plan.button == "Send the other 2"
+    assert plan.opened == SEEN_AT + 5000
+    let .Create { before, .. } = plan.write else { assert false }
+    assert before == rows
+    app.confirm_plan(mut tx)
+    app.receive_write(2, .Ok(.Items([.Done(queue_item(1, 1)), .Done(queue_item(2, 1)), .Done(queue_item(3, 1))])), mut tx)
+    assert app.plan.is_none()
+    assert app.notice == .Some("Created 3 items.")
+}
+
+test "one saved item is named as one" {
+    let (app, tx) = (queue_app(), queue_tx())
+    open_batch(mut app, mut tx, [1], .Nothing)
+    app.confirm_plan(mut tx)
+    app.receive_write(1, .Ok(.Items([.Done(queue_item(1, 1))])), mut tx)
+    assert app.notice == .Some("Created 1 item.")
+}
+
+test "links that are part saved keep the plan, and the last reply closes it" {
+    let (app, tx) = (queue_app(), queue_tx())
+    let pr = core.PrKey { place: core.Project { org: "north-demo", project: "orchard", account: "alex.demo@example.com" }, repo: "web", id: 5 }
+    app.open_plan(Plan.new("Link", "a", "Link", .LinkItems { pr, add: [queue_spot(1), queue_spot(2)], remove: [], before: [] }), mut tx)
+    app.confirm_plan(mut tx)
+    app.receive_write(1, .Ok(.Links([.Done(1), .Failed(.Expired)])), mut tx)
+    let .Some(plan) = app.plan else { assert false }
+    assert plan.button == "Send the other 1"
+    assert plan.before() == [.None, .Some(.Expired)]
+    app.confirm_plan(mut tx)
+    app.receive_write(2, .Ok(.Links([.Done(1), .Done(2)])), mut tx)
+    assert app.plan.is_none() && app.notice == .Some("The links are saved.")
+}
+
+test "the files that are sent keep their address for the next try" {
+    let (app, tx) = (queue_app(), queue_tx())
+    let (one, two) = (core.Upload { name: "a.png", bytes: [], url: .None }, core.Upload { name: "b.png", bytes: [], url: .None })
+    app.open_plan(Plan.new("Attach files", "a", "Attach", .AttachFiles { spot: queue_spot(7), rev: 3, files: [one, two.clone()] }), mut tx)
+    app.confirm_plan(mut tx)
+    let left: Vec<core.Upload> = [core.Upload { name: "a.png", bytes: [], url: .Some("https://x/a") }, two]
+    app.receive_write(1, .Err(.NotAttached { files: left.clone(), cause: .Setup("no") }), mut tx)
+    let .Some(plan) = app.plan else { assert false }
+    assert plan.write == .AttachFiles { spot: queue_spot(7), rev: 3, files: left }
+    assert app.out.snag.is_some()
+}
+
+test "a new push closes the plan and says what to do" {
+    let (app, tx) = (queue_app(), queue_tx())
+    app.plan_restore(queue_spot(7), "Old", mut tx)
+    app.confirm_plan(mut tx)
+    app.receive_write(1, .Err(.NewPush(core.NewPush { seen: 3, latest: 4, pushed: [] })), mut tx)
+    assert app.plan.is_none()
+    assert app.notice == .Some("Nothing was sent: the author pushed after you read the changes (3 to 4). Your draft is kept. Read the new push, then start again.")
+}
+
+test "the demo sends nothing and says so" {
+    let (app, tx) = (queue_app(), queue_tx())
+    app.mode = .Demo
+    app.out.writer = false
+    app.plan_restore(queue_spot(7), "Old", mut tx)
+    app.confirm_plan(mut tx)
+    assert sent_writes(tx).is_empty() && app.plan.is_none()
+    assert app.notice == .Some("DEMO: nothing was sent. The item is back in this window only.")
+}
+
+test "a picture goes first and a lost picture sends nothing" {
+    let (app, tx) = (queue_app(), queue_tx())
+    let patch = core.ItemPatch { place: queue_spot(7).place, id: 7, rev: 3, edits: [], links: [] }
+    let write = core.Write.UpdateMany { patches: [patch], before: [.Unsure(lost_reply())] }
+    app.out.queued = .Some((.Plan, write, SEEN_AT))
+    app.out.sending = .Some((4, .Upload("local:1")))
+    app.receive_write(4, .Err(.Setup("no")), mut tx)
+    assert app.out.queued.is_none() && sent_writes(tx).is_empty()
+    assert app.out.unsure == .Some(lost_reply())
+    assert app.out.snag == .Some(Snag { text: "A picture was not sent, so nothing was saved: Nothing was written: no", unsure: false })
+}
+
+test "the write that waited goes after its picture, with the time of its review" {
+    let (app, tx) = (queue_app(), queue_tx())
+    let write = core.Write.Comment { spot: queue_spot(7), html: "<p>Hello</p>" }
+    app.ticket = 4
+    app.out.queued = .Some((.Plan, write.clone(), SEEN_AT - 2000))
+    app.out.sending = .Some((4, .Upload("local:1")))
+    app.receive_write(4, .Ok(.File(core.FileRef { url: "https://x/a", name: "a.png", size: 1 })), mut tx)
+    assert sent_writes(tx) == [(5, write, SEEN_AT - 2000)]
+    assert app.out.sending == .Some((5, .Plan)) && app.out.queued.is_none()
+}
+
+test "the saved line names the revision in Azure DevOps only" {
+    assert saved_line(queue_item(7, 4)) == "Saved ${item_tag("north-demo", 7)}, revision 4."
+}
+
+test "the review is as old as the skew says" {
+    assert reviewed_at(SEEN_AT, 600000) == SEEN_AT - 600000
+}
+
+/// The app with one item in its list, its review open and its draft as it is.
+priv fn review_app() -> App {
+    let app = queue_app()
+    let item = queue_item(7, 3)
+    app.items = [item.clone()]
+    app.places.insert("north-demo/7", 0)
+    app.haystack = [""]
+    app.selected = .Some("north-demo/7")
+    app.draft = .Some(Draft.new(item))
+    app.review = .Some(WriteReview { item: "north-demo/7", opened: SEEN_AT })
+    app
+}
+
+priv fn stale_reply(rev: u32, title: str, move changes: Vec<core.ServerChange>) -> core.WriteError {
+    let server = queue_item(7, rev)
+    server.title = title.clone()
+    server.account = "other@example.com"
+    core.WriteError.Stale(core.Stale { server, assignee: .None, by: core.Person { id: "1", name: "Kim Example", unique: "kim@example.com" }, when: "2026-12-25T08:00:00Z", changes })
+}
+
+test "an update goes as the writer, and an unsure one is checked before it goes again" {
+    let (app, tx) = (review_app(), queue_tx())
+    app.send_update(0, mut tx)
+    let first = sent_writes(tx)
+    assert first.len() == 1
+    let .Update(patch) = first[0].1 else { assert false }
+    assert patch.place == queue_spot(7).place && patch.id == 7 && patch.rev == 3
+    assert first[0].2 == SEEN_AT
+    app.receive_write(1, .Err(lost_reply()), mut tx)
+    let .Some(snag) = app.out.snag else { assert false }
+    assert snag.unsure
+    app.send_update(0, mut tx)
+    assert sent_writes(tx)[1].1 == .UpdateMany { patches: [patch.clone()], before: [.Unsure(lost_reply())] }
+}
+
+test "a stale update opens the conflict with the values of the server" {
+    let (app, tx) = (review_app(), queue_tx())
+    app.send_update(0, mut tx)
+    let changes: Vec<core.ServerChange> = [
+        core.ServerChange { field: "System.Title", before: .Some("Add a button"), now: "Server title", mine: .None },
+        core.ServerChange { field: "WEF_1", before: .None, now: "x", mine: .None },
+        core.ServerChange { field: "Custom.Team", before: .Some("A"), now: "B", mine: .None },
+        core.ServerChange { field: "Custom.Mine", before: .Some("A"), now: "B", mine: .Some("C") },
+    ]
+    app.receive_write(1, .Err(stale_reply(5, "Server title", changes)), mut tx)
+    let .Some(review) = app.review else { assert false }
+    assert review.conflict == .Some(5)
+    assert review.by == .Some("Kim Example, 25 Dec 08:00")
+    assert review.changes == [
+        Change { field: "Title", old: "Add a button", new: "Add a button", server: .Some("Server title"), mine: false },
+        Change { field: "Team", old: "A", new: "A", server: .Some("B"), mine: false },
+    ]
+    let .Some(server) = app.server.lookup("north-demo/7") else { assert false }
+    assert server.account == "alex.demo@example.com"
+}
+
+test "a newer revision without a difference is taken in silence" {
+    let (app, tx) = (review_app(), queue_tx())
+    let server = queue_item(7, 9)
+    server.changed = "2026-12-25T08:00:00Z"
+    app.server.insert("north-demo/7", server)
+    assert !app.show_conflict(0, mut tx)
+    assert app.items[0].rev == 9 && app.items[0].changed == "2026-12-25T08:00:00Z"
+    assert !app.server.contains("north-demo/7")
+}
+
+test "a delete sends the typed id and the notice can restore it" {
+    let (app, tx) = (review_app(), queue_tx())
+    app.delete = .Some(DeleteDialog { item: "north-demo/7", typed: field_of(" 7 "), opened: SEEN_AT - 1000 })
+    app.send_delete("north-demo/7", mut tx)
+    assert sent_writes(tx) == [(1, core.Write.Delete { spot: queue_spot(7), rev: 3, typed: 7 }, SEEN_AT - 1000)]
+    app.receive_write(1, .Ok(.Gone(7)), mut tx)
+    assert app.delete.is_none()
+    assert app.notice == .Some("Deleted north-demo 7. It is in the Recycle Bin.")
+    assert app.notice_act() == .Some(.Restore(queue_spot(7), "Add a button"))
+    assert app.out.bin == [(queue_spot(7), "Add a button")]
+}
+
+test "a stale delete deletes nothing and asks for the id again" {
+    let (app, tx) = (review_app(), queue_tx())
+    app.delete = .Some(DeleteDialog { item: "north-demo/7", typed: field_of("7"), opened: SEEN_AT })
+    app.send_delete("north-demo/7", mut tx)
+    tx.now = SEEN_AT + 7000
+    app.receive_write(1, .Err(stale_reply(5, "Add a button", [])), mut tx)
+    let .Some(dialog) = app.delete else { assert false }
+    assert dialog.typed.value == "" && dialog.opened == SEEN_AT + 7000
+    assert app.out.snag == .Some(Snag { text: "Nothing was deleted: Kim Example saved revision 5. Read the item below, then type the ID again.", unsure: false })
+}
+
+test "a lost delete keeps the item and its dialog" {
+    let (app, tx) = (review_app(), queue_tx())
+    app.delete = .Some(DeleteDialog { item: "north-demo/7", typed: field_of("7"), opened: SEEN_AT })
+    app.send_delete("north-demo/7", mut tx)
+    app.receive_write(1, .Err(lost_reply()), mut tx)
+    assert app.items.len() == 1 && !app.deleted.contains("north-demo/7")
+    assert app.delete.is_some() && app.out.unsure.is_none()
+    let .Some(snag) = app.out.snag else { assert false }
+    assert snag.unsure
+}
+
+test "an old review goes with its real age" {
+    let (app, tx) = (review_app(), queue_tx())
+    app.skew = 600000
+    app.send_update(0, mut tx)
+    assert sent_writes(tx)[0].2 == SEEN_AT - 600000
+}
+
+test "a thread status goes as the code account" {
+    let (app, tx) = (queue_app(), queue_tx())
+    app.threads = [core.Thread { id: 1, path: .None, side: .New, line: .None, status: .Active, comments: [] }]
+    let place = core.Project { org: "north-demo", project: "orchard", account: "robin.demo@example.com" }
+    let write = core.Write.Thread { pr: core.PrKey { place, repo: "web", id: 5 }, thread: 1, status: .Fixed }
+    app.open_plan(Plan.new("Thread", "a", "Change", write.clone()), mut tx)
+    assert app.plan_ready()
+    app.confirm_plan(mut tx)
+    assert sent_writes(tx)[0].1 == write
+    app.receive_write(1, .Ok(.Thread(.Fixed)), mut tx)
+    assert app.threads[0].status == .Fixed
+    assert app.notice == .Some("Saved.")
+}

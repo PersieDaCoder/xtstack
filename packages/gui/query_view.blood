@@ -1,5 +1,288 @@
-/// Ported from `query/query_view.rs`.
+/// Ported from `query/query_view.rs`: the saved queries, the rows or the WIQL text of the editor, and the results.
+/// Not here yet: the item preview beside the results and the Columns menu (they wait for their screens).
 namespace gui
 
-/// Not ported yet.
-pub fn query_view(_s: App, _cx: Cx, mut _v: ui.View<Msg>) {}
+pub const QUERY_NAME_KEY: str = "query-name"
+
+/// The columns of the results that the query shows, in order: only those the table knows.
+pub fn query_col_ids(s: App) -> Vec<str> {
+    let ids: Vec<str> = []
+    for id in effective_query_columns(s.queries.columns.clone()) {
+        if query_col(id.clone()).is_some() { ids.push(id.clone()) }
+    }
+    ids
+}
+
+/// The columns of the results, fitted into the room of the table, and how many were dropped for the room.
+priv fn query_cols(s: App, room: f32) -> (Vec<kit.Col>, u64) {
+    let wanted: Vec<kit.Col> = []
+    for id in query_col_ids(s) {
+        if query_col(id) is .Some(c) { wanted.push(c) }
+    }
+    kit.table_fit(wanted, room, kit.TABLE_TITLE_MIN)
+}
+
+/// One line of a menu that the query screen opens in place.
+priv fn query_option(mut v: ui.View<Msg>, theme: kit.Theme, key: str, label: str, chosen: bool, move msg: Msg) {
+    kit.press_row(mut v, key, label, theme, msg, |mut v| {
+        let st = v.style(ui.Style { font: kit.body_font(), color: .Some(if chosen { theme.tone.ink } else { theme.tone.second }) })
+        v.text_box("${key}-label", label, .Fill, .Hug, st)
+    })
+}
+
+/// The saved queries: the search, the tree and the error of the tree.
+priv fn query_saved(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    v.col("query-saved", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_SM, pad: ui.Insets.xy(kit.SPACE_LG, kit.SPACE_DENSE) }, |mut v| {
+        let head = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.ink) })
+        v.text_box("saved-title", "Saved queries", .Fill, .Hug, head)
+        kit.text_input(mut v, "query-search", "Find a saved query", s.queries.search, cx.theme, |move c: ui.FieldChange| -> Msg { Msg.Query(.Search(c)) })
+        kit.rule(mut v, "saved-rule", cx.theme)
+        if s.queries.loading {
+            kit.note(mut v, "query-tree-loading", "Reading the saved queries.", cx.theme)
+        }
+        if s.queries.error is .Some(error) {
+            pr_callout(mut v, cx.theme, "query-tree-error", error.clone())
+            kit.pill(mut v, "query-tree-retry", "Try again", kit.Look.Outline, cx.theme, Msg.Query(.Retry))
+        }
+        let lines = tree_lines(s.queries.tree)
+        tree_view(mut v, "query-tree", lines, 26.0, cx.h, 0.0, cx.theme, |act: TreeAct| -> Msg { Msg.Query(.Tree(act.clone())) })
+    })
+}
+
+/// One row of the editor: the join, the group, the field, the operator, the value and the remove.
+priv fn query_clause(s: App, cx: Cx, i: u64, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let field_ref = s.queries.clauses[i].field.clone()
+    let op = s.queries.clauses[i].op
+    let joined_or = s.queries.clauses[i].or
+    let grouped = s.queries.clauses[i].grouped
+    let name = match core.wiql_field(field_ref.clone()) {
+        .Some(f) => f.label.clone(),
+        .None => field_ref.clone(),
+    }
+    v.row("clause-$i", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+        if i == 0 {
+            let where_st = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second) })
+            v.text_box("clause-where-$i", "Where", .Fixed { pt: 48.0 }, .Hug, where_st)
+        } else {
+            kit.quiet(mut v, "clause-join-$i", if joined_or { "Or" } else { "And" }, cx.theme, Msg.Query(.ToggleOr(i)))
+            kit.check_control(mut v, "clause-group-$i", "Group row ${i + 1} with the row above", grouped, true, Msg.Query(.ToggleGroup(i)), cx.theme)
+        }
+        let open_field = s.open_menu == .Some("clause-field-$i")
+        kit.menu_trigger(mut v, "clause-field-$i", "Field: $name", name.clone(), open_field, cx.theme, Msg.Query(.Menu("clause-field-$i")))
+        if open_field {
+            let over = v.style(ui.Style { overlay: true })
+            v.col("clause-fields-$i", ui.Box { style: over, w: .Hug, h: .Hug }, |mut v| {
+                let fields = core.wiql_fields()
+                for n in 0..fields.len() {
+                    let f = fields[n].clone()
+                    let slug = f.label.lower().replace(" ", "-")
+                    query_option(mut v, cx.theme, "field-$slug", f.label.clone(), field_ref == f.reference, Msg.Query(.SetField { row: i, reference: f.reference.clone() }))
+                }
+            })
+        }
+        let open_op = s.open_menu == .Some("clause-op-$i")
+        kit.menu_trigger(mut v, "clause-op-$i", "Operator: ${op.label()}", op.label(), open_op, cx.theme, Msg.Query(.Menu("clause-op-$i")))
+        if open_op {
+            let over = v.style(ui.Style { overlay: true })
+            v.col("clause-ops-$i", ui.Box { style: over, w: .Hug, h: .Hug }, |mut v| {
+                let allowed = core.Op.for_kind(match core.wiql_field(field_ref.clone()) {
+                    .Some(f) => f.kind,
+                    .None => core.FieldKind.Text,
+                })
+                for n in 0..allowed.len() {
+                    let choice = allowed[n]
+                    query_option(mut v, cx.theme, "op-$n", choice.label(), choice == op, Msg.Query(.SetOp { row: i, op: choice }))
+                }
+            })
+        }
+        if op.takes_value() {
+            kit.text_input(mut v, "clause-value-$i", "Value for $name", s.queries.clauses[i].value, cx.theme, |move c: ui.FieldChange| -> Msg { Msg.Query(.Value { row: i, change: c }) })
+            let open_pick = s.open_menu == .Some("clause-pick-$i")
+            kit.menu_trigger(mut v, "clause-pick-$i", "Choose a value for $name", "", open_pick, cx.theme, Msg.Query(.Menu("clause-pick-$i")))
+            if open_pick {
+                let choices = s.value_choices(field_ref.clone())
+                let over = v.style(ui.Style { overlay: true })
+                v.col("clause-picks-$i", ui.Box { style: over, w: .Hug, h: .Hug }, |mut v| {
+                    if choices.is_empty() {
+                        query_option(mut v, cx.theme, "none", "Type a value", false, Msg.Nothing)
+                    }
+                    for n in 0..choices.len() {
+                        let choice = choices[n].clone()
+                        query_option(mut v, cx.theme, "pick-$n", choice.clone(), false, Msg.Query(.PickValue { row: i, value: choice }))
+                    }
+                })
+            }
+        }
+        kit.quiet(mut v, "clause-remove-$i", "Remove this row", cx.theme, Msg.Query(.RemoveClause(i)))
+    })
+}
+
+/// The editor: the head with the name and the buttons, the rows or the WIQL text, and the tools under them.
+priv fn query_editor(s: App, cx: Cx, width: f32, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let local = s.queries.local_of(s.queries.name.value.clone()).is_some()
+    let empty_name = s.queries.name.value.trim().is_empty()
+    let compact = width < 780.0
+    let wrong = s.queries.empty_value()
+    let run_blocked = s.queries.running || wrong.is_some()
+    let save = if local || compact { "Save" } else { "Save on ${query_machine()}" }
+    let run = if compact { "Run" } else { "Run  ${pr_send_key()}" }
+    v.col("query-editor", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(kit.SPACE_XL, 0.0) }, |mut v| {
+        v.row("query-head", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+            let title = v.style(ui.Style { font: kit.screen_title_font(), color: .Some(t.ink) })
+            v.text_box("screen-title", "Query", .Hug, .Hug, title)
+            v.col("query-name-wrap", ui.Box { w: .Fixed { pt: 260.0 }, h: .Hug }, |mut v| {
+                kit.text_input(mut v, QUERY_NAME_KEY, "Query name", s.queries.name, cx.theme, |move c: ui.FieldChange| -> Msg { Msg.Query(.Name(c)) })
+            })
+            v.col("query-head-gap", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+            if local {
+                kit.pill(mut v, "query-remove", "Remove", kit.Look.Quiet, cx.theme, Msg.Query(.Forget))
+            }
+            kit.pill_if(mut v, "query-save", save, kit.Look.Quiet, !empty_name, cx.theme, Msg.Query(.Save))
+            kit.pill(mut v, "query-new", if compact { "New" } else { "New query" }, kit.Look.Quiet, cx.theme, Msg.Query(.NewQuery))
+            kit.pill_if(mut v, "query-run", run, if run_blocked { kit.Look.Outline } else { kit.Look.Primary }, !run_blocked, cx.theme, Msg.Query(.Run))
+        })
+        kit.rule(mut v, "query-rule", cx.theme)
+        let collapsed = !s.queries.show_text && s.queries.text_only.is_none() && s.queries.ran.is_some() && s.queries.run_error.is_none() && !s.queries.rows_open
+        if collapsed {
+            let summary = query_summary(s)
+            v.row("query-summary", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                let st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
+                v.text_box("query-summary-text", summary.clone(), .Fill, .Hug, st)
+                kit.pill(mut v, "query-edit", "Edit query", kit.Look.Quiet, cx.theme, Msg.Query(.OpenRows))
+            })
+        } else if s.queries.show_text {
+            v.col("query-text-box", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                text_area(mut v, "query-text", s.queries.area.clone(), 22.0, cx.theme, |act: TextAct| -> Msg { Msg.Query(.Area(act.clone())) })
+            })
+            if s.queries.text_only is .Some(reason) {
+                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+                v.text_box("query-text-only", "The rows cannot show this text. ${reason} It can still run.", .Fill, .Hug, st)
+            }
+        } else if s.queries.text_only is .Some(reason) {
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+            v.text_box("query-text-only", "The rows cannot show this query. ${reason}", .Fill, .Hug, st)
+            kit.pill(mut v, "query-show-text", "Show the WIQL text", kit.Look.Quiet, cx.theme, Msg.Query(.ShowText(true)))
+        } else {
+            v.col("query-clauses", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                for i in 0..s.queries.clauses.len() {
+                    query_clause(s, cx, i, mut v)
+                }
+                if s.queries.clauses.is_empty() {
+                    kit.note(mut v, "query-no-rows", "No rows: the query returns every item.", cx.theme)
+                }
+            })
+        }
+        query_tools(s, cx, width, mut v, wrong.is_some())
+    })
+}
+
+/// The one-line summary of a query that is collapsed: its rows in words.
+priv fn query_summary(s: App) -> str {
+    if s.queries.clauses.is_empty() { return "Every work item" }
+    let parts: Vec<str> = []
+    for i in 0..s.queries.clauses.len() {
+        let c = s.queries.clauses[i].clone()
+        let name = match core.wiql_field(c.field.clone()) {
+            .Some(f) => f.label.clone(),
+            .None => c.field.clone(),
+        }
+        let value = c.value.value.trim()
+        let part = if c.op.takes_value() && !value.is_empty() { "$name ${c.op.label()} $value" } else { "$name ${c.op.label()}" }
+        if i > 0 { part = "${if c.or { "or" } else { "and" }} $part" }
+        parts.push(part)
+    }
+    std.text.join(parts, " ")
+}
+
+/// The line under the editor: the shape and the columns of the results, the row view, and the problem of a row.
+priv fn query_tools(s: App, cx: Cx, width: f32, mut v: ui.View<Msg>, wrong: bool) {
+    let t = cx.theme.tone
+    let modes = ["Rows", "WIQL text"]
+    let shapes = ["Flat list", "Tree"]
+    v.row("query-tools", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        if !s.queries.show_text && s.queries.text_only.is_none() {
+            kit.pill(mut v, "clause-add", "Add row", kit.Look.Quiet, cx.theme, Msg.Query(.AddClause))
+            kit.segmented(mut v, "query-shape", shapes, if s.queries.as_tree { 1 } else { 0 }, 200.0, cx.theme, |i: u64| -> Msg { Msg.Query(.SetTree(i == 1)) })
+        }
+        if wrong {
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(cx.theme.tone.danger) })
+            v.text_box("query-problem", "Enter a value in each row.", .Hug, .Hug, st)
+        }
+        v.col("query-tools-gap", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+        kit.segmented(mut v, "query-mode", modes, if s.queries.show_text { 1 } else { 0 }, 200.0, cx.theme, |i: u64| -> Msg { Msg.Query(.ShowText(i == 1)) })
+    })
+}
+
+/// The results: the table, or the empty state that says why there is none, and the footer.
+priv fn query_results(s: App, cx: Cx, room: f32, mut v: ui.View<Msg>) {
+    let (cols, dropped) = query_cols(s, room - 16.0)
+    let rows = s.queries.rows.clone()
+    v.col("query-results", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        if s.queries.running {
+            kit.empty_state(mut v, "query-running", "Running the query", "The items show when ${s.service()} answers.", cx.theme)
+        } else if s.queries.run_error is .Some(error) {
+            kit.empty_state(mut v, "query-did-not-run", "The query did not run", "The reason is below.", cx.theme)
+            pr_callout(mut v, cx.theme, "query-error", error.clone())
+        } else if s.queries.ran.is_none() {
+            kit.empty_state(mut v, "query-no-results", "No results yet", "Choose a saved query, or set the rows and press Run.", cx.theme)
+        } else if rows.is_empty() {
+            kit.empty_state(mut v, "query-no-match", "No items match", "Change a row and run it again.", cx.theme)
+        } else {
+            let marked: std.BTreeSet<u64> = std.BTreeSet.new()
+            data_table(mut v, "query-table", cols, rows.len(), 32.0, cx.h, |row: u64, col: str| -> str { core.wiql_value(s.items[rows[row].index], col) }, s.queries.table.clone(), marked, true, cx.theme, |act: TableAct| -> Msg { Msg.Query(.Table(act.clone())) })
+        }
+        query_foot(s, cx, dropped, mut v)
+    })
+}
+
+priv fn query_foot(s: App, cx: Cx, dropped: u64, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let q = s.queries.clone()
+    v.row("query-foot", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(kit.SPACE_XL, kit.SPACE_XS), gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        if q.ran.is_some() && q.run_error.is_none() && !q.running {
+            let noun = if q.found == 1 { "item" } else { "items" }
+            let st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
+            v.text_box("query-count", "${q.found} $noun", .Hug, .Hug, st)
+        }
+        if Queries.is_stale(q.clone()) {
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+            v.text_box("query-stale", "Changed since the last run", .Hug, .Hug, st)
+        }
+        if dropped > 0 {
+            let noun = if dropped == 1 { "column" } else { "columns" }
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+            v.text_box("query-dropped", "${dropped} $noun hidden", .Hug, .Hug, st)
+        }
+        if q.notes.is_empty() {
+            v.col("query-foot-gap", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+        } else {
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
+            v.text_box("query-notes", q.notes[0].clone(), .Fill, .Hug, st)
+        }
+    })
+}
+
+/// The Query screen: the saved queries beside the editor and the results.
+pub fn query_view(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    if s.project.is_none() {
+        kit.empty_state(mut v, "query-choose", "Choose a project", "Queries belong to one project.", cx.theme)
+    } else {
+        let span = cx.w - s.rail_w(cx.w)
+        let least = Pane.limits(Pane.Saved).0
+        let hides = s.widths.hides(Pane.Saved, cx.w)
+        let width = s.widths.get(Pane.Saved, cx.w)
+        let side = kit.SplitSide { leads: Pane.leads(Pane.Saved), width, least, main_least: Pane.main_min(Pane.Saved), ruled: true }
+        split_panes(mut v, "query-split", span, hides, side, cx.theme, |mut v| {
+            let main = span - 1.0 - split_shown(hides, width, least, Pane.main_min(Pane.Saved), span)
+            v.col("query-main", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                query_editor(s, cx, main, mut v)
+                query_results(s, cx, main, mut v)
+            })
+        }, |mut v| {
+            query_saved(s, cx, mut v)
+        }, |w: f32| -> Msg { Msg.Nothing })
+    }
+}

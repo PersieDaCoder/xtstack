@@ -152,6 +152,52 @@ test "it looks every few seconds and at once when you come back" {
     assert w.pulses().len() == 4
 }
 
+test "a changed item shows at once and only once" {
+    let w = live_watch()
+    let item = w.renamed()
+    w.item_pulse(item)
+    assert w.app.items[0].title == "Renamed in the browser"
+    assert w.homes().len() == 1
+    w.item_pulse(item)
+    assert w.homes().len() == 1
+    // The same list still holds.
+    assert w.lists() == 0
+}
+
+test "a new item or a new state reads the lists once" {
+    let w = live_watch()
+    let item = w.app.items[0].clone()
+    item.id = 987_654
+    item.rev = 1
+    w.item_pulse(item)
+    assert w.lists() == 1
+    w.app.refreshing = false
+    w.item_pulse(item)
+    assert w.lists() == 1
+}
+
+test "a changed pull request and a new comment show at once" {
+    let w = live_watch()
+    let pr = w.app.prs[w.active_pr()].clone()
+    let look = core.Pulse {
+        prs: .Some([(pr.clone(), 1)])
+        threads: [core.Talked { key: pr.key(), open: pr.open_threads, latest: "", mark: 1 }]
+    }
+    w.pulse(look)
+    // The first look only learns.
+    assert w.homes().is_empty()
+    let fresh = pr.clone()
+    fresh.title = "New title"
+    w.pulse(core.Pulse { prs: .Some([(fresh, 2)]), threads: [core.Talked { key: pr.key(), open: 9, latest: "", mark: 2 }] })
+    let shown = w.pr(pr)
+    assert shown.title == "New title"
+    assert shown.open_threads == 9
+    let homes = w.homes()
+    assert homes.len() == 1
+    assert !homes[0].deep
+    assert homes[0].changed.contains((pr.org.clone(), pr.id))
+}
+
 test "a refresh that started before the change does not undo it" {
     let w = live_watch()
     let item = w.renamed()
@@ -190,6 +236,15 @@ test "a vote in the browser is not a vote to send" {
     // Your own choice stays.
     assert w.app.vote is .Waiting
     assert live_sent_vote(w.app) is .NoVote
+}
+
+test "the first look at the open pull request finds a missed comment" {
+    let w = live_watch()
+    let pr = w.app.prs[w.active_pr()].clone()
+    assert pr.threads_loaded
+    w.pulse(core.Pulse { threads: [core.Talked { key: pr.key(), open: pr.open_threads + 5, latest: "", mark: 1 }] })
+    assert w.pr(pr).open_threads == pr.open_threads + 5
+    assert w.homes().len() == 1
 }
 
 test "a comment during an overview read is read after it" {
@@ -245,6 +300,41 @@ test "edits of an item outside the lists read only the items and only once" {
     assert w.lists() == 0
     // The pull requests stay.
     assert w.app.prs.len() == prs
+}
+
+test "a list that is not complete removes nothing" {
+    let w = live_watch()
+    let pr = w.app.prs[w.active_pr()].clone()
+    let org = pr.org.lower()
+    w.pulse(core.Pulse { prs: .Some([(pr, 1)]), whole: [org.clone()] })
+    w.pulse(core.Pulse { prs: .Some([]) })
+    assert w.lists() == 0
+    w.pulse(core.Pulse { prs: .Some([]), whole: [org] })
+    assert w.lists() == 1
+}
+
+test "a full refresh that waits for a dialog reads nothing again and again" {
+    let w = live_watch()
+    w.app.freshen = true
+    let pr = w.app.prs[w.active_pr()].clone()
+    let org = pr.org.lower()
+    w.pulse(core.Pulse { prs: .Some([]), whole: [org.clone()] })
+    w.app.show_keys = true
+    w.pulse(core.Pulse { prs: .Some([(pr, 1)]), whole: [org] })
+    for _ in 0..30 {
+        w.app.receive_home(.Err("done"), mut w.tx)
+        w.pulse(core.Pulse {})
+        w.later(3_000)
+    }
+    let about: u64 = 0
+    for ask in w.homes() { if !ask.deep { about += 1 } }
+    assert about <= 1
+    assert w.clears() == 0
+    assert w.lists() == 0
+    w.app.show_keys = false
+    w.later(0)
+    assert w.clears() == 1
+    assert w.lists() == 1
 }
 
 test "a reader that does not answer keeps its items and starts no large read" {

@@ -1,0 +1,184 @@
+namespace gui
+
+fn al_text(s: TextAreaState) -> str {
+    s.text.clone()
+}
+
+test "a text area act inserts, erases and moves the caret without any window" {
+    let s = text_area_new("abc")
+    let s1 = text_area_apply(s, TextAct.Move { dir: .Left, extend: false })
+    assert s1.caret == 2
+    let s2 = text_area_apply(s1, TextAct.Insert { text: "X" })
+    assert al_text(s2.clone()) == "abXc" && s2.caret == 3
+    let s3 = text_area_apply(s2, TextAct.Erase { back: true })
+    assert al_text(s3.clone()) == "abc"
+    let s4 = text_area_apply(s3, TextAct.Erase { back: false })
+    assert al_text(s4) == "ab"
+}
+
+test "a press places the caret, two presses select a word, three select a line" {
+    let s = text_area_new("one two\nthree")
+    let s1 = text_area_apply(s, TextAct.Press { at: 1, clicks: 1, extend: false })
+    assert s1.caret == 1 && s1.anchor == 1 && s1.pressed
+    let s2 = text_area_apply(s1.clone(), TextAct.Press { at: 5, clicks: 2, extend: false })
+    assert ta_selected(s2.clone()) == "two"
+    let s3 = text_area_apply(s2, TextAct.Press { at: 1, clicks: 3, extend: false })
+    assert ta_selected(s3) == "one two"
+}
+
+test "a drag extends the selection only while the button is held" {
+    let s = text_area_new("hello")
+    let idle = text_area_apply(s.clone(), TextAct.Drag { at: 3 })
+    assert !ta_has_selection(idle)
+    let held = text_area_apply(s, TextAct.Press { at: 0, clicks: 1, extend: false })
+    let moved = text_area_apply(held, TextAct.Drag { at: 4 })
+    assert ta_selected(moved.clone()) == "hell"
+    let up = text_area_apply(moved, TextAct.Release)
+    assert !up.pressed
+    let after = text_area_apply(up.clone(), TextAct.Drag { at: 1 })
+    assert after.caret == 4
+}
+
+test "a composition is shown as preedit and the commit replaces it" {
+    let s = text_area_new("")
+    let c = text_area_apply(s, TextAct.Compose { text: "ni" })
+    assert c.preedit == "ni" && c.text == ""
+    let done = text_area_apply(c, TextAct.Insert { text: "你" })
+    assert done.text == "你" && done.preedit == ""
+}
+
+test "the clipboard acts write to the clipboard and cut removes the selection" {
+    let s = ta_select_all(text_area_new("abc"))
+    let tx = Tx {}
+    let s1 = text_area_apply_tx(s, TextAct.CopyText, mut tx)
+    assert s1.text == "abc"
+    let copied = tx.window.len()
+    assert copied == 1
+    let s2 = text_area_apply_tx(s1, TextAct.CutText, mut tx)
+    assert s2.text == "" && tx.window.len() == 2
+    let none = text_area_apply_tx(text_area_new("xy"), TextAct.CutText, mut tx)
+    assert none.text == "xy" && tx.window.len() == 2
+}
+
+test "undo and redo acts walk the edits back and forth" {
+    let s = text_area_apply(text_area_new("a"), TextAct.Insert { text: "b" })
+    let u = text_area_apply(s, TextAct.Undo)
+    assert u.text == "a"
+    let r = text_area_apply(u, TextAct.Redo)
+    assert r.text == "ab"
+}
+
+test "keys become text area acts, and Tab and Escape are left to the focus" {
+    let none_mods = ui.Mods {}
+    assert match text_area_key(ui.KeyIn.Left, none_mods) { .Some(TextAct.Move { dir, extend }) => dir == .Left && !extend, _ => false }
+    assert match text_area_key(ui.KeyIn.Left, ui.Mods { shift: true }) { .Some(TextAct.Move { extend, .. }) => extend, _ => false }
+    assert match text_area_key(ui.KeyIn.Char { ch: 122 }, ui.Mods { cmd: true }) { .Some(TextAct.Undo) => true, _ => false }
+    assert match text_area_key(ui.KeyIn.Space, none_mods) { .Some(TextAct.Insert { text }) => text == " ", _ => false }
+    assert text_area_key(ui.KeyIn.Tab, none_mods).is_none()
+    assert text_area_key(ui.KeyIn.Escape, none_mods).is_none()
+}
+
+test "the table acts change the widths, the order, the sort and the cursor" {
+    let ids = ["a", "b", "c"]
+    let s = table_apply(TableState {}, TableAct.Resize { column: "b", width: 10.0 }, ids, 5)
+    assert (s.widths.get_cloned("b") ?? 0.0) == TABLE_MIN_W
+    let s2 = table_apply(s, TableAct.Reset { column: "b" }, ids, 5)
+    assert s2.widths.get_cloned("b").is_none()
+    let s3 = table_apply(s2, TableAct.Reorder { from: 0, to: 2 }, ids, 5)
+    assert std.text.join(table_order(s3.clone(), ids), ",") == "b,c,a"
+    let s4 = table_apply(s3, TableAct.Sort { column: "c" }, ids, 5)
+    assert s4.sort.is_some()
+    // with no cursor the first step goes to the first row, and the next one is kept inside the rows
+    let s5 = table_apply(s4, TableAct.Step { delta: 9, extend: false }, ids, 5)
+    assert (s5.cursor ?? 99) == 0
+    let s5b = table_apply(s5, TableAct.Step { delta: 9, extend: false }, ids, 5)
+    assert (s5b.cursor ?? 99) == 4
+    let s5 = s5b
+    let s6 = table_apply(s5, TableAct.Scroll { top: 30.0 }, ids, 5)
+    assert s6.scroll == 30.0
+}
+
+test "a header dropped at a place lands on the column under it" {
+    let offs = [0.0f32, 80.0, 200.0]
+    let widths = [80.0f32, 0.0, 100.0]
+    assert table_drop_at(offs.clone(), widths.clone(), 50.0) == 0
+    assert table_drop_at(offs.clone(), widths.clone(), 100.0) == 1
+    assert table_drop_at(offs.clone(), widths.clone(), 250.0) == 2
+    assert table_drop_at(offs, widths, -5.0) == 0
+}
+
+test "the zoom acts zoom around the point, drag the place and fit the content" {
+    let z = zoom_apply(ZoomPan {}, ZoomAct.ZoomIn { x: 0.0, y: 0.0 })
+    assert z.scale == ZOOM_STEP
+    let back = zoom_apply(z, ZoomAct.ZoomOut { x: 0.0, y: 0.0 })
+    assert std.f32.max(back.scale - 1.0, 1.0 - back.scale) < 0.0001
+    let up = zoom_apply(ZoomPan {}, ZoomAct.Wheel { x: 0.0, y: 0.0, dy: -2.0 })
+    assert up.scale == ZOOM_STEP
+    let still = zoom_apply(ZoomPan {}, ZoomAct.Wheel { x: 0.0, y: 0.0, dy: 0.0 })
+    assert still.scale == 1.0
+    let g = zoom_apply(ZoomPan { x: 5.0, y: 6.0 }, ZoomAct.Grab)
+    let d = zoom_apply(g, ZoomAct.Drag { dx: 10.0, dy: 1.0 })
+    assert d.x == 15.0 && d.y == 7.0
+    let f = zoom_apply(ZoomPan {}, ZoomAct.Fit { w: 300.0, h: 200.0, cw: 60.0, ch: 30.0 })
+    assert f.scale == ZOOM_MAX && f.x == 90.0
+}
+
+test "the diff items show the headers, the lines, the pairs of a split and the threads under lines" {
+    let blocks: Vec<DiffBlock> = []
+    blocks.push(DiffBlock { path: "a", rows: diff_rows("a\nb\nc", "a\nx\nc") })
+    let threads: Vec<DiffThread> = []
+    threads.push(DiffThread { id: 3, path: "a", side: .New, line: 2, count: 2 })
+    let unified = diff_items(DiffState {}, blocks.clone(), threads.clone())
+    assert unified.len() == 6
+    assert unified[4].thread == 0 && !unified[4].header
+    let split = diff_items(DiffState { mode: .Split }, blocks.clone(), threads.clone())
+    // header, three pairs, and the thread under the added line
+    assert split.len() == 5
+    assert split[2].left == 1 && split[2].right == 2
+    let closed = diff_items(diff_collapse(DiffState {}, "a"), blocks, threads)
+    assert closed.len() == 1 && closed[0].header
+}
+
+test "a reveal opens the file, scrolls to the line and clears itself" {
+    let lines = ""
+    let i: u64 = 1
+    while i <= 60 {
+        lines = "${lines}l${i}\n"
+        i += 1
+    }
+    let blocks: Vec<DiffBlock> = []
+    blocks.push(DiffBlock { path: "long", rows: diff_rows(lines.clone(), lines.clone()) })
+    let threads: Vec<DiffThread> = []
+    let state = DiffState { reveal: .Some(("long", .Some(50))), collapsed: std.BTreeSet.new() }
+    let s = diff_reveal_scroll(state, blocks.clone(), threads.clone(), 20.0, 200.0)
+    assert s.reveal.is_none()
+    assert s.scroll > 933.0 && s.scroll < 934.0
+    let head = diff_reveal_scroll(DiffState { reveal: .Some(("long", .None)) }, blocks, threads, 20.0, 200.0)
+    assert head.scroll == 0.0
+}
+
+test "the prose acts apply a mark, a block, a link or an edit of the text" {
+    let s = ta_select_all(text_area_new("hi"))
+    let tx = Tx {}
+    let bold = prose_apply(s, ProseAct.Mark { mark: .Bold }, mut tx)
+    assert bold.text == "**hi**"
+    let head = prose_apply(ta_move(text_area_new("x"), 0, false), ProseAct.Block { block: .Heading }, mut tx)
+    assert head.text == "### x"
+    let link = prose_apply(ta_select_all(text_area_new("go")), ProseAct.Link { url: "https://x.test" }, mut tx)
+    assert link.text == "[go](https://x.test)"
+    let typed = prose_apply(text_area_new(""), ProseAct.Edit { act: TextAct.Insert { text: "k" } }, mut tx)
+    assert typed.text == "k"
+}
+
+test "the column context keeps Org for all projects, and swaps Changed and Missing plan with the filter" {
+    let app = App.empty(.Live, core.Day { days: 20514 })
+    assert column_in_context(app.clone(), .Work, "org")
+    assert column_in_context(app.clone(), .Work, "changed")
+    assert !column_in_context(app.clone(), .Work, "missing")
+    app.project = .Some(4)
+    assert !column_in_context(app.clone(), .Work, "org")
+    app.missing_plan = true
+    assert !column_in_context(app.clone(), .Work, "changed")
+    assert column_in_context(app.clone(), .Work, "missing")
+    assert column_in_context(app, .Query, "anything")
+}

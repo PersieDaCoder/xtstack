@@ -1,0 +1,312 @@
+namespace gui
+
+/// The steps of the flow after the verdict: the verdict is taken, and the flow goes on.
+pub fn acct_take_verdict(mut s: App, move verdict: core.Verdict, mut tx: Tx) {
+    let .Some(flow) = s.keyring.flow.take() else { return }
+    let picked = flow.step == .Projects && !flow.picked.is_empty()
+    flow.org = verdict.org.clone()
+    if verdict.projects.len() == 1 && flow.picked.is_empty() && flow.goal == .New {
+        flow.picked.push(verdict.projects[0].clone())
+    }
+    let fixed: Vec<str> = []
+    let idx15: u64 = 0
+    while idx15 < flow.picked.len() {
+        let project = flow.picked[idx15].clone()
+        idx15 += 1
+        match acct_find_name(verdict.projects.clone(), project.clone()) {
+            .Some(name) => fixed.push(name.clone()),
+            .None => fixed.push(project.clone()),
+        }
+    }
+    flow.picked = fixed
+    flow.verdict = .Some(verdict)
+    if picked {
+        let stamp = s.stamp(tx.now)
+        flow = acct_summarise(move flow, s.keyring.book.clone(), s.today, stamp)
+    } else if flow.step != .Projects {
+        flow.step = .Access
+    }
+    s.keyring.flow = .Some(flow)
+    s.focus_screen(mut tx)
+}
+
+/// The accounts that can read a project: the enabled ones on the organization, and the one of the verdict.
+pub fn App.candidates(s: App, place: core.Place) -> Vec<str> {
+    let out: Vec<str> = []
+    let idx16: u64 = 0
+    while idx16 < s.keyring.book.holders.len() {
+        let h = s.keyring.book.holders[idx16].clone()
+        idx16 += 1
+        if h.enabled && std.text.eq_ignore_ascii_case(h.org, place.org) && h.access_on(place.project.clone()).is_some() {
+            out.push(h.account.clone())
+        }
+    }
+    if s.keyring.flow.clone() is .Some(flow) {
+        if flow.verdict is .Some(verdict) {
+            if !acct_contains_ci(out.clone(), verdict.account.clone()) {
+                out.push(verdict.account.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Picks a project of the flow, or takes it back.
+pub fn App.pick_project(mut s: App, name: str, mut tx: Tx) {
+    let .Some(flow) = s.keyring.flow.take() else { return }
+    match acct_index_ci(flow.picked.clone(), name) {
+        .Some(at) => flow.picked = acct_without(flow.picked.clone(), at),
+        .None => flow.picked.push(name.clone()),
+    }
+    s.keyring.flow = .Some(flow)
+}
+
+/// The project that the user typed, when it is new and a name.
+pub fn App.typed_project(s: App) -> Option<str> {
+    let .Some(flow) = s.keyring.flow.clone() else { return .None }
+    let name = flow.find.value.trim().clone()
+    let bad = name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("?") || name.contains("#")
+    let known = acct_contains_ci(flow.picked.clone(), name.clone())
+    if flow.verdict is .Some(verdict) {
+        if acct_contains_ci(verdict.projects, name.clone()) { known = true }
+    }
+    if bad || known { .None } else { .Some(name) }
+}
+
+/// Adds the project that the user typed, or the one project that the search finds.
+pub fn App.add_typed_project(mut s: App, mut tx: Tx) {
+    let typed = s.typed_project()
+    let .Some(flow) = s.keyring.flow.take() else { return }
+    let words = flow.find.value.trim().lower()
+    let known: Vec<str> = []
+    if flow.verdict.clone() is .Some(verdict) {
+        let idx17: u64 = 0
+        while idx17 < verdict.projects.len() {
+            let p = verdict.projects[idx17].clone()
+            idx17 += 1
+            if p.lower().contains(words) { known.push(p.clone()) }
+        }
+    }
+    let chosen: Option<str> = if known.len() == 1 && !words.is_empty() { .Some(known[0].clone()) } else { typed }
+    match chosen {
+        .Some(name) => {
+            if !flow.picked.contains(name) {
+                flow.picked.push(name.clone())
+            }
+            flow.find.set("")
+        }
+        .None => {}
+    }
+    s.keyring.flow = .Some(flow)
+}
+
+/// Chooses the account of the flow, or none for a new one.
+pub fn App.choose_flow_account(mut s: App, move account: Option<str>, mut tx: Tx) {
+    s.keyring.menu = .None
+    if s.keyring.flow.take() is .Some(flow) {
+        flow.account = account
+        s.keyring.flow = .Some(flow)
+    }
+}
+
+/// Chooses the service of the flow.
+pub fn App.choose_service(mut s: App, move provider: core.Provider, mut tx: Tx) {
+    if s.keyring.flow.take() is .Some(flow) {
+        s.keyring.flow = .Some(acct_serve(move flow, provider))
+    }
+    acct_offer_saved_token(mut s)
+    tx.focus("flow-address")
+}
+
+/// The host of a pasted address selects the service.
+pub fn App.flow_address_typed(mut s: App, mut tx: Tx) {
+    if s.keyring.flow.take() is .Some(flow) {
+        if core.guess(flow.address.value.clone()) is .Some(provider) {
+            flow = acct_serve(move flow, provider)
+        }
+        s.keyring.flow = .Some(flow)
+    }
+    acct_offer_saved_token(mut s)
+}
+
+/// One token serves all repositories of an account, so the app selects the saved one when there
+/// is one only. In Azure DevOps a new address starts with a new account.
+pub fn acct_offer_saved_token(mut s: App) {
+    s.keyring.menu = .None
+    let .Some(flow) = s.keyring.flow.take() else { return }
+    if flow.provider == .AzureDevOps {
+        flow.account = .None
+    } else {
+        let parsed = flow.parsed()
+        if parsed is .Ok(spot) {
+            let known = s.keyring.book.accounts_for(spot.org)
+            let still = flow.account.take()
+            let kept: Option<str> = match still {
+                .Some(now) if acct_contains_ci(known.clone(), now.clone()) => .Some(now),
+                _ => .None,
+            }
+            flow.account = match kept {
+                .Some(now) => .Some(now),
+                .None => if known.len() == 1 { .Some(known[0].clone()) } else { .None },
+            }
+        }
+    }
+    s.keyring.flow = .Some(flow)
+}
+
+/// The flow goes back one step, or closes when it is on the first.
+pub fn App.flow_back(mut s: App, mut tx: Tx) {
+    match s.keyring.waiting.clone() {
+        .Some((_, .Verify)) => s.keyring.waiting = .None,
+        .Some(_) => return,
+        .None => {}
+    }
+    s.keyring.trouble = .None
+    let .Some(flow) = s.keyring.flow.clone() else { return }
+    let at = flow.at()
+    if at == 0 {
+        s.cancel_flow(mut tx)
+        return
+    }
+    let steps = flow.steps()
+    let .Some(current) = s.keyring.flow.take() else { return }
+    current.step = steps[at - 1]
+    s.keyring.flow = .Some(current)
+    s.focus_screen(mut tx)
+}
+
+/// Closes the flow. A step that waits for the host cannot be closed.
+pub fn App.cancel_flow(mut s: App, mut tx: Tx) {
+    if s.keyring.waiting.clone() is .Some((_, wait)) {
+        if wait != .Verify { return }
+    }
+    s.keyring.waiting = .None
+    s.keyring.trouble = .None
+    s.keyring.flow = .None
+    s.focus_screen(mut tx)
+}
+
+/// Tests the access of the flow with read-only calls.
+pub fn App.verify(mut s: App, mut tx: Tx) {
+    let .Some(flow) = s.keyring.flow.clone() else { return }
+    let typed: Option<core.Secret> = if flow.uses_saved_pat() {
+        .None
+    } else {
+        .Some(acct_typed_token(flow.token.clone()))
+    }
+    let expect: Option<str> = match flow.account.clone() {
+        .Some(account) => .Some(account),
+        .None => if flow.needs_email() { acct_typed_email(flow.clone()) } else { .None },
+    }
+    let order = core.Order.Verify { org: flow.org.clone(), projects: flow.picked.clone(), token: typed, expect }
+    acct_request(mut s, order, .Verify, mut tx)
+}
+
+/// What the Next button of the flow does: it checks the step, then moves on, verifies or saves.
+pub fn App.flow_blocked(s: App) -> Option<str> {
+    let .Some(flow) = s.keyring.flow.clone() else { return .None }
+    if s.keyring.waiting.clone() is .Some((_, wait)) {
+        return .Some(wait.text())
+    }
+    match flow.step {
+        .Address if flow.address.value.trim().is_empty() => .Some(words_address(flow.provider.clone()).missing),
+        .Address => match flow.parsed() {
+            .Ok(_) => .None,
+            .Err(problem) => .Some(problem.text),
+        },
+        .Token if flow.needs_email() && acct_typed_email(flow.clone()).is_none() => .Some("Enter the email of the Atlassian account."),
+        .Token if acct_token_empty(flow.token.clone()) && flow.chooses_projects() => .Some("Paste the PAT."),
+        .Token if acct_token_empty(flow.token.clone()) => .Some("Paste the token."),
+        .Token => match s.flow_expiry() {
+            .Ok(_) => .None,
+            .Err(text) => .Some(text),
+        },
+        .Projects if flow.verdict.is_none() => .Some("Verify the PAT first."),
+        .Projects if flow.picked.is_empty() => .Some("Choose one project or more."),
+        _ => .None,
+    }
+}
+
+/// The Next button: it moves the flow to the next step, or starts a check or a save.
+pub fn App.flow_next(mut s: App, mut tx: Tx) {
+    if s.flow_blocked().is_some() { return }
+    s.keyring.trouble = .None
+    let .Some(flow) = s.keyring.flow.take() else { return }
+    match flow.step {
+        .Address => {
+            let spot = match flow.parsed() {
+                .Ok(spot) => spot,
+                .Err(_) => {
+                    s.keyring.flow = .Some(flow)
+                    return
+                }
+            }
+            if acct_scope(flow.org.clone()) != acct_scope(spot.org.clone()) {
+                flow.token = SecretInput {}
+            }
+            if !std.text.eq_ignore_ascii_case(flow.org, spot.org) {
+                flow.picked = []
+                flow.verdict = .None
+            }
+            flow.org = spot.org.clone()
+            if !spot.project.is_empty() && acct_index_ci(flow.picked.clone(), spot.project.clone()).is_none() {
+                flow.picked.push(spot.project.clone())
+            }
+            if flow.uses_saved_pat() {
+                s.keyring.flow = .Some(flow)
+                s.verify(mut tx)
+                return
+            }
+            flow.step = .Scopes
+        }
+        .Scopes => flow.step = .Token,
+        .Token => {
+            s.keyring.flow = .Some(flow)
+            s.verify(mut tx)
+            return
+        }
+        .Access if flow.goal == .Replace || !flow.chooses_projects() => {
+            let stamp = s.stamp(tx.now)
+            flow = acct_summarise(move flow, s.keyring.book.clone(), s.today, stamp)
+        }
+        .Access => flow.step = .Projects,
+        .Projects if flow.tested() => {
+            let stamp = s.stamp(tx.now)
+            flow = acct_summarise(move flow, s.keyring.book.clone(), s.today, stamp)
+        }
+        .Projects => {
+            s.keyring.flow = .Some(flow)
+            s.verify(mut tx)
+            return
+        }
+        .Summary => {
+            s.keyring.flow = .Some(flow)
+            acct_save_flow(mut s, mut tx)
+            return
+        }
+    }
+    s.keyring.flow = .Some(flow)
+    s.focus_screen(mut tx)
+}
+
+/// The token scope of an organization, as the vault names it.
+pub fn acct_scope(org: str) -> str { core.token_scope(org) }
+
+/// Saves the account of the flow and its places.
+pub fn acct_save_flow(mut s: App, mut tx: Tx) {
+    let .Some(flow) = s.keyring.flow.clone() else { return }
+    let stamp = s.stamp(tx.now)
+    let .Some(holder) = acct_flow_holder(flow.clone(), s.keyring.book.clone(), s.today, stamp) else { return }
+    let places: Vec<core.Place> = []
+    let idx18: u64 = 0
+    while idx18 < flow.places.len() {
+        let p = flow.places[idx18].clone()
+        idx18 += 1
+        let confirmed = p
+        confirmed.confirmed = true
+        places.push(confirmed.clone())
+    }
+    let token: Option<core.Secret> = if flow.uses_saved_pat() { .None } else { .Some(acct_typed_token(flow.token.clone())) }
+    acct_request(mut s, core.Order.Save { holder, places, token }, .Save, mut tx)
+}
+

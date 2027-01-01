@@ -169,6 +169,42 @@ Every chart takes `mut v: ui.View<Msg>`, `key`, `theme: kit.Theme`, `size: ui.Si
 
 Example: `kit.pill(mut v, "refresh", "Refresh", kit.Look.Outline, theme, msg)` then `kit.help(mut v, "refresh", "Read the newest data (Cmd+R or F5)", theme)`.
 
+## Icons (icons.blood, bot_icons.blood, fonts/)
+
+The icons are one bundled font, `packages/kit/fonts/xtstack-icons.ttf`, built by `packages/kit/fonts/build_icons.py` from the Rust sources (`crates/xtstack-kit/src/icons.rs`, `bot_icons.rs`, and `LOCK`/`CHEVRON_DOWN` from rune-kit). Each icon is one character: the `kit.Glyph` variant at index i is U+E000 + i; mascot bodies are U+E100 + `BotKind` index; mascot eyes are U+E200 + index; the app mark's amber swoosh is U+E300. `kit.icon` draws one glyph in a square box; `kit.icon_two` and `kit.mascot` stack two characters; `kit.app_mark` draws the app mark. The font is registered as `ui.FACE_USER` by `kit.register_fonts`. `icon_codes.blood` is generated: rerun the script after changing a source icon. Same look on macOS, Linux and Windows.
+
+| Call | Does |
+|---|---|
+| `kit.icon(mut v, key, g, pt, colour)` | one glyph; decorative (never read out or searched) |
+| `kit.icon_two(mut v, key, body, eyes, pt, body_colour, eye_colour)` | two characters on top of each other |
+| `kit.glyph_code(g)`, `kit.all_glyphs()`, `kit.service_glyph(name)` | code of a glyph; every glyph; service mark by key or name |
+| `kit.mascot(mut v, key, b, size)`, `kit.BotKind.body_code(b)`, `kit.BotKind.eyes_code(b)` | mascots |
+
+## Rich text editing (rich_model.blood, rich_edit.blood, rich_html.blood, rich_text.blood)
+
+The editing model keeps text with marks (bold, italic, underline, strike, code, link, colour), one block kind per line (paragraph, heading 1-6, bullet, ordered, quote, code, rule), and atoms (images and mentions) that sit inline as one unit. The doc comment at the top of rich_text.blood says how a widget uses it.
+
+| Call | Does |
+|---|---|
+| `kit.rich_new(html) -> kit.Rich` | open a rich text from HTML; tables stay locked pieces |
+| `kit.Rich.apply(mut r, piece, op)` | one `kit.RichOp`: `Type{text}`, `Atom{pill,label}`, `Enter`, `SoftBreak`, `Backspace`, `Delete`, `Move{step,extend}`, `Select{anchor,focus}`, `Format{format}`, `Kind{kind,toggle}`, `Indent{up}`, `Undo`, `Redo` |
+| `kit.Rich.caret`, `kit.Rich.doc`, `kit.Rich.can_undo`, `kit.Rich.can_redo` | reads for the widget |
+| `kit.Rich.html`, `kit.Rich.text`, `kit.Rich.changed`, `kit.Rich.loses` | save guards; `loses` uses core's `html_edit_loses` |
+| `kit.Rich.set`, `kit.Rich.set_whole`, `kit.Rich.carry`, `kit.Rich.over` | refresh from the server |
+| `kit.rich_can_edit(html)` | core's `html_can_write` |
+| `kit.rich_mention(id, name)`, `kit.rich_mentions_in`, `kit.rich_mentions_out` | mention links and their pictures |
+
+HTML written: `<p>`, `<h1>`-`<h6>`, `<ul>`/`<ol>` with `<li>`, `<blockquote>`, `<pre><code>`, `<hr>`, `<br>` for soft breaks; marks as `<a href>`, `<span style="color:#hex">`, `<strong>`, `<em>`, `<u>`, `<s>`, `<code>`; pictures as `<img src alt>`; mentions as the service's `data-vss-mention` link.
+
+## Diagrams (diagrams.blood, mermaid_*.blood)
+
+`kit.diagram(mut v, key, theme, width, name, source) -> kit.DiagramFit { drawn, height }` draws a Mermaid text with `ui.canvas` lines and triangles and text nodes for labels (measured with `v.measure_text`). It draws flowchart, stateDiagram-v2, pie, xychart-beta (bar and line) and sequenceDiagram. Any other kind (gantt, quadrantChart, timeline, journey, mindmap, gitGraph, sankey, block, classDiagram, erDiagram, requirementDiagram, C4), or a text that does not parse, is shown as its source in a monospaced card (`drawn` is false). Not yet scaled to `width`: a diagram wider than `width` is drawn at its natural size.
+
+## Hover help and measurement
+
+- `kit.help` (see above) shows after 450 ms of rest; the chart functions take `mut v` and measure every label with `v.measure_text` (`kit.chart_width`, `kit.chart_fit`, `kit.chart_widths` take `mut v`).
+- `kit.split_layout`'s drag closure receives the distance from the drag start (ui's `DragEvent.dx` is cumulative).
+
 ## Prose and fonts
 
 `kit.register_fonts(sh, dir)` registers JetBrains Mono (`fonts/`, converted from the WOFF2 files); `kit.font_files()` lists the five files.

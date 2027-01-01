@@ -1,13 +1,37 @@
 /// A multi-line text with a selection and undo. The state is plain data on byte offsets; every edit
-/// snapshots the text first, so undo and redo take back whole edits. The view draws the lines and sends
-/// a press as the place where the caret goes.
+/// snapshots the text first, so undo and redo take back whole edits. Pointer, key, text and IME input
+/// reach the view's `on_input` and go to the owner as `TextAct`; `text_area_apply` applies them.
 namespace gui
 
-/// What the text area tells its owner.
+/// The direction of a caret move.
 @derive(Eq, Copy)
+pub enum TextDir { Left, Right, Up, Down, LineStart, LineEnd }
+
+/// What the text area tells its owner. The owner applies each one with `text_area_apply`
+/// (or `text_area_apply_tx` for the clipboard acts).
 pub enum TextAct {
-    /// A line was pressed: the caret goes to this byte offset. `extend` is true with Shift.
-    Place { at: u64, extend: bool },
+    /// A press on the text at this byte offset. `clicks` counts the presses in a row: 2 selects a word, 3 a line.
+    /// `extend` is Shift.
+    Press { at: u64, clicks: u32, extend: bool },
+    /// The pointer moved to this byte offset while its button was held.
+    Drag { at: u64 },
+    /// The button came up.
+    Release,
+    /// Typed text; Enter and Space arrive here too.
+    Insert { text: str },
+    /// IME composition text at the caret. An empty text clears it.
+    Compose { text: str },
+    /// A caret move. `extend` keeps the selection (Shift).
+    Move { dir: TextDir, extend: bool },
+    /// Backspace (`back`) or Delete.
+    Erase { back: bool },
+    SelectAll,
+    Undo,
+    Redo,
+    /// Cmd+C: the owner writes the selection to the clipboard.
+    CopyText,
+    /// Cmd+X: the selection goes to the clipboard and is removed.
+    CutText,
 }
 
 /// The steps that undo can take back before the oldest one is dropped.
@@ -252,21 +276,277 @@ pub fn ta_redo(move s: TextAreaState) -> TextAreaState {
     s
 }
 
-/// The text area: one row for each line, the line with the caret marked. A press on a line sends `Place`.
-pub fn text_area<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: TextAreaState, row_h: f32, height: f32, theme: kit.Theme, send: |TextAct| -> Msg) {
+
+/// The bytes that make up a word.
+fn ta_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8
+}
+
+/// The byte range of the word at `at`. Empty where there is no word.
+pub fn ta_word_at(text: str, at: u64) -> (u64, u64) {
+    let n = text.len()
+    let lo = std.num.min(at, n)
+    let hi = lo
+    while lo > 0 && ta_word_byte(text.byte(lo - 1)) {
+        lo -= 1
+    }
+    while hi < n && ta_word_byte(text.byte(hi)) {
+        hi += 1
+    }
+    (lo, hi)
+}
+
+/// Selects the word at `at`.
+pub fn ta_select_word(move s: TextAreaState, at: u64) -> TextAreaState {
+    let (lo, hi) = ta_word_at(s.text.clone(), at)
+    s.anchor = lo
+    s.caret = hi
+    s
+}
+
+/// Selects the line at `at`, without its line break.
+pub fn ta_select_line(move s: TextAreaState, at: u64) -> TextAreaState {
+    let ls = ta_line_start(s.text.clone(), at)
+    let le = ta_line_end(s.text.clone(), at)
+    s.anchor = ls
+    s.caret = le
+    s
+}
+
+/// Applies one act of the text area to its state. Clipboard acts change nothing here: see `text_area_apply_tx`.
+pub fn text_area_apply(move s: TextAreaState, act: TextAct) -> TextAreaState {
+    match act {
+        .Press { at, clicks, extend } => {
+            s.pressed = true
+            if clicks >= 3 {
+                return ta_select_line(s, at)
+            }
+            if clicks == 2 {
+                return ta_select_word(s, at)
+            }
+            ta_move(s, at, extend)
+        }
+        .Drag { at } => if s.pressed { ta_move(s, at, true) } else { s },
+        .Release => {
+            s.pressed = false
+            s
+        }
+        .Insert { text } => {
+            s.preedit = ""
+            ta_insert(s, text.clone())
+        }
+        .Compose { text } => {
+            s.preedit = text.clone()
+            s
+        }
+        .Move { dir, extend } => match dir {
+            .Left => ta_left(s, extend),
+            .Right => ta_right(s, extend),
+            .Up => ta_up(s, extend),
+            .Down => ta_down(s, extend),
+            .LineStart => ta_home(s, extend),
+            .LineEnd => ta_end(s, extend),
+        },
+        .Erase { back } => if back { ta_backspace(s) } else { ta_delete(s) },
+        .SelectAll => ta_select_all(s),
+        .Undo => ta_undo(s),
+        .Redo => ta_redo(s),
+        .CopyText => s,
+        .CutText => s,
+    }
+}
+
+/// Applies one act, with the clipboard for Cmd+C and Cmd+X.
+pub fn text_area_apply_tx(move s: TextAreaState, act: TextAct, mut tx: Tx) -> TextAreaState {
+    match act {
+        .CopyText => {
+            if ta_has_selection(s.clone()) {
+                tx.put_clipboard(ta_selected(s.clone()))
+            }
+            s
+        }
+        .CutText => {
+            if ta_has_selection(s.clone()) {
+                tx.put_clipboard(ta_selected(s.clone()))
+                return ta_backspace(s)
+            }
+            s
+        }
+        other => text_area_apply(s, other),
+    }
+}
+
+/// The act that a key press makes in the text area, or none for a key that belongs to someone else (Tab, Escape).
+pub fn text_area_key(key: ui.KeyIn, mods: ui.Mods) -> Option<TextAct> {
+    let extend = mods.shift
+    if mods.cmd || mods.ctrl {
+        return match key {
+            .Char { ch } => match ch {
+                97 => .Some(TextAct.SelectAll),
+                122 => if extend { .Some(TextAct.Redo) } else { .Some(TextAct.Undo) },
+                121 => .Some(TextAct.Redo),
+                99 => .Some(TextAct.CopyText),
+                120 => .Some(TextAct.CutText),
+                _ => .None,
+            },
+            _ => .None,
+        }
+    }
+    match key {
+        .Left => .Some(TextAct.Move { dir: .Left, extend }),
+        .Right => .Some(TextAct.Move { dir: .Right, extend }),
+        .Up => .Some(TextAct.Move { dir: .Up, extend }),
+        .Down => .Some(TextAct.Move { dir: .Down, extend }),
+        .Home => .Some(TextAct.Move { dir: .LineStart, extend }),
+        .End => .Some(TextAct.Move { dir: .LineEnd, extend }),
+        .Backspace => .Some(TextAct.Erase { back: true }),
+        .Delete => .Some(TextAct.Erase { back: false }),
+        .Enter => .Some(TextAct.Insert { text: "\n" }),
+        .Space => .Some(TextAct.Insert { text: " " }),
+        _ => .None,
+    }
+}
+
+/// The line that a height `y` is on, from the line bounds `(start, end)`. The first or the last line beyond the ends.
+pub fn ta_line_at(bounds: [(u64, u64)], y: f32, row_h: f32) -> u64 {
+    if bounds.len() == 0 || row_h <= 0.0 {
+        return 0
+    }
+    let raw = if y <= 0.0 { 0 } else { (y / row_h).to_u64() }
+    std.num.min(raw, bounds.len() - 1)
+}
+
+/// The byte offset of the edge nearest to `x` on the line `from..=to`. `marks` are the (offset, x) pairs of every character edge.
+pub fn ta_hit(marks: [(u64, f32)], from: u64, to: u64, x: f32) -> u64 {
+    let best = from
+    let best_d: f32 = -1.0
+    let i: u64 = 0
+    while i < marks.len() {
+        let (off, mx) = marks[i]
+        if off >= from && off <= to {
+            let d = std.f32.max(mx - x, x - mx)
+            if best_d < 0.0 || d < best_d {
+                best_d = d
+                best = off
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+/// A piece of a line to draw: its text, whether it is selected, and whether it is the caret or the IME text.
+pub struct TaSeg { pub text: str, pub selected: bool, pub caret: bool }
+
+/// The pieces of the line `ls..=le`, cut at the selection edges and at the caret. The IME text sits at the caret.
+pub fn ta_segments(s: TextAreaState, ls: u64, le: u64) -> Vec<TaSeg> {
+    let (lo, hi) = ta_span(s.clone())
+    let cuts: Vec<u64> = [ls, le]
+    if lo > ls && lo < le { cuts.push(lo) }
+    if hi > ls && hi < le { cuts.push(hi) }
+    if s.caret >= ls && s.caret <= le { cuts.push(s.caret) }
+    // insertion sort of the cut points
+    let i: u64 = 1
+    while i < cuts.len() {
+        let j = i
+        while j > 0 && cuts[j - 1] > cuts[j] {
+            let tmp = cuts[j]
+            cuts[j] = cuts[j - 1]
+            cuts[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    let out: Vec<TaSeg> = []
+    let caret_here = s.caret >= ls && s.caret <= le
+    let k: u64 = 0
+    while k + 1 < cuts.len() {
+        let p = cuts[k]
+        let q = cuts[k + 1]
+        if caret_here && p == s.caret && !s.preedit.is_empty() {
+            out.push(TaSeg { text: s.preedit.clone(), selected: false, caret: false })
+        }
+        if caret_here && p == s.caret {
+            out.push(TaSeg { text: "", selected: false, caret: true })
+        }
+        if q > p {
+            let selected = lo < hi && p >= lo && q <= hi
+            out.push(TaSeg { text: s.text[p..q].clone(), selected, caret: false })
+        }
+        k += 1
+    }
+    if caret_here && cuts.len() > 0 && cuts[cuts.len() - 1] == s.caret {
+        if !s.preedit.is_empty() {
+            out.push(TaSeg { text: s.preedit.clone(), selected: false, caret: false })
+        }
+        out.push(TaSeg { text: "", selected: false, caret: true })
+    }
+    out
+}
+
+/// The text area: one row per line with the selection, the caret and the IME text. A press, a drag, a release,
+/// a key and typed text go to `send` from the area as a whole. The row height is `row_h`.
+pub fn text_area<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: TextAreaState, row_h: f32, theme: kit.Theme, send: |TextAct| -> Msg) {
     let t = theme.tone
+    let font = kit.body_font()
     let starts = ta_line_starts(s.text.clone())
-    let lines = s.text.lines()
-    let (line_at, _) = ta_line_col(s.clone())
-    v.scroll(key, ui.Box { w: .Fill, h: .Fixed { pt: height } }, |mut v| {
-        let i: u64 = 0
-        while i < lines.len() {
-            let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(if i == line_at { t.ink } else { t.second }) })
-            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center }, |mut v| {
-                v.text("${key}-line-${i}", lines[i].clone(), ink)
-                v.on_click(send(TextAct.Place { at: starts[i], extend: false }))
+    let bounds: Vec<(u64, u64)> = []
+    let marks: Vec<(u64, f32)> = []
+    let i: u64 = 0
+    while i < starts.len() {
+        let ls = starts[i]
+        let le = ta_line_end(s.text.clone(), ls)
+        bounds.push((ls, le))
+        let b = ls
+        while b <= le {
+            if b == ls || b == le || s.text.is_char_boundary(b) {
+                let x = v.measure_text(s.text[ls..b], font)
+                marks.push((b, x))
+            }
+            b += 1
+        }
+        i += 1
+    }
+    let n = bounds.len()
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        let line: u64 = 0
+        while line < n {
+            let (ls, le) = bounds[line]
+            v.row("${key}-line-${line}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
+                let segs = ta_segments(s.clone(), ls, le)
+                let k: u64 = 0
+                while k < segs.len() {
+                    let seg = segs[k].clone()
+                    if seg.caret {
+                        let caret_st = v.style(ui.Style { bg: .Some(t.ink) })
+                        v.rect("${key}-caret", ui.Box { style: caret_st, w: .Fixed { pt: 1.5 }, h: .Fixed { pt: row_h } })
+                    } else if seg.text.len() > 0 {
+                        let st = v.style(ui.Style { font, color: .Some(t.ink), bg: if seg.selected { .Some(t.chosen) } else { .None } })
+                        v.text("${key}-seg-${line}-${k}", seg.text.clone(), st)
+                    }
+                    k += 1
+                }
             })
-            i += 1
+            line += 1
+        }
+    })
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        let at = ta_hit(marks.clone(), bounds[ta_line_at(bounds.clone(), ev.y, row_h)].0, bounds[ta_line_at(bounds.clone(), ev.y, row_h)].1, ev.x)
+        match ev.kind {
+            .Down { button, clicks } => if button == .Left {
+                .Send(send(TextAct.Press { at, clicks, extend: ev.mods.shift }))
+            } else {
+                .Pass
+            },
+            .Move => .Send(send(TextAct.Drag { at })),
+            .Up { button } => .Send(send(TextAct.Release)),
+            .Key { key, repeat } => match text_area_key(key, ev.mods) {
+                .Some(act) => .Send(send(act)),
+                .None => .Pass,
+            },
+            .Text { text } => .Send(send(TextAct.Insert { text: text.clone() })),
+            .Composing { text, caret } => .Send(send(TextAct.Compose { text: text.clone() })),
+            _ => .Pass,
         }
     })
 }

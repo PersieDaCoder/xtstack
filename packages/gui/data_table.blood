@@ -3,18 +3,93 @@
 /// `TableState`; the view takes its data, its state and a function that makes the message.
 namespace gui
 
-/// What the table tells its owner. The owner sends each one back as a message.
+/// What the table tells its owner. The owner applies each one with `table_apply` (or `table_check` for the boxes).
 pub enum TableAct {
-    /// A header drag ended: the column is this wide.
+    /// A resize grip was dragged to this width.
     Resize { column: str, width: f32 },
+    /// A resize grip was double-pressed: the column takes its default width.
+    Reset { column: str },
+    /// A header was dragged onto another column: the column at `from` moves to `to`.
+    Reorder { from: u64, to: u64 },
     /// A header was pressed: sort by it.
     Sort { column: str },
-    /// A row was pressed. `extend` is true with Shift: the range from the anchor to this row.
+    /// A row was pressed. `extend` is Shift: the range from the anchor to this row.
     Cursor { row: u64, extend: bool },
-    /// A row was opened (double press or Enter).
+    /// An arrow key moved the cursor by `delta` rows. `extend` is Shift.
+    Step { delta: i64, extend: bool },
+    /// Enter opened the row under the cursor.
+    OpenCursor,
+    /// A row was double-pressed (opened).
     Open { row: u64 },
+    /// A checkbox was pressed: its row is checked or unchecked. `extend` is Shift: the range from the anchor.
+    Check { row: u64, extend: bool },
     /// The list scrolled to this offset.
     Scroll { top: f32 },
+}
+
+/// The least width a resize can set.
+pub const TABLE_MIN_W: f32 = 40.0
+/// The width of the checkbox column.
+pub const TABLE_BOX_W: f32 = 40.0
+/// The width a column without a width of its own takes when it is resized or laid out for a drop.
+pub const TABLE_FREE_W: f32 = 120.0
+
+/// The ids of the columns, in their order.
+pub fn table_col_ids(cols: [kit.Col]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < cols.len() {
+        out.push(cols[i].id.clone())
+        i += 1
+    }
+    out
+}
+
+/// The state after one act of the table. Checks take their own function: see `table_check`.
+pub fn table_apply(move s: TableState, act: TableAct, ids: [str], rows: u64) -> TableState {
+    match act {
+        .Resize { column, width } => table_resize(s, column, width, TABLE_MIN_W),
+        .Reset { column } => table_reset_width(s, column),
+        .Reorder { from, to } => table_move_column(s, ids, from, to),
+        .Sort { column } => table_sort_press(s, column),
+        .Cursor { row, extend } => table_cursor(s, row, extend),
+        .Step { delta, extend } => {
+            let at = table_step(s.clone(), rows, delta).cursor ?? 0
+            table_cursor(s, at, extend)
+        }
+        .OpenCursor => s,
+        .Open { row } => table_cursor(s, row, false),
+        .Check { row, extend } => table_cursor(s, row, extend),
+        .Scroll { top } => {
+            s.scroll = top
+            s
+        }
+    }
+}
+
+/// A press on a checkbox: the row is checked when it was not, unchecked when it was. With `extend` the rows from
+/// the anchor to the row take the same state. Returns the table and the checked rows.
+pub fn table_check(move s: TableState, move marked: std.BTreeSet<u64>, row: u64, extend: bool) -> (TableState, std.BTreeSet<u64>) {
+    let on = !marked.contains(row)
+    let flip: Vec<u64> = [row]
+    if extend && s.anchor.is_some() {
+        flip = table_range(s.clone(), row)
+    }
+    // The anchor is where the range starts: the last row checked without Shift. The cursor does not move.
+    let i: u64 = 0
+    while i < flip.len() {
+        if on {
+            let _ = marked.insert(flip[i])
+        } else {
+            let _ = marked.remove(flip[i])
+        }
+        i += 1
+    }
+    let next = s
+    if !extend {
+        next.anchor = .Some(row)
+    }
+    (next, marked)
 }
 
 /// The width of a column: the width the user set, else the width the column has by default.
@@ -207,39 +282,146 @@ pub fn table_height(count: u64, row_h: f32) -> f32 {
     count.to_f32() * row_h
 }
 
-/// A data table: a header of sortable columns, then the rows on screen. `cell` gives the text of a cell;
-/// a press sends `Cursor`, a double press `Open`, a header press `Sort`.
-pub fn data_table<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, cols: [kit.Col], rows: u64, row_h: f32, viewport_h: f32, cell: |u64, str| -> str, s: TableState, theme: kit.Theme, send: |TableAct| -> Msg) {
+/// The header and the rows of a data table. A header press sorts, a header drag reorders, a grip drag resizes and a grip
+/// double-press resets. A row press, a checkbox and the arrow keys move the cursor. Every act goes to `send`.
+pub fn data_table<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, cols: [kit.Col], rows: u64, row_h: f32, viewport_h: f32, cell: |u64, str| -> str, s: TableState, marked: std.BTreeSet<u64>, boxes: bool, theme: kit.Theme, send: |TableAct| -> Msg) {
     let t = theme.tone
     let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
     let second = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second) })
+    // The width of each column as it is laid out, and where each one starts from the first column.
+    let widths: Vec<f32> = []
+    let offs: Vec<f32> = []
+    let x: f32 = 0.0
+    let i: u64 = 0
+    while i < cols.len() {
+        let w = table_width(s.clone(), cols[i].clone())
+        widths.push(w)
+        offs.push(x)
+        x += if w > 0.0 { w } else { TABLE_FREE_W }
+        i += 1
+    }
+    let ids = table_col_ids(cols.clone())
     v.col(key, ui.Box { w: .Fill, h: .Hug }, |mut v| {
         v.row("${key}-head", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
-            for c in cols {
-                let w = table_width(s.clone(), c.clone())
-                let size: ui.Sizing = if w > 0.0 { .Fixed { pt: w } } else { .Fill }
-                v.button_box("${key}-col-${c.id}", c.title.clone(), size, .Fixed { pt: row_h }, second, send(TableAct.Sort { column: c.id.clone() }))
+            if boxes {
+                v.spacer("${key}-head-box", ui.Sizing.Fixed { pt: TABLE_BOX_W }, ui.Sizing.Fixed { pt: row_h })
+            }
+            let c: u64 = 0
+            while c < cols.len() {
+                let col = cols[c].clone()
+                let j = c
+                let base = if widths[j] > 0.0 { widths[j] } else { TABLE_FREE_W }
+                let size: ui.Sizing = if widths[j] > 0.0 { .Fixed { pt: widths[j] } } else { .Fill }
+                let id = col.id.clone()
+                v.row("${key}-col-${id}", ui.Box { w: size, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
+                    v.text("${key}-title-${id}", col.title.clone(), second)
+                    v.row("${key}-grip-${id}", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: row_h } }, |mut v| {})
+                    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                        match ev.kind {
+                            .End => if ev.dx > 1.0 || ev.dx < -1.0 {
+                                .Some(send(TableAct.Resize { column: id.clone(), width: std.f32.max(base + ev.dx, TABLE_MIN_W) }))
+                            } else {
+                                .None
+                            },
+                            _ => .None,
+                        }
+                    })
+                    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                        match ev.kind {
+                            .Down { clicks, .. } => if clicks >= 2 {
+                                .Send(send(TableAct.Reset { column: id.clone() }))
+                            } else {
+                                .Pass
+                            },
+                            _ => .Pass,
+                        }
+                    })
+                })
+                let start = offs[j]
+                let span = base
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    match ev.kind {
+                        .End => if ev.dx > 4.0 || ev.dx < -4.0 {
+                            .Some(send(TableAct.Reorder { from: j, to: table_drop_at(offs.clone(), widths.clone(), start + span / 2.0 + ev.dx) }))
+                        } else {
+                            .Some(send(TableAct.Sort { column: id.clone() }))
+                        },
+                        _ => .None,
+                    }
+                })
+                c += 1
             }
         })
         let (first, end) = table_window(s.scroll, row_h, viewport_h, rows)
         let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - s.scroll, sticky: .None, count: rows }
         v.list("${key}-rows", ui.Box { w: .Fill, h: .Fixed { pt: viewport_h } }, at, |mut v| {
-            let i = first
-            while i < end {
-                let picked = s.cursor == .Some(i)
+            let r = first
+            while r < end {
+                let row = r
+                let picked = s.cursor == .Some(row)
                 let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink), bg: if picked { .Some(t.chosen) } else { .None } })
-                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
-                    for c in cols {
-                        let w = table_width(s.clone(), c.clone())
-                        let size: ui.Sizing = if w > 0.0 { .Fixed { pt: w } } else { .Fill }
-                        v.text_box("${key}-cell-${i}-${c.id}", cell(i, c.id.clone()), size, .Fixed { pt: row_h }, st)
+                v.row("${key}-row-${row}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
+                    if boxes {
+                        let on = marked.contains(row)
+                        v.row("${key}-box-${row}", ui.Box { w: .Fixed { pt: TABLE_BOX_W }, h: .Fixed { pt: row_h }, align: .Center }, |mut v| {
+                            v.text("${key}-tick-${row}", if on { "\u{2611}" } else { "\u{2610}" }, st)
+                        })
+                        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                            match ev.kind {
+                                .Down { button, .. } => if button == .Left {
+                                    .Send(send(TableAct.Check { row, extend: ev.mods.shift }))
+                                } else {
+                                    .Pass
+                                },
+                                _ => .Pass,
+                            }
+                        })
                     }
-                    v.on_click(send(TableAct.Cursor { row: i, extend: false }))
+                    let c: u64 = 0
+                    while c < cols.len() {
+                        let w = widths[c]
+                        let size: ui.Sizing = if w > 0.0 { .Fixed { pt: w } } else { .Fill }
+                        v.text_box("${key}-cell-${row}-${ids[c]}", cell(row, ids[c].clone()), size, ui.Sizing.Fixed { pt: row_h }, st)
+                        c += 1
+                    }
                 })
-                i += 1
+                v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                    match ev.kind {
+                        .Down { button, clicks } => if button != .Left {
+                            .Pass
+                        } else if clicks >= 2 {
+                            .Send(send(TableAct.Open { row }))
+                        } else {
+                            .Send(send(TableAct.Cursor { row, extend: ev.mods.shift }))
+                        },
+                        .Key { key, .. } => match key {
+                            .Up => .Send(send(TableAct.Step { delta: -1, extend: ev.mods.shift })),
+                            .Down => .Send(send(TableAct.Step { delta: 1, extend: ev.mods.shift })),
+                            .Enter => .Send(send(TableAct.OpenCursor)),
+                            _ => .Pass,
+                        },
+                        _ => .Pass,
+                    }
+                })
+                r += 1
             }
         })
     })
+}
+
+/// The column that a header dropped at `at` (from the first column's start) is on. Dropping past the last column gives the last one.
+pub fn table_drop_at(offs: [f32], widths: [f32], at: f32) -> u64 {
+    let last: u64 = 0
+    let k: u64 = 0
+    while k < offs.len() {
+        let w = if widths[k] > 0.0 { widths[k] } else { TABLE_FREE_W }
+        if at >= offs[k] && at < offs[k] + w {
+            return k
+        }
+        last = k
+        k += 1
+    }
+    if at < 0.0 { 0 } else { last }
 }
 
 /// Identity columns stay visible so every row remains recognisable in every table.

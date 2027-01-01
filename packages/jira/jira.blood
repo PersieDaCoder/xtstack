@@ -1,0 +1,149 @@
+/// The connector of Jira Cloud. The work is in the modules by feature; this only names it.
+/// An account signs in with its email and an API token. Jira has no code, so there are no pull requests.
+/// Ported from connectors/jira.rs.
+namespace jira
+
+/// The service of this package.
+pub fn provider() -> core.Provider { core.Provider.Jira }
+
+/// Checks that the email and the token reach the site, and which projects they read.
+pub fn verify(asked: core.Asked) -> core.Verdict needs { core.Web } fails { core.Trouble } {
+    let (host, key) = core.host_and_path(asked.org.clone())
+    let account = (asked.account.clone() ?? "").trim().clone()
+    if account.is_empty() {
+        fail core.Trouble.new("Jira signs in with an email and an API token.", "Enter the email of your Atlassian account.")
+    }
+    let connection = core.Connection {
+        key: asked.org.clone(),
+        org: asked.org.clone(),
+        project: key.clone(),
+        token: asked.token.clone(),
+        account: .Some(account.clone()),
+    }
+    let site = match try site_open(connection) {
+        .Ok(s) => s,
+        .Err(e) => fail jira_no_identity(e, host),
+    }
+    let project_read: Result<std.json.Value, core.AdoError> = try site.client.get("/rest/api/3/project/${core.segment(key.clone())}", "read the project")
+    let work: Option<core.AdoError> = match project_read {
+        .Ok(_) => {
+            let searched: Result<Found, core.AdoError> = try site_search(site.clone(), site_in_project(site.clone()), ["summary"], 1, "read issues")
+            match searched {
+                .Ok(_) => .None,
+                .Err(e) => .Some(e),
+            }
+        },
+        .Err(e) => .Some(e),
+    }
+    core.Verdict {
+        id: site.me.id.clone(),
+        org: asked.org.clone(),
+        account: account.clone(),
+        display_name: site.me.name.clone(),
+        listing: core.Finding.reads(),
+        projects: [key.clone()].to_vec(),
+        access: [core.Access {
+            project: key.clone(),
+            work: jira_finding(work),
+            code: core.Finding.untested(core.has_no(core.Provider.Jira, "code")),
+            build: core.Finding.untested(core.has_no(core.Provider.Jira, "builds")),
+        }].to_vec(),
+    }
+}
+
+/// What a read of the work items of the project says about the token.
+priv fn jira_finding(error: Option<core.AdoError>) -> core.Finding {
+    match error {
+        .None => core.Finding.reads(),
+        .Some(e) => {
+            if e.kind == core.ErrorKind.Unauthorized || e.kind == core.ErrorKind.Forbidden {
+                core.Finding { reach: core.Reach.NoAccess, note: "The account may not read this project. Ask a project administrator for access." }
+            } else if e.kind == core.ErrorKind.NotFound {
+                core.Finding { reach: core.Reach.NotFound, note: "The project does not exist, or it is hidden from this account. core.Check the key, or ask for access." }
+            } else {
+                core.Finding { reach: core.Reach.Failed, note: "${e.hint}. core.Check again later." }
+            }
+        },
+    }
+}
+
+/// The trouble of a sign-in that failed, with what to do about it.
+priv fn jira_no_identity(e: core.AdoError, host: str) -> core.Trouble {
+    let code: u16 = match e.status {
+        .Some(c) => c,
+        .None => 0,
+    }
+    if code == 401 || code == 403 {
+        return core.Trouble.new("${host} refused the email with this API token.", "core.Check the email. Use an API token without scopes from your Atlassian account, and copy it again.")
+    }
+    if (code >= 300 && code <= 399) || code == 404 {
+        return core.Trouble.new("${host} is not a site of Jira Cloud.", "Use the address of the site, such as example.atlassian.net.")
+    }
+    if e.kind == core.ErrorKind.Network {
+        return core.Trouble.new("${e.hint}.", "core.Check the network connection, then verify again.")
+    }
+    core.Trouble.new("${e.hint}.", "Try again later.")
+}
+
+/// The snapshot of the accounts, projects and items. Jira reports its lists only at the end.
+pub fn snapshot(found: core.Import, early: Option<fn(core.Snapshot)>) -> core.Snapshot needs { core.Web, std.tasks.Tasks } {
+    jira_snapshot(found)
+}
+
+/// The work item lists of the accounts that answer.
+pub fn items(found: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks } {
+    jira_items(found, skip)
+}
+
+/// The home page of the accounts: their issues, mentions and current sprints.
+pub fn home(found: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    jira_home(found, ask)
+}
+
+/// What changed since the last look.
+pub fn pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    jira_pulse(found, ask)
+}
+
+/// Jira has no pull requests.
+pub fn pr_detail(found: core.Import, pr: core.PullRequest, limits: core.Limits) -> core.PrDetail needs { core.Web } fails { core.Problem } {
+    fail core.Problem { text: core.has_no(core.Provider.Jira, "pull requests") }
+}
+
+/// One issue in full, and the account that read it.
+pub fn item_detail(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let place = core.Project { org: wanted.org.clone(), project: wanted.project.clone(), account: wanted.account.clone() }
+    let (detail, reader) = jira_first(found, place, { s => try jira_detail(s, wanted.id) })?
+    let shown = detail
+    if !reader.eq_ignore_ascii_case(wanted.account.clone()) {
+        shown.errors.push("read with ${reader}; ${wanted.account} could not read it")
+    }
+    shown
+}
+
+/// The answers of the pickers: sprints, the items of a sprint, and the filter of the user.
+pub fn answer(found: core.Import, request: core.Request) -> core.Reply needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match request {
+        core.Request.Sprints { place, team } => {
+            let (plan, _) = jira_first(found, place, { s => try site_plan(s, team.clone()) })?
+            core.Reply.Sprints(plan)
+        },
+        core.Request.SprintItems { place, sprint, .. } => {
+            let (set, _) = jira_first(found, place, { s => try site_sprint_items(s, sprint.clone()) })?
+            core.Reply.Items(set)
+        },
+        core.Request.FilterTasks { places, filter } => core.Reply.Items(jira_filter_tasks(found, places, filter)?),
+        core.Request.Queries { .. } => fail core.Problem { text: core.has_no(core.Provider.Jira, "queries") },
+        core.Request.Run { .. } => fail core.Problem { text: core.has_no(core.Provider.Jira, "queries") },
+    }
+}
+
+/// One read of the app.
+pub fn read(found: core.Import, read: core.Read) -> core.Data needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    jira_read(found, read)?
+}
+
+/// One change in Jira. The reviewed time is in milliseconds.
+pub fn write(found: core.Import, write: core.Write, reviewed: i64) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    jira_write(found, write, reviewed)?
+}

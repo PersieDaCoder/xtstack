@@ -1,191 +1,255 @@
-/// Rich text of a work item or a comment, held as HTML. The HTML is cut into pieces: the text that
-/// can be edited as plain text, and the tables that stay as they are. A mention is a link in the
-/// HTML of the service and a picture in the editor (`mention:ID`), so both ways are kept here.
+/// Rich text of a work item or a comment, held as HTML and edited as lines of marked text.
+///
+/// The model: `kit.rich_new(html)` cuts the HTML into pieces (core.html_parts). An editable piece holds its
+/// lines (RichBlock: a paragraph, a list item, a heading, a quote, a code line or a rule) and each line its
+/// cells (a character with its marks, or an atom: a picture or a mention, which the caret steps over as one).
+/// A locked piece (a table, or markup the editor would lose) keeps its HTML and has no caret.
+///
+/// How a widget uses it (text_area):
+/// - Open: `let rich = kit.rich_new(body_html)`. `kit.Rich.first_piece(rich)` gives the first editable piece
+///   (`Option<u64>`); the widget keeps one piece index for each editor it shows.
+/// - Read the state to draw: `kit.Rich.doc(rich, piece)` (a copy of the piece's RichDoc: `blocks`, and
+///   `kit.RichDoc.selection` for the ordered selection). Read the caret with `kit.Rich.caret(rich, piece)`,
+///   which gives (anchor, focus) as RichPos { block, at }: `block` is the line index, `at` the cell index
+///   (0 to the line's cell count). Both are kept by the model; the widget never moves them itself.
+/// - Each key press or command is one RichOp, applied with `kit.Rich.apply(mut rich, piece, op)`:
+///   typed text (characters, IME commits, pasted text) -> Type { text } (a line feed starts a paragraph);
+///   an @-picked person -> Atom { pill: "mention:ID", label: "@Name" }; a picture -> Atom { pill: src, label: alt };
+///   Return -> Enter; Shift+Return -> SoftBreak; Backspace -> Backspace; Delete -> Delete;
+///   arrows, Home, End, Ctrl/Cmd+Home and End -> Move { step, extend: Shift is held };
+///   a click -> Select { anchor: p, focus: p }; a drag -> Select { anchor: start, focus: current };
+///   Ctrl/Cmd+B, I, U -> Format { Bold, Italic, Underline }; a strike or code key -> Format { Strike or Code };
+///   a link dialog -> Format { Link { href } } (an empty href removes the link); a colour -> Format { Color { hex } };
+///   a paragraph, heading, list, quote or code toolbar button -> Kind { kind, toggle: true };
+///   "Normal text" -> Kind { Paragraph, toggle: false };
+///   Tab in a list -> Indent { up: true }; Shift+Tab -> Indent { up: false }; Tab outside a list types a tab;
+///   Ctrl/Cmd+Z -> Undo; Ctrl/Cmd+Shift+Z or Ctrl+Y -> Redo.
+/// - Undo: each piece keeps its own history (up to 128 steps). Typing joins one step, as do deletions; a caret
+///   move, a format, a list change or a paste ends the step. `kit.Rich.can_undo` and `kit.Rich.can_redo` tell
+///   whether a button has anything to do.
+/// - Save: `kit.Rich.html(rich)` is the HTML to store: an untouched piece keeps its own HTML, an edited one is
+///   written from its lines. `kit.Rich.text(rich)` is the plain text. Before saving, `kit.Rich.loses(rich)` is
+///   true when the save would drop locked markup or write markup that cannot be written: then do not save.
+///   `kit.Rich.changed(rich)` tells whether anything was edited.
+/// - Refresh from the service: `kit.Rich.carry(rich, server_html)` keeps the edits of the pieces when the
+///   server's text has the same editable pieces; `kit.Rich.over(rich, server_html)` gives the rich text with the
+///   edits written over the server's text, or `.None` when that would lose markup.
+/// - The API is: rich_new, Rich.source, Rich.pieces (fields), Rich.changed, Rich.html, Rich.text, Rich.old_text,
+///   Rich.loses, Rich.is_locked, Rich.first_piece, Rich.caret, Rich.doc, Rich.apply, Rich.can_undo, Rich.can_redo,
+///   Rich.set (replaces the text
+///   of the first editable piece), Rich.set_whole, Rich.carry, Rich.over, rich_can_edit, rich_mentions_in,
+///   rich_mentions_out, rich_mention. The editing model is in rich_model.blood and rich_edit.blood, the HTML
+///   in rich_html.blood.
 namespace kit
 
-/// One piece of a rich text. An editable piece has its plain text in `edit`; `clean` is the plain
-/// text it came with, so a piece is changed when the two differ.
+/// One piece of a rich text: its HTML, whether the editor writes it, the lines it came with (`clean`, to
+/// tell an edit from no edit) and its editing state (`doc`; empty for a locked piece).
 @derive(Eq, Show)
 pub struct RichPiece {
     pub html: str
     pub editable: bool
-    pub clean: str
-    pub edit: str
+    pub clean: Vec<kit.RichBlock>
+    pub doc: kit.RichDoc
 }
 
-/// A rich text: the source HTML and its pieces, in order.
+/// A rich text: the HTML it came from (`source`) and its pieces, in order.
 @derive(Eq, Show)
 pub struct Rich {
     pub source: str
     pub pieces: Vec<kit.RichPiece>
 }
 
-/// The mention link of a person: the service's own HTML for `@name` with the id of the person.
-pub fn rich_mention(id: str, name: str) -> str {
-    let e_id = kit.html_escape(id).replace("\"", "&quot;")
-    let e_name = kit.html_escape(name).replace("\"", "&quot;")
-    "<a href=\"#\" data-vss-mention=\"version:2.0,$e_id\">@$e_name</a>"
-}
-
-/// The HTML with every mention link turned into a picture, `<img src="mention:ID" alt="NAME">`.
-pub fn rich_mentions_in(html: str) -> str {
-    let out: str = ""
-    let n = html.len()
-    let i: u64 = 0
-    while i < n {
-        let at = (try_find(html, "<a ", i)) ?? n
-        if at >= n {
-            out.push(html[i..n])
-            break
-        }
-        let gt = std.text.find_byte_from(html, at, |c: u8| -> bool { c == 62u8 }) ?? n
-        let close_at: Option<u64> = try html.find_from("</a>", gt)
-        if gt >= n || close_at is .None {
-            out.push(html[i..at + 3])
-            i = at + 3
-            continue
-        }
-        let close = close_at ?? n
-        let tag = html[at + 1..gt]
-        let mention = kit.html_attribute(tag, "data-vss-mention") ?? ""
-        let parts = mention.split(",")
-        let id = if parts.len() > 0 { parts[parts.len() - 1].trim() } else { "" }
-        if id.len() > 0 {
-            let alt = kit.html_unescape(html[gt + 1..close])
-            out.push(html[i..at])
-            out.push("<img src=\"mention:$id\" alt=\"$alt\">")
-            i = close + 4
-        } else {
-            out.push(html[i..gt + 1])
-            i = gt + 1
-        }
+/// One piece from its HTML. An editable piece is read into lines; a locked piece keeps only its HTML.
+fn rich_piece(html: str, editable: bool) -> kit.RichPiece {
+    if !editable {
+        return kit.RichPiece { html: html.clone(), editable: false, clean: Vec.new(), doc: kit.rich_doc_empty() }
     }
-    out
+    let doc = kit.rich_doc_of(kit.rich_html_blocks(kit.rich_mentions_in(html.clone())))
+    kit.RichPiece { html: html.clone(), editable: true, clean: doc.blocks.clone(), doc: doc }
 }
 
-/// The position of `needle` at or after `from`, or `.None`.
-fn try_find(html: str, needle: str, from: u64) -> Option<u64> {
-    let hit: Option<u64> = try html.find_from(needle, from)
-    hit
-}
-
-/// The HTML with every picture of a mention turned back into its mention link.
-pub fn rich_mentions_out(html: str) -> str {
-    let out: str = ""
-    let n = html.len()
-    let i: u64 = 0
-    while i < n {
-        let at = (try_find(html, "<img ", i)) ?? n
-        if at >= n {
-            out.push(html[i..n])
-            break
-        }
-        let gt = std.text.find_byte_from(html, at, |c: u8| -> bool { c == 62u8 }) ?? n
-        if gt >= n {
-            out.push(html[i..n])
-            break
-        }
-        let tag = html[at + 1..gt]
-        out.push(html[i..at])
-        let src = kit.html_attribute(tag, "src") ?? ""
-        if src.starts_with("mention:") {
-            let id = src[8..src.len()]
-            let alt = kit.html_attribute(tag, "alt") ?? ""
-            let name = if alt.starts_with("@") { alt[1..alt.len()].clone() } else { alt.clone() }
-            out.push(kit.rich_mention(id, name))
-        } else {
-            out.push(html[at..gt + 1])
-        }
-        i = gt + 1
-    }
-    out
-}
-
-/// The span of the first `<table` at or after `from` up to the end of its `</table>`, as
-/// (start, end), or `.None`.
-fn table_span(html: str, from: u64) -> Option<(u64, u64)> {
-    let low = html.lower()
-    let start: Option<u64> = try low.find_from("<table", from)
-    if start is .None { return .None }
-    let s = start ?? 0
-    let end: Option<u64> = try low.find_from("</table>", s)
-    if end is .None { return .None }
-    .Some((s, (end ?? 0) + 8))
-}
-
-/// A rich text from HTML. Tables are locked pieces; the text around them is editable.
+/// A rich text from its HTML. Tables and other locked markup are locked pieces; the text around them is editable.
+/// A blank editable piece between other pieces is locked too.
 pub fn rich_new(html: str) -> kit.Rich {
     let pieces: Vec<kit.RichPiece> = Vec.new()
-    let n = html.len()
-    let from: u64 = 0
-    while from < n {
-        match table_span(html, from) {
-            .Some((s, e)) => {
-                if s > from { rich_push_text(mut pieces, html[from..s].clone()) }
-                pieces.push(kit.RichPiece { html: html[s..e].clone(), editable: false, clean: "", edit: "" })
-                from = e
-            }
-            .None => {
-                rich_push_text(mut pieces, html[from..n].clone())
-                from = n
+    for part in core.html_parts(html.clone()) {
+        pieces.push(rich_piece(part.html.clone(), part.editable))
+    }
+    if pieces.len() > 1 {
+        for i in 0..pieces.len() {
+            if pieces[i].editable && core.html_is_blank(pieces[i].html.clone()) {
+                pieces[i] = rich_piece(pieces[i].html.clone(), false)
             }
         }
     }
-    if pieces.len() == 0 { rich_push_text(mut pieces, "") }
-    kit.Rich { source: html.clone(), pieces }
+    if pieces.len() == 0 { pieces.push(rich_piece("", true)) }
+    kit.Rich { source: html.clone(), pieces: pieces }
 }
 
-/// Adds the text `part` as one editable piece.
-fn rich_push_text(mut pieces: Vec<kit.RichPiece>, part: str) {
-    let plain = kit.html_to_plain(part)
-    pieces.push(kit.RichPiece { html: part.clone(), editable: true, clean: plain.clone(), edit: plain })
+/// Whether an editable piece was edited: its lines differ from the lines it came with.
+fn rich_piece_changed(p: kit.RichPiece) -> bool {
+    p.editable && p.doc.blocks != p.clean
+}
+
+/// The HTML the rich text came from.
+pub fn Rich.source(r: kit.Rich) -> str {
+    r.source.clone()
 }
 
 /// Whether any piece was edited.
 pub fn Rich.changed(r: kit.Rich) -> bool {
     for p in r.pieces {
-        if p.editable && p.edit != p.clean { return true }
+        if rich_piece_changed(p.clone()) { return true }
     }
     false
 }
 
-/// The HTML of the rich text: edited pieces as their plain text, others as they were.
+/// The HTML of the rich text: an edited piece is written from its lines, any other piece keeps its HTML.
 pub fn Rich.html(r: kit.Rich) -> str {
     let out: str = ""
     for p in r.pieces {
-        if p.editable && p.edit != p.clean {
-            out.push(kit.rich_mentions_out(kit.html_from_plain(p.edit)))
+        if rich_piece_changed(p.clone()) {
+            out.push(kit.rich_to_html(p.doc.clone()))
         } else {
-            out.push(p.html)
+            out.push(p.html.clone())
         }
     }
     out
 }
 
-/// The plain text of the rich text.
+/// The plain text of the rich text as it is now.
 pub fn Rich.text(r: kit.Rich) -> str {
-    kit.html_to_plain(kit.Rich.html(r))
+    core.html_to_text(kit.Rich.html(r))
 }
 
-/// Whether a piece is locked: a non-editable piece that has text in it.
+/// The plain text of the source HTML.
+pub fn Rich.old_text(r: kit.Rich) -> str {
+    core.html_to_text(r.source.clone())
+}
+
+/// Whether saving the rich text would lose markup: it was edited, and the edit drops a locked part or writes
+/// markup that cannot be written (core.html_edit_loses).
+pub fn Rich.loses(r: kit.Rich) -> bool {
+    kit.Rich.changed(r) && core.html_edit_loses(r.source.clone(), kit.Rich.html(r))
+}
+
+/// Whether a locked piece holds text (a table, say): the caret cannot reach it.
 pub fn Rich.is_locked(r: kit.Rich) -> bool {
     for p in r.pieces {
-        if !p.editable && kit.html_to_plain(p.html).len() > 0 { return true }
+        if !p.editable && !core.html_is_blank(p.html.clone()) { return true }
     }
     false
 }
 
-/// Puts `text` as the plain text of the first editable piece.
-pub fn Rich.set_first(move r: kit.Rich, text: str) -> kit.Rich {
-    let done = false
-    let pieces: Vec<kit.RichPiece> = Vec.new()
-    for p in move std.mem.take(mut r.pieces) {
-        if p.editable && !done {
-            pieces.push(kit.RichPiece { html: p.html, editable: true, clean: p.clean, edit: text.clone() })
-            done = true
-        } else {
-            pieces.push(move p)
+/// The index of the first editable piece, or `.None`.
+pub fn Rich.first_piece(r: kit.Rich) -> Option<u64> {
+    for i in 0..r.pieces.len() {
+        if r.pieces[i].editable { return .Some(i) }
+    }
+    .None
+}
+
+/// The caret of an editable piece as (anchor, focus), or `.None` when the piece is locked or missing.
+pub fn Rich.caret(r: kit.Rich, piece: u64) -> Option<(kit.RichPos, kit.RichPos)> {
+    if piece >= r.pieces.len() || !r.pieces[piece].editable { return .None }
+    .Some((r.pieces[piece].doc.anchor, r.pieces[piece].doc.focus))
+}
+
+/// A copy of the editing state of a piece (an empty document for a locked or missing piece).
+pub fn Rich.doc(r: kit.Rich, piece: u64) -> kit.RichDoc {
+    if piece >= r.pieces.len() || !r.pieces[piece].editable { return kit.rich_doc_empty() }
+    r.pieces[piece].doc.clone()
+}
+
+/// Whether an editable piece has an undo step (false for a locked or missing piece). Use it to grey the Undo button.
+pub fn Rich.can_undo(r: kit.Rich, piece: u64) -> bool {
+    piece < r.pieces.len() && r.pieces[piece].editable && r.pieces[piece].doc.undo.len() > 0
+}
+
+/// Whether an editable piece has a redo step. Use it to grey the Redo button.
+pub fn Rich.can_redo(r: kit.Rich, piece: u64) -> bool {
+    piece < r.pieces.len() && r.pieces[piece].editable && r.pieces[piece].doc.redo.len() > 0
+}
+
+/// Applies one editing action to an editable piece (see RichOp). Nothing happens on a locked piece.
+pub fn Rich.apply(mut r: kit.Rich, piece: u64, op: kit.RichOp) {
+    if piece >= r.pieces.len() || !r.pieces[piece].editable { return }
+    let d = r.pieces[piece].doc.clone()
+    kit.RichDoc.apply(mut d, op)
+    r.pieces[piece].doc = d
+}
+
+/// Replaces the text of the first editable piece with `html` (its undo history starts again).
+pub fn Rich.set(mut r: kit.Rich, html: str) {
+    let first = kit.Rich.first_piece(r)
+    let .Some(i) = first else { return }
+    r.pieces[i].doc = kit.rich_doc_of(kit.rich_html_blocks(kit.rich_mentions_in(html.clone())))
+}
+
+/// Replaces the whole text with `html`. The pieces are kept when they line up (an edit of a piece stays
+/// with it); otherwise the text becomes one editable piece that holds the new HTML.
+pub fn Rich.set_whole(mut r: kit.Rich, html: str) {
+    let fresh = kit.rich_new(html.clone())
+    let fits = fresh.pieces.len() == r.pieces.len()
+    if fits {
+        for i in 0..r.pieces.len() {
+            let a = fresh.pieces[i].clone()
+            let b = r.pieces[i].clone()
+            if !(a.editable == b.editable && (a.editable || a.html == b.html)) { fits = false }
         }
     }
-    kit.Rich { source: r.source, pieces }
+    if fits {
+        for i in 0..r.pieces.len() {
+            if r.pieces[i].html != fresh.pieces[i].html {
+                r.pieces[i].doc = fresh.pieces[i].doc.clone()
+            }
+        }
+        return
+    }
+    let single: Vec<kit.RichPiece> = Vec.new()
+    let source = r.source.clone()
+    single.push(kit.RichPiece { html: source.clone(), editable: true, clean: kit.rich_html_blocks(kit.rich_mentions_in(source.clone())), doc: kit.rich_doc_of(kit.rich_html_blocks(kit.rich_mentions_in(html.clone()))) })
+    r.pieces = single
+}
+
+/// The rich text of `server` (its HTML) with the edits of `r` kept: an edited piece keeps its edit when the
+/// server has the same editable pieces.
+pub fn Rich.carry(r: kit.Rich, server: str) -> kit.Rich {
+    let next = kit.rich_new(server.clone())
+    if !kit.Rich.changed(r) { return next }
+    let mine: Vec<kit.RichPiece> = Vec.new()
+    for p in r.pieces {
+        if p.editable { mine.push(p.clone()) }
+    }
+    let theirs: u64 = 0
+    for p in next.pieces {
+        if p.editable { theirs = theirs + 1 }
+    }
+    if mine.len() == theirs {
+        let k: u64 = 0
+        for i in 0..next.pieces.len() {
+            if next.pieces[i].editable {
+                if rich_piece_changed(mine[k].clone()) { next.pieces[i].doc = mine[k].doc.clone() }
+                k = k + 1
+            }
+        }
+    }
+    next
+}
+
+/// The rich text of `server` with the edits of `r` written over it: `carry` when that keeps them, else one
+/// editable piece holding the edited HTML. `.None` when that piece would lose markup.
+pub fn Rich.over(r: kit.Rich, server: str) -> Option<kit.Rich> {
+    let next = kit.Rich.carry(r, server.clone())
+    if !kit.Rich.changed(r) || kit.Rich.changed(next.clone()) { return .Some(next) }
+    let html = kit.Rich.html(r)
+    if core.html_edit_loses(server.clone(), html.clone()) { return .None }
+    let pieces: Vec<kit.RichPiece> = Vec.new()
+    pieces.push(kit.RichPiece { html: server.clone(), editable: true, clean: kit.rich_html_blocks(kit.rich_mentions_in(server.clone())), doc: kit.rich_doc_of(kit.rich_html_blocks(kit.rich_mentions_in(html.clone()))) })
+    .Some(kit.Rich { source: server.clone(), pieces: pieces })
+}
+
+/// Whether the editor can write this HTML as it is (core.html_can_write).
+pub fn rich_can_edit(html: str) -> bool {
+    core.html_can_write(html)
 }

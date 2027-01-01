@@ -94,18 +94,83 @@ pub fn run_config(command: ConfigCmd, ctx: Context) -> () needs { std.sys.Fs, st
     }
 }
 
-/// `home`: not ported to Blood yet. The home summary reads every connected service through core.read_with, which
-/// comes with the dispatch of the services (the next wave).
-pub fn run_home(deep: bool, ctx: Context) -> () fails { core.Problem } {
-    fail core.Problem { text: "home: not ported to Blood yet. Run this command with the Rust xtstack until the next wave." }
+
+/// The name of a group as Rust's Debug prints its kind.
+priv fn home_group_name(kind: core.GroupKind) -> str {
+    match kind {
+        core.GroupKind.MyPrs => "MyPrs",
+        core.GroupKind.ToReview => "ToReview",
+        core.GroupKind.StillOpen => "StillOpen",
+        core.GroupKind.PlanGaps => "PlanGaps",
+        core.GroupKind.News => "News",
+        core.GroupKind.DoneToday => "DoneToday",
+    }
 }
 
-test "the switches read as Rust's Debug prints them" {
-    let s: core.Switches = core.Switches {}
-    assert home_switches_text(s) == "Switches { comments: true, checks: true, merged: true, review: true, answered: true, votes: true, mentions: true, assigned: true, items: true }"
+/// A text padded with spaces on the right to `width` characters (a longer text stays as it is).
+priv fn home_pad(text: str, width: u64) -> str {
+    let chars: u64 = 0
+    for c in text.chars() {
+        chars = chars + 1
+    }
+    let out: str = text.clone()
+    for _ in chars..width {
+        out.push(" ")
+    }
+    out
 }
 
-test "an audit entry is JSON with its keys in sorted order" {
-    let e: core.WriteLog = core.WriteLog { at: "2026-01-02T03:04Z", who: "me", target: "item 7", what: "edit", result: "done" }
-    assert home_log_json(e) == "{\"at\":\"2026-01-02T03:04Z\",\"result\":\"done\",\"target\":\"item 7\",\"what\":\"edit\",\"who\":\"me\"}"
+/// One row of the home view as JSON, its keys in sorted order.
+priv fn home_row_json(row: core.HomeRow) -> str {
+    let when: str = match row.when.clone() {
+        .Some(w) => std.json.encode(w),
+        .None => "null",
+    }
+    "{\"fresh\":${if row.fresh { "true" } else { "false" }},\"name\":${std.json.encode(row.name.clone())},\"reason\":${std.json.encode(core.Reason.text(row.reason.clone()))},\"title\":${std.json.encode(row.title.clone())},\"url\":${std.json.encode(row.url.clone())},\"when\":$when}"
+}
+
+/// `home`: the summary of every connected service, as the Rust program prints it.
+pub fn run_home(deep: bool, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let found = c.found()?
+    let shelf: core.Shelf = core.Shelf.new(c.folders.data.clone())
+    let settings: core.Settings = shelf.settings() catch { core.Problem { .. } => core.Settings {} }
+    let now: i64 = core.now_ms()
+    let today: core.Day = core.day_at(now)?
+    let day_start: i64 = core.day_start(now)?
+    let ask: core.HomeAsk = core.HomeAsk { emails: settings.emails.clone(), since: core.iso_at(day_start), deep: deep }
+    let load: core.HomeLoad = services.home(found, ask)
+    let data: core.HomeData = load.data.clone()
+    let lens: core.Lens = core.Lens { now: now, day_start: day_start, today: today, project: .None, focus: .None, switches: settings.switches }
+    let marks: core.Marks = shelf.marks() catch { core.Problem { .. } => core.Marks {} }
+    let result: core.Look = core.look(data.clone(), marks, lens)
+    if c.format.json {
+        let groups: Vec<str> = []
+        for group in result.view.groups.clone() {
+            let rows: Vec<str> = []
+            for row in group.rows.clone() {
+                rows.push(home_row_json(row))
+            }
+            groups.push("{\"group\":${std.json.encode(home_group_name(group.kind))},\"idle\":${group.idle},\"rows\":[${std.text.join(rows, ",")}]}")
+        }
+        let retry: str = match load.retry_after {
+            .Some(n) => "${n}",
+            .None => "null",
+        }
+        let view: str = "{\"elsewhere\":${result.view.elsewhere},\"fresh\":${result.view.fresh},\"groups\":[${std.text.join(groups, ",")}],\"need_you\":${result.view.need_you}}"
+        Format.value_text(c.format, "{\"data\":${std.json.encode(data.clone())},\"problem\":$retry,\"view\":$view}")?
+    } else {
+        Format.line(c.format, "Home: ${result.view.need_you} need you, ${result.view.fresh} fresh, ${result.view.elsewhere} elsewhere")?
+        for group in result.view.groups.clone() {
+            if group.rows.len() == 0 && group.idle == 0 {
+                continue
+            }
+            Format.line(c.format, "${home_group_name(group.kind)} (${group.idle} more idle)")?
+            for row in group.rows.clone() {
+                Format.line(c.format, "  ${home_pad(row.name.clone(), 12)} ${row.title} - ${core.Reason.text(row.reason.clone())} [${row.url}]")?
+            }
+        }
+        for problem in data.problems.clone() {
+            Format.line(c.format, "problem: ${problem}")?
+        }
+    }
 }

@@ -1,0 +1,112 @@
+namespace core
+
+/// Ported from `crates/xtstack-core/tests/read_snapshot_and_pr_tests.rs` (snapshot case only).
+/// Made-up PAT tokens and ids; the fake web answers every request.
+priv fn snp_json(text: str) -> str { text.replace("'", "\"") }
+
+priv fn snp_identity(id: str, email: str, name: str) -> str {
+    snp_json("{'authenticatedUser': {'id': '$id', 'providerDisplayName': '$name', 'properties': {'Account': {'$$value': '$email'}}}}")
+}
+
+priv fn snp_item(id: u32, title: str) -> str {
+    snp_json("{'id': $id, 'rev': 3, 'fields': {'System.WorkItemType': 'Task', 'System.Title': '$title', 'System.State': 'New', 'System.TeamProject': 'Alpha', 'System.ChangedDate': '2026-02-01T00:00:00Z', 'System.AssignedTo': {'displayName': 'Dev Person'}, 'System.Description': '<p>d</p>', 'Microsoft.VSTS.Scheduling.RemainingWork': 2.6}}")
+}
+
+priv fn snp_pr(id: u32, creator: str, reviewers: str) -> str {
+    snp_json("{'pullRequestId': $id, 'title': 'PR $id', 'createdBy': {'id': '$creator', 'displayName': 'Someone'}, 'sourceRefName': 'refs/heads/feature/x', 'targetRefName': 'refs/heads/develop', 'creationDate': '2026-02-0${id % 9 + 1}T00:00:00Z', 'isDraft': false, 'autoCompleteSetBy': {'id': 'someone'}, 'mergeStatus': 'conflicts', 'reviewers': $reviewers, 'repository': {'id': 'repo-guid', 'name': 'Web App', 'project': {'name': 'Alpha'}}}")
+}
+
+priv fn snp_threads() -> str {
+    snp_json("{'value': [{'id': 1, 'status': 'active', 'lastUpdatedDate': '2026-02-09T12:00:00Z', 'threadContext': {'filePath': '/src/a.ts', 'rightFileStart': {'line': 3, 'offset': 1}}, 'comments': [{'author': {'displayName': 'R'}, 'content': 'why', 'publishedDate': '2026-02-02', 'commentType': 'text'}]}, {'id': 2, 'status': 'fixed', 'threadContext': {'filePath': '/src/a.ts', 'leftFileStart': {'line': 9, 'offset': 1}}, 'comments': [{'author': {'displayName': 'R'}, 'content': 'ok', 'publishedDate': '2026-02-02', 'commentType': 'text'}]}, {'id': 3, 'comments': [{'author': {'displayName': 'sys'}, 'content': 'voted', 'commentType': 'system'}]}, {'id': 4, 'status': 'active', 'isDeleted': true, 'comments': [{'content': 'x', 'commentType': 'text'}]}, {'id': 5, 'status': 'pending', 'comments': [{'author': {'displayName': 'R'}, 'content': 'general', 'commentType': 'text'}]}]}")
+}
+
+priv fn snp_creds() -> str {
+    snp_json("{'tenants': {'a-work': {'org': 'contoso', 'project': 'Alpha', 'token': 'tok-work'}, 'b-code': {'org': 'contoso', 'project': 'Alpha', 'token': 'tok-code'}, 'c-dead': {'org': 'fabrikam', 'project': 'Beta', 'token': 'tok-dead'}}}")
+}
+
+priv fn snp_routes() -> Vec<FakeRoute> {
+    let reviewers = "[{'id': 'id-code', 'vote': -5, 'isRequired': true}]"
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "contoso/_apis/connectionData as tok-work", reply: FakeReply { body: snp_identity("id-work", "work@example.com", "Work") } })
+    routes.push(FakeRoute { part: "contoso/_apis/connectionData as tok-code", reply: FakeReply { body: snp_identity("id-code", "code@example.com", "Code") } })
+    routes.push(FakeRoute { part: "fabrikam/_apis/connectionData", reply: FakeReply { status: 401 } })
+    routes.push(FakeRoute { part: "_apis/wit/wiql", reply: FakeReply { body: snp_json("{'workItems': [{'id': 7}, {'id': 8}]}") } })
+    let items = snp_json("{'value': [${snp_item(7, "seven")}, ${snp_item(8, "eight")}, null]}")
+    routes.push(FakeRoute { part: "_apis/wit/workitemsbatch", reply: FakeReply { body: items } })
+    routes.push(FakeRoute { part: "_apis/projects as tok-work", reply: FakeReply { status: 401 } })
+    routes.push(FakeRoute { part: "_apis/projects as tok-code", reply: FakeReply { body: snp_json("{'value': [{'name': 'Alpha'}]}") } })
+    routes.push(FakeRoute { part: "_apis/git/pullrequests as tok-work", reply: FakeReply { status: 401 } })
+    let p11 = snp_pr(11, "id-other", reviewers)
+    routes.push(FakeRoute { part: "reviewerId=id-code", reply: FakeReply { body: snp_json("{'value': [${p11}]}") } })
+    let p12 = snp_pr(12, "id-work", "[]")
+    routes.push(FakeRoute { part: "creatorId=id-work", reply: FakeReply { body: snp_json("{'value': [${p12}]}") } })
+    routes.push(FakeRoute { part: "creatorId=id-code", reply: FakeReply { body: snp_json("{'value': [${p11}]}") } })
+    routes.push(FakeRoute { part: "reviewerId=id-work", reply: FakeReply { body: snp_json("{'value': []}") } })
+    routes.push(FakeRoute { part: "/threads", reply: FakeReply { body: snp_threads() } })
+    routes
+}
+
+test "snapshot_merges_accounts_dedupes_and_isolates_failures" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Web.Fake([], snp_routes()) } {
+        let found = parse(snp_creds())?
+        let (snapshot, errors) = load_snapshot_with(found)
+
+        assert snapshot.accounts.len() == 2
+        assert snapshot.accounts[0].sign_in_name == "work@example.com"
+        assert snapshot.accounts[1].sign_in_name == "code@example.com"
+
+        assert snapshot.projects.len() == 2
+        assert snapshot.projects[0].org == "contoso" && snapshot.projects[0].project == "Alpha" && snapshot.projects[0].account == "work@example.com"
+        assert snapshot.projects[1].org == "contoso" && snapshot.projects[1].project == "Alpha" && snapshot.projects[1].account == "code@example.com"
+
+        assert snapshot.work_items.len() == 2
+        assert snapshot.work_items[0].id == 7
+        assert snapshot.work_items[1].id == 8
+        let first = snapshot.work_items[0].clone()
+        assert first.rev == 3
+        let remaining = match first.remaining_work {
+            .Some(h) => Hours.get(h),
+            .None => -1.0,
+        }
+        assert remaining == 2.6
+        assert first.assigned_to == "Dev Person"
+        assert first.account == "work@example.com"
+
+        assert snapshot.pull_requests.len() == 2
+        assert snapshot.pull_requests[0].id == 11
+        assert snapshot.pull_requests[1].id == 12
+        let review = snapshot.pull_requests[0].clone()
+        assert review.account == "code@example.com"
+        assert review.my_vote == .Some(.Waiting)
+        assert review.required
+        assert review.conflicts
+        assert review.source_branch == "feature/x" && review.target_branch == "develop"
+        assert review.repo == "Web App" && review.open_threads == 2
+        assert review.updated == "2026-02-09T12:00:00Z"
+        assert review.threads_loaded
+        assert review.auto_complete
+        assert snapshot.pull_requests[1].account == "work@example.com"
+        assert snapshot.pull_requests[1].my_vote == .None
+
+        assert errors.any { e => e.org == "fabrikam" && e.kind is .Unauthorized }
+        assert errors.any { e => e.org == "contoso" && e.account == "work@example.com" }
+        assert snapshot.errors.len() == errors.len()
+        assert snapshot.faults.len() == snapshot.errors.len()
+        assert snapshot.faults.any { f => f.org == "fabrikam" && f.area is .SignIn && f.refused }
+        for i in 0..snapshot.faults.len() {
+            assert snapshot.faults[i].text == snapshot.errors[i]
+        }
+        let old = std.json.decode<Snapshot>(snp_json("{'accounts': [], 'projects': [], 'work_items': [], 'pull_requests': [], 'errors': []}"))?
+        assert old.faults.is_empty()
+        assert !snapshot.errors.any { e => e.contains("tok-") }
+
+        let asked = FakeWeb.asked()
+        assert !asked.any { r => !r.url.starts_with("https://dev.azure.com/") }
+        let i = asked.find_index { r => r.url.contains("wiql") } ?? 0
+        let wiql = match asked[i].body.clone() {
+            .Some(b) => std.text.from_utf8(b)?,
+            .None => "",
+        }
+        assert wiql.contains("@Me") && wiql.contains("'Closed'") && wiql.contains("'Removed'")
+    }
+}

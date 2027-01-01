@@ -1,6 +1,9 @@
 /// Ported from `accounts/accounts_state.rs`.
 namespace gui
 
+/// The warning days before a token expires.
+pub const WARN_DAYS: i64 = 14
+
 @derive(Eq, Copy)
 pub enum Step {
     Address,
@@ -9,6 +12,21 @@ pub enum Step {
     Access,
     Projects,
     Summary,
+}
+
+/// The label of a step. In Azure DevOps the token is a PAT.
+pub fn Step.name(s: Step, provider: core.Provider) -> str {
+    let pat = provider == .AzureDevOps
+    match s {
+        .Address => "Service",
+        .Scopes if pat => "Create a PAT",
+        .Scopes => "Create a token",
+        .Token if pat => "Paste the PAT",
+        .Token => "Paste the token",
+        .Access => "Check access",
+        .Projects => "Choose projects",
+        .Summary => "Save",
+    }
 }
 
 @derive(Eq, Copy)
@@ -35,6 +53,114 @@ pub struct Flow {
     pub places: Vec<core.Place> = []
 }
 
+pub fn Flow.new(goal: Goal, step: Step) -> Flow { Flow { goal, step } }
+
+/// A flow that uses the token of a saved account asks for no new token.
+pub fn Flow.uses_saved_pat(f: Flow) -> bool {
+    f.goal == .Project || (f.goal == .New && f.account.is_some())
+}
+
+/// In Azure DevOps one PAT reads many projects. Elsewhere the address is the project.
+pub fn Flow.chooses_projects(f: Flow) -> bool { f.provider == .AzureDevOps }
+
+/// The steps of the flow, in order.
+pub fn Flow.steps(f: Flow) -> Vec<Step> {
+    if f.goal == .New && !f.chooses_projects() && f.uses_saved_pat() {
+        return acct_steps([.Address, .Access, .Summary])
+    }
+    if f.goal == .New && !f.chooses_projects() {
+        return acct_steps([.Address, .Scopes, .Token, .Access, .Summary])
+    }
+    if f.goal == .New && f.uses_saved_pat() {
+        return acct_steps([.Address, .Access, .Projects, .Summary])
+    }
+    if f.goal == .New {
+        return acct_steps([.Address, .Scopes, .Token, .Access, .Projects, .Summary])
+    }
+    if f.goal == .Replace {
+        return acct_steps([.Scopes, .Token, .Access, .Summary])
+    }
+    acct_steps([.Projects, .Summary])
+}
+
+pub fn acct_steps(list: [Step]) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for s in list.clone() { out.push(s.clone()) }
+    out
+}
+
+/// The place of the current step among the steps of the flow.
+pub fn Flow.at(f: Flow) -> u64 {
+    let steps = f.steps()
+    let i: u64 = 0
+    let idx1: u64 = 0
+    while idx1 < steps.len() {
+        let s = steps[idx1].clone()
+        idx1 += 1
+        if s == f.step { return i }
+        i += 1
+    }
+    0
+}
+
+/// The typed address, read for the service of the flow.
+pub fn Flow.parsed(f: Flow) -> Result<core.TypedPlace, core.Problem> {
+    try core.parse_spot(f.provider, f.address.value)
+}
+
+pub fn Flow.needs_email(f: Flow) -> bool {
+    f.provider == .Jira && f.account.is_none()
+}
+
+/// The typed email, when it looks like one.
+pub fn acct_typed_email(f: Flow) -> Option<str> {
+    let email = f.email.value.trim()
+    let .Some((name, host)) = acct_split_at_sign(email) else { return .None }
+    let good = !name.is_empty() && host.contains(".")
+    if good && !email.contains(" ") { .Some(email.clone()) } else { .None }
+}
+
+/// Splits an address at its first `@`, when there is one.
+pub fn acct_split_at_sign(email: str) -> Option<(str, str)> {
+    if !email.contains("@") { return .None }
+    let parts = email.split("@")
+    let cut = parts[0].len() + 1
+    .Some((parts[0].clone(), email[cut..].clone()))
+}
+
+/// A service change drops the account and keeps the rest of the flow.
+pub fn acct_serve(move f: Flow, provider: core.Provider) -> Flow {
+    let same = f.provider == provider
+    if !same {
+        f.provider = provider
+        f.account = .None
+    }
+    f
+}
+
+/// True when the verdict has a test for the project.
+pub fn acct_has_project(access: [core.Access], name: str) -> bool {
+    let idx2: u64 = 0
+    while idx2 < access.len() {
+        let a = access[idx2].clone()
+        idx2 += 1
+        if std.text.eq_ignore_ascii_case(a.project, name) { return true }
+    }
+    false
+}
+
+/// True when each picked project has been tested.
+pub fn Flow.tested(f: Flow) -> bool {
+    let .Some(verdict) = f.verdict else { return false }
+    let idx3: u64 = 0
+    while idx3 < f.picked.len() {
+        let p = f.picked[idx3].clone()
+        idx3 += 1
+        if !acct_has_project(verdict.access, p) { return false }
+    }
+    true
+}
+
 @derive(Eq)
 pub enum Wait {
     Load,
@@ -43,6 +169,18 @@ pub enum Wait {
     Check,
     Change(str),
     Import,
+}
+
+/// What the dialog of the flow shows while the host works.
+pub fn Wait.text(w: Wait) -> str {
+    match w {
+        .Load => "Reading the saved accounts",
+        .Verify => "Testing the access with read-only calls",
+        .Save => "Saving",
+        .Check => "Checking the access",
+        .Change(_) => "Saving the change",
+        .Import => "Testing and importing the old PATs",
+    }
 }
 
 pub struct Keyring {
@@ -63,44 +201,579 @@ pub struct Keyring {
     pub again: bool = false
 }
 
-/// What the user can do in this area. Each worker adds the variants of its screens.
-pub enum AccountsMsg { Later }
+/// The days left of a token, or none when the date is not set.
+pub fn days_left(holder: core.Holder, today: core.Day) -> Option<i64> {
+    let .Some(text) = holder.expires else { return .None }
+    let .Some(day) = core.Day.from_iso(text) else { return .None }
+    .Some(day.since(today))
+}
 
-pub fn on_accounts(mut _s: App, move _msg: AccountsMsg, mut _tx: Tx) {}
+/// The date that the user typed, as a day. `31/3` and `+90` are read from today on.
+pub fn expiry(text: str, today: core.Day) -> Option<core.Day> {
+    let .Some(found) = core.typed(text, today) else { return .None }
+    if found.days >= today.days || text.contains("-") {
+        return .Some(found)
+    }
+    let shift: i64 = if text.contains("/") { 183 } else { 16 }
+    match core.typed(text, today.plus(shift)) {
+        .Some(d) if d.days >= today.days => .Some(d),
+        _ => .None,
+    }
+}
 
-// Stubs of the functions that other files call. Replace each one with its port; remove this line with the last one.
-pub fn App.stamp(_s: App) -> str { "" }
-pub fn App.needs_account(_s: App) -> bool { false }
-pub fn App.expiring(_s: App) -> Vec<(core.Holder, i64)> { [] }
-pub fn App.load_accounts(mut _s: App, mut _tx: Tx) {}
-pub fn App.receive_account(mut _s: App, _ticket: u32, move _result: Result<core.Done, core.Trouble>, mut _tx: Tx) {}
-pub fn App.reread_if_changed(mut _s: App, mut _tx: Tx) {}
-pub fn App.has_account_on(_s: App, _org: str, _account: str) -> bool { false }
-pub fn App.open_accounts(mut _s: App, mut _tx: Tx) {}
-pub fn App.add_account(mut _s: App, mut _tx: Tx) {}
-pub fn App.replace_pat(mut _s: App, _org: str, _account: str, mut _tx: Tx) {}
-pub fn App.add_project(mut _s: App, _org: str, _account: str, mut _tx: Tx) {}
-pub fn App.check_access(mut _s: App, _org: str, _account: str, mut _tx: Tx) {}
-pub fn App.enable_account(mut _s: App, _org: str, _account: str, _on: bool, mut _tx: Tx) {}
-pub fn App.leaving(_s: App) -> Vec<core.Holder> { [] }
-pub fn App.keeps_token(_s: App, _holder: core.Holder) -> Vec<str> { [] }
-pub fn App.ask_remove(mut _s: App, _org: str, _account: str, mut _tx: Tx) {}
-pub fn App.confirm_remove(mut _s: App, mut _tx: Tx) {}
-pub fn App.drop_place(mut _s: App, _org: str, _project: str, mut _tx: Tx) {}
-pub fn App.route(mut _s: App, move _place: core.Place, mut _tx: Tx) {}
-pub fn App.import_old(mut _s: App, mut _tx: Tx) {}
-pub fn App.open_token_page(mut _s: App, mut _tx: Tx) {}
-pub fn App.flow_blocked(_s: App) -> Option<str> { .None }
-pub fn App.flow_next(mut _s: App, mut _tx: Tx) {}
-pub fn App.flow_back(mut _s: App, mut _tx: Tx) {}
-pub fn App.cancel_flow(mut _s: App, mut _tx: Tx) {}
-pub fn App.verify(mut _s: App, mut _tx: Tx) {}
-pub fn App.candidates(_s: App, _place: core.Place) -> Vec<str> { [] }
-pub fn App.pick_project(mut _s: App, _name: str, mut _tx: Tx) {}
-pub fn App.typed_project(_s: App) -> Option<str> { .None }
-pub fn App.add_typed_project(mut _s: App, mut _tx: Tx) {}
-pub fn App.choose_flow_account(mut _s: App, move _account: Option<str>, mut _tx: Tx) {}
-pub fn App.choose_service(mut _s: App, move _provider: core.Provider, mut _tx: Tx) {}
-pub fn App.flow_address_typed(mut _s: App, mut _tx: Tx) {}
-pub fn App.focus_accounts(_s: App) {}
-pub fn App.on_accounts_key(mut _s: App, _ev: KeyPress, mut _tx: Tx) -> bool { false }
+/// The words of the days left.
+pub fn left_text(days: i64) -> str {
+    if days < 0 { return "expired" }
+    if days == 0 { return "expires today" }
+    if days == 1 { return "expires in 1 day" }
+    "expires in ${days} days"
+}
+
+/// The time of the app, as the accounts store it: the date, then the local clock.
+pub fn App.stamp(s: App, now: i64) -> str {
+    if s.mode == .Demo {
+        let at = core.millis("2026-12-25T09:00:00Z") ?? 0
+        return "${s.today.iso()}T${acct_clock_of(at)}"
+    }
+    "${s.today.iso()}T${acct_clock_of(now)}"
+}
+
+/// The local clock (hours and minutes) at a time in milliseconds.
+pub fn acct_clock_of(at: i64) -> str {
+    let minutes: i64 = (at / 60000) % 1440
+    "@{core.pad2(minutes / 60)}:@{core.pad2(minutes % 60)}"
+}
+
+pub fn App.needs_account(s: App) -> bool {
+    s.mode == .Live && s.keyring.loaded && !s.keyring.book.holders.any(|h| h.enabled)
+}
+
+/// The enabled accounts whose token ends within `WARN_DAYS`, the soonest first, one per token.
+pub fn App.expiring(s: App) -> Vec<(core.Holder, i64)> {
+    let out: Vec<(core.Holder, i64)> = []
+    let holders = s.keyring.book.holders.clone()
+    let i: u64 = 0
+    while i < holders.len() {
+        let h = holders[i].clone()
+        i += 1
+        if !h.enabled { continue }
+        if days_left(h.clone(), s.today) is .Some(days) {
+            if days <= WARN_DAYS { out.push((h.clone(), days)) }
+        }
+    }
+    let sorted = acct_sort_by_days(out)
+    // Several repositories can use one token.
+    let seen: Vec<str> = []
+    let kept: Vec<(core.Holder, i64)> = []
+    let j: u64 = 0
+    while j < sorted.len() {
+        let h = sorted[j].0.clone()
+        let days = sorted[j].1
+        j += 1
+        let name = core.vault_name(h.org.clone(), h.account.clone())
+        if !seen.contains(name.clone()) {
+            kept.push((h, days))
+        }
+        seen.push(name)
+    }
+    kept
+}
+
+/// Orders the accounts by the days left, keeping equal days in their order.
+pub fn acct_sort_by_days(items: Vec<(core.Holder, i64)>) -> Vec<(core.Holder, i64)> {
+    let n: u64 = items.len()
+    let taken: Vec<bool> = []
+    let i: u64 = 0
+    while i < n {
+        taken.push(false)
+        i += 1
+    }
+    let out: Vec<(core.Holder, i64)> = []
+    let done: u64 = 0
+    while done < n {
+        let best: Option<u64> = Option.None
+        let k: u64 = 0
+        while k < n {
+            if !taken[k] {
+                let better = match best {
+                    .Some(b) => items[k].1 < items[b].1,
+                    .None => true,
+                }
+                if better { best = .Some(k) }
+            }
+            k += 1
+        }
+        let .Some(pick) = best else { return out }
+        taken[pick] = true
+        out.push((items[pick].0.clone(), items[pick].1))
+        done += 1
+    }
+    out
+}
+
+/// The text of the user-typed token, without its spaces, as a secret.
+pub fn acct_typed_token(t: SecretInput) -> core.Secret {
+    core.Secret.new(core.Secret.expose(t.value).trim().clone())
+}
+
+/// True when nothing is typed in a token field.
+pub fn acct_token_empty(t: SecretInput) -> bool {
+    core.Secret.expose(t.value).is_empty()
+}
+
+/// True when a list has the name, ignoring the case.
+pub fn acct_contains_ci(list: Vec<str>, name: str) -> bool {
+    let idx5: u64 = 0
+    while idx5 < list.len() {
+        let item = list[idx5].clone()
+        idx5 += 1
+        if std.text.eq_ignore_ascii_case(item, name) { return true }
+    }
+    false
+}
+
+/// The first name of a list that is the project, ignoring the case.
+pub fn acct_find_name(list: Vec<str>, name: str) -> Option<str> {
+    let idx6: u64 = 0
+    while idx6 < list.len() {
+        let item = list[idx6].clone()
+        idx6 += 1
+        if std.text.eq_ignore_ascii_case(item, name) { return .Some(item.clone()) }
+    }
+    .None
+}
+
+/// The place of a name of a list, ignoring the case.
+pub fn acct_index_ci(list: Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    let idx7: u64 = 0
+    while idx7 < list.len() {
+        let item = list[idx7].clone()
+        idx7 += 1
+        if std.text.eq_ignore_ascii_case(item, name) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The local name of the vault of this platform, as the user sees it.
+pub fn acct_vault() -> str { core.STORE }
+
+/// Starts a flow and drops what the last one left behind.
+pub fn acct_start_flow(mut s: App, move flow: Flow) {
+    s.keyring.trouble = .None
+    s.keyring.notes = []
+    s.keyring.menu = .None
+    s.keyring.flow = .Some(flow)
+    s.notice = .None
+}
+
+/// The expiry that the typed date of a flow gives. `.Ok(.None)` when none is typed.
+pub fn acct_expiry_of(flow: Flow, today: core.Day) -> Result<Option<core.Day>, str> {
+    let text = flow.expires.value.trim().clone()
+    if text.is_empty() { return .Ok(.None) }
+    match expiry(text, today) {
+        .Some(day) if day.days >= today.days => .Ok(.Some(day)),
+        .Some(_) => .Err("This date is in the past."),
+        .None => .Err("Enter a date: 2027-03-31, 31/3 or +90."),
+    }
+}
+
+/// The account that a flow would save, with its expiry. .None when the verdict or the date is missing.
+pub fn acct_flow_holder(flow: Flow, book: core.Book, today: core.Day, stamp: str) -> Option<core.Holder> {
+    let .Some(verdict) = flow.verdict.clone() else { return .None }
+    let old = book.token_expiry(verdict.org.clone(), verdict.account.clone())
+    let expires: Option<str> = if flow.uses_saved_pat() {
+        old
+    } else {
+        match acct_expiry_of(flow.clone(), today) {
+            .Ok(.Some(day)) => .Some(day.iso()),
+            .Ok(.None) => .None,
+            .Err(_) => return .None,
+        }
+    }
+    .Some(book.holder_after(verdict, expires, stamp))
+}
+
+/// The flow with its places, as the summary shows them.
+pub fn acct_summarise(move flow0: Flow, move book0: core.Book, today: core.Day, stamp: str) -> Flow {
+    let flow = flow0
+    let found = acct_flow_holder(flow.clone(), book0.clone(), today, stamp)
+    match found {
+        .None => flow,
+        .Some(holder) => {
+            let org = holder.org.clone()
+            let book = book0
+            book.put(holder, [])
+            let places: Vec<core.Place> = []
+            let idx8: u64 = 0
+            while idx8 < flow.picked.len() {
+                let project = flow.picked[idx8].clone()
+                idx8 += 1
+                places.push(book.suggest(org.clone(), project))
+            }
+            let done = flow
+            done.places = places
+            done.step = .Summary
+            done
+        }
+    }
+}
+
+/// The text of the expiry of the flow, or the problem with it.
+pub fn App.flow_expiry(s: App) -> Result<Option<core.Day>, str> {
+    let .Some(flow) = s.keyring.flow.clone() else { return .Ok(.None) }
+    acct_expiry_of(flow, s.today)
+}
+
+/// Sends an order to the host, or works it out in the demo. One order waits at a time.
+pub fn acct_request(mut s: App, move order: core.Order, move wait: Wait, mut tx: Tx) {
+    if s.keyring.waiting.is_some() { return }
+    s.ticket += 1
+    let ticket = s.ticket
+    s.keyring.waiting = .Some((ticket, wait))
+    s.keyring.trouble = .None
+    if s.keyring.sender {
+        tx.run(.Account { ticket, order })
+    } else if s.mode == .Demo {
+        let stamp = s.stamp(tx.now)
+        let done = acct_demo_order(s.keyring.book.clone(), move order, stamp)
+        s.receive_account(ticket, done, mut tx)
+    } else {
+        let trouble = core.Trouble.new("The account store is not connected.", "Restart the app.")
+        s.receive_account(ticket, .Err(trouble), mut tx)
+    }
+}
+
+/// The account store when the demo does the work: the same answers, with no file and no network.
+pub fn acct_reread(mut s: App, mut tx: Tx) {
+    if !s.refresher { return }
+    if s.refreshing {
+        s.keyring.again = true
+        return
+    }
+    s.loading = s.items.is_empty()
+    s.refreshing = true
+    tx.run(.Refresh)
+}
+
+pub fn App.reread_if_changed(mut s: App, mut tx: Tx) {
+    if s.keyring.again {
+        s.keyring.again = false
+        acct_reread(mut s, mut tx)
+    }
+}
+
+pub fn App.load_accounts(mut s: App, mut tx: Tx) {
+    acct_request(mut s, core.Order.Load, .Load, mut tx)
+}
+
+/// Takes the answer of the host for the ticket that waits. A stale ticket is dropped.
+pub fn App.receive_account(mut s: App, ticket: u32, move result: Result<core.Done, core.Trouble>, mut tx: Tx) {
+    let wait = match s.keyring.waiting.clone() {
+        .Some((t, w)) if t == ticket => w,
+        _ => return,
+    }
+    s.keyring.waiting = .None
+    match result {
+        .Err(trouble) => {
+            s.keyring.trouble = .Some(trouble)
+            if wait == .Load {
+                s.loading = false
+                s.open_accounts(mut tx)
+            }
+            if wait == .Check || wait == .Import || wait is .Change(_) {
+                tx.focus("accounts-trouble-close")
+            }
+        }
+        .Ok(.Verdict(verdict)) => acct_take_verdict(mut s, verdict, mut tx),
+        .Ok(.Book { book, notes, can_import }) => {
+            s.keyring.book = book
+            s.keyring.can_import = can_import
+            s.keyring.notes = notes
+            s.keyring.loaded = true
+            s.forget_readers(mut tx)
+            acct_settle_book(mut s, wait, mut tx)
+        }
+    }
+}
+
+/// What the answer of a book changes on the screen.
+pub fn acct_settle_book(mut s: App, wait: Wait, mut tx: Tx) {
+    let empty = s.keyring.book.holders.is_empty()
+    let demo = if s.mode == .Demo { "DEMO: nothing was saved. " } else { "" }
+    match wait {
+        .Load if empty => {
+            s.loading = false
+            s.add_account(mut tx)
+            return
+        }
+        .Load => {}
+        .Save => {
+            let flow = s.keyring.flow.take()
+            let token = match flow.clone() {
+                .Some(f) => f.provider.token_name(),
+                .None => "token",
+            }
+            let name = match flow {
+                .Some(f) => match f.verdict {
+                    .Some(v) => "${v.account} on ${core.org_name(v.org)}",
+                    .None => "",
+                },
+                .None => "",
+            }
+            s.notice = .Some(if demo == "" {
+                "Saved ${name}. The ${token} is in the ${acct_vault()}."
+            } else {
+                "${demo}${name} is in this window only."
+            })
+            s.focus_screen(mut tx)
+        }
+        .Import => {
+            s.keyring.flow = .None
+            let count = s.keyring.book.holders.len()
+            let noun = if count == 1 { "account" } else { "accounts" }
+            s.notice = .Some("${demo}${count} ${noun} saved. Confirm the work account and code account of each project.")
+            s.focus_screen(mut tx)
+        }
+        .Check => {
+            s.notice = .Some("${demo}The access is up to date.")
+            return
+        }
+        .Change(done) => s.notice = .Some("${demo}${done}"),
+        .Verify => return,
+    }
+    acct_reread(mut s, mut tx)
+}
+
+/// Whether an account of this org and name is on the book.
+pub fn App.has_account_on(s: App, org: str, account: str) -> bool {
+    s.mode == .Demo || s.keyring.book.holder(org, account).is_some()
+}
+
+pub fn App.open_accounts(mut s: App, mut tx: Tx) {
+    if s.screen != .Accounts {
+        s.keyring.back = .Some(s.screen)
+    }
+    s.show(.Accounts, mut tx)
+    s.need_avatars(mut tx)
+}
+
+pub fn App.add_account(mut s: App, mut tx: Tx) {
+    let is_new = match s.keyring.flow.clone() {
+        .Some(f) => f.goal == .New,
+        .None => false,
+    }
+    if !is_new {
+        acct_start_flow(mut s, Flow.new(.New, .Address))
+    }
+    s.open_accounts(mut tx)
+}
+
+/// Starts a flow that asks for a new token of an account that is on the book.
+pub fn App.replace_pat(mut s: App, org: str, account: str, mut tx: Tx) {
+    let .Some(holder) = s.keyring.book.holder(org, account) else { return }
+    let flow = Flow.new(.Replace, .Scopes)
+    flow.provider = core.Provider.of(holder.org)
+    flow.org = holder.org.clone()
+    flow.account = .Some(holder.account.clone())
+    flow.picked = holder.projects()
+    acct_start_flow(mut s, flow)
+    s.focus_screen(mut tx)
+}
+
+/// The part of an address before its last slash, with the slash: the next project is beside this one.
+pub fn acct_beside(path: str) -> str {
+    let parts = path.split("/")
+    let n: u64 = parts.len()
+    if n < 2 { return "" }
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < n {
+        out.push(parts[i])
+        out.push("/")
+        i += 1
+    }
+    out
+}
+
+pub fn App.add_project(mut s: App, org: str, account: str, mut tx: Tx) {
+    let .Some(holder) = s.keyring.book.holder(org, account) else { return }
+    let provider = core.Provider.of(holder.org)
+    if provider != .AzureDevOps {
+        // The next one is probably beside this one.
+        let (host, path) = core.host_and_path(holder.org)
+        let near = acct_beside(path)
+        let start = if provider == .GitHub { near } else { "${host}/${near}" }
+        let flow = Flow.new(.New, .Address)
+        flow.provider = provider
+        flow.account = .Some(holder.account.clone())
+        flow.address.set(start)
+        acct_start_flow(mut s, flow)
+        s.focus_screen(mut tx)
+        return
+    }
+    let flow = Flow.new(.Project, .Projects)
+    flow.org = holder.org.clone()
+    flow.account = .Some(holder.account.clone())
+    acct_start_flow(mut s, flow)
+    s.focus_screen(mut tx)
+    s.verify(mut tx)
+}
+
+pub fn App.check_access(mut s: App, org: str, account: str, mut tx: Tx) {
+    let order = core.Order.Check { org: org.clone(), account: account.clone() }
+    acct_request(mut s, order, .Check, mut tx)
+}
+
+pub fn App.enable_account(mut s: App, org: str, account: str, on: bool, mut tx: Tx) {
+    let done = if on {
+        "The account is on."
+    } else if core.Provider.of(org) == .AzureDevOps {
+        "The account is off. Its PAT is kept."
+    } else {
+        "The account is off. Its token is kept."
+    }
+    let order = core.Order.Enable { org: org.clone(), account: account.clone(), on }
+    acct_request(mut s, order, .Change(done), mut tx)
+}
+
+/// Moves the focus of the accounts screen to the control of the step.
+pub fn App.focus_accounts(s: App, mut tx: Tx) {
+    let key: str = match s.keyring.flow.clone() {
+        .None => "accounts-add",
+        .Some(flow) => match flow.step {
+            .Address => "flow-address",
+            .Token if flow.needs_email() => "flow-email",
+            .Token => "flow-token",
+            .Projects => "flow-find",
+            .Scopes => "flow-open-page",
+            .Access => "flow-next",
+            .Summary => "flow-next",
+        },
+    }
+    tx.focus(key)
+}
+
+/// The Escape key of the accounts screen: it closes a menu, then backs out of the flow.
+pub fn App.on_accounts_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    if ev.key != ui.KeyIn.Escape || ev.mods.cmd { return false }
+    if s.keyring.menu.is_some() {
+        s.keyring.menu = .None
+        return true
+    }
+    if s.keyring.flow.is_some() {
+        s.flow_back(mut tx)
+    } else {
+        let back = s.keyring.back.take().unwrap_or(s.home)
+        s.show(back, mut tx)
+    }
+    true
+}
+
+/// What the user did on the accounts screen.
+pub enum AccountsMsg {
+    Add,
+    Import,
+    OpenSettings,
+    Check { org: str, account: str },
+    Replace { org: str, account: str },
+    More { org: str, account: str },
+    Toggle { org: str, account: str, on: bool },
+    AskRemove { org: str, account: str },
+    ConfirmRemove,
+    KeepAccount,
+    CloseTrouble,
+    CloseNotes,
+    /// Opens or closes the menu with this key.
+    OpenMenu(str),
+    Route(core.Place),
+    DropPlace { org: str, project: str },
+    CancelFlow,
+    Back,
+    Next,
+    OpenToken,
+    ChooseService(core.Provider),
+    ChooseAccount(Option<str>),
+    AddressEdit(ui.FieldChange),
+    EmailEdit(ui.FieldChange),
+    ExpiresEdit(ui.FieldChange),
+    FindEdit(ui.FieldChange),
+    /// The token as the field shows it: stars for what was typed, then the new text.
+    TokenTyped(str),
+    AddTypedProject,
+    PickProject(str),
+}
+
+pub fn on_accounts(mut s: App, move msg: AccountsMsg, mut tx: Tx) {
+    match msg {
+        .Add => s.add_account(mut tx),
+        .Import => s.import_old(mut tx),
+        .OpenSettings => s.open_settings(mut tx),
+        .Check { org, account } => s.check_access(org, account, mut tx),
+        .Replace { org, account } => s.replace_pat(org, account, mut tx),
+        .More { org, account } => s.add_project(org, account, mut tx),
+        .Toggle { org, account, on } => s.enable_account(org, account, on, mut tx),
+        .AskRemove { org, account } => s.ask_remove(org, account, mut tx),
+        .ConfirmRemove => s.confirm_remove(mut tx),
+        .KeepAccount => s.keyring.removing = .None,
+        .CloseTrouble => s.keyring.trouble = .None,
+        .CloseNotes => s.keyring.notes = [],
+        .OpenMenu(key) => {
+            if s.keyring.menu == .Some(key.clone()) {
+                s.keyring.menu = .None
+            } else {
+                s.keyring.menu = .Some(key)
+            }
+        }
+        .Route(place) => s.route(place, mut tx),
+        .DropPlace { org, project } => s.drop_place(org, project, mut tx),
+        .CancelFlow => s.cancel_flow(mut tx),
+        .Back => s.flow_back(mut tx),
+        .Next => s.flow_next(mut tx),
+        .OpenToken => s.open_token_page(mut tx),
+        .ChooseService(provider) => s.choose_service(provider, mut tx),
+        .ChooseAccount(account) => s.choose_flow_account(account, mut tx),
+        .AddressEdit(change) => {
+            acct_apply_field(mut s, 0, change)
+            s.flow_address_typed(mut tx)
+        }
+        .EmailEdit(change) => acct_apply_field(mut s, 1, change),
+        .ExpiresEdit(change) => acct_apply_field(mut s, 2, change),
+        .FindEdit(change) => acct_apply_field(mut s, 3, change),
+        .TokenTyped(text) => {
+            let .Some(flow) = s.keyring.flow.take() else { return }
+            let plain = core.Secret.expose(flow.token.value)
+            flow.token = SecretInput { value: core.Secret.new(acct_secret_edit(plain, text)) }
+            s.keyring.flow = .Some(flow)
+        }
+        .AddTypedProject => s.add_typed_project(mut tx),
+        .PickProject(name) => s.pick_project(name, mut tx),
+    }
+}
+
+/// Applies a change of a text field of the flow: 0 the address, 1 the email, 2 the expiry, 3 the project search.
+pub fn acct_apply_field(mut s: App, field: u8, change: ui.FieldChange) {
+    let .Some(flow) = s.keyring.flow.take() else { return }
+    if field == 0 {
+        let _ = flow.address.apply_change(change)
+    } else if field == 1 {
+        let _ = flow.email.apply_change(change)
+    } else if field == 2 {
+        let _ = flow.expires.apply_change(change)
+    } else {
+        let _ = flow.find.apply_change(change)
+    }
+    s.keyring.flow = .Some(flow)
+}
+
+/// The list without the item at this place.
+pub fn acct_without(list: Vec<str>, at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if i != at { out.push(list[i].clone()) }
+        i += 1
+    }
+    out
+}

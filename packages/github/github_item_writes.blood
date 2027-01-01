@@ -1,0 +1,793 @@
+// Changes to issues of GitHub: fields, comments, new issues and sub-issues. Ported from `github_item_writes.rs`.
+// GitHub takes no revision with a change. So the issue is read again just before, and a change by somebody
+// else in between stops the write.
+namespace github
+
+/// The longest text of an issue or a comment.
+pub fn gh_text_limit() -> u64 { 65536 }
+
+/// A refusal with the reason for the user.
+pub fn gh_refuse(move why: str) -> core.WriteError { core.WriteError.Setup(why) }
+
+/// A request of a change of links.
+priv struct GhStep {
+    pub method: core.Method
+    pub path: str
+    pub body: std.json.Value
+}
+
+/// A JSON object with its keys in order, as serde writes them.
+pub fn gh_object(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let sorted: Vec<(str, std.json.Value)> = []
+    for p in pairs {
+        let at = sorted.len()
+        while at > 0 && sorted[at - 1].0 > p.0 {
+            at -= 1
+        }
+        let next: Vec<(str, std.json.Value)> = []
+        let j: u64 = 0
+        while j < at {
+            next.push(sorted[j].clone())
+            j += 1
+        }
+        next.push(p.clone())
+        while j < sorted.len() {
+            next.push(sorted[j].clone())
+            j += 1
+        }
+        sorted = next
+    }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for p in sorted {
+        keys.push(p.0.clone())
+        values.push(p.1.clone())
+    }
+    core.json_object_of(keys, values)
+}
+
+/// Sets a key of a pair list: replaces its value, or adds the key.
+priv fn gh_put(move pairs: Vec<(str, std.json.Value)>, key: str, value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out = pairs
+    let k: u64 = 0
+    while k < out.len() {
+        if out[k].0 == key {
+            out[k] = (key.clone(), value.clone())
+            return out
+        }
+        k += 1
+    }
+    out.push((key.clone(), value.clone()))
+    out
+}
+
+priv fn gh_has_key(pairs: [(str, std.json.Value)], key: str) -> bool {
+    pairs.any({ p => p.0 == key })
+}
+
+priv fn gh_value_of(pairs: [(str, std.json.Value)], key: str) -> Option<std.json.Value> {
+    for p in pairs {
+        if p.0 == key { return Option.Some(p.1.clone()) }
+    }
+    .None
+}
+
+/// An error of the service, as a write error.
+priv fn gh_ado(error: core.AdoError) -> core.WriteError { core.WriteError.from_ado(error.clone()) }
+
+/// A JSON reply of a write: an error of the service becomes a write error.
+priv fn gh_send_json(client: core.RestClient, method: core.Method, path: str, body: Option<std.json.Value>, operation: str) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let got: Result<std.json.Value, core.AdoError> = try core.RestClient.write(client, method, path, body, operation)
+    match got {
+        .Ok(v) => v,
+        .Err(e) => fail gh_ado(e),
+    }
+}
+
+/// The issue, or a refusal when the number is a pull request.
+pub fn gh_issue_of(hub: Hub, id: u32) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let got: Result<std.json.Value, core.AdoError> = try gh_raw_issue(hub.clone(), id)
+    let issue = match got {
+        .Ok(found) => found,
+        .Err(error) => fail gh_ado(error),
+    }
+    if gh_is_pull(issue.clone()) { fail gh_refuse("${id} is a pull request, not an issue.") }
+    issue
+}
+
+/// The Markdown of a text from the editor.
+pub fn gh_markdown(html: str, what: str) -> str fails { core.WriteError } {
+    let words = match to_markdown(html) {
+        .Some(w) => w,
+        .None => fail gh_refuse("${what} holds formatting that Markdown does not have, such as a color."),
+    }
+    if gh_char_count(words.clone()) > gh_text_limit() { fail core.WriteError.Plan(core.PlanError.LongText(gh_text_limit())) }
+    words
+}
+
+priv fn gh_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        at += std.text.scalar_len(s.byte(at))
+        n += 1
+    }
+    n
+}
+
+/// What the app calls a field, for the reason of a refusal.
+pub fn gh_no_field(move name: str) -> core.WriteError {
+    if name == core.FIELD_AREA { return gh_refuse("an issue of GitHub has no areas.") }
+    if name == core.FIELD_PRIORITY { return gh_refuse("an issue of GitHub has no a priority.") }
+    if name == core.FIELD_SEVERITY { return gh_refuse("an issue of GitHub has no a severity.") }
+    if name == core.FIELD_ESTIMATE || name == core.FIELD_REMAINING || name == core.FIELD_COMPLETED { return gh_refuse("an issue of GitHub has no hours.") }
+    if name == core.FIELD_START || name == core.FIELD_FINISH { return gh_refuse("an issue of GitHub has no dates.") }
+    if name == core.FIELD_CRITERIA { return gh_refuse("an issue of GitHub has no a field for acceptance criteria. core.Write them in the description.") }
+    core.WriteError.Plan(core.PlanError.BadField(name))
+}
+
+/// The name of the project stands for "none" in the pickers of areas and iterations.
+priv fn gh_is_none(place: core.Project, edit: core.FieldEdit) -> bool {
+    let shown = core.FieldEdit.shown(edit)
+    shown.trim().is_empty() || core.same_text(shown.trim(), place.project.clone())
+}
+
+/// The number of a milestone for the edit, or null for none.
+pub fn gh_milestone(hub: Hub, edit: core.FieldEdit) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    if gh_is_none(hub.place(), edit.clone()) { return std.json.Value.Null }
+    let wanted = core.FieldEdit.shown(edit)
+    let listed: Result<Vec<GhMilestone>, core.AdoError> = try gh_milestones(hub.clone())
+    let all = match listed {
+        .Ok(found) => found,
+        .Err(error) => fail gh_ado(error),
+    }
+    // Two milestones can have one title: the open ones first.
+    let ordered: Vec<GhMilestone> = []
+    for m in all.clone() { if m.open { ordered.push(m.clone()) } }
+    for m in all { if !m.open { ordered.push(m.clone()) } }
+    for m in ordered {
+        if core.same_text(m.sprint.name.clone(), wanted.trim()) {
+            return std.json.Value.from_u64(m.number.to_u64())
+        }
+    }
+    fail gh_refuse("the repository has no milestone ${wanted.trim()}.")
+}
+
+/// The login that an assignee edit names, or nothing for none.
+pub fn gh_login(edit: core.FieldEdit) -> Option<str> fails { core.WriteError } {
+    let name = match edit.value.clone() {
+        .Some(.Person(p)) => {
+            if p.unique.trim().is_empty() { fail core.WriteError.Plan(core.PlanError.UnknownPerson(p.name.clone())) }
+            p.unique.clone()
+        }
+        _ => core.FieldEdit.shown(edit),
+    }
+    let login = gh_strip_at(name.trim())
+    if login.is_empty() { .None } else { .Some(login) }
+}
+
+/// The tags of an edit, each once, without the case.
+pub fn gh_edit_tags(edit: core.FieldEdit) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(core.FieldEdit.shown(edit), ";") {
+        let tag = part.trim()
+        if tag.is_empty() { continue }
+        if !out.any({ t => core.same_text(t.clone(), tag.clone()) }) { out.push(tag.clone()) }
+    }
+    out
+}
+
+/// The body of the request for these edits. An edit that changes nothing is left out.
+pub fn gh_changes(hub: Hub, place: core.Project, issue: std.json.Value, edits: [core.FieldEdit]) -> Vec<(str, std.json.Value)> needs { core.Web } fails { core.WriteError } {
+    let body: Vec<(str, std.json.Value)> = []
+    for edit in edits {
+        let name = edit.field.clone()
+        if name == core.FIELD_TITLE {
+            let title = core.FieldEdit.shown(edit.clone()).trim()
+            if title != core.text_at(issue.clone(), "/title") {
+                body = gh_put(body, "title", std.json.Value.Str { value: title.clone() })
+            }
+        } else if name == core.FIELD_STATE {
+            let wanted = core.FieldEdit.shown(edit.clone())
+            let (state, reason) = if wanted == gh_open() {
+                ("open", "reopened")
+            } else if wanted == gh_closed() {
+                ("closed", "completed")
+            } else if wanted == gh_not_planned() {
+                ("closed", "not_planned")
+            } else {
+                fail gh_refuse("GitHub has no state ${wanted} in XTStack. Use ${gh_open()}, ${gh_closed()} or ${gh_not_planned()}.")
+            }
+            if wanted != gh_state_of(issue.clone()) {
+                body = gh_put(body, "state", std.json.Value.Str { value: state.clone() })
+                body = gh_put(body, "state_reason", std.json.Value.Str { value: reason.clone() })
+            }
+        } else if name == core.FIELD_ASSIGNEE {
+            let old = gh_shown_assignee(hub.clone(), issue.clone())
+            let new = gh_login(edit)?
+            let old_low = match old.clone() { .Some(o) => o.lower(), .None => "" }
+            let new_low = match new.clone() { .Some(n) => n.lower(), .None => "" }
+            if old_low != new_low {
+                // The other people of the issue stay.
+                let kept: Vec<str> = []
+                for a in gh_assignees(issue.clone()) {
+                    let same_old = match old.clone() { .Some(o) => o == a, .None => false }
+                    let same_new = match new.clone() { .Some(n) => core.same_text(n, a.clone()), .None => false }
+                    if !same_old && !same_new { kept.push(a.clone()) }
+                }
+                if new is .Some(n) { kept.push(n.clone()) }
+                body = gh_put(body, "assignees", core.json_text_list(kept))
+            }
+        } else if name == core.FIELD_ITERATION {
+            let wanted = gh_milestone(hub.clone(), edit)?
+            if wanted.as_u64() != gh_whole(issue.clone(), "/milestone/number") {
+                body = gh_put(body, "milestone", wanted)
+            }
+        } else if name == core.FIELD_TAGS {
+            let wanted = gh_edit_tags(edit)
+            let want_set = gh_sorted_lower(wanted.clone())
+            let have_set = gh_sorted_lower(gh_labels(issue.clone()))
+            if want_set != have_set {
+                body = gh_put(body, "labels", core.json_text_list(wanted))
+            }
+        } else if name == core.FIELD_DESCRIPTION {
+            let old = core.text_at(issue.clone(), "/body")
+            let before = match editable(old) {
+                .Some(b) => b,
+                .None => fail gh_refuse("the description holds Markdown that the editor cannot keep. Edit it on GitHub."),
+            }
+            let after = match edit.value.clone() {
+                .Some(.Html(h)) => h,
+                .None => "",
+                .Some(_) => fail core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone())),
+            }
+            if core.html_edit_loses(before.clone(), after.clone()) {
+                fail gh_refuse("this change would lose formatting of the description. Edit it on GitHub.")
+            }
+            let new = gh_markdown(after, "the description")?
+            let again = editable(new.clone())
+            if again != .Some(before) {
+                body = gh_put(body, "body", std.json.Value.Str { value: new })
+            }
+        } else if name == core.FIELD_AREA && gh_is_none(place.clone(), edit.clone()) {
+        } else {
+            fail gh_no_field(name)
+        }
+    }
+    body
+}
+
+priv fn gh_sorted_lower(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in items { out.push(t.lower()) }
+    let n = out.len()
+    let a: u64 = 1
+    while a < n {
+        let b = a
+        while b > 0 && out[b - 1].clone() > out[b].clone() {
+            let tmp = out[b].clone()
+            out[b] = out[b - 1].clone()
+            out[b - 1] = tmp
+            b -= 1
+        }
+        a += 1
+    }
+    out
+}
+
+/// Why the item is not the one that the user saw.
+priv fn gh_field_now(server: core.WorkItem, name: str) -> str {
+    if name == core.FIELD_TITLE { return server.title.clone() }
+    if name == core.FIELD_STATE { return server.state.clone() }
+    if name == core.FIELD_ASSIGNEE { return server.assigned_to.clone() }
+    if name == core.FIELD_ITERATION { return server.iteration.clone() }
+    if name == core.FIELD_TAGS { return server.tags.clone() }
+    if name == core.FIELD_DESCRIPTION { return server.description_html.clone() }
+    ""
+}
+
+/// The stale error of an issue that changed.
+pub fn gh_stale(hub: Hub, issue: std.json.Value, edits: [core.FieldEdit]) -> core.WriteError needs { core.Web } {
+    let server = match gh_work_item(hub.clone(), issue.clone()) {
+        .Some(s) => s,
+        .None => return gh_refuse("the issue could not be read again."),
+    }
+    // GitHub keeps no old revisions, so only the fields of this change can be compared.
+    let changes: Vec<core.ServerChange> = []
+    for edit in edits {
+        let now = gh_field_now(server.clone(), edit.field.clone())
+        let mine = match edit.value.clone() {
+            .Some(.Html(h)) => h,
+            _ => core.FieldEdit.shown(edit.clone()),
+        }
+        changes.push(core.ServerChange { field: edit.field.clone(), before: .None, now: now, mine: Option.Some(mine) })
+    }
+    let listed: Result<Vec<std.json.Value>, core.AdoError> = try core.RestClient.list(hub.client.clone(), Hub.at(hub.clone(), "/issues/${server.id}/timeline"), "read who changed the issue")
+    let events: Vec<std.json.Value> = match listed {
+        .Ok(rows) => rows,
+        .Err(_) => [],
+    }
+    let actor_value: Option<std.json.Value> = .None
+    if !events.is_empty() {
+        let last = events[events.len() - 1].clone()
+        actor_value = match core.value_at(last.clone(), "/actor") {
+            .Some(a) => Option.Some(a.to_owned()),
+            .None => match core.value_at(last, "/user") {
+                .Some(u) => Option.Some(u.to_owned()),
+                .None => Option<std.json.Value>.None,
+            },
+        }
+    }
+    let by = match actor_value {
+        .Some(a) => gh_person(gh_login_of(a.clone())),
+        .None => core.Person { id: "", name: "Somebody", unique: "" },
+    }
+    let assignee = match gh_shown_assignee(hub, issue) {
+        .Some(login) => Option.Some(gh_person(login)),
+        .None => Option<core.Person>.None,
+    }
+    core.WriteError.Stale(core.Stale { server: server.clone(), assignee: assignee, by: by, when: server.changed.clone(), changes: changes })
+}
+
+pub fn gh_database_id(issue: std.json.Value) -> u64 fails { core.WriteError } {
+    match gh_whole(issue, "/id") {
+        .Some(n) => n,
+        .None => fail gh_refuse("GitHub gave no number of the issue. core.Read it again."),
+    }
+}
+
+/// The number of the issue at a web address of this repository.
+pub fn gh_issue_number(hub: Hub, url: str) -> u32 fails { core.WriteError } {
+    let page = "/${core.bare(hub.connection.org.clone())}/issues/".lower()
+    let lowered = url.lower()
+    let found: Option<u64> = try lowered.find(page.clone())
+    if found is .Some(at) {
+        let rest = lowered[at + page.len()..lowered.len()].clone()
+        let parsed: Option<u64> = try std.text.parse_u64(rest)
+        if parsed is .Some(n) && n <= 4294967295 { return n.to_u32() }
+    }
+    fail gh_refuse("the other issue is in another repository. Change this link on GitHub.")
+}
+
+priv fn gh_step_add(hub: Hub, parent: u32, child: u64) -> GhStep {
+    GhStep {
+        method: core.Method.Post,
+        path: Hub.at(hub, "/issues/${parent}/sub_issues"),
+        body: gh_object([("sub_issue_id", std.json.Value.from_u64(child)), ("replace_parent", std.json.Value.Bool { value: true })].to_vec()),
+    }
+}
+
+priv fn gh_step_remove(hub: Hub, parent: u32, child: u64) -> GhStep {
+    GhStep {
+        method: core.Method.Delete,
+        path: Hub.at(hub, "/issues/${parent}/sub_issue"),
+        body: gh_object([("sub_issue_id", std.json.Value.from_u64(child))].to_vec()),
+    }
+}
+
+/// The requests for the links. Everything is checked and read before the first change is sent.
+pub fn gh_steps(hub: Hub, issue: std.json.Value, id: u32, links: [core.LinkEdit]) -> Vec<GhStep> needs { core.Web } fails { core.WriteError } {
+    let out: Vec<GhStep> = []
+    for link in links {
+        match link.clone() {
+            core.LinkEdit.Parent(wanted) => {
+                let parent_r: Result<Option<std.json.Value>, core.AdoError> = try gh_parent_of(hub.clone(), id)
+                let old = match parent_r {
+                    .Ok(o) => o,
+                    .Err(error) => fail gh_ado(error),
+                }
+                let same = match old.clone() {
+                    .Some(o) => match wanted {
+                        .Some(w) => match core.number_at(o.clone(), "/number") {
+                            .Some(n) => n == w && gh_issue_number_ok(hub.clone(), core.text_at(o, "/html_url")),
+                            .None => false,
+                        },
+                        .None => false,
+                    },
+                    .None => false,
+                }
+                if wanted is .Some(parent) {
+                    if !same {
+                        gh_issue_of(hub.clone(), parent)?
+                        out.push(gh_step_add(hub.clone(), parent, gh_database_id(issue.clone())?))
+                    }
+                } else if old is .Some(o) {
+                    out.push(gh_step_remove(hub.clone(), gh_issue_number(hub.clone(), core.text_at(o.clone(), "/html_url"))?, gh_database_id(issue.clone())?))
+                }
+            }
+            core.LinkEdit.Item { rel: rel, id: child } => {
+                if rel is .Child {
+                    let child_issue = gh_issue_of(hub.clone(), child)?
+                    out.push(gh_step_add(hub.clone(), id, gh_database_id(child_issue)?))
+                } else {
+                    fail gh_no_link(link.clone())
+                }
+            }
+            core.LinkEdit.Remove { rel: rel, url: url } => {
+                if rel == gh_parent_rel() {
+                    out.push(gh_step_remove(hub.clone(), gh_issue_number(hub.clone(), url.clone())?, gh_database_id(issue.clone())?))
+                } else if rel == core.ItemRel.name(core.ItemRel.Child) {
+                    let child_issue = gh_issue_of(hub.clone(), gh_issue_number(hub.clone(), url.clone())?)?
+                    out.push(gh_step_remove(hub.clone(), id, gh_database_id(child_issue)?))
+                } else {
+                    fail gh_no_link(link.clone())
+                }
+            }
+            _ => fail gh_no_link(link.clone()),
+        }
+    }
+    out
+}
+
+priv fn gh_issue_number_ok(hub: Hub, url: str) -> bool {
+    match gh_issue_number_result(hub, url) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn gh_issue_number_result(hub: Hub, url: str) -> Result<u32, core.WriteError> {
+    let got: Result<u32, core.WriteError> = try gh_issue_number(hub, url)
+    got
+}
+
+pub fn gh_no_link(link: core.LinkEdit) -> core.WriteError {
+    match link {
+        core.LinkEdit.PullRequest { project_id: _, repo_id: _, id: _ } => gh_refuse("GitHub links an issue from the pull request. Open the pull request and link the issue there."),
+        core.LinkEdit.Web { url: _, comment: _ } => gh_refuse("an issue of GitHub has no list of web links. core.Write the address in the description or in a comment."),
+        core.LinkEdit.File { url: _, name: _ } => gh_refuse("GitHub takes files only on its own page."),
+        _ => gh_refuse("GitHub has only parent and child links between issues."),
+    }
+}
+
+pub fn gh_unread(hub: Hub, operation: str) -> core.WriteError {
+    let base = core.RestClient.error(hub.client.clone(), core.ErrorKind.Unexpected, operation, "saved, but the reply has no issue. core.Read it again")
+    gh_ado(core.AdoError { unsure: true, ..base })
+}
+
+/// The fields that GitHub saved in another way. Without the permission to write, it leaves out labels,
+/// people and milestones and still says that all is well.
+pub fn gh_not_kept(item: core.WorkItem, edits: [core.FieldEdit], body: [(str, std.json.Value)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for edit in edits {
+        let shown = core.FieldEdit.shown(edit.clone())
+        let check: Option<(str, str, str, bool)> = if edit.field == core.FIELD_STATE {
+            Option.Some(("state", "the state", item.state.clone(), item.state == shown.clone()))
+        } else if edit.field == core.FIELD_ASSIGNEE {
+            let wanted_r: Result<Option<str>, core.WriteError> = try gh_login(edit.clone())
+            let wanted = match wanted_r {
+                .Ok(w) => match w {
+                    .Some(x) => x,
+                    .None => "",
+                },
+                .Err(_) => "",
+            }
+            let others = match gh_value_of(body, "assignees") {
+                .Some(v) => v.len() > 1,
+                .None => false,
+            }
+            Option.Some(("assignees", "the assignee", item.assigned_to.clone(), others || core.same_text(item.assigned_to.clone(), wanted)))
+        } else if edit.field == core.FIELD_ITERATION {
+            let none = match gh_value_of(body, "milestone") {
+                .Some(v) => v.is_null(),
+                .None => false,
+            }
+            let kept = if none { item.iteration.is_empty() } else { core.same_text(item.iteration.clone(), shown.trim()) }
+            Option.Some(("milestone", "the milestone", item.iteration.clone(), kept))
+        } else if edit.field == core.FIELD_TAGS {
+            let have: Vec<str> = []
+            for t in item.tags.split(";") { have.push(t.clone()) }
+            let want: Vec<str> = []
+            for t in shown.split(";") { want.push(t.clone()) }
+            Option.Some(("labels", "the labels", item.tags.clone(), gh_sorted_lower(want) == gh_sorted_lower(have)))
+        } else {
+            .None
+        }
+        if check is .Some((key, what, now, kept)) {
+            let shown_now = if now.is_empty() { "none" } else { now }
+            if gh_has_key(body, key) && !kept {
+                out.push("GitHub saved another value for ${what}: ${shown_now}. The token may have no permission for it")
+            }
+        }
+    }
+    out
+}
+
+/// The change of an existing issue, sent once. Ported from `send`.
+priv fn gh_send(hub: Hub, patch: core.ItemPatch) -> (core.WorkItem, Vec<str>) needs { core.Web } fails { core.WriteError } {
+    let save = "save issue"
+    let shaped: Result<(), core.PlanError> = try core.ItemPatch.check_shape(patch.clone())
+    match shaped {
+        .Ok(_) => {}
+        .Err(e) => fail core.WriteError.from_plan(e),
+    }
+    let issue = gh_issue_of(hub.clone(), patch.id)?
+    if gh_revision(core.text_at(issue.clone(), "/updated_at")) != patch.rev {
+        fail gh_stale(hub.clone(), issue.clone(), patch.edits.clone())
+    }
+    let body = gh_changes(hub.clone(), patch.place.clone(), issue.clone(), patch.edits.clone())?
+    let steps = gh_steps(hub.clone(), issue.clone(), patch.id, patch.links.clone())?
+    if body.is_empty() && steps.is_empty() {
+        let item = match gh_work_item(hub.clone(), issue) {
+            .Some(w) => w,
+            .None => fail gh_unread(hub.clone(), save),
+        }
+        return (item, ["the item already has these values"].to_vec())
+    }
+    let now_issue = issue.clone()
+    let saved = false
+    if !body.is_empty() {
+        let path = Hub.at(hub.clone(), "/issues/${patch.id}")
+        let got: Result<std.json.Value, core.AdoError> = try core.RestClient.write(Hub.full(hub.clone()), core.Method.Patch, path, .Some(gh_object(body.clone())), save)
+        match got {
+            .Ok(v) => {
+                now_issue = v
+                saved = true
+            }
+            .Err(error) => {
+                if error.kind is .Rejected || error.kind is .Conflict {
+                    let raw: Result<std.json.Value, core.AdoError> = try gh_raw_issue(hub.clone(), patch.id)
+                    match raw {
+                        .Ok(latest) => {
+                            if gh_revision(core.text_at(latest.clone(), "/updated_at")) != patch.rev {
+                                fail gh_stale(hub.clone(), latest, patch.edits.clone())
+                            }
+                            fail gh_ado(error)
+                        }
+                        .Err(_) => fail gh_ado(error),
+                    }
+                }
+                fail gh_ado(error)
+            }
+        }
+    }
+    let linked = !steps.is_empty()
+    for step in steps {
+        let sent: Result<std.json.Value, core.AdoError> = try core.RestClient.write(hub.client.clone(), step.method.clone(), step.path.clone(), .Some(step.body.clone()), "change sub-issues")
+        match sent {
+            .Ok(_) => saved = true,
+            .Err(error) => {
+                if saved { fail Hub.half(hub.clone(), error, "The first part of the change is saved.") }
+                fail gh_ado(error)
+            }
+        }
+    }
+    let item = match gh_work_item(hub.clone(), now_issue.clone()) {
+        .Some(w) => w,
+        .None => fail gh_unread(hub.clone(), save),
+    }
+    let notes = gh_not_kept(item.clone(), patch.edits.clone(), body.clone())
+    if linked {
+        // A new link gives the issue a new revision.
+        let raw: Result<std.json.Value, core.AdoError> = try gh_raw_issue(hub.clone(), patch.id)
+        match raw {
+            .Ok(latest) => match gh_work_item(hub.clone(), latest) {
+                .Some(new_item) => item = new_item,
+                .None => notes.push("saved, but the issue could not be read again. Refresh before the next change"),
+            },
+            .Err(_) => notes.push("saved, but the issue could not be read again. Refresh before the next change"),
+        }
+    }
+    (item, notes)
+}
+
+/// One change of an issue. Ported from `update`.
+pub fn gh_update(found: core.Import, patch: core.ItemPatch) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let hub = gh_pen(found, patch.place.clone(), false)?
+    let (item, notes) = gh_send(hub, patch)?
+    core.Receipt.Item { item: item, notes: notes }
+}
+
+/// The hub of a patch among the accounts that may write: the one of its place.
+priv fn gh_holds(pen: Hub, place: core.Project) -> bool {
+    core.same_text(pen.connection.org.clone(), place.org.clone()) && pen.is_me(place.account.clone())
+}
+
+priv fn gh_pen_for(pens: [Hub], place: core.Project) -> Result<Hub, core.WriteError> {
+    for p in pens {
+        if gh_holds(p.clone(), place.clone()) { return Result.Ok(p.clone()) }
+    }
+    Result.Err(gh_ado(core.no_account(place)))
+}
+
+/// The issues of several patches, each with its own outcome. Ported from `update_many`.
+pub fn gh_update_many(found: core.Import, patches: [core.ItemPatch], before: Vec<core.Row<core.WorkItem>>) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if patches.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    let pens: Vec<Hub> = []
+    for patch in patches {
+        let shaped: Result<(), core.PlanError> = try core.ItemPatch.check_shape(patch.clone())
+        match shaped {
+            .Ok(_) => {}
+            .Err(e) => fail core.WriteError.from_plan(e),
+        }
+        let known = pens.any({ p => gh_holds(p.clone(), patch.place.clone()) })
+        if !known { pens.push(gh_pen(found.clone(), patch.place.clone(), false)?) }
+    }
+    let rows = core.each(patches.clone(), before.clone(), { patch => try gh_update_lost(pens.clone(), patch) }, { patch => try gh_send_patch(pens.clone(), patch) })?
+    core.Receipt.Items(rows)
+}
+
+priv fn gh_send_patch(pens: [Hub], patch: core.ItemPatch) -> core.WorkItem needs { core.Web } fails { core.WriteError } {
+    let hub = gh_pen_for(pens, patch.place.clone())?
+    let (item, _) = gh_send(hub, patch)?
+    item
+}
+
+/// The outcome of a patch that was sent before and may have worked: the item, when it shows the change.
+priv fn gh_update_lost(pens: [Hub], patch: core.ItemPatch) -> Option<core.WorkItem> needs { core.Web } fails { core.WriteError } {
+    let hub = gh_pen_for(pens, patch.place.clone())?
+    let issue = gh_issue_of(hub.clone(), patch.id)?
+    let moved = gh_revision(core.text_at(issue.clone(), "/updated_at")) != patch.rev
+    let done = moved && patch.links.is_empty() && gh_changes(hub.clone(), patch.place.clone(), issue.clone(), patch.edits.clone())?.is_empty()
+    if done { gh_work_item(hub, issue) } else { .None }
+}
+
+/// The body of the request for a new issue. Ported from `new_body`.
+priv fn gh_new_body(hub: Hub, place: core.Project, new: core.NewItem) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let checked: Result<(), core.PlanError> = try core.NewItem.check(new.clone())
+    match checked {
+        .Ok(_) => {}
+        .Err(e) => fail core.WriteError.from_plan(e),
+    }
+    if new.links.len() > 0 { fail gh_no_link(new.links[0].clone()) }
+    let words = gh_markdown(new.description.clone(), "the description")?
+    let body: Vec<(str, std.json.Value)> = [("title", std.json.Value.Str { value: new.title.trim() })].to_vec()
+    for edit in new.edits.clone() {
+        if edit.value.is_none() { continue }
+        let name = edit.field.clone()
+        if name == core.FIELD_TITLE || name == core.FIELD_DESCRIPTION || name == core.FIELD_REPRO {
+        } else if name == core.FIELD_STATE && core.FieldEdit.shown(edit.clone()) == gh_open() {
+        } else if name == core.FIELD_STATE {
+            fail gh_refuse("a new issue of GitHub is always open.")
+        } else if name == core.FIELD_ASSIGNEE {
+            let login = gh_login(edit.clone())?
+            let list: Vec<str> = []
+            if login is .Some(l) { list.push(l.clone()) }
+            body = gh_put(body, "assignees", core.json_text_list(list))
+        } else if name == core.FIELD_ITERATION {
+            let milestone = gh_milestone(hub.clone(), edit.clone())?
+            if !milestone.is_null() { body = gh_put(body, "milestone", milestone) }
+        } else if name == core.FIELD_TAGS {
+            body = gh_put(body, "labels", core.json_text_list(gh_edit_tags(edit.clone())))
+        } else if name == core.FIELD_CRITERIA {
+            let html = match edit.value.clone() {
+                .Some(.Html(h)) => h,
+                _ => fail core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone())),
+            }
+            let criteria = gh_markdown(html, "the acceptance criteria")?
+            words = "${words}\n\n## Acceptance criteria\n\n${criteria}"
+        } else if name == core.FIELD_AREA && gh_is_none(place.clone(), edit.clone()) {
+        } else {
+            fail gh_no_field(name)
+        }
+    }
+    body = gh_put(body, "body", std.json.Value.Str { value: words })
+    // Without issue types in the organization every kind becomes a plain issue.
+    if !core.same_text(new.kind.clone(), gh_issue()) {
+        for k in gh_issue_types(hub.clone()) {
+            if core.same_text(k.clone(), new.kind.clone()) {
+                body = gh_put(body, "type", std.json.Value.Str { value: k.clone() })
+                break
+            }
+        }
+    }
+    if new.parent is .Some(p) {
+        let parent_issue = gh_issue_of(hub.clone(), p)?
+        body = gh_put(body, "parent_issue_id", std.json.Value.from_u64(gh_database_id(parent_issue)?))
+    }
+    gh_object(body)
+}
+
+/// The new issues, each checked before the first one is sent. Ported from `create`.
+pub fn gh_create(found: core.Import, place: core.Project, items: [core.NewItem], before: Vec<core.Row<core.WorkItem>>) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    if items.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    let hub = gh_pen(found, place.clone(), false)?
+    let bodies: Vec<std.json.Value> = []
+    for new in items {
+        bodies.push(gh_new_body(hub.clone(), place.clone(), new)?)
+    }
+    let rows = core.each(bodies.clone(), before.clone(), { body => try gh_create_lost(hub.clone(), body, before.len()) }, { body => try gh_create_send(hub.clone(), body.clone()) })?
+    core.Receipt.Items(rows)
+}
+
+/// The words of an issue or a body: the text with the line ends of GitHub, trimmed.
+priv fn gh_words(value: std.json.Value) -> str {
+    core.text_at(value, "/body").replace("\r\n", "\n").trim()
+}
+
+/// The new issue that a failed create may have made: one of the last day, with the same title and words.
+priv fn gh_create_lost(hub: Hub, body: std.json.Value, known_count: u64) -> Option<core.WorkItem> needs { core.Web, std.sys.Clock } fails { core.WriteError } {
+    let since = core.now_ms() - 86400000
+    let filter = "state=all&creator=${core.segment(hub.login.clone())}&since=${gh_second(since)}"
+    let recent_r: Result<Vec<std.json.Value>, core.AdoError> = try gh_issues(hub.clone(), filter, "look for the new issue")
+    let recent = match recent_r {
+        .Ok(rows) => rows,
+        .Err(error) => fail gh_ado(error),
+    }
+    for issue in recent {
+        let created = match core.millis(core.text_at(issue.clone(), "/created_at")) {
+            .Some(at) => at >= since,
+            .None => false,
+        }
+        if created && core.text_at(issue.clone(), "/title") == core.text_at(body.clone(), "/title") && gh_words(issue.clone()) == gh_words(body.clone()) {
+            if gh_work_item(hub.clone(), issue.clone()) is .Some(w) { return .Some(w) }
+        }
+    }
+    .None
+}
+
+priv fn gh_create_send(hub: Hub, move body: std.json.Value) -> core.WorkItem needs { core.Web } fails { core.WriteError } {
+    let saved = gh_send_json(Hub.full(hub.clone()), core.Method.Post, Hub.at(hub.clone(), "/issues"), .Some(body), "create issue")?
+    match gh_work_item(hub.clone(), saved) {
+        .Some(w) => w,
+        .None => fail gh_unread(hub, "create issue"),
+    }
+}
+
+/// A comment on an issue. Ported from `comment`.
+pub fn gh_add_comment(found: core.Import, spot: core.Spot, html: str) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let checked: Result<(), core.PlanError> = try core.check_text(html.clone())
+    match checked {
+        .Ok(_) => {}
+        .Err(e) => fail core.WriteError.from_plan(e),
+    }
+    let words = gh_markdown(html, "the comment")?
+    let hub = gh_pen(found, spot.place.clone(), false)?
+    let path = Hub.at(hub.clone(), "/issues/${spot.id}/comments")
+    let saved = gh_send_json(Hub.full(hub.clone()), core.Method.Post, path, .Some(gh_object([("body", std.json.Value.Str { value: words })].to_vec())), "add comment")?
+    core.Receipt.Comment(gh_item_comment(hub, saved))
+}
+
+/// A comment as it is now, with its whole number. It must be yours. Ported from `my_comment`.
+priv fn gh_my_comment(hub: Hub, spot: core.Spot, id: u32) -> (u64, std.json.Value, core.ItemComment) needs { core.Web } fails { core.WriteError } {
+    let issue = gh_issue_of(hub.clone(), spot.id)?
+    let count = core.number_at(issue, "/comments") ?? 0
+    let listed: Result<Vec<std.json.Value>, core.AdoError> = try gh_raw_comments(hub.clone(), spot.id, count)
+    let all = match listed {
+        .Ok(rows) => rows,
+        .Err(error) => fail gh_ado(error),
+    }
+    let matches: Vec<(u64, std.json.Value)> = []
+    for c in all {
+        if gh_whole(c.clone(), "/id") is .Some(n) {
+            if gh_fold(n) == id { matches.push((n, c.clone())) }
+        }
+    }
+    if matches.len() != 1 { fail gh_refuse("the comment is not on the issue any more. Open it again.") }
+    let (whole, value) = matches[0].clone()
+    let old = gh_item_comment(hub, value.clone())
+    if !old.mine { fail core.WriteError.Plan(core.PlanError.NotYours) }
+    (whole, value, old)
+}
+
+/// A changed comment of yours. Ported from `edit_comment`.
+pub fn gh_edit_comment(found: core.Import, spot: core.Spot, id: u32, version: u32, html: str) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let checked: Result<(), core.PlanError> = try core.check_text(html.clone())
+    match checked {
+        .Ok(_) => {}
+        .Err(e) => fail core.WriteError.from_plan(e),
+    }
+    let words = gh_markdown(html.clone(), "the comment")?
+    let hub = gh_pen(found, spot.place.clone(), false)?
+    let (whole, value, old) = gh_my_comment(hub.clone(), spot.clone(), id)?
+    if old.version != version { fail core.WriteError.Plan(core.PlanError.Changed("comment")) }
+    if old.source.is_none() || core.html_edit_loses(gh_html_of(value.clone()), html) {
+        fail gh_refuse("the comment holds Markdown that the editor cannot keep. Edit it on GitHub.")
+    }
+    let path = Hub.at(hub.clone(), "/issues/comments/${whole}")
+    let saved = gh_send_json(Hub.full(hub.clone()), core.Method.Patch, path, .Some(gh_object([("body", std.json.Value.Str { value: words })].to_vec())), "edit comment")?
+    core.Receipt.Comment(gh_item_comment(hub, saved))
+}
+
+/// Deletes a comment of yours. Ported from `delete_comment`.
+pub fn gh_delete_comment(found: core.Import, spot: core.Spot, id: u32) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let hub = gh_pen(found, spot.place.clone(), false)?
+    let (whole, _, _) = gh_my_comment(hub.clone(), spot, id)?
+    let path = Hub.at(hub.clone(), "/issues/comments/${whole}")
+    let gone: Result<std.json.Value, core.AdoError> = try core.RestClient.write(hub.client.clone(), core.Method.Delete, path, .None, "delete comment")
+    match gone {
+        .Ok(_) => {}
+        .Err(error) => fail gh_ado(error),
+    }
+    core.Receipt.Gone(id)
+}

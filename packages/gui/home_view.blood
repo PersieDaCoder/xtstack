@@ -1,5 +1,192 @@
-/// Ported from `home/home_view.rs`.
+/// Ported from `home/home_view.rs`: the rows of Home, the groups, the reading text and the foot.
 namespace gui
 
-/// Not ported yet.
-pub fn home_view(_s: App, _cx: Cx, mut _v: ui.View<Msg>) {}
+pub const HOME_LINE_H: f32 = 40.0
+
+priv fn home_group_key(kind: core.GroupKind) -> str {
+    match kind {
+        .MyPrs => "home-prs",
+        .ToReview => "home-review",
+        .StillOpen => "home-merged",
+        .PlanGaps => "home-gaps",
+        .News => "home-news",
+        .DoneToday => "home-done",
+    }
+}
+
+/// The age of a row, as a short text: minutes, hours or days.
+pub fn home_age(now: i64, when: Option<str>) -> str {
+    let at: Option<i64> = match when {
+        .Some(text) => core.millis(text),
+        .None => Option.None,
+    }
+    let Some(moment) = at else {
+        return ""
+    }
+    let minutes = std.num.max((now - moment) / 60000, 0)
+    if minutes < 60 {
+        "${minutes}m"
+    } else if minutes < 1440 {
+        "${minutes / 60}h"
+    } else {
+        "${minutes / 1440}d"
+    }
+}
+
+/// One row of a group: the name, the title, the reason and the age. Its key is `row-<id>`.
+priv fn home_line(s: App, theme: kit.Theme, mut v: ui.View<Msg>, entry: core.HomeRow, detail: bool) {
+    let t = theme.tone
+    let id = row_id(entry.clone())
+    let chosen = s.dash.chosen == .Some(id.clone())
+    let blocked = match entry.reason { .CheckFailed { .. } | .Conflict => true, _ => false }
+    let is_gaps = match entry.reason { .Gaps(_) => true, _ => false }
+    let ink = match entry.reason.tone() {
+        .Alert => if blocked { t.danger } else if is_gaps { t.second } else { t.marker },
+        .Info => t.active_dot,
+        .Quiet => t.second,
+    }
+    let reason = entry.reason.text()
+    if entry.more > 0 {
+        reason = "${reason} +${entry.more}"
+    }
+    let stamp: Option<str> = match entry.updated.clone() {
+        .Some(u) => .Some(u),
+        .None => entry.when.clone(),
+    }
+    let when = home_age(s.now(), stamp)
+    let name_w = match entry.target { .Pr(_) => 112.0, .Item(_) => 44.0 }
+    let title = v.style(ui.Style { font: if entry.fresh { kit.body_semibold_font() } else { kit.body_medium_font() }, color: .Some(t.ink) })
+    let age = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+    let label = v.style(ui.Style { font: kit.body_font(), color: .Some(ink) })
+    let bare = match entry.reason { .StillOpen { no_screenshot, .. } => no_screenshot, _ => false }
+    v.row("row-${id}", ui.Box { w: .Fill, h: .Fixed { pt: HOME_LINE_H }, pad: ui.Insets.xy(16.0, 0.0), gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        if detail {
+            home_name(theme, mut v, entry.name.clone(), name_w, t.second)
+        } else {
+            home_name(theme, mut v, entry.name.clone(), name_w, t.second)
+        }
+        v.col("home-line-title", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+            v.text("home-line-title-text", entry.title.clone(), title)
+        })
+        if !detail {
+            v.row("home-line-reason", ui.Box { w: .Fixed { pt: CELL_REASON_W }, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                v.text("home-line-reason-text", if bare { "No screenshot" } else { reason.clone() }, label)
+            })
+        }
+        v.row("home-line-age", ui.Box { w: .Fixed { pt: CELL_AGE_W }, h: .Hug, align: .End }, |mut v| {
+            v.text("home-line-age-text", when.clone(), age)
+        })
+    })
+    let _ = (chosen, bare)
+}
+
+/// One group of Home: the heading, the count, the button that shows all, and the rows.
+priv fn home_group(s: App, theme: kit.Theme, mut v: ui.View<Msg>, kind: core.GroupKind, rows: Vec<core.HomeRow>, wide: bool) {
+    let t = theme.tone
+    let total = rows.len()
+    let shown = std.num.min(s.shown_in(kind), total)
+    let key = home_group_key(kind)
+    let name = group_name(kind)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: kit.card_style(mut v, theme) }, |mut v| {
+        v.row("${key}-head", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, pad: ui.Insets.xy(16.0, 0.0), gap: kit.SPACE_LG, align: .Center }, |mut v| {
+            let heading = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.ink) })
+            let count = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+            v.text("${key}-name", name, heading)
+            v.text("${key}-count", "${total}", count)
+            v.row("${key}-fill", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+            if total > kind.limit() {
+                let label = if shown < total { "Show all ${total}" } else { "Show fewer" }
+                kit.pill(mut v, "${key}-all", label, .Quiet, theme, Msg.Home(.ToggleGroup(kind)))
+            }
+        })
+        for i in 0..shown {
+            home_line(s, theme, mut v, rows[i].clone(), wide && (kind == .MyPrs || kind == .ToReview))
+        }
+    })
+}
+
+/// The foot of Home: the sources, the act of the chosen row, and the error with its retry.
+priv fn home_foot(s: App, theme: kit.Theme, mut v: ui.View<Msg>) {
+    let t = theme.tone
+    let quiet = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+    let danger = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
+    v.row("home-foot", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, pad: ui.Insets.xy(16.0, 0.0), gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        if s.dash.data is .Some(data) {
+            for i in 0..data.sources.len() {
+                let source = data.sources[i].clone()
+                let name = core.org_name(source.org.clone())
+                let (text, ink) = match source.state {
+                    .Ok => (name, t.second),
+                    .NoCode => ("${name}: no code access, PRs not read", t.second),
+                    .Failed(error) => ("${name}: ${error}", t.danger),
+                }
+                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(ink) })
+                v.text("source-${i}", text, st)
+            }
+        }
+        v.row("home-foot-fill", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+        if s.chosen_row() is .Some(chosen) {
+            v.text("home-act", "Enter: ${act_name(chosen)}", quiet)
+        }
+        if s.dash.error is .Some(error) {
+            let since = match s.dash.at.clone() {
+                .Some(at) => "Not updated since ${at}",
+                .None => "Not read",
+            }
+            v.text("home-error", "${since}: ${error}", danger)
+            kit.pill(mut v, "home-retry", "Try again", .Outline, theme, Msg.Home(.Retry))
+        }
+    })
+}
+
+/// The Home screen. Before the first read it shows the accounts it reads; after that, the strip, the groups and the foot.
+pub fn home_view(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    if s.dash.data is .None {
+        let text = match s.dash.error.clone() {
+            .Some(error) => error,
+            .None => "Reading your accounts",
+        }
+        let failed = s.dash.error.is_some()
+        v.col("home", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+            let st = v.style(ui.Style { font: kit.item_title_font(), color: .Some(if failed { t.danger } else { t.ink }) })
+            v.text("home-reading", text, st)
+            if failed {
+                kit.pill(mut v, "home-retry", "Try again", .Outline, cx.theme, Msg.Home(.Retry))
+            }
+        })
+        return
+    }
+    let wide = cx.w - home_rail(s) >= 1056.0
+    let nothing = true
+    for group in s.dash.view.groups {
+        if group.kind != .DoneToday && !group.rows.is_empty() {
+            nothing = false
+        }
+    }
+    v.col("home", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        v.col("home-board", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(HOME_GAP, HOME_GAP), gap: HOME_GAP }, |mut v| {
+            home_strip(s, cx, mut v)
+            v.col("home-rows", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: HOME_GAP }, |mut v| {
+                if nothing {
+                    v.col("home-empty", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 24.0), gap: 4.0 }, |mut v| {
+                        let body = v.style(ui.Style { font: kit.body_long_font(), color: .Some(t.ink) })
+                        v.text("home-empty-text", "Nothing needs you now.", body)
+                        if s.dash.at is .Some(at) {
+                            kit.note(mut v, "home-empty-note", "Checked ${at}", cx.theme)
+                        }
+                    })
+                }
+                for group in s.dash.view.groups {
+                    if !group.rows.is_empty() && group.kind != .DoneToday {
+                        home_group(s, cx.theme, mut v, group.kind, group.rows.clone(), wide)
+                    }
+                }
+                home_waiting(s, cx.theme, mut v)
+                home_talk(s, cx.theme, mut v)
+                home_progress(s, cx.theme, mut v)
+            })
+        })
+        home_foot(s, cx.theme, mut v)
+    })
+}

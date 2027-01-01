@@ -1,0 +1,831 @@
+/// Ported from crates/xtstack-core/tests/write_tests.rs (the write path: dispatch, item, PR, errors, log).
+namespace core
+
+priv fn wt_j(text: str) -> std.json.Value {
+    std.json.Value.parse(text.replace("'", "\"")) catch { _ => std.json.Value.Null }
+}
+
+priv fn wt_parse(text: str) -> std.json.Value {
+    std.json.Value.parse(text) catch { _ => std.json.Value.Null }
+}
+
+priv fn wt_body(r: HttpRequest) -> std.json.Value {
+    wt_parse((r.body.clone() ?? []).into_str_lossy())
+}
+
+priv fn wt_basic(token: str) -> str {
+    let enc = std.enc.base64_str(std.bytes.of_str(":$token"), .Standard)
+    "Basic $enc"
+}
+
+priv fn wt_who(r: HttpRequest) -> str {
+    let auth = r.header("Authorization") ?? ""
+    for t in ["tok-a", "tok-b", "tok-c"] {
+        if auth == wt_basic(t) { return t.clone() }
+    }
+    ""
+}
+
+/// The requests that change something: every one that is not a read.
+priv fn wt_writes(move asked: Vec<HttpRequest>) -> Vec<HttpRequest> {
+    let out: Vec<HttpRequest> = []
+    for r in asked {
+        let is_get = r.method is .Get
+        if is_get || r.url.contains("/wiql") || r.url.contains("workitemsbatch") { continue }
+        out.push(r.clone())
+    }
+    out
+}
+
+priv fn wt_no_ado() -> AdoError {
+    AdoError { kind: .Unexpected, operation: "none", hint: "no error" }
+}
+
+priv fn wt_client_err(move r: Result<std.json.Value, AdoError>) -> AdoError {
+    match r {
+        .Err(e) => e,
+        .Ok(_) => wt_no_ado(),
+    }
+}
+
+priv fn wt_ado_of(move got: Result<Receipt, WriteError>) -> AdoError {
+    match got {
+        .Err(error) => match error {
+            .Ado(e) => e,
+            _ => wt_no_ado(),
+        },
+        .Ok(_) => wt_no_ado(),
+    }
+}
+
+priv fn wt_text_of(move got: Result<Receipt, WriteError>) -> str {
+    match got {
+        .Err(error) => WriteError.text(error),
+        .Ok(_) => "",
+    }
+}
+
+priv fn wt_rows(move got: Result<Receipt, WriteError>) -> Vec<Row<WorkItem>> {
+    if got is .Ok(.Items(rows)) { return rows }
+    []
+}
+
+priv fn wt_ids(move got: Result<Receipt, WriteError>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in wt_rows(got) {
+        if Row.done(r) is .Some(w) { out.push(w.id) }
+    }
+    out
+}
+
+priv fn wt_done_ids(move rows: Vec<Row<u32>>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for r in rows {
+        if Row.done(r) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+priv fn wt_report(move got: Result<Receipt, WriteError>) -> ReviewReport {
+    if got is .Ok(.Review(report)) { return report }
+    ReviewReport {}
+}
+
+priv fn wt_not_attached(move got: Result<Receipt, WriteError>) -> Vec<Upload> {
+    if got is .Err(.NotAttached { files, .. }) { return files }
+    []
+}
+
+priv fn wt_place(account: str) -> Project {
+    Project { org: "contoso", project: "Alpha", account: account.clone() }
+}
+
+priv fn wt_spot() -> Spot {
+    Spot { place: wt_place("a@x.com"), id: 5 }
+}
+
+priv fn wt_pr_key() -> PrKey {
+    PrKey { place: wt_place("b@x.com"), repo: "web", id: 7 }
+}
+
+priv fn wt_person(id: str, name: str, unique: str) -> Person {
+    Person { id: id.clone(), name: name.clone(), unique: unique.clone() }
+}
+
+priv fn wt_connection(org: str, project: str, token: str, account: str) -> Connection {
+    Connection { key: org.clone(), org: org.clone(), project: project.clone(), token: Secret.new(token.clone()), account: .Some(account.clone()) }
+}
+
+/// Three PATs: two of the contoso organization (work and code account) and one of fabrikam.
+priv fn wt_found() -> Import {
+    let connections: Vec<Connection> = [wt_connection("contoso", "Alpha", "tok-a", "a@x.com"), wt_connection("contoso", "Alpha", "tok-b", "b@x.com"), wt_connection("fabrikam", "Beta", "tok-c", "a@x.com")]
+    let routes: Vec<Place> = [Place { org: "contoso", project: "Alpha", work: .Some("a@x.com"), code: .Some("b@x.com"), confirmed: true }]
+    Import { connections, routes }
+}
+
+priv fn wt_on(part: str, move reply: FakeReply) -> FakeRoute {
+    FakeRoute { part: part.clone(), reply: reply }
+}
+
+/// A reply with a body. The text uses ' for " as the other ported tests do.
+priv fn wt_reply(body: str) -> FakeReply {
+    FakeReply { body: body.replace("'", "\"") }
+}
+
+priv fn wt_status(code: u16) -> FakeReply {
+    FakeReply { status: code, body: "{}" }
+}
+
+priv fn wt_identity(id: str, account: str, name: str) -> FakeReply {
+    FakeReply { body: "{\"authenticatedUser\":{\"id\":\"$id\",\"providerDisplayName\":\"$name\",\"properties\":{\"Account\":{\"$$value\":\"$account\"}}}}" }
+}
+
+/// The sign-in of the three PATs.
+priv fn wt_signed() -> Vec<FakeRoute> {
+    let out: Vec<FakeRoute> = []
+    out.push(wt_on("connectionData as tok-a", wt_identity("id-a", "a@x.com", "Ann")))
+    out.push(wt_on("connectionData as tok-b", wt_identity("id-b", "b@x.com", "Bob")))
+    out.push(wt_on("connectionData as tok-c", wt_identity("id-c", "a@x.com", "Ann")))
+    out
+}
+
+/// The extra routes come first, so they win over the sign-in ones.
+priv fn wt_routes(extra: [FakeRoute]) -> Vec<FakeRoute> {
+    let out: Vec<FakeRoute> = []
+    for r in extra { out.push(r.clone()) }
+    for r in wt_signed() { out.push(r.clone()) }
+    out
+}
+
+/// A work item as Azure DevOps sends it, with the given fields added and an optional top-level part.
+priv fn wt_item_full(id: u32, rev: u32, title: str, state: str, extra: str, top: str) -> str {
+    let more = if extra.is_empty() { "" } else { ", $extra" }
+    let tail = if top.is_empty() { "" } else { ", $top" }
+    "{'id': $id, 'rev': $rev, 'fields': {'System.TeamProject': 'Alpha', 'System.WorkItemType': 'Task', 'System.Title': '$title', 'System.State': '$state'$more}$tail}"
+}
+
+priv fn wt_item(rev: u32, title: str, state: str, extra: str) -> str {
+    wt_item_full(5, rev, title, state, extra, "")
+}
+
+priv fn wt_made(id: u32, title: str) -> str {
+    "{'id': $id, 'rev': 1, 'fields': {'System.TeamProject': 'Alpha', 'System.Title': '$title'}}"
+}
+
+priv fn wt_comment(author: str) -> str {
+    "{'id': 8, 'version': 2, 'text': '<p>old</p>', 'format': 'html', 'createdBy': {'id': '$author'}}"
+}
+
+priv fn wt_pr(status: str, merge: str, draft: str, id: u32) -> str {
+    "{'pullRequestId': $id, 'status': '$status', 'title': 'T', 'description': 'D', 'mergeStatus': '$merge', 'isDraft': $draft, 'sourceRefName': 'refs/heads/feat', 'targetRefName': 'refs/heads/develop', 'repository': {'id': 'repo-1', 'name': 'web', 'project': {'id': 'proj-1', 'name': 'Alpha'}}, 'lastMergeSourceCommit': {'commitId': 'abc'}, 'reviewers': [{'id': 'id-r', 'displayName': 'Rae'}]}"
+}
+
+priv fn wt_turns(last: u32) -> str {
+    let parts: Vec<str> = []
+    for i in 1..=last { parts.push("{'id': $i, 'createdDate': '2026-01-01T00:00:00Z', 'author': {'displayName': 'Cara'}}") }
+    let body = std.text.join(parts, ", ")
+    "{'value': [$body]}"
+}
+
+priv fn wt_policy(status: str) -> str {
+    "{'value': [{'evaluationId': 'e1', 'status': '$status', 'configuration': {'isEnabled': true, 'isBlocking': true, 'type': {'displayName': 'Build'}}}]}"
+}
+
+/// The routes of a code review: the pull request, its iterations, then the extra ones first.
+priv fn wt_code(pr: str, latest: u32, extra: [FakeRoute]) -> Vec<FakeRoute> {
+    let out: Vec<FakeRoute> = []
+    for r in extra { out.push(r.clone()) }
+    out.push(wt_on("/git/pullrequests/7?", wt_reply(pr)))
+    out.push(wt_on("/iterations?", wt_reply(wt_turns(latest))))
+    for r in wt_signed() { out.push(r.clone()) }
+    out
+}
+
+/// The policies of a pull request: one evaluation with the given status, no configuration, then the patch.
+priv fn wt_ready(status: str, pr: str) -> Vec<FakeRoute> {
+    wt_code(pr, 2, [wt_on("policy/evaluations", wt_reply(wt_policy(status))), wt_on("policy/configurations", wt_reply("{'value': []}")), wt_on("/pullRequests/7?", wt_reply(wt_pr("completed", "succeeded", "false", 7)))])
+}
+
+priv fn wt_patch(edits: [FieldEdit]) -> ItemPatch {
+    ItemPatch { place: wt_place("a@x.com"), id: 5, rev: 3, edits: edits.to_vec(), links: Vec.new<LinkEdit>() }
+}
+
+priv fn wt_close(id: u32) -> ItemPatch {
+    let base = wt_patch([FieldEdit.text(FIELD_STATE, "Closed")])
+    ItemPatch { id: id, ..base }
+}
+
+priv fn wt_task(title: str) -> NewItem {
+    let edits: Vec<FieldEdit> = [FieldEdit.text(FIELD_AREA, "Alpha\\Web"), FieldEdit.text(FIELD_ITERATION, "Alpha\\S1"), FieldEdit.tags(["ui"])]
+    NewItem { kind: "Task", title: title.clone(), description: "<p>why</p>", edits: edits, parent: .Some(40), links: Vec.new<LinkEdit>() }
+}
+
+priv fn wt_upload(name: str) -> Upload {
+    Upload { name: name.clone(), bytes: [1u8, 2u8, 3u8].to_vec(), url: .None }
+}
+
+priv fn wt_note(move target: NoteTarget, text: str) -> Note {
+    Note { target: target, text: text.clone() }
+}
+
+priv fn wt_review(notes: [Note], move vote: Option<Vote>) -> Review {
+    Review { pr: wt_pr_key(), seen: 2, compared_from: .None, notes: notes.to_vec(), vote: vote, before: .None }
+}
+
+priv fn wt_merge() -> MergeOptions {
+    MergeOptions { strategy: .Squash, delete_source: true, close_items: false, message: .None }
+}
+
+priv fn wt_new_pr(description: str) -> NewPr {
+    let reviewers: Vec<(Person, bool)> = [(wt_person("id-r", "Rae", "r@x.com"), true)]
+    let items: Vec<u32> = [5]
+    NewPr { place: wt_place("b@x.com"), repo: "web", source: "feat", target: "refs/heads/develop", title: "T", description: description.clone(), draft: true, reviewers: reviewers, items: items }
+}
+
+priv fn wt_repeat(n: u64) -> str {
+    let s: str = ""
+    for _i in 0..n { s.push("x") }
+    s
+}
+
+priv fn wt_edit_comment(version: u32) -> Write {
+    Write.EditComment { spot: wt_spot(), comment: 8, version: version, html: "<p>new</p>" }
+}
+
+/// Runs one write against the fake web. Returns the answer and every request the fake was asked.
+priv fn wt_run_write(queue: [FakeReply], routes: [FakeRoute], move write: Write) -> (Result<Receipt, WriteError>, Vec<HttpRequest>) {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Web.Fake(queue.to_vec(), wt_routes(routes)) } {
+        let got: Result<Receipt, WriteError> = try write_with(wt_found(), write, now_ms())
+        (got, FakeWeb.asked())
+    }
+}
+
+/// One update of item 5 whose server copy is the given text.
+priv fn wt_patch_run(old: str, move patch: ItemPatch) -> (Result<Receipt, WriteError>, u64) {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Web.Fake([], wt_routes([wt_on("/wit/workitems/5?", wt_reply(old))])) } {
+        let got: Result<Receipt, WriteError> = try write_with(wt_found(), Write.Update(patch), now_ms())
+        (got, wt_writes(FakeWeb.asked()).len())
+    }
+}
+
+priv fn wt_finish_run(pr: str, move how: Finish) -> (Result<Receipt, WriteError>, Vec<HttpRequest>) {
+    let routes = wt_code(pr, 2, [wt_on("/pullRequests/7?", wt_reply(wt_pr("active", "succeeded", "false", 7)))])
+    wt_run_write([], routes, Write.Finish { pr: wt_pr_key(), how: how })
+}
+
+priv fn wt_shown(text: str) -> Option<str> {
+    match Hours.parse(text) {
+        .Some(h) => .Some(Hours.show(h)),
+        .None => .None,
+    }
+}
+
+test "a_write_is_sent_once_and_says_when_it_is_not_sure" {
+    let url = "https://dev.azure.com/contoso/Alpha/_apis/wit/workItems/5/comments?api-version=7.1-preview.4"
+    let cases: Vec<(u16, bool)> = [(503, true), (500, true), (429, false), (403, false)]
+    for c in cases {
+        let (code, unsure) = c
+        provide { std.tasks.Tasks.Deterministic, Web.Fake([FakeReply { status: code, retry_after: .Some(9) }], []) } {
+            let r: Result<std.json.Value, AdoError> = try Client.write(Client.new(Secret.new("tok-a"), "contoso", "a@x.com"), Method.Post, url, Payload.Json(wt_j("{}")), "add comment", "Work Items")
+            let e = wt_client_err(r)
+            assert FakeWeb.asked().len() == 1 && e.unsure == unsure && e.status == .Some(code)
+            assert FakeWeb.pauses().is_empty()
+            if code == 429 { assert e.retry_after == .Some(9) }
+        }
+    }
+    provide { std.tasks.Tasks.Deterministic, Web.Fake([FakeReply { broken: true }], []) } {
+        let r: Result<std.json.Value, AdoError> = try Client.write(Client.new(Secret.new("tok-a"), "contoso", "a@x.com"), Method.Post, url, Payload.Json(wt_j("{}")), "add comment", "Work Items")
+        let e = wt_client_err(r)
+        assert FakeWeb.asked().len() == 1
+        assert e.unsure && e.kind == .Network
+    }
+}
+
+test "only_listed_routes_can_be_written" {
+    let base = "https://dev.azure.com/contoso"
+    let cases: Vec<(Method, str)> = [
+        (Method.Delete, "$base/Alpha/_apis/wit/workitems/5?destroy=true&api-version=7.1"),
+        (Method.Delete, "$base/Alpha/_apis/wit/recyclebin/5?api-version=7.1"),
+        (Method.Patch, "$base/Alpha/_apis/wit/workitems/5?bypassRules=true&api-version=7.1"),
+        (Method.Delete, "$base/_apis/projects/Alpha?api-version=7.1"),
+        (Method.Delete, "$base/_apis/git/repositories/web?api-version=7.1"),
+        (Method.Post, "$base/_apis/git/repositories/web/pushes?api-version=7.1"),
+        (Method.Put, "$base/Alpha/_apis/wit/workitems/5?api-version=7.1"),
+        (Method.Patch, "https://dev.azure.com/other/Alpha/_apis/wit/workitems/5"),
+        (Method.Patch, "https://example.com/contoso/Alpha/_apis/wit/workitems/5"),
+        (Method.Patch, "http://dev.azure.com/contoso/Alpha/_apis/wit/workitems/5"),
+    ]
+    provide { std.tasks.Tasks.Deterministic, Web.Fake([], []) } {
+        for c in cases {
+            let (method, url) = c
+            let r: Result<std.json.Value, AdoError> = try Client.write(Client.new(Secret.new("tok-a"), "contoso", "a@x.com"), method, url, Payload.Nothing, "test", "none")
+            assert wt_client_err(r).kind == .Blocked
+        }
+        assert FakeWeb.asked().is_empty()
+    }
+}
+
+test "a_redirect_or_a_page_means_not_signed_in_and_refusals_are_clear" {
+    let write = Write.Comment { spot: wt_spot(), html: "<p>hi</p>" }
+    let answers: Vec<FakeReply> = [FakeReply { status: 302 }, FakeReply { status: 203 }, FakeReply { status: 200, content_type: "text/html; charset=utf-8", body: "<html>" }]
+    for answer in answers {
+        let (got, _) = wt_run_write([], wt_routes([wt_on("comments", answer.clone())]), write.clone())
+        let e = wt_ado_of(got)
+        assert e.kind == .NotSignedIn && !e.unsure
+    }
+    let codes: Vec<(u16, ErrorKind)> = [(401, ErrorKind.Unauthorized), (403, ErrorKind.Forbidden), (404, ErrorKind.NotFound), (409, ErrorKind.Conflict), (412, ErrorKind.Conflict), (400, ErrorKind.Rejected)]
+    for c in codes {
+        let (code, kind) = c
+        let (got, _) = wt_run_write([], wt_routes([wt_on("comments", FakeReply { status: code, body: "{\"message\": \"TF1: reason tok-a\"}" })]), write.clone())
+        let e = wt_ado_of(got.clone())
+        assert e.kind == kind
+        let text = wt_text_of(got)
+        assert text.contains("a@x.com") && text.contains("Nothing was written") && !text.contains("tok-a")
+    }
+    let (got, _) = wt_run_write([], wt_routes([wt_on("comments", FakeReply { status: 400, body: "{\"message\": \"TF401320: Rule Error for field Reason.\"}" })]), write.clone())
+    assert wt_text_of(got).contains("TF401320")
+}
+
+test "the_write_account_comes_from_the_project_and_is_never_swapped" {
+    assert wt_found().writer("contoso", "alpha", false) == .Some(Acting { account: "a@x.com", confirmed: true })
+    assert wt_found().writer("contoso", "Alpha", true) == .Some(Acting { account: "b@x.com", confirmed: true })
+    assert wt_found().writer("fabrikam", "Beta", false) == .None
+
+    let wrong = Write.Comment { spot: Spot { place: wt_place("b@x.com"), id: 5 }, html: "<p>x</p>" }
+    let (got1, asked1) = wt_run_write([], wt_routes([]), wrong)
+    assert got1 == .Err(.Plan(.WrongAccount { project: "Alpha", account: "a@x.com" }))
+    assert wt_writes(asked1).is_empty()
+
+    let write = Write.Comment { spot: wt_spot(), html: "<p>x</p>" }
+    assert write.writing_as() == "Writing as a@x.com to contoso"
+    let (got2, asked2) = wt_run_write([], wt_routes([wt_on("comments as tok-a", wt_status(403))]), write.clone())
+    assert wt_ado_of(got2).kind == .Forbidden
+    let sent2 = wt_writes(asked2)
+    assert sent2.len() == 1 && wt_who(sent2[0].clone()) == "tok-a"
+
+    let (got3, asked3) = wt_run_write([], wt_routes([wt_on("connectionData", wt_identity("id-z", "z@x.com", "Zed"))]), write.clone())
+    assert wt_ado_of(got3).kind == .NoAccount
+    assert wt_writes(asked3).is_empty()
+}
+
+test "an_old_review_writes_nothing" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Web.Fake([], wt_routes([])) } {
+        let write = Write.Update(wt_patch([FieldEdit.text(FIELD_TITLE, "New")]))
+        let got: Result<Receipt, WriteError> = try write_with(wt_found(), write, now_ms() - 16 * 60 * 1000)
+        assert got == .Err(.Expired)
+        assert FakeWeb.asked().is_empty()
+    }
+}
+
+test "an_update_tests_the_revision_and_sends_only_the_edits" {
+    let old = wt_item(3, "Old", "Active", "'System.Tags': 'one', 'Microsoft.VSTS.Scheduling.StartDate': '2026-01-01T00:00:00Z'")
+    let fresh = wt_item(4, "New", "Active", "'System.Tags': 'one; two', 'Microsoft.VSTS.Scheduling.RemainingWork': 1.5, 'System.AssignedTo': {'displayName': 'Cara', 'uniqueName': 'c@x.com'}, 'Microsoft.VSTS.Scheduling.FinishDate': '2026-01-09T00:00:00Z', 'Microsoft.VSTS.Common.Priority': 1")
+    let edits: Vec<FieldEdit> = [FieldEdit.text(FIELD_TITLE, "New"), FieldEdit.assignee(.Some(wt_person("p", "Cara", "c@x.com"))), FieldEdit.hours(FIELD_REMAINING, Hours.parse("1,5")), FieldEdit.day(FIELD_FINISH, Day.new(2026, 1, 9)), FieldEdit.day(FIELD_START, .None), FieldEdit.day("Custom.Never", .None), FieldEdit.tags(["one", "two"]), FieldEdit.new(FIELD_PRIORITY, .Some(FieldValue.Number(2.0)))]
+    let (got, asked) = wt_run_write([wt_reply(old), wt_reply(fresh)], [], Write.Update(wt_patch(edits)))
+    if got is .Ok(.Item { item, notes }) {
+        assert item.rev == 4 && item.title == "New"
+        assert notes == ["Azure DevOps saved another value for Microsoft.VSTS.Common.Priority: 1"]
+    } else {
+        assert false
+    }
+    let all = wt_writes(asked)
+    assert all.len() == 1
+    let w = all[0].clone()
+    assert w.method is .Patch && w.url == "https://dev.azure.com/contoso/Alpha/_apis/wit/workitems/5?api-version=7.1" && wt_who(w.clone()) == "tok-a"
+    assert wt_body(w.clone()) == wt_j("[{'op': 'test', 'path': '/rev', 'value': 3}, {'op': 'add', 'path': '/fields/System.Title', 'value': 'New'}, {'op': 'add', 'path': '/fields/System.AssignedTo', 'value': 'c@x.com'}, {'op': 'add', 'path': '/fields/Microsoft.VSTS.Scheduling.RemainingWork', 'value': 1.5}, {'op': 'add', 'path': '/fields/Microsoft.VSTS.Scheduling.FinishDate', 'value': '2026-01-09T00:00:00Z'}, {'op': 'remove', 'path': '/fields/Microsoft.VSTS.Scheduling.StartDate'}, {'op': 'replace', 'path': '/fields/System.Tags', 'value': 'one; two'}, {'op': 'add', 'path': '/fields/Microsoft.VSTS.Common.Priority', 'value': 2}]")
+    assert w.header("Content-Type") == .Some("application/json-patch+json")
+}
+
+test "a_stale_update_writes_nothing_and_shows_the_server_values" {
+    let now_item = wt_item(4, "Theirs", "Closed", "'System.ChangedBy': {'displayName': 'Cara'}")
+    let item3 = wt_item(3, "Old", "Active", "")
+    let routes = [wt_on("/revisions/3?", wt_reply(item3.clone())), wt_on("/wit/workitems/5?", wt_reply(now_item.clone()))]
+    let (got, asked) = wt_run_write([], routes, Write.Update(wt_patch([FieldEdit.text(FIELD_TITLE, "Mine")])))
+    if got is .Err(.Stale(stale)) {
+        assert stale.server.rev == 4 && stale.by.name == "Cara"
+        let changes: Vec<ServerChange> = [ServerChange { field: "System.State", before: .Some("Active"), now: "Closed", mine: .None }, ServerChange { field: "System.Title", before: .Some("Old"), now: "Theirs", mine: .Some("Mine") }]
+        assert stale.changes == changes
+    } else {
+        assert false
+    }
+    assert wt_writes(asked).is_empty()
+
+    let codes: Vec<u16> = [400, 409, 412]
+    for code in codes {
+        let queue: Vec<FakeReply> = [wt_reply(item3.clone()), wt_status(code), wt_reply(now_item.clone())]
+        let (got2, asked2) = wt_run_write(queue, [wt_on("/revisions/3?", wt_reply(item3.clone()))], Write.Update(wt_patch([FieldEdit.text(FIELD_TITLE, "Mine")])))
+        assert got2 is .Err(.Stale(_))
+        assert wt_writes(asked2).len() == 1
+    }
+}
+
+test "text_that_would_lose_content_is_refused_by_the_server_copy" {
+    let table = "<table><tr><td>x</td></tr></table>"
+    let old = wt_item_full(5, 3, "Old", "Active", "'System.Description': '<p>a</p>$table', 'Custom.Notes': '<b>x</b>', 'Microsoft.VSTS.TCM.ReproSteps': '# x'", "'multilineFieldsFormat': {'System.Description': 'html', 'Custom.Notes': 'html', 'Microsoft.VSTS.TCM.ReproSteps': 'markdown'}")
+    let (r1, n1) = wt_patch_run(old.clone(), wt_patch([FieldEdit.html(FIELD_DESCRIPTION, "<p>b</p>")]))
+    assert r1 == .Err(.Plan(.Lossy(FIELD_DESCRIPTION))) && n1 == 0
+    let (r2, n2) = wt_patch_run(old.clone(), wt_patch([FieldEdit.text("Custom.Notes", "b")]))
+    assert r2 == .Err(.Plan(.Lossy("Custom.Notes"))) && n2 == 0
+    let (r3, n3) = wt_patch_run(old.clone(), wt_patch([FieldEdit.html(FIELD_REPRO, "<p>b</p>")]))
+    assert r3 == .Err(.Plan(.Markdown(FIELD_REPRO))) && n3 == 0
+    let fine = "<p>new</p>$table"
+    let (r4, n4) = wt_patch_run(old, wt_patch([FieldEdit.html(FIELD_DESCRIPTION, fine)]))
+    assert r4 is .Ok(_) && n4 == 1
+}
+
+test "links_change_by_index_from_the_end_and_a_parent_is_replaced" {
+    let old = wt_item_full(5, 3, "Old", "Active", "", "'relations': [{'rel': 'System.LinkTypes.Hierarchy-Reverse', 'url': 'https://dev.azure.com/contoso/guid/_apis/wit/workItems/1'}, {'rel': 'Hyperlink', 'url': 'https://example.com/a'}, {'rel': 'System.LinkTypes.Related', 'url': 'https://dev.azure.com/contoso/guid/_apis/wit/workItems/9'}]")
+    let edit = wt_patch([]).link(LinkEdit.Parent(.Some(2))).link(LinkEdit.Remove { rel: "Hyperlink", url: "https://example.com/a" }).link(LinkEdit.Item { rel: ItemRel.Related, id: 9 }).link(LinkEdit.Web { url: "https://example.com/b", comment: "design" })
+    let queue: Vec<FakeReply> = [wt_reply(old.clone()), wt_reply(wt_item(4, "Old", "Active", ""))]
+    let (got, asked) = wt_run_write(queue, [], Write.Update(edit))
+    assert got is .Ok(_)
+    let all = wt_writes(asked)
+    assert all.len() == 1
+    assert wt_body(all[0].clone()) == wt_j("[{'op': 'test', 'path': '/rev', 'value': 3}, {'op': 'remove', 'path': '/relations/1'}, {'op': 'remove', 'path': '/relations/0'}, {'op': 'add', 'path': '/relations/-', 'value': {'rel': 'System.LinkTypes.Hierarchy-Reverse', 'url': 'https://dev.azure.com/contoso/_apis/wit/workItems/2'}}, {'op': 'add', 'path': '/relations/-', 'value': {'rel': 'Hyperlink', 'url': 'https://example.com/b', 'attributes': {'comment': 'design'}}}]")
+    let (bad, _) = wt_patch_run(old, wt_patch([]).link(LinkEdit.Web { url: "javascript:alert(1)", comment: "" }))
+    assert bad is .Err(.Plan(.BadLink(_)))
+}
+
+test "create_sends_type_parent_area_iteration_and_tags" {
+    let items: Vec<NewItem> = [wt_task("T")]
+    let (got, asked) = wt_run_write([], [wt_on("/wit/workitems/$$", wt_reply(wt_made(50, "T")))], Write.Create { place: wt_place("a@x.com"), items: items, before: [] })
+    assert wt_ids(got) == [50]
+    let sent = wt_writes(asked)
+    assert sent.len() == 1
+    let w = sent[0].clone()
+    assert w.method is .Post && w.url == "https://dev.azure.com/contoso/Alpha/_apis/wit/workitems/$$Task?api-version=7.1" && wt_who(w.clone()) == "tok-a"
+    assert wt_body(w.clone()) == wt_j("[{'op': 'add', 'path': '/fields/System.Title', 'value': 'T'}, {'op': 'add', 'path': '/fields/System.Description', 'value': '<p>why</p>'}, {'op': 'add', 'path': '/fields/System.AreaPath', 'value': 'Alpha\\\\Web'}, {'op': 'add', 'path': '/fields/System.IterationPath', 'value': 'Alpha\\\\S1'}, {'op': 'add', 'path': '/fields/System.Tags', 'value': 'ui'}, {'op': 'add', 'path': '/relations/-', 'value': {'rel': 'System.LinkTypes.Hierarchy-Reverse', 'url': 'https://dev.azure.com/contoso/_apis/wit/workItems/40'}}]")
+
+    let bug: Vec<NewItem> = [NewItem { kind: "Bug", ..wt_task("B") }]
+    let (got2, asked2) = wt_run_write([], [wt_on("/wit/workitems/$$", wt_reply(wt_made(51, "B")))], Write.Create { place: wt_place("a@x.com"), items: bug, before: [] })
+    assert wt_ids(got2) == [51]
+    let b = wt_writes(asked2)
+    assert b.len() == 1 && text_at(wt_body(b[0].clone()), "/1/path") == "/fields/Microsoft.VSTS.TCM.ReproSteps" && text_at(wt_body(b[0].clone()), "/1/value") == "<p>why</p>"
+
+    let bad_title: Vec<NewItem> = [wt_task("ok"), NewItem { title: " ", ..wt_task("x") }]
+    let (got3, asked3) = wt_run_write([], [], Write.Create { place: wt_place("a@x.com"), items: bad_title, before: [] })
+    assert got3 is .Err(.Plan(_)) && wt_writes(asked3).is_empty()
+    let bad_text: Vec<NewItem> = [wt_task("ok"), NewItem { description: "<p> </p>", ..wt_task("x") }]
+    let (got4, asked4) = wt_run_write([], [], Write.Create { place: wt_place("a@x.com"), items: bad_text, before: [] })
+    assert got4 is .Err(.Plan(_)) && wt_writes(asked4).is_empty()
+}
+
+test "a_partly_failed_batch_keeps_what_was_made_and_sends_only_the_rest" {
+    let queue: Vec<FakeReply> = [wt_reply(wt_made(50, "A")), FakeReply { status: 400, body: "{\"message\": \"rule\"}" }, wt_reply(wt_made(52, "C"))]
+    let items: Vec<NewItem> = [wt_task("A"), wt_task("B"), wt_task("C")]
+    let (got, _) = wt_run_write(queue, [], Write.Create { place: wt_place("a@x.com"), items: items.clone(), before: [] })
+    let rows = wt_rows(got)
+    assert rows.len() == 3
+    assert rows[0] is .Done(_) && rows[1] is .Failed(_) && rows[2] is .Done(_)
+
+    let queue2: Vec<FakeReply> = [wt_reply(wt_made(51, "B"))]
+    let (got2, asked2) = wt_run_write(queue2, [], Write.Create { place: wt_place("a@x.com"), items: items, before: rows })
+    assert wt_ids(got2) == [50, 51, 52]
+    let sent = wt_writes(asked2)
+    assert sent.len() == 1 && text_at(wt_body(sent[0].clone()), "/0/value") == "B"
+}
+
+test "a_lost_create_is_looked_for_before_it_is_sent_again" {
+    let items: Vec<NewItem> = [wt_task("A"), wt_task("B")]
+    let (got1, asked1) = wt_run_write([FakeReply { broken: true }], [], Write.Create { place: wt_place("a@x.com"), items: items.clone(), before: [] })
+    let rows = wt_rows(got1)
+    assert rows.len() == 2 && rows[0] is .Unsure(_) && rows[1] is .NotSent
+    assert wt_writes(asked1).len() == 1
+
+    let there = wt_reply("{'value': [{'id': 50, 'rev': 1, 'fields': {'System.Title': 'A', 'System.Parent': 40}}]}")
+    let routes = [wt_on("/wiql", wt_reply("{'workItems': [{'id': 50}]}")), wt_on("workitemsbatch", there), wt_on("/wit/workitems/$$", wt_reply(wt_made(51, "B")))]
+    let (got2, asked2) = wt_run_write([], routes, Write.Create { place: wt_place("a@x.com"), items: items, before: rows })
+    assert wt_ids(got2) == [50, 51]
+    let sent = wt_writes(asked2)
+    assert sent.len() == 1 && text_at(wt_body(sent[0].clone()), "/0/value") == "B"
+}
+
+test "several_items_update_with_their_own_result" {
+    let routes = [wt_on("/wit/workitems/6?", wt_reply("{'id': 6, 'rev': 9, 'fields': {'System.TeamProject': 'Alpha'}}"))]
+    let queue: Vec<FakeReply> = [wt_reply(wt_item(3, "Old", "Active", "")), wt_reply(wt_item(3, "Old", "Active", "")), wt_reply(wt_item(4, "Old", "Closed", ""))]
+    let patches: Vec<ItemPatch> = [wt_close(6), wt_close(5)]
+    let (got, asked) = wt_run_write(queue, routes, Write.UpdateMany { patches: patches, before: [] })
+    let rows = wt_rows(got)
+    assert rows.len() == 2
+    assert rows[0] is .Failed(.Stale(_))
+    if Row.done(rows[1].clone()) is .Some(w) {
+        assert w.state == "Closed"
+    } else {
+        assert false
+    }
+    let sent = wt_writes(asked)
+    assert sent.len() == 1 && sent[0].url == "https://dev.azure.com/contoso/Alpha/_apis/wit/workitems/5?api-version=7.1"
+}
+
+test "comments_are_added_edited_and_deleted_by_their_author_only" {
+    let base = "https://dev.azure.com/contoso/Alpha/_apis/wit/workItems/5/comments"
+    let (got, asked) = wt_run_write([], [wt_on("/comments?", wt_reply(wt_comment("id-a")))], Write.Comment { spot: wt_spot(), html: "<p>new</p>" })
+    if got is .Ok(.Comment(saved)) {
+        assert saved.mine && saved.id == 8
+    } else {
+        assert false
+    }
+    let sent = wt_writes(asked)
+    assert sent.len() == 1
+    let p = sent[0].clone()
+    assert p.method is .Post && p.url == "$base?api-version=7.1-preview.4" && wt_who(p.clone()) == "tok-a"
+    assert wt_body(p.clone()) == wt_j("{'text': '<p>new</p>'}")
+
+    let (got2, asked2) = wt_run_write([], [wt_on("/comments/8", wt_reply(wt_comment("id-a")))], wt_edit_comment(2))
+    assert got2 is .Ok(_)
+    let e = wt_writes(asked2)
+    assert e.len() == 1 && e[0].method is .Patch && e[0].url == "$base/8?api-version=7.1-preview.4" && wt_body(e[0].clone()) == wt_j("{'text': '<p>new</p>'}")
+    let (got3, _) = wt_run_write([], [wt_on("/comments/8", wt_reply(wt_comment("id-a")))], wt_edit_comment(1))
+    assert got3 == .Err(.Plan(.Changed("comment")))
+
+    let (got4, asked4) = wt_run_write([], [wt_on("/comments/8", wt_reply(wt_comment("id-other")))], wt_edit_comment(2))
+    assert got4 == .Err(.Plan(.NotYours)) && wt_writes(asked4).is_empty()
+    let (got5, asked5) = wt_run_write([], [wt_on("/comments/8", wt_reply(wt_comment("id-other")))], Write.DeleteComment { spot: wt_spot(), comment: 8 })
+    assert got5 == .Err(.Plan(.NotYours)) && wt_writes(asked5).is_empty()
+
+    let (got6, asked6) = wt_run_write([], [wt_on("/comments/8", wt_reply(wt_comment("id-a")))], Write.DeleteComment { spot: wt_spot(), comment: 8 })
+    assert got6 == .Ok(.Gone(8))
+    let d = wt_writes(asked6)
+    assert d.len() == 1 && d[0].method is .Delete
+}
+
+test "a_saved_comment_returns_absolute_picture_urls" {
+    let body = "{\"id\": 8, \"version\": 2, \"text\": \"<p>Evidence:</p>\", \"renderedText\": \"<p>Evidence:</p><img src=\\\"\\u0006/0f0f0f0f-0000-1111-2222-333333333333?fileName=shot.png\\\">\", \"format\": \"html\", \"createdBy\": {\"id\": \"id-a\"}}"
+    let (got, _) = wt_run_write([], [wt_on("/comments?", wt_reply(body))], Write.Comment { spot: wt_spot(), html: "<p>Evidence:</p>" })
+    if got is .Ok(.Comment(saved)) {
+        assert saved.html == "<p>Evidence:</p><img src=\"https://dev.azure.com/contoso/Alpha/_apis/wit/attachments/0f0f0f0f-0000-1111-2222-333333333333?fileName=shot.png\">"
+    } else {
+        assert false
+    }
+}
+
+test "files_are_uploaded_then_linked_and_a_retry_does_not_upload_again" {
+    let there1 = wt_reply("{'id': '1', 'url': 'https://dev.azure.com/contoso/guid/_apis/wit/attachments/1'}")
+    let there2 = wt_reply("{'id': '2', 'url': 'https://dev.azure.com/contoso/guid/_apis/wit/attachments/2'}")
+    let queue1: Vec<FakeReply> = [there1, FakeReply { status: 403 }]
+    let files: Vec<Upload> = [wt_upload("a b.png"), wt_upload("c.png")]
+    let (got1, asked1) = wt_run_write(queue1, [], Write.AttachFiles { spot: wt_spot(), rev: 3, files: files })
+    let files2 = wt_not_attached(got1)
+    assert files2.len() == 2 && files2[0].url.is_some() && files2[1].url.is_none()
+    let sent1 = wt_writes(asked1)
+    assert sent1.len() == 2
+    assert sent1[0].url == "https://dev.azure.com/contoso/Alpha/_apis/wit/attachments?fileName=a%20b.png&api-version=7.1"
+    assert sent1[0].body == .Some([1u8, 2u8, 3u8].to_vec())
+
+    let queue2: Vec<FakeReply> = [there2, wt_reply(wt_item(3, "Old", "Active", "")), wt_reply(wt_item(4, "Old", "Active", ""))]
+    let (got2, asked2) = wt_run_write(queue2, [], Write.AttachFiles { spot: wt_spot(), rev: 3, files: files2 })
+    assert got2 is .Ok(_)
+    let sent2 = wt_writes(asked2)
+    assert sent2.len() == 2
+    assert wt_body(sent2[1].clone()) == wt_j("[{'op': 'test', 'path': '/rev', 'value': 3}, {'op': 'add', 'path': '/relations/-', 'value': {'rel': 'AttachedFile', 'url': 'https://dev.azure.com/contoso/guid/_apis/wit/attachments/1', 'attributes': {'name': 'a b.png'}}}, {'op': 'add', 'path': '/relations/-', 'value': {'rel': 'AttachedFile', 'url': 'https://dev.azure.com/contoso/guid/_apis/wit/attachments/2', 'attributes': {'name': 'c.png'}}}]")
+}
+
+test "delete_needs_the_typed_id_and_goes_to_the_recycle_bin" {
+    let routes = [wt_on("/wit/workitems/5?", wt_reply(wt_item(3, "Old", "Active", ""))), wt_on("/recyclebin/5", wt_reply("{'id': 5}"))]
+    let (got1, _) = wt_run_write([], routes.clone(), Write.Delete { spot: wt_spot(), rev: 3, typed: 6 })
+    assert got1 == .Err(.Plan(.WrongId))
+    let (got2, asked2) = wt_run_write([], routes.clone(), Write.Delete { spot: wt_spot(), rev: 2, typed: 5 })
+    assert got2 is .Err(.Stale(_)) && wt_writes(asked2).is_empty()
+    let (got3, asked3) = wt_run_write([], routes.clone(), Write.Delete { spot: wt_spot(), rev: 3, typed: 5 })
+    assert got3 == .Ok(.Gone(5))
+    let d = wt_writes(asked3)
+    assert d.len() == 1 && d[0].method is .Delete && d[0].url == "https://dev.azure.com/contoso/Alpha/_apis/wit/workitems/5?api-version=7.1" && d[0].body.is_none()
+    let (got4, asked4) = wt_run_write([], routes, Write.Restore(wt_spot()))
+    assert got4 == .Ok(.Restored(5))
+    let r = wt_writes(asked4)
+    assert r.len() == 1 && r[0].method is .Patch && r[0].url == "https://dev.azure.com/contoso/Alpha/_apis/wit/recyclebin/5?api-version=7.1" && wt_body(r[0].clone()) == wt_j("{'isDeleted': false}")
+}
+
+test "a_review_sends_comments_then_the_vote_with_the_code_account" {
+    let extra = [wt_on("/iterations/2/changes", wt_reply("{'changeEntries': [{'changeTrackingId': 4, 'item': {'path': '/src/a.rs'}}]}")), wt_on("/threads/3/comments", wt_reply("{'id': 2}")), wt_on("/reviewers/id-b", wt_reply("{'vote': 5}"))]
+    let queue: Vec<FakeReply> = [wt_reply("{'id': 31}"), wt_reply("{'id': 32}"), wt_reply("{'id': 33}")]
+    let notes: Vec<Note> = [wt_note(NoteTarget.Lines { path: "src/a.rs", side: Side.New, first: 10, last: 12, last_width: 8 }, "range"), wt_note(NoteTarget.File("src/a.rs"), "file"), wt_note(NoteTarget.Pr, "all"), wt_note(NoteTarget.Reply(3), "re")]
+    let (got, asked) = wt_run_write(queue, wt_code(wt_pr("active", "succeeded", "false", 7), 2, extra), Write.Review(wt_review(notes, .Some(Vote.ApprovedWithSuggestions))))
+    let report = wt_report(got)
+    assert report.complete() && wt_done_ids(report.notes.clone()) == [31, 32, 33, 3]
+    let sent = wt_writes(asked)
+    assert sent.len() == 5
+    for s in sent.clone() { assert wt_who(s) == "tok-b" }
+    assert sent[0].method is .Post && sent[0].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullRequests/7/threads?api-version=7.1"
+    let place = "{'changeTrackingId': 4, 'iterationContext': {'firstComparingIteration': 2, 'secondComparingIteration': 2}}"
+    assert wt_body(sent[0].clone()) == wt_j("{'comments': [{'parentCommentId': 0, 'content': 'range', 'commentType': 1}], 'status': 1, 'threadContext': {'filePath': '/src/a.rs', 'rightFileStart': {'line': 10, 'offset': 1}, 'rightFileEnd': {'line': 12, 'offset': 9}}, 'pullRequestThreadContext': $place}")
+    assert wt_body(sent[1].clone()) == wt_j("{'comments': [{'parentCommentId': 0, 'content': 'file', 'commentType': 1}], 'status': 1, 'threadContext': {'filePath': '/src/a.rs'}, 'pullRequestThreadContext': $place}")
+    assert wt_body(sent[2].clone()) == wt_j("{'comments': [{'parentCommentId': 0, 'content': 'all', 'commentType': 1}], 'status': 1}")
+    assert sent[3].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullRequests/7/threads/3/comments?api-version=7.1" && wt_body(sent[3].clone()) == wt_j("{'parentCommentId': 1, 'content': 're', 'commentType': 1}")
+    assert sent[4].method is .Put && sent[4].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullRequests/7/reviewers/id-b?api-version=7.1" && wt_body(sent[4].clone()) == wt_j("{'vote': 5}")
+}
+
+test "a_new_push_stops_the_review_before_anything_is_sent" {
+    let (got, asked) = wt_run_write([], wt_code(wt_pr("active", "succeeded", "false", 7), 3, []), Write.Review(wt_review([wt_note(NoteTarget.Pr, "x")], .Some(Vote.Approved))))
+    if got is .Err(.NewPush(push)) {
+        assert push.seen == 2 && push.latest == 3 && push.pushed.len() == 1
+    } else {
+        assert false
+    }
+    assert wt_writes(asked).is_empty()
+    let (got2, asked2) = wt_run_write([], wt_code(wt_pr("active", "succeeded", "false", 7), 3, []), Write.Vote { pr: wt_pr_key(), seen: 2, vote: Vote.Approved })
+    assert got2 is .Err(.NewPush(_)) && wt_writes(asked2).is_empty()
+
+    let (got3, asked3) = wt_run_write([], wt_code(wt_pr("active", "succeeded", "false", 7), 2, [wt_on("/iterations/2/changes", wt_reply("{'changeEntries': []}"))]), Write.Review(wt_review([wt_note(NoteTarget.File("gone.rs"), "x")], .None)))
+    assert got3 == .Err(.Plan(.NoFile("gone.rs")))
+    assert wt_writes(asked3).is_empty()
+    let (got4, _) = wt_run_write([], wt_code(wt_pr("completed", "succeeded", "false", 7), 2, []), Write.Vote { pr: wt_pr_key(), seen: 2, vote: Vote.Approved })
+    assert got4 == .Err(.Plan(.PrClosed))
+}
+
+test "a_lost_review_comment_is_found_and_not_posted_twice" {
+    let pr = wt_pr("active", "succeeded", "false", 7)
+    let (got1, asked1) = wt_run_write([FakeReply { broken: true }], wt_code(pr.clone(), 2, []), Write.Review(wt_review([wt_note(NoteTarget.Pr, "one"), wt_note(NoteTarget.Pr, "two")], .Some(Vote.Waiting))))
+    let report1 = wt_report(got1)
+    assert report1.notes.len() == 2 && report1.notes[0] is .Unsure(_) && report1.notes[1] is .NotSent
+    assert report1.vote == .Some(.NotSent)
+    assert wt_writes(asked1).len() == 1
+
+    let there = "{'value': [{'id': 31, 'status': 'active', 'comments': [{'id': 1, 'content': 'one', 'author': {'id': 'id-b'}, 'commentType': 'text'}]}]}"
+    let again = Review { pr: wt_pr_key(), seen: 2, compared_from: .None, notes: [wt_note(NoteTarget.Pr, "one"), wt_note(NoteTarget.Pr, "two")].to_vec(), vote: .Some(Vote.Waiting), before: .Some(report1) }
+    let (got2, asked2) = wt_run_write([wt_reply(there), wt_reply("{'id': 32}")], wt_code(pr, 2, [wt_on("/reviewers/id-b", wt_reply("{'vote': -5}"))]), Write.Review(again))
+    let report2 = wt_report(got2)
+    assert report2.complete()
+    let sent = wt_writes(asked2)
+    assert sent.len() == 2 && text_at(wt_body(sent[0].clone()), "/comments/0/content") == "two"
+}
+
+test "threads_and_reviewers_change_one_at_a_time" {
+    let pr = wt_pr("active", "succeeded", "false", 7)
+    let (got1, asked1) = wt_run_write([], wt_code(pr.clone(), 2, [wt_on("/threads/3?", wt_reply("{'status': 'fixed'}"))]), Write.Thread { pr: wt_pr_key(), thread: 3, status: ThreadStatus.Fixed })
+    assert got1 == .Ok(.Thread(.Fixed))
+    let t = wt_writes(asked1)
+    assert t.len() == 1 && t[0].method is .Patch && t[0].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullRequests/7/threads/3?api-version=7.1" && wt_who(t[0].clone()) == "tok-b"
+    assert wt_body(t[0].clone()) == wt_j("{'status': 'fixed'}")
+
+    let (got2, asked2) = wt_run_write([], wt_code(pr.clone(), 2, [wt_on("/reviewers/id-n", wt_reply("{'vote': 0}"))]), Write.AddReviewer { pr: wt_pr_key(), person: wt_person("id-n", "N", "n@x.com"), required: true })
+    assert got2 is .Ok(_)
+    let p = wt_writes(asked2)
+    assert p.len() == 1 && p[0].method is .Put && p[0].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullRequests/7/reviewers/id-n?api-version=7.1"
+    assert wt_body(p[0].clone()) == wt_j("{'vote': 0, 'isRequired': true}")
+    let (got3, asked3) = wt_run_write([], wt_code(pr.clone(), 2, []), Write.AddReviewer { pr: wt_pr_key(), person: wt_person("id-r", "N", "n@x.com"), required: true })
+    assert got3 == .Err(.Plan(.NoChanges)) && wt_writes(asked3).is_empty()
+
+    let (got4, asked4) = wt_run_write([], wt_code(pr.clone(), 2, [wt_on("/reviewers/id-r", FakeReply { status: 204 })]), Write.RemoveReviewer { pr: wt_pr_key(), person: wt_person("id-r", "N", "n@x.com") })
+    assert got4 is .Ok(_)
+    let rm = wt_writes(asked4)
+    assert rm.len() == 1 && rm[0].method is .Delete
+
+    let (got5, asked5) = wt_run_write([], wt_code(pr, 2, [wt_on("/attachments/", wt_reply("{'url': 'https://dev.azure.com/contoso/x'}"))]), Write.UploadPrFile { pr: wt_pr_key(), file: wt_upload("p.png") })
+    assert got5 is .Ok(.File(_))
+    let up = wt_writes(asked5)
+    assert up.len() == 1 && up[0].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullRequests/7/attachments/p.png?api-version=7.1"
+}
+
+test "a_pull_request_is_created_and_edited" {
+    let repo_route = wt_on("/Alpha/_apis/git/repositories/web?", wt_reply("{'id': 'repo-1'}"))
+    let made = wt_on("/pullrequests?", wt_reply(wt_pr("active", "succeeded", "true", 70)))
+    let (got, asked) = wt_run_write([], [repo_route.clone(), made.clone()], Write.CreatePr(wt_new_pr("D")))
+    if got is .Ok(.Pr(state)) {
+        assert state.id == 70 && state.draft && state.url == "https://dev.azure.com/contoso/Alpha/_git/web/pullrequest/70"
+    } else {
+        assert false
+    }
+    let p = wt_writes(asked)
+    assert p.len() == 1 && p[0].method is .Post && p[0].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullrequests?api-version=7.1" && wt_who(p[0].clone()) == "tok-b"
+    assert wt_body(p[0].clone()) == wt_j("{'sourceRefName': 'refs/heads/feat', 'targetRefName': 'refs/heads/develop', 'title': 'T', 'description': 'D', 'isDraft': true, 'reviewers': [{'id': 'id-r', 'isRequired': true}], 'workItemRefs': [{'id': '5'}]}")
+    let (long, _) = wt_run_write([], [repo_route, made], Write.CreatePr(wt_new_pr(wt_repeat(4001))))
+    assert long == .Err(.Plan(.LongText(4000)))
+
+    let pr_text = wt_pr("active", "succeeded", "false", 7)
+    let (got2, asked2) = wt_run_write([], wt_code(pr_text.clone(), 2, [wt_on("/pullRequests/7?", wt_reply(wt_pr("active", "succeeded", "false", 7)))]), Write.EditPr { pr: wt_pr_key(), edit: PrEdit { title: .Some(Swap { old: "T", new: "T2" }), description: .Some(Swap { old: "D", new: "D2" }), target: .None, draft: .Some(false) } })
+    assert got2 is .Ok(_)
+    let e = wt_writes(asked2)
+    assert e.len() == 1 && e[0].method is .Patch && e[0].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullRequests/7?api-version=7.1" && wt_who(e[0].clone()) == "tok-b"
+    assert wt_body(e[0].clone()) == wt_j("{'title': 'T2', 'description': 'D2', 'isDraft': false}")
+    let (got3, _) = wt_run_write([], wt_code(pr_text, 2, []), Write.EditPr { pr: wt_pr_key(), edit: PrEdit { title: .Some(Swap { old: "Other", new: "T2" }) } })
+    assert got3 == .Err(.Plan(.Changed("title")))
+}
+
+test "complete_needs_green_policies_and_never_bypasses" {
+    let pr_ok = wt_pr("active", "succeeded", "false", 7)
+    let complete = Write.Finish { pr: wt_pr_key(), how: Finish.Complete { seen: 2, options: wt_merge() } }
+    let (got, asked) = wt_run_write([], wt_ready("approved", pr_ok.clone()), complete.clone())
+    if got is .Ok(.Pr(state)) {
+        assert state.status is .Completed
+    } else {
+        assert false
+    }
+    let p = wt_writes(asked)
+    assert p.len() == 1 && p[0].method is .Patch && p[0].url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-1/pullRequests/7?api-version=7.1" && wt_who(p[0].clone()) == "tok-b"
+    assert wt_body(p[0].clone()) == wt_j("{'status': 'completed', 'lastMergeSourceCommit': {'commitId': 'abc'}, 'completionOptions': {'mergeStrategy': 'squash', 'deleteSourceBranch': true, 'transitionWorkItems': false}}")
+
+    let (got2, _) = wt_run_write([], wt_ready("queued", pr_ok.clone()), complete.clone())
+    if got2 is .Err(.Policy(waiting)) {
+        assert waiting[0].name == "Build"
+    } else {
+        assert false
+    }
+    let (got3, asked3) = wt_run_write([], wt_ready("approved", wt_pr("active", "conflicts", "false", 7)), complete.clone())
+    assert got3 == .Err(.Plan(.PrConflict)) && wt_writes(asked3).is_empty()
+    let (got4, asked4) = wt_run_write([], wt_ready("approved", wt_pr("active", "succeeded", "true", 7)), complete.clone())
+    assert got4 == .Err(.Plan(.PrDraft)) && wt_writes(asked4).is_empty()
+
+    let rule = "{'value': [{'isEnabled': true, 'isBlocking': true, 'type': {'id': 'fa4e907d-c16b-4a4c-9dfa-4916e5d171ab'}, 'settings': {'allowNoFastForward': true}}]}"
+    let (got5, _) = wt_run_write([], wt_code(pr_ok.clone(), 2, [wt_on("policy/configurations", wt_reply(rule)), wt_on("policy/evaluations", wt_reply(wt_policy("approved")))]), complete.clone())
+    assert got5 == .Err(.Plan(.Strategy(MergeStrategy.Squash)))
+
+    let auto = Write.Finish { pr: wt_pr_key(), how: Finish.AutoComplete { seen: 2, options: wt_merge() } }
+    let (got6, asked6) = wt_run_write([], wt_ready("queued", pr_ok), auto)
+    assert got6 is .Ok(_)
+    let a = wt_writes(asked6)
+    assert a.len() == 1 && wt_body(a[0].clone()) == wt_j("{'autoCompleteSetBy': {'id': 'id-b'}, 'completionOptions': {'mergeStrategy': 'squash', 'deleteSourceBranch': true, 'transitionWorkItems': false}}")
+}
+
+test "abandon_reactivate_and_cancel_auto_complete" {
+    let live = wt_pr("active", "succeeded", "false", 7)
+    let closed = wt_pr("abandoned", "succeeded", "false", 7)
+    let (g1, a1) = wt_finish_run(live.clone(), Finish.Abandon)
+    assert g1 is .Ok(_)
+    let w1 = wt_writes(a1)
+    assert w1.len() == 1 && wt_body(w1[0].clone()) == wt_j("{'status': 'abandoned'}")
+
+    let (g2, a2) = wt_finish_run(live.clone(), Finish.CancelAutoComplete)
+    let w2 = wt_writes(a2)
+    assert w2.len() == 1 && wt_body(w2[0].clone()) == wt_j("{'autoCompleteSetBy': {'id': '00000000-0000-0000-0000-000000000000'}}")
+
+    let (g3, _) = wt_finish_run(live, Finish.Reactivate)
+    assert g3 == .Err(.Plan(.PrClosed))
+
+    let (g4, a4) = wt_finish_run(closed, Finish.Reactivate)
+    assert g4 is .Ok(_)
+    let w4 = wt_writes(a4)
+    assert w4.len() == 1 && wt_body(w4[0].clone()) == wt_j("{'status': 'active'}")
+}
+
+test "items_link_to_a_pull_request_with_their_own_account_and_org" {
+    let linked6 = wt_item_full(6, 3, "Old", "Active", "", "'relations': [{'rel': 'ArtifactLink', 'url': 'vstfs:///Git/PullRequestId/proj-1%2frepo-1%2f7', 'attributes': {'name': 'Pull Request'}}]")
+    let routes = [
+        wt_on("/contoso/_apis/wit/workitems/5?", wt_reply(wt_item(3, "Old", "Active", ""))),
+        wt_on("/contoso/_apis/wit/workitems/6?", wt_reply(linked6)),
+        wt_on("/fabrikam/_apis/wit/workitems/8?", wt_reply("{'id': 8, 'rev': 2, 'fields': {'System.TeamProject': 'Beta'}}")),
+        wt_on("/workitems/5?", wt_reply(wt_item(4, "Old", "Active", ""))),
+        wt_on("/workitems/6?", wt_reply("{'id': 6, 'rev': 4}")),
+        wt_on("/workitems/8?", wt_reply("{'id': 8, 'rev': 3}")),
+    ]
+    let other = Spot { place: Project { org: "fabrikam", project: "Beta", account: "a@x.com" }, id: 8 }
+    let add: Vec<Spot> = [wt_spot(), other]
+    let remove: Vec<Spot> = [Spot { id: 6, ..wt_spot() }]
+    let (got, asked) = wt_run_write([], wt_code(wt_pr("active", "succeeded", "false", 7), 2, routes), Write.LinkItems { pr: wt_pr_key(), add: add, remove: remove, before: [] })
+    assert got == .Ok(.Links([.Done(5), .Done(8), .Done(6)]))
+    let sent = wt_writes(asked)
+    assert sent.len() == 3
+    assert text_at(wt_body(sent[0].clone()), "/1/value/url") == "vstfs:///Git/PullRequestId/proj-1%2Frepo-1%2F7" && text_at(wt_body(sent[0].clone()), "/1/value/rel") == "ArtifactLink" && text_at(wt_body(sent[0].clone()), "/1/value/attributes/name") == "Pull Request" && wt_who(sent[0].clone()) == "tok-a"
+    assert text_at(wt_body(sent[1].clone()), "/1/value/url") == "https://dev.azure.com/contoso/Alpha/_git/web/pullrequest/7" && wt_who(sent[1].clone()) == "tok-c"
+    assert text_at(wt_body(sent[2].clone()), "/1/op") == "remove" && text_at(wt_body(sent[2].clone()), "/1/path") == "/relations/0"
+}
+
+
+/// The Azure DevOps operations of the real dispatch, so the desk test can really write.
+pub layer Connector.WriteAzure: Connector needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    fn verify(asked: Asked) -> Verdict fails { Trouble } {
+        verify_with(asked.org.clone(), asked.token.clone(), asked.projects.clone())?
+    }
+
+    fn read(found: Import, read: Read) -> Data fails { Problem } {
+        read_with(found, read)?
+    }
+
+    fn write(found: Import, write: Write, reviewed: i64) -> Receipt fails { WriteError } {
+        write_with(found, write, reviewed)?
+    }
+}
+
+test "the_desk_writes_a_log_without_text_or_token" {
+    let holder = Holder { org: "contoso", account: "a@x.com", enabled: true, access: [Access { project: "Alpha" }].to_vec() }
+    let places: Vec<Place> = [Place { org: "contoso", project: "Alpha", work: .Some("a@x.com"), code: .None, confirmed: false }]
+    let routes = wt_routes([wt_on("/comments?", wt_reply(wt_comment("id-a")))])
+    provide { std.tasks.Tasks.Deterministic, Web.Fake([], routes), Vault.Memory, Connector.WriteAzure, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        let saved: Result<Done, Trouble> = try Desk.run(Order.Save { holder: holder, places: places, token: .Some(Secret.new("tok-a")) })
+        assert saved is .Ok(_)
+        assert Desk.writer("contoso", "Alpha", false) == .Some(Acting { account: "a@x.com", confirmed: false })
+        let got: Result<Receipt, WriteError> = try Desk.write(Write.Comment { spot: wt_spot(), html: "<p>private words</p>" }, now_ms())
+        assert got is .Ok(_)
+        let gone: Result<Receipt, WriteError> = try Desk.write(Write.Delete { spot: wt_spot(), rev: 1, typed: 9 }, now_ms())
+        assert gone is .Err(_)
+        let text: str = std.sys.Fs.read_text("/app/audit.jsonl") catch { _ => "" }
+        let lines = text.lines()
+        assert lines.len() == 2
+        let first = wt_parse(lines[0])
+        let second = wt_parse(lines[1])
+        assert text_at(first, "/at") == desk_now()
+        assert text_at(first, "/places/0/account") == "a@x.com" && text_at(first, "/target") == "item 5" && text_at(first, "/what/0") == "comment" && text_at(first, "/result") == "done"
+        assert bool_at(second, "/result/unsure") == false
+        assert !text.contains("private") && !text.contains("tok-a")
+    }
+}
+
+test "hours_keep_decimals_and_refuse_other_text" {
+    assert wt_shown("1.5") == .Some("1.5")
+    assert wt_shown(" 1,25 ") == .Some("1.25")
+    assert wt_shown("8") == .Some("8")
+    let bad: Vec<str> = ["", "-1", "1h", "1e3", "NaN", "."]
+    for text in bad {
+        assert wt_shown(text) == .None
+    }
+}

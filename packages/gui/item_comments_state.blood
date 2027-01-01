@@ -6,15 +6,296 @@ pub struct Talk {
     pub edit: Option<(u32, u32, ui.TextField)> = .None
 }
 
-// Stubs of the functions that other files call. Replace each one with its port; remove this line with the last one.
-pub fn App.talk_mut(mut _s: App, mut _tx: Tx) -> Option<Talk> { .None }
-pub fn App.talk(_s: App) -> Option<Talk> { .None }
-pub fn App.may_comment(_s: App) -> bool { false }
-pub fn App.plan_comment(mut _s: App, mut _tx: Tx) {}
-pub fn App.edit_comment(mut _s: App, _comment: core.ItemComment, mut _tx: Tx) {}
-pub fn App.plan_edit_comment(mut _s: App, mut _tx: Tx) {}
-pub fn App.plan_delete_comment(mut _s: App, _comment: u32, mut _tx: Tx) {}
-pub fn App.comment(_s: App, _id: u32) -> Option<core.ItemComment> { .None }
-pub fn App.talk_sent(mut _s: App, _write: core.Write, _key: str, mut _tx: Tx) {}
-pub fn App.mention(mut _s: App, _pad: Pad, _id: str, mut _tx: Tx) {}
-pub fn App.pretend_comment(mut _s: App, _write: core.Write, mut _tx: Tx) {}
+/// The tag of an item that the plan and the notices show: the key of Jira, or the place and the id.
+fn work_item_tag(org: str, id: u32) -> str {
+    if core.Provider.of(org.clone()) == core.Provider.Jira { return core.item_name_of(org.clone(), id) }
+    "${core.org_name(org.clone())} ${id}"
+}
+
+/// The line that a plan shows about the open item: its tag, a dot and its title.
+fn App.item_line(s: App) -> str {
+    match s.selected_index() {
+        .Some(i) => "${work_item_tag(s.items[i].org.clone(), s.items[i].id)} \u{00B7} ${s.items[i].title}",
+        .None => "",
+    }
+}
+
+/// The talk of the open item, as a copy. A new talk is kept when the open item has none.
+pub fn App.talk_mut(mut s: App, mut tx: Tx) -> Option<Talk> {
+    s.talk_or_new()
+}
+
+/// The talk of the open item, made when it has none.
+fn App.talk_or_new(mut s: App) -> Option<Talk> {
+    let key = s.selected.clone()?
+    if !s.comments.contains(key.clone()) {
+        s.comments.insert(key.clone(), Talk {})
+    }
+    s.comments.get_cloned(key)
+}
+
+/// The talk of the open item.
+pub fn App.talk(s: App) -> Option<Talk> {
+    let key = s.selected.clone()?
+    s.comments.get_cloned(key)
+}
+
+/// Stores the talk of the open item.
+fn App.talk_store(mut s: App, move talk: Talk) {
+    match s.selected.clone() {
+        .Some(key) => s.comments.insert(move key, move talk),
+        .None => {},
+    }
+}
+
+/// Stores the text that the comment field holds.
+pub fn App.talk_put_text(mut s: App, move f: ui.TextField) {
+    if s.talk_or_new() is .Some(t) {
+        let next = Talk { text: f, edit: t.edit.clone() }
+        s.talk_store(next)
+    }
+}
+
+/// Stores the text that the edit field of a comment holds. Nothing is kept when no comment is being edited.
+pub fn App.talk_put_edit(mut s: App, move f: ui.TextField) {
+    if s.talk_or_new() is .Some(t) {
+        match t.edit.clone() {
+            .Some((id, version, _)) => s.talk_store(Talk { text: t.text.clone(), edit: .Some((id, version, f)) }),
+            .None => {},
+        }
+    }
+}
+
+/// The place and the id of the open item, as the service writes them.
+fn App.spot(s: App) -> Option<core.Spot> {
+    let i = s.selected_index()?
+    let item = s.items[i].clone()
+    let place = match s.write_place(item.org.clone(), item.project.clone(), false) {
+        .Some(p) => p,
+        .None => core.Project { org: item.org.clone(), project: item.project.clone(), account: item.account.clone() },
+    }
+    .Some(core.Spot { place, id: item.id })
+}
+
+/// A plan with no rows yet, for a write of the comments.
+fn comment_plan(title: str, about: str, button: str, move write: core.Write) -> Plan {
+    Plan { title: title.clone(), about: about.clone(), rows: [], texts: [], warn: .None, button: button.clone(), danger: false, code: false, names: [], write, then: .Nothing, opened: 0 }
+}
+
+/// Whether the comment of the talk has text.
+fn talk_has_text(t: Talk) -> bool {
+    !t.text.value.trim().is_empty()
+}
+
+/// Whether the service can take the typed comment: it must have text.
+pub fn App.may_comment(s: App) -> bool {
+    if !s.can_write() { return false }
+    match s.talk() {
+        .Some(t) => talk_has_text(t),
+        .None => false,
+    }
+}
+
+/// Plans the new comment of the open item.
+pub fn App.plan_comment(mut s: App, mut tx: Tx) {
+    if !s.may_comment() { return }
+    let spot = match s.spot() {
+        .Some(sp) => sp,
+        .None => return,
+    }
+    let key = match s.selected.clone() {
+        .Some(k) => k,
+        .None => return,
+    }
+    let text = match s.talk() {
+        .Some(t) => t.text.clone(),
+        .None => return,
+    }
+    let html = kit.html_from_plain(text.value.clone())
+    let plan = comment_plan("Add comment", s.item_line(), "Add comment", core.Write.Comment { spot, html })
+    plan.texts.push(("Comment", text.value.clone()))
+    plan.then = .Item(key)
+    s.open_plan(plan, mut tx)
+}
+
+/// Starts the edit of a comment: its text goes in the edit field, which takes the focus.
+pub fn App.edit_comment(mut s: App, comment: core.ItemComment, mut tx: Tx) {
+    let html = match comment.source.clone() {
+        .Some(h) => h,
+        .None => {
+            s.notice = .Some("This comment has formatting that the app cannot keep. Edit it in the browser.")
+            return
+        },
+    }
+    let id = comment.id
+    let version = comment.version
+    let talk = match s.talk_or_new() {
+        .Some(t) => t,
+        .None => return,
+    }
+    let edit = field_of(kit.html_to_plain(html.clone()))
+    s.talk_store(Talk { text: talk.text.clone(), edit: .Some((id, version, edit)) })
+    tx.focus("comment-edit")
+}
+
+/// Plans the change of the comment that is being edited.
+pub fn App.plan_edit_comment(mut s: App, mut tx: Tx) {
+    let spot = match s.spot() {
+        .Some(sp) => sp,
+        .None => return,
+    }
+    let key = match s.selected.clone() {
+        .Some(k) => k,
+        .None => return,
+    }
+    let (comment, version, text) = match s.talk() {
+        .Some(t) => match t.edit.clone() {
+            .Some(e) => e,
+            .None => return,
+        },
+        .None => return,
+    }
+    let html = kit.html_from_plain(text.value.clone())
+    if html.trim().is_empty() {
+        s.notice = .Some("Write a comment before saving.")
+        return
+    }
+    let old = match s.comment(comment) {
+        .Some(c) => core.html_to_text(c.html.clone()),
+        .None => "",
+    }
+    let plan = comment_plan("Change comment", s.item_line(), "Save comment", core.Write.EditComment { spot, comment, version, html })
+    plan.texts.push(("Before", old))
+    plan.texts.push(("After", text.value.clone()))
+    plan.then = .Item(key)
+    s.open_plan(plan, mut tx)
+}
+
+/// Plans the delete of a comment: it does not come back.
+pub fn App.plan_delete_comment(mut s: App, comment: u32, mut tx: Tx) {
+    let spot = match s.spot() {
+        .Some(sp) => sp,
+        .None => return,
+    }
+    let key = match s.selected.clone() {
+        .Some(k) => k,
+        .None => return,
+    }
+    let old = match s.comment(comment) {
+        .Some(c) => core.html_to_text(c.html.clone()),
+        .None => "",
+    }
+    let plan = comment_plan("Delete comment", s.item_line(), "Delete comment", core.Write.DeleteComment { spot, comment })
+    plan.texts.push(("Comment", old))
+    plan.warn = .Some("A deleted comment does not come back.")
+    plan.danger = true
+    plan.then = .Item(key)
+    s.open_plan(plan, mut tx)
+}
+
+/// The form of the open item, which holds its comments.
+fn App.open_form(s: App) -> Option<core.ItemForm> {
+    let key = s.selected.clone()?
+    s.forms.get_cloned(key)
+}
+
+/// A comment of the open item, by its id.
+pub fn App.comment(s: App, id: u32) -> Option<core.ItemComment> {
+    let form = s.open_form()?
+    for c in move form.comments {
+        if c.id == id { return .Some(c) }
+    }
+    .None
+}
+
+/// After the service took a write of a talk: the text that was sent is cleared, and an empty talk is dropped.
+pub fn App.talk_sent(mut s: App, move write: core.Write, move key: str, mut tx: Tx) {
+    let talk = match s.comments.get_cloned(key.clone()) {
+        .Some(t) => t,
+        .None => return,
+    }
+    let next = talk.clone()
+    match write {
+        .Comment { .. } => next.text = field_of(""),
+        .EditComment { .. } => next.edit = .None,
+        _ => {},
+    }
+    if next.text.value.trim().is_empty() && next.edit.is_none() {
+        let _ = s.comments.remove(key)
+    } else {
+        s.comments.insert(move key, move next)
+    }
+}
+
+/// Puts the mention of a person in the pad: its name, and a space after it.
+pub fn App.mention(mut s: App, pad: Pad, id: str, mut tx: Tx) {
+    let person: Option<core.Person> = .None
+    for (_, p) in move s.library.people.entries_cloned() {
+        if person.is_none() && p.id == id { person = .Some(p) }
+    }
+    let p = match person {
+        .Some(p) => p,
+        .None => return,
+    }
+    let f = match s.pad_mut(pad, mut tx) {
+        .Some(f) => f,
+        .None => return,
+    }
+    f.commit("@${p.name} ", s.now().to_u64())
+    s.pad_store(pad, f)
+    tx.focus(s.pad_key(pad))
+}
+
+/// The comment of a demo write, kept in the form of the item as the service would keep it.
+pub fn App.pretend_comment(mut s: App, write: core.Write, mut tx: Tx) {
+    let key = match s.selected.clone() {
+        .Some(k) => k,
+        .None => return,
+    }
+    let form = match s.forms.get_cloned(key.clone()) {
+        .Some(f) => f,
+        .None => return,
+    }
+    match write {
+        .Comment { html, .. } => {
+            let id = demo_next_comment_id(form.comments.clone())
+            let next: Vec<core.ItemComment> = [core.ItemComment { id, version: 1, author: demo_author(), html: html.clone(), source: .Some(html.clone()), mine: true, when: "" }]
+            for c in move form.comments { next.push(move c) }
+            form.comments = next
+        },
+        .EditComment { comment, html, .. } => {
+            let kept: Vec<core.ItemComment> = []
+            for c in move form.comments {
+                if c.id == comment {
+                    kept.push(core.ItemComment { html: html.clone(), source: .Some(html.clone()), version: c.version + 1, ..c })
+                } else {
+                    kept.push(move c)
+                }
+            }
+            form.comments = kept
+        },
+        .DeleteComment { comment, .. } => {
+            let kept: Vec<core.ItemComment> = []
+            for c in move form.comments {
+                if c.id != comment { kept.push(move c) }
+            }
+            form.comments = kept
+        },
+        _ => {},
+    }
+    s.forms.insert(move key, move form)
+}
+
+/// The id of the next comment of a demo: one more than the biggest, and 901 when there is none.
+fn demo_next_comment_id(list: Vec<core.ItemComment>) -> u32 {
+    let big: u32 = 900
+    for c in list {
+        if c.id > big { big = c.id }
+    }
+    big + 1
+}
+
+/// The author of a demo comment.
+fn demo_author() -> core.Person {
+    core.Person { id: "", name: "Sam Sample", unique: "" }
+}

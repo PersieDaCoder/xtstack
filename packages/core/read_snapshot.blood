@@ -43,9 +43,35 @@ priv fn pr_thread_count(row: (PullRequest, str, Session)) -> (u32, str) needs { 
     (open_threads(threads), latest)
 }
 
-/// Gives the lists to `early` as soon as they are here, before the threads of each pull request are read.
-/// An active pull request then has `threads_loaded` off. `early` is not called when something failed.
-pub fn load_snapshot_early(found: Import, early: |Snapshot| -> ()) -> (Snapshot, Vec<AdoError>) needs { Web, std.tasks.Tasks, std.sys.Clock } {
+/// The lists of a snapshot, before the threads of its active pull requests are read.
+/// `pending` are the listed pull requests with their repository id and session. `errors` are what failed so far.
+pub struct ListedSnapshot {
+    pub lists: Snapshot
+    pub pending: Vec<(PullRequest, str, Session)>
+    pub errors: Vec<AdoError>
+    pub signed: u64
+    pub listed_items: u64
+}
+
+/// The lists that the early callback gets: the listed pull requests, with their threads not read yet.
+/// `.None` when something failed, as the Rust app does: the early lists are not shown then.
+pub fn early_lists(listed: ListedSnapshot) -> Option<Snapshot> {
+    if !listed.errors.is_empty() { return .None }
+    let pulls: Vec<PullRequest> = []
+    for row in listed.pending.clone() {
+        let pr = row.0.clone()
+        let threads_now = !(pr.status is .Active)
+        pulls.push(PullRequest { threads_loaded: threads_now, ..pr })
+    }
+    pulls.sort_by({ a, b => by_need(a.clone(), b.clone()) })
+    let out = listed.lists.clone()
+    out.pull_requests = pulls
+    out.errors = listed.lists.errors.clone()
+    .Some(out)
+}
+
+/// Lists everything signed in and the pull requests, but reads no thread yet.
+pub fn list_snapshot(found: Import) -> ListedSnapshot needs { Web, std.tasks.Tasks, std.sys.Clock } {
     let errors: Vec<AdoError> = []
     let signed_sessions = sessions(found.connections.clone(), mut errors)
     let signed = errors.len()
@@ -78,17 +104,16 @@ pub fn load_snapshot_early(found: Import, early: |Snapshot| -> ()) -> (Snapshot,
             }
         }
     }
-    if errors.is_empty() {
-        let early_pulls: Vec<PullRequest> = []
-        for row in pending.clone() {
-            let (pr, _, _) = row
-            early_pulls.push(PullRequest { threads_loaded: !(pr.status is .Active), ..pr.clone() })
-        }
-        early_pulls.sort_by({ a, b => by_need(a.clone(), b.clone()) })
-        early(Snapshot { pull_requests: early_pulls, errors: found.problems.clone(), ..snapshot.clone() })
-    }
+    snapshot.errors = found.problems.clone()
+    ListedSnapshot { lists: snapshot, pending, errors, signed, listed_items }
+}
+
+/// Reads the threads of the listed pull requests, then gives the faults, the errors and the sorted pull requests.
+pub fn finish_snapshot(listed: ListedSnapshot) -> (Snapshot, Vec<AdoError>) needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let errors = listed.errors.clone()
+    let pending = listed.pending.clone()
     let counts: Vec<Result<(u32, str), AdoError>> = std.tasks.for_n_bounded(pending.len(), WIDTH) { i => try pr_thread_count(pending[i].clone()) }
-    let snapshot_out = snapshot.clone()
+    let out = listed.lists.clone()
     for i in 0..pending.len() {
         let (first, _, _) = pending[i].clone()
         let pr = first
@@ -100,28 +125,29 @@ pub fn load_snapshot_early(found: Import, early: |Snapshot| -> ()) -> (Snapshot,
             },
             .Err(error) => errors.push(AdoError { target: "PR ${pr.id}", ..error }),
         }
-        snapshot_out.pull_requests.push(pr)
+        out.pull_requests.push(pr)
     }
-    snapshot_out.pull_requests.sort_by({ a, b => by_need(a.clone(), b.clone()) })
+    out.pull_requests.sort_by({ a, b => by_need(a.clone(), b.clone()) })
 
     let faults: Vec<Fault> = []
     for i in 0..errors.len() {
         let e = errors[i].clone()
-        let area = if i < signed { Area.SignIn } else if i < listed_items { Area.Items } else { Area.Code }
+        let area = if i < listed.signed { Area.SignIn } else if i < listed.listed_items { Area.Items } else { Area.Code }
         let refused = e.kind is .NotSignedIn || e.kind is .Unauthorized || e.kind is .Forbidden
         faults.push(Fault { org: e.org.clone(), account: e.account.clone(), area, refused, text: e.text() })
     }
-    snapshot_out.faults = faults
-    let texts = found.problems.clone()
+    out.faults = faults
+    let texts = listed.lists.errors.clone()
     for e in errors.clone() { texts.push(e.text()) }
-    snapshot_out.errors = texts
+    out.errors = texts
     Web.sync_save()
-    (snapshot_out, errors)
+    (out, errors)
 }
 
-/// The snapshot of everything signed in, with no early lists.
+/// Gives the lists to the early callback, then reads the threads: one call for all of it.
+/// The service layer calls `list_snapshot`, `early_lists` and `finish_snapshot` itself when the lists must be shown first.
 pub fn load_snapshot_with(found: Import) -> (Snapshot, Vec<AdoError>) needs { Web, std.tasks.Tasks, std.sys.Clock } {
-    load_snapshot_early(found, { _s => {} })
+    finish_snapshot(list_snapshot(found))
 }
 
 /// The work items of each session, in the order of the sessions.

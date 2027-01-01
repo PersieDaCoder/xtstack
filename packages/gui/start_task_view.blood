@@ -1,5 +1,137 @@
-/// Ported from `tasks/start_task_view.rs`.
+/// Ported from `tasks/start_task_view.rs`: the dialog that starts a task on work items or on pull requests.
 namespace gui
 
-/// Not ported yet.
-pub fn task_dialog(_s: App, _cx: Cx, mut _v: ui.View<Msg>) {}
+const TASK_KINDS: [str; 3] = ["Build feature", "Fix bug", "Refactor"]
+const TASK_SESSIONS: [str; 2] = ["One for all", "One for each"]
+/// An agent works in one folder, so each project has its own session.
+const TASK_PROJECT_SESSIONS: [str; 2] = ["One for each project", "One for each"]
+const TASK_AGENTS: [str; 4] = ["Claude Code", "Codex", "agy", "dsh"]
+const TASK_TERMINAL_NOTE: str = " XTStack shows when it is open and how it ends."
+/// Subjects that the dialog lists by name.
+const TASK_LISTED: u64 = 6
+
+/// The confirm button's words: busy, resolve, start a few tasks, or start a task.
+priv fn task_confirm_name(form: TaskForm, sessions: u64) -> str {
+    if form.busy {
+        "Opening..."
+    } else if form.kind == .Resolve {
+        "Resolve"
+    } else if sessions > 1 {
+        "Start ${sessions} tasks"
+    } else {
+        "Start task"
+    }
+}
+
+/// The dialog of a task. It is drawn only while the form is open.
+pub fn task_dialog(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let .Some(form) = s.runs.start.clone() else {
+        return
+    }
+    let theme = cx.theme
+    let t = theme.tone
+    let pulls = form.kind == .Resolve
+    let room = s.run_room()
+    let jobs = TaskForm.jobs(form.clone(), room, s.dash.settings.runs.clone())
+    let may = s.may_start_task()
+    let label = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second) })
+    let body_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+    let quiet = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+    kit.dialog(mut v, "task", if pulls { "Resolve pull requests" } else { "Start task" }, 640.0, theme, Msg.Tasks(.Close), |mut v| {
+        v.col("task-body", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(24.0, 24.0), gap: kit.SPACE_XL }, |mut v| {
+            if !pulls {
+                let at: u64 = match form.kind {
+                    .BuildFeature => 0,
+                    .FixBug => 1,
+                    _ => 2,
+                }
+                v.col("task-part-task", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                    v.text("task-part-task-name", "Task", label)
+                    kit.segmented(mut v, "task-kind", TASK_KINDS, at, 360.0, theme, { i => Msg.Tasks(.PickKind(i)) })
+                })
+            }
+            v.col("task-part-subjects", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                v.text("task-part-subjects-name", if pulls { "Pull requests" } else { "Work items" }, label)
+                v.col("task-subjects", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                    for i in 0..form.subjects.len() {
+                        if i < 6 {
+                            let subject = form.subjects[i].clone()
+                            let about = match subject.repo.clone() {
+                                .Some(repo) => repo,
+                                .None => subject.kind.clone(),
+                            }
+                            v.row("task-subject-${i}", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, pad: ui.Insets.xy(12.0, 0.0), gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                                v.text("task-subject-id-${i}", subject.name(), quiet)
+                                v.text("task-subject-title-${i}", subject.title.clone(), body_st)
+                                v.text("task-subject-about-${i}", about.clone(), quiet)
+                            })
+                        }
+                    }
+                    if form.subjects.len() > 6 {
+                        kit.note(mut v, "task-subjects-more", "and ${form.subjects.len() - 6} more", theme)
+                    }
+                })
+                if form.in_runs > 0 {
+                    kit.note(mut v, "task-in-runs", "${form.in_runs} left out, because an open run has it.", theme)
+                }
+            })
+            if form.subjects.len() > 1 {
+                let left: u64 = form.subjects.len() - jobs.len()
+                v.col("task-part-sessions", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                    v.text("task-part-sessions-name", "Sessions", label)
+                    let picked: u64 = if form.each { 1 } else { 0 }
+                    if form.has_many_projects() {
+                        kit.segmented(mut v, "task-sessions", TASK_PROJECT_SESSIONS, picked, 320.0, theme, { i => Msg.Tasks(.PickSessions(i)) })
+                    } else {
+                        kit.segmented(mut v, "task-sessions", TASK_SESSIONS, picked, 240.0, theme, { i => Msg.Tasks(.PickSessions(i)) })
+                    }
+                    if left > 0 {
+                        kit.note(mut v, "task-left", "${left} stay selected. At most ${core.MAX_OPEN} runs are open at the same time.", theme)
+                    }
+                })
+            }
+            let agents = core.RunAgent.all()
+            let at: u64 = 0
+            for i in 0..agents.len() {
+                if agents[i] == form.agent {
+                    at = i
+                }
+            }
+            v.col("task-part-agent", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                v.text("task-part-agent-name", "Agent", label)
+                kit.segmented(mut v, "task-agent", TASK_AGENTS, at, 400.0, theme, { i => Msg.Tasks(.PickAgent(i)) })
+                if core.RunAgent.advice(form.agent) is .Some(text) {
+                    kit.note(mut v, "task-agent-note", text, theme)
+                }
+            })
+            v.col("task-part-extra", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                v.text("task-part-extra-name", "Extra instructions", label)
+                kit.text_input(mut v, "task-extra", "Extra instructions", form.extra.clone(), theme, { move c => Msg.Tasks(.Extra(c)) })
+            })
+            kit.pill(mut v, "task-prompt-toggle", if form.show_prompt { "Hide the prompt" } else { "Show the prompt" }, .Outline, theme, Msg.Tasks(.TogglePrompt))
+            if form.show_prompt {
+                if jobs.len() > 0 {
+                    let prompt = jobs[0].prompt.clone()
+                    let code = v.style(ui.Style { font: kit.code_font(), color: .Some(t.ink) })
+                    v.text_box("task-prompt", prompt, .Fill, .Hug, code)
+                }
+            }
+            let ready_text: str = match (s.run_holder(), s.run_problem()) {
+                (_, .Some(error)) => error,
+                (.Some(holder), .None) => "${form.agent.name()} starts at once. It opens in ${holder.name()}.",
+                _ => "Looking for ${form.agent.name()} and the folder.",
+            }
+            v.text_box("task-folder", ready_text, .Fill, .Hug, body_st)
+            if form.error is .Some(error) {
+                v.text_box("task-error", error, .Fill, .Hug, v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) }))
+            }
+        })
+        kit.dialog_foot(mut v, "task-foot", |mut v| {
+            v.row("task-foot-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                v.row("task-foot-fill", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
+                kit.pill(mut v, "task-cancel", "Cancel", .Quiet, theme, Msg.Tasks(.Close))
+                kit.pill_if(mut v, "task-confirm", task_confirm_name(form.clone(), jobs.len()), if may { .Primary } else { .Outline }, may, theme, Msg.Tasks(.Confirm))
+            })
+        })
+    })
+}

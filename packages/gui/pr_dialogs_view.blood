@@ -1,8 +1,164 @@
-/// Ported from `pull_requests/pr_dialogs_view.rs`.
+/// Ported from `pull_requests/pr_dialogs_view.rs`: the merge dialog and the new pull request dialog.
 namespace gui
 
-/// Not ported yet.
-pub fn merge_dialog(_s: App, _cx: Cx, mut _v: ui.View<Msg>) {}
+/// True when a change of the pull request is still open: the conflicts of its merge.
+pub fn pr_has_conflicts(o: core.PrOverview) -> bool {
+    if o.merge.is_empty() { o.pr.conflicts } else { o.merge == "conflicts" }
+}
 
-/// Not ported yet.
-pub fn create_pr_dialog(_s: App, _cx: Cx, mut _v: ui.View<Msg>) {}
+/// A one-line text field of a dialog. Its edits come back as `Msg.Nothing` until the field message exists.
+pub fn pr_text_input(mut v: ui.View<Msg>, theme: kit.Theme, key: str, name: str, f: ui.TextField) {
+    kit.text_input(mut v, key, name, f, theme, |move _c: ui.FieldChange| -> Msg { Msg.Nothing })
+}
+
+/// The merge dialog: the merge type, what still blocks the merge, the merge options and the merge message.
+pub fn merge_dialog(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    if s.plan.is_some() { return }
+    if s.pulls.merge.is_none() { return }
+    if s.pulls.overview.is_none() { return }
+    let .Some(merge) = s.pulls.merge.clone() else { return }
+    let .Some(o) = s.pulls.overview.clone() else { return }
+    let t = cx.theme.tone
+    let conflicts = pr_has_conflicts(o.clone())
+    let waiting: Vec<str> = []
+    for c in o.blockers() {
+        waiting.push(c.name.clone())
+    }
+    let title = if merge.auto { "Auto-complete" } else { "Complete" }
+    let into = "${o.pr.source_branch} into ${o.pr.target_branch}"
+    kit.dialog(mut v, "merge", title, 560.0, cx.theme, Msg.Nothing, |mut v| {
+        kit.dialog_body(mut v, "merge-body", |mut v| {
+            let into_st = v.style(ui.Style { font: kit.body_long_font(), color: .Some(t.ink) })
+            v.text_box("merge-into", into, .Fill, .Hug, into_st)
+            if conflicts {
+                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
+                v.text_box("merge-conflicts", "Merge conflicts: this pull request cannot merge until they are resolved.", .Fill, .Hug, st)
+            }
+            if waiting.len() > 0 {
+                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+                v.text_box("merge-waiting", "Not passed yet: ${std.text.join(waiting.clone(), ", ")}.", .Fill, .Hug, st)
+            }
+            kit.fact(mut v, "merge-type-fact", "Merge type", cx.theme, |mut v| {
+                kit.menu_trigger(mut v, "merge-type", "", strategy_name(merge.strategy), false, cx.theme, Msg.Nothing)
+            })
+            kit.check_line(mut v, "merge-delete", "Delete source branch", merge.delete_source, Msg.Nothing, cx.theme)
+            kit.check_line(mut v, "merge-close", "Complete linked work items", merge.close_items, Msg.Nothing, cx.theme)
+            pr_label(mut v, cx.theme, "merge-message-label", "Merge message")
+            pr_text_input(mut v, cx.theme, "merge-message", "Merge message", merge.message)
+        })
+        kit.dialog_foot(mut v, "merge-foot", |mut v| {
+            kit.quiet(mut v, "merge-cancel", "Cancel", cx.theme, Msg.Nothing)
+            kit.pill(mut v, "merge-review", "Review", kit.Look.Primary, cx.theme, Msg.Pulls(.PlanMerge))
+        })
+    })
+}
+
+/// A branch of the new pull request: the chosen one with a Change action, or the search field and the matching branches.
+pub fn pr_branch_box(s: App, mut v: ui.View<Msg>, theme: kit.Theme, key: str, name: str, chosen: str, edit: ui.TextField, source: bool) {
+    let t = theme.tone
+    if chosen.len() > 0 {
+        kit.fact(mut v, "${key}-fact", name, theme, |mut v| {
+            v.row("${key}-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                let st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
+                v.text_box("${key}-chosen", chosen, .Hug, .Hug, st)
+                kit.quiet(mut v, "${key}-change", "Change", theme, Msg.Nothing)
+            })
+        })
+    } else {
+        let names = s.branches(edit.value.clone())
+        kit.fact(mut v, "${key}-fact", name, theme, |mut v| {
+            v.col("${key}-list", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                pr_text_input(mut v, theme, key, name, edit)
+                for i in 0..names.len() {
+                    let pick = Msg.Pulls(.PickBranch(source, i))
+                    kit.press_row(mut v, "${key}-${i}", names[i], theme, pick, |mut v| {
+                        let st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
+                        v.text_box("${key}-${i}-name", names[i], .Fill, .Hug, st)
+                    })
+                }
+            })
+        })
+    }
+}
+
+/// The new pull request dialog: the project and the repository, the branches, the texts, the reviewers and the draft flag.
+pub fn create_pr_dialog(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    if s.plan.is_some() { return }
+    if !s.pulls.open { return }
+    if s.pulls.new.is_none() { return }
+    let .Some(np) = s.pulls.new.clone() else { return }
+    let t = cx.theme.tone
+    let place_text = core.place_name(np.place.org.clone(), np.place.project.clone())
+    let repo_caption = if np.repo.is_empty() { "Choose" } else { np.repo.clone() }
+    let problem = s.pull_problem()
+    let repos_error = s.repos_problem()
+    let typed = np.person.value.trim()
+    let hits: Vec<core.Person> = []
+    if pr_char_count(typed) >= 2 {
+        let found = s.match_people(np.place.clone(), typed)
+        for p in found {
+            if p.id.len() > 0 && hits.len() < 5 { hits.push(p.clone()) }
+        }
+    }
+    let hint_note = if pr_char_count(typed) >= 2 && hits.len() == 0 { s.people_note(np.place.clone(), typed) } else { "" }
+    let show_note = hint_note.len() > 0
+    kit.dialog(mut v, "pull", "New pull request", 680.0, cx.theme, Msg.Pulls(.HidePull), |mut v| {
+        kit.dialog_body(mut v, "pull-body", |mut v| {
+            kit.fact(mut v, "pull-place-fact", "Project", cx.theme, |mut v| {
+                kit.menu_trigger(mut v, "pull-place", "", place_text, false, cx.theme, Msg.Nothing)
+            })
+            kit.fact(mut v, "pull-repo-fact", "Repository", cx.theme, |mut v| {
+                kit.menu_trigger(mut v, "pull-repo", "", repo_caption, false, cx.theme, Msg.Nothing)
+            })
+            if repos_error is .Some(text) {
+                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
+                v.text_box("pull-repos-error", text, .Fill, .Hug, st)
+            }
+            if np.repo.len() > 0 {
+                pr_branch_box(s, mut v, cx.theme, "pull-source", "From", np.source, np.branch, true)
+                pr_branch_box(s, mut v, cx.theme, "pull-target", "Into", np.target, np.onto, false)
+            }
+            kit.rule(mut v, "pull-rule", cx.theme)
+            pr_text_input(mut v, cx.theme, "pull-title", "Title", np.title)
+            pr_text_input(mut v, cx.theme, "pull-description", "Description", np.description)
+            pr_text_input(mut v, cx.theme, "pull-items", "Work items", np.items)
+            kit.fact(mut v, "pull-reviewers", "Reviewers", cx.theme, |mut v| {
+                v.col("pull-people", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                    for i in 0..np.reviewers.len() {
+                        let person = np.reviewers[i].0.clone()
+                        let kind = if np.reviewers[i].1 { "Required" } else { "Optional" }
+                        v.row("pull-person-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                            pr_person_line(mut v, cx.theme, "pull-person-${i}-who", person.name.clone(), kit.body_font(), t.ink, 22.0)
+                            kit.pill(mut v, "pull-person-kind-${i}", kind, kit.Look.Outline, cx.theme, Msg.Nothing)
+                            kit.quiet(mut v, "pull-person-remove-${i}", "Remove", cx.theme, Msg.Pulls(.PlanRemoveReviewer(person.clone())))
+                        })
+                    }
+                    pr_text_input(mut v, cx.theme, "pull-person", "Reviewers", np.person)
+                    if show_note {
+                        kit.note(mut v, "pull-people-note", hint_note, cx.theme)
+                    }
+                    for i in 0..hits.len() {
+                        let label = "${hits[i].name} (${hits[i].unique})"
+                        let pick = Msg.Pulls(.AddPullPerson(hits[i].clone()))
+                        kit.press_row(mut v, "pull-hit-${i}", label, cx.theme, pick, |mut v| {
+                            kit.avatar(mut v, "pull-hit-${i}-face", hits[i].name.clone(), 22.0, cx.theme)
+                            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+                            v.text_box("pull-hit-${i}-name", label, .Fill, .Hug, st)
+                        })
+                    }
+                })
+            })
+            kit.check_line(mut v, "pull-draft", "Create as draft", np.draft, Msg.Nothing, cx.theme)
+        })
+        kit.dialog_foot(mut v, "pull-foot", |mut v| {
+            v.col("pull-problem-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                if problem is .Some(text) {
+                    let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+                    v.text_box("pull-problem", text, .Fill, .Hug, st)
+                }
+            })
+            kit.quiet(mut v, "pull-close", "Close", cx.theme, Msg.Pulls(.HidePull))
+            kit.pill_if(mut v, "pull-review", "Review", kit.Look.Primary, problem.is_none(), cx.theme, Msg.Pulls(.PlanPull))
+        })
+    })
+}
