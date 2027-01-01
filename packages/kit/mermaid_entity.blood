@@ -1,0 +1,787 @@
+/// Class diagrams and entity relationship diagrams: ports of `graph/class.rs` and `graph/er.rs`, with the skip
+/// rule of `graph/lenient.rs`.
+namespace kit
+
+const MMD_ENTITY_ITEMS: u64 = 400
+
+/// A class of a class diagram.
+pub struct MmdClassNode {
+    pub id: str
+    pub label: str
+    pub stereo: str
+    pub fields: Vec<str>
+    pub methods: Vec<str>
+    pub space: Option<u64>
+    pub style: kit.MmdNodeStyle
+}
+
+pub struct MmdClassDiagram {
+    pub title: str
+    pub vertical: bool
+    pub reverse: bool
+    pub classes: Vec<kit.MmdClassNode>
+    pub edges: Vec<kit.MmdEdge>
+    pub spaces: Vec<kit.MmdGroup>
+}
+
+/// An entity: each attribute is its type, name, keys and comment.
+pub struct MmdEntity {
+    pub id: str
+    pub label: str
+    pub attrs: Vec<Vec<str>>
+    pub style: kit.MmdNodeStyle
+}
+
+pub struct MmdErDiagram {
+    pub title: str
+    pub vertical: bool
+    pub reverse: bool
+    pub entities: Vec<kit.MmdEntity>
+    pub edges: Vec<kit.MmdEdge>
+}
+
+/// Letters, digits, `_`, `-` and `.`, and `*` for an entity; any letter outside ASCII counts.
+priv fn mmd_entity_id(s: str, star: bool) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8 || b >= 128u8 || (star && b == 42u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn mmd_word_byte(b: u8) -> bool { (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8 }
+
+priv fn mmd_dir_word(text: str) -> Option<(bool, bool)> {
+    if text == "TB" || text == "TD" { return .Some((true, false)) }
+    if text == "BT" { return .Some((true, true)) }
+    if text == "LR" { return .Some((false, false)) }
+    if text == "RL" { return .Some((false, true)) }
+    .None
+}
+
+/// Where the first `:` outside quotes is that is not part of `::`.
+priv fn mmd_label_colon(s: str) -> Option<u64> {
+    let quoted = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { quoted = !quoted } else if b == 58u8 && !quoted && kit.mmd_byte(s, i + 1) != 58u8 && (i == 0 || s.byte(i - 1) != 58u8) { return .Some(i) }
+    }
+    .None
+}
+
+/// The text before and after the last run of white space; none for one word.
+priv fn mmd_rsplit_space(s: str) -> Option<(str, str)> {
+    let i = s.len()
+    while i > 0 {
+        i = i - 1
+        if kit.mmd_is_space(s.byte(i)) { return .Some((s[0..i].trim().clone(), s[i + 1..s.len()].trim().clone())) }
+    }
+    .None
+}
+
+priv fn mmd_space_words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if !kit.mmd_is_space(s.byte(i)) { continue }
+        if i > from { out.push(s[from..i].clone()) }
+        from = i + 1
+    }
+    if s.len() > from { out.push(s[from..s.len()].clone()) }
+    out
+}
+
+// ---- Class diagrams ----
+
+priv struct MmdClassParser {
+    d: kit.MmdClassDiagram
+    inside: Option<u64>
+    space: Option<u64>
+    sheet: kit.MmdSheet
+    members: u64
+    full: bool
+}
+
+priv fn mmd_class_budget(mut p: MmdClassParser) -> bool {
+    if p.d.classes.len() + p.d.edges.len() + p.d.spaces.len() >= MMD_ENTITY_ITEMS { p.full = true }
+    !p.full
+}
+
+/// `~T~` as `<T>`.
+priv fn mmd_generics(s: str) -> str {
+    let out = ""
+    let open = false
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) != 126u8 { continue }
+        let mark = if open { ">" } else { "<" }
+        out = "${out}${s[from..i]}${mark}"
+        open = !open
+        from = i + 1
+    }
+    "${out}${s[from..s.len()]}"
+}
+
+priv fn mmd_ensure_class(mut p: MmdClassParser, raw: str) -> Option<u64> {
+    let id = raw.clone()
+    let generic: Option<str> = .None
+    let tilde: Option<u64> = try raw.find_from("~", 0)
+    if tilde is .Some(at) {
+        // `A~` has nothing to read as a generic, so the name is no name.
+        if raw.ends_with("~") && at > 0 && at + 1 < raw.len() {
+            id = raw[0..at].clone()
+            generic = .Some(raw[at + 1..raw.len() - 1].clone())
+        }
+    }
+    id = id.trim().clone()
+    while id.starts_with("`") { id = id[1..id.len()].clone() }
+    while id.ends_with("`") { id = id[0..id.len() - 1].clone() }
+    if !mmd_entity_id(id, false) { return .None }
+    for i in 0..p.d.classes.len() {
+        if p.d.classes[i].id != id { continue }
+        if p.d.classes[i].space is .None { p.d.classes[i].space = p.space }
+        if generic is .Some(g) { p.d.classes[i].label = "${id}<${g}>" }
+        return .Some(i)
+    }
+    if !mmd_class_budget(mut p) { return .None }
+    let label = id.clone()
+    if generic is .Some(g) { label = "${id}<${g}>" }
+    p.d.classes.push(kit.MmdClassNode { id, label, stereo: "", fields: Vec.new(), methods: Vec.new(), space: p.space, style: kit.MmdNodeStyle {} })
+    .Some(p.d.classes.len() - 1)
+}
+
+priv fn mmd_add_member(mut p: MmdClassParser, i: u64, raw: str) {
+    let t = raw.trim().clone()
+    if t.len() == 0 { return }
+    if t.len() >= 4 && t.starts_with("<<") && t.ends_with(">>") {
+        p.d.classes[i].stereo = kit.mmd_clean(t[2..t.len() - 2].clone())
+        return
+    }
+    p.members = p.members + 1
+    if p.members > MMD_ENTITY_ITEMS * 4 { p.full = true }
+    let text = kit.mmd_clean(mmd_generics(t))
+    if text.contains("(") && text.contains(")") { p.d.classes[i].methods.push(text) } else { p.d.classes[i].fields.push(text) }
+}
+
+priv fn mmd_class_decl(mut p: MmdClassParser, rest: str) -> bool {
+    let opens = rest.ends_with("{")
+    let core = if opens { rest[0..rest.len() - 1].trim().clone() } else { rest.clone() }
+    let stereo: Option<str> = .None
+    let mark: Option<u64> = try core.find_from("<<", 0)
+    if mark is .Some(at) {
+        let close: Option<u64> = try core.find_from(">>", at + 2)
+        if close is .Some(end) {
+            stereo = .Some(kit.mmd_clean(core[at + 2..end].clone()))
+            core = core[0..at].trim().clone()
+        } else {
+            return false
+        }
+    }
+    let colons: Option<u64> = try core.find_from(":::", 0)
+    if colons is .Some(at) {
+        let head = core[0..at].trim().clone()
+        let class = core[at + 3..core.len()].trim().clone()
+        if head.len() == 0 || class.len() == 0 { return false }
+        p.sheet.add_class(head.clone(), class)
+        core = head
+    }
+    let id = core.clone()
+    let label: Option<str> = .None
+    let bracket: Option<u64> = try core.find_from("[", 0)
+    let as_at: Option<u64> = try core.find_from(" as ", 0)
+    if bracket is .Some(b) && core.ends_with("]") {
+        id = core[0..b].trim().clone()
+        label = .Some(kit.mmd_clean_quoted(core[b + 1..core.len() - 1].clone()))
+    } else if as_at is .Some(a) {
+        id = core[0..a].trim().clone()
+        label = .Some(kit.mmd_clean_quoted(core[a + 4..core.len()].clone()))
+    }
+    // `class A,B` declares several empty classes.
+    if !opens && label is .None && id.contains(",") {
+        for part in id.split(",") {
+            let name = part.trim().clone()
+            if name.len() == 0 { continue }
+            if mmd_ensure_class(mut p, name) is .Some(i) {
+                if stereo is .Some(s) { p.d.classes[i].stereo = s.clone() }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    if mmd_ensure_class(mut p, id) is .Some(i) {
+        if label is .Some(l) { p.d.classes[i].label = l.clone() }
+        if stereo is .Some(s) { p.d.classes[i].stereo = s.clone() }
+        if opens { p.inside = .Some(i) }
+        return true
+    }
+    false
+}
+
+/// The id and the cardinality of one side of a relation.
+priv fn mmd_relation_side(text: str, left: bool) -> Option<(str, str)> {
+    let s = text.trim().clone()
+    if s.len() == 0 { return .None }
+    if left && s.ends_with("\"") {
+        let before = s[0..s.len() - 1].clone()
+        let i = before.len()
+        while i > 0 {
+            i = i - 1
+            if before.byte(i) == 34u8 { return .Some((before[0..i].trim().clone(), kit.mmd_clean(before[i + 1..before.len()].clone()))) }
+        }
+        return .None
+    }
+    if !left && s.starts_with("\"") {
+        let close: Option<u64> = try s.find_from("\"", 1)
+        if close is .Some(q) { return .Some((s[q + 1..s.len()].trim().clone(), kit.mmd_clean(s[1..q].clone()))) }
+        return .None
+    }
+    .Some((s, ""))
+}
+
+priv fn mmd_relation(mut p: MmdClassParser, s: str) -> bool {
+    let body = s.clone()
+    let said = ""
+    if mmd_label_colon(s) is .Some(c) {
+        body = s[0..c].clone()
+        said = kit.mmd_clean_quoted(s[c + 1..s.len()].clone())
+    }
+    // Longest first: the token, the head at its start and at its end, and the line.
+    let rels: [(str, u8, u8, u8)] = [("<|..", 2u8, 0u8, 1u8), ("..|>", 0u8, 2u8, 1u8), ("<|--", 2u8, 0u8, 0u8), ("--|>", 0u8, 2u8, 0u8),
+        ("*--", 3u8, 0u8, 0u8), ("--*", 0u8, 3u8, 0u8), ("o--", 4u8, 0u8, 0u8), ("--o", 0u8, 4u8, 0u8), ("<-->", 1u8, 1u8, 0u8), ("<..>", 1u8, 1u8, 1u8),
+        ("-->", 0u8, 1u8, 0u8), ("<--", 1u8, 0u8, 0u8), ("..>", 0u8, 1u8, 1u8), ("<..", 1u8, 0u8, 1u8), ("--", 0u8, 0u8, 0u8), ("..", 0u8, 0u8, 1u8)]
+    let quoted = false
+    let at: u64 = body.len()
+    let size: u64 = 0
+    let head_a: u8 = 0
+    let head_b: u8 = 0
+    let line: u8 = 0
+    for i in 0..body.len() {
+        if size > 0 { break }
+        if body.byte(i) == 34u8 {
+            quoted = !quoted
+            continue
+        }
+        if quoted { continue }
+        for rel in rels {
+            let token = rel.0
+            if i + token.len() > body.len() { continue }
+            let same = true
+            for k in 0..token.len() { if body.byte(i + k) != token.byte(k) { same = false } }
+            if !same { continue }
+            // `--` inside a word such as `rune--kit` is not a relation.
+            if token == "--" && i > 0 && mmd_word_byte(body.byte(i - 1)) && mmd_word_byte(kit.mmd_byte(body, i + 2)) { break }
+            at = i
+            size = token.len()
+            head_a = rel.1
+            head_b = rel.2
+            line = rel.3
+            break
+        }
+    }
+    if size == 0 { return false }
+    let left = mmd_relation_side(body[0..at].clone(), true)
+    let right = mmd_relation_side(body[at + size..body.len()].clone(), false)
+    if left is .Some(l) {
+        if right is .Some(r) {
+            let a = l.0.clone()
+            let b = r.0.clone()
+            let from = mmd_ensure_class_inline(mut p, a)
+            if from is .Some(x) {
+                let to = mmd_ensure_class_inline(mut p, b)
+                if to is .Some(y) {
+                    if !mmd_class_budget(mut p) { return false }
+                    let label = ""
+                    for part in [l.1.clone(), said.clone(), r.1.clone()] {
+                        if part.len() == 0 { continue }
+                        label = if label.len() == 0 { part.clone() } else { "${label} · ${part}" }
+                    }
+                    // The base class of an inheritance is at the top.
+                    if head_b == 2u8 && head_a == 0u8 {
+                        p.d.edges.push(kit.mmd_edge(y, x, label, line, 2u8, 0u8, 1))
+                    } else {
+                        p.d.edges.push(kit.mmd_edge(x, y, label, line, head_a, head_b, 1))
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn mmd_ensure_class_inline(mut p: MmdClassParser, raw: str) -> Option<u64> {
+    let colons: Option<u64> = try raw.find_from(":::", 0)
+    if colons is .Some(at) {
+        let id = raw[0..at].trim().clone()
+        let class = raw[at + 3..raw.len()].trim().clone()
+        if id.len() == 0 || class.len() == 0 { return .None }
+        p.sheet.add_class(id.clone(), class)
+        return mmd_ensure_class(mut p, id)
+    }
+    mmd_ensure_class(mut p, raw.trim().clone())
+}
+
+priv fn mmd_class_statement(mut p: MmdClassParser, s: str) -> bool {
+    if p.inside is .Some(i) {
+        if s == "}" {
+            p.inside = .None
+            return true
+        }
+        mmd_add_member(mut p, i, s)
+        return !p.full
+    }
+    if s == "}" {
+        if p.space is .None { return false }
+        p.space = .None
+        return true
+    }
+    let word = kit.mmd_keyword(s)
+    let rest = s[word.len()..s.len()].trim().clone()
+    if word == "title" {
+        let t = kit.mmd_clean_quoted(rest)
+        if t.len() > 0 { p.d.title = t }
+        return true
+    }
+    if word == "direction" {
+        if mmd_dir_word(rest) is .Some(d) {
+            if p.d.edges.len() == 0 {
+                p.d.vertical = d.0
+                p.d.reverse = d.1
+            }
+            return true
+        }
+        return false
+    }
+    if word == "namespace" {
+        if p.space is .Some(_) || !rest.ends_with("{") { return false }
+        if !mmd_class_budget(mut p) { return false }
+        p.d.spaces.push(kit.MmdGroup { id: "", title: kit.mmd_clean_quoted(rest[0..rest.len() - 1].trim().clone()), parent: .None })
+        p.space = .Some(p.d.spaces.len() - 1)
+        return true
+    }
+    if word == "class" { return mmd_class_decl(mut p, rest) }
+    if word == "note" || word == "Note" || word == "link" || word == "click" || word == "callback" || word == "accTitle" || word == "accDescr" { return true }
+    if word == "classDef" {
+        let _read = p.sheet.class_def(rest)
+        return true
+    }
+    if word == "cssClass" {
+        if mmd_rsplit_space(rest) is .Some(pair) {
+            let names = pair.0.replace("\"", "")
+            let class = pair.1.replace("\"", "")
+            for id in names.split(",") { p.sheet.add_class(id.trim().clone(), class.clone()) }
+        }
+        return true
+    }
+    if word == "style" {
+        let _read = p.sheet.style(rest)
+        return true
+    }
+    if s.starts_with("<<") && s.contains(">>") {
+        let close: Option<u64> = try s.find_from(">>", 0)
+        if close is .Some(end) {
+            if end < 2 { return false }
+            if mmd_ensure_class(mut p, s[end + 2..s.len()].trim().clone()) is .Some(i) {
+                p.d.classes[i].stereo = kit.mmd_clean(s[2..end].clone())
+                return true
+            }
+        }
+        return false
+    }
+    if mmd_relation(mut p, s) { return true }
+    let colon: Option<u64> = try s.find_from(":", 0)
+    if colon is .Some(c) {
+        if mmd_ensure_class_inline(mut p, s[0..c].clone()) is .Some(i) {
+            mmd_add_member(mut p, i, s[c + 1..s.len()].trim().clone())
+            return !p.full
+        }
+    }
+    false
+}
+
+/// The class diagram of a text; none when no class reads, or past the bounds.
+pub fn mmd_parse_class(source: str) -> Option<kit.MmdClassDiagram> {
+    let (lines, title) = kit.mmd_body(source)
+    if lines.len() == 0 || !lines[0].starts_with("classDiagram") { return .None }
+    let p = MmdClassParser {
+        d: kit.MmdClassDiagram { title: "", vertical: true, reverse: false, classes: Vec.new(), edges: Vec.new(), spaces: Vec.new() },
+        inside: .None, space: .None, sheet: kit.mmd_sheet(), members: 0, full: false,
+    }
+    let skipping: u64 = 0
+    for k in 0..lines.len() {
+        let line = if k == 0 { lines[0][12..lines[0].len()].trim().clone() } else { lines[k].clone() }
+        for s in kit.mmd_statements(line) {
+            if skipping > 0 {
+                if s == "}" { skipping = skipping - 1 } else if s.ends_with("{") { skipping = skipping + 1 }
+                continue
+            }
+            let classes = p.d.classes.len()
+            let edges = p.d.edges.len()
+            if !mmd_class_statement(mut p, s.clone()) {
+                if p.full { return .None }
+                while p.d.edges.len() > edges { let _e = p.d.edges.pop() ?? kit.mmd_edge(0, 0, "", 0u8, 0u8, 0u8, 1) }
+                if p.d.classes.len() > classes { let _c = p.d.classes.truncate(classes) }
+                if s.ends_with("{") { skipping = 1 }
+            }
+            if p.full { return .None }
+        }
+    }
+    if p.d.classes.len() == 0 { return .None }
+    for i in 0..p.d.classes.len() { p.d.classes[i].style = p.sheet.get(p.d.classes[i].id.clone()) }
+    if p.d.title.len() == 0 { p.d.title = title }
+    .Some(p.d)
+}
+
+priv fn mmd_paint_box(mut node: kit.MmdNodeBox, own: kit.MmdNodeStyle, style: kit.MmdStyle) {
+    let colors = kit.mmd_node_colors(own, style)
+    node.fill = colors.0
+    node.border = colors.1
+    node.ink = colors.2
+}
+
+priv fn mmd_entity_wire(e: kit.MmdEdge) -> kit.MmdWire {
+    kit.MmdWire { from: e.from, to: e.to, label: e.label.clone(), line: e.line, start: e.start, end: e.end }
+}
+
+pub fn mmd_class_scene(source: str, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    if kit.mmd_parse_class(source) is .Some(d) {
+        let nodes: Vec<kit.MmdNodeBox> = Vec.new()
+        for i in 0..d.classes.len() {
+            let node = kit.mmd_class_box(d.classes[i].stereo.clone(), d.classes[i].label.clone(), d.classes[i].fields, d.classes[i].methods, style, measure)
+            mmd_paint_box(mut node, d.classes[i].style, style)
+            node.cluster = d.classes[i].space
+            nodes.push(node)
+        }
+        let wires: Vec<kit.MmdWire> = Vec.new()
+        for i in 0..d.edges.len() { wires.push(mmd_entity_wire(d.edges[i])) }
+        let scene = kit.mmd_layered(nodes, wires, d.spaces, d.vertical, d.reverse, 38.0, 48.0, 3.0, style, measure)
+        if scene is .Some(s) { return .Some(kit.mmd_titled(s, d.title.clone(), measure)) }
+    }
+    .None
+}
+
+// ---- Entity relationship diagrams ----
+
+priv struct MmdErParser {
+    d: kit.MmdErDiagram
+    inside: Option<u64>
+    sheet: kit.MmdSheet
+    attrs: u64
+    full: bool
+}
+
+priv fn mmd_er_budget(mut p: MmdErParser) -> bool {
+    if p.d.entities.len() + p.d.edges.len() >= MMD_ENTITY_ITEMS || p.attrs > MMD_ENTITY_ITEMS * 4 { p.full = true }
+    !p.full
+}
+
+priv fn mmd_ensure_entity(mut p: MmdErParser, raw: str) -> Option<u64> {
+    let text = raw.trim().clone()
+    let class: Option<str> = .None
+    let colons: Option<u64> = try text.find_from(":::", 0)
+    if colons is .Some(at) {
+        class = .Some(text[at + 3..text.len()].trim().clone())
+        text = text[0..at].trim().clone()
+    }
+    let id = text.clone()
+    let alias = ""
+    let bracket: Option<u64> = try text.find_from("[", 0)
+    if bracket is .Some(at) && at > 0 && text.ends_with("]") {
+        id = text[0..at].trim().clone()
+        alias = kit.mmd_clean_quoted(text[at + 1..text.len() - 1].clone())
+    }
+    let named = false
+    if id.len() >= 3 && id.starts_with("\"") && id.ends_with("\"") && !id[1..id.len() - 1].contains("\"") {
+        id = id[1..id.len() - 1].clone()
+        named = true
+    }
+    if !named && !mmd_entity_id(id, true) { return .None }
+    if class is .Some(c) { p.sheet.add_class(id.clone(), c.clone()) }
+    let found: Option<u64> = .None
+    for i in 0..p.d.entities.len() { if p.d.entities[i].id == id { found = .Some(i) } }
+    if found is .None {
+        if !mmd_er_budget(mut p) { return .None }
+        p.d.entities.push(kit.MmdEntity { id: id.clone(), label: kit.mmd_clean(id), attrs: Vec.new(), style: kit.MmdNodeStyle {} })
+        found = .Some(p.d.entities.len() - 1)
+    }
+    if found is .Some(i) {
+        if alias.len() > 0 { p.d.entities[i].label = alias }
+    }
+    found
+}
+
+/// `type name [PK|FK|UK[, …]] ["comment"]`.
+priv fn mmd_attribute(s: str) -> Option<Vec<str>> {
+    let body = s.trim().clone()
+    let comment = ""
+    let quote: Option<u64> = try s.find_from("\"", 0)
+    if quote is .Some(q) {
+        body = s[0..q].trim().clone()
+        comment = kit.mmd_clean_quoted(s[q..s.len()].clone())
+    }
+    let words = mmd_space_words(body)
+    if words.len() < 2 { return .None }
+    let keys = ""
+    for w in 2..words.len() {
+        for part in words[w].split(",") {
+            let key = part.trim().clone()
+            if key.len() == 0 { continue }
+            if key != "PK" && key != "FK" && key != "UK" { return .None }
+            keys = if keys.len() == 0 { key } else { "${keys}, ${key}" }
+        }
+    }
+    let row: Vec<str> = Vec.new()
+    row.push(mmd_generics(words[0].clone()))
+    row.push(words[1].clone())
+    row.push(keys)
+    row.push(comment)
+    .Some(row)
+}
+
+priv fn mmd_add_attribute(mut p: MmdErParser, i: u64, s: str) -> bool {
+    if mmd_attribute(s) is .Some(row) {
+        p.attrs = p.attrs + 1
+        if !mmd_er_budget(mut p) { return false }
+        let copy: Vec<str> = Vec.new()
+        for k in 0..row.len() { copy.push(row[k].clone()) }
+        p.d.entities[i].attrs.push(copy)
+        return true
+    }
+    false
+}
+
+/// The head of a mark of two bytes: 5 only one, 6 zero or one, 7 one or more, 8 zero or more.
+priv fn mmd_mark(a: u8, b: u8, left: bool) -> u8 {
+    if a == 124u8 && b == 124u8 { return 5u8 }
+    if (left && a == 124u8 && b == 111u8) || (!left && a == 111u8 && b == 124u8) { return 6u8 }
+    if (left && a == 125u8 && b == 124u8) || (!left && a == 124u8 && b == 123u8) { return 7u8 }
+    if (left && a == 125u8 && b == 111u8) || (!left && a == 111u8 && b == 123u8) { return 8u8 }
+    0u8
+}
+
+priv fn mmd_worded_card(text: str) -> u8 {
+    let s = std.text.ascii_lower_str(text.trim().clone())
+    if s == "only one" || s == "1" || s == "one" || s == "exactly one" { return 5u8 }
+    if s == "zero or one" || s == "one or zero" { return 6u8 }
+    if s == "one or more" || s == "one or many" || s == "many(1)" || s == "1+" { return 7u8 }
+    if s == "zero or more" || s == "zero or many" || s == "many(0)" || s == "0+" || s == "many" { return 8u8 }
+    0u8
+}
+
+/// The two entities, the heads and the line of a relation.
+priv struct MmdPair { a: str, b: str, start: u8, end: u8, line: u8 }
+
+/// `A ||--o{ B`: a mark on each side of `--` (identifying) or `..` (not).
+priv fn mmd_symbolic(s: str) -> Option<MmdPair> {
+    if s.len() < 6 { return .None }
+    for i in 2..s.len() - 3 {
+        let a = s.byte(i)
+        if s.byte(i + 1) != a || (a != 45u8 && a != 46u8) { continue }
+        let start = mmd_mark(s.byte(i - 2), s.byte(i - 1), true)
+        let end = mmd_mark(s.byte(i + 2), s.byte(i + 3), false)
+        if start == 0u8 || end == 0u8 { continue }
+        let left = s[0..i - 2].trim().clone()
+        let right = s[i + 4..s.len()].trim().clone()
+        if left.len() == 0 || right.len() == 0 { return .None }
+        return .Some(MmdPair { a: left, b: right, start, end, line: if a == 46u8 { 1u8 } else { 0u8 } })
+    }
+    .None
+}
+
+/// White space outside ASCII as a plain space.
+priv fn mmd_plain_spaces(s: str) -> str {
+    s.replace("\u{00A0}", " ").replace("\u{3000}", " ").replace("\u{2009}", " ").replace("\u{202F}", " ")
+}
+
+/// `CAR only one to zero or more DRIVER`, with `optionally to` for a dotted line.
+priv fn mmd_worded(text: str) -> Option<MmdPair> {
+    let s = mmd_plain_spaces(text).trim().clone()
+    let a = ""
+    let rest = ""
+    if s.starts_with("\"") {
+        let close: Option<u64> = try s.find_from("\"", 1)
+        if close is .Some(q) {
+            a = s[0..q + 1].clone()
+            rest = s[q + 1..s.len()].trim().clone()
+        } else {
+            return .None
+        }
+    } else {
+        let cut: u64 = 0
+        for i in 0..s.len() {
+            if cut == 0 && kit.mmd_is_space(s.byte(i)) { cut = i }
+        }
+        if cut == 0 { return .None }
+        a = s[0..cut].clone()
+        rest = s[cut..s.len()].trim().clone()
+    }
+    let words = ""
+    let b = ""
+    if rest.ends_with("\"") {
+        let i = rest.len() - 1
+        let found = false
+        while i > 0 && !found {
+            i = i - 1
+            if rest.byte(i) == 34u8 {
+                found = true
+                words = rest[0..i].trim().clone()
+                b = rest[i..rest.len()].clone()
+            }
+        }
+        if !found { return .None }
+    } else {
+        if mmd_rsplit_space(rest) is .Some(pair) {
+            words = pair.0.clone()
+            b = pair.1.clone()
+        } else {
+            return .None
+        }
+    }
+    let line: u8 = 0
+    let cut = " to "
+    let optional: Option<u64> = try words.find_from(" optionally to ", 0)
+    if optional is .Some(_) {
+        line = 1u8
+        cut = " optionally to "
+    }
+    let at: Option<u64> = try words.find_from(cut, 0)
+    if at is .Some(x) {
+        let start = mmd_worded_card(words[0..x].clone())
+        let end = mmd_worded_card(words[x + cut.len()..words.len()].clone())
+        if start == 0u8 || end == 0u8 { return .None }
+        return .Some(MmdPair { a, b, start, end, line })
+    }
+    .None
+}
+
+priv fn mmd_er_relation(mut p: MmdErParser, s: str) -> bool {
+    let lhs = s.trim().clone()
+    let label = ""
+    if mmd_label_colon(s) is .Some(c) {
+        lhs = s[0..c].trim().clone()
+        label = kit.mmd_clean_quoted(s[c + 1..s.len()].clone())
+    }
+    let pair = mmd_symbolic(lhs.clone())
+    if pair is .None { pair = mmd_worded(lhs) }
+    if pair is .Some(q) {
+        if mmd_ensure_entity(mut p, q.a.clone()) is .Some(from) {
+            if mmd_ensure_entity(mut p, q.b.clone()) is .Some(to) {
+                if !mmd_er_budget(mut p) { return false }
+                p.d.edges.push(kit.mmd_edge(from, to, label, q.line, q.start, q.end, 1))
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn mmd_er_statement(mut p: MmdErParser, s: str) -> bool {
+    if p.inside is .Some(i) {
+        if s == "}" {
+            p.inside = .None
+            return true
+        }
+        return mmd_add_attribute(mut p, i, s)
+    }
+    let word = kit.mmd_keyword(s)
+    let rest = s[word.len()..s.len()].trim().clone()
+    if word == "title" {
+        let t = kit.mmd_clean_quoted(rest)
+        if t.len() > 0 { p.d.title = t }
+        return true
+    }
+    if word == "direction" {
+        if mmd_dir_word(rest) is .Some(d) {
+            p.d.vertical = d.0
+            p.d.reverse = d.1
+            return true
+        }
+        return false
+    }
+    if word == "accTitle" || word == "accDescr" { return true }
+    if word == "classDef" { return p.sheet.class_def(rest) }
+    if word == "class" {
+        if mmd_rsplit_space(rest) is .Some(pair) {
+            for id in pair.0.split(",") { p.sheet.add_class(id.trim().clone(), pair.1.clone()) }
+            return true
+        }
+        return false
+    }
+    if word == "style" { return p.sheet.style(rest) }
+    if mmd_er_relation(mut p, s) { return true }
+    // `NAME`, `NAME["Alias"]` or `"Name with spaces"`, with a `{ … }` of attributes or not.
+    let head = s.clone()
+    let block: Option<str> = .None
+    let brace: Option<u64> = try s.find_from("{", 0)
+    if brace is .Some(at) {
+        head = s[0..at].trim().clone()
+        block = .Some(s[at + 1..s.len()].trim().clone())
+    }
+    if mmd_ensure_entity(mut p, head) is .Some(i) {
+        if block is .Some(b) {
+            if b.len() == 0 {
+                p.inside = .Some(i)
+                return true
+            }
+            // `NAME { string id }` on one line.
+            if !b.ends_with("}") { return false }
+            let inner = b[0..b.len() - 1].trim().clone()
+            if inner.len() > 0 { return mmd_add_attribute(mut p, i, inner) }
+        }
+        return true
+    }
+    false
+}
+
+/// The entity relationship diagram of a text; none when no entity reads, or past the bounds.
+pub fn mmd_parse_er(source: str) -> Option<kit.MmdErDiagram> {
+    let (lines, title) = kit.mmd_body(source)
+    if lines.len() == 0 || !lines[0].starts_with("erDiagram") { return .None }
+    let p = MmdErParser {
+        d: kit.MmdErDiagram { title: "", vertical: true, reverse: false, entities: Vec.new(), edges: Vec.new() },
+        inside: .None, sheet: kit.mmd_sheet(), attrs: 0, full: false,
+    }
+    let skipping: u64 = 0
+    for k in 0..lines.len() {
+        let line = if k == 0 { lines[0][9..lines[0].len()].trim().clone() } else { lines[k].clone() }
+        for s in kit.mmd_statements(line) {
+            if skipping > 0 {
+                if s == "}" { skipping = skipping - 1 } else if s.ends_with("{") { skipping = skipping + 1 }
+                continue
+            }
+            let entities = p.d.entities.len()
+            let edges = p.d.edges.len()
+            if !mmd_er_statement(mut p, s.clone()) {
+                if p.full { return .None }
+                while p.d.edges.len() > edges { let _e = p.d.edges.pop() ?? kit.mmd_edge(0, 0, "", 0u8, 0u8, 0u8, 1) }
+                if p.d.entities.len() > entities { let _c = p.d.entities.truncate(entities) }
+                if s.ends_with("{") { skipping = 1 }
+            }
+            if p.full { return .None }
+        }
+    }
+    if p.d.entities.len() == 0 { return .None }
+    for i in 0..p.d.entities.len() { p.d.entities[i].style = p.sheet.get(p.d.entities[i].id.clone()) }
+    if p.d.title.len() == 0 { p.d.title = title }
+    .Some(p.d)
+}
+
+pub fn mmd_er_scene(source: str, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    if kit.mmd_parse_er(source) is .Some(d) {
+        let nodes: Vec<kit.MmdNodeBox> = Vec.new()
+        for i in 0..d.entities.len() {
+            let node = kit.mmd_entity_box(d.entities[i].label.clone(), d.entities[i].attrs, style, measure)
+            mmd_paint_box(mut node, d.entities[i].style, style)
+            nodes.push(node)
+        }
+        let wires: Vec<kit.MmdWire> = Vec.new()
+        for i in 0..d.edges.len() { wires.push(mmd_entity_wire(d.edges[i])) }
+        let groups: Vec<kit.MmdGroup> = Vec.new()
+        let scene = kit.mmd_layered(nodes, wires, groups, d.vertical, d.reverse, 40.0, 52.0, 3.0, style, measure)
+        if scene is .Some(s) { return .Some(kit.mmd_titled(s, d.title.clone(), measure)) }
+    }
+    .None
+}

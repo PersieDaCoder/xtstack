@@ -1,0 +1,175 @@
+/// The cases of `graph/state_tests.rs` and `graph/lenient_tests.rs` in the `rune-mermaid` crate.
+namespace kit
+
+priv fn mmd_st(source: str) -> kit.MmdGraph {
+    kit.mmd_parse_state(source) ?? kit.MmdGraph { vertical: true, reverse: false, nodes: Vec.new(), edges: Vec.new(), groups: Vec.new() }
+}
+
+priv fn mmd_st_picture(source: str) -> Option<kit.MmdScene> {
+    kit.mmd_scene_of(source, kit.mmd_style(kit.default_theme(false), 4000.0), |t: str, _f: ui.Font| -> f32 { t.len().to_f32() * 6.0 })
+}
+
+priv fn mmd_st_has(g: kit.MmdGraph, id: str) -> bool { kit.mmd_find_node(g, id) is .Some(_) }
+
+priv fn mmd_st_node(g: kit.MmdGraph, id: str) -> kit.MmdNode {
+    let at = kit.mmd_find_node(g, id) ?? 0
+    g.nodes[at].clone()
+}
+
+/// The group of a node; 99 without one.
+priv fn mmd_st_in(g: kit.MmdGraph, id: str) -> u64 { mmd_st_node(g, id).cluster ?? 99 }
+
+/// The edges of one line kind that end at `to`, as the ids of their starts.
+priv fn mmd_st_into(g: kit.MmdGraph, to: str, line: u8) -> str {
+    let out = ""
+    for i in 0..g.edges.len() {
+        if g.edges[i].line == line && g.nodes[g.edges[i].to].id == to { out = "${out}${g.nodes[g.edges[i].from].id} " }
+    }
+    out
+}
+
+priv fn mmd_st_count(g: kit.MmdGraph, line: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.edges.len() { if g.edges[i].line == line { n = n + 1 } }
+    n
+}
+
+priv fn mmd_st_shapes(g: kit.MmdGraph, shape: kit.MmdShape) -> u64 {
+    let n: u64 = 0
+    for i in 0..g.nodes.len() { if g.nodes[i].shape == shape { n = n + 1 } }
+    n
+}
+
+test "state: transitions, pseudo states, descriptions and composites" {
+    let source = "stateDiagram-v2\ndirection LR\n[*] --> Queued\nstate \"In flight\" as Working {\nQueued --> Applying : turn starts\nApplying --> Check\nstate Check <<choice>>\nCheck --> Applied : commit landed\nCheck --> Unapplied : stalled\n}\nApplied : Card moves to Review\nApplied --> [*]"
+    let g = mmd_st(source)
+    assert !g.vertical && !g.reverse
+    assert g.groups.len() == 1 && g.groups[0].title == "In flight"
+    assert mmd_st_shapes(g, kit.MmdShape.Start) == 1 && mmd_st_shapes(g, kit.MmdShape.End) == 1
+    assert mmd_st_node(g, "Check").shape == kit.MmdShape.Diamond
+    assert mmd_st_node(g, "Applied").label == "Applied\nCard moves to Review"
+    assert mmd_st_picture(source) is .Some(_)
+}
+
+test "state: notes sit beside their state on a dotted line" {
+    let source = "stateDiagram-v2\n  Idle --> Busy\n  note right of Idle : waits here\n  note left of Busy\n    does the work\n    then stops\n  end note"
+    let g = mmd_st(source)
+    let notes: Vec<str> = Vec.new()
+    for i in 0..g.nodes.len() { if g.nodes[i].shape == kit.MmdShape.Note { notes.push(g.nodes[i].label.clone()) } }
+    assert notes.len() == 2 && notes[0] == "waits here" && notes[1] == "does the work\nthen stops"
+    assert mmd_st_count(g, 1u8) == 2
+    assert g.nodes[g.edges[1].from].id == "Idle" && g.edges[1].line == 1u8 && g.edges[1].end == 0u8
+    assert g.nodes[g.edges[2].to].id == "Busy" && g.edges[2].line == 1u8 && g.edges[2].end == 0u8
+    assert mmd_st_picture(source) is .Some(_)
+    let open = mmd_st("stateDiagram-v2\nnote right of A\n  never closed")
+    assert mmd_st_shapes(open, kit.MmdShape.Note) == 1
+}
+
+test "state: concurrent regions split a composite" {
+    let source = "stateDiagram-v2\n  [*] --> Active\n  state Active {\n    [*] --> NumOff\n    NumOff --> NumOn\n    --\n    [*] --> CapsOff\n    CapsOff --> CapsOn\n    --\n    [*] --> ScrollOff\n  }\n  Active --> Done"
+    let g = mmd_st(source)
+    assert g.groups.len() == 4
+    for i in 1..4u64 { assert (g.groups[i].parent ?? 99) == 0 }
+    assert mmd_st_in(g, "NumOn") == 1 && mmd_st_in(g, "CapsOn") == 2 && mmd_st_in(g, "ScrollOff") == 3
+    assert mmd_st_node(g, "Done").cluster is .None
+    assert !mmd_st_has(g, "Active")
+    assert mmd_st_into(g, "Done", 0u8) == "NumOn "
+    assert mmd_st_into(g, "Done", 3u8) == "CapsOn ScrollOff "
+    let held: u64 = 0
+    for i in 0..g.edges.len() {
+        let from = g.nodes[g.edges[i].from].clone()
+        if g.edges[i].line == 3u8 && from.shape == kit.MmdShape.Start && from.cluster is .None { held = held + 1 }
+    }
+    assert held == 2
+    assert mmd_st_picture(source) is .Some(_)
+    let back = mmd_st("stateDiagram-v2\n  [*] --> Busy\n  state Busy {\n    [*] --> A\n    --\n    [*] --> B\n  }\n  Busy --> Check\n  Check --> Busy : retry")
+    assert mmd_st_count(back, 3u8) == 2
+}
+
+test "state: fork, join and choice" {
+    let source = "stateDiagram-v2\n  state f <<fork>>\n  state j <<join>>\n  state c <<choice>>\n  [*] --> f\n  f --> A\n  f --> B\n  A --> j\n  B --> j\n  j --> c\n  c --> [*]"
+    let g = mmd_st(source)
+    assert mmd_st_node(g, "f").shape == kit.MmdShape.Bar && mmd_st_node(g, "j").shape == kit.MmdShape.Bar
+    assert mmd_st_node(g, "c").shape == kit.MmdShape.Diamond
+    assert mmd_st_picture(source) is .Some(_)
+}
+
+test "state: only sources where nothing reads are rejected" {
+    for source in ["stateDiagram-v2", "stateDiagram\n}", "stateDiagram-v2\n-->\n--"] {
+        assert mmd_st_picture(source) is .None
+    }
+}
+
+test "state: a statement that does not read is skipped with its body" {
+    let open = mmd_st("stateDiagram-v2\nstate Open {\n  A --> B")
+    assert open.nodes.len() == 2 && open.edges.len() == 1 && open.groups.len() == 1
+    let diagonal = mmd_st("stateDiagram-v2\ndirection diagonal\nA --> B")
+    assert diagonal.vertical && diagonal.edges.len() == 1
+    let unnamed = mmd_st("stateDiagram-v2\nstate \"no id\" {\n  A --> B\n}\nC --> A")
+    assert unnamed.groups[0].title == "no id"
+    assert mmd_st_node(unnamed, "C").cluster is .None
+    assert mmd_st_in(unnamed, "A") == 0 && mmd_st_in(unnamed, "B") == 0
+    let bad = mmd_st("stateDiagram-v2\nstate Outer {\n  state Bad<<x {\n    A --> B\n  }\n  C --> D\n}\nE --> F")
+    assert !mmd_st_has(bad, "A")
+    assert mmd_st_in(bad, "C") == 0
+    assert mmd_st_has(bad, "E") && mmd_st_node(bad, "E").cluster is .None
+}
+
+test "state: every prefix draws or falls back" {
+    let source = "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy : prompt\n  Busy --> Idle : done\n  Idle --> [*]"
+    let drawn: u64 = 0
+    for end in 0..source.len() + 1 {
+        if mmd_st_picture(source[0..end].clone()) is .Some(_) { drawn = drawn + 1 }
+    }
+    assert drawn > 0
+}
+
+test "state: composites named before they are declared keep valid ends" {
+    let nested = "stateDiagram-v2\n  [*] --> Outer\n  state Outer {\n    Inner\n    state Inner {\n      Leaf\n    }\n  }\n  Outer --> Done"
+    let g = mmd_st(nested)
+    assert !mmd_st_has(g, "Outer") && !mmd_st_has(g, "Inner")
+    assert mmd_st_into(g, "Done", 0u8) == "Leaf "
+    assert g.nodes[g.edges[0].from].shape == kit.MmdShape.Start && g.nodes[g.edges[0].to].id == "Leaf"
+    assert mmd_st_picture(nested) is .Some(_)
+    let empty = "stateDiagram-v2\n  [*] --> Outer\n  state Outer {\n    Inner\n    state Inner {\n    }\n  }"
+    let h = mmd_st(empty)
+    assert mmd_st_has(h, "Outer") && mmd_st_has(h, "Inner")
+    assert g.edges.len() == 2 && h.nodes[h.edges[0].to].id == "Outer"
+    assert mmd_st_picture(empty) is .Some(_)
+    let mutual = "stateDiagram-v2\n  Start --> A\n  state A {\n    B\n  }\n  state B {\n    A\n  }"
+    let m = mmd_st(mutual)
+    assert mmd_st_has(m, "A") && mmd_st_has(m, "B")
+    assert m.nodes[m.edges[0].to].id == "A"
+    assert mmd_st_picture(mutual) is .Some(_)
+}
+
+// `state.rs`: `max_descs = self.max_items.saturating_mul(4)`, and `max_items` is 400.
+test "state: descriptions keep their entity semicolons, and 1600 of them is the most" {
+    let g = mmd_st("stateDiagram-v2\n  Busy : read &amp; write #59; sync\n  Busy : &lt;ok&gt; #quot;yes#quot; &apos;go&apos; #35;1")
+    assert mmd_st_node(g, "Busy").label == "Busy\nread & write ; sync\n<ok> \"yes\" 'go' #1"
+    let many = "stateDiagram-v2\n  A :   "
+    for _i in 0..1600u64 { many = "${many}\n  A : d" }
+    assert kit.mmd_parse_state(many) is .Some(_)
+    assert kit.mmd_parse_state("${many}\n  A : d") is .None
+}
+
+// `lr_composite_state_contains_self_loops_below_title_band`.
+test "state: loops in a sideways composite stay under its title" {
+    let s = mmd_st_picture("stateDiagram-v2\n  direction LR\n  state \"Working\" as W {\n    Idle --> Busy\n    Busy --> Done\n    Idle --> Idle : wait\n    Busy --> Busy : poll\n    Busy --> Busy : retry\n    Done --> Done : hold\n  }")
+    if s is .Some(x) {
+        let title: f32 = -1.0
+        for i in 0..x.labels.len() { if x.labels[i].text == "Working" { title = x.labels[i].y + x.labels[i].h } }
+        assert title > 0.0
+        let found: u64 = 0
+        for i in 0..x.labels.len() {
+            let text = x.labels[i].text.clone()
+            if text == "wait" || text == "poll" || text == "retry" || text == "hold" {
+                found = found + 1
+                assert x.labels[i].y > title
+            }
+        }
+        assert found == 4
+    } else {
+        assert false
+    }
+}

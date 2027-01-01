@@ -123,6 +123,10 @@ const MMD_TITLE_Y: f32 = 7.0
 /// A diagram wider than this share of its room turns from sideways to downward.
 const MMD_TURN_BELOW: f32 = 0.78
 
+/// The room round a subgraph. Each kind of diagram has its own: flowcharts and states (36 and 34 between
+/// nodes) 14, classes, entities and requirements (38 and 40) 16, and C4 diagrams (44) 20.
+priv fn mmd_cluster_gap(node_sp: f32) -> f32 { if node_sp >= 44.0 { 20.0 } else if node_sp >= 38.0 { 16.0 } else { 14.0 } }
+
 /// A point of the layout on the screen: a sideways diagram is laid out downward and then turned on its side.
 priv fn mmd_screen(p: ui.canvas.Pt, across: bool) -> ui.canvas.Pt { if across { kit.mmd_pt(p.y, p.x) } else { p } }
 
@@ -230,11 +234,12 @@ priv fn mmd_draw_in(nodes: [kit.MmdNodeBox], wires: [kit.MmdWire], groups: [kit.
             lead_y: if across { 0.0 } else { lead },
             min_w: if across { 0.0 } else { least },
             min_h: if across { least } else { 0.0 },
+            gap: mmd_cluster_gap(node_sp),
         })
         parents.push(groups[i].parent)
         titles.push(t)
     }
-    let placed = kit.mmd_layout(sizes, links, node_hull, hulls, node_sp, rank_sp, across, turned)
+    let placed = kit.mmd_layout(sizes, links, node_hull, hulls, node_sp, rank_sp, across, flip, turned)
     let router = kit.MmdRouter {
         centers: kit.mmd_points(placed.centers), sizes: kit.mmd_points(sizes), shapes: Vec.new(), outlines: Vec.new(),
         froms: Vec.new(), tos: Vec.new(), paths: Vec.new(), labels: Vec.new(), boxes: kit.mmd_points(lanes),
@@ -315,7 +320,30 @@ priv fn mmd_draw_in(nodes: [kit.MmdNodeBox], wires: [kit.MmdWire], groups: [kit.
     }
     kit.mmd_fan(mut router)
     let routes: Vec<kit.MmdRoute> = Vec.new()
-    for i in 0..wires.len() { routes.push(kit.mmd_route(router, i, mmd_inset(wires[i].start), mmd_inset(wires[i].end))) }
+    for i in 0..wires.len() {
+        if wires[i].from != wires[i].to {
+            routes.push(kit.mmd_route(router, i, mmd_inset(wires[i].start), mmd_inset(wires[i].end)))
+            continue
+        }
+        // A loop beside its node, drawn on screen and turned back into the axes of the layout.
+        let v = wires[i].from
+        let ctr = mmd_screen(placed.centers[v], across)
+        let outline = kit.mmd_node_outline(router.shapes[v], ctr, kit.mmd_pt(nodes[v].w, nodes[v].h), radius)
+        let slot = kit.MmdLoop { side: 0u8, offset: 0.0, rail: 0.0 }
+        if i < placed.loops.len() { slot = placed.loops[i] ?? slot }
+        let lap = kit.mmd_loop_route(ctr, nodes[v].w, nodes[v].h, outline, slot, mmd_inset(wires[i].start), mmd_inset(wires[i].end))
+        let curve: Vec<ui.canvas.Pt> = Vec.new()
+        for k in 0..lap.curve.len() { curve.push(mmd_screen(lap.curve[k], across)) }
+        let label: Option<ui.canvas.Pt> = if boxes[i].x > 0.0 { .Some(mmd_screen(kit.mmd_loop_label(ctr, nodes[v].w, nodes[v].h, slot, boxes[i].x, boxes[i].y), across)) } else { .None }
+        routes.push(kit.MmdRoute {
+            curve,
+            tip_start: mmd_screen(lap.tip_start, across),
+            tip_end: mmd_screen(lap.tip_end, across),
+            dir_start: mmd_screen(lap.dir_start, across),
+            dir_end: mmd_screen(lap.dir_end, across),
+            label,
+        })
+    }
     // The gap that each label opens in the lines.
     let gaps: Vec<ui.Rect> = Vec.new()
     for i in 0..wires.len() {
@@ -360,6 +388,7 @@ priv fn mmd_draw_in(nodes: [kit.MmdNodeBox], wires: [kit.MmdWire], groups: [kit.
         let col = if wires[i].style.stroke is .Some(s) { kit.mmd_adapt_stroke(style.line, s, dark) } else { style.line }
         let usual: f32 = if wires[i].line == 2u8 { 2.75 } else { 1.5 }
         let width: f32 = wires[i].style.width ?? usual
+        let first_op = c.ops.len()
         if wires[i].line != 3u8 {
             for k in 0..runs.len() {
                 if wires[i].line == 1u8 {
@@ -372,13 +401,29 @@ priv fn mmd_draw_in(nodes: [kit.MmdNodeBox], wires: [kit.MmdWire], groups: [kit.
             mmd_head_at(mut c, wires[i].start, mmd_screen(routes[i].tip_start, across), mmd_screen(routes[i].dir_start, across), width, col, style)
         }
         let g = gaps[i]
+        let end_op = c.ops.len()
+        let behind = mmd_back(groups, nodes[wires[i].from].cluster, nodes[wires[i].to].cluster, style)
+        c.traces.push(kit.MmdTrace {
+            from: wires[i].from,
+            to: wires[i].to,
+            first: first_op,
+            end: end_op,
+            ink: col,
+            label: if g.w > 0.0 { .Some(ui.Rect.new(g.x + 1.0, g.y + 1.0, g.w - 2.0, g.h - 2.0)) } else { .None },
+            back: kit.mmd_over_linear(kit.mmd_alpha(style.text, 0.05), behind),
+        })
         if g.w > 0.0 {
             let back = mmd_back(groups, nodes[wires[i].from].cluster, nodes[wires[i].to].cluster, style)
-            c.fill(kit.mmd_rounded_rect(g.x + 1.0, g.y + 1.0, g.x + g.w - 1.0, g.y + g.h - 1.0, 4.0), kit.mmd_over_linear(kit.mmd_alpha(style.text, 0.05), back))
+            // The words of a loop stand beside it, on no chip.
+            if wires[i].from != wires[i].to { c.fill(kit.mmd_rounded_rect(g.x + 1.0, g.y + 1.0, g.x + g.w - 1.0, g.y + g.h - 1.0, 4.0), kit.mmd_over_linear(kit.mmd_alpha(style.text, 0.05), back)) }
             c.label(kit.mmd_copy(labels[i]), kit.mmd_pt(g.x + g.w / 2.0, g.y + g.h / 2.0), font, kit.mmd_alpha(style.text, style.text.a * 0.86), 1u8)
         }
     }
-    for i in 0..nodes.len() { kit.mmd_draw_node(mut c, nodes[i], mmd_screen(placed.centers[i], across), style, radius) }
+    for i in 0..nodes.len() {
+        let at = mmd_screen(placed.centers[i], across)
+        kit.mmd_draw_node(mut c, nodes[i], at, style, radius)
+        c.regions.push(kit.MmdRegion { node: i, box_of: ui.Rect.new(at.x - nodes[i].w / 2.0, at.y - nodes[i].h / 2.0, nodes[i].w, nodes[i].h) })
+    }
     c
 }
 

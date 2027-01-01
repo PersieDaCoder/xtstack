@@ -4,14 +4,16 @@ namespace gui
 /// The demo with one of my active tasks open, and a writer in place of the demo.
 priv fn flow_app(fits: fn(core.WorkItem) -> bool) -> App needs { std.sys.Clock } {
     let app = App.demo()
-    let tx = Tx {}
     for i in 0..app.items.len() {
-        if fits(app.items[i].clone()) {
-            app.select_item(i, mut tx)
-            app.open_item(i, mut tx)
-            break
-        }
+        if fits(app.items[i].clone()) { return flow_app_at(move app, i) }
     }
+    assert false
+}
+
+priv fn flow_app_at(move app: App, at: u64) -> App needs { std.sys.Clock } {
+    let tx = Tx {}
+    app.select_item(at, mut tx)
+    app.open_item(at, mut tx)
     app.mode = .Live
     app.keyring.book = book()
     app.keyring.loaded = true
@@ -228,4 +230,374 @@ test "a comment is reviewed, sent and kept until it is saved" {
     }
 }
 
-priv fn flow_three(item: core.WorkItem) -> bool needs { std.sys.Clock } { item_detail(snapshot().work_items, item).comments.len() == 3 }
+
+/// The demo with the item of three comments open.
+priv fn flow_app_three() -> App needs { std.sys.Clock } {
+    let app = App.demo()
+    let items = snapshot().work_items
+    for i in 0..app.items.len() {
+        if item_detail(items, app.items[i].clone()).comments.len() == 3 { return flow_app_at(move app, i) }
+    }
+    assert false
+}
+
+test "own comments can be changed and deleted, and others cannot" {
+    provide { std.sys.Clock.Fixed } {
+        let app = flow_app_three()
+        let page = Page.sized(app, 1440.0, 2200.0)
+        let item = flow_item(page)
+        let key = page.seat.app.selected.clone() ?? ""
+        let .Some(form) = page.seat.app.forms.lookup(key) else { assert false }
+        let comments = form.comments.clone()
+        let at: u64 = 0
+        let own: u64 = 0
+        for i in 0..comments.len() {
+            if comments[i].mine { at = i }
+            if page.has("comment-change-${i}") { own += 1 }
+        }
+        assert comments.len() == 3 && own == 1
+        page.click("comment-change-${at}")
+        assert page.focused("comment-edit") && page.typing()
+        page.typed("X")
+        page.click("comment-save")
+        page.click("plan-confirm")
+        let .EditComment { spot, comment, version, html } = flow_last(page) else { assert false }
+        assert spot == flow_spot(item.clone()) && comment == comments[at].id && version == 1u32
+        assert html.contains("X") && html.contains("<li>Update the filter</li>")
+        flow_answer(mut page, .Err(flow_refused(false)))
+        page.click("plan-cancel")
+        page.click("comment-cancel")
+        page.click("comment-delete-${at}")
+        assert page.under("plan-warn").contains("does not come back")
+        page.click("plan-confirm")
+        let .DeleteComment { spot: where, comment: gone } = flow_last(page) else { assert false }
+        assert where == flow_spot(item) && gone == comments[at].id
+    }
+}
+
+test "a mention sends the id of the person" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        page.click("comment-new")
+        page.typed("Hi ")
+        flow_pick(mut page, "mention-comment-new", "Kim")
+        page.click("comment-add")
+        page.click("plan-confirm")
+        let .Comment { spot, html } = flow_last(page) else { assert false }
+        let kim = person("Kim Example")
+        assert spot == flow_spot(item) && html.contains("data-vss-mention=\"version:2.0,${kim.id}\">@Kim Example</a>")
+    }
+}
+
+/// Puts a picture of the clipboard into the new comment.
+priv fn flow_paste(mut p: Page) {
+    let _ = p.seat.app.paste_into(.Comment, Pasted { image: .Some([1u8, 2u8, 3u8]) }, mut p.seat.tx)
+    p.settle()
+}
+
+test "a pasted picture is uploaded first, and only once" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        page.click("comment-new")
+        page.typed("See ")
+        flow_paste(mut page)
+        page.click("comment-add")
+        page.click("plan-confirm")
+        let .UploadFile { place, file } = flow_last(page) else { assert false }
+        assert place == flow_spot(item.clone()).place && file.name.starts_with("screenshot-") && file.url.is_none() && file.bytes.len() == 3
+        let url = "https://dev.azure.com/${item.org}/_apis/wit/attachments/1?fileName=shot.png"
+        flow_answer(mut page, .Ok(.File(core.FileRef { url: url.clone(), name: "shot.png", size: 1u64 })))
+        let .Comment { spot, html } = flow_last(page) else { assert false }
+        assert html.contains(url) && !html.contains("local:")
+        flow_answer(mut page, .Err(flow_refused(false)))
+        page.click("plan-confirm")
+        let uploads: u64 = 0
+        for write in flow_sent(page) {
+            if write is .UploadFile { .. } { uploads += 1 }
+        }
+        assert uploads == 1 && flow_sent(page).len() == 3
+    }
+}
+
+test "a failed upload sends no comment and keeps the text" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("comment-new")
+        page.typed("See ")
+        flow_paste(mut page)
+        page.click("comment-add")
+        page.click("plan-confirm")
+        flow_answer(mut page, .Err(flow_refused(true)))
+        assert page.under("send-error").contains("nothing was saved")
+        for write in flow_sent(page) { assert write is .UploadFile { .. } }
+        page.click("plan-cancel")
+        let .Some(talk) = page.seat.app.talk() else { assert false }
+        assert talk.text.value.contains("See")
+    }
+}
+
+test "files are attached through a review, and only the rest is sent again" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        page.seat.app.files_read(.Attach, [PickedFile { name: "log.txt", got: .Ok([68u8, 69u8, 77u8, 79u8]) }], mut page.seat.tx)
+        page.settle()
+        assert page.under("plan-dialog").contains("log.txt, 1 KB")
+        page.click("plan-confirm")
+        let .AttachFiles { spot, rev, files } = flow_last(page) else { assert false }
+        assert spot == flow_spot(item.clone()) && rev == item.rev && files.len() == 1 && files[0].name == "log.txt" && files[0].url.is_none()
+        let half = core.Upload { name: "log.txt", bytes: [68u8, 69u8, 77u8, 79u8], url: .Some("https://dev.azure.com/x") }
+        flow_answer(mut page, .Err(core.WriteError.NotAttached { files: [half], cause: flow_refused(false) }))
+        page.click("plan-confirm")
+        let .AttachFiles { spot: again, rev: same, files: rest } = flow_last(page) else { assert false }
+        assert again == flow_spot(item) && same == rev && rest.len() == 1 && rest[0].url == .Some("https://dev.azure.com/x")
+    }
+}
+
+test "a file is removed with the update" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        let key = page.seat.app.selected.clone() ?? ""
+        let .Some(form) = page.seat.app.forms.lookup(key) else { assert false }
+        let url = form.files[0].url.clone()
+        page.click("file-remove-0")
+        let patch = flow_update(mut page)
+        assert patch.id == item.id && patch.links.len() == 1 && patch.links[0] == core.LinkEdit.Remove { rel: "AttachedFile", url }
+    }
+}
+
+/// The demo as a scene of the screenshot program opens it.
+priv fn flow_scene(name: str) -> Page needs { std.sys.Clock } {
+    let app = App.demo()
+    let tx = Tx {}
+    let known = scene_apply(name, mut app, mut tx)
+    assert known
+    Page.sized(app, 1440.0, 2200.0)
+}
+
+test "an unreadable item hides the form and delete until retry" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_scene("item-error")
+        for key in ["edit-title", "description-edit", "criteria-edit", "pick-assignee", "edit-remaining", "item-parent"] {
+            assert !page.has(key)
+        }
+        assert page.has("item-error") && page.has("item-retry") && page.has("item-error-note")
+        assert page.under("item-error-note").contains("list row")
+        assert !page.says("rev 4")
+        assert page.disabled("review-changes")
+        page.click("more-actions")
+        assert page.disabled("delete-item")
+        page.press(.Escape)
+        page.click("item-retry")
+        assert !page.has("item-error")
+        assert page.has("edit-title") && page.has("description-edit") && page.has("pick-assignee")
+    }
+}
+
+test "an unknown link id is rejected before it enters the draft" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_scene("item-followed")
+        page.click("link-add")
+        page.typed("99999")
+        page.click("link-ok")
+        assert flow_notice(page).contains("99999") && flow_notice(page).contains("not found")
+        let .Some(draft) = page.seat.app.draft.clone() else { assert false }
+        assert draft.links.is_empty() && page.has("link-text")
+    }
+}
+
+test "a blank comment edit disables save and says why" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_scene("item-followed")
+        let change = ""
+        for i in 0..8 {
+            if page.has("comment-change-${i}") {
+                change = "comment-change-${i}"
+                break
+            }
+        }
+        assert !change.is_empty()
+        page.click(change)
+        page.click("comment-edit")
+        page.cmd(.Char { ch: 'a' })
+        page.typed("   ")
+        assert page.disabled("comment-save")
+        assert page.under("comment-edit-problem").contains("Write a comment")
+        page.click("comment-save")
+        assert !page.has("plan-dialog")
+        page.click("comment-edit")
+        page.typed("x")
+        assert !page.disabled("comment-save")
+    }
+}
+
+test "the item shows its parent once, and Completed Work on one line" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_scene("item-followed")
+        let key = page.seat.app.selected.clone() ?? ""
+        let parents: u64 = 0
+        for text in page.under("item-side-${key}").split("\n") {
+            if text == "Parent" { parents += 1 }
+        }
+        assert parents == 1
+        assert !page.has("item-parent") && page.has("pick-parent") && page.has("parent")
+        assert page.says("Completed Work")
+    }
+}
+
+priv fn flow_draft(p: Page) -> Draft {
+    let .Some(draft) = p.seat.app.draft.clone() else { assert false }
+    draft
+}
+
+priv fn flow_story(item: core.WorkItem) -> bool { item.kind == "User Story" && item.state == "Active" }
+
+test "a child is opened and left again, the id is copied, and Back returns to the list" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_scene("item")
+        let first = page.seat.app.selected.clone() ?? ""
+        page.click("child-0")
+        assert (page.seat.app.selected.clone() ?? "") != first
+        page.click("item-trail")
+        assert (page.seat.app.selected.clone() ?? "") == first
+        page.click("item-id")
+        assert flow_notice(page).starts_with("Copied ")
+        page.click("item-back")
+        assert !page.has("item-id")
+    }
+}
+
+test "Tab takes the estimate, and a tag and a change can be taken out again" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("edit-remaining")
+        page.cmd(.Char { ch: 'a' })
+        page.press(.Backspace)
+        page.click("edit-estimate")
+        page.cmd(.Char { ch: 'a' })
+        page.typed("7")
+        page.click("edit-remaining")
+        page.press(.Tab)
+        assert flow_draft(page).remaining.value == "7"
+        let tags = flow_draft(page).tags.len()
+        assert tags > 0
+        page.click("pick-tag-has-0")
+        assert flow_draft(page).tags.len() == tags - 1
+        page.click("review-changes")
+        assert page.under("review").contains("Tags")
+        page.click("review-cancel")
+        assert !page.has("review-confirm") && flow_sent(page).is_empty()
+    }
+}
+
+test "a link gets the chosen relation, and can be undone before the send" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("link-add")
+        page.click("link-cancel")
+        assert !page.has("link-text")
+        page.click("link-add")
+        page.click("link-rel")
+        page.click("link-rel-1")
+        let .Some(linker) = page.seat.app.linker.clone() else { assert false }
+        assert linker.rel == 1u64
+        page.click("link-text")
+        page.typed("https://example.com/notes")
+        page.press(.Enter)
+        assert flow_draft(page).links.len() == 1
+        page.click("new-link-0-undo")
+        assert flow_draft(page).links.is_empty()
+    }
+}
+
+test "the child buttons open the add form and the split form" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_story)
+        page.click("child-add")
+        assert page.seat.app.create.is_some()
+        let other = flow_page(flow_story)
+        other.click("break-down")
+        assert other.seat.app.split.is_some()
+    }
+}
+
+test "the bold tool and the link tool change the comment that goes out" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("comment-new")
+        page.typed("see ")
+        page.click("comment-new-bold")
+        page.typed("this")
+        page.click("comment-new-bold")
+        page.typed(" page")
+        page.click("comment-new-link")
+        page.click("link-url")
+        page.typed("https://example.com/a")
+        page.click("link-set")
+        page.click("comment-add")
+        page.click("plan-confirm")
+        let .Comment { spot, html } = flow_last(page) else { assert false }
+        dbg("html ${html}")
+        assert html.contains("<strong>this</strong>") && html.contains("https://example.com/a")
+    }
+}
+
+test "the divider between the text and the fields is dragged" {
+    provide { std.sys.Clock.Fixed } {
+        let page = Page.sized(flow_app(flow_mine), 1440.0, 900.0)
+        let before = page.rect("item-side-pane").w
+        let grip = page.rect("grip")
+        let x = grip.x + grip.w / 2.0
+        let y = grip.y + grip.h / 2.0
+        page.scene.input_with(mut page.seat, ui.Input.Move { x, y }, seat_draw, seat_on)
+        page.scene.input_with(mut page.seat, ui.Input.Down { x, y }, seat_draw, seat_on)
+        page.scene.input_with(mut page.seat, ui.Input.Move { x: x - 60.0, y }, seat_draw, seat_on)
+        page.scene.input_with(mut page.seat, ui.Input.Up { x: x - 60.0, y }, seat_draw, seat_on)
+        page.settle()
+        assert page.rect("item-side-pane").w > before + 30.0
+    }
+}
+
+test "delete needs the id typed, and Cancel sends nothing" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        page.click("more-actions")
+        page.click("delete-item")
+        assert page.disabled("delete-confirm")
+        page.typed("${item.id + 1u32}")
+        assert page.disabled("delete-confirm")
+        page.click("delete-cancel")
+        assert !page.has("delete-confirm") && flow_sent(page).is_empty()
+        page.click("more-actions")
+        page.click("delete-item")
+        page.typed("${item.id}")
+        page.click("delete-confirm")
+        let .Delete { spot, rev } = flow_last(page) else { assert false }
+        assert spot == flow_spot(item.clone()) && rev == item.rev
+    }
+}
+
+test "the file buttons ask the host for a file dialog" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("file-attach")
+        page.click("file-save-0")
+        let picks: u64 = 0
+        let saves: u64 = 0
+        for effect in page.seat.tx.effects {
+            if effect is .PickFiles { ticket, many } { picks += 1 }
+            if effect is .PickSave { ticket, name } { saves += 1 }
+        }
+        assert picks == 1 && saves == 1
+        page.click("file-open-0")
+        let opened: u64 = 0
+        for effect in page.seat.tx.effects {
+            if effect is .OpenUrl(url) { opened += 1 }
+        }
+        assert opened == 1
+    }
+}

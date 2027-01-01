@@ -1,0 +1,470 @@
+/// Requirement diagrams and C4 diagrams: ports of `graph/requirement.rs` and `graph/c4.rs`.
+namespace kit
+
+const MMD_NEED_ITEMS: u64 = 400
+const MMD_C4_NEST: u64 = 8
+
+/// A requirement, an element, or a name that is only related (an empty kind).
+pub struct MmdNeed {
+    pub name: str
+    pub kind: str
+    /// `Key: value` rows.
+    pub fields: Vec<str>
+    pub style: kit.MmdNodeStyle
+}
+
+pub struct MmdNeeds {
+    pub vertical: bool
+    pub reverse: bool
+    pub nodes: Vec<kit.MmdNeed>
+    pub edges: Vec<kit.MmdEdge>
+}
+
+/// What follows the word `w` that starts a line.
+priv fn mmd_after_word(line: str, w: str) -> Option<str> {
+    if !line.starts_with(w) { return .None }
+    if line.len() > w.len() && !kit.mmd_is_space(line.byte(w.len())) { return .None }
+    .Some(line[w.len()..line.len()].trim().clone())
+}
+
+/// The first word and the rest of a text.
+priv fn mmd_need_two(text: str) -> Option<(str, str)> {
+    for i in 0..text.len() {
+        if kit.mmd_is_space(text.byte(i)) { return .Some((text[0..i].clone(), text[i + 1..text.len()].trim().clone())) }
+    }
+    .None
+}
+
+priv fn mmd_need_node(mut d: kit.MmdNeeds, mut sheet: kit.MmdSheet, raw: str) -> u64 {
+    let name = raw.clone()
+    let class = ""
+    let colons: Option<u64> = try raw.find_from(":::", 0)
+    if colons is .Some(at) {
+        name = raw[0..at].clone()
+        class = raw[at + 3..raw.len()].trim().clone()
+    }
+    name = kit.mmd_clean_quoted(name)
+    let found = d.nodes.len()
+    for i in 0..d.nodes.len() { if d.nodes[i].name == name { found = i } }
+    if found == d.nodes.len() { d.nodes.push(kit.MmdNeed { name: name.clone(), kind: "", fields: Vec.new(), style: kit.MmdNodeStyle {} }) }
+    if class.len() > 0 { sheet.add_class(name, class) }
+    found
+}
+
+/// The first letter upper case, the rest lower case.
+priv fn mmd_titled_value(text: str) -> str {
+    let out = ""
+    let first = true
+    for c in text.chars() {
+        std.text.push_char(mut out, if first { std.text.upper_char(c) } else { std.text.lower_char(c) })
+        first = false
+    }
+    out
+}
+
+/// The row of a field of a requirement or an element; empty for a key that is not one.
+priv fn mmd_field_row(key: str, value: str) -> str {
+    let k = std.text.ascii_lower_str(key.clone())
+    if k == "id" { return "ID: ${value}" }
+    if k == "text" { return "Text: ${value}" }
+    if k == "type" { return "Type: ${value}" }
+    if k == "docref" { return "Doc Ref: ${value}" }
+    let word = mmd_titled_value(value)
+    if k == "risk" { return "Risk: ${word}" }
+    if k == "verifymethod" { return "Verification: ${word}" }
+    ""
+}
+
+/// The source, the relationship and the target of `a - satisfies -> b` or `b <- satisfies - a`.
+priv fn mmd_need_relation(line: str) -> Option<(str, str, str)> {
+    let from = ""
+    let mid = ""
+    let to = ""
+    let right: Option<u64> = try line.find_from("->", 0)
+    if right is .Some(at) {
+        let left = line[0..at].clone()
+        to = line[at + 2..line.len()].clone()
+        let i = left.len()
+        let cut = false
+        while i > 0 && !cut {
+            i = i - 1
+            if left.byte(i) == 45u8 {
+                cut = true
+                from = left[0..i].clone()
+                mid = left[i + 1..left.len()].clone()
+            }
+        }
+        if !cut { return .None }
+    } else {
+        let back: Option<u64> = try line.find_from("<-", 0)
+        if back is .Some(at) {
+            to = line[0..at].clone()
+            let tail = line[at + 2..line.len()].clone()
+            let dash: Option<u64> = try tail.find_from("-", 0)
+            if dash is .Some(d) {
+                mid = tail[0..d].clone()
+                from = tail[d + 1..tail.len()].clone()
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    let word = std.text.ascii_lower_str(mid.trim().clone())
+    let known: [str] = ["contains", "copies", "derives", "satisfies", "verifies", "refines", "traces"]
+    let a = from.trim().clone()
+    let b = to.trim().clone()
+    if a.len() == 0 || b.len() == 0 { return .None }
+    for rel in known { if word == rel { return .Some((a, rel.clone(), b)) } }
+    .None
+}
+
+priv fn mmd_need_kind(line: str) -> Option<(str, str)> {
+    let kinds: [(str, str)] = [("requirement", "Requirement"), ("functionalRequirement", "Functional Requirement"),
+        ("interfaceRequirement", "Interface Requirement"), ("performanceRequirement", "Performance Requirement"),
+        ("physicalRequirement", "Physical Requirement"), ("designConstraint", "Design Constraint"), ("element", "Element")]
+    for kind in kinds {
+        if mmd_after_word(line, kind.0) is .Some(rest) { return .Some((kind.1.clone(), rest)) }
+    }
+    .None
+}
+
+/// The requirement diagram of a text; none when nothing reads, or past the bounds.
+pub fn mmd_parse_needs(source: str) -> Option<kit.MmdNeeds> {
+    let (lines, _title) = kit.mmd_body(source)
+    if lines.len() == 0 || !lines[0].starts_with("requirementDiagram") { return .None }
+    let d = kit.MmdNeeds { vertical: true, reverse: false, nodes: Vec.new(), edges: Vec.new() }
+    let sheet = kit.mmd_sheet()
+    let open: Option<u64> = .None
+    let fields: u64 = 0
+    for k in 1..lines.len() {
+        let line = lines[k].trim().clone()
+        if line.len() == 0 { continue }
+        if open is .Some(i) {
+            let closes = line.ends_with("}")
+            let text = if closes { line[0..line.len() - 1].trim().clone() } else { line }
+            let colon: Option<u64> = try text.find_from(":", 0)
+            if colon is .Some(c) {
+                let row = mmd_field_row(text[0..c].trim().clone(), kit.mmd_clean_quoted(text[c + 1..text.len()].clone()))
+                if row.len() > 0 {
+                    fields = fields + 1
+                    if fields > MMD_NEED_ITEMS * 4 { return .None }
+                    d.nodes[i].fields.push(row)
+                }
+            }
+            if closes { open = .None }
+            continue
+        }
+        if mmd_after_word(line, "direction") is .Some(rest) {
+            if rest == "TB" || rest == "TD" || rest == "BT" || rest == "LR" || rest == "RL" {
+                d.vertical = rest != "LR" && rest != "RL"
+                d.reverse = rest == "BT" || rest == "RL"
+            }
+        } else if mmd_after_word(line, "classDef") is .Some(rest) {
+            let _read = sheet.class_def(rest)
+        } else if mmd_after_word(line, "class") is .Some(rest) {
+            if mmd_need_two(rest) is .Some(pair) {
+                for name in pair.0.split(",") { sheet.add_class(kit.mmd_clean_quoted(name.clone()), pair.1.clone()) }
+            }
+        } else if mmd_after_word(line, "style") is .Some(rest) {
+            let _read = sheet.style(rest)
+        } else if mmd_need_kind(line) is .Some(found) {
+            let rest = found.1.clone()
+            if !rest.ends_with("{") { continue }
+            let name = rest[0..rest.len() - 1].trim().clone()
+            if name.len() == 0 { continue }
+            let i = mmd_need_node(mut d, mut sheet, name)
+            d.nodes[i].kind = found.0.clone()
+            open = .Some(i)
+        } else if mmd_need_relation(line) is .Some(rel) {
+            let a = mmd_need_node(mut d, mut sheet, rel.0.clone())
+            let b = mmd_need_node(mut d, mut sheet, rel.2.clone())
+            let contains = rel.1 == "contains"
+            let word = rel.1.clone()
+            d.edges.push(kit.mmd_edge(a, b, "«${word}»", if contains { 0u8 } else { 1u8 }, if contains { 9u8 } else { 0u8 }, if contains { 0u8 } else { 1u8 }, 1))
+        }
+        if d.nodes.len() + d.edges.len() > MMD_NEED_ITEMS { return .None }
+    }
+    if d.nodes.len() == 0 { return .None }
+    for i in 0..d.nodes.len() { d.nodes[i].style = sheet.get(d.nodes[i].name.clone()) }
+    .Some(d)
+}
+
+pub fn mmd_requirement_scene(source: str, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    if kit.mmd_parse_needs(source) is .Some(d) {
+        let nodes: Vec<kit.MmdNodeBox> = Vec.new()
+        let none: Vec<str> = Vec.new()
+        for i in 0..d.nodes.len() {
+            let node = kit.mmd_class_box(d.nodes[i].kind.clone(), d.nodes[i].name.clone(), d.nodes[i].fields, none, style, measure)
+            let colors = kit.mmd_node_colors(d.nodes[i].style, style)
+            node.fill = colors.0
+            node.border = colors.1
+            node.ink = colors.2
+            nodes.push(node)
+        }
+        let wires: Vec<kit.MmdWire> = Vec.new()
+        for i in 0..d.edges.len() {
+            let e = d.edges[i].clone()
+            wires.push(kit.MmdWire { from: e.from, to: e.to, label: e.label.clone(), line: e.line, start: e.start, end: e.end })
+        }
+        let groups: Vec<kit.MmdGroup> = Vec.new()
+        return kit.mmd_layered(nodes, wires, groups, d.vertical, d.reverse, 40.0, 56.0, 3.0, style, measure)
+    }
+    .None
+}
+
+// ---- C4 diagrams ----
+
+/// A person, a system, a container or a component. `base` is 0 to 3 in that order; `store` is 0 plain, 1 a
+/// database, 2 a queue.
+pub struct MmdC4Element {
+    pub base: u8
+    pub store: u8
+    pub external: bool
+    pub label: str
+    pub techn: str
+    pub descr: str
+    pub boundary: Option<u64>
+}
+
+pub struct MmdC4 {
+    pub title: str
+    pub elements: Vec<kit.MmdC4Element>
+    pub boundaries: Vec<kit.MmdGroup>
+    pub edges: Vec<kit.MmdEdge>
+}
+
+/// A relationship before its ends are known. `way` is 0 down, 1 up (the target above), 2 back (toward the
+/// first alias).
+priv struct MmdC4Rel { from: str, to: str, label: str, techn: str, both: bool, way: u8 }
+
+priv struct MmdC4Args { positional: Vec<str>, named: Vec<(str, str)> }
+
+/// Positional arguments without quotes, and the `$name="value"` ones by name.
+priv fn mmd_c4_args(text: str) -> MmdC4Args {
+    let parts: Vec<str> = Vec.new()
+    let quoted = false
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 34u8 { quoted = !quoted }
+        if b == 44u8 && !quoted {
+            parts.push(text[from..i].trim().clone())
+            from = i + 1
+        }
+    }
+    parts.push(text[from..text.len()].trim().clone())
+    let out = MmdC4Args { positional: Vec.new(), named: Vec.new() }
+    for k in 0..parts.len() {
+        let p = parts[k].clone()
+        if p.starts_with("$") {
+            let eq: Option<u64> = try p.find_from("=", 0)
+            if eq is .Some(at) { out.named.push((p[1..at].trim().clone(), kit.mmd_clean_quoted(p[at + 1..p.len()].clone()))) }
+            continue
+        }
+        out.positional.push(kit.mmd_clean_quoted(p))
+    }
+    out
+}
+
+priv fn mmd_c4_arg(a: MmdC4Args, i: u64) -> str { if i < a.positional.len() { a.positional[i].clone() } else { "" } }
+
+priv fn mmd_c4_named(a: MmdC4Args, name: str, other: str) -> str {
+    let out = other.clone()
+    for i in 0..a.named.len() { if a.named[i].0 == name { out = a.named[i].1.clone() } }
+    out
+}
+
+/// The type a boundary function shows when none is given; none for a name that is not one.
+priv fn mmd_c4_boundary(name: str) -> Option<str> {
+    if name == "Boundary" || name == "Deployment_Node" || name == "Node" || name == "Node_L" || name == "Node_R" { return .Some("") }
+    if name == "Enterprise_Boundary" { return .Some("Enterprise") }
+    if name == "System_Boundary" { return .Some("System") }
+    if name == "Container_Boundary" { return .Some("Container") }
+    .None
+}
+
+/// `Person`, `SystemDb_Ext`, `ContainerQueue`, …: the base, the store and whether it is external.
+priv fn mmd_c4_element(name: str) -> Option<(u8, u8, bool)> {
+    let external = name.ends_with("_Ext")
+    let rest = if external { name[0..name.len() - 4].clone() } else { name.clone() }
+    let bases: [(str, u8)] = [("Person", 0u8), ("System", 1u8), ("Container", 2u8), ("Component", 3u8)]
+    for base in bases {
+        if !rest.starts_with(base.0) { continue }
+        let tail = rest[base.0.len()..rest.len()].clone()
+        if tail.len() == 0 { return .Some((base.1, 0u8, external)) }
+        if tail == "Db" && base.1 != 0u8 { return .Some((base.1, 1u8, external)) }
+        if tail == "Queue" && base.1 != 0u8 { return .Some((base.1, 2u8, external)) }
+        return .None
+    }
+    .None
+}
+
+/// `Rel`, `BiRel`, `Rel_Back`, `Rel_U`, `RelIndex`, …: whether it points both ways, which way, and whether an
+/// index comes first.
+priv fn mmd_c4_relation(name: str) -> Option<(bool, u8, bool)> {
+    let both = name.starts_with("BiRel")
+    if !both && !name.starts_with("Rel") { return .None }
+    let rest = if both { name[5..name.len()].clone() } else { name[3..name.len()].clone() }
+    if rest == "Index" { return .Some((both, 0u8, true)) }
+    if rest == "_Back" { return .Some((both, 2u8, false)) }
+    if rest == "_U" || rest == "_Up" { return .Some((both, 1u8, false)) }
+    let down: [str] = ["", "_D", "_Down", "_L", "_Left", "_R", "_Right", "_Neighbor"]
+    for word in down { if rest == word { return .Some((both, 0u8, false)) } }
+    .None
+}
+
+/// `«external_system_db»` and the like.
+pub fn mmd_c4_stereotype(e: kit.MmdC4Element) -> str {
+    let base = if e.base == 0u8 { "person" } else if e.base == 1u8 { "system" } else if e.base == 2u8 { "container" } else { "component" }
+    let store = if e.store == 1u8 { "_db" } else if e.store == 2u8 { "_queue" } else { "" }
+    let prefix = if e.external { "external_" } else { "" }
+    "«${prefix}${base}${store}»"
+}
+
+/// The C4 diagram of a text; none when no element reads, or past the bounds.
+pub fn mmd_parse_c4(source: str) -> Option<kit.MmdC4> {
+    let (lines, front) = kit.mmd_body(source)
+    if lines.len() == 0 { return .None }
+    let header = lines[0].clone()
+    if header != "C4Context" && header != "C4Container" && header != "C4Component" && header != "C4Dynamic" && header != "C4Deployment" { return .None }
+    let dynamic = header == "C4Dynamic"
+    let d = kit.MmdC4 { title: "", elements: Vec.new(), boundaries: Vec.new(), edges: Vec.new() }
+    let aliases: Vec<str> = Vec.new()
+    let alias_at: Vec<u64> = Vec.new()
+    let rels: Vec<MmdC4Rel> = Vec.new()
+    let stack: Vec<u64> = Vec.new()
+    for k in 1..lines.len() {
+        let line = lines[k].trim().clone()
+        if line.starts_with("}") {
+            if stack.len() > 0 { let _top = stack.pop() ?? 0 }
+            continue
+        }
+        if mmd_after_word(line, "title") is .Some(rest) {
+            d.title = kit.mmd_clean_quoted(rest)
+            continue
+        }
+        let open_at: Option<u64> = try line.find_from("(", 0)
+        let close = line.len()
+        let i = line.len()
+        while i > 0 && close == line.len() {
+            i = i - 1
+            if line.byte(i) == 41u8 { close = i }
+        }
+        let open = open_at ?? line.len()
+        if close >= line.len() || open >= close { continue }
+        let name = line[0..open].trim().clone()
+        let args = mmd_c4_args(line[open + 1..close].clone())
+        if mmd_c4_boundary(name.clone()) is .Some(kind) {
+            if stack.len() >= MMD_C4_NEST { return .None }
+            let type_name = mmd_c4_arg(args, 2)
+            if type_name.len() == 0 { type_name = kind.clone() }
+            let title = if args.positional.len() > 1 { mmd_c4_arg(args, 1) } else { mmd_c4_arg(args, 0) }
+            if type_name.len() > 0 { title = "${title}\n[${type_name}]" }
+            let parent: Option<u64> = .None
+            if stack.len() > 0 { parent = .Some(stack[stack.len() - 1]) }
+            d.boundaries.push(kit.MmdGroup { id: "", title, parent })
+            if line[close + 1..line.len()].trim().starts_with("{") { stack.push(d.boundaries.len() - 1) }
+        } else if mmd_c4_element(name.clone()) is .Some(kind) {
+            let alias = mmd_c4_arg(args, 0)
+            if alias.len() == 0 { continue }
+            let boxed = kind.0 >= 2u8
+            let techn = if boxed { mmd_c4_arg(args, 2) } else { "" }
+            let descr = if boxed { mmd_c4_arg(args, 3) } else { mmd_c4_arg(args, 2) }
+            aliases.push(alias)
+            alias_at.push(d.elements.len())
+            let boundary: Option<u64> = .None
+            if stack.len() > 0 { boundary = .Some(stack[stack.len() - 1]) }
+            d.elements.push(kit.MmdC4Element {
+                base: kind.0, store: kind.1, external: kind.2, label: mmd_c4_arg(args, 1),
+                techn: mmd_c4_named(args, "techn", techn), descr: mmd_c4_named(args, "descr", descr), boundary,
+            })
+        } else if mmd_c4_relation(name.clone()) is .Some(way) {
+            let skip: u64 = if way.2 { 1 } else { 0 }
+            rels.push(MmdC4Rel {
+                from: mmd_c4_arg(args, skip), to: mmd_c4_arg(args, skip + 1), label: mmd_c4_arg(args, skip + 2),
+                techn: mmd_c4_named(args, "techn", mmd_c4_arg(args, skip + 3)), both: way.0, way: way.1,
+            })
+        }
+        if d.elements.len() + d.boundaries.len() + rels.len() > MMD_NEED_ITEMS { return .None }
+    }
+    let n: u64 = 0
+    for r in 0..rels.len() {
+        let a: Option<u64> = .None
+        let b: Option<u64> = .None
+        // The last element of an alias is the one it names.
+        for i in 0..aliases.len() {
+            if aliases[i] == rels[r].from { a = .Some(alias_at[i]) }
+            if aliases[i] == rels[r].to { b = .Some(alias_at[i]) }
+        }
+        if a is .Some(x) {
+            if b is .Some(y) {
+                n = n + 1
+                let said = rels[r].label.clone()
+                let label = if dynamic { "${n}: ${said}" } else { said }
+                let techn = rels[r].techn.clone()
+                if techn.len() > 0 { label = "${label}\n[${techn}]" }
+                let other: u8 = if rels[r].both { 1u8 } else { 0u8 }
+                let text = if label.trim().len() == 0 { "" } else { label }
+                if rels[r].way == 0u8 {
+                    d.edges.push(kit.mmd_edge(x, y, text, 0u8, other, 1u8, 1))
+                } else if rels[r].way == 1u8 {
+                    d.edges.push(kit.mmd_edge(y, x, text, 0u8, 1u8, other, 1))
+                } else {
+                    d.edges.push(kit.mmd_edge(x, y, text, 0u8, 1u8, other, 1))
+                }
+            }
+        }
+    }
+    if d.elements.len() == 0 { return .None }
+    if d.title.len() == 0 { d.title = front }
+    .Some(d)
+}
+
+/// C4's blues, deepest for people; external elements in grey.
+priv fn mmd_c4_fill(e: kit.MmdC4Element) -> ui.Color {
+    let l: f32 = if e.external { if e.base == 0u8 { 0.46 } else { 0.64 } } else if e.base == 0u8 { 0.36 } else if e.base == 1u8 { 0.48 } else if e.base == 2u8 { 0.6 } else { 0.76 }
+    if e.external { kit.mmd_oklch(l, 0.0, 0.0) } else { kit.mmd_oklch(l, 0.11 - (l - 0.36) * 0.12, 252.0) }
+}
+
+pub fn mmd_context_scene(source: str, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    if kit.mmd_parse_c4(source) is .Some(d) {
+        let small = kit.mmd_small_font()
+        let nodes: Vec<kit.MmdNodeBox> = Vec.new()
+        for i in 0..d.elements.len() {
+            let e = d.elements[i].clone()
+            let texts: Vec<str> = Vec.new()
+            let fonts: Vec<kit.MmdFont> = Vec.new()
+            texts.push(kit.mmd_c4_stereotype(e.clone()))
+            fonts.push(small)
+            if e.label.len() > 0 {
+                texts.push(e.label.clone())
+                fonts.push(kit.mmd_bold(kit.mmd_base_font()))
+            }
+            if e.techn.len() > 0 {
+                let techn = e.techn.clone()
+                texts.push("[${techn}]")
+                fonts.push(small)
+            }
+            if e.descr.len() > 0 {
+                texts.push(e.descr.clone())
+                fonts.push(small)
+            }
+            let fill = mmd_c4_fill(e.clone())
+            let border = kit.mmd_oklch(std.f32.max(kit.mmd_lightness(fill) - 0.1, 0.2), 0.06, 252.0)
+            let shape: u8 = if e.store == 1u8 { 5u8 } else if e.store == 2u8 { 28u8 } else { 1u8 }
+            let node = kit.mmd_card_box(texts, fonts, shape, e.base == 0u8, fill, border, kit.mmd_ink_on(fill), style, measure)
+            node.cluster = e.boundary
+            nodes.push(node)
+        }
+        let wires: Vec<kit.MmdWire> = Vec.new()
+        for i in 0..d.edges.len() {
+            let e = d.edges[i].clone()
+            wires.push(kit.MmdWire { from: e.from, to: e.to, label: e.label.clone(), line: e.line, start: e.start, end: e.end })
+        }
+        let scene = kit.mmd_layered(nodes, wires, d.boundaries, true, false, 44.0, 64.0, 3.0, style, measure)
+        if scene is .Some(s) { return .Some(kit.mmd_titled(s, d.title.clone(), measure)) }
+    }
+    .None
+}

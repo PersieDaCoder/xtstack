@@ -137,7 +137,7 @@ pub fn Stage.settle(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Ms
             let _ = sh.present(mut scene, kind, active)
         }
         st.moving = active
-        if gui.place_menu(mut st.app, scene) {
+        if gui.after_frame(mut st.app, scene) {
             scene.invalidate()
             continue
         }
@@ -224,7 +224,7 @@ pub fn open_window(st: Stage, mode: ui.SurfaceMode, fonts: str) -> Option<ui.Win
 pub fn window_mode() -> ui.SurfaceMode { .Standard { tabbed: true, min_w_pt: MIN_W, min_h_pt: MIN_H } }
 
 /// Runs the demo until its window closes. Links open in the browser; nothing else leaves the window.
-pub fn run_demo(fonts: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process } {
+pub fn run_demo(fonts: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     let st = demo_stage()
     if system_dark() is .Some(dark) { st.app.was_dark = dark }
     st.fonts = fonts.clone()
@@ -234,16 +234,43 @@ pub fn run_demo(fonts: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sy
     let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
     defer scene.close()
     st.app.window = gui.WINDOW_W
-    while st.turn(mut sh, mut scene, TICK_MS.to_u64()) {
-        let jobs = move st.jobs
-        st.jobs = []
-        for job in move jobs {
-            if job is .OpenUrl(url) {
-                if platform.open_target(url) is .Err(text) { st.send(mut scene, .Host(.Trouble(text.clone()))) }
+    // The installed families are read once, on a task of their own: the window does not wait for them. The
+    // pickers take them when they are there (see `scanned_choices`).
+    let folders = platform.font_folders()
+    let found = std.sync.Channel.new<Vec<platform.FontFamily>>(1)
+    scope {
+        let sink = found.sink()
+        let scan = fork {
+            let mine = sink.share()
+            let _sent = mine.send(platform.installed_font_families_in(folders.clone()))
+            mine.release()
+        }
+        while st.turn(mut sh, mut scene, TICK_MS.to_u64()) {
+            if found.try_recv() is .Ok(list) {
+                st.send(mut scene, gui.Msg.Settings(.FontsFound(scanned_choices(list))))
+            }
+            let jobs = move st.jobs
+            st.jobs = []
+            for job in move jobs {
+                if job is .OpenUrl(url) {
+                    if platform.open_target(url) is .Err(text) { st.send(mut scene, .Host(.Trouble(text.clone()))) }
+                }
             }
         }
+        let _done = scan.join()
+        sink.release()
     }
+    found.release()
     true
+}
+
+/// The families of the scan, as the font pickers take them. The included faces are added by the pickers themselves.
+priv fn scanned_choices(list: [platform.FontFamily]) -> Vec<gui.FontChoice> {
+    let out: Vec<gui.FontChoice> = []
+    for f in list {
+        out.push(gui.FontChoice { name: f.name.clone(), mono: f.mono, included: false })
+    }
+    out
 }
 
 /// Whether the system is dark. `None` when this system does not tell.

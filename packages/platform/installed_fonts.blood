@@ -1,0 +1,299 @@
+/// The families installed on this computer, read from the font files of the system. Ported from the
+/// `rune::text::installed_families()` of the Rust app. A font file is read by its table headers only: the
+/// offset table, the table records, the name table and the first 16 bytes of the post table. The Linux list
+/// comes from `fc-list`. Nothing here opens a window or a network connection.
+namespace platform
+
+/// One family installed on this computer. `mono` is true when a face of it is monospaced.
+pub struct FontFamily { pub name: str, pub mono: bool }
+
+/// One face of a font file: its family and whether it is monospaced.
+pub struct FontFace { pub family: str, pub mono: bool }
+
+/// The tags of the tables that the scan reads, as the four ASCII bytes read big-endian.
+const TAG_TTCF: u32 = 0x74746366
+const TAG_NAME: u32 = 0x6e616d65
+const TAG_POST: u32 = 0x706f7374
+
+/// A name table larger than this is not read: no family name is that long.
+const NAME_TABLE_MAX: u64 = 1048576
+
+/// Appends one code point. A value that is not a character (a lone surrogate) becomes "?".
+fn push_code(mut s: str, c: u32) {
+    match std.text.Char.check(c) {
+        .Some(ch) => std.text.push_char(mut s, ch),
+        .None => std.text.push_char(mut s, 63),
+    }
+}
+
+/// The text of one name record. Unicode and Windows records are UTF-16 big-endian; Mac Roman records are
+/// one byte a character, and a byte above 127 becomes "?".
+pub fn name_text(platform_id: u16, raw: [u8]) -> str {
+    let out: str = ""
+    if platform_id == 1u16 {
+        for b in raw {
+            let c: u32 = if b < 128u8 { b.to_u32() } else { 63u32 }
+            push_code(mut out, c)
+        }
+        return out
+    }
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let unit: u32 = raw[i].to_u32() * 256u32 + raw[i + 1].to_u32()
+        i += 2
+        if unit >= 55296u32 && unit <= 56319u32 && i + 1 < raw.len() {
+            let low: u32 = raw[i].to_u32() * 256u32 + raw[i + 1].to_u32()
+            if low >= 56320u32 && low <= 57343u32 {
+                i += 2
+                let full: u32 = 65536u32 + (unit - 55296u32) * 1024u32 + (low - 56320u32)
+                push_code(mut out, full)
+                continue
+            }
+        }
+        let c: u32 = if unit >= 55296u32 && unit <= 57343u32 { 63u32 } else { unit }
+        push_code(mut out, c)
+    }
+    out
+}
+
+/// The text of one name record, with the id and the platform of the record, at `at` of the table.
+fn name_record_text(table: [u8], store: u64, plat: u16, len: u64, off: u64) -> Option<str> {
+    let r = std.bytes.Reader.new(table)
+    if r.seek(store + off).is_none() { return .None }
+    let .Some(raw) = r.take(len) else { return .None }
+    .Some(name_text(plat, raw))
+}
+
+/// The text of the best record with this name id. An English record comes first (Windows language 0x409, or
+/// Mac language 0), then another Unicode record, then a Mac Roman one. The first of the same rank wins.
+fn name_record(table: [u8], count: u64, store: u64, id: u16) -> Option<str> {
+    let best: Option<str> = .None
+    let best_rank: u8 = 0u8
+    let i: u64 = 0
+    while i < count {
+        let r = std.bytes.Reader.new(table)
+        if r.seek(6 + i * 12).is_none() { break }
+        let .Some(plat) = r.u16_be() else { break }
+        let .Some(_enc) = r.u16_be() else { break }
+        let .Some(lang) = r.u16_be() else { break }
+        let .Some(nid) = r.u16_be() else { break }
+        let .Some(len) = r.u16_be() else { break }
+        let .Some(off) = r.u16_be() else { break }
+        i += 1
+        if nid != id { continue }
+        let english = (plat == 3u16 && lang == 1033u16) || (plat == 1u16 && lang == 0u16)
+        let rank: u8 = if english { 2u8 } else if plat == 1u16 { 0u8 } else { 1u8 }
+        if best.is_some() && rank <= best_rank { continue }
+        match name_record_text(table, store, plat, len.to_u64(), off.to_u64()) {
+            .Some(text) => {
+                best = .Some(text)
+                best_rank = rank
+            },
+            .None => {},
+        }
+        if best_rank == 2u8 { break }
+    }
+    best
+}
+
+/// The family name of a name table: the legacy family (name id 1), or the typographic one (id 16) when
+/// the legacy one is missing.
+pub fn name_family(table: [u8]) -> Option<str> {
+    let r = std.bytes.Reader.new(table)
+    let .Some(_format) = r.u16_be() else { return .None }
+    let .Some(count) = r.u16_be() else { return .None }
+    let .Some(store) = r.u16_be() else { return .None }
+    match name_record(table, count.to_u64(), store.to_u64(), 1u16) {
+        .Some(legacy) => .Some(legacy),
+        .None => name_record(table, count.to_u64(), store.to_u64(), 16u16),
+    }
+}
+
+/// Whether a post table says the face is monospaced: `isFixedPitch` (at byte 12) is not zero.
+pub fn post_fixed_pitch(table: [u8]) -> bool {
+    let r = std.bytes.Reader.new(table)
+    if r.skip(12).is_none() { return false }
+    match r.u32_be() {
+        .Some(fixed) => fixed != 0u32,
+        .None => false,
+    }
+}
+
+/// The number of tables of a font, from the first 12 bytes of its file (the offset table).
+pub fn table_count(head: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(head)
+    if r.skip(4).is_none() { return .None }
+    match r.u16_be() {
+        .Some(n) => .Some(n.to_u64()),
+        .None => .None,
+    }
+}
+
+/// The offset and length of the table with this tag, from the table records `dir` (16 bytes each, after the
+/// 12-byte offset table). The offsets are from the start of the file.
+pub fn find_table(dir: [u8], tag: u32) -> Option<(u64, u64)> {
+    let r = std.bytes.Reader.new(dir)
+    while !r.is_empty() {
+        let .Some(t) = r.u32_be() else { return .None }
+        let _sum = r.u32_be()
+        let .Some(off) = r.u32_be() else { return .None }
+        let .Some(len) = r.u32_be() else { return .None }
+        if t == tag { return .Some((off.to_u64(), len.to_u64())) }
+    }
+    .None
+}
+
+/// The face made of its name table and its post table.
+pub fn face_of(name: [u8], post: [u8]) -> Option<FontFace> {
+    let .Some(family) = name_family(name) else { return .None }
+    .Some(FontFace { family: family, mono: post_fixed_pitch(post) })
+}
+
+/// Whether a file name is a font file the scan reads.
+pub fn is_font_name(name: str) -> bool {
+    let l = name.lower()
+    l.ends_with(".ttf") || l.ends_with(".otf") || l.ends_with(".ttc") || l.ends_with(".otc")
+}
+
+/// Reads `len` bytes of the file at `at` (by pread, so the file is not read from its start). None when the
+/// file cannot be read or is shorter than `len`.
+fn read_span(path: str, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+    let .Some(fd) = opened else { return .None }
+    let raw = std.os.into_raw(fd)
+    let out: Vec<u8> = Vec.new()
+    let got: Option<u64> = try out.read_at(raw, at, len)
+    let closed: Option<()> = try std.sys.Fs.close(std.os.from_raw(raw))
+    let .Some(n) = got else { return .None }
+    if closed.is_none() || n != len { return .None }
+    .Some(out)
+}
+
+/// The face of the font whose offset table starts at `base`, read by its records only.
+fn face_at(path: str, base: u64) -> Option<FontFace> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(head) = read_span(path, base, 12) else { return .None }
+    let .Some(n) = table_count(head) else { return .None }
+    let .Some(dir) = read_span(path, base + 12, n * 16) else { return .None }
+    let .Some((name_at, name_len)) = find_table(dir, TAG_NAME) else { return .None }
+    let .Some((post_at, post_len)) = find_table(dir, TAG_POST) else { return .None }
+    if name_len > NAME_TABLE_MAX || post_len < 16 { return .None }
+    let .Some(name) = read_span(path, name_at, name_len) else { return .None }
+    let .Some(post) = read_span(path, post_at, 16) else { return .None }
+    face_of(name, post)
+}
+
+/// The faces of the font file at `path`: one for a font, one for each font of a collection.
+pub fn file_faces(path: str) -> Vec<FontFace> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<FontFace> = []
+    let .Some(head) = read_span(path, 0, 12) else { return out }
+    let rd = std.bytes.Reader.new(head)
+    let tag = match rd.u32_be() {
+        .Some(t) => t,
+        .None => 0u32,
+    }
+    if tag != TAG_TTCF {
+        if face_at(path, 0) is .Some(f) { out.push(f.clone()) }
+        return out
+    }
+    let r = std.bytes.Reader.new(head)
+    let _header = r.skip(8)
+    let more = match r.u32_be() { .Some(n) => n.to_u64(), .None => 0u64 }
+    if more > 256u64 { return out }
+    let .Some(offsets) = read_span(path, 12, more * 4) else { return out }
+    let o = std.bytes.Reader.new(offsets)
+    while more > 0 {
+        more -= 1
+        let .Some(at) = o.u32_be() else { break }
+        if face_at(path, at.to_u64()) is .Some(f) { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The faces of the font files in one folder. A folder that cannot be listed has none.
+pub fn folder_faces(dir: str) -> Vec<FontFace> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<FontFace> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = listed else { return out }
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") { continue }
+        if !(e.kind is .File || e.kind is .Symlink) { continue }
+        if !is_font_name(e.name) { continue }
+        for f in file_faces(std.path.join(dir, e.name)) { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The families of a list of faces: one per name (case-insensitive), hidden names left out (a name that starts
+/// with "."), sorted by the lower-case name. A family is monospaced when one of its faces is.
+pub fn families_of(faces: [FontFace]) -> Vec<FontFamily> {
+    let out: Vec<FontFamily> = []
+    for f in faces {
+        if f.family.is_empty() || f.family.starts_with(".") { continue }
+        let i: u64 = 0
+        let seen = false
+        while i < out.len() {
+            if std.text.eq_ignore_ascii_case(out[i].name.clone(), f.family.clone()) {
+                out[i].mono = out[i].mono || f.mono
+                seen = true
+            }
+            i += 1
+        }
+        if !seen { out.push(FontFamily { name: f.family.clone(), mono: f.mono }) }
+    }
+    std.sort.sort_by_key(mut out, |x: FontFamily| -> str { x.name.lower() })
+    out
+}
+
+/// The folders with the fonts of this computer: the system folders and the user's folder on macOS, the Fonts folders
+/// on Windows. This reads the environment, which a task cannot reach: the caller reads it and passes the folders on.
+pub fn font_folders() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if std.os.target() is .MacOs {
+        out.push("/System/Library/Fonts")
+        out.push("/System/Library/Fonts/Supplemental")
+        out.push("/Library/Fonts")
+        if std.sys.Env.var("HOME") is .Some(home) { out.push(std.path.join(home, "Library/Fonts")) }
+    }
+    if std.os.target() is .Windows {
+        if std.sys.Env.var("WINDIR") is .Some(windir) { out.push(std.path.join(windir, "Fonts")) }
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) { out.push(std.path.join(local, "Microsoft/Windows/Fonts")) }
+    }
+    out
+}
+
+/// The faces of the font files in these folders.
+fn faces_in(folders: [str]) -> Vec<FontFace> needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<FontFace> = []
+    for dir in folders {
+        for f in folder_faces(dir.clone()) { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The faces of the Linux fonts, from `fc-list`: the first family and the spacing of each font. Spacing 100
+/// is monospaced, and 110 is a character-cell face (also monospaced). A missing `fc-list` has no faces.
+fn linux_faces() -> Vec<FontFace> needs { std.sys.Process } {
+    let out: Vec<FontFace> = []
+    let cmd = std.sys.command("fc-list")
+    std.sys.arg(mut cmd, "--format=%{family[0]}|%{spacing}\n")
+    let ran = std.sys.Process.run_status(cmd) catch { _ => return out }
+    for line in ran.stdout.lines() {
+        let parts: Vec<str> = line.split("|")
+        if parts.len() != 2 { continue }
+        let mono = parts[1].trim() == "100" || parts[1].trim() == "110"
+        out.push(FontFace { family: parts[0].trim().clone(), mono: mono })
+    }
+    out
+}
+
+/// The families installed on this computer, from the folders of `font_folders` (on Linux, from `fc-list`), sorted
+/// by the lower-case name, each with its monospaced flag. It does not read the environment, so a task may run it.
+pub fn installed_font_families_in(folders: [str]) -> Vec<FontFamily> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let faces: Vec<FontFace> = if std.os.target() is .Linux { linux_faces() } else { faces_in(folders) }
+    families_of(faces)
+}
+
+/// The families installed on this computer (the folders come from `font_folders`).
+pub fn installed_font_families() -> Vec<FontFamily> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc } {
+    installed_font_families_in(font_folders())
+}
