@@ -1,0 +1,824 @@
+/// The paths of the edges of a top-down layered diagram: a port of `layout/route.rs`, `route/curve.rs`,
+/// `route/lanes.rs` and `layout/fan.rs`.
+namespace kit
+
+@derive(Copy)
+priv struct MmdBox4 { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// What routing knows. `shapes`: 0 rectangle, 1 rounded, 2 stadium, 3 diamond, 4 circle, 5 cylinder, 6 note,
+/// 7 subroutine, 8 hexagon, 9 asymmetric, 10 double circle, 11 and 12 leaning, 13 and 14 trapezoid.
+pub struct MmdRouter {
+    pub centers: Vec<ui.canvas.Pt>
+    pub sizes: Vec<ui.canvas.Pt>
+    pub shapes: Vec<u8>
+    pub outlines: Vec<Vec<ui.canvas.Pt>>
+    pub froms: Vec<u64>
+    pub tos: Vec<u64>
+    pub paths: Vec<Vec<ui.canvas.Pt>>
+    /// The centre that the layout gave each label.
+    pub labels: Vec<Option<ui.canvas.Pt>>
+    /// The box of each label, 0 by 0 when the edge has none.
+    pub boxes: Vec<ui.canvas.Pt>
+    /// Where fanned edges leave and enter.
+    pub out_slot: Vec<Option<f32>>
+    pub in_slot: Vec<Option<f32>>
+    pub kept: Vec<Vec<ui.canvas.Pt>>
+    pub kept_at: Vec<Option<ui.canvas.Pt>>
+    /// The drawing is turned on its side afterwards.
+    pub across: bool = false
+    /// The count of real nodes: the nodes after them stand for the subgraphs that edges end on.
+    pub real: u64 = 0
+    /// The boxes of the subgraphs that hold something.
+    pub hulls: Vec<ui.Rect> = Vec.new()
+    /// The subgraphs around each node, and around what each node after the real ones stands for.
+    pub homes: Vec<Vec<u64>> = Vec.new()
+    /// The index in `homes` order of each box of `hulls`.
+    pub hull_ids: Vec<u64> = Vec.new()
+    /// The boxes of the subgraph titles, which no label may cover.
+    pub titles: Vec<ui.Rect> = Vec.new()
+}
+
+/// A routed edge: its points, its tips with their directions and the centre of its label.
+pub struct MmdRoute {
+    pub curve: Vec<ui.canvas.Pt>
+    pub tip_start: ui.canvas.Pt
+    pub tip_end: ui.canvas.Pt
+    pub dir_start: ui.canvas.Pt
+    pub dir_end: ui.canvas.Pt
+    pub label: Option<ui.canvas.Pt>
+}
+
+const MMD_NODE_GAP: f32 = 5.0
+const MMD_PORT_GAP: f32 = 14.0
+const MMD_HULL_MARGIN: f32 = 2.0
+
+priv fn mmd_rect_box(r: ui.Rect, grow: f32) -> MmdBox4 { MmdBox4 { x0: r.x - grow, y0: r.y - grow, x1: r.x + r.w + grow, y1: r.y + r.h + grow } }
+
+priv fn mmd_home_has(r: kit.MmdRouter, v: u64, c: u64) -> bool {
+    if v >= r.homes.len() { return false }
+    for i in 0..r.homes[v].len() { if r.homes[v][i] == c { return true } }
+    false
+}
+
+priv fn mmd_sign(v: f32) -> f32 { if v < 0.0 { -1.0 } else { 1.0 } }
+
+priv fn mmd_overlap(a: MmdBox4, b: MmdBox4) -> bool { a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0 }
+
+pub fn mmd_in_polygon(p: ui.canvas.Pt, poly: [ui.canvas.Pt]) -> bool {
+    let odd = false
+    let n = poly.len()
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) { odd = !odd }
+    }
+    odd
+}
+
+priv fn mmd_seg_dist(p: ui.canvas.Pt, a: ui.canvas.Pt, b: ui.canvas.Pt) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l = dx * dx + dy * dy
+    let t = if l < 0.000001 { 0.0 } else { std.f32.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / l, 0.0, 1.0) }
+    kit.mmd_dist(p, kit.mmd_pt(a.x + dx * t, a.y + dy * t))
+}
+
+/// The two control points and the number of samples of one step, or none for a straight one.
+priv fn mmd_controls(a: ui.canvas.Pt, b: ui.canvas.Pt, m0: f32, m1: f32) -> Option<(ui.canvas.Pt, ui.canvas.Pt, u64)> {
+    let dy = b.y - a.y
+    let c1 = a
+    let c2 = b
+    if m0 == 0.0 && m1 == 0.0 {
+        if (b.x - a.x).abs() < 0.25 { return .None }
+        c1 = kit.mmd_pt(a.x, a.y + dy * 0.5)
+        c2 = kit.mmd_pt(b.x, b.y - dy * 0.5)
+    } else {
+        c1 = kit.mmd_pt(a.x + m0 * dy / 3.0, a.y + dy / 3.0)
+        c2 = kit.mmd_pt(b.x - m1 * dy / 3.0, b.y - dy / 3.0)
+    }
+    let len = kit.mmd_dist(a, c1) + kit.mmd_dist(c1, c2) + kit.mmd_dist(c2, b)
+    .Some((c1, c2, std.f32.clamp(std.f32.ceil(len / 3.0), 8.0, 96.0).to_u64()))
+}
+
+priv fn mmd_slopes(anchors: [ui.canvas.Pt]) -> Vec<f32> {
+    let n = anchors.len()
+    let slopes: Vec<f32> = Vec.filled(n, 0.0)
+    for k in 1..std.num.max(n, 1) {
+        if k + 1 >= n { break }
+        let dy0 = anchors[k].y - anchors[k - 1].y
+        let dx0 = anchors[k].x - anchors[k - 1].x
+        let dy1 = anchors[k + 1].y - anchors[k].y
+        let dx1 = anchors[k + 1].x - anchors[k].x
+        let d0 = if dx0.abs() < 0.25 || dy0.abs() < 0.0001 { 0.0 } else { dx0 / dy0 }
+        let d1 = if dx1.abs() < 0.25 || dy1.abs() < 0.0001 { 0.0 } else { dx1 / dy1 }
+        if dy0 * dy1 > 0.0 && d0 * d1 > 0.0 {
+            let h0 = dy0.abs()
+            let h1 = dy1.abs()
+            let w1 = 2.0 * h1 + h0
+            let w2 = h1 + 2.0 * h0
+            slopes[k] = (w1 + w2) / (w1 / d0 + w2 / d1)
+        }
+    }
+    slopes
+}
+
+priv fn mmd_curve_through(anchors: [ui.canvas.Pt], slopes: [f32]) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    out.push(anchors[0])
+    for k in 0..anchors.len() - 1 {
+        let a = anchors[k]
+        let b = anchors[k + 1]
+        if mmd_controls(a, b, slopes[k], slopes[k + 1]) is .Some(c) {
+            let steps = c.2
+            for s in 1..=steps { out.push(kit.mmd_bezier(a, c.0, c.1, b, s.to_f32() / steps.to_f32())) }
+        } else {
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// The x where the line crosses the height `y`.
+priv fn mmd_along(pts: [ui.canvas.Pt], y: f32) -> Option<f32> {
+    for i in 0..pts.len() - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        if (a.y - y) * (b.y - y) > 0.0 || (a.y - b.y).abs() < 0.00001 { continue }
+        return .Some(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y))
+    }
+    .None
+}
+
+priv fn mmd_node_box(r: kit.MmdRouter, v: u64) -> MmdBox4 {
+    let c = r.centers[v]
+    let s = r.sizes[v]
+    MmdBox4 { x0: c.x - s.x / 2.0 - MMD_NODE_GAP, y0: c.y - s.y / 2.0 - MMD_NODE_GAP, x1: c.x + s.x / 2.0 + MMD_NODE_GAP, y1: c.y + s.y / 2.0 + MMD_NODE_GAP }
+}
+
+priv fn mmd_label_box(r: kit.MmdRouter, j: u64) -> Option<MmdBox4> {
+    if r.boxes[j].x <= 0.0 { return .None }
+    if r.labels[j] is .Some(at) {
+        let s = r.boxes[j]
+        return .Some(MmdBox4 { x0: at.x - s.x / 2.0, y0: at.y - s.y / 2.0, x1: at.x + s.x / 2.0, y1: at.y + s.y / 2.0 })
+    }
+    .None
+}
+
+/// Whether `p` keeps its distance from the node.
+priv fn mmd_clear_of(r: kit.MmdRouter, v: u64, p: ui.canvas.Pt) -> bool {
+    let c = r.centers[v]
+    let s = r.sizes[v]
+    if (p.x - c.x).abs() > s.x / 2.0 + MMD_NODE_GAP || (p.y - c.y).abs() > s.y / 2.0 + MMD_NODE_GAP { return true }
+    let n = r.outlines[v].len()
+    if kit.mmd_in_polygon(p, r.outlines[v]) { return false }
+    for i in 0..n { if mmd_seg_dist(p, r.outlines[v][i], r.outlines[v][(i + 1) % n]) <= MMD_NODE_GAP { return false } }
+    true
+}
+
+priv fn mmd_sample_ok(r: kit.MmdRouter, p: ui.canvas.Pt, nodes: [u64], boxes: [MmdBox4]) -> bool {
+    for i in 0..nodes.len() { if !mmd_clear_of(r, nodes[i], p) { return false } }
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if !(p.x < b.x0 || p.x > b.x1 || p.y < b.y0 || p.y > b.y1) { return false }
+    }
+    true
+}
+
+priv fn mmd_stretch_ok(r: kit.MmdRouter, a: ui.canvas.Pt, b: ui.canvas.Pt, nodes: [u64], boxes: [MmdBox4]) -> bool {
+    let steps = std.f32.max(std.f32.ceil(kit.mmd_dist(a, b) / 3.0), 1.0).to_u64()
+    for k in 0..steps { if !mmd_sample_ok(r, kit.mmd_lerp(a, b, k.to_f32() / steps.to_f32()), nodes, boxes) { return false } }
+    true
+}
+
+/// Whether the step from `a` to `b` of an edge passes no other node and no other label.
+priv fn mmd_clear_segment(r: kit.MmdRouter, edge: u64, a: ui.canvas.Pt, b: ui.canvas.Pt, m0: f32, m1: f32) -> bool {
+    let q = MmdBox4 { x0: std.f32.min(a.x, b.x) - 0.001, y0: std.f32.min(a.y, b.y) - 0.001, x1: std.f32.max(a.x, b.x) + 0.001, y1: std.f32.max(a.y, b.y) + 0.001 }
+    let nodes: Vec<u64> = Vec.new()
+    for v in 0..r.real {
+        if v != r.froms[edge] && v != r.tos[edge] && mmd_overlap(mmd_node_box(r, v), q) { nodes.push(v) }
+    }
+    let boxes: Vec<MmdBox4> = Vec.new()
+    for j in 0..r.boxes.len() {
+        if j == edge { continue }
+        if mmd_label_box(r, j) is .Some(bx) { if mmd_overlap(bx, q) { boxes.push(bx) } }
+    }
+    for j in 0..r.titles.len() {
+        let bx = mmd_rect_box(r.titles[j], 0.0)
+        if mmd_overlap(bx, q) { boxes.push(bx) }
+    }
+    // A subgraph that holds neither end is not crossed.
+    for j in 0..r.hulls.len() {
+        let bx = mmd_rect_box(r.hulls[j], MMD_HULL_MARGIN)
+        if mmd_overlap(bx, q) && !mmd_home_has(r, r.froms[edge], r.hull_ids[j]) && !mmd_home_has(r, r.tos[edge], r.hull_ids[j]) { boxes.push(bx) }
+    }
+    if nodes.len() == 0 && boxes.len() == 0 { return true }
+    if mmd_controls(a, b, m0, m1) is .Some(c) {
+        let prev = a
+        let steps = c.2
+        for s in 1..=steps {
+            let cur = kit.mmd_bezier(a, c.0, c.1, b, s.to_f32() / steps.to_f32())
+            if !mmd_stretch_ok(r, prev, cur, nodes, boxes) { return false }
+            prev = cur
+        }
+        return mmd_sample_ok(r, b, nodes, boxes)
+    }
+    mmd_stretch_ok(r, a, b, nodes, boxes) && mmd_sample_ok(r, b, nodes, boxes)
+}
+
+priv fn mmd_clear(r: kit.MmdRouter, edge: u64, a: ui.canvas.Pt, b: ui.canvas.Pt) -> bool {
+    mmd_clear_segment(r, edge, a, b, 0.0, 0.0)
+}
+
+priv fn mmd_curve_for(r: kit.MmdRouter, edge: u64, anchors: [ui.canvas.Pt]) -> Vec<ui.canvas.Pt> {
+    let slopes = mmd_slopes(anchors)
+    for k in 0..anchors.len() - 1 {
+        if (slopes[k] != 0.0 || slopes[k + 1] != 0.0) && !mmd_clear_segment(r, edge, anchors[k], anchors[k + 1], slopes[k], slopes[k + 1]) {
+            slopes[k] = 0.0
+            slopes[k + 1] = 0.0
+        }
+    }
+    mmd_curve_through(anchors, slopes)
+}
+
+priv fn mmd_flat_side(r: kit.MmdRouter, v: u64) -> bool {
+    let shape = r.shapes[v]
+    if shape == 5u8 || shape == 29u8 { return !r.across }
+    if shape >= 15u8 { return kit.mmd_v11_flat(shape) }
+    shape == 0u8 || shape == 1u8 || shape == 6u8 || shape == 7u8 || shape == 9u8
+}
+
+priv fn mmd_shape_reach(r: kit.MmdRouter, v: u64) -> f32 {
+    let half = r.sizes[v].x / 2.0
+    let shape = r.shapes[v]
+    if mmd_flat_side(r, v) { return std.f32.max(half - 10.0, half * 0.5) }
+    if shape == 2u8 && !r.across { return std.f32.max(half - r.sizes[v].y / 2.0 - 2.0, half * 0.4) }
+    if shape == 8u8 && !r.across { return std.f32.max(half - r.sizes[v].y / 4.0 - 6.0, half * 0.4) }
+    if shape == 3u8 || shape == 8u8 { return half * 0.6 }
+    half * 0.45
+}
+
+/// How far from its centre a node gives a port: sideways diagrams enter a node at its middle.
+priv fn mmd_port_reach(r: kit.MmdRouter, v: u64) -> f32 {
+    if r.across && v < r.real { 0.0 } else { mmd_shape_reach(r, v) }
+}
+
+priv fn mmd_fan_reach(r: kit.MmdRouter, v: u64) -> f32 {
+    let reach = mmd_shape_reach(r, v)
+    if mmd_flat_side(r, v) { std.f32.max(reach, r.sizes[v].x / 2.0 - 6.0) } else { reach }
+}
+
+/// The furthest share of `(dx, dy)` from `c` at which the line crosses the polygon.
+priv fn mmd_ray_exit(poly: [ui.canvas.Pt], c: ui.canvas.Pt, dx: f32, dy: f32) -> Option<f32> {
+    let best: Option<f32> = .None
+    for i in 0..poly.len() {
+        let p = poly[i]
+        let q = poly[(i + 1) % poly.len()]
+        let ex = q.x - p.x
+        let ey = q.y - p.y
+        let den = dx * ey - dy * ex
+        if den.abs() < 0.000000001 { continue }
+        let wx = p.x - c.x
+        let wy = p.y - c.y
+        let t = (wx * ey - wy * ex) / den
+        let u = (wx * dy - wy * dx) / den
+        if t > 0.0 && u >= 0.0 && u <= 1.0 && t > (best ?? 0.0) { best = .Some(t) }
+    }
+    best
+}
+
+/// The point where a line toward `toward` leaves the node.
+pub fn mmd_boundary(shape: u8, outline: [ui.canvas.Pt], c: ui.canvas.Pt, size: ui.canvas.Pt, toward: ui.canvas.Pt) -> ui.canvas.Pt {
+    let dx = toward.x - c.x
+    let dy = toward.y - c.y
+    if dx.abs() < 0.001 && dy.abs() < 0.001 { return c }
+    let a = size.x / 2.0
+    let b = size.y / 2.0
+    let t: f32 = 1000000000.0
+    if shape == 4u8 || shape == 10u8 || kit.mmd_v11_round(shape) {
+        let ux = dx / a
+        let uy = dy / b
+        t = 1.0 / (ux * ux + uy * uy).sqrt()
+    } else if shape == 3u8 {
+        t = 1.0 / (dx.abs() / a + dy.abs() / b)
+    } else {
+        if dx.abs() > 0.001 { t = a / dx.abs() }
+        if dy.abs() > 0.001 { t = std.f32.min(t, b / dy.abs()) }
+        // A drawn outline: the furthest point where the line crosses it.
+        if shape >= 15u8 && !kit.mmd_v11_boxed(shape) {
+            if mmd_ray_exit(outline, c, dx, dy) is .Some(far) { t = far }
+        }
+    }
+    t = std.f32.min(t, 1.0)
+    kit.mmd_pt(c.x + dx * t, c.y + dy * t)
+}
+
+/// The point of the outline of `v` at `x`, on the lower side (`s` 1) or the upper one (`s` -1).
+priv fn mmd_port_within(r: kit.MmdRouter, v: u64, x0: f32, s: f32) -> ui.canvas.Pt {
+    let c = r.centers[v]
+    let reach = mmd_fan_reach(r, v)
+    let x = std.f32.clamp(x0, c.x - reach, c.x + reach)
+    let found = false
+    let best: f32 = 0.0
+    let n = r.outlines[v].len()
+    for i in 0..n {
+        let a = r.outlines[v][i]
+        let b = r.outlines[v][(i + 1) % n]
+        if (a.x - x) * (b.x - x) > 0.0 || (a.x - b.x).abs() < 0.0001 { continue }
+        let y = a.y + (b.y - a.y) * (x - a.x) / (b.x - a.x)
+        if !found || (y - best) * s > 0.0 {
+            best = y
+            found = true
+        }
+    }
+    if found && (best - c.y) * s >= 0.0 { return kit.mmd_pt(x, best) }
+    kit.mmd_boundary(r.shapes[v], r.outlines[v], c, r.sizes[v], kit.mmd_pt(x, c.y + s * 10000.0))
+}
+
+priv fn mmd_port(r: kit.MmdRouter, v: u64, x: f32, s: f32) -> ui.canvas.Pt {
+    let c = r.centers[v].x
+    let reach = mmd_port_reach(r, v)
+    mmd_port_within(r, v, std.f32.clamp(x, c - reach, c + reach), s)
+}
+
+priv fn mmd_twin(r: kit.MmdRouter, i: u64) -> bool {
+    let many: u64 = 0
+    for j in 0..r.froms.len() {
+        if (r.froms[j] == r.froms[i] && r.tos[j] == r.tos[i]) || (r.froms[j] == r.tos[i] && r.tos[j] == r.froms[i]) { many = many + 1 }
+    }
+    many > 1
+}
+
+/// A single straight step from node to node, when one is clear.
+priv fn mmd_direct(r: kit.MmdRouter, i: u64, s0: f32, s1: f32) -> Option<(ui.canvas.Pt, ui.canvas.Pt)> {
+    let from = r.froms[i]
+    let to = r.tos[i]
+    let c0 = r.centers[from].x
+    let c1 = r.centers[to].x
+    let r0 = mmd_port_reach(r, from)
+    let r1 = mmd_port_reach(r, to)
+    let xs: Vec<f32> = Vec.new()
+    for k in 1..r.paths[i].len() - 1 { xs.push(r.paths[i][k].x) }
+    for x in [c0, c1, c0 - r0, c0 + r0, c1 - r1, c1 + r1] { xs.push(x) }
+    let xa: Vec<f32> = Vec.new()
+    let xb: Vec<f32> = Vec.new()
+    for k in 0..xs.len() {
+        let a = std.f32.clamp(xs[k], c0 - r0, c0 + r0)
+        let b = std.f32.clamp(xs[k], c1 - r1, c1 + r1)
+        let has_a = false
+        for j in 0..xa.len() { if xa[j] == a { has_a = true } }
+        if !has_a { xa.push(a) }
+        let has_b = false
+        for j in 0..xb.len() { if xb[j] == b { has_b = true } }
+        if !has_b { xb.push(b) }
+    }
+    let pa: Vec<f32> = Vec.new()
+    let pb: Vec<f32> = Vec.new()
+    let cost: Vec<f32> = Vec.new()
+    for m in 0..xa.len() {
+        for n in 0..xb.len() {
+            let a = r.out_slot[i] ?? xa[m]
+            let b = r.in_slot[i] ?? xb[n]
+            let price = (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs()
+            let at = cost.len()
+            pa.push(a)
+            pb.push(b)
+            cost.push(price)
+            while at > 0 && cost[at - 1] > price {
+                cost[at] = cost[at - 1]
+                pa[at] = pa[at - 1]
+                pb[at] = pb[at - 1]
+                at = at - 1
+            }
+            cost[at] = price
+            pa[at] = a
+            pb[at] = b
+        }
+    }
+    let lx: f32 = 1000000000.0
+    let ly: f32 = 1000000000.0
+    let tried: u64 = 0
+    for k in 0..cost.len() {
+        if (pa[k] - lx).abs() < 0.5 && (pb[k] - ly).abs() < 0.5 { continue }
+        lx = pa[k]
+        ly = pb[k]
+        let a = mmd_port_within(r, from, pa[k], s0)
+        let b = mmd_port_within(r, to, pb[k], -s1)
+        if mmd_clear(r, i, a, b) { return .Some((a, b)) }
+        tried = tried + 1
+        if tried == 16 { break }
+    }
+    .None
+}
+
+priv fn mmd_ok_ramp(r: kit.MmdRouter, i: u64, p: ui.canvas.Pt, dir: f32, q: ui.canvas.Pt) -> bool {
+    mmd_clear(r, i, p, q) && mmd_clear(r, i, kit.mmd_pt(p.x, p.y + dir * 6.0), q)
+}
+
+/// How far from `p` a slanted start can reach the lane at `x`.
+priv fn mmd_ramp(r: kit.MmdRouter, i: u64, p: ui.canvas.Pt, x: f32, dir: f32, cap: f32) -> Option<f32> {
+    let dx = (x - p.x).abs()
+    let lo = std.f32.min(std.f32.max(0.75 * dx, 20.0), cap)
+    let hi = std.f32.min(std.f32.max(2.8 * dx, 52.0), cap)
+    if hi < lo - 0.001 { return .None }
+    let step = 12u64
+    while step > 0 {
+        step = step - 1
+        let d = lo + (hi - lo) * step.to_f32() / 11.0
+        if mmd_ok_ramp(r, i, p, dir, kit.mmd_pt(x, p.y + dir * d)) {
+            let eased = std.f32.max(d * 0.92, lo)
+            return .Some(if step < 11 && mmd_ok_ramp(r, i, p, dir, kit.mmd_pt(x, p.y + dir * eased)) { eased } else { d })
+        }
+    }
+    .None
+}
+
+/// A path with one upright lane for a long edge.
+priv fn mmd_single_lane(r: kit.MmdRouter, i: u64, a: ui.canvas.Pt, b: ui.canvas.Pt, s: f32) -> Option<Vec<ui.canvas.Pt>> {
+    let span = (b.y - a.y) * s
+    let count = r.paths[i].len()
+    if span < 24.0 || count < 3 { return .None }
+    if (b.x - a.x).abs() >= 0.5 {
+        let found = false
+        let best: f32 = 0.0
+        let knee = a
+        if mmd_ramp(r, i, b, a.x, -s, span - 4.0) is .Some(d) {
+            let p = kit.mmd_pt(a.x, b.y - s * d)
+            if mmd_clear(r, i, a, p) {
+                found = true
+                best = d
+                knee = p
+            }
+        }
+        if mmd_ramp(r, i, a, b.x, s, span - 4.0) is .Some(d) {
+            let p = kit.mmd_pt(b.x, a.y + s * d)
+            if mmd_clear(r, i, p, b) && (!found || d >= best) {
+                found = true
+                knee = p
+            }
+        }
+        if found { return .Some(kit.mmd_points([a, knee, b])) }
+    }
+    let lanes: Vec<f32> = Vec.new()
+    let prices: Vec<f32> = Vec.new()
+    for k in 1..count - 1 {
+        let x = r.paths[i][k].x
+        let price = (x - a.x).abs() + (x - b.x).abs()
+        let at = lanes.len()
+        lanes.push(x)
+        prices.push(price)
+        while at > 0 && prices[at - 1] > price {
+            prices[at] = prices[at - 1]
+            lanes[at] = lanes[at - 1]
+            at = at - 1
+        }
+        prices[at] = price
+        lanes[at] = x
+    }
+    let last: f32 = -1000000000.0
+    for m in 0..lanes.len() {
+        let x = lanes[m]
+        if (x - last).abs() < 1.0 { continue }
+        last = x
+        if (x - a.x).abs() < 0.5 || (x - b.x).abs() < 0.5 { continue }
+        let u0: f32 = 1000000000.0
+        let u1: f32 = -1000000000.0
+        for k in 1..count - 1 {
+            let p = r.paths[i][k]
+            if (p.x - x).abs() < 2.0 {
+                let u = std.f32.clamp((p.y - a.y) * s, 0.0, span)
+                u0 = std.f32.min(u0, u)
+                u1 = std.f32.max(u1, u)
+            }
+        }
+        let mid = if u0 <= u1 { (u0 + u1) * 0.5 } else { span * 0.5 }
+        let first = mmd_ramp(r, i, a, x, s, std.f32.min(std.f32.max(mid, 24.0), span * 0.8))
+        let second = mmd_ramp(r, i, b, x, -s, std.f32.min(std.f32.max(span - mid, 24.0), span * 0.8))
+        if !first.is_some() || !second.is_some() { continue }
+        let d1 = first ?? 0.0
+        let d2 = second ?? 0.0
+        if d1 + d2 > span {
+            let k = span / (d1 + d2)
+            d1 = d1 * k
+            d2 = d2 * k
+        }
+        let p1 = kit.mmd_pt(x, a.y + s * d1)
+        let p2 = kit.mmd_pt(x, b.y - s * d2)
+        if mmd_ok_ramp(r, i, a, s, p1) && mmd_ok_ramp(r, i, b, -s, p2) && mmd_clear(r, i, p1, p2) {
+            return .Some(if (p2.y - p1.y).abs() < 1.0 { kit.mmd_points([a, p1, b]) } else { kit.mmd_points([a, p1, p2, b]) })
+        }
+    }
+    .None
+}
+
+/// A port at an end of a long path that sees `toward`.
+priv fn mmd_near_port(r: kit.MmdRouter, i: u64, v: u64, toward: ui.canvas.Pt, s: f32, slotted: Option<f32>) -> Option<ui.canvas.Pt> {
+    let c = r.centers[v].x
+    let reach = mmd_port_reach(r, v)
+    let span = if reach > 0.0 { reach } else { mmd_shape_reach(r, v) }
+    let aim = if reach > 0.0 { toward.x } else { c }
+    let xs: Vec<f32> = Vec.new()
+    for k in 0..10u64 {
+        let x = if k < 9 { c - span + 2.0 * span * k.to_f32() / 8.0 } else { std.f32.clamp(aim, c - span, c + span) }
+        let off = (x - aim).abs()
+        let at = xs.len()
+        xs.push(x)
+        while at > 0 && ((xs[at - 1] - aim).abs() > off || ((xs[at - 1] - aim).abs() == off && xs[at - 1] > x)) {
+            xs[at] = xs[at - 1]
+            at = at - 1
+        }
+        xs[at] = x
+    }
+    if slotted is .Some(x) {
+        let p = mmd_port_within(r, v, x, s)
+        if mmd_clear(r, i, p, toward) { return .Some(p) }
+    }
+    for k in 0..xs.len() {
+        let p = mmd_port_within(r, v, xs[k], s)
+        if mmd_clear(r, i, p, toward) { return .Some(p) }
+    }
+    .None
+}
+
+/// The corner points of an edge. `all` keeps every point of the path, `at` keeps one.
+priv fn mmd_anchors(r: kit.MmdRouter, i: u64, all: bool, at: Option<u64>) -> Vec<ui.canvas.Pt> {
+    let from = r.froms[i]
+    let to = r.tos[i]
+    let n = r.paths[i].len()
+    let s0 = mmd_sign(r.paths[i][1].y - r.paths[i][0].y)
+    let s1 = mmd_sign(r.paths[i][n - 1].y - r.paths[i][n - 2].y)
+    if !all && !at.is_some() {
+        if mmd_direct(r, i, s0, s1) is .Some(pair) { return kit.mmd_points([pair.0, pair.1]) }
+    }
+    let start = if r.out_slot[i] is .Some(x) { mmd_port_within(r, from, x, s0) } else { mmd_port(r, from, r.paths[i][1].x, s0) }
+    let end = if r.in_slot[i] is .Some(x) { mmd_port_within(r, to, x, -s1) } else { mmd_port(r, to, r.paths[i][n - 2].x, -s1) }
+    if !all && !at.is_some() && s0 == s1 {
+        if mmd_single_lane(r, i, start, end, s0) is .Some(lane) { return lane }
+    }
+    let pts: Vec<ui.canvas.Pt> = Vec.new()
+    for j in 0..n { pts.push(if j == 0 { start } else if j == n - 1 { end } else { r.paths[i][j] }) }
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    out.push(start)
+    let k: u64 = 0
+    while k < n - 1 {
+        let stop = k + 1
+        while stop < n - 1 && !(all || (at ?? 1000000) == stop) { stop = stop + 1 }
+        let next = stop
+        while next > k + 1 && !mmd_clear(r, i, pts[k], pts[next]) { next = next - 1 }
+        out.push(pts[next])
+        k = next
+    }
+    let m = out.len()
+    if mmd_near_port(r, i, from, out[1], s0, r.out_slot[i]) is .Some(a) { out[0] = a }
+    if mmd_near_port(r, i, to, out[m - 2], -s1, r.in_slot[i]) is .Some(b) { out[m - 1] = b }
+    out
+}
+
+priv fn mmd_label_fits(r: kit.MmdRouter, i: u64, p: ui.canvas.Pt, size: ui.canvas.Pt) -> bool {
+    let hw = size.x / 2.0 + 2.0
+    let hh = size.y / 2.0 + 2.0
+    let corners = [kit.mmd_pt(p.x - hw, p.y - hh), kit.mmd_pt(p.x + hw, p.y - hh), kit.mmd_pt(p.x + hw, p.y + hh), kit.mmd_pt(p.x - hw, p.y + hh), p]
+    for v in 0..r.real {
+        let c = r.centers[v]
+        let s = r.sizes[v]
+        if (p.x - c.x).abs() > hw + s.x / 2.0 || (p.y - c.y).abs() > hh + s.y / 2.0 { continue }
+        for q in corners { if kit.mmd_in_polygon(q, r.outlines[v]) { return false } }
+        for k in 0..r.outlines[v].len() {
+            let q = r.outlines[v][k]
+            if !((q.x - p.x).abs() > hw || (q.y - p.y).abs() > hh) { return false }
+        }
+    }
+    // A label does not sit across the border of a subgraph.
+    let mine = MmdBox4 { x0: p.x - hw, y0: p.y - hh, x1: p.x + hw, y1: p.y + hh }
+    for j in 0..r.hulls.len() {
+        let c = mmd_rect_box(r.hulls[j], 0.0)
+        let overlaps = mine.x0 < c.x1 && mine.x1 > c.x0 && mine.y0 < c.y1 && mine.y1 > c.y0
+        let within = mine.x0 >= c.x0 && mine.x1 <= c.x1 && mine.y0 >= c.y0 && mine.y1 <= c.y1
+        if overlaps && !within && mmd_overlap(mmd_rect_box(r.hulls[j], MMD_HULL_MARGIN), mine) { return false }
+    }
+    for j in 0..r.titles.len() { if mmd_overlap(mine, mmd_rect_box(r.titles[j], 0.0)) { return false } }
+    let packed = r.labels[i] ?? p
+    let reach = size.x / 2.0 + std.f32.max((p.x - packed.x).abs(), 2.0)
+    let swept = MmdBox4 { x0: p.x - reach, y0: p.y - hh, x1: p.x + reach, y1: p.y + hh }
+    for j in 0..r.boxes.len() {
+        if j == i { continue }
+        if mmd_label_box(r, j) is .Some(bx) { if mmd_overlap(swept, bx) { return false } }
+    }
+    true
+}
+
+/// The corner points of an edge and the place of its label.
+priv fn mmd_route_anchors(r: kit.MmdRouter, i: u64) -> (Vec<ui.canvas.Pt>, Option<ui.canvas.Pt>) {
+    let anchors = mmd_anchors(r, i, mmd_twin(r, i), .None)
+    let at = r.labels[i]
+    let size = r.boxes[i]
+    if !r.labels[i].is_some() || size.x <= 0.0 || mmd_twin(r, i) { return (anchors, at) }
+    let l = r.labels[i] ?? kit.mmd_pt(0.0, 0.0)
+    let line = mmd_curve_for(r, i, anchors)
+    let above = mmd_along(line, l.y - size.y / 2.0)
+    let below = mmd_along(line, l.y + size.y / 2.0)
+    let upright = above.is_some() && below.is_some() && ((above ?? 0.0) - (below ?? 0.0)).abs() < 1.0
+    if mmd_along(line, l.y) is .Some(x) {
+        let p = kit.mmd_pt(x, l.y)
+        if upright && mmd_label_fits(r, i, p, size) { return (anchors, .Some(p)) }
+    }
+    let keep: Option<u64> = .None
+    for k in 0..r.paths[i].len() {
+        if !keep.is_some() && r.paths[i][k].x == l.x && r.paths[i][k].y == l.y { keep = .Some(k) }
+    }
+    anchors = mmd_anchors(r, i, false, keep)
+    let found: u64 = 0
+    for k in 0..anchors.len() {
+        if found == 0 && anchors[k].x == l.x && anchors[k].y == l.y { found = k }
+    }
+    if found > 0 && found + 1 < anchors.len() {
+        let prev = anchors[found - 1]
+        let next = anchors[found + 1]
+        let s = mmd_sign(next.y - prev.y)
+        let h = size.y / 2.0 * s
+        let overshoot = l.x < std.f32.min(prev.x, next.x) - 0.5 || l.x > std.f32.max(prev.x, next.x) + 0.5
+        let lx = l.x
+        let taken = false
+        for x in [next.x, prev.x] {
+            if !taken && ((l.x - x).abs() <= 8.0 || overshoot)
+                && (l.y - h - prev.y) * s > 4.0 && (next.y - (l.y + h)) * s > 4.0
+                && mmd_label_fits(r, i, kit.mmd_pt(x, l.y), size)
+                && mmd_clear(r, i, prev, kit.mmd_pt(x, l.y - h))
+                && mmd_clear(r, i, kit.mmd_pt(x, l.y + h), next) {
+                lx = x
+                taken = true
+            }
+        }
+        at = .Some(kit.mmd_pt(lx, l.y))
+        let spliced: Vec<ui.canvas.Pt> = Vec.new()
+        for k in 0..anchors.len() {
+            if k == found {
+                spliced.push(kit.mmd_pt(lx, l.y - h))
+                spliced.push(kit.mmd_pt(lx, l.y + h))
+            } else {
+                spliced.push(anchors[k])
+            }
+        }
+        anchors = spliced
+    }
+    (anchors, at)
+}
+
+/// Spreads the ports of the edges that share a side of a node, so that they do not overlap.
+pub fn mmd_fan(mut r: kit.MmdRouter) {
+    let count = r.froms.len()
+    let out_natural: Vec<f32> = Vec.filled(count, 0.0)
+    let in_natural: Vec<f32> = Vec.filled(count, 0.0)
+    let out_side: Vec<u64> = Vec.filled(count, 0)
+    let in_side: Vec<u64> = Vec.filled(count, 0)
+    for pass in 0..2u64 {
+        // One entry per end: its node and side, where it would be, and where it heads.
+        let keys: Vec<u64> = Vec.new()
+        let nats: Vec<f32> = Vec.new()
+        let aim_x: Vec<f32> = Vec.new()
+        let aim_dy: Vec<f32> = Vec.new()
+        let whose: Vec<u64> = Vec.new()
+        for i in 0..count {
+            if r.froms[i] == r.tos[i] || r.paths[i].len() < 2 { continue }
+            if r.kept[i].len() == 0 {
+                let got = mmd_route_anchors(r, i)
+                r.kept[i] = kit.mmd_points(got.0)
+                r.kept_at[i] = got.1
+            }
+            let n = r.kept[i].len()
+            if pass == 0 {
+                let leave = mmd_sign(r.kept[i][1].y - r.kept[i][0].y)
+                let enter = mmd_sign(r.kept[i][n - 1].y - r.kept[i][n - 2].y)
+                out_side[i] = if -leave > 0.0 { 0 } else { 1 }
+                in_side[i] = if enter > 0.0 { 0 } else { 1 }
+                out_natural[i] = r.kept[i][0].x
+                in_natural[i] = r.kept[i][n - 1].x
+            }
+            for end in 0..2u64 {
+                let p = if end == 0 { r.kept[i][0] } else { r.kept[i][n - 1] }
+                let target = if end == 0 { r.kept[i][n - 1] } else { r.kept[i][0] }
+                let seen = false
+                for k in 1..n {
+                    let q = r.kept[i][if end == 0 { k } else { n - 1 - k }]
+                    if !seen && (q.x - p.x).abs() >= 0.5 {
+                        target = q
+                        seen = true
+                    }
+                }
+                let node = if end == 0 { r.froms[i] } else { r.tos[i] }
+                let key = node * 2 + (if end == 0 { out_side[i] } else { in_side[i] })
+                let nat = if end == 0 { out_natural[i] } else { in_natural[i] }
+                let at = keys.len()
+                keys.push(key)
+                nats.push(nat)
+                aim_x.push(target.x)
+                aim_dy.push(std.f32.max((target.y - p.y).abs(), 0.001))
+                whose.push(i * 2 + end)
+                while at > 0 && (keys[at - 1] > key || (keys[at - 1] == key && nats[at - 1] > nat)) {
+                    let k2 = keys[at - 1]
+                    let n2 = nats[at - 1]
+                    let x2 = aim_x[at - 1]
+                    let d2 = aim_dy[at - 1]
+                    let w2 = whose[at - 1]
+                    keys[at - 1] = keys[at]
+                    nats[at - 1] = nats[at]
+                    aim_x[at - 1] = aim_x[at]
+                    aim_dy[at - 1] = aim_dy[at]
+                    whose[at - 1] = whose[at]
+                    keys[at] = k2
+                    nats[at] = n2
+                    aim_x[at] = x2
+                    aim_dy[at] = d2
+                    whose[at] = w2
+                    at = at - 1
+                }
+            }
+        }
+        let changed = false
+        let first: u64 = 0
+        while first < keys.len() {
+            let stop = first
+            while stop < keys.len() && keys[stop] == keys[first] { stop = stop + 1 }
+            let node = keys[first] / 2
+            let size = stop - first
+            let order: Vec<u64> = Vec.new()
+            for k in first..stop { order.push(k) }
+            let xs: Vec<f32> = Vec.filled(size, 0.0)
+            // Ends that crowd each other are spread around their mean, ordered by where they head.
+            let run: u64 = 0
+            while run < size {
+                let last = run + 1
+                while last < size && nats[first + last] - nats[first + last - 1] < MMD_PORT_GAP { last = last + 1 }
+                let sum: f32 = 0.0
+                for k in run..last { sum = sum + nats[first + k] }
+                let mid = sum / (last - run).to_f32()
+                for k in run + 1..last {
+                    let j = k
+                    while j > run && (aim_x[order[j - 1]] - mid) / aim_dy[order[j - 1]] > (aim_x[order[j]] - mid) / aim_dy[order[j]] {
+                        let t = order[j - 1]
+                        order[j - 1] = order[j]
+                        order[j] = t
+                        j = j - 1
+                    }
+                }
+                for k in run..last { xs[k] = mid + ((k - run).to_f32() - (last - run - 1).to_f32() / 2.0) * MMD_PORT_GAP }
+                run = last
+            }
+            for k in 1..size { xs[k] = std.f32.max(xs[k], xs[k - 1] + MMD_PORT_GAP) }
+            let c = r.centers[node].x
+            let reach = mmd_fan_reach(r, node)
+            let lo = c - reach
+            let hi = c + reach
+            let span = xs[size - 1] - xs[0]
+            if span > hi - lo {
+                let parts = std.num.max(size - 1, 1).to_f32()
+                for k in 0..size { xs[k] = lo + (hi - lo) * k.to_f32() / parts }
+            } else {
+                let shift = std.f32.max(lo - xs[0], 0.0) + std.f32.min(hi - xs[size - 1], 0.0)
+                for k in 0..size { xs[k] = xs[k] + shift }
+            }
+            for k in 0..size {
+                let mine = order[k]
+                let i = whose[mine] / 2
+                let end = whose[mine] % 2
+                let x = xs[k]
+                let nat = nats[mine]
+                let before = (if end == 0 { r.out_slot[i] } else { r.in_slot[i] }) ?? nat
+                if size > 1 || (x - nat).abs() > 0.5 {
+                    if end == 0 { r.out_slot[i] = .Some(x) } else { r.in_slot[i] = .Some(x) }
+                }
+                if (x - before).abs() > 0.5 {
+                    r.kept[i] = Vec.new()
+                    changed = true
+                }
+            }
+            first = stop
+        }
+        if !changed { break }
+    }
+}
+
+/// The route of edge `i`, its ends pulled back by the insets of the heads.
+pub fn mmd_route(r: kit.MmdRouter, i: u64, inset_start: f32, inset_end: f32) -> kit.MmdRoute {
+    let anchors: Vec<ui.canvas.Pt> = Vec.new()
+    let at: Option<ui.canvas.Pt> = .None
+    if r.kept[i].len() > 0 {
+        anchors = kit.mmd_points(r.kept[i])
+        at = r.kept_at[i]
+    } else {
+        let got = mmd_route_anchors(r, i)
+        anchors = kit.mmd_points(got.0)
+        at = got.1
+    }
+    let n = anchors.len()
+    let s0 = mmd_sign(anchors[1].y - anchors[0].y)
+    let s1 = mmd_sign(anchors[n - 1].y - anchors[n - 2].y)
+    let tip_start = anchors[0]
+    let tip_end = anchors[n - 1]
+    if (anchors[1].y - anchors[0].y).abs() > inset_start + 4.0 {
+        anchors[0] = kit.mmd_pt(anchors[0].x, anchors[0].y + s0 * inset_start)
+    }
+    if (anchors[n - 1].y - anchors[n - 2].y).abs() > inset_end + 4.0 {
+        anchors[n - 1] = kit.mmd_pt(anchors[n - 1].x, anchors[n - 1].y - s1 * inset_end)
+    }
+    kit.MmdRoute { curve: mmd_curve_for(r, i, anchors), tip_start, tip_end, dir_start: kit.mmd_pt(0.0, -s0), dir_end: kit.mmd_pt(0.0, s1), label: at }
+}

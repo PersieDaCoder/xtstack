@@ -1,2 +1,237 @@
-/// Ported from `pull_requests/pr_overview_view.rs`.
+/// Ported from `pull_requests/pr_overview_view.rs`: the description, the reviewers, and the Overview page of a pull request.
 namespace gui
+
+/// The text of the Overview when the overview is not read yet: the error with a retry, or the reading note.
+pub fn pr_overview_missing(mut v: ui.View<Msg>, s: App, cx: Cx) {
+    let t = cx.theme.tone
+    if s.pulls.overview.is_some() { return }
+    if s.pulls.error is .Some(error) {
+        let title_st = v.style(ui.Style { font: kit.body_long_font(), color: .Some(t.ink) })
+        let text_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
+        v.col("overview-error", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_MD, align: .Center, justify: .Center }, |mut v| {
+            v.text_box("overview-error-title", "The overview did not load", .Hug, .Hug, title_st)
+            v.text_box("overview-error-text", error, .Fill, .Hug, text_st)
+            kit.pill(mut v, "overview-retry", "Try again", kit.Look.Outline, cx.theme, Msg.Pulls(.RetryPr))
+        })
+    } else {
+        kit.empty_state(mut v, "overview-empty", "Reading the pull request", "Reviewers, policies and commits show here.", cx.theme)
+    }
+}
+
+/// The vote of a reviewer with its dot, as the Rust `vote_mark`.
+pub fn pr_vote_mark(mut v: ui.View<Msg>, theme: kit.Theme, key: str, vote: core.Vote) {
+    let t = theme.tone
+    let (mark, ink) = if vote == .Approved || vote == .ApprovedWithSuggestions {
+        (t.active_dot, t.active)
+    } else if vote == .Rejected {
+        (t.danger, t.danger)
+    } else if vote == .Waiting {
+        (t.ink, t.ink)
+    } else {
+        (t.second, t.second)
+    }
+    kit.dot_line(mut v, key, vote_label(vote), mark, ink)
+}
+
+/// The description of the pull request as a reading text, or the note that it has none.
+pub fn pr_overview_text(mut v: ui.View<Msg>, s: App, cx: Cx, o: core.PrOverview) {
+    if s.pulls.words.is_some() {
+        pr_words_edit(mut v, s.clone(), cx)
+        return
+    }
+    let edit = s.can_write() && o.status == .Active
+    let box_st = v.style(ui.Style { pad: ui.Insets.xy(kit.SPACE_LG, kit.SPACE_MD) })
+    pr_section_card(mut v, "pr-text", "Description", 0, cx.theme, |mut v| {
+        if edit { kit.quiet(mut v, "pr-words", "Edit", cx.theme, Msg.Pulls(.EditWords)) }
+    }, |mut v| {
+        if o.description.trim().is_empty() {
+            pr_card_padded(mut v, "pr-description-empty", |mut v| { kit.note(mut v, "pr-description-none", "No text.", cx.theme) })
+        } else {
+            v.col("pr-description", ui.Box { style: box_st, w: .Fill, h: .Hug }, |mut v| {
+                kit.prose_long(mut v, "pr-description-text", s.name_mentions(o.description), cx.theme)
+            })
+        }
+    })
+}
+
+/// The reviewers of the pull request, with the vote of each; while the pull request is open, the search to add one.
+pub fn pr_reviewers(mut v: ui.View<Msg>, s: App, cx: Cx, o: core.PrOverview) {
+    let t = cx.theme.tone
+    let open = s.can_write() && o.status == .Active
+    let count = o.reviewers.len()
+    pr_section_card(mut v, "pr-reviewers", "Reviewers", count, cx.theme, |mut v| {}, |mut v| {
+        if count == 0 {
+            pr_card_padded(mut v, "reviewers-empty", |mut v| { kit.note(mut v, "reviewers-none", "No reviewers.", cx.theme) })
+        } else {
+            kit.card_rows(mut v, "reviewers-rows", count, cx.theme, |i: u64, mut v| {
+                let reviewer = o.reviewers[i].clone()
+                let person = reviewer.person.clone()
+                let shown = if reviewer.me { "${person.name} (you)" } else { person.name.clone() }
+                let name_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+                let second_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+                v.col("reviewer-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, pad: ui.Insets.xy(kit.SPACE_LG, kit.SPACE_MD) }, |mut v| {
+                    v.row("reviewer-${i}-top", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                        kit.avatar(mut v, "reviewer-${i}-face", person.name.clone(), 22.0, cx.theme)
+                        v.col("reviewer-${i}-name-box", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                            v.text_box("reviewer-${i}-name", shown, .Fill, .Fixed { pt: 20.0 }, name_st)
+                        })
+                        if open { kit.quiet(mut v, "reviewer-remove-${i}", "Remove", cx.theme, Msg.Pulls(.PlanRemoveReviewer(person.clone()))) }
+                    })
+                    v.row("reviewer-${i}-vote", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                        if reviewer.required { kit.chip(mut v, "reviewer-${i}-required", "Required", cx.theme) }
+                        if reviewer.declined {
+                            v.text_box("reviewer-${i}-declined", "Declined", .Hug, .Fixed { pt: 20.0 }, second_st)
+                        } else if reviewer.vote == .NoVote {
+                            v.text_box("reviewer-${i}-none", vote_label(reviewer.vote), .Hug, .Fixed { pt: 20.0 }, second_st)
+                        } else {
+                            pr_vote_mark(mut v, cx.theme, "reviewer-${i}-vote-mark", reviewer.vote)
+                        }
+                    })
+                })
+            })
+        }
+        if open {
+            kit.rule(mut v, "reviewers-rule", cx.theme)
+            pr_card_padded(mut v, "reviewer-search-box", |mut v| {
+                kit.text_input(mut v, "reviewer-search", "Type a name", s.pulls.person.clone(), cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.PersonEdit(change)) })
+            })
+            let typed = s.pulls.person.value.trim().clone()
+            if typed.len() >= 2 {
+                let place = o.pr.key().place
+                let hits = s.match_people(place.clone(), typed.clone())
+                if hits.is_empty() {
+                    pr_card_padded(mut v, "reviewer-none-box", |mut v| {
+                        kit.note(mut v, "reviewer-none", s.people_note(place.clone(), typed.clone()), cx.theme)
+                    })
+                }
+                let found: Vec<core.Person> = []
+                for p in hits {
+                    let taken = false
+                    for r in o.reviewers.clone() {
+                        if r.person.id == p.id { taken = true }
+                    }
+                    if p.id != "" && !taken && found.len() < 6 { found.push(p.clone()) }
+                }
+                if found.len() > 0 {
+                    kit.card_rows(mut v, "reviewer-hits", found.len(), cx.theme, |i: u64, mut v| {
+                        let person = found[i].clone()
+                        let add_optional = person.clone()
+                        let add_required = person.clone()
+                        v.col("reviewer-hit-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, pad: ui.Insets.xy(kit.SPACE_LG, kit.SPACE_MD) }, |mut v| {
+                            v.row("reviewer-hit-${i}-person", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                                kit.avatar(mut v, "reviewer-hit-${i}-face", person.name.clone(), 22.0, cx.theme)
+                                v.col("reviewer-hit-${i}-names", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                                    let ink_st = v.style(ui.Style { font: kit.body_font(), color: .Some(cx.theme.tone.ink) })
+                                    let second_st = v.style(ui.Style { font: kit.body_font(), color: .Some(cx.theme.tone.second) })
+                                    v.text_box("reviewer-hit-${i}-name", person.name.clone(), .Fill, .Fixed { pt: 20.0 }, ink_st)
+                                    v.text_box("reviewer-hit-${i}-unique", person.unique.clone(), .Fill, .Fixed { pt: 20.0 }, second_st)
+                                })
+                            })
+                            v.row("reviewer-hit-${i}-add", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                                kit.quiet(mut v, "add-optional-${i}", "Add optional", cx.theme, Msg.Pulls(.PlanReviewer(add_optional.clone(), false)))
+                                kit.quiet(mut v, "add-required-${i}", "Add required", cx.theme, Msg.Pulls(.PlanReviewer(add_required.clone(), true)))
+                            })
+                        })
+                    })
+                }
+            }
+        }
+    })
+}
+
+/// The Overview page: the state, the conflicts, the notes, the description, the work items and the comments, and the reviewers beside them.
+pub fn pr_overview_view(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    if s.pulls.overview.is_none() {
+        pr_overview_missing(mut v, s, cx)
+        return
+    }
+    let .Some(o) = s.pulls.overview.clone() else {
+        pr_overview_missing(mut v, s, cx)
+        return
+    }
+    let sidebar: f32 = if cx.w >= 1250.0 { 252.0 } else { 220.0 }
+    let note_st = v.style(ui.Style { font: kit.body_font(), color: .Some(cx.theme.tone.danger) })
+    let st = v.style(ui.Style { pad: ui.Insets { left: kit.SPACE_XL, top: kit.SPACE_XL, right: kit.SPACE_XL, bottom: kit.SPACE_XL } })
+    v.scroll("pr-overview", ui.Box { style: st, w: .Fill, h: .Fill }, |mut v| {
+        v.col("pr-overview-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XL }, |mut v| {
+            pr_state_line(mut v, s.clone(), cx, o.clone())
+            if o.status == .Active && has_conflicts(o.clone()) {
+                pr_conflict_panel(mut v, s.clone(), cx, o.clone())
+            }
+            for i in 0..o.notes.len() {
+                v.text_box("overview-note-${i}", o.notes[i].clone(), .Fill, .Hug, note_st)
+            }
+            v.row("pr-columns", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XXXL, align: .Start }, |mut v| {
+                v.col("pr-main", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: kit.SPACE_XL }, |mut v| {
+                    pr_overview_text(mut v, s.clone(), cx, o.clone())
+                    pr_items_section(mut v, s.clone(), cx, o.clone())
+                    pr_comments(s.clone(), cx, mut v)
+                })
+                v.col("pr-sidebar", ui.Box { w: .Fixed { pt: sidebar }, h: .Hug }, |mut v| {
+                    pr_reviewers(mut v, s.clone(), cx, o.clone())
+                })
+            })
+        })
+    })
+}
+/// The text of the description as the text area shows it: the text and the caret of the field.
+pub fn words_area_state(f: ui.TextField) -> TextAreaState {
+    TextAreaState { text: f.value.clone(), caret: f.selection.caret, anchor: f.selection.anchor }
+}
+
+/// The field of the description again, from the state of the text area.
+pub fn words_area_field(st: TextAreaState) -> ui.TextField {
+    let f = ui.TextField { value: st.text.clone() }
+    f.selection.anchor = st.anchor
+    f.selection.caret = st.caret
+    f
+}
+
+/// Applies a change of the title field of the edit mode.
+pub fn App.words_title(mut s: App, move change: ui.FieldChange) {
+    let (title, text) = s.pulls.words.clone() ?? return
+    let _ = title.apply_change(change)
+    s.pulls.words = .Some((title, text))
+}
+
+/// Applies an act of the description area of the edit mode.
+pub fn App.words_area(mut s: App, move act: TextAct) {
+    let (title, text) = s.pulls.words.clone() ?? return
+    let st = text_area_apply(words_area_state(text), act)
+    s.pulls.words = .Some((title, words_area_field(st)))
+}
+
+/// The title and the description while the pull request is edited: two fields, the problem that keeps the text from
+/// being saved, and the buttons to review the text or to discard it.
+pub fn pr_words_edit(mut v: ui.View<Msg>, s: App, cx: Cx) {
+    let t = cx.theme.tone
+    let (title, text) = s.pulls.words.clone() ?? return
+    let problem = s.words_problem()
+    let problem_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
+    pr_section_card(mut v, "pr-text", "Title and description", 0, cx.theme, |mut v| {}, |mut v| {
+        v.col("pr-words-fields", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, pad: ui.Insets.xy(kit.SPACE_LG, kit.SPACE_MD) }, |mut v| {
+            kit.text_input(mut v, "pr-title-edit", "Enter a title", title.clone(), cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.WordsTitle(change)) })
+            v.col("pr-description-edit", ui.Box { w: .Fill, h: .Hug, min_h: 6.0 * 22.0 + 16.0 }, |mut v| {
+                kit.field_frame(mut v, "pr-description-edit-frame", false, cx.theme, |mut v| {
+                    text_area(mut v, "pr-description-edit-text", words_area_state(text.clone()), 22.0, cx.theme, |act: TextAct| -> Msg { Msg.Pulls(.WordsArea(act.clone())) })
+                })
+            })
+            if problem is .Some(p) {
+                v.text_box("pr-words-problem", p, .Fill, .Hug, problem_st)
+            }
+            v.row("pr-words-actions", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                kit.primary_or_outline(mut v, "pr-words-review", "Review the text", problem.is_none(), cx.theme, Msg.Pulls(.PlanWords))
+                kit.quiet(mut v, "pr-words-cancel", "Discard", cx.theme, Msg.Pulls(.CancelWords))
+            })
+        })
+    })
+}
+/// A section card of the pull request, as `kit.section_card`, with the box of its head under it: the head of Rust is a box of
+/// 44 points with its own rule.
+pub fn pr_section_card(mut v: ui.View<Msg>, key: str, title: str, count: u64, theme: kit.Theme, tools: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) {
+    v.stack("${key}-frame", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+        let frame_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("${key}-head-frame", ui.Box { style: frame_st, w: .Fill, h: .Fixed { pt: 44.0 } })
+        kit.section_card(mut v, key, title, count, theme, tools, body)
+    })
+}

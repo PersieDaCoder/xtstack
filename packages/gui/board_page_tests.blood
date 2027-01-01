@@ -1,0 +1,160 @@
+/// The board in a window: port of the board cases of board_and_repos_tests.rs, and of what the canvas does.
+namespace gui
+
+const BOARD_TEST_NODES: [str; 14] = ["node-mine", "node-asked", "node-items", "node-sorter", "node-ready", "node-blocked", "node-checks", "node-next", "node-replier", "node-rule", "node-skills", "node-question", "node-open", "node-you"]
+
+/// The demo app on the board, opened by its key.
+priv fn board_test_page(dark: bool) -> Page { provide { std.sys.Clock.Fixed } { board_test_page_now(dark) } }
+
+priv fn board_test_page_now(dark: bool) -> Page needs { std.sys.Clock } {
+    let page = Page.new(App.demo())
+    page.seat.app.theme = .Some(dark)
+    page.cmd(.Char { ch: '6' })
+    page
+}
+
+priv fn board_test_input(mut p: Page, ev: ui.Input) {
+    p.scene.input_with(mut p.seat, ev, seat_draw, seat_on)
+    p.settle()
+}
+
+/// The first decision that is a vote: the key of its Look button.
+priv fn board_test_look(page: Page) -> str {
+    for decision in page.seat.app.decisions() {
+        let (bot, row) = decision
+        if page.seat.app.may_approve(bot, row.clone()) {
+            return "look-${row_id(row.clone())}"
+        }
+    }
+    ""
+}
+
+test "the board opens with every card in view" {
+    for dark in [true, false] {
+        let page = board_test_page(dark)
+        assert page.seat.app.screen == .Board
+        let pane = page.rect("board-canvas")
+        for node in BOARD_TEST_NODES {
+            let r = page.rect(node)
+            assert r.w > 0.0 && r.h > 0.0
+            assert r.x >= pane.x - 0.5 && r.y >= pane.y - 0.5
+            assert r.x + r.w <= pane.x + pane.w + 0.5 && r.y + r.h <= pane.y + pane.h + 0.5
+        }
+    }
+}
+
+test "the connectors join the cards where the layout puts them" {
+    let page = board_test_page(true)
+    let first = page.rect("node-mine")
+    let from = board_rect("node-mine")
+    let scale = first.w / from.w
+    for node in BOARD_TEST_NODES {
+        let r = page.rect(node)
+        let want = board_rect(node)
+        assert ((r.x - first.x) / scale - (want.x - from.x)).abs() < 0.1
+        assert ((r.y - first.y) / scale - (want.y - from.y)).abs() < 0.1
+        assert (r.w / scale - want.w).abs() < 0.1 && (r.h / scale - want.h).abs() < 0.1
+    }
+}
+
+test "keys and buttons zoom the board" {
+    let page = board_test_page(true)
+    let start = page.under("board-scale")
+    let width = page.rect("node-mine").w
+    page.click("board-in")
+    assert page.rect("node-mine").w > width
+    assert page.under("board-scale") != start
+    page.click("board-fit")
+    assert page.under("board-scale") == start
+    assert (page.rect("node-mine").w - width).abs() < 0.01
+    // The board takes the keys while it has the focus.
+    page.send(Msg.Board(.Fit))
+    page.seat.tx.focus("board-canvas")
+    page.settle()
+    assert page.focused("board-canvas")
+    page.typed("+")
+    assert page.rect("node-mine").w > width
+    page.typed("0")
+    assert page.under("board-scale") == start
+    page.cmd(.Char { ch: '0' })
+    assert page.seat.app.screen == .Board
+    page.cmd(.Char { ch: '7' })
+    assert page.seat.app.screen == .Repos
+}
+
+test "a drag pans a zoomed board and a double press fits it again" {
+    let page = board_test_page(true)
+    page.click("board-in")
+    page.click("board-in")
+    let pane = page.rect("board-canvas")
+    let before = page.rect("node-mine")
+    // A place of the ground with no card on it.
+    let x = pane.x + 12.0
+    let y = pane.y + pane.h / 2.0
+    board_test_input(mut page, ui.Input.Move { x, y })
+    board_test_input(mut page, ui.Input.Down { x, y })
+    board_test_input(mut page, ui.Input.Move { x: x + 40.0, y: y + 30.0 })
+    board_test_input(mut page, ui.Input.Up { x: x + 40.0, y: y + 30.0 })
+    let after = page.rect("node-mine")
+    assert after.y > before.y + 1.0
+    assert !page.seat.app.zoom.pressed
+    page.send(Msg.Board(.Fit))
+    assert !page.seat.app.zoom.held
+}
+
+test "a wheel turn pans a board that overflows, and a zoom keeps the point under the pointer" {
+    let zoom = BoardZoom {}
+    // A pane of the demo window: the board fits at less than its natural size.
+    assert (zoom.place(840.0, 794.0).scale - 762.0 / 890.0).abs() < 0.001
+    assert !zoom.overflows(840.0, 794.0)
+    zoom.zoom_by(1.2, 840.0, 794.0)
+    assert zoom.held && zoom.overflows(840.0, 794.0)
+    let at = zoom.place(840.0, 794.0)
+    zoom.pan_by(0.0, -10000.0, 840.0, 794.0)
+    assert (zoom.place(840.0, 794.0).y + (890.0 * at.scale - 762.0) / 2.0).abs() < 0.01
+    zoom.zoom_at(10.0, 0.0, 0.0, 840.0, 794.0)
+    assert zoom.place(840.0, 794.0).scale == BOARD_MAX_SCALE
+    zoom.fit()
+    assert !zoom.held
+    assert board_wheel_factor(100.0) < 1.0 && board_wheel_factor(-100.0) > 1.0
+}
+
+test "a card of the board opens its queue" {
+    let page = board_test_page(true)
+    page.click("node-mine")
+    assert page.seat.app.screen == .PrList
+    page.cmd(.Char { ch: '6' })
+    page.click("board/show-keys")
+    assert page.seat.app.show_keys
+}
+
+test "Look opens the pull request and Back returns to the board" {
+    let page = board_test_page(true)
+    let look = board_test_look(page)
+    assert !look.is_empty()
+    page.click(look)
+    assert page.seat.app.screen == .PrReview
+    let tx = Tx {}
+    page.seat.app.go_back(mut tx)
+    page.settle()
+    assert page.seat.app.screen == .Board
+}
+
+test "Approve asks before it sends" {
+    let page = board_test_page(true)
+    let look = board_test_look(page)
+    assert !look.is_empty()
+    page.click(look.replace("look-", "decide-"))
+    assert page.seat.app.screen == .PrReview
+    assert page.seat.app.has_dialog()
+}
+
+test "every bot opens its queue" {
+    let page = board_test_page(true)
+    for bot in [kit.BotKind.Reviewer, kit.BotKind.Replier, kit.BotKind.Fixer, kit.BotKind.Lander, kit.BotKind.Scout, kit.BotKind.Backlog, kit.BotKind.Planner, kit.BotKind.Builder] {
+        page.send(Msg.Board(.Show(.Board)))
+        page.send(Msg.Board(.OpenBot(bot)))
+        let want: Screen = if bot == kit.BotKind.Scout { .PrList } else { .Home }
+        assert page.seat.app.screen == want
+    }
+}

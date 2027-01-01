@@ -1,0 +1,473 @@
+/// Block diagrams (`block-beta`, `block`): a port of `graph/block.rs`. Blocks in rows of `columns`, spanning
+/// cells with `id:2`, gaps from `space`, nested `block ... end` groups, block arrows `id<["label"]>(right)`, and
+/// edges between blocks, laid out on a grid.
+namespace kit
+
+const MMD_BLOCK_GAP: f32 = 10.0
+const MMD_BLOCK_PAD: f32 = 10.0
+const MMD_BLOCK_EDGE_GAP: f32 = 40.0
+const MMD_BLOCK_ITEMS: u64 = 400
+const MMD_BLOCK_DEPTH: u64 = 8
+
+/// One block. `kind`: 0 a node, 1 a gap, 2 an arrow, 3 a group. `point` of an arrow: 0 right, 1 left, 2 up,
+/// 3 down, 4 both sideways, 5 both up and down. `columns` of a group is 0 when the source does not give it.
+pub struct MmdBlock {
+    pub id: str
+    pub label: str
+    pub shape: kit.MmdShape
+    pub span: u64
+    pub kind: u8
+    pub point: u8
+    pub columns: u64
+    pub children: Vec<u64>
+    pub style: kit.MmdNodeStyle
+}
+
+/// The blocks, the first of which is the group that holds the others, and the edges between them.
+pub struct MmdBlockDiagram { pub blocks: Vec<kit.MmdBlock>, pub edges: Vec<kit.MmdEdge> }
+
+priv struct MmdBlockItem { id: str, label: Option<str>, shape: Option<kit.MmdShape>, point: Option<u8>, span: u64 }
+
+priv struct MmdBlockParser { d: kit.MmdBlockDiagram, stack: Vec<u64>, sheet: kit.MmdSheet, full: bool }
+
+/// The rest of a statement that starts with the word `word`.
+priv fn mmd_block_word(s: str, word: str) -> Option<str> {
+    if !s.starts_with(word) { return .None }
+    let rest = s[word.len()..s.len()].clone()
+    if rest.len() > 0 && !kit.mmd_is_space(rest.byte(0)) { return .None }
+    .Some(rest.trim().clone())
+}
+
+priv fn mmd_is_figure(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// The block that starts at the cursor: an id, an arrow or a shape, and a span.
+priv fn mmd_block_item(mut c: kit.MmdCur) -> Option<MmdBlockItem> {
+    let id = kit.mmd_ident(mut c)
+    if id.len() == 0 { return .None }
+    let label: Option<str> = .None
+    let shape: Option<kit.MmdShape> = .None
+    let point: Option<u8> = .None
+    if c.eat("<[") {
+        let hit: Option<u64> = try c.s.find_from("]>", c.i)
+        if !hit.is_some() { return .None }
+        let end = hit ?? 0
+        label = .Some(kit.mmd_clean_quoted(c.s[c.i..end].clone()))
+        c.i = end + 2
+        if !kit.mmd_at(c.s, c.i, "(") { return .None }
+        let close: Option<u64> = try c.s.find_from(")", c.i)
+        if !close.is_some() { return .None }
+        let stop = close ?? 0
+        let way = c.s[c.i + 1..stop].trim().clone()
+        c.i = stop + 1
+        if way == "right" { point = .Some(0u8) } else if way == "left" { point = .Some(1u8) } else if way == "up" {
+            point = .Some(2u8)
+        } else if way == "down" { point = .Some(3u8) } else if way == "x" { point = .Some(4u8) } else if way == "y" {
+            point = .Some(5u8)
+        } else {
+            return .None
+        }
+    } else if kit.mmd_shape_at(mut c) is .Some(got) {
+        label = got.label.clone()
+        shape = .Some(got.shape)
+    }
+    let span: u64 = 1
+    if kit.mmd_byte(c.s, c.i) == 58u8 && mmd_is_figure(kit.mmd_byte(c.s, c.i + 1)) {
+        c.i = c.i + 1
+        let n: u64 = 0
+        while mmd_is_figure(kit.mmd_byte(c.s, c.i)) {
+            n = std.num.min(n * 10 + (kit.mmd_byte(c.s, c.i) - 48u8).to_u64(), 1000)
+            c.i = c.i + 1
+        }
+        span = std.num.clamp(n, 1, 24)
+    }
+    .Some(MmdBlockItem { id, label, shape, point, span })
+}
+
+priv fn mmd_block_room(mut p: MmdBlockParser) -> bool {
+    if p.d.blocks.len() + p.d.edges.len() >= MMD_BLOCK_ITEMS { p.full = true }
+    !p.full
+}
+
+/// The block of the item: the one with its id, which takes the new text and shape, or a new one in the open group.
+priv fn mmd_block_add(mut p: MmdBlockParser, it: MmdBlockItem) -> Option<u64> {
+    let space = it.id == "space"
+    if !space && it.id.len() > 0 {
+        for i in 1..p.d.blocks.len() {
+            if p.d.blocks[i].kind == 1u8 || p.d.blocks[i].id != it.id { continue }
+            if it.label is .Some(l) { p.d.blocks[i].label = l.clone() }
+            if it.shape is .Some(s) { p.d.blocks[i].shape = s }
+            return .Some(i)
+        }
+    }
+    if !mmd_block_room(mut p) { return .None }
+    let kind: u8 = if space { 1u8 } else if it.point.is_some() { 2u8 } else { 0u8 }
+    let label = it.id.clone()
+    if it.label is .Some(l) { label = l.clone() }
+    let i = p.d.blocks.len()
+    p.d.blocks.push(kit.MmdBlock { id: it.id.clone(), label, shape: it.shape ?? kit.MmdShape.Box, span: it.span, kind, point: it.point ?? 0u8, columns: 0, children: Vec.new(), style: kit.MmdNodeStyle {} })
+    let g = if p.stack.len() > 0 { p.stack[p.stack.len() - 1] } else { 0 }
+    p.d.blocks[g].children.push(i)
+    .Some(i)
+}
+
+/// A line of blocks joined by links. False when the statement is not such a line.
+priv fn mmd_block_edges(mut p: MmdBlockParser, s: str) -> bool {
+    let c = kit.mmd_cur(s)
+    let refs: Vec<MmdBlockItem> = Vec.new()
+    let links: Vec<kit.MmdLinkText> = Vec.new()
+    let first = mmd_block_item(mut c)
+    if !first.is_some() { return false }
+    if first is .Some(it) { refs.push(MmdBlockItem { id: it.id.clone(), label: it.label.clone(), shape: it.shape, point: it.point, span: it.span }) }
+    while true {
+        c.space()
+        if c.done() { break }
+        let found = kit.mmd_link(mut c)
+        if !found.is_some() { return false }
+        if found is .Some(l) { links.push(kit.MmdLinkText { line: l.line, start: l.start, end: l.end, minlen: l.minlen, label: l.label.clone(), id: l.id.clone() }) }
+        c.space()
+        let next = mmd_block_item(mut c)
+        if !next.is_some() { return false }
+        if next is .Some(it) { refs.push(MmdBlockItem { id: it.id.clone(), label: it.label.clone(), shape: it.shape, point: it.point, span: it.span }) }
+    }
+    if links.len() == 0 { return false }
+    let ends: Vec<u64> = Vec.new()
+    for i in 0..refs.len() {
+        let added = mmd_block_add(mut p, MmdBlockItem { id: refs[i].id.clone(), label: refs[i].label.clone(), shape: refs[i].shape, point: refs[i].point, span: refs[i].span })
+        if !added.is_some() { return false }
+        ends.push(added ?? 0)
+    }
+    for i in 0..links.len() {
+        if !mmd_block_room(mut p) { return false }
+        p.d.edges.push(kit.mmd_edge(ends[i], ends[i + 1], links[i].label.clone(), links[i].line, links[i].start, links[i].end, 1))
+    }
+    true
+}
+
+/// A line of blocks. Nothing is added when one of them does not read.
+priv fn mmd_block_items(mut p: MmdBlockParser, s: str) {
+    let c = kit.mmd_cur(s)
+    let items: Vec<MmdBlockItem> = Vec.new()
+    while true {
+        c.space()
+        if c.done() { break }
+        let next = mmd_block_item(mut c)
+        if !next.is_some() { return }
+        if next is .Some(it) { items.push(MmdBlockItem { id: it.id.clone(), label: it.label.clone(), shape: it.shape, point: it.point, span: it.span }) }
+    }
+    for i in 0..items.len() {
+        let added = mmd_block_add(mut p, MmdBlockItem { id: items[i].id.clone(), label: items[i].label.clone(), shape: items[i].shape, point: items[i].point, span: items[i].span })
+        if !added.is_some() { return }
+    }
+}
+
+priv fn mmd_block_statement(mut p: MmdBlockParser, s: str) {
+    let g = if p.stack.len() > 0 { p.stack[p.stack.len() - 1] } else { 0 }
+    if mmd_block_word(s, "columns") is .Some(rest) {
+        let n: u64 = 0
+        let parsed: Option<u64> = try std.num.parse_u64(rest)
+        if parsed is .Some(v) { n = std.num.clamp(v, 1, 24) }
+        p.d.blocks[g].columns = n
+    } else if s == "end" {
+        if p.stack.len() > 1 { let _gone = p.stack.pop() ?? 0 }
+    } else if s == "block" || s.starts_with("block:") {
+        // Every `:` before the name is dropped.
+        let skip: u64 = 5
+        while skip < s.len() && s.byte(skip) == 58u8 { skip = skip + 1 }
+        let rest = s[skip..s.len()].clone()
+        let parts = rest.split(":")
+        let words: Vec<str> = Vec.new()
+        for part in parts { words.push(part.trim().clone()) }
+        let from: u64 = 0
+        let id = if from < words.len() { words[from].clone() } else { "" }
+        let span: u64 = 1
+        if from + 1 < words.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(words[from + 1].clone())
+            if parsed is .Some(v) { span = std.num.clamp(v, 1, 24) }
+        }
+        if p.stack.len() > MMD_BLOCK_DEPTH {
+            p.full = true
+            return
+        }
+        let added = mmd_block_add(mut p, MmdBlockItem { id, label: .Some(""), shape: .None, point: .None, span })
+        if added is .Some(i) {
+            p.d.blocks[i].kind = 3u8
+            p.d.blocks[i].columns = 0
+            p.d.blocks[i].children = Vec.new()
+            p.stack.push(i)
+        }
+    } else if mmd_block_word(s, "classDef") is .Some(rest) {
+        let _read = p.sheet.class_def(rest)
+    } else if mmd_block_word(s, "class") is .Some(rest) {
+        let _read = p.sheet.assign(rest)
+    } else if mmd_block_word(s, "style") is .Some(rest) {
+        let _read = p.sheet.style(rest)
+    } else if !mmd_block_edges(mut p, s) {
+        mmd_block_items(mut p, s)
+    }
+}
+
+/// The blocks of a block diagram. Nothing when it names no block or is past its bounds.
+pub fn mmd_parse_blocks(source: str) -> Option<kit.MmdBlockDiagram> {
+    let body = kit.mmd_body(source)
+    let lines = body.0
+    let root = kit.MmdBlock { id: "", label: "", shape: kit.MmdShape.Box, span: 1, kind: 3u8, point: 0u8, columns: 0, children: Vec.new(), style: kit.MmdNodeStyle {} }
+    let blocks: Vec<kit.MmdBlock> = Vec.new()
+    blocks.push(root)
+    let stack: Vec<u64> = Vec.new()
+    stack.push(0)
+    let p = MmdBlockParser { d: kit.MmdBlockDiagram { blocks, edges: Vec.new() }, stack, sheet: kit.mmd_sheet(), full: false }
+    for k in 1..lines.len() {
+        let parts = kit.mmd_statements(lines[k].clone())
+        for j in 0..parts.len() {
+            mmd_block_statement(mut p, parts[j].clone())
+            if p.full { return .None }
+        }
+    }
+    if p.d.blocks.len() <= 1 { return .None }
+    for i in 1..p.d.blocks.len() {
+        if p.d.blocks[i].kind != 1u8 && p.d.blocks[i].id.len() > 0 { p.d.blocks[i].style = p.sheet.get(p.d.blocks[i].id.clone()) }
+    }
+    let out = p.d.clone_diagram()
+    .Some(out)
+}
+
+/// A copy of the diagram.
+pub fn MmdBlockDiagram.clone_diagram(d: kit.MmdBlockDiagram) -> kit.MmdBlockDiagram {
+    let blocks: Vec<kit.MmdBlock> = Vec.new()
+    for i in 0..d.blocks.len() {
+        let b = d.blocks[i]
+        let children: Vec<u64> = Vec.new()
+        for k in 0..b.children.len() { children.push(b.children[k]) }
+        blocks.push(kit.MmdBlock { id: b.id.clone(), label: b.label.clone(), shape: b.shape, span: b.span, kind: b.kind, point: b.point, columns: b.columns, children, style: b.style })
+    }
+    let edges: Vec<kit.MmdEdge> = Vec.new()
+    for i in 0..d.edges.len() {
+        let e = d.edges[i]
+        edges.push(kit.mmd_edge(e.from, e.to, e.label.clone(), e.line, e.start, e.end, e.minlen))
+    }
+    kit.MmdBlockDiagram { blocks, edges }
+}
+
+// ---- Layout ----
+
+/// The count of columns of a group: what the source says, or the spans of its children.
+priv fn mmd_block_cols(d: kit.MmdBlockDiagram, g: u64) -> u64 {
+    if d.blocks[g].columns > 0 { return d.blocks[g].columns }
+    let n: u64 = 0
+    for k in 0..d.blocks[g].children.len() { n = n + d.blocks[d.blocks[g].children[k]].span }
+    std.num.max(n, 1)
+}
+
+/// The row and the first column of every child of a group.
+priv fn mmd_block_rows(d: kit.MmdBlockDiagram, g: u64) -> Vec<(u64, u64)> {
+    let cols = mmd_block_cols(d, g)
+    let out: Vec<(u64, u64)> = Vec.new()
+    let row: u64 = 0
+    let at: u64 = 0
+    for k in 0..d.blocks[g].children.len() {
+        let span = std.num.min(d.blocks[d.blocks[g].children[k]].span, cols)
+        if at > 0 && at + span > cols {
+            row = row + 1
+            at = 0
+        }
+        out.push((row, at))
+        at = at + span
+    }
+    out
+}
+
+priv fn mmd_block_pad(g: u64) -> f32 { if g == 0 { 0.0 } else { MMD_BLOCK_PAD } }
+
+/// The least size of the block `i` and of all blocks in it, written to `natural`.
+priv fn mmd_block_measure(d: kit.MmdBlockDiagram, i: u64, labels: [kit.MmdText], row_gap: f32, mut natural: Vec<ui.canvas.Pt>) -> ui.canvas.Pt {
+    let kind = d.blocks[i].kind
+    let size = kit.mmd_pt(0.0, 0.0)
+    if kind == 0u8 {
+        size = kit.mmd_node_size(kit.mmd_shape_code(d.blocks[i].shape), kit.mmd_copy(labels[i]))
+    } else if kind == 2u8 {
+        let point = d.blocks[i].point
+        size = if point == 2u8 || point == 3u8 || point == 5u8 { kit.mmd_pt(labels[i].w + 40.0, labels[i].h + 56.0) } else { kit.mmd_pt(labels[i].w + 64.0, labels[i].h + 36.0) }
+    } else if kind == 3u8 {
+        let cols = mmd_block_cols(d, i)
+        let places = mmd_block_rows(d, i)
+        let cell: f32 = 0.0
+        let tall: Vec<f32> = Vec.new()
+        for k in 0..d.blocks[i].children.len() {
+            let child = d.blocks[i].children[k]
+            let s = mmd_block_measure(d, child, labels, row_gap, mut natural)
+            let span = std.num.min(d.blocks[child].span, cols).to_f32()
+            cell = std.f32.max(cell, (s.x - (span - 1.0) * MMD_BLOCK_GAP) / span)
+            if places[k].0 >= tall.len() { tall.push(0.0) }
+            tall[places[k].0] = std.f32.max(tall[places[k].0], s.y)
+        }
+        let height: f32 = 0.0
+        for r in 0..tall.len() { height = height + tall[r] }
+        let pad = mmd_block_pad(i)
+        // A group without children still has one row, of no height.
+        let rows = std.num.max(tall.len(), 1)
+        size = kit.mmd_pt(cols.to_f32() * cell + (cols.to_f32() - 1.0) * MMD_BLOCK_GAP + 2.0 * pad, height + (rows - 1).to_f32() * row_gap + 2.0 * pad)
+    }
+    natural[i] = size
+    size
+}
+
+/// Gives the block `i` the box `r` and places the blocks in it.
+priv fn mmd_block_place(d: kit.MmdBlockDiagram, i: u64, r: ui.Rect, natural: [ui.canvas.Pt], row_gap: f32, mut rects: Vec<ui.Rect>) {
+    rects[i] = r
+    if d.blocks[i].kind != 3u8 { return }
+    let cols = mmd_block_cols(d, i)
+    let places = mmd_block_rows(d, i)
+    let pad = mmd_block_pad(i)
+    let cell = (r.w - 2.0 * pad - (cols.to_f32() - 1.0) * MMD_BLOCK_GAP) / cols.to_f32()
+    let tall: Vec<f32> = Vec.new()
+    for k in 0..d.blocks[i].children.len() {
+        if places[k].0 >= tall.len() { tall.push(0.0) }
+        tall[places[k].0] = std.f32.max(tall[places[k].0], natural[d.blocks[i].children[k]].y)
+    }
+    let y = r.y + pad + std.f32.max(r.h - natural[i].y, 0.0) / 2.0
+    let row: u64 = 0
+    for k in 0..d.blocks[i].children.len() {
+        let child = d.blocks[i].children[k]
+        if places[k].0 != row {
+            y = y + tall[row] + row_gap
+            row = places[k].0
+        }
+        let span = std.num.min(d.blocks[child].span, cols).to_f32()
+        let x = r.x + pad + places[k].1.to_f32() * (cell + MMD_BLOCK_GAP)
+        mmd_block_place(d, child, ui.Rect.new(x, y, span * cell + (span - 1.0) * MMD_BLOCK_GAP, tall[row]), natural, row_gap, mut rects)
+    }
+}
+
+/// The centre and the size of the block as it is drawn.
+priv fn mmd_block_frame(d: kit.MmdBlockDiagram, i: u64, rects: [ui.Rect], natural: [ui.canvas.Pt]) -> (ui.canvas.Pt, ui.canvas.Pt) {
+    let r = rects[i]
+    let n = natural[i]
+    let shape = d.blocks[i].shape
+    let size = if d.blocks[i].kind == 3u8 {
+        kit.mmd_pt(r.w, r.h)
+    } else if d.blocks[i].kind == 2u8 || shape == kit.MmdShape.Circle || shape == kit.MmdShape.DoubleCircle {
+        n
+    } else {
+        kit.mmd_pt(r.w, n.y)
+    }
+    (kit.mmd_pt(r.x + r.w / 2.0, r.y + r.h / 2.0), size)
+}
+
+/// The points of a block arrow that fills the box `size` around `ctr`.
+priv fn mmd_block_arrow(point: u8, ctr: ui.canvas.Pt, size: ui.canvas.Pt) -> Vec<ui.canvas.Pt> {
+    let upright = point == 2u8 || point == 3u8 || point == 5u8
+    let len = if upright { size.y } else { size.x }
+    let thick = if upright { size.x } else { size.y }
+    let hl = len / 2.0
+    let ht = thick / 2.0
+    let head = std.f32.min(thick * 0.55, len * 0.4)
+    let shaft = ht * 0.62
+    let both = point == 4u8 || point == 5u8
+    let back = if both { head - hl } else { 0.0 - hl }
+    let flat: Vec<ui.canvas.Pt> = Vec.new()
+    flat.push(kit.mmd_pt(back, 0.0 - shaft))
+    flat.push(kit.mmd_pt(hl - head, 0.0 - shaft))
+    flat.push(kit.mmd_pt(hl - head, 0.0 - ht))
+    flat.push(kit.mmd_pt(hl, 0.0))
+    flat.push(kit.mmd_pt(hl - head, ht))
+    flat.push(kit.mmd_pt(hl - head, shaft))
+    flat.push(kit.mmd_pt(back, shaft))
+    if both {
+        flat.push(kit.mmd_pt(back, ht))
+        flat.push(kit.mmd_pt(0.0 - hl, 0.0))
+        flat.push(kit.mmd_pt(back, 0.0 - ht))
+    }
+    let flip = point == 1u8 || point == 2u8
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..flat.len() {
+        let u = if flip { 0.0 - flat[i].x } else { flat[i].x }
+        let v = flat[i].y
+        out.push(if upright { kit.mmd_pt(ctr.x + v, ctr.y + u) } else { kit.mmd_pt(ctr.x + u, ctr.y + v) })
+    }
+    out
+}
+
+/// The point where an edge toward `other` leaves the block `i`.
+priv fn mmd_block_port(d: kit.MmdBlockDiagram, i: u64, ctr: ui.canvas.Pt, size: ui.canvas.Pt, other: ui.canvas.Pt) -> ui.canvas.Pt {
+    let shape = if d.blocks[i].kind == 0u8 { kit.mmd_shape_code(d.blocks[i].shape) } else { 0u8 }
+    let outline = kit.mmd_node_outline(shape, ctr, size, 3.0)
+    kit.mmd_boundary(shape, outline, ctr, size, other)
+}
+
+/// The scene of a block diagram.
+pub fn mmd_block_scene(source: str, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let parsed = kit.mmd_parse_blocks(source)
+    if !parsed.is_some() { return .None }
+    let d = parsed ?? kit.MmdBlockDiagram { blocks: Vec.new(), edges: Vec.new() }
+    let base = kit.mmd_base_font()
+    let small = kit.mmd_small_font()
+    let n = d.blocks.len()
+    let labels: Vec<kit.MmdText> = Vec.new()
+    let natural: Vec<ui.canvas.Pt> = Vec.new()
+    let rects: Vec<ui.Rect> = Vec.new()
+    for i in 0..n {
+        labels.push(kit.mmd_measure_wrap(d.blocks[i].label.clone(), base, 180.0, measure))
+        natural.push(kit.mmd_pt(0.0, 0.0))
+        rects.push(ui.Rect.new(0.0, 0.0, 0.0, 0.0))
+    }
+    let row_gap = if d.edges.len() == 0 { MMD_BLOCK_GAP } else { MMD_BLOCK_EDGE_GAP }
+    let whole = mmd_block_measure(d, 0, labels, row_gap, mut natural)
+    mmd_block_place(d, 0, ui.Rect.new(0.0, 0.0, whole.x, whole.y), natural, row_gap, mut rects)
+    let c = kit.mmd_canvas()
+    let border = kit.mmd_alpha(style.node_border, style.node_border.a * 0.7)
+    for i in 1..n {
+        if d.blocks[i].kind != 3u8 { continue }
+        let r = rects[i]
+        let fill = if d.blocks[i].style.fill.is_some() { kit.mmd_node_colors(d.blocks[i].style, style).0 } else { style.cluster_fill }
+        c.shape(kit.mmd_rounded_rect(r.x, r.y, r.x + r.w, r.y + r.h, 6.0), fill, border, 1.0)
+    }
+    for i in 0..d.edges.len() {
+        let e = d.edges[i]
+        let from = mmd_block_frame(d, e.from, rects, natural)
+        let to = mmd_block_frame(d, e.to, rects, natural)
+        let pa = mmd_block_port(d, e.from, from.0, from.1, to.0)
+        let pb = mmd_block_port(d, e.to, to.0, to.1, from.0)
+        let u = kit.mmd_unit(pa, pb)
+        let a = kit.mmd_pt(pa.x + u.x * kit.mmd_inset(e.start), pa.y + u.y * kit.mmd_inset(e.start))
+        let b = kit.mmd_pt(pb.x - u.x * kit.mmd_inset(e.end), pb.y - u.y * kit.mmd_inset(e.end))
+        let width: f32 = if e.line == 2u8 { 2.75 } else { 1.5 }
+        if e.line != 3u8 {
+            let run: Vec<ui.canvas.Pt> = Vec.new()
+            run.push(a)
+            run.push(b)
+            if e.line == 1u8 {
+                c.dashed(run, width, style.line, 3.0, 3.0)
+            } else {
+                c.stroke(run, false, width, style.line)
+            }
+            kit.mmd_head_at(mut c, e.end, pb, u, width, style.line, style)
+            kit.mmd_head_at(mut c, e.start, pa, kit.mmd_pt(0.0 - u.x, 0.0 - u.y), width, style.line, style)
+        }
+        if e.label.len() > 0 {
+            let m = kit.mmd_measure_wrap(e.label.clone(), small, 160.0, measure)
+            let mid = kit.mmd_pt((pa.x + pb.x) / 2.0, (pa.y + pb.y) / 2.0)
+            let bw = m.w + 12.0
+            let bh = m.h + 6.0
+            c.fill(kit.mmd_rounded_rect(mid.x - bw / 2.0, mid.y - bh / 2.0, mid.x + bw / 2.0, mid.y + bh / 2.0, 4.0), style.surface)
+            c.label(m, mid, small, style.text, 1u8)
+        }
+    }
+    for i in 1..n {
+        let b = d.blocks[i]
+        if b.kind != 0u8 && b.kind != 2u8 { continue }
+        let frame = mmd_block_frame(d, i, rects, natural)
+        let colors = kit.mmd_node_colors(b.style, style)
+        if b.kind == 2u8 {
+            c.shape(mmd_block_arrow(b.point, frame.0, frame.1), colors.0, colors.1, 1.0)
+            c.label(kit.mmd_copy(labels[i]), frame.0, base, colors.2, 1u8)
+        } else {
+            let node = kit.mmd_node_blank(0u8, kit.mmd_shape_code(b.shape), frame.1.x, frame.1.y, style)
+            node.label = kit.mmd_copy(labels[i])
+            node.fill = colors.0
+            node.border = colors.1
+            node.ink = colors.2
+            kit.mmd_draw_node(mut c, node, frame.0, style, 3.0)
+        }
+    }
+    c.finish_fit(style)
+}

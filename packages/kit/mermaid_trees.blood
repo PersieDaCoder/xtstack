@@ -1,0 +1,587 @@
+/// Git graphs, timelines and mind maps: ports of `chart/git.rs`, `chart/timeline.rs` and `chart/mindmap.rs`.
+namespace kit
+
+/// A commit. `kind`: 0 normal, 1 reverse, 2 highlight, 3 merge.
+pub struct MmdCommit { pub id: str, pub tag: str, pub branch: u64, pub first: Option<u64>, pub second: Option<u64>, pub kind: u64 }
+
+pub struct MmdGit { pub branches: Vec<str>, pub commits: Vec<kit.MmdCommit> }
+
+/// The quoted or bare value of `key:` in a statement, or nothing.
+priv fn mmd_attr(line: str, key: str) -> str {
+    let mark = "$key:"
+    let hit: Option<u64> = try line.find_from(mark, 0)
+    if !hit.is_some() { return "" }
+    let from = (hit ?? 0) + mark.len()
+    let rest = line[from..line.len()].trim()
+    if rest.starts_with("\"") {
+        let parts = rest.split("\"")
+        if parts.len() < 2 { return "" }
+        return parts[1].clone()
+    }
+    let words = rest.split(" ")
+    words[0].clone()
+}
+
+priv fn mmd_branch(mut g: kit.MmdGit, mut heads: Vec<Option<u64>>, name: str, head: Option<u64>) -> u64 {
+    for i in 0..g.branches.len() { if g.branches[i] == name { return i } }
+    g.branches.push(name.clone())
+    heads.push(head)
+    g.branches.len() - 1
+}
+
+pub fn mmd_parse_git(source: str) -> Option<kit.MmdGit> {
+    let lines = kit.mmd_lines(source)
+    let g = kit.MmdGit { branches: Vec.new(), commits: Vec.new() }
+    let heads: Vec<Option<u64>> = Vec.new()
+    let now = mmd_branch(mut g, mut heads, "main", .None)
+    for k in 1..lines.len() {
+        let line = lines[k].clone()
+        let words = line.split(" ")
+        let word = words[0].clone()
+        if word == "commit" {
+            let type_name = mmd_attr(line.clone(), "type")
+            let kind: u64 = if type_name == "REVERSE" { 1 } else if type_name == "HIGHLIGHT" { 2 } else { 0 }
+            g.commits.push(kit.MmdCommit { id: mmd_attr(line.clone(), "id"), tag: mmd_attr(line.clone(), "tag"), branch: now, first: heads[now], second: .None, kind })
+            heads[now] = .Some(g.commits.len() - 1)
+        } else if word == "branch" && words.len() > 1 {
+            now = mmd_branch(mut g, mut heads, kit.mmd_unquote(words[1].clone()), heads[now])
+        } else if (word == "checkout" || word == "switch") && words.len() > 1 {
+            now = mmd_branch(mut g, mut heads, kit.mmd_unquote(words[1].clone()), heads[now])
+        } else if word == "merge" && words.len() > 1 {
+            let other = mmd_branch(mut g, mut heads, kit.mmd_unquote(words[1].clone()), heads[now])
+            g.commits.push(kit.MmdCommit { id: mmd_attr(line.clone(), "id"), tag: mmd_attr(line.clone(), "tag"), branch: now, first: heads[now], second: heads[other], kind: 3 })
+            heads[now] = .Some(g.commits.len() - 1)
+        }
+    }
+    if g.commits.len() == 0 { return .None }
+    .Some(g)
+}
+
+const MMD_R: f32 = 9.0
+const MMD_ALONG: f32 = 44.0
+
+priv fn mmd_boxed(m: kit.MmdText) -> f32 { if m.text.len() == 0 { 0.0 } else { m.w + 12.0 } }
+
+/// An elbow from `a` to `b` through the corner `k`, rounded.
+priv fn mmd_elbow(a: ui.canvas.Pt, k: ui.canvas.Pt, b: ui.canvas.Pt) -> Vec<ui.canvas.Pt> {
+    let r = std.f32.min(10.0, std.f32.min(kit.mmd_dist(a, k) / 2.0, kit.mmd_dist(k, b) / 2.0))
+    if r < 0.5 { return kit.mmd_points([a, b]) }
+    let ua = kit.mmd_unit(k, a)
+    let ub = kit.mmd_unit(k, b)
+    let p = kit.mmd_pt(k.x + ua.x * r, k.y + ua.y * r)
+    let q = kit.mmd_pt(k.x + ub.x * r, k.y + ub.y * r)
+    let pts: Vec<ui.canvas.Pt> = Vec.new()
+    pts.push(a)
+    for i in 0..=6 {
+        let t = i.to_f32() / 6.0
+        pts.push(kit.mmd_lerp(kit.mmd_lerp(p, k, t), kit.mmd_lerp(k, q, t), t))
+    }
+    pts.push(b)
+    pts
+}
+
+pub fn mmd_git_scene(g: kit.MmdGit, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let note = kit.mmd_small_font()
+    let head = kit.mmd_bold(note)
+    let labels: Vec<kit.MmdText> = Vec.new()
+    let tags: Vec<kit.MmdText> = Vec.new()
+    for k in 0..g.commits.len() {
+        labels.push(kit.mmd_measure(g.commits[k].id.clone(), note, measure))
+        tags.push(kit.mmd_measure(g.commits[k].tag.clone(), note, measure))
+    }
+    let line_h = note.line + 4.0
+    // Along the flow: each commit after the last, and clear of the label before it on its lane.
+    let along: Vec<f32> = Vec.new()
+    let last_on: Vec<Option<u64>> = Vec.new()
+    let tagged: Vec<bool> = Vec.new()
+    for _b in 0..g.branches.len() {
+        last_on.push(.None)
+        tagged.push(false)
+    }
+    for k in 0..g.commits.len() {
+        let b = g.commits[k].branch
+        let u = if k == 0 { 0.0 } else { along[k - 1] + MMD_ALONG }
+        if last_on[b] is .Some(p) {
+            let wp = std.f32.max(mmd_boxed(labels[p]), mmd_boxed(tags[p]))
+            let wk = std.f32.max(mmd_boxed(labels[k]), mmd_boxed(tags[k]))
+            u = std.f32.max(u, along[p] + (wp + wk) / 2.0 + 10.0)
+        }
+        along.push(u)
+        last_on[b] = .Some(k)
+        if tags[k].text.len() > 0 { tagged[b] = true }
+    }
+    // Each lane is as tall as its labels and tags.
+    let lane_v: Vec<f32> = Vec.new()
+    let down: f32 = 0.0
+    for b in 0..g.branches.len() {
+        if tagged[b] { down = down + line_h + 10.0 }
+        lane_v.push(down)
+        down = down + 2.0 * MMD_R + 22.0 + line_h
+    }
+    let end = along[along.len() - 1] + 2.0 * MMD_R
+    let c = kit.mmd_canvas()
+    // Lanes, with their names before them.
+    for b in 0..g.branches.len() {
+        let m = kit.mmd_measure(g.branches[b].clone(), head, measure)
+        let v = lane_v[b]
+        let w = m.w + 16.0
+        let h = m.h + 8.0
+        let at = kit.mmd_pt(0.0 - 2.0 * MMD_R - 10.0 - w, v - h / 2.0)
+        let color = kit.mmd_solid(style, kit.mmd_hue(b))
+        c.dashed([kit.mmd_pt(-2.0 * MMD_R, v), kit.mmd_pt(end, v)], 1.0, kit.mmd_alpha(color, 0.45), 5.0, 4.0)
+        c.fill(kit.mmd_rounded_rect(at.x, at.y, at.x + w, at.y + h, h / 2.0), color)
+        c.label_at(m, kit.mmd_pt(at.x + 8.0, at.y + 4.0), head, kit.mmd_ink_on(color), 0u8)
+    }
+    // Links: an elbow toward the lower lane, in that lane's colour.
+    for k in 0..g.commits.len() {
+        let mine = g.commits[k].branch
+        let parents = [g.commits[k].first, g.commits[k].second]
+        for j in 0..2 {
+            if parents[j] is .Some(p) {
+                let theirs = g.commits[p].branch
+                let a = kit.mmd_pt(along[p], lane_v[theirs])
+                let b = kit.mmd_pt(along[k], lane_v[mine])
+                let pts = if theirs == mine {
+                    kit.mmd_points([a, b])
+                } else if theirs < mine {
+                    mmd_elbow(a, kit.mmd_pt(along[p], lane_v[mine]), b)
+                } else {
+                    mmd_elbow(a, kit.mmd_pt(along[k], lane_v[theirs]), b)
+                }
+                let lane = if theirs < mine { mine } else { theirs }
+                c.stroke(pts, false, 2.0, kit.mmd_solid(style, kit.mmd_hue(lane)))
+            }
+        }
+    }
+    for k in 0..g.commits.len() {
+        let b = g.commits[k].branch
+        let kind = g.commits[k].kind
+        let at = kit.mmd_pt(along[k], lane_v[b])
+        mmd_glyph(mut c, kind, at, kit.mmd_solid(style, kit.mmd_hue(b)), style)
+        if labels[k].text.len() > 0 {
+            let w = mmd_boxed(labels[k])
+            let o = kit.mmd_pt(at.x - w / 2.0, at.y + MMD_R + 6.0)
+            c.fill(kit.mmd_rounded_rect(o.x, o.y, o.x + w, o.y + line_h, 4.0), kit.mmd_oklab_mix(style.surface, style.text, 0.08))
+            c.label_at(kit.mmd_copy(labels[k]), kit.mmd_pt(o.x + 6.0, o.y + 2.0), note, style.muted, 0u8)
+        }
+        if tags[k].text.len() > 0 {
+            let w = mmd_boxed(tags[k])
+            let o = kit.mmd_pt(at.x - w / 2.0, at.y - MMD_R - 8.0 - line_h)
+            c.shape(kit.mmd_rounded_rect(o.x, o.y, o.x + w, o.y + line_h, 3.0), style.note_fill, style.note_border, 1.0)
+            c.label_at(kit.mmd_copy(tags[k]), kit.mmd_pt(o.x + 6.0, o.y + 2.0), note, style.text, 0u8)
+        }
+    }
+    c.finish_fit(style)
+}
+
+priv fn mmd_glyph(mut c: kit.MmdCanvas, kind: u64, at: ui.canvas.Pt, fill: ui.Color, style: kit.MmdStyle) {
+    let x = at.x
+    let y = at.y
+    if kind == 2 {
+        c.shape(kit.mmd_rounded_rect(x - MMD_R, y - MMD_R, x + MMD_R, y + MMD_R, 3.0), fill, style.surface, 2.0)
+        c.fill(kit.mmd_rounded_rect(x - MMD_R / 2.0, y - MMD_R / 2.0, x + MMD_R / 2.0, y + MMD_R / 2.0, 1.5), kit.mmd_alpha(kit.mmd_ink_on(fill), 0.4))
+    } else {
+        c.shape(kit.mmd_ellipse(at, MMD_R, MMD_R), fill, style.surface, 2.0)
+    }
+    let mark = kit.mmd_ink_on(fill)
+    if kind == 3 {
+        c.fill(kit.mmd_ellipse(at, MMD_R * 0.45, MMD_R * 0.45), style.surface)
+    } else if kind == 1 {
+        let d = MMD_R * 0.45
+        c.line(kit.mmd_pt(x - d, y - d), kit.mmd_pt(x + d, y + d), 1.75, mark)
+        c.line(kit.mmd_pt(x - d, y + d), kit.mmd_pt(x + d, y - d), 1.75, mark)
+    }
+}
+
+// ---- Timelines ----
+
+pub struct MmdPeriod { pub time: str, pub events: Vec<str>, pub section: u64 }
+
+/// A timeline. A period's `section` is its index plus one; 0 means no section.
+pub struct MmdTimeline { pub title: str, pub sections: Vec<str>, pub periods: Vec<kit.MmdPeriod> }
+
+pub fn mmd_parse_timeline(source: str) -> Option<kit.MmdTimeline> {
+    let lines = kit.mmd_lines(source)
+    let t = kit.MmdTimeline { title: "", sections: Vec.new(), periods: Vec.new() }
+    for k in 1..lines.len() {
+        let line = lines[k].clone()
+        if line.starts_with("title ") {
+            t.title = line[6..line.len()].trim().clone()
+            continue
+        }
+        if line.starts_with("section ") {
+            t.sections.push(line[8..line.len()].trim().clone())
+            continue
+        }
+        let parts = line.split(":")
+        let time = parts[0].trim().clone()
+        let events: Vec<str> = Vec.new()
+        for i in 1..parts.len() {
+            let e = parts[i].trim()
+            if e.len() > 0 { events.push(e.clone()) }
+        }
+        // `: event` on its own line adds to the period above.
+        if time.len() == 0 {
+            if t.periods.len() > 0 {
+                let last = t.periods.len() - 1
+                for i in 0..events.len() { t.periods[last].events.push(events[i].clone()) }
+            }
+            continue
+        }
+        t.periods.push(kit.MmdPeriod { time, events, section: t.sections.len() })
+    }
+    if t.periods.len() == 0 { return .None }
+    .Some(t)
+}
+
+const MMD_PERIOD: f32 = 136.0
+const MMD_PERIOD_GAP: f32 = 12.0
+
+priv fn mmd_period_hue(t: kit.MmdTimeline, i: u64) -> f32 {
+    let s = t.periods[i].section
+    kit.mmd_hue(if s == 0 { i } else { s - 1 })
+}
+
+pub fn mmd_timeline_scene(t: kit.MmdTimeline, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let count = t.periods.len()
+    let n = count.to_f32()
+    let plot_room = kit.mmd_chart_room(style, 0.0)
+    if n * MMD_PERIOD + (n - 1.0) * MMD_PERIOD_GAP > plot_room / 0.75 {
+        return mmd_timeline_down(t, style, measure)
+    }
+    let head = kit.mmd_bold(kit.mmd_base_font())
+    let note = kit.mmd_small_font()
+    let inner = MMD_PERIOD - 20.0
+    let pitch = MMD_PERIOD + MMD_PERIOD_GAP
+    let c = kit.mmd_canvas()
+    let y: f32 = 0.0
+    if t.sections.len() > 0 {
+        let titles: Vec<kit.MmdText> = Vec.new()
+        let band: f32 = 0.0
+        for i in 0..t.sections.len() {
+            let m = kit.mmd_measure_wrap(t.sections[i].clone(), head, 4.0 * MMD_PERIOD, measure)
+            band = std.f32.max(band, m.h)
+            titles.push(m)
+        }
+        band = band + 14.0
+        let section_of: Vec<u64> = Vec.new()
+        for i in 0..count { section_of.push(t.periods[i].section) }
+        kit.mmd_section_bands(mut c, titles, section_of, pitch, MMD_PERIOD, 0.0, band, style)
+        y = band + 10.0
+    }
+    let box_h: f32 = 0.0
+    for i in 0..count { box_h = std.f32.max(box_h, kit.mmd_measure_wrap(t.periods[i].time.clone(), head, inner, measure).h) }
+    box_h = box_h + 14.0
+    let line_y = y + box_h + 18.0
+    for i in 0..count {
+        let h = mmd_period_hue(t, i)
+        let x = i.to_f32() * pitch
+        let events: Vec<kit.MmdText> = Vec.new()
+        for e in 0..t.periods[i].events.len() { events.push(kit.mmd_measure_wrap(t.periods[i].events[e].clone(), note, inner, measure)) }
+        let ey = line_y + 18.0
+        let tops: Vec<f32> = Vec.new()
+        let end = line_y
+        for e in 0..events.len() {
+            let high = events[e].h + 14.0
+            tops.push(ey)
+            end = ey + high / 2.0
+            ey = ey + high + 8.0
+        }
+        c.dashed([kit.mmd_pt(x + MMD_PERIOD / 2.0, y + box_h), kit.mmd_pt(x + MMD_PERIOD / 2.0, end)], 1.0, kit.mmd_alpha(kit.mmd_strong(style, h), 0.6), 4.0, 3.0)
+        c.shape(kit.mmd_rounded_rect(x, y, x + MMD_PERIOD, y + box_h, 6.0), kit.mmd_soft(style, h), kit.mmd_strong(style, h), 1.0)
+        c.label(kit.mmd_measure_wrap(t.periods[i].time.clone(), head, inner, measure), kit.mmd_pt(x + MMD_PERIOD / 2.0, y + box_h / 2.0), head, style.text, 1u8)
+        for e in 0..events.len() {
+            let top = tops[e]
+            let high = events[e].h + 14.0
+            c.shape(kit.mmd_rounded_rect(x + 6.0, top, x + MMD_PERIOD - 6.0, top + high, 5.0), style.node_fill, kit.mmd_alpha(kit.mmd_strong(style, h), 0.55), 1.0)
+            c.label(kit.mmd_copy(events[e]), kit.mmd_pt(x + MMD_PERIOD / 2.0, top + high / 2.0), note, style.text, 1u8)
+        }
+    }
+    let right = (count - 1).to_f32() * pitch + MMD_PERIOD + 14.0
+    c.line(kit.mmd_pt(-6.0, line_y), kit.mmd_pt(right - 8.0, line_y), 2.0, style.line)
+    c.fill(kit.mmd_arrowhead(kit.mmd_pt(right, line_y), kit.mmd_pt(1.0, 0.0), 10.0, 9.0), style.line)
+    if c.finish_fit(style) is .Some(s) { return .Some(kit.mmd_titled(s, t.title, measure)) }
+    .None
+}
+
+/// Periods down a line on the left, each with its events as chips flowing to its right.
+priv fn mmd_timeline_down(t: kit.MmdTimeline, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let head = kit.mmd_bold(kit.mmd_base_font())
+    let note = kit.mmd_small_font()
+    let tw: f32 = 0.0
+    for i in 0..t.periods.len() { tw = std.f32.max(tw, kit.mmd_measure_wrap(t.periods[i].time.clone(), head, 140.0, measure).w) }
+    let spine = tw + 18.0
+    let x0 = spine + 18.0
+    let x1 = std.f32.max(kit.mmd_chart_room(style, 0.0), x0 + 160.0)
+    let c = kit.mmd_canvas()
+    let y: f32 = 0.0
+    let section: u64 = 0
+    for i in 0..t.periods.len() {
+        let s = t.periods[i].section
+        if s != section && s != 0 {
+            section = s
+            let title = kit.mmd_measure_wrap(t.sections[s - 1].clone(), head, x1 - 20.0, measure)
+            let band = title.h + 14.0
+            let fill = kit.mmd_solid(style, kit.mmd_hue(s - 1))
+            c.fill(kit.mmd_rounded_rect(0.0, y, x1, y + band, 6.0), fill)
+            c.label_at(title, kit.mmd_pt(10.0, y + 7.0), head, kit.mmd_ink_on(fill), 0u8)
+            y = y + band + 10.0
+        }
+        let h = mmd_period_hue(t, i)
+        let m = kit.mmd_measure_wrap(t.periods[i].time.clone(), head, 140.0, measure)
+        let chips: Vec<kit.MmdText> = Vec.new()
+        for e in 0..t.periods[i].events.len() { chips.push(kit.mmd_measure_wrap(t.periods[i].events[e].clone(), note, std.f32.max(x1 - x0 - 20.0, 24.0), measure)) }
+        let spots: Vec<ui.canvas.Pt> = Vec.new()
+        let cx = x0
+        let cy = y
+        let row_h: f32 = 0.0
+        for e in 0..chips.len() {
+            let w = chips[e].w + 20.0
+            if cx > x0 && cx + w > x1 {
+                cx = x0
+                cy = cy + row_h + 6.0
+                row_h = 0.0
+            }
+            spots.push(kit.mmd_pt(cx, cy))
+            cx = cx + w + 6.0
+            row_h = std.f32.max(row_h, chips[e].h + 14.0)
+        }
+        let row_bottom = std.f32.max(cy + row_h, y + m.h + 14.0)
+        let mid = y + (m.h + 14.0) / 2.0
+        let m_w = m.w
+        let m_h = m.h
+        c.label_at(m, kit.mmd_pt(spine - 14.0 - m_w, mid - m_h / 2.0), head, style.text, 2u8)
+        c.line(kit.mmd_pt(spine, y - 5.0), kit.mmd_pt(spine, row_bottom + 5.0), 2.0, style.line)
+        c.shape(kit.mmd_ellipse(kit.mmd_pt(spine, mid), 5.0, 5.0), kit.mmd_solid(style, h), style.surface, 2.0)
+        for e in 0..chips.len() {
+            let w = chips[e].w + 20.0
+            let high = chips[e].h + 14.0
+            let a = spots[e]
+            c.shape(kit.mmd_rounded_rect(a.x, a.y, a.x + w, a.y + high, 5.0), kit.mmd_soft(style, h), kit.mmd_alpha(kit.mmd_strong(style, h), 0.6), 1.0)
+            c.label_at(kit.mmd_copy(chips[e]), kit.mmd_pt(a.x + 10.0, a.y + 7.0), note, style.text, 0u8)
+        }
+        y = row_bottom + 10.0
+    }
+    if c.finish(1.0, style) is .Some(s) { return .Some(kit.mmd_titled(s, t.title, measure)) }
+    .None
+}
+
+// ---- Mind maps ----
+
+/// A node of a mind map. `look`: 0 plain, 1 square, 2 rounded, 3 circle.
+pub struct MmdIdea { pub text: str, pub look: u64, pub depth: u64, pub parent: u64 }
+
+/// The nodes in the order of the text; the first is the root.
+pub struct MmdMind { pub nodes: Vec<kit.MmdIdea> }
+
+priv fn mmd_indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && kit.mmd_at(line, n, " ") { n = n + 1 }
+    n
+}
+
+priv fn mmd_idea_shape(text: str) -> (str, u64) {
+    for pair in [("((", "))", 3u64), ("(", ")", 2u64), ("[", "]", 1u64)] {
+        let open = pair.0
+        let close = pair.1
+        let hit: Option<u64> = try text.find_from(open, 0)
+        if hit is .Some(at) {
+            if text.ends_with(close) && at + open.len() <= text.len() - close.len() {
+                return (text[at + open.len()..text.len() - close.len()].trim().clone(), pair.2)
+            }
+        }
+    }
+    (text.clone(), 0u64)
+}
+
+pub fn mmd_parse_mind(source: str) -> Option<kit.MmdMind> {
+    let nodes: Vec<kit.MmdIdea> = Vec.new()
+    let indents: Vec<u64> = Vec.new()
+    let header = true
+    for raw in source.lines() {
+        let trimmed = raw.trim()
+        if trimmed.len() == 0 || trimmed.starts_with("%%") { continue }
+        if header {
+            header = false
+            continue
+        }
+        if trimmed.starts_with("::") { continue }
+        let indent = mmd_indent(raw.clone())
+        let parent: u64 = 0
+        let depth: u64 = 0
+        if nodes.len() > 0 {
+            let at = nodes.len() - 1
+            while at > 0 && indents[at] >= indent { at = nodes[at].parent }
+            parent = at
+            depth = nodes[at].depth + 1
+        }
+        let shaped = mmd_idea_shape(trimmed.clone())
+        nodes.push(kit.MmdIdea { text: shaped.0.clone(), look: shaped.1, depth, parent })
+        indents.push(indent)
+    }
+    if nodes.len() == 0 { return .None }
+    .Some(kit.MmdMind { nodes })
+}
+
+const MMD_GAP_X: f32 = 40.0
+const MMD_GAP_Y: f32 = 10.0
+
+pub fn mmd_mind_scene(m: kit.MmdMind, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let n = m.nodes.len()
+    let base = kit.mmd_base_font()
+    let bold = kit.mmd_bold(base)
+    let looks: Vec<u64> = Vec.new()
+    let ws: Vec<f32> = Vec.new()
+    let hs: Vec<f32> = Vec.new()
+    for i in 0..n {
+        // A plain root is drawn rounded, so it reads as the centre.
+        let look = if i == 0 && m.nodes[i].look == 0 { 2 } else { m.nodes[i].look }
+        let label = kit.mmd_measure_wrap(m.nodes[i].text.clone(), if i == 0 { bold } else { base }, 150.0, measure)
+        if look == 3 {
+            let d = std.f32.max((label.w * label.w + label.h * label.h).sqrt() + 20.0, 48.0)
+            ws.push(d)
+            hs.push(d)
+        } else {
+            ws.push(label.w + 24.0)
+            hs.push(std.f32.max(label.h + 14.0, 32.0))
+        }
+        looks.push(look)
+    }
+    // The height that each subtree takes.
+    let block: Vec<f32> = Vec.filled(n, 0.0)
+    let i = n
+    while i > 0 {
+        i = i - 1
+        let stacked: f32 = 0.0
+        let kids: u64 = 0
+        for k in 1..n {
+            if m.nodes[k].parent == i && k != i {
+                stacked = stacked + block[k]
+                kids = kids + 1
+            }
+        }
+        if kids > 0 { stacked = stacked + MMD_GAP_Y * (kids - 1).to_f32() }
+        block[i] = std.f32.max(hs[i], stacked)
+    }
+    // Top branches fill the right side in order until it holds half the height.
+    let total: f32 = 0.0
+    for k in 1..n { if m.nodes[k].parent == 0 { total = total + block[k] } }
+    let side: Vec<f32> = Vec.filled(n, 0.0)
+    let branch: Vec<u64> = Vec.filled(n, 0)
+    let held: f32 = 0.0
+    let tops: u64 = 0
+    for k in 1..n {
+        if m.nodes[k].parent == 0 {
+            if tops == 0 || held + block[k] / 2.0 <= total / 2.0 {
+                held = held + block[k]
+                side[k] = 1.0
+            } else {
+                side[k] = -1.0
+            }
+            branch[k] = tops
+            tops = tops + 1
+        } else {
+            side[k] = side[m.nodes[k].parent]
+            branch[k] = branch[m.nodes[k].parent]
+        }
+    }
+    // Each depth on each side is a column as wide as its widest node.
+    let cols: Vec<f32> = Vec.filled(24, 0.0)
+    for k in 1..n {
+        let slot = (if side[k] > 0.0 { 12 } else { 0 }) + std.num.min(m.nodes[k].depth, 11)
+        cols[slot] = std.f32.max(cols[slot], ws[k])
+    }
+    let xs: Vec<f32> = Vec.filled(n, 0.0)
+    let ys: Vec<f32> = Vec.filled(n, 0.0)
+    // Where the next child of each node starts.
+    let next: Vec<f32> = Vec.filled(n, 0.0)
+    let right: f32 = 0.0
+    let left: f32 = 0.0
+    let rights: u64 = 0
+    let lefts: u64 = 0
+    for k in 1..n {
+        if m.nodes[k].parent != 0 { continue }
+        if side[k] > 0.0 {
+            right = right + block[k]
+            rights = rights + 1
+        } else {
+            left = left + block[k]
+            lefts = lefts + 1
+        }
+    }
+    if rights > 0 { right = right + MMD_GAP_Y * (rights - 1).to_f32() }
+    if lefts > 0 { left = left + MMD_GAP_Y * (lefts - 1).to_f32() }
+    let right_y = -right / 2.0
+    let left_y = -left / 2.0
+    for k in 1..n {
+        let p = m.nodes[k].parent
+        let top: f32 = 0.0
+        if p == 0 {
+            if side[k] > 0.0 {
+                top = right_y
+                right_y = right_y + block[k] + MMD_GAP_Y
+            } else {
+                top = left_y
+                left_y = left_y + block[k] + MMD_GAP_Y
+            }
+        } else {
+            top = next[p]
+            next[p] = next[p] + block[k] + MMD_GAP_Y
+        }
+        let inner = ws[0] / 2.0 + MMD_GAP_X
+        let from: u64 = if side[k] > 0.0 { 12 } else { 0 }
+        for d in 1..std.num.min(m.nodes[k].depth, 11) { inner = inner + cols[from + d] + MMD_GAP_X }
+        xs[k] = side[k] * (inner + ws[k] / 2.0)
+        ys[k] = top + block[k] / 2.0
+        let stacked: f32 = 0.0
+        let kids: u64 = 0
+        for j in 1..n {
+            if m.nodes[j].parent == k {
+                stacked = stacked + block[j]
+                kids = kids + 1
+            }
+        }
+        if kids > 0 { stacked = stacked + MMD_GAP_Y * (kids - 1).to_f32() }
+        next[k] = top + (block[k] - stacked) / 2.0
+    }
+    let c = kit.mmd_canvas()
+    for p in 0..n {
+        for k in 1..n {
+            if m.nodes[k].parent != p { continue }
+            let a = kit.mmd_pt(xs[p] + side[k] * ws[p] / 2.0, ys[p])
+            let b = kit.mmd_pt(xs[k] - side[k] * ws[k] / 2.0, ys[k])
+            let width = std.f32.max(3.5 - m.nodes[p].depth.to_f32() * 0.75, 1.25)
+            c.stroke(kit.mmd_s_curve(a, b, false), false, width, kit.mmd_solid(style, kit.mmd_hue(branch[k] + 1)))
+        }
+    }
+    for i in 0..n {
+        let h = kit.mmd_hue(branch[i] + 1)
+        let depth = m.nodes[i].depth
+        let fill = if depth == 0 {
+            kit.mmd_solid(style, kit.mmd_hue(0))
+        } else if depth == 1 {
+            kit.mmd_soft(style, h)
+        } else {
+            kit.mmd_over_linear(kit.mmd_alpha(kit.mmd_soft(style, h), 0.55), style.surface)
+        }
+        let border = if depth == 0 { kit.mmd_strong(style, kit.mmd_hue(0)) } else if depth == 1 { kit.mmd_strong(style, h) } else { kit.mmd_alpha(kit.mmd_strong(style, h), 0.7) }
+        let text = if depth == 0 { kit.mmd_ink_on(fill) } else { style.text }
+        let x0 = xs[i] - ws[i] / 2.0
+        let y0 = ys[i] - hs[i] / 2.0
+        let x1 = xs[i] + ws[i] / 2.0
+        let y1 = ys[i] + hs[i] / 2.0
+        if looks[i] == 0 {
+            c.fill(kit.mmd_rounded_rect(x0, y0, x1, y1, 4.0), fill)
+            c.line(kit.mmd_pt(x0, y1), kit.mmd_pt(x1, y1), 2.0, border)
+        } else if looks[i] == 1 {
+            c.shape(kit.mmd_rounded_rect(x0, y0, x1, y1, 0.0), fill, border, 1.0)
+        } else if looks[i] == 2 {
+            c.shape(kit.mmd_rounded_rect(x0, y0, x1, y1, 10.0), fill, border, 1.0)
+        } else {
+            c.shape(kit.mmd_ellipse(kit.mmd_pt(xs[i], ys[i]), ws[i] / 2.0, hs[i] / 2.0), fill, border, 1.0)
+        }
+        let font = if i == 0 { bold } else { base }
+        c.label(kit.mmd_measure_wrap(m.nodes[i].text.clone(), font, 150.0, measure), kit.mmd_pt(xs[i], ys[i]), font, text, 1u8)
+    }
+    c.finish_fit(style)
+}

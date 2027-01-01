@@ -11,29 +11,14 @@ fn dvp_page(old: str, new: str, mode: DiffMode) -> WidgetPage {
 test "side by side shows a removed line and the added line beside it, and a press picks the side" {
     let p = dvp_page("a\nb\nc", "a\nx\nc", .Split)
     assert p.has("diff-item-2")
-    p.click("diff-l-2")
+    // As in Rust, a press on the number of a line picks it.
+    p.click("diff-l-2-g-num")
     assert p.seat.diff.selection.is_some()
     let sel = p.seat.diff.selection ?? LineRange { path: "", side: .New, first: 0, last: 0 }
     assert sel.side == .Old && sel.first == 2
-    p.click("diff-r-2")
+    p.click("diff-r-2-g-num")
     let sel2 = p.seat.diff.selection ?? LineRange { path: "", side: .Old, first: 0, last: 0 }
     assert sel2.side == .New && sel2.first == 2
-}
-
-test "a thread shows under its line and a press on it sends the thread" {
-    let p = dvp_page("a\nb\nc", "a\nx\nc", .Unified)
-    p.seat.threads.push(DiffThread { id: 7, path: "a.rs", side: .New, line: 2, count: 3 })
-    p.settle()
-    assert p.has("diff-thread-4")
-    p.click("diff-thread-4")
-    let got = false
-    for m in p.seat.sent {
-        match m {
-            .Diff(.Thread { id }) => got = id == 7,
-            _ => {}
-        }
-    }
-    assert got
 }
 
 test "a revealed line scrolls into view: the reveal opens the file and moves the viewer to the line" {
@@ -43,8 +28,9 @@ test "a revealed line scrolls into view: the reveal opens the file and moves the
         lines = "${lines}l${i}\n"
         i += 1
     }
+    let changed = lines.replace("l50\n", "x50\n")
     let blocks: Vec<DiffBlock> = []
-    blocks.push(DiffBlock { path: "long.rs", rows: diff_rows(lines.clone(), lines.clone()) })
+    blocks.push(DiffBlock { path: "long.rs", rows: diff_rows(lines.clone(), changed.clone()) })
     let state = DiffState { reveal: .Some(("long.rs", .Some(50))) }
     let threads: Vec<DiffThread> = []
     let moved = diff_reveal_scroll(state, blocks.clone(), threads.clone(), 20.0, 200.0)
@@ -52,9 +38,107 @@ test "a revealed line scrolls into view: the reveal opens the file and moves the
     assert moved.scroll > 0.0
     let seat = WidgetSeat { screen: .Diff, blocks, diff: moved }
     let p = WidgetPage.of(seat, 500.0, 400.0)
-    // the item of line 50 is the header (0) plus line 50 (index 50)
-    assert p.has("diff-item-50")
-    let r = p.rect("diff-item-50")
+    // the header (0), the gap of the lines before (1), then the hunk: line 50 is the added line, item 6
+    assert p.has("diff-item-6")
+    let r = p.rect("diff-item-6")
     let list = p.rect("diff")
     assert r.y >= list.y && r.y + r.h <= list.y + list.h + 0.5
+}
+
+/// Sixty lines with line 50 changed: a folded range above the change and one below it.
+fn dvp_long() -> (str, str) {
+    let lines = ""
+    let i: u64 = 1
+    while i <= 60 {
+        lines = "${lines}l${i}\n"
+        i += 1
+    }
+    (lines.clone(), lines.replace("l50\n", "x50\n"))
+}
+
+test "a thread shows under its line and a press on it sends the thread" {
+    let p = dvp_page("a\nb\nc", "a\nx\nc", .Unified)
+    p.seat.threads.push(DiffThread { id: 7, path: "a.rs", side: .New, line: 2, count: 3 })
+    p.settle()
+    assert p.has("diff-thread-4")
+    let line = p.rect("diff-item-3")
+    assert p.rect("diff-thread-4").y >= line.y + line.h
+    p.click("diff-thread-4")
+    let got = false
+    for m in p.seat.sent { match m { .Diff(.Thread { id }) => got = id == 7, _ => {} } }
+    assert got
+}
+
+test "a reveal of a line inside a folded range opens the range and scrolls to the line" {
+    let (old, new) = dvp_long()
+    let blocks: Vec<DiffBlock> = []
+    blocks.push(DiffBlock { path: "long.rs", rows: diff_rows(old, new) })
+    let threads: Vec<DiffThread> = []
+    let folded = diff_items(DiffState {}, blocks.clone(), threads.clone())
+    assert folded[1].gap && folded[1].hidden == 46
+    let seat = WidgetSeat { screen: .Diff, blocks: blocks.clone(), diff: DiffState { reveal: .Some(("long.rs", .Some(30))) } }
+    let p = WidgetPage.of(seat, 500.0, 200.0)
+    let moved = diff_reveal_scroll(p.seat.diff.clone(), blocks.clone(), threads.clone(), 20.0, 200.0)
+    let items = diff_items(moved.clone(), blocks, threads)
+    // the header, then the 46 lines of the range, all shown: line 30 is item 30
+    assert !items[1].gap
+    assert items[30].left == 29
+    assert moved.scroll == diff_top(items, 30) - 36.0
+    // the line sits just below the header of the file
+    let r = p.rect("diff-item-30")
+    let list = p.rect("diff")
+    assert r.y == list.y + 36.0
+    assert p.has("diff-sticky")
+}
+
+test "the buttons of a folded range show twenty more lines from its side, or all of them" {
+    let (old, new) = dvp_long()
+    let p = dvp_page(old, new, .Unified)
+    // the range above the change has no hunk above it, so it opens upwards only
+    assert !p.has("diff-item-1-down")
+    p.click("diff-item-1-up")
+    let items = diff_items(p.seat.diff.clone(), p.seat.blocks.clone(), p.seat.threads.clone())
+    assert items[1].gap && items[1].hidden == 26
+    assert items[2].left == 26
+    p.click("diff-item-1-count")
+    let all = diff_items(p.seat.diff.clone(), p.seat.blocks.clone(), p.seat.threads.clone())
+    assert !all[1].gap && all[1].left == 0
+}
+
+test "the wheel scrolls the viewer and the header of the file at the top stays" {
+    let (old, new) = dvp_long()
+    let p = dvp_page(old, new, .Unified)
+    p.click("diff-item-1-count")
+    let list = p.rect("diff")
+    assert !p.has("diff-sticky")
+    p.wheel(list.x + 200.0, list.y + 100.0, 100.0)
+    assert p.seat.diff.scroll == 100.0
+    assert p.seat.diff.visible == .Some("a.rs")
+    assert p.rect("diff-sticky").y == list.y
+}
+
+test "the plus of the line under the pointer asks for a comment on it" {
+    let p = dvp_page("a\nb\nc", "a\nx\nc", .Unified)
+    assert !p.has("diff-item-3-plus")
+    let r = p.rect("diff-item-3")
+    p.move_to(r.x + 200.0, r.y + 10.0)
+    p.click("diff-item-3-plus")
+    let got = false
+    for m in p.seat.sent {
+        match m {
+            .Diff(.Comment { range }) => got = range.side == .New && range.first == 2 && range.last == 2,
+            _ => {}
+        }
+    }
+    assert got
+}
+
+test "a changed word of a pair of lines is marked from its first to its last changed piece" {
+    let (a, b) = diff_word_change("rows[:20]", "rows[:50]")
+    assert "rows[:20]"[a.0..a.1] == "20" && "rows[:50]"[b.0..b.1] == "50"
+    let (c, d) = diff_word_change("same", "same")
+    assert c.1 == 0 && d.1 == 0
+    let rows = diff_rows("a\nb\nc\nz", "a\nx\ny\nz")
+    assert diff_partner(rows, 1) == 3 && diff_partner(rows, 3) == 1 && diff_partner(rows, 2) == 4
+    assert diff_partner(rows, 0) == std.u64.MAX
 }

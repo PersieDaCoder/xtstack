@@ -6,6 +6,9 @@ const MENU_ROW_H: f32 = 32.0
 const MENU_ROWS: u64 = 8
 /// The width of a menu with a search field.
 const MENU_SEARCH_W: f32 = 380.0
+/// The rows of a picker of a field: their height and how many show at once.
+const PICK_ROW_H: f32 = 28.0
+const PICK_ROWS: u64 = 10
 
 pub struct OpenMenu {
     pub key: str
@@ -28,10 +31,16 @@ pub enum MenuMsg {
     Close,
 }
 
-/// The field of the create form that a menu key names.
+/// The field that a menu key names.
 priv fn menu_slot(key: str) -> Option<Slot> {
-    let slots: Vec<Slot> = [.NewAssignee, .NewSprint, .NewArea, .NewTag, .NewPriority]
-    for at in 0..20 { slots.push(.NewExtra(at)) }
+    let slots: Vec<Slot> = [.NewAssignee, .NewSprint, .NewArea, .NewTag, .NewPriority, .ManyState, .ManyAssignee, .ManySprint, .ManyArea, .ManyTag, .ManyPriority, .Assignee, .Sprint, .Area, .Tag, .Priority, .Parent, .Mention(.Comment), .Mention(.OldComment)]
+    for at in 0..20 {
+        slots.push(.NewExtra(at))
+        slots.push(.Extra(at))
+    }
+    for body in bodies() {
+        for piece in 0..8 { slots.push(.Mention(.Body(body, piece))) }
+    }
     for slot in slots {
         if slot.key() == key { return .Some(slot) }
     }
@@ -46,6 +55,8 @@ priv fn menu_items(s: App, key: str) -> Vec<poraui.Item> {
         for i in 0..s.projects.len() { out.push(poraui.Item { key: "${i}", label: core.place_name(s.projects[i].org, s.projects[i].project) }) }
     } else if menu_slot(key) is .Some(slot) {
         for c in s.options_for(slot) { out.push(poraui.Item { key: c.id.clone(), label: c.name.clone(), detail: c.about.clone() }) }
+    } else {
+        return pr_menu_items(s, key)
     }
     out
 }
@@ -56,7 +67,7 @@ priv fn menu_current(s: App, key: str) -> str {
         return if s.create is .Some(form) { form.kind.clone() } else { "" }
     }
     if menu_slot(key) is .Some(slot) { return s.chosen(slot).0 }
-    ""
+    pr_menu_current(s, key)
 }
 
 /// Gives the list the items of now. An answer of the service can change them while the menu is open.
@@ -90,7 +101,8 @@ priv fn App.pick_menu(mut s: App, index: u64, mut tx: Tx) {
         }
     } else { return }
     s.shut_menu()
-    if key == "create-kind" {
+    if s.pr_menu_pick(key, id, mut tx) {
+    } else if key == "create-kind" {
         s.set_create_kind(id, mut tx)
     } else if key == "create-project" {
         let at: Option<u64> = try std.num.parse_u64(id)
@@ -98,7 +110,8 @@ priv fn App.pick_menu(mut s: App, index: u64, mut tx: Tx) {
     } else if menu_slot(key) is .Some(slot) {
         s.choose(slot, id, mut tx)
     }
-    tx.focus(key)
+    // A mention puts the keyboard back in the text it went to.
+    if !key.starts_with("mention-") { tx.focus(key) }
 }
 
 pub fn on_menu(mut s: App, move msg: MenuMsg, mut tx: Tx) {
@@ -173,14 +186,18 @@ priv fn menu_step(mut s: App, down: bool) {
             for i in 0..n {
                 if m.list.source(i) == m.list.active() { at = .Some(i) }
             }
+            let picker = menu_slot(m.key).is_some()
+            // A picker shows its first entry as the one that Enter takes, so the arrows start there.
+            if at.is_none() && picker { at = .Some(0u64) }
             let next = match at {
                 .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n },
                 .None => if down { 0 } else { n - 1 },
             }
-            let top = next.to_f32() * MENU_ROW_H
-            let seen = MENU_ROWS.to_f32() * MENU_ROW_H
+            let high: f32 = if picker { PICK_ROW_H } else { MENU_ROW_H }
+            let top = next.to_f32() * high
+            let seen = (if picker { PICK_ROWS } else { MENU_ROWS }).to_f32() * high
             let from = m.list.scroll_offset()
-            let offset = if top < from { top } else if top + MENU_ROW_H > from + seen { top + MENU_ROW_H - seen } else { from }
+            let offset = if top < from { top } else if top + high > from + seen { top + high - seen } else { from }
             let cmds = ui.Cmds.new<Msg>()
             if m.list.source(next) is .Some(index) {
                 let _ = m.list.apply(.Navigate { index, target: ui.Id.none(), offset }, mut cmds)
@@ -213,25 +230,100 @@ pub fn place_menu(mut s: App, scene: ui.Scene<Msg>) -> bool {
 pub fn menu_layer(s: App, cx: Cx, mut v: ui.View<Msg>) {
     let .Some(m) = s.menu.clone() else { return }
     let .Some(at) = m.at else { return }
-    let slot = menu_slot(m.key)
+    if m.key == "state-menu" || m.key == "more-actions" || m.key == "link-rel" {
+        item_menu(s, cx, mut v, m.key, at)
+        return
+    }
+    if menu_slot(m.key) is .Some(slot) {
+        menu_picker(s, cx, mut v, m, at, slot)
+        return
+    }
     let n = m.list.len()
     let rows = std.num.clamp(n, 1u64, MENU_ROWS)
     let list_h = rows.to_f32() * MENU_ROW_H
-    let height = list_h + 16.0 + (if slot.is_some() { 38.0 } else { 0.0 })
-    let width = if slot.is_some() { std.f32.max(at.w, MENU_SEARCH_W) } else { at.w }
     let t = pora_theme(cx.theme)
-    poraui.popover(mut v, "menu", t, poraui.Popover { anchor: at, width, height, offset: 4.0, padding: 8.0 }, Msg.Menu(.Close)) { mut v =>
-        if slot is .Some(sl) {
-            kit.text_input(mut v, "menu-search", sl.hint(), m.words, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Menu(.Words(change)) })
-            v.on_key(.Down, ui.Mods {}, Msg.Menu(.Step(true)))
-            v.on_key(.Up, ui.Mods {}, Msg.Menu(.Step(false)))
-            v.on_key(.Enter, ui.Mods {}, Msg.Menu(.Take))
-            v.on_key(.Escape, ui.Mods {}, Msg.Menu(.Close))
-        }
+    poraui.popover(mut v, "menu", t, poraui.Popover { anchor: at, width: at.w, height: list_h + 16.0, offset: 4.0, padding: 8.0 }, Msg.Menu(.Close)) { mut v =>
+        // A menu without a search has no field that takes the keys: arrows move and Return picks, as in Rust.
+        v.key(.Down, ui.Mods {}, Msg.Menu(.Step(true)))
+        v.key(.Up, ui.Mods {}, Msg.Menu(.Step(false)))
+        v.key(.Enter, ui.Mods {}, Msg.Menu(.Take))
         if n == 0 {
-            kit.note(mut v, "menu-note", if slot is .Some(sl) { s.choice_note(sl) } else { "Nothing matches." }, cx.theme)
+            kit.note(mut v, "menu-note", "Nothing matches.", cx.theme)
         } else {
             poraui.list_box(mut v, "menu-list", m.list, t, poraui.ListBox { row_height: MENU_ROW_H, rows: MENU_ROWS, surface: false, highlight_active: true }) { e => Msg.Menu(.List(e)) }
         }
+    }
+}
+
+/// A row of a picker: the face of a person, the name, and at the right what else is known.
+priv fn menu_picker_row(cx: Cx, mut v: ui.View<Msg>, key: str, name: str, about: str, face: bool, on: bool, move msg: Msg) {
+    let t = cx.theme.tone
+    v.stack("${key}-box", ui.Box { w: .Fill, h: .Fixed { pt: PICK_ROW_H } }, |mut v| {
+        let st = v.style(ui.Style { bg: if on { .Some(t.veil(t.ink, 0.06)) } else { .None }, radius: kit.CORNER_ROW })
+        v.row("face", ui.Box { style: st, w: .Fill, h: .Fill, gap: kit.SPACE_MD, align: .Center, pad: ui.Insets { left: kit.SPACE_MD, top: 0.0, right: 30.0, bottom: 0.0, specified: true } }, |mut v| {
+            v.decorative()
+            if face { kit.avatar(mut v, "avatar", name.clone(), 18.0, cx.theme) }
+            let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+            v.text_box("name", name.clone(), .Hug, .Hug, ink)
+            v.row("rest", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                if !about.is_empty() {
+                    let second = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second), clip_children: true })
+                    v.text_box("about", about.clone(), .Fill, .Fixed { pt: 20.0 }, second)
+                }
+            })
+        })
+        let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), radius: kit.CORNER_ROW })
+        v.button_box(key, "", .Fill, .Fill, press, move msg)
+        v.describe_label(if about.is_empty() { name.clone() } else { "${name}, ${about}" })
+    })
+}
+
+/// The picker of a field: a search field, then its options. Port of the combobox of the Rust app.
+priv fn menu_picker(s: App, cx: Cx, mut v: ui.View<Msg>, m: OpenMenu, at: ui.Rect, slot: Slot) {
+    let t = cx.theme.tone
+    let n = m.list.len()
+    let shown = std.num.min<u64>(n, PICK_ROWS)
+    let first = std.num.min<u64>((m.list.scroll_offset() / PICK_ROW_H).round().to_u64(), n - shown)
+    let height = 37.0 + 8.0 + std.num.max(shown, 1u64).to_f32() * PICK_ROW_H
+    let x = if at.x + MENU_SEARCH_W > cx.w - 8.0 { at.x + at.w - MENU_SEARCH_W } else { at.x }
+    let anchor = ui.Rect.new(x, at.y, MENU_SEARCH_W, at.h)
+    let theme = poraui.theme.Theme { overlay: pora_color(t.panel), overlay_hairline: pora_color(t.veil(t.ink, 0.5)), ..pora_theme(cx.theme) }
+    poraui.popover(mut v, "menu", theme, poraui.Popover { anchor, width: MENU_SEARCH_W, height, offset: 4.0, padding: 0.0 }, Msg.Menu(.Close)) { mut v =>
+        v.col("menu-picker", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            v.row("menu-search-row", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+                kit.icon(mut v, "menu-search-icon", .Search, 16.0, t.second)
+                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(if m.words.value.is_empty() { t.third } else { t.ink }), caret_ink: .Some(t.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(0.0, 0.0) })
+                v.text_field("menu-search", slot.hint(), m.words, ui.FieldSpec { h: .Fixed { pt: 18.0 }, style: st }, |move change: ui.FieldChange| -> Msg { Msg.Menu(.Words(change)) })
+                v.on_key(.Down, ui.Mods {}, Msg.Menu(.Step(true)))
+                v.on_key(.Up, ui.Mods {}, Msg.Menu(.Step(false)))
+                v.on_key(.Enter, ui.Mods {}, Msg.Menu(.Take))
+                v.on_key(.Escape, ui.Mods {}, Msg.Menu(.Close))
+            })
+            item_line_rule(mut v, "menu-divider", t.hairline)
+            v.col("menu-list", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(4.0) }, |mut v| {
+                let last = n.to_f32() * PICK_ROW_H - shown.to_f32() * PICK_ROW_H
+                let from = m.list.scroll_offset()
+                v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                    if e.kind is .Wheel { dy, .. } {
+                        return .Send(Msg.Menu(.List(.Scroll { offset: std.num.clamp(from + dy, 0.0, last) })))
+                    }
+                    .Pass
+                })
+                if n == 0 {
+                    v.row("menu-note-row", ui.Box { w: .Fill, h: .Fixed { pt: PICK_ROW_H }, align: .Center, pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }, |mut v| {
+                        kit.note(mut v, "menu-note", s.choice_note(slot), cx.theme)
+                    })
+                }
+                let active = m.list.active()
+                for at in first..first + shown {
+                    let Some(source) = m.list.source(at) else { continue }
+                    let Some(option) = m.list.item(source) else { continue }
+                    let name = option.label.clone()
+                    let face = slot.is_person() && name != "Nobody" && name != "Not set" && !name.starts_with("Use ")
+                    let on = match active { .Some(a) => a == source, .None => at == 0 }
+                    menu_picker_row(cx, mut v, "${m.key}-option-${option.key}", name, option.detail.clone(), face, on, Msg.Menu(.List(.Pick { index: source })))
+                }
+            })
+        })
     }
 }

@@ -25,6 +25,8 @@ pub fn scene_settings(mut s: App, table: TableTab, theme: core.ThemeChoice, move
 /// The app in live mode: the writes are sent.
 pub fn scene_live(mut s: App, mut tx: Tx) {
     s.mode = .Live
+    // A writer that does nothing, as in Rust: a confirmed write stays in "sending".
+    s.out.writer = true
 }
 
 /// Three open tasks of the first project are marked.
@@ -86,8 +88,11 @@ pub fn scene_breakdown(mut s: App, mut tx: Tx) {
 /// The open item has a comment that is ready to send.
 pub fn scene_commented(mut s: App, mut tx: Tx) {
     scene_item(mut s, kit.HtmlFidelity.Editable, mut tx)
-    if s.talk_mut(mut tx) is .Some(talk) {
-        talk.text = field_of("DEMO: the export is ready to test on the staging site.")
+    // `talk_mut` gives a copy, so the text goes back with `talk_store`.
+    if s.talk_mut(mut tx) is .Some(found) {
+        let talk = found
+        talk.text = area_field("DEMO: the export is ready to test on the staging site.")
+        s.talk_store(talk)
     }
 }
 
@@ -205,6 +210,7 @@ pub fn scene_pull(mut s: App, mut tx: Tx) {
     s.choose_project("north-demo/Orchard", mut tx)
     s.go(.PrList, mut tx)
     s.start_pull(mut tx)
+    scene_no_focus(mut tx)
     let repos = s.pull_repos()
     if repos.len() > 0 {
         s.set_pull_repo(repos[0].name.clone(), mut tx)
@@ -257,7 +263,7 @@ pub fn scene_add_task(mut s: App, mut tx: Tx) {
 pub fn scene_fill(move form: NewItem) -> NewItem {
     form.title = field_of("DEMO [FE] Show the export button in the week view")
     form.estimate = field_of("6")
-    form.description = field_of("Goal: staff can export the week view.\n\nSteps:\n1. Add the button.\n2. Connect the export.\n\nDone when: the file has the visible week.\n\nOpen: none.")
+    form.description = area_field("Goal: staff can export the week view.\n\nSteps:\n1. Add the button.\n2. Connect the export.\n\nDone when: the file has the visible week.\n\nOpen: none.")
     form
 }
 
@@ -306,7 +312,14 @@ pub fn scene_typed_address(mut s: App, text: str, mut tx: Tx) {
 pub fn scene_flow_on(mut s: App, address: str, step: Step, mut tx: Tx) {
     scene_flow(mut s, step, mut tx)
     scene_typed_address(mut s, address, mut tx)
-    s.flow_address_typed(mut tx)
+    let .Some(flow) = s.keyring.flow.clone() else { return }
+    let parsed = try core.parse_any(address)
+    if parsed is .Ok(spot) {
+        flow.provider = core.guess(address) ?? .AzureDevOps
+        flow.org = spot.org.clone()
+        flow.picked = [spot.project.clone()].to_vec()
+        s.keyring.flow = .Some(flow)
+    }
 }
 
 /// The flow after the token is tested: its verdict and its places.
@@ -344,7 +357,7 @@ pub fn scene_tested_on(mut s: App, mut tx: Tx) {
 /// Accounts of all services: two repositories share one GitHub token.
 pub fn scene_all_services(mut s: App, mut tx: Tx) {
     scene_accounts(mut s, mut tx)
-    let now = core.iso_at(s.now())
+    let now = s.stamp(s.now())
     let today = today()
     let spots: Vec<(str, u64)> = [("github:north-demo/harbour-web", 20u64), ("github:north-demo/harbour-api", 20u64), ("gitlab:gitlab.example.com/river-demo/tools/lantern", 90u64), ("jira:summit-demo.atlassian.net/COMP", 200u64)].to_vec()
     for spot in spots {
@@ -506,14 +519,22 @@ pub fn scene_long(mut s: App, mut tx: Tx) {
         }
         match s.draft.clone() {
             .Some(f) => {
-                f.description = kit.rich_new(std.text.join(trimmed.clone(), "\n"))
+                f.description.set(kit.html_from_plain(std.text.join(trimmed.clone(), "\n")))
                 s.draft = .Some(f)
             }
             .None => {},
         }
         match s.draft.clone() {
             .Some(f) => {
-                f.title = field_of("${s.items[index].title} and in the monthly report for every school admin")
+                f.title = field_of("${f.title.value} and in the monthly report for every school admin")
+                s.draft = .Some(f)
+            }
+            .None => {},
+        }
+        match s.draft.clone() {
+            .Some(f) => {
+                let criteria = kit.Rich.html(f.criteria).replace("an entry", "the first entry")
+                f.criteria.set(criteria)
                 s.draft = .Some(f)
             }
             .None => {},
@@ -544,7 +565,14 @@ pub fn scene_edited(mut s: App, mut tx: Tx) {
             }
             .None => {},
         }
-        // The rich text of the draft has no append yet: the description is kept as it is.
+        match s.draft.clone() {
+            .Some(f) => {
+                let description = "${kit.Rich.html(f.description)}<div>DEMO: keep the filter too.</div>"
+                f.description.set(description)
+                s.draft = .Some(f)
+            }
+            .None => {},
+        }
     }
 }
 
@@ -573,24 +601,27 @@ pub fn scene_open(mut s: App, mut tx: Tx) {
     }
 }
 
+/// The path of a file of the open pull request, by its place in the list.
+priv fn scene_path(s: App, file: u64) -> str {
+    match s.detail.clone() {
+        .Some(d) => if file < d.files.len() { d.files[file].path.clone() } else { "" },
+        .None => "",
+    }
+}
+
 /// A target on one line of a file, on the new side.
-pub fn scene_line(file: u64, line: u32) -> Target {
-    .Lines(LineRange { path: "", side: core.Side.New, first: line, last: line })
+pub fn scene_line(s: App, file: u64, line: u32) -> Target {
+    .Lines(LineRange { path: scene_path(s, file), side: core.Side.New, first: line, last: line })
 }
 
 /// The pull request with two draft comments and a vote.
 pub fn scene_drafted(mut s: App, mut tx: Tx) {
     scene_open(mut s, mut tx)
-    let path0 = match s.detail.clone() {
-        .Some(d) => d.files[0].path.clone(),
-        .None => "",
-    }
-    let path1 = match s.detail.clone() {
-        .Some(d) => d.files[1].path.clone(),
-        .None => "",
-    }
+    let path0 = scene_path(s, 0)
+    let path1 = scene_path(s, 1)
+    let first = scene_line(s, 0, 20)
     s.drafts = [
-        DraftComment { id: 1, target: scene_line(0, 20), path: path0, line: .Some(20), body: "DEMO: is this limit right?", quote: "", lost: false },
+        DraftComment { id: 1, target: first, path: path0, line: .Some(20), body: "DEMO: is this limit right?", quote: "", lost: false },
         DraftComment { id: 2, target: .Reply(1), path: path1, line: .Some(20), body: "DEMO: thanks, that works for me.", quote: "", lost: false },
     ].to_vec()
     s.vote = .ApprovedWithSuggestions
@@ -625,8 +656,32 @@ pub fn scene_runs_of_other_holders(mut s: App, mut tx: Tx) {
 
 /// One run in each state that asks for something different.
 pub fn scene_tracked_runs(mut s: App, mut tx: Tx) {
-    // The runs need `item_subject` and the run builder of the task screen, which are not ported yet: no runs here.
-    s.runs.list = []
+    let now = s.now()
+    let steps: [(core.RunState, Option<str>); 4] = [
+        (core.RunState.NeedsYou(core.Wait.Question), .Some("02")),
+        (core.RunState.Working, .Some("04")),
+        (core.RunState.Starting, .None),
+        (core.RunState.Ended, .Some("05")),
+    ]
+    let list: Vec<core.Run> = []
+    for k in 0..steps.len() {
+        if k < s.items.len() {
+            let subjects: Vec<core.Subject> = []
+            subjects.push(item_subject(s.items[k].clone()))
+            let kind = core.TaskKind.fit(subjects.clone())
+            let job = core.Job.new(kind, subjects.clone(), "")
+            let label = core.Job.label(job.clone())
+            let org = subjects[0].org.clone()
+            let run = core.Job.started(job, core.Multiplexer.Rex, "session:${label}", "block:${org}/${label}", now - 25 * 60000)
+            let (state, step) = steps[k].clone()
+            let seen = match state { .Starting => false, _ => true }
+            run.state = state
+            run.step = step
+            run.seen = seen
+            list.push(run)
+        }
+    }
+    s.runs.list = list
 }
 
 /// Tabs on all four services, and with \`many\` more than the strip can show.
@@ -647,4 +702,19 @@ pub fn scene_tabs(mut s: App, many: bool, mut tx: Tx) {
 /// The picked value of a scene that takes a place in a list.
 pub fn scene_pick_row(mut s: App, at: u64, mut tx: Tx) {
     scene_pick(mut s, at, mut tx)
+}
+
+/// Drops the focus that a dialog asked for. The picture of the Rust app shows no focus there, and
+/// the engine of Blood would draw its ring.
+pub fn scene_no_focus(mut tx: Tx) {
+    let kept: Vec<WindowAct> = []
+    let acts = move tx.window
+    tx.window = []
+    for act in move acts {
+        match move act {
+            .Focus(_) => {},
+            other => kept.push(move other),
+        }
+    }
+    tx.window = kept
 }

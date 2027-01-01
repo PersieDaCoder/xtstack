@@ -1,5 +1,526 @@
-/// Ported from `pull_requests/pr_list_view.rs`.
+/// Ported from `pull_requests/pr_list_view.rs`: the Pull requests screen, its tabs, filters, search, table and footer.
 namespace gui
 
-/// Not ported yet.
-pub fn pr_list_view(_s: App, _cx: Cx, mut _v: ui.View<Msg>) {}
+/// The columns of the pull request table that are on by default, with their widths and what they drop first.
+pub fn pr_list_cols(s: App, room: f32) -> Vec<kit.Col> {
+    let out: Vec<kit.Col> = []
+    for (id, title, _) in pr_columns() {
+        if id == "org" && s.project.is_some() { continue }
+        if !s.table_column_visible(.PrList, id.clone()) { continue }
+        let width: f32 = if id == "org" { 104.0 } else if id == "id" { 64.0 } else if id == "title" { 0.0 } else if id == "repo" { 136.0 } else if id == "author" { 148.0 } else if id == "contributor" { 164.0 } else if id == "target" { 112.0 } else if id == "status" { 136.0 } else if id == "vote" { 132.0 } else if id == "threads" { 124.0 } else { 104.0 }
+        let drop: u8 = if id == "org" { 6 } else if id == "id" { 0 } else if id == "title" { 0 } else if id == "repo" { 3 } else if id == "author" { 4 } else if id == "contributor" { 5 } else if id == "target" { 8 } else if id == "status" { 0 } else if id == "vote" { 7 } else if id == "threads" { 2 } else { 1 }
+        out.push(kit.Col.new(id, title, width, drop))
+    }
+    let (fit, _) = kit.table_fit(out, room, 0.0)
+    fit
+}
+
+/// The draw of one cell of a row: the text of the column, or the person, the badge or the mark that Rust draws.
+pub fn pr_list_cell_view(mut v: ui.View<Msg>, s: App, cx: Cx, row: u64, id: str) {
+    let t = cx.theme.tone
+    let pr = s.prs[s.pr_visible[row]].clone()
+    let active = pr.status == .Active
+    let ink_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+    let second_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+    let data_st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+    let data_ink_st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
+    let medium_st = v.style(ui.Style { font: kit.body_medium_font(), color: .Some(t.ink) })
+    let key = "pr-cell-${row}-${id}"
+    if id == "org" {
+        v.text_box(key, core.org_name(pr.org.clone()), .Fill, .Fixed { pt: 20.0 }, second_st)
+    } else if id == "id" {
+        v.text_box(key, "${pr.id}", .Fill, .Fixed { pt: 16.0 }, data_st)
+    } else if id == "title" {
+        v.text_box(key, pr.title.clone(), .Fill, .Fixed { pt: 20.0 }, medium_st)
+    } else if id == "repo" {
+        v.text_box(key, pr.repo.clone(), .Fill, .Fixed { pt: 20.0 }, second_st)
+    } else if id == "author" {
+        pr_person_line(mut v, cx.theme, key, pr.author.clone(), kit.body_font(), t.second, 22.0)
+    } else if id == "contributor" {
+        let name = pr_list_contributor(pr.clone())
+        if name != "" {
+            pr_person_line(mut v, cx.theme, key, name, kit.body_font(), t.second, 22.0)
+        }
+    } else if id == "target" {
+        v.text_box(key, pr.target_branch.clone(), .Fill, .Fixed { pt: 16.0 }, data_st)
+    } else if id == "status" {
+        let phase = kit.PrPhase.of(pr_status_text(pr.status.clone()), pr.draft, pr.auto_complete)
+        v.col(key, ui.Box { w: .Fill, h: .Hug, min_w: 0.0, align: .Start }, |mut v| {
+            kit.pr_badge(mut v, "${key}-badge", phase, cx.theme)
+            if active && pr.conflicts {
+                v.row("${key}-conflicts", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS, align: .Center }, |mut v| {
+                    kit.icon(mut v, "${key}-conflicts-mark", kit.Glyph.Warning, 13.0, t.danger)
+                    let conflict_st = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.danger) })
+                    v.text_box("${key}-conflicts-text", "Merge conflicts", .Hug, .Fixed { pt: 18.0 }, conflict_st)
+                })
+            }
+        })
+    } else if id == "vote" {
+        if active && !s.holds_mine(pr.clone()) && pr.my_vote is .Some(mv) && mv != core.Vote.NoVote {
+            pr_vote_mark(mut v, cx.theme, key, mv)
+        }
+    } else if id == "threads" {
+        if pr.threads_loaded {
+            v.row(key, ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS, align: .Center }, |mut v| {
+                if pr.open_threads > 0 {
+                    kit.icon(mut v, "${key}-mark", kit.Glyph.Comment, 13.0, t.ink)
+                    v.text_box("${key}-text", "${pr.open_threads} unresolved", .Hug, .Fixed { pt: 16.0 }, data_ink_st)
+                } else {
+                    kit.icon(mut v, "${key}-mark", kit.Glyph.StatusResolved, 13.0, t.second)
+                    v.text_box("${key}-text", "Resolved", .Hug, .Fixed { pt: 16.0 }, data_st)
+                }
+            })
+        }
+    } else {
+        v.text_box(key, updated_label(s.clone(), pr.clone()), .Fill, .Fixed { pt: 16.0 }, data_st)
+    }
+}
+
+
+/// The table of the pull requests: its frame, its header, and the rows that are in view.
+pub fn pr_list_table(mut v: ui.View<Msg>, s: App, cx: Cx, cols: Vec<kit.Col>, row_h: f32, head_h: f32, viewport_h: f32) {
+    let t = cx.theme.tone
+    let state = s.pr_table.clone()
+    let rows = s.pr_visible.len()
+    let widths: Vec<f32> = []
+    let offs: Vec<f32> = []
+    let x: f32 = 0.0
+    for c in 0..cols.len() {
+        let w = table_width(state.clone(), cols[c].clone())
+        widths.push(w)
+        offs.push(x)
+        x += if w > 0.0 { w } else { TABLE_FREE_W }
+    }
+    let ids = table_col_ids(cols.clone())
+    let head_st = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second), pad: ui.Insets.xy(8.0, 0.0) })
+    let rule_st = v.style(ui.Style { bg: .Some(t.hairline) })
+    let picked_st = v.style(ui.Style { bg: .Some(t.chosen) })
+    let frame_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    kit.table_frame(mut v, "pr-table", cx.theme, |mut v| {
+        v.col("pr-table-body", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, |mut v| {
+            v.row("pr-head", ui.Box { w: .Fill, h: .Fixed { pt: head_h }, gap: 0.0, align: .Center }, |mut v| {
+                v.row("pr-head-box", ui.Box { w: .Fixed { pt: TABLE_BOX_W }, h: .Fixed { pt: head_h }, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                    kit.table_box(mut v, "pr-head-all", "Select all", s.all_marked(.PrList), cx.theme, Msg.Pulls(.FlipAllMarks))
+                })
+                v.rect("pr-head-box-rule", ui.Box { style: rule_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 32.0 } })
+                for c in 0..cols.len() {
+                    let id = ids[c].clone()
+                    let w = widths[c]
+                    let size: ui.Sizing = if w > 0.0 { .Fixed { pt: w } } else { .Fill }
+                    let title = cols[c].title.clone()
+                    let sort_msg = pr_list_table_msg(s.clone(), TableAct.Sort { column: id.clone() })
+                    v.row("pr-head-${id}", ui.Box { w: size, h: .Fixed { pt: head_h }, min_w: 0.0, align: .Center }, |mut v| {
+                        v.col("pr-head-${id}-text", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, pad: ui.Insets.xy(8.0, 0.0) }, |mut v| {
+                            v.text_box("pr-head-${id}-title", title, .Fill, .Fixed { pt: 16.0 }, head_st)
+                        })
+                        v.rect("pr-head-${id}-line", ui.Box { style: rule_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 36.0 } })
+                    })
+                    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                        match ev.kind {
+                            .Down { button, .. } => if button == .Left { .Send(sort_msg.clone()) } else { .Pass },
+                            _ => .Pass,
+                        }
+                    })
+                }
+            })
+            v.rect("pr-head-rule", ui.Box { style: rule_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+            let (first, end) = table_window(state.scroll, row_h, viewport_h, rows)
+            let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - state.scroll, sticky: .None, count: rows }
+            v.list("pr-rows", ui.Box { w: .Fill, h: .Fixed { pt: viewport_h } }, at, |mut v| {
+                for r in first..end {
+                    let row = r
+                    let key = s.pr_key(s.pr_visible[row])
+                    let picked = state.cursor == .Some(row)
+                    v.stack("pr-row-${row}", ui.Box { w: .Fill, h: .Fixed { pt: row_h } }, |mut v| {
+                        v.rect("pr-row-${row}-frame", ui.Box { style: frame_st, w: .Fill, h: .Fixed { pt: row_h } })
+                        if picked { v.rect("pr-row-${row}-chosen", ui.Box { style: picked_st, w: .Fill, h: .Fixed { pt: row_h } }) }
+                        v.col("pr-row-${row}-body", ui.Box { w: .Fill, h: .Fixed { pt: row_h } }, |mut v| {
+                            let cells_h: f32 = if row + 1 < rows { row_h - 1.0 } else { row_h }
+                            v.row("pr-row-${row}-cells", ui.Box { w: .Fill, h: .Fixed { pt: cells_h }, gap: 0.0, align: .Center }, |mut v| {
+                                let on = s.pr_marked.contains(key.clone())
+                                v.row("pr-row-${row}-box", ui.Box { w: .Fixed { pt: TABLE_BOX_W }, h: .Fixed { pt: row_h }, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                                    kit.table_box(mut v, "pr-box-${row}", "Select ${s.prs[s.pr_visible[row]].id}", on, cx.theme, Msg.Pulls(.FlipPrMark(key.clone())))
+                                })
+                                for c in 0..cols.len() {
+                                    let w = widths[c]
+                                    let size: ui.Sizing = if w > 0.0 { .Fixed { pt: w } } else { .Fill }
+                                    let id = ids[c].clone()
+                                    v.col("pr-cell-${row}-${id}-box", ui.Box { w: size, h: .Fixed { pt: row_h }, min_w: 0.0, justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }, |mut v| {
+                                        pr_list_cell_view(mut v, s.clone(), cx, row, id.clone())
+                                    })
+                                }
+                            })
+                            if row + 1 < rows { v.rect("pr-row-${row}-rule", ui.Box { style: rule_st, w: .Fill, h: .Fixed { pt: 1.0 } }) }
+                        })
+                    })
+                    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                        match ev.kind {
+                            .Down { button, clicks } => if button != .Left {
+                                .Pass
+                            } else if clicks >= 2 {
+                                .Send(pr_list_table_msg(s.clone(), TableAct.Open { row }))
+                            } else {
+                                .Send(pr_list_table_msg(s.clone(), TableAct.Cursor { row, extend: ev.mods.shift }))
+                            },
+                            _ => .Pass,
+                        }
+                    })
+                }
+            })
+        })
+    })
+}
+
+/// One tab of the list: its name and count, on a soft fill when it is the tab shown.
+pub fn pr_list_tab(mut v: ui.View<Msg>, theme: kit.Theme, key: str, name: str, count: u64, on: bool, move msg: Msg) {
+    let t = theme.tone
+    let press_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.05)), pressed_bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW, focus_for: v.scope_id().child(key) })
+    let fill_st = v.style(ui.Style { bg: .Some(if on { t.veil(t.ink, 0.10) } else { ui.Color.clear() }), radius: kit.CORNER_ROW })
+    let name_st = v.style(ui.Style { font: kit.body_small_medium_font(), color: .Some(if on { t.ink } else { t.second }) })
+    let count_st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 28.0 } }, |mut v| {
+        v.row("${key}-body", ui.Box { style: fill_st, w: .Hug, h: .Fixed { pt: 28.0 }, gap: kit.SPACE_SM, align: .Center, pad: ui.Insets.xy(kit.SPACE_LG - 2.0, 0.0) }, |mut v| {
+            v.text_box("${key}-name", name, .Hug, .Fixed { pt: 16.0 }, name_st)
+            v.text_box("${key}-count", "${count}", .Hug, .Fixed { pt: 16.0 }, count_st)
+        })
+        v.button_box("press", "", .Fill, .Fill, press_st, move msg)
+        v.describe_label(name)
+    })
+}
+
+/// A trigger of the filter bar: its caption and a chevron, in a bordered box of the row height.
+pub fn pr_list_trigger(mut v: ui.View<Msg>, theme: kit.Theme, key: str, caption: str, ink: bool, open: bool, move msg: Msg) {
+    let t = theme.tone
+    let st = v.style(ui.Style { bg: .Some(t.canvas), hover_bg: .Some(t.veil(t.ink, 0.06)), border_w: if open { 2.0 } else { 1.0 }, border: .Some(if open { t.marker } else { t.outline }), radius: kit.CORNER_ROW })
+    let text_st = v.style(ui.Style { font: kit.body_font(), color: .Some(if ink { t.ink } else { t.second }) })
+    let press_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), pressed_bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW, focus_for: v.scope_id().child(key) })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }, |mut v| {
+        v.row("${key}-body", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 30.0 }, gap: 4.0, align: .Center, pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }, |mut v| {
+            v.text_box("${key}-caption", caption, .Hug, .Fixed { pt: 20.0 }, text_st)
+            kit.icon(mut v, "${key}-chevron", kit.Glyph.ChevronDown, 12.0, t.second)
+        })
+        v.button_box("press", "", .Fill, .Fill, press_st, move msg)
+    })
+}
+
+/// The trigger of the columns: its icon, its caption and a chevron, 120 points wide. It opens the Columns menu.
+pub fn pr_list_columns_trigger(mut v: ui.View<Msg>, theme: kit.Theme, key: str, caption: str, open: bool) {
+    let t = theme.tone
+    let st = v.style(ui.Style { bg: .Some(t.canvas), hover_bg: .Some(t.veil(t.ink, 0.06)), border_w: if open { 2.0 } else { 1.0 }, border: .Some(if open { t.marker } else { t.outline }), radius: kit.CORNER_ROW })
+    let text_st = v.style(ui.Style { font: kit.body_medium_font(), color: .Some(t.ink) })
+    let press_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), pressed_bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW, focus_for: v.scope_id().child(key) })
+    v.stack(key, ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 30.0 } }, |mut v| {
+        v.row("${key}-body", ui.Box { style: st, w: .Fill, h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }, |mut v| {
+            kit.icon(mut v, "${key}-mark", kit.Glyph.Columns, 14.0, t.second)
+            v.text_box("${key}-caption", caption, .Hug, .Fixed { pt: 20.0 }, text_st)
+            v.spacer("${key}-grow", ui.Sizing.Fill, ui.Sizing.Hug)
+            kit.icon(mut v, "${key}-chevron", kit.Glyph.ChevronDown, 12.0, t.second)
+        })
+        v.button_box("press", "", .Fill, .Fill, press_st, Msg.Pulls(.ToggleMenu("pr-columns")))
+        v.describe_label(caption)
+    })
+}
+
+/// The tabs of the list: Mine, Active and Completed, each with its count.
+pub fn pr_list_tabs(mut v: ui.View<Msg>, s: App, cx: Cx) {
+    v.row("inbox-tabs", ui.Box { w: .Hug, h: .Fixed { pt: 30.0 }, gap: kit.PAGE_TAB_GAP, align: .End }, |mut v| {
+        for k in 0..3 {
+            let tab = pr_list_tab_at(k)
+            let on = s.tab == tab
+            pr_list_tab(mut v, cx.theme, pr_list_tab_key(tab), pr_list_tab_name(tab), s.tab_count(tab), on, Msg.Pulls(.SetTab(tab)))
+        }
+    })
+}
+
+/// The filter triggers of the list: repositories, creators (not on Mine), main contributors and statuses.
+pub fn pr_list_filters(mut v: ui.View<Msg>, s: App, cx: Cx, compact: bool) {
+    let t = cx.theme.tone
+    let repo_caption = pr_list_multi_caption(s.pr_repos.clone(), compact, "Repo", "All repositories", "repositories")
+    pr_list_pick(mut v, s.clone(), cx, PICK_REPO, "pr-repo", repo_caption, s.pr_repos.len() > 0)
+    if s.tab != .Mine {
+        let creator_caption = pr_list_multi_caption(s.pr_creators.clone(), compact, "Creator", "All creators", "creators")
+        pr_list_pick(mut v, s.clone(), cx, PICK_CREATOR, "pr-creator", creator_caption, s.pr_creators.len() > 0)
+    }
+    let contributor_caption = pr_list_multi_caption(s.pr_contributors.clone(), compact, "Contributor", "All contributors", "contributors")
+    pr_list_pick(mut v, s.clone(), cx, PICK_CONTRIBUTOR, "pr-contributor", contributor_caption, s.pr_contributors.len() > 0)
+    let count = s.pr_statuses.len()
+    let status_caption: str = if count == 0 {
+        if compact { "Status" } else { "All statuses" }
+    } else if count == 1 {
+        s.pr_statuses.to_vec_cloned()[0].clone()
+    } else {
+        "Status: ${count}"
+    }
+    let open = s.open_menu == .Some("pr-status")
+    pr_list_trigger(mut v, cx.theme, "pr-status-menu-trigger", status_caption, count > 0 || open, open, Msg.Pulls(.ToggleMenu("pr-status")))
+    if s.pr_filtered() {
+        pr_list_clear_filters(mut v, cx)
+    }
+}
+
+/// The status menu of the filter bar: its words with the count of each status, and a check on the ones that are shown.
+/// It is drawn over the list, under the status trigger, as the Rust menu is.
+pub fn pr_list_status_menu(mut v: ui.View<Msg>, s: App, cx: Cx) {
+    let t = cx.theme.tone
+    let choices = s.pr_status_choices()
+    let panel_st = v.style(ui.Style { bg: .Some(t.float), border_w: 1.0, border: .Some(t.outline), radius: kit.CORNER_ROW, pad: ui.Insets.xy(0.0, 2.0) })
+    let label_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+    let hover_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), pressed_bg: .Some(ui.Color.clear()) })
+    let layer_st = v.style(ui.Style { overlay: true, pad: ui.Insets { left: 690.0, top: 108.0, right: 0.0, bottom: 0.0 } })
+    v.col("pr-status-layer", ui.Box { style: layer_st, w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } }, |mut v| {
+        v.col("pr-status-menu", ui.Box { style: panel_st, w: .Fixed { pt: 169.0 }, h: .Hug }, |mut v| {
+            let none = s.pr_statuses.len() == 0
+            pr_list_status_row(mut v, cx, label_st, hover_st, "pr-status-all", "All statuses", none, Msg.Pulls(.SetPrStatus(.None)))
+            for status in choices {
+                let count = s.pr_status_count(status.clone())
+                let shown = s.pr_statuses.contains(status.clone())
+                let slug = status.lower().replace(" ", "-")
+                pr_list_status_row(mut v, cx, label_st, hover_st, "pr-status-${slug}", "${status} (${count})", shown, Msg.Pulls(.TogglePrStatus(status.clone())))
+            }
+        })
+    })
+}
+
+/// One row of the status menu: its label and its check.
+pub fn pr_list_status_row(mut v: ui.View<Msg>, cx: Cx, label_st: ui.StyleId, hover_st: ui.StyleId, key: str, label: str, on: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 165.0 }, h: .Fixed { pt: 28.0 } }, |mut v| {
+        v.row("${key}-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 } }, |mut v| {
+            v.text_box("${key}-label", label, .Fill, .Fixed { pt: 20.0 }, label_st)
+            let mark_st = v.style(ui.Style { font: kit.body_font(), color: .Some(cx.theme.tone.ink), text_align: .Some(ui.TextAlign.Center) })
+            if on { kit.icon(mut v, "${key}-check", kit.Glyph.Check, 14.0, cx.theme.tone.ink) }
+        })
+        v.button_box("press", "", .Fill, .Fill, hover_st, move msg)
+        v.describe_label(label)
+    })
+}
+
+/// A trigger of a picker of the filter bar. While the picker is open its list opens under the trigger.
+pub fn pr_list_pick(mut v: ui.View<Msg>, s: App, cx: Cx, which: u64, key: str, caption: str, ink: bool) {
+    let t = cx.theme.tone
+    let open = pr_pick_state(s.clone(), which).open
+    let st = v.style(ui.Style { bg: .Some(t.canvas), hover_bg: .Some(t.veil(t.ink, 0.06)), border_w: if open { 2.0 } else { 1.0 }, border: .Some(if open { t.marker } else { t.outline }), radius: kit.CORNER_ROW })
+    let text_st = v.style(ui.Style { font: kit.body_font(), color: .Some(if ink || open { t.ink } else { t.second }) })
+    let press_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), pressed_bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW, focus_for: v.scope_id().child(key) })
+    let layer_st = v.style(ui.Style { overlay: true, pad: ui.Insets { left: 0.0, top: 34.0, right: 0.0, bottom: 0.0 } })
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: 30.0 } }, |mut v| {
+        v.row("${key}-body", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 30.0 }, gap: 4.0, align: .Center, pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }, |mut v| {
+            v.text_box("${key}-caption", caption, .Hug, .Fixed { pt: 20.0 }, text_st)
+            kit.icon(mut v, "${key}-chevron", kit.Glyph.ChevronDown, 12.0, t.second)
+        })
+        v.button_box("press", "", .Fill, .Fill, press_st, Msg.Pulls(.PickOpen(which)))
+        v.describe_label(caption)
+        if open {
+            v.col("${key}-layer", ui.Box { style: layer_st, w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } }, |mut v| {
+                pr_list_pick_panel(mut v, s.clone(), cx, which)
+            })
+        }
+    })
+}
+
+/// The open list of a picker: its search, the row of all, and the options that the search keeps, each with its check.
+pub fn pr_list_pick_panel(mut v: ui.View<Msg>, s: App, cx: Cx, which: u64) {
+    let t = cx.theme.tone
+    let state = pr_pick_state(s.clone(), which)
+    let choices = pr_pick_choices(s.clone(), which)
+    let chosen = pr_pick_chosen(s.clone(), which)
+    let hits = combobox_hits(choices.clone(), state.query.value.clone())
+    let width = pr_pick_width(which)
+    let panel_st = v.style(ui.Style { overlay: true, bg: .Some(t.float), border_w: 1.0, border: .Some(t.outline), radius: kit.CORNER_ROW, pad: ui.Insets.all(4.0) })
+    let search_hint = pr_pick_hint(which)
+    v.col("pr-pick-${which}-panel", ui.Box { style: panel_st, w: .Fixed { pt: width }, h: .Hug, gap: 4.0 }, |mut v| {
+        kit.text_input(mut v, "pr-pick-${which}-search", search_hint, state.query.clone(), cx.theme, |move c: ui.FieldChange| -> Msg { Msg.Pulls(.PickTyped(which, c)) })
+        v.col("pr-pick-${which}-results", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            let detail = pr_pick_detail(which, choices.len())
+            pr_list_option_row(mut v, cx.theme, "pr-pick-${which}-all", pr_pick_all(which), detail, chosen.is_empty(), width - 8.0, Msg.Pulls(.PickPick(which, 0)))
+            for i in 0..hits.len() {
+                let at = hits[i]
+                let value = choices[at].clone()
+                pr_list_option_row(mut v, cx.theme, "pr-pick-${which}-${at}", value.clone(), "", chosen.contains(value.clone()), width - 8.0, Msg.Pulls(.PickPick(which, at + 1)))
+            }
+            if hits.is_empty() && choices.len() > 0 {
+                kit.note(mut v, "pr-pick-${which}-none", pr_pick_empty(which), cx.theme)
+            }
+        })
+    })
+}
+
+/// One row of a menu of the list: its label, an optional detail, and a check when it is on. `enabled` false dims it and takes no press.
+pub fn pr_list_option_row(mut v: ui.View<Msg>, theme: kit.Theme, key: str, label: str, detail: str, on: bool, w: f32, move msg: Msg) {
+    let t = theme.tone
+    let label_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+    let detail_st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+    let mark_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink), text_align: .Some(ui.TextAlign.Center) })
+    let hover_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), pressed_bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW, focus_for: v.scope_id().child(key) })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 } }, |mut v| {
+        v.row("${key}-row", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 } }, |mut v| {
+            v.text_box("${key}-label", label, .Fill, .Fixed { pt: 20.0 }, label_st)
+            if detail != "" {
+                v.text_box("${key}-detail", detail, .Hug, .Fixed { pt: 16.0 }, detail_st)
+            }
+            if on { kit.icon(mut v, "${key}-check", kit.Glyph.Check, 14.0, t.ink) }
+        })
+        v.button_box("press", "", .Fill, .Fill, hover_st, msg)
+        v.describe_label(label)
+    })
+}
+
+/// The Columns menu of the list: the optional columns in their order, then Show all, Reset and Table settings.
+/// It is drawn at the top right of the list, under its trigger, and is open while `open_menu` says so.
+pub fn pr_list_columns_layer(mut v: ui.View<Msg>, s: App, cx: Cx) {
+    let t = cx.theme.tone
+    let layer_st = v.style(ui.Style { overlay: true, pad: ui.Insets { left: 920.0, top: 70.0, right: 0.0, bottom: 0.0 } })
+    let panel_st = v.style(ui.Style { bg: .Some(t.float), border_w: 1.0, border: .Some(t.outline), radius: kit.CORNER_ROW, pad: ui.Insets.all(4.0) })
+    let group_st = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second) })
+    v.col("pr-columns-layer", ui.Box { style: layer_st, w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } }, |mut v| {
+        v.col("pr-columns-panel", ui.Box { style: panel_st, w: .Fixed { pt: 264.0 }, h: .Hug }, |mut v| {
+            v.text_box("pr-columns-group", "ID and Title are always shown", .Fill, .Fixed { pt: 16.0 }, group_st)
+            for choice in column_choices(s.clone(), .PrList) {
+                pr_list_option_row(mut v, cx.theme, "pr-column-${choice.id}", choice.label.clone(), "", choice.visible, 256.0, Msg.Pulls(.SetPrColumn(choice.id.clone(), !choice.visible)))
+            }
+            kit.rule(mut v, "pr-columns-rule", cx.theme)
+            if s.table_has_hidden(.PrList) {
+                pr_list_option_row(mut v, cx.theme, "columns-show-all", "Show all columns", "", false, 256.0, Msg.Pulls(.ShowAllPrColumns))
+            } else {
+                pr_list_disabled_row(mut v, cx.theme, "columns-show-all", "Show all columns", 256.0)
+            }
+            if s.table_customized(.PrList) {
+                pr_list_option_row(mut v, cx.theme, "columns-reset", "Reset table layout", "", false, 256.0, Msg.Pulls(.ResetPrColumns))
+            } else {
+                pr_list_disabled_row(mut v, cx.theme, "columns-reset", "Reset table layout", 256.0)
+            }
+            pr_list_option_row(mut v, cx.theme, "columns-settings", "Table settings...", "", false, 256.0, Msg.Pulls(.OpenTableSettings))
+        })
+    })
+}
+
+/// The Pull requests screen: its title and count, the tabs and filters, the table, and the footer.
+pub fn pr_list_view(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let span = cx.w - s.rail_w(cx.w)
+    let compact = span < 1120.0
+    let searching = !s.pr_search.value.trim().is_empty()
+    let filtering = s.pr_filtered()
+    let meta: str = if s.needs_account() {
+        "Connect an account to read pull requests"
+    } else if s.loading {
+        "Reading pull requests"
+    } else {
+        "${s.pr_visible.len()} shown of ${s.prs_searched()} in this scope"
+    }
+    let title_st = v.style(ui.Style { font: kit.screen_title_font(), color: .Some(t.ink) })
+    let meta_st = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.second) })
+    let hint_text = pr_list_hint(s.clone())
+    let title_hint = if searching { "Searching all loaded pull requests, in every tab." } else { hint_text }
+    let search_width = span - 760.0
+    let search_placeholder: str = if search_width >= 150.0 { "Title, ID or URLs" } else if search_width >= 120.0 { "Title, ID or URL" } else if search_width >= 90.0 { "Title or ID" } else { "Search" }
+    v.col("inbox", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, |mut v| {
+        if s.open_menu == .Some("pr-status") { pr_list_status_menu(mut v, s.clone(), cx) }
+        if s.open_menu == .Some("pr-columns") { pr_list_columns_layer(mut v, s.clone(), cx) }
+        v.row("inbox-head", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .End, pad: ui.Insets { left: kit.SPACE_XL, top: kit.SPACE_DENSE, right: kit.SPACE_XL, bottom: kit.SPACE_SM } }, |mut v| {
+            v.col("inbox-head-text", ui.Box { w: .Hug, h: .Hug, min_w: 0.0, gap: kit.SPACE_XXS }, |mut v| {
+                v.text_box("screen-title", "Pull requests", .Hug, .Fixed { pt: 36.0 }, title_st)
+                v.text_box("inbox-meta", meta, .Hug, .Fixed { pt: 18.0 }, meta_st)
+            })
+            v.spacer("inbox-head-grow", ui.Sizing.Fill, ui.Sizing.Hug)
+            let n = pr_list_cols(s.clone(), span).len()
+            pr_list_columns_trigger(mut v, cx.theme, "pr-columns-menu-trigger", "Columns ${n}", s.open_menu == .Some("pr-columns"))
+        })
+        if compact {
+            v.col("inbox-bar", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, pad: ui.Insets { left: kit.SPACE_XL, top: kit.SPACE_XS, right: kit.SPACE_XL, bottom: kit.SPACE_XXS } }, |mut v| {
+                v.row("inbox-bar-tabs", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, gap: kit.SPACE_LG, align: .End }, |mut v| {
+                    pr_list_tabs(mut v, s.clone(), cx)
+                    v.spacer("inbox-bar-grow", ui.Sizing.Fill, ui.Sizing.Hug)
+                })
+                v.row("pr-controls", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: kit.SPACE_LG, align: .Center }, |mut v| {
+                    v.row("pr-filters", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| { pr_list_filters(mut v, s.clone(), cx, true) })
+                    pr_list_search(mut v, s.clone(), cx, search_placeholder)
+                })
+            })
+        } else {
+            v.row("inbox-bar", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .End, pad: ui.Insets { left: kit.SPACE_XL, top: 0.0, right: kit.SPACE_XL, bottom: kit.SPACE_XS } }, |mut v| {
+                pr_list_tabs(mut v, s.clone(), cx)
+                v.row("pr-controls", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: kit.SPACE_LG, align: .Center, justify: .End }, |mut v| {
+                    v.row("pr-filters", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| { pr_list_filters(mut v, s.clone(), cx, false) })
+                    pr_list_search(mut v, s.clone(), cx, search_placeholder)
+                })
+            })
+        }
+        if s.needs_account() {
+            no_account(mut v, cx)
+        } else if s.loading {
+            kit.empty_state(mut v, "pr-loading", "Reading pull requests", "The list shows when ${s.service()} answers.", cx.theme)
+        } else if s.pr_visible.is_empty() && (searching || filtering) {
+            let hint: str = if searching && filtering {
+                "Try another search, or clear a filter. Only loaded pull requests are searched."
+            } else if searching {
+                "Only loaded pull requests are searched. Press Esc to clear the search."
+            } else {
+                "Clear a filter, or look in another tab or project."
+            }
+            kit.empty_state(mut v, "pr-empty", "No pull requests match", hint, cx.theme)
+        } else if s.pr_visible.is_empty() {
+            let hint = if s.project.is_some() { "Look in another tab, or in all projects." } else { "Look in another tab." }
+            kit.empty_state(mut v, "pr-empty", "No pull requests here", hint, cx.theme)
+        } else {
+            let cols = pr_list_cols(s.clone(), span - 16.0)
+            v.col("pr-list", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, |mut v| {
+                pr_list_table(mut v, s.clone(), cx, cols.clone(), 60.0, 48.0, cx.h - 260.0)
+            })
+        }
+        pr_list_foot(mut v, s.clone(), cx, title_hint)
+    })
+}
+
+/// The search field of the list: one line, at most 380 points wide.
+pub fn pr_list_search(mut v: ui.View<Msg>, s: App, cx: Cx, placeholder: str) {
+    v.col("pr-search-box", ui.Box { w: .Fill, h: .Hug, min_w: 140.0, max_w: 380.0 }, |mut v| {
+        kit.text_input(mut v, "pr-search", placeholder, s.pr_search.clone(), cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.SearchEdit(change)) })
+    })
+}
+
+/// The footer of the list: the hint of the tab, what is missing, the troubles, the count and the account.
+pub fn pr_list_foot(mut v: ui.View<Msg>, s: App, cx: Cx, hint: str) {
+    let t = cx.theme.tone
+    let hint_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+    let data_st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+    let missing_st = v.style(ui.Style { font: kit.body_font(), color: .Some(if s.is_reading_queue() { t.second } else { t.danger }) })
+    let foot_st = v.style(ui.Style { bg: .Some(t.panel), pad: ui.Insets.xy(kit.SPACE_XL, 0.0) })
+    kit.rule(mut v, "inbox-foot-rule", cx.theme)
+    v.row("inbox-foot", ui.Box { style: foot_st, w: .Fill, h: .Fixed { pt: 32.0 }, gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        v.text_box("inbox-hint", hint, .Hug, .Fixed { pt: 20.0 }, hint_st)
+        if !s.pr_missing.is_empty() {
+            let label = "${if s.is_reading_queue() { "Reading" } else { "Not loaded" }}: ${std.text.join(s.pr_missing.clone(), ", ")}"
+            v.text_box("pr-missing", label, .Hug, .Fixed { pt: 20.0 }, missing_st)
+        }
+        if s.troubles().is_empty() {
+            v.spacer("inbox-foot-grow", ui.Sizing.Fill, ui.Sizing.Hug)
+        } else {
+            trouble_line(s.clone(), cx, mut v)
+        }
+        v.text_box("pr-count", "${s.pr_visible.len()} of ${s.prs_searched()}", .Hug, .Fixed { pt: 16.0 }, data_st)
+        v.row("inbox-foot-account", ui.Box { w: .Hug, h: .Hug }, |mut v| {
+            account_button(s.clone(), cx, mut v)
+        })
+    })
+}
+
+/// The button that clears the filters: the close mark in a square of 28 points. Its name is for the screen reader only.
+pub fn pr_list_clear_filters(mut v: ui.View<Msg>, cx: Cx) {
+    let t = cx.theme.tone
+    let hover_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), pressed_bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW, focus_for: v.scope_id().child("pr-clear-filters") })
+    v.stack("pr-clear-filters", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }, |mut v| {
+        v.row("pr-clear-filters-mark", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            kit.icon(mut v, "pr-clear-filters-icon", kit.Glyph.Close, 15.0, t.second)
+        })
+        v.button_box("press", "", .Fill, .Fill, hover_st, Msg.Pulls(.ClearPrFilters))
+        v.describe_label("Clear filters")
+    })
+}
+
+/// A row of a menu that cannot be chosen now: its label in the second ink, and no press.
+pub fn pr_list_disabled_row(mut v: ui.View<Msg>, theme: kit.Theme, key: str, label: str, w: f32) {
+    let label_st = v.style(ui.Style { font: kit.body_font(), color: .Some(theme.tone.second) })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 28.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, |mut v| {
+        v.text_box("${key}-label", label, .Fill, .Fixed { pt: 20.0 }, label_st)
+    })
+}

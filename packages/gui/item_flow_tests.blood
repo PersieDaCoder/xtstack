@@ -1,0 +1,231 @@
+/// Ported from `tests/item_detail_tests.rs`: the Item screen pressed and typed in, and what goes to the writer.
+namespace gui
+
+/// The demo with one of my active tasks open, and a writer in place of the demo.
+priv fn flow_app(fits: fn(core.WorkItem) -> bool) -> App needs { std.sys.Clock } {
+    let app = App.demo()
+    let tx = Tx {}
+    for i in 0..app.items.len() {
+        if fits(app.items[i].clone()) {
+            app.select_item(i, mut tx)
+            app.open_item(i, mut tx)
+            break
+        }
+    }
+    app.mode = .Live
+    app.keyring.book = book()
+    app.keyring.loaded = true
+    app.out.writer = true
+    app
+}
+
+priv fn flow_mine(item: core.WorkItem) -> bool { item.kind == "Task" && item.state == "Active" && item.id % 2u32 == 0u32 }
+
+/// Every write that went to the host.
+priv fn flow_sent(p: Page) -> Vec<core.Write> {
+    let out: Vec<core.Write> = []
+    for effect in p.seat.tx.effects {
+        if effect is .Write { ticket, write, reviewed } { out.push(write.clone()) }
+    }
+    out
+}
+
+/// Opens a chooser, types, and takes an entry with the keys.
+priv fn flow_pick(mut p: Page, chooser: str, words: str) {
+    p.click(chooser)
+    p.typed(words)
+    p.press(.Down)
+    p.press(.Enter)
+}
+
+priv fn flow_update(mut p: Page) -> core.ItemPatch {
+    p.click("review-changes")
+    p.click("review-confirm")
+    let sent = flow_sent(p)
+    assert sent.len() > 0
+    let .Update(patch) = sent[sent.len() - 1].clone() else { assert false }
+    patch
+}
+
+test "the pickers send person, sprint, area, tag, priority and a list field" {
+    provide { std.sys.Clock.Fixed } {
+        let page = Page.sized(flow_app(flow_mine), 1440.0, 1400.0)
+        let index = page.seat.app.selected_index() ?? 0
+        let item = page.seat.app.items[index].clone()
+        flow_pick(mut page, "pick-assignee", "Kim")
+        flow_pick(mut page, "pick-sprint", "Sprint 43")
+        flow_pick(mut page, "pick-area", "Api")
+        flow_pick(mut page, "pick-priority", "1")
+        flow_pick(mut page, "pick-tag", "brand-new")
+        flow_pick(mut page, "pick-extra-0", "Testing")
+        let patch = flow_update(mut page)
+        assert patch.id == item.id && patch.rev == item.rev && patch.links.len() == 0
+        assert patch.edits.len() == 6
+    }
+}
+
+priv fn flow_refused(unsure: bool) -> core.WriteError {
+    core.WriteError.Ado(core.AdoError { kind: core.ErrorKind.Network, account: "alex", org: "north-demo", key: "work", operation: "save", target: "item", hint: "no reply", unsure })
+}
+
+/// Answers the last write that went out.
+priv fn flow_answer(mut p: Page, move result: Result<core.Receipt, core.WriteError>) {
+    let ticket: u32 = 0
+    for effect in p.seat.tx.effects {
+        if effect is .Write { ticket: sent, write, reviewed } { ticket = sent }
+    }
+    p.seat.app.receive_write(ticket, result, mut p.seat.tx)
+    p.settle()
+}
+
+priv fn flow_last(p: Page) -> core.Write {
+    let sent = flow_sent(p)
+    assert sent.len() > 0
+    sent[sent.len() - 1].clone()
+}
+
+priv fn flow_item(p: Page) -> core.WorkItem { p.seat.app.items[p.seat.app.selected_index() ?? 0].clone() }
+
+priv fn flow_spot(item: core.WorkItem) -> core.Spot {
+    core.Spot { place: core.Project { org: item.org.clone(), project: item.project.clone(), account: "alex.demo@example.com" }, id: item.id }
+}
+
+/// A tall window, so that every control of the screen can be pressed.
+priv fn flow_page(fits: fn(core.WorkItem) -> bool) -> Page needs { std.sys.Clock } { Page.sized(flow_app(fits), 1440.0, 1800.0) }
+
+priv fn flow_notice(p: Page) -> str { p.seat.app.notice.clone() ?? "" }
+
+test "a sign-in name works when the people search is refused" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("pick-assignee")
+        page.typed("new.person@example.com")
+        let tickets: Vec<u32> = []
+        for effect in page.seat.tx.effects {
+            if effect is .Read { ticket, read } { tickets.push(ticket) }
+        }
+        for ticket in tickets { page.seat.app.receive_read(ticket, .Err("401"), mut page.seat.tx) }
+        page.settle()
+        page.press(.Down)
+        page.press(.Enter)
+        let patch = flow_update(mut page)
+        let person = core.Person { id: "", name: "new.person@example.com", unique: "new.person@example.com" }
+        assert patch.edits.len() == 1 && patch.edits[0] == core.FieldEdit.assignee(.Some(person))
+    }
+}
+
+test "a new parent and links go out with the update" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        let known: u32 = 0
+        let key = page.seat.app.selected.clone() ?? ""
+        for other in page.seat.app.items.clone() {
+            let linked = false
+            if page.seat.app.details.lookup(key.clone()) is .Some(detail) {
+                for l in detail.links {
+                    if l.target is .Item(t) { if t.id == other.id { linked = true } }
+                }
+            }
+            if other.id != item.id && !linked {
+                known = other.id
+                break
+            }
+        }
+        flow_pick(mut page, "pick-parent", "987654")
+        page.click("link-add")
+        page.typed("${known}")
+        page.press(.Enter)
+        page.click("link-add")
+        page.typed("https://example.com/notes")
+        page.click("link-ok")
+        page.click("link-0-remove")
+        assert page.says("Will be removed")
+        let patch = flow_update(mut page)
+        assert patch.id == item.id && patch.edits.len() == 0 && patch.links.len() == 4
+        assert patch.links[0] == core.LinkEdit.Parent(.Some(987654u32))
+        let (related, web, removed) = (false, false, false)
+        for link in patch.links {
+            match link {
+                .Item { rel, id } => if rel == .Related && id == known { related = true },
+                .Web { url, comment } => if url == "https://example.com/notes" && comment.is_empty() { web = true },
+                .Remove { .. } => removed = true,
+                _ => {},
+            }
+        }
+        assert related && web && removed
+    }
+}
+
+test "a wrong link says what to enter" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        page.click("link-add")
+        page.typed("not a link")
+        page.click("link-ok")
+        assert flow_notice(page).contains("Enter an ID")
+        page.click("link-text")
+        page.cmd(.Char { ch: 'a' })
+        page.typed("${item.id}")
+        page.click("link-ok")
+        assert flow_notice(page).contains("cannot link to itself")
+        let .Some(draft) = page.seat.app.draft.clone() else { assert false }
+        assert draft.links.is_empty()
+    }
+}
+
+test "a pull request address links the item as the code account" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        let found: Option<core.PullRequest> = .None
+        for pr in page.seat.app.prs.clone() {
+            if pr.org == item.org {
+                found = .Some(pr.clone())
+                break
+            }
+        }
+        let .Some(pr) = found else { assert false }
+        page.click("link-add")
+        page.typed(pr_url(pr.clone()))
+        page.click("link-ok")
+        page.click("plan-confirm")
+        let .LinkItems { pr: key, add, remove, before } = flow_last(page) else { assert false }
+        assert key.id == pr.id && key.place.account == "robin.demo@example.com"
+        assert add.len() == 1 && add[0] == flow_spot(item) && remove.len() == 0 && before.len() == 0
+    }
+}
+
+test "a comment is reviewed, sent and kept until it is saved" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let item = flow_item(page)
+        assert page.disabled("comment-add")
+        page.click("comment-new")
+        page.typed("Done on SIT")
+        page.press(.Enter)
+        assert !page.has("plan-dialog") && flow_sent(page).len() == 0
+        page.press(.Backspace)
+        page.click("comment-add")
+        assert page.under("plan-dialog").contains("Writing as alex.demo@example.com to ${item.org}")
+        assert page.under("plan-dialog").contains("Done on SIT")
+        page.press(.Enter)
+        assert flow_sent(page).len() == 0
+        page.cmd(.Enter)
+        let .Comment { spot, html } = flow_last(page) else { assert false }
+        assert spot == flow_spot(item) && html == "<p>Done on SIT</p>"
+        flow_answer(mut page, .Err(flow_refused(false)))
+        assert page.has("send-error")
+        page.click("plan-cancel")
+        let .Some(talk) = page.seat.app.talk() else { assert false }
+        assert talk.text.value.trim() == "Done on SIT"
+        page.click("comment-add")
+        page.click("plan-confirm")
+        let made = core.ItemComment { id: 1u32, version: 1u32, author: person("Alex Demo"), html: "<p>Done on SIT</p>", source: .None, mine: true, when: "2026-12-26T00:00:00Z" }
+        flow_answer(mut page, .Ok(.Comment(made)))
+        if page.seat.app.talk() is .Some(left) { assert left.text.value.trim().is_empty() }
+    }
+}
+
+priv fn flow_three(item: core.WorkItem) -> bool needs { std.sys.Clock } { item_detail(snapshot().work_items, item).comments.len() == 3 }

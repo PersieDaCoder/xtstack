@@ -586,21 +586,114 @@ priv fn App.visible_file_index(s: App) -> u64 {
 }
 
 /// The tree of the changed files, one node for each file, with the counts of its changes.
+/// The folders of a path, from the top: `a`, `a/b` for `a/b/c.ts`. The file itself is not one of them.
+fn pr_folder_keys(path: str) -> Vec<str> {
+    let parts = pr_strip_slashes(path).split("/")
+    let out: Vec<str> = []
+    let key: str = ""
+    for k in 0..parts.len() - 1 {
+        key = if k == 0 { parts[0].clone() } else { "${key}/${parts[k]}" }
+        out.push(key.clone())
+    }
+    out
+}
+
+/// Whether the pair (parent, child) is in the list of the tree's edges.
+fn pr_has_edge(edges: [(str, str)], parent: str, child: str) -> bool {
+    for e in edges {
+        if e.0 == parent && e.1 == child { return true }
+    }
+    false
+}
+
+/// How many children a folder has in the tree's edges.
+fn pr_children(edges: [(str, str)], parent: str) -> u64 {
+    let n: u64 = 0
+    for e in edges {
+        if e.0 == parent { n += 1 }
+    }
+    n
+}
+
+/// The tree of the changed files: a folder per level, except that a folder whose only child is a folder is shown
+/// with it (`agent/tools`). The files keep the order they have, with their added and removed lines.
 priv fn pr_tree_of(files: Vec<core.ChangedFile>, move collapsed: std.BTreeSet<str>) -> TreeModel<FileNode<FileMark>> {
     let nodes: Vec<TreeNodeOf<FileNode<FileMark>>> = []
+    let edges: Vec<(str, str)> = []
+    for f in files.clone() {
+        let keys = pr_folder_keys(f.path.clone())
+        let parent: str = ""
+        for k in 0..keys.len() {
+            if !pr_has_edge(edges, parent.clone(), keys[k].clone()) { edges.push((parent.clone(), keys[k].clone())) }
+            parent = keys[k].clone()
+        }
+        let leaf = pr_strip_slashes(f.path.clone())
+        if !pr_has_edge(edges, parent.clone(), leaf.clone()) { edges.push((parent.clone(), leaf)) }
+    }
+    let emitted: Vec<str> = []
+    let ends: Vec<(str, u32)> = []
     for i in 0..files.len() {
         let path = pr_strip_slashes(files[i].path.clone())
-        let mark = FileMark { index: i, added: 0, removed: 0 }
-        nodes.push(TreeNodeOf { id: path.clone(), depth: 0, branch: false, data: FileNode { name: path.clone(), path: path.clone(), mark: .Some(mark) } })
+        let parts = path.split("/")
+        let keys = pr_folder_keys(path.clone())
+        let level: u32 = 0
+        let k: u64 = 0
+        while k < keys.len() {
+            if !emitted.contains(keys[k].clone()) {
+                let end = k
+                while end + 1 < keys.len() && pr_children(edges, keys[end].clone()) == 1 { end += 1 }
+                for j in k..end + 1 { emitted.push(keys[j].clone()) }
+                let name = parts[k].clone()
+                for j in k + 1..end + 1 { name = "${name}/${parts[j]}" }
+                nodes.push(TreeNodeOf { id: keys[end].clone(), depth: level, branch: true, data: FileNode { name: name.clone(), path: keys[end].clone(), mark: .None } })
+                ends.push((keys[end].clone(), level))
+                level += 1
+                k = end + 1
+            } else {
+                for e in ends.clone() {
+                    if e.0 == keys[k] { level = e.1 + 1 }
+                }
+                k += 1
+            }
+        }
+        let (added, removed) = pr_changes(files[i].old_text.clone(), files[i].new_text.clone())
+        let mark = FileMark { index: i, added, removed }
+        nodes.push(TreeNodeOf { id: path.clone(), depth: level, branch: false, data: FileNode { name: parts[parts.len() - 1].clone(), path: path.clone(), mark: .Some(mark) } })
     }
     TreeModel { nodes, closed: collapsed }
 }
 
+/// The lines added and removed by a change of a file.
+fn pr_changes(old: str, new: str) -> (u64, u64) {
+    let added: u64 = 0
+    let removed: u64 = 0
+    for r in diff_rows(old, new) {
+        if r.kind == .Added { added += 1 }
+        if r.kind == .Removed { removed += 1 }
+    }
+    (added, removed)
+}
+
 /// The nodes that are kept: the ones whose path is in the set.
 priv fn pr_keep_nodes(nodes: Vec<TreeNodeOf<FileNode<FileMark>>>, shown: std.BTreeSet<str>) -> Vec<TreeNodeOf<FileNode<FileMark>>> {
+    // As the filter of the Rust tree, a folder stays while a file under it shows.
+    let keep: Vec<bool> = Vec.filled(nodes.len(), false)
+    for i in 0..nodes.len() {
+        if !shown.contains(nodes[i].data.path.clone()) { continue }
+        keep[i] = true
+        let need = nodes[i].depth
+        let up = i
+        while up > 0 && need > 0 {
+            up -= 1
+            if nodes[up].depth < need {
+                keep[up] = true
+                need = nodes[up].depth
+            }
+        }
+    }
     let kept: Vec<TreeNodeOf<FileNode<FileMark>>> = []
-    for n in nodes {
-        if shown.contains(n.data.path.clone()) { kept.push(n.clone()) }
+    for i in 0..nodes.len() {
+        if keep[i] { kept.push(nodes[i].clone()) }
     }
     kept
 }

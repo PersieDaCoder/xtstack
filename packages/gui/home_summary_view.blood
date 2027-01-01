@@ -1,13 +1,18 @@
-/// Ported from `home/home_summary_view.rs`: the strip with the count of what needs the user, the flow and the due dates.
+/// Ported from `home/home_summary_view.rs`: the strip with what needs the user, the flow and the due dates.
 namespace gui
 
 /// Home fields are rounded cards with a hairline.
 pub const HOME_CARD: f32 = 12.0
+/// The gap between the fields of Home, and around them.
 pub const HOME_GAP: f32 = 16.0
 const SUMMARY_SPAN: f32 = 2880.0
+/// The share of the free width of the strip that the count takes.
+const SUMMARY_HERO_SHARE: f32 = 0.41263
+const SUMMARY_COUNT_W: f32 = 140.0
+const SUMMARY_WAITS_H: f32 = 96.0
 
-/// The padding of a summary field. It is the same on a small window.
-pub fn home_pad(tight: bool) -> f32 {
+/// The padding of a summary field.
+pub fn home_pad() -> f32 {
     16.0
 }
 
@@ -19,12 +24,20 @@ priv fn summary_minutes(now: i64, row: core.HomeRow) -> Option<f32> {
     if m < 0.0 { .Some(0.0) } else { .Some(m) }
 }
 
-/// The place of a time on the scale of the strip: 0 is now, 1 is the end of the scale.
+/// The place of a time on the scale of the strip: 1 is now (the right end), 0 is the end of the scale.
 priv fn summary_place(minutes: f32) -> f32 {
     1.0 - std.f32.ln(1.0 + std.num.min(minutes, SUMMARY_SPAN)) / std.f32.ln(1.0 + SUMMARY_SPAN)
 }
 
-/// The cause of a row in the strip of causes, by its index in `SUMMARY_CAUSES`.
+/// The place of a row on the scale; a row with no time sits at now.
+priv fn summary_at(now: i64, row: core.HomeRow) -> f32 {
+    match summary_minutes(now, row) {
+        .Some(m) => summary_place(m),
+        .None => 1.0,
+    }
+}
+
+/// The cause of a row in the causes, by its index in `SUMMARY_CAUSES`.
 priv fn summary_cause(reason: core.Reason) -> Option<u64> {
     match reason {
         .Comments { .. } => .Some(0),
@@ -65,8 +78,43 @@ priv fn summary_severe(reason: core.Reason) -> bool {
     }
 }
 
-/// The count of what needs the user, the time it waited and the causes.
-pub fn home_hero(s: App, theme: kit.Theme, mut v: ui.View<Msg>, tight: bool) {
+priv fn summary_warm(reason: core.Reason) -> bool {
+    match reason {
+        .Comments { .. } | .AuthorAnswered { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a mark at `x` lands within 3 points of one that is placed already.
+priv fn summary_near(used: [f32], x: f32) -> bool {
+    for slot in used {
+        let gap = if slot > x { slot - x } else { x - slot }
+        if gap < 3.0 {
+            return true
+        }
+    }
+    false
+}
+
+/// The marks of the survey: the x of each waiting row, moved left while it sits on a mark placed before it, and whether it is severe.
+priv fn summary_marks(now: i64, rows: [core.HomeRow], width: f32) -> Vec<(f32, bool)> {
+    let left: f32 = 2.0
+    let right: f32 = std.f32.max(width - 2.0, 2.0)
+    let used: Vec<f32> = []
+    let out: Vec<(f32, bool)> = []
+    for row in rows {
+        let x = std.f32.min(left + summary_at(now, row.clone()) * (right - left), right - 2.0)
+        while summary_near(used, x) && x > left + 2.0 {
+            x -= 4.0
+        }
+        used.push(x)
+        out.push((x, summary_severe(row.reason.clone())))
+    }
+    out
+}
+
+/// The count of what needs the user, the time it waited, and the causes: the left field of the strip.
+pub fn home_hero(s: App, theme: kit.Theme, mut v: ui.View<Msg>, hero_w: f32, tight: bool) {
     let t = theme.tone
     let now = s.now()
     let rows = summary_waiting(s)
@@ -83,74 +131,158 @@ pub fn home_hero(s: App, theme: kit.Theme, mut v: ui.View<Msg>, tight: bool) {
     } else {
         "${s.dash.view.fresh} new"
     }
-    let pad_x: f32 = if tight { 12.0 } else { 16.0 }
-    let pad_y: f32 = if tight { 10.0 } else { 16.0 }
-    let gap: f32 = if tight { 6.0 } else { 8.0 }
-    v.col("home-hero", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(pad_x, pad_y), gap }, |mut v| {
-        let snow = v.style(ui.Style { font: if tight { kit.figure_font() } else { kit.figure_big_font() }, color: .Some(t.on_hero) })
-        let pale = v.style(ui.Style { font: kit.body_font(), color: .Some(t.on_hero_muted) })
+    let waited = if untimed > 0 { "Time waited \u{00B7} ${untimed} untimed" } else { "Time waited" }
+    let (pad_x, pad_y, gap): (f32, f32, f32) = if tight { (12.0, 10.0, 6.0) } else { (16.0, 16.0, 8.0) }
+    let inner = hero_w - 2.0 * pad_x
+    let side_w = inner - SUMMARY_COUNT_W - kit.SPACE_XXL
+    let marks = summary_marks(now, rows.clone(), side_w)
+    let base_ink = t.veil(t.on_hero, 0.36)
+    let tick_ink = t.veil(t.on_hero, 0.5)
+    let flow_empty = rows.is_empty()
+    let empty_text = "All clear. No pull request waits for you."
+    // The same fill as the strip would hide the rounded border of the strip.
+    let band = v.style(ui.Style { bg: if t.hero == t.panel { .None } else { .Some(t.hero) } })
+    v.col("home-hero", ui.Box { style: band, w: .Fixed { pt: hero_w }, h: .Fill, pad: ui.Insets.xy(pad_x, pad_y), gap: gap }, |mut v| {
         let title = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.on_hero) })
-        v.text("home-hero-title", "Needs you", title)
+        let figure = v.style(ui.Style { font: if tight { kit.figure_font() } else { kit.figure_big_font() }, color: .Some(t.on_hero) })
+        let pale = v.style(ui.Style { font: kit.body_font(), color: .Some(t.on_hero_muted) })
+        let small = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.on_hero_muted) })
+        v.text_box("home-hero-title", "Needs you", .Hug, .Hug, title)
         v.row("home-hero-body", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_XXL, align: .End }, |mut v| {
-            v.col("home-hero-count", ui.Box { w: .Fixed { pt: if tight { 0.0 } else { 140.0 } }, h: .Hug, gap: kit.SPACE_XXS }, |mut v| {
-                v.text("home-need", "${s.dash.view.need_you}", snow)
-                v.text("home-fresh", fresh, pale)
+            v.col("home-hero-count", ui.Box { w: if tight { .Fill } else { .Fixed { pt: SUMMARY_COUNT_W } }, h: .Hug, gap: kit.SPACE_XXS }, |mut v| {
+                v.text_box("home-need", "${s.dash.view.need_you}", .Hug, .Hug, figure)
+                v.text_box("home-fresh", fresh, .Hug, .Hug, pale)
+                if tight && flow_empty { v.text_box("home-hero-empty", empty_text, .Fill, .Hug, pale) }
             })
-            if !tight {
-                v.col("home-hero-side", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }, |mut v| {
-                    if rows.is_empty() {
-                        v.text("home-hero-empty", "All clear. No pull request waits for you.", pale)
-                    } else {
-                        let waited = if untimed > 0 { "Time waited \u{00B7} ${untimed} untimed" } else { "Time waited" }
-                        v.text("home-hero-waited", waited, pale)
-                        // The scale of the time waited: one mark for each pull request that waits.
-                        v.row("home-waits", ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, |mut v| {
-                            for row in rows.clone() {
-                                let place = match summary_minutes(now, row.clone()) {
-                                    .Some(m) => summary_place(m),
-                                    .None => 1.0,
-                                }
-                                let ink = if summary_severe(row.reason.clone()) { t.on_hero_danger } else { t.on_hero_marker }
-                                v.col("home-wait-mark", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, min_h: 0.0 }, |mut v| {
-                                    let _ = place
-                                    let _ = ink
-                                })
-                            }
+            if tight { return }
+            if flow_empty {
+                v.col("home-hero-side", ui.Box { w: .Fixed { pt: side_w }, h: .Fill, justify: .End }, |mut v| {
+                    v.text_box("home-hero-empty", empty_text, .Fill, .Hug, pale)
+                })
+            } else {
+                v.col("home-hero-side", ui.Box { w: .Fixed { pt: side_w }, h: .Fill, gap: 0.0 }, |mut v| {
+                    v.row("home-hero-waited-row", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, justify: .End }, |mut v| {
+                        v.text_box("home-hero-waited", waited, .Hug, .Hug, small)
+                    })
+                    v.canvas("home-waits", ui.Size { w: side_w, h: SUMMARY_WAITS_H }, |mut c: ui.canvas.Ctx, _t: ui.Time| {
+                        let left: f32 = 2.0
+                        let right: f32 = std.f32.max(side_w - 2.0, 2.0)
+                        let base: f32 = SUMMARY_WAITS_H - 3.0
+                        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(left, base), ui.canvas.Pt.new(right, base), ui.canvas.StrokeStyle { width: 1.0, ink: base_ink })
+                        let ticks: [f32; 4] = [0.0, 60.0, 480.0, SUMMARY_SPAN]
+                        for i in 0..4 {
+                            let x = left + summary_place(ticks[i]) * (right - left)
+                            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x, base), ui.canvas.Pt.new(x, std.f32.max(base - 5.0, 0.0)), ui.canvas.StrokeStyle { width: 1.0, ink: tick_ink })
+                        }
+                        let top: f32 = std.f32.max(base - 18.0, 0.0)
+                        for mark in marks {
+                            let ink = if mark.1 { t.on_hero_danger } else { t.on_hero_marker }
+                            ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(mark.0, top), ui.canvas.Pt.new(mark.0, base), ui.canvas.StrokeStyle { width: 2.0, ink: ink })
+                        }
+                    })
+                    let now_w = kit.chart_width(mut v, "now", kit.data_font())
+                    let free = side_w - now_w
+                    let share_2d = summary_place(480.0) - summary_place(SUMMARY_SPAN)
+                    let share_8h = summary_place(60.0) - summary_place(480.0)
+                    let share_1h = summary_place(0.0) - summary_place(60.0)
+                    let scale = v.style(ui.Style { font: kit.data_font(), color: .Some(t.on_hero_muted) })
+                    v.row("home-scale", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, gap: 0.0 }, |mut v| {
+                        v.row("home-scale-2d", ui.Box { w: .Fixed { pt: free * share_2d }, h: .Fill }, |mut v| {
+                            v.text_box("home-scale-2d-text", "2d", .Hug, .Hug, scale)
                         })
-                    }
+                        v.row("home-scale-8h", ui.Box { w: .Fixed { pt: free * share_8h }, h: .Fill }, |mut v| {
+                            v.text_box("home-scale-8h-text", "8h", .Hug, .Hug, scale)
+                        })
+                        v.row("home-scale-1h", ui.Box { w: .Fixed { pt: free * share_1h }, h: .Fill }, |mut v| {
+                            v.text_box("home-scale-1h-text", "1h", .Hug, .Hug, scale)
+                        })
+                        v.row("home-scale-now", ui.Box { w: .Fixed { pt: now_w }, h: .Fill }, |mut v| {
+                            v.text_box("home-scale-now-text", "now", .Hug, .Hug, scale)
+                        })
+                    })
                 })
             }
         })
-        v.row("home-causes", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
-            for i in 0..SUMMARY_CAUSES.len() {
-                let mine: Vec<core.HomeRow> = []
-                for row in rows.clone() {
-                    if summary_cause(row.reason.clone()) == .Some(i) {
-                        mine.push(row.clone())
-                    }
-                }
-                if mine.len() > 0 {
-                    let first = mine[0].clone()
-                    let (one, many) = SUMMARY_CAUSES[i]
-                    let word = if mine.len() == 1 { one } else { many }
-                    let text = "${mine.len()} ${word}"
-                    let id = row_id(first.clone())
-                    let severe = summary_severe(first.reason.clone())
-                    let warm = match first.reason {
-                        .Comments { .. } | .AuthorAnswered { .. } => true,
-                        _ => false,
-                    }
-                    let ink = if severe { t.on_hero_danger } else if warm { t.on_hero_marker } else { t.on_hero_muted }
-                    let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.on_hero) })
-                    kit.pill(mut v, "home-cause-${i}", text, .Quiet, theme, Msg.Home(.Jump(id)))
-                    let _ = (st, ink)
-                }
+        home_causes(s, theme, mut v, rows.clone(), inner, tight)
+    })
+}
+
+/// One cause of the hero: a chip with its count, a dot in the colour of its severity, and a press that jumps to its first row.
+priv fn summary_chip(theme: kit.Theme, mut v: ui.View<Msg>, key: str, text: str, mark: u64, id: str, tight: bool) {
+    let t = theme.tone
+    let dot = if mark == 1 { t.on_hero_danger } else if mark == 2 { t.on_hero_marker } else { t.on_hero_muted }
+    // The count of the other projects is a quiet text: no fill, no border and no dot.
+    let quiet = mark == 0
+    let high: f32 = if tight && !quiet { 24.0 } else { 26.0 }
+    let font = if tight && !quiet { kit.body_small_font() } else { kit.body_font() }
+    let body = v.style(ui.Style { font: font, color: .Some(if quiet { t.on_hero_muted } else { t.on_hero }) })
+    let shell = if quiet { v.style(ui.Style { radius: kit.CORNER_CHIP }) } else { v.style(ui.Style { bg: .Some(t.veil(t.on_hero, 0.07)), border_w: 1.0, border: .Some(t.veil(t.on_hero, 0.16)), radius: kit.CORNER_CHIP }) }
+    let hover = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.on_hero, 0.14)), radius: kit.CORNER_CHIP })
+    let msg: Msg = if id == "" { Msg.Home(.Elsewhere) } else { Msg.Home(.Jump(id.clone())) }
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed { pt: high } }, |mut v| {
+        v.row("home-chip-body", ui.Box { style: shell, w: .Hug, h: .Fill, pad: ui.Insets.xy(if tight { kit.SPACE_MD } else { kit.SPACE_DENSE }, 0.0), gap: kit.SPACE_SM, align: .Center }, |mut v| {
+            if mark != 0 {
+                kit.dot(mut v, "home-chip-dot", dot)
             }
-            v.row("home-causes-fill", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
-            if s.dash.view.elsewhere > 0 {
-                kit.pill(mut v, "home-elsewhere", "${s.dash.view.elsewhere} in other projects", .Quiet, theme, Msg.Home(.Elsewhere))
-            }
+            v.text_box("home-chip-text", text, .Hug, .Hug, body)
         })
+        v.button_box("home-chip-press", "", .Fill, .Fill, hover, msg)
+        v.describe_label(text)
+    })
+}
+
+/// The causes of the waiting rows, as chips that wrap into lines of the width `avail`.
+pub fn home_causes(s: App, theme: kit.Theme, mut v: ui.View<Msg>, rows: Vec<core.HomeRow>, avail: f32, tight: bool) {
+    let font = if tight { kit.body_small_font() } else { kit.body_font() }
+    let pad = 2.0 * (if tight { kit.SPACE_MD } else { kit.SPACE_DENSE })
+    let chips: Vec<(str, str, f32, u64, u64, str)> = []
+    let line: u64 = 0
+    let used: f32 = 0.0
+    for i in 0..SUMMARY_CAUSES.len() {
+        let mine: Vec<core.HomeRow> = []
+        for row in rows.clone() {
+            if summary_cause(row.reason.clone()) == .Some(i) {
+                mine.push(row.clone())
+            }
+        }
+        if mine.len() > 0 {
+            let (one, many) = SUMMARY_CAUSES[i]
+            let word = if mine.len() == 1 { one } else { many }
+            let text = "${mine.len()} ${word}"
+            let first = mine[0].clone()
+            let mark: u64 = if summary_severe(first.reason.clone()) { 1 } else if summary_warm(first.reason.clone()) { 2 } else { 3 }
+            let w = kit.measure(mut v, text, font) + pad + 6.0 + kit.SPACE_SM
+            let gap = if used > 0.0 { kit.SPACE_SM } else { 0.0 }
+            if used > 0.0 && used + gap + w > avail {
+                line += 1
+                used = w
+            } else {
+                used += gap + w
+            }
+            chips.push(("home-cause-${i}", text, w, line, mark, row_id(first.clone())))
+        }
+    }
+    if s.dash.view.elsewhere > 0 {
+        let text = "${s.dash.view.elsewhere} in other projects"
+        let w = kit.measure(mut v, text, kit.body_font()) + pad
+        // The free space between the causes and this count takes a gap on each side.
+        if used > 0.0 && used + 2.0 * kit.SPACE_SM + w > avail {
+            line += 1
+        }
+        chips.push(("home-elsewhere", text, w, line, 0, ""))
+    }
+    let lines: u64 = if chips.is_empty() { 0 } else { chips[chips.len() - 1].3 + 1 }
+    v.col("home-causes", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+        for li in 0..lines {
+            v.row("home-cause-line-${li}", ui.Box { w: .Fill, h: .Fixed { pt: if tight { 24.0 } else { 26.0 } }, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                for chip in chips.clone() {
+                    if chip.3 == li {
+                        if chip.4 == 0 && chips[0].3 <= li && chips.any({ c => c.3 == li && c.4 != 0 }) { v.spacer("home-cause-end", .Fill, .Hug) }
+                        summary_chip(theme, mut v, chip.0, chip.1, chip.4, chip.5, tight)
+                    }
+                }
+            })
+        }
     })
 }
 
@@ -168,6 +300,44 @@ priv fn summary_step_count(s: App, check: fn(core.Reason) -> bool) -> u64 {
     out
 }
 
+/// What a press on a step does: it goes to the first of my rows with this reason.
+priv fn summary_jump(s: App, check: fn(core.Reason) -> bool) -> Msg {
+    for group in s.dash.view.groups {
+        if group.kind == .MyPrs {
+            for row in group.rows {
+                if check(row.reason.clone()) { return Msg.Home(.Jump(row_id(row.clone()))) }
+            }
+        }
+    }
+    Msg.Board(.OpenMine)
+}
+
+/// One step of the flow: a count, a name, and a rule above it (not on the first step).
+priv fn summary_step(theme: kit.Theme, mut v: ui.View<Msg>, i: u64, name: str, count: u64, ink0: ui.Color, move msg: Msg) {
+    let t = theme.tone
+    let ink = if count == 0 { t.second } else { ink0 }
+    let figure = v.style(ui.Style { font: kit.figure_small_font(), color: .Some(ink) })
+    let label = v.style(ui.Style { font: kit.body_font(), color: .Some(if count == 0 { t.second } else { t.ink }) })
+    let rule = v.style(ui.Style { bg: .Some(t.hairline) })
+    let key = "home-step-${i}"
+    let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), pressed_bg: .Some(t.veil(t.ink, 0.06)), focus_for: v.scope_id().child(key) })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, min_h: 0.0 }, |mut v| {
+    v.col("home-step-body-${i}", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+        if i > 0 {
+            v.rect("home-step-rule-${i}", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+        }
+        v.row("home-step-row-${i}", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_DENSE, align: .Center }, |mut v| {
+            v.text_box("home-step-count-${i}", "${count}", .Fixed { pt: 44.0 }, .Hug, figure)
+            v.text_box("home-step-name-${i}", name, .Hug, .Hug, label)
+        })
+    })
+    if count > 0 {
+        v.button_box("press", "", .Fill, .Fill, press, move msg)
+        v.describe_label("${count} ${name}")
+    }
+    })
+}
+
 /// My open pull requests: the steps of the flow, with a count for each.
 pub fn home_flow(s: App, theme: kit.Theme, mut v: ui.View<Msg>, tight: bool) {
     let t = theme.tone
@@ -182,47 +352,46 @@ pub fn home_flow(s: App, theme: kit.Theme, mut v: ui.View<Msg>, tight: bool) {
     drafts = if drafts > waiting { drafts - waiting } else { 0 }
     let open = waiting + blocked + answer + ready + drafts
     let total = if drafts == 0 { "${open} open" } else { "${open} open, ${drafts} draft${if drafts == 1 { "" } else { "s" }}" }
-    let heading = if tight { "Pull requests" } else { "My pull requests" }
-    v.col("home-flow", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(home_pad(tight), home_pad(tight)), gap: kit.SPACE_MD }, |mut v| {
+    let rule = v.style(ui.Style { bg: .Some(t.hairline) })
+    v.col("home-flow", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(home_pad()), gap: kit.SPACE_MD }, |mut v| {
         let title = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.ink) })
         let quiet = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.second) })
         v.row("home-flow-head", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
-            v.text("home-flow-title", heading, title)
+            v.text_box("home-flow-title", if tight { "Pull requests" } else { "My pull requests" }, .Hug, .Hug, title)
             v.row("home-flow-fill", ui.Box { w: .Fill, h: .Hug }, |mut v| {})
-            v.text("home-flow-total", total, quiet)
+            v.text_box("home-flow-total", total, .Hug, .Hug, quiet)
         })
-        let steps: [(str, u64, ui.Color, u64); 4] = [
-            ("In review", waiting, t.ink, 0),
-            ("To answer", answer, t.marker, 1),
-            ("Blocked", blocked, t.danger, 2),
-            ("Ready", ready, t.active, 3),
-        ]
-        for i in 0..steps.len() {
-            let (name, count, ink0, _) = steps[i]
-            let ink = if count == 0 { t.second } else { ink0 }
-            let st = v.style(ui.Style { font: kit.figure_small_font(), color: .Some(ink) })
-            let label = v.style(ui.Style { font: kit.body_font(), color: .Some(if count == 0 { t.second } else { t.ink }) })
-            v.row("home-step-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_DENSE, align: .Center }, |mut v| {
-                v.text("home-step-count-${i}", "${count}", st)
-                v.text("home-step-name-${i}", name, label)
-            })
-        }
+        v.rect("home-flow-rule", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+        v.col("home-flow-list", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 0.0 }, |mut v| {
+            summary_step(theme, mut v, 0, "In review", waiting, t.ink, Msg.Board(.OpenMine))
+            summary_step(theme, mut v, 1, "To answer", answer, t.marker, summary_jump(s, { r => match r { .Comments { .. } => true, _ => false } }))
+            summary_step(theme, mut v, 2, "Blocked", blocked, t.danger, summary_jump(s, { r => summary_severe(r) }))
+            summary_step(theme, mut v, 3, "Ready", ready, t.active, summary_jump(s, { r => match r { .Ready => true, _ => false } }))
+        })
     })
 }
 
 /// The whole strip of Home: what needs the user, the flow and the due dates.
-/// The width of the sidebar, which the Home layout takes from the window.
-priv fn home_rail(s: App) -> f32 {
-    if s.dash.settings.sidebar_open { 240.0 } else { 48.0 }
-}
-
 pub fn home_strip(s: App, cx: Cx, mut v: ui.View<Msg>) {
     let t = cx.theme.tone
-    let tight = cx.w - home_rail(s) < 1056.0 || cx.h < 760.0
+    let span = cx.w - s.rail_w(cx.w) - 2.0 * HOME_GAP
+    let free = span - 2.0 - 2.0
+    let hero_w = free * SUMMARY_HERO_SHARE
     let height = if cx.h >= 720.0 { 256.0 } else { 228.0 }
-    v.row("home-strip", ui.Box { w: .Fill, h: .Fixed { pt: height }, gap: 0.0 }, |mut v| {
-        home_hero(s, cx.theme, mut v, tight)
+    let content = (free - hero_w) / 2.0 - 2.0 * home_pad()
+    let strip = v.style(ui.Style { bg: .Some(t.panel), border_w: 1.0, border: .Some(t.hairline), radius: HOME_CARD, clip_children: true })
+    let divider = v.style(ui.Style { bg: .Some(t.hairline) })
+    let tight = cx.w - s.rail_w(cx.w) < 1056.0 || cx.h < 760.0
+    v.row("home-strip", ui.Box { style: strip, w: .Fill, h: .Fixed { pt: height }, pad: ui.Insets.all(1.0), gap: 0.0 }, |mut v| {
+        home_hero(s, cx.theme, mut v, hero_w, tight)
+        v.rect("home-strip-rule-1", ui.Box { style: divider, w: .Fixed { pt: 1.0 }, h: .Fill })
         home_flow(s, cx.theme, mut v, tight)
-        home_due(s, cx.theme, mut v, tight)
+        v.rect("home-strip-rule-2", ui.Box { style: divider, w: .Fixed { pt: 1.0 }, h: .Fill })
+        home_due(s, cx.theme, mut v, content)
     })
+}
+
+/// The width of the sidebar, which the Home layout takes from the window.
+pub fn home_rail(s: App) -> f32 {
+    if s.dash.settings.sidebar_open { 240.0 } else { 48.0 }
 }

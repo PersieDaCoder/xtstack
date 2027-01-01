@@ -1,2 +1,165 @@
-/// Ported from `work_items/item_comments_view.rs`.
+/// Ported from `work_items/item_comments_view.rs`: the comments and the history of an item.
 namespace gui
+
+/// One line of a history entry.
+pub fn item_change_line(field: str, old: str, new: str) -> str {
+    if old.is_empty() && new.is_empty() { return "${field} changed" }
+    let date = field.ends_with("date")
+    if old.is_empty() { return "${field}: ${item_change_day(date, new)}" }
+    if new.is_empty() { return "${field}: ${item_change_day(date, old)} removed" }
+    "${field}: ${item_change_day(date, old)} \u{2192} ${item_change_day(date, new)}"
+}
+
+/// A date of a change is shown without its time.
+priv fn item_change_day(date: bool, text: str) -> str {
+    if date && text.len() > 10 && text.is_char_boundary(10) { text[0..10].clone() } else { text.clone() }
+}
+
+/// The head of a list section of an item: its name and how many it has.
+pub fn item_list_head(cx: Cx, mut v: ui.View<Msg>, title: str, count: str) {
+    let t = cx.theme.tone
+    v.row("section-head", ui.Box { w: .Fill, h: .Hug, min_h: 30.0, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+        item_word(mut v, "title", title, kit.section_title_font(), t.ink)
+        if !count.is_empty() { item_word(mut v, "count", count, kit.data_font(), t.second) }
+    })
+}
+
+/// A quiet pill that can be off: off, it takes no focus and has no edge.
+pub fn item_quiet_pill(cx: Cx, mut v: ui.View<Msg>, key: str, name: str, enabled: bool, move msg: Msg) {
+    if enabled {
+        kit.pill(mut v, key, name, .Quiet, cx.theme, move msg)
+        return
+    }
+    let st = v.style(ui.Style { opacity: kit.DISABLED_OPACITY })
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed { pt: kit.PILL_H }, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }, |mut v| {
+        v.describe(ui.DISABLED, name)
+        item_word(mut v, "label", name, kit.body_medium_font(), cx.theme.tone.second)
+    })
+}
+
+/// A row of a list: `top` above it, and below it 14 pt with a hairline at their foot when `ruled`.
+pub fn item_ruled(cx: Cx, mut v: ui.View<Msg>, key: str, top: f32, bottom: f32, gap: f32, ruled: bool, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0, specified: true } }, |mut v| {
+        v.col("content", ui.Box { w: .Fill, h: .Hug, gap }, |mut v| { body(mut v) })
+        v.rect("space", ui.Box { w: .Fill, h: .Fixed { pt: if ruled { bottom - 1.0 } else { bottom } } })
+        if ruled { item_line_rule(mut v, "rule", cx.theme.tone.hairline) }
+    })
+}
+
+/// Who changed what, and when.
+pub fn item_history(s: App, cx: Cx, mut v: ui.View<Msg>, entries: Vec<core.HistoryEntry>) {
+    let t = cx.theme.tone
+    v.col("item-history", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }, |mut v| {
+        item_list_head(cx, mut v, "History", "")
+        if entries.is_empty() {
+            kit.note(mut v, "history-empty", "No history.", cx.theme)
+            return
+        }
+        for i in 0..entries.len() {
+            let entry = entries[i].clone()
+            item_ruled(cx, mut v, "history-${i}", kit.SPACE_DENSE, kit.SPACE_CARD, 0.0, true, |mut v| {
+                v.row("entry", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .Start }, |mut v| {
+                    v.col("who", ui.Box { w: .Fixed { pt: 196.0 }, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                        item_person(mut v, cx, "author", entry.author.clone(), kit.body_semibold_font(), t.ink)
+                        item_word(mut v, "when", short_time(s.zone, entry.when.clone()), kit.data_font(), t.second)
+                    })
+                    v.col("changes", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: kit.SPACE_XS }, |mut v| {
+                        for c in 0..entry.changes.len() {
+                            let change = entry.changes[c].clone()
+                            item_text(mut v, "change-${c}", item_change_line(change.field.clone(), change.old.clone(), change.new.clone()), kit.body_font(), t.ink)
+                        }
+                    })
+                })
+            })
+        }
+    })
+}
+
+/// The hint of the field of a new comment.
+pub fn item_comment_hint(org: str) -> str {
+    if core.Provider.of(org).abilities().files { "Write a comment. Paste a screenshot here." } else { "Write a comment." }
+}
+
+/// The head of a comment: who wrote it, when, and what the user can do with it.
+priv fn item_comment_head(s: App, cx: Cx, mut v: ui.View<Msg>, name: str, when: str, buttons: |mut ui.View<Msg>| -> ()) {
+    let t = cx.theme.tone
+    v.row("head", ui.Box { w: .Fill, h: .Hug, min_h: 28.0, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+        item_person(mut v, cx, "author", name, kit.body_semibold_font(), t.ink)
+        item_word(mut v, "when", short_time(s.zone, when), kit.data_font(), t.second)
+        v.row("fill", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }, |mut v| {})
+        buttons(mut v)
+    })
+}
+
+/// The comment that is being changed: its field, then Cancel and Save.
+priv fn item_comment_editor(s: App, cx: Cx, mut v: ui.View<Msg>, width: f32) {
+    let t = cx.theme.tone
+    item_pad(s, cx, mut v, .OldComment, "comment-edit", "Comment", "", 2, 14, width)
+    let blank = core.html_is_blank(item_comment_html(item_doc(s, .OldComment)))
+    v.row("edit-actions", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+        if blank { item_word(mut v, "comment-edit-problem", "Write a comment before saving.", kit.body_font(), t.second) }
+        v.row("fill", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }, |mut v| {})
+        kit.pill(mut v, "comment-cancel", "Cancel", .Quiet, cx.theme, item_msg(.CommentCancel))
+        if blank {
+            item_quiet_pill(cx, mut v, "comment-save", "Save comment", false, item_msg(.CommentSave))
+        } else {
+            kit.pill(mut v, "comment-save", "Save comment", .Primary, cx.theme, item_msg(.CommentSave))
+        }
+    })
+}
+
+/// The comments of an item, with the field that adds one. `width` is the width of the column.
+pub fn item_comments(s: App, cx: Cx, mut v: ui.View<Msg>, detail: core.ItemDetail, width: f32) {
+    let form: Option<core.ItemForm> = match s.selected_index() {
+        .Some(i) => s.form_of(i),
+        .None => .None,
+    }
+    let count = match form.clone() { .Some(f) => f.comments.len(), .None => detail.comments.len() }
+    v.col("item-comments", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD }, |mut v| {
+        item_list_head(cx, mut v, "Comments", "${count}")
+        let talk = s.talk()
+        if s.can_write() {
+            item_pad(s, cx, mut v, .Comment, "comment-new", "New comment", item_comment_hint(detail.item.org.clone()), 2, 14, width)
+            v.row("add-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End }, |mut v| {
+                item_quiet_pill(cx, mut v, "comment-add", "Add comment", s.may_comment(), item_msg(.CommentAdd))
+            })
+        }
+        if count == 0 { kit.note(mut v, "comments-empty", "No comments.", cx.theme) }
+        let Some(kept) = form else {
+            for i in 0..detail.comments.len() {
+                let c = detail.comments[i].clone()
+                item_ruled(cx, mut v, "comment-${i}", kit.SPACE_DENSE, kit.SPACE_CARD, kit.SPACE_SM, i + 1 != count, |mut v| {
+                    item_comment_head(s, cx, mut v, c.author.clone(), c.when.clone(), |mut v| {})
+                    item_blocks(s, cx, mut v, "body", c.body.clone())
+                })
+            }
+            return
+        }
+        for i in 0..kept.comments.len() {
+            let comment = kept.comments[i].clone()
+            let open = if talk is .Some(t) {
+                if t.edit is .Some(e) { e.0 == comment.id } else { false }
+            } else {
+                false
+            }
+            item_ruled(cx, mut v, "comment-${i}", kit.SPACE_DENSE, kit.SPACE_CARD, kit.SPACE_SM, i + 1 != count, |mut v| {
+                if open {
+                    item_comment_head(s, cx, mut v, comment.author.name.clone(), comment.when.clone(), |mut v| {})
+                    item_comment_editor(s, cx, mut v, width)
+                    return
+                }
+                item_comment_head(s, cx, mut v, comment.author.name.clone(), comment.when.clone(), |mut v| {
+                    if !(comment.mine && s.can_write()) { return }
+                    let when = short_time(s.zone, comment.when.clone())
+                    v.row("buttons", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                        kit.small_action(mut v, "comment-change-${i}", "Edit", cx.theme, item_msg(.CommentChange(comment.id)))
+                        v.describe_label("Edit your comment of ${when}")
+                        kit.small_action(mut v, "comment-delete-${i}", "Delete", cx.theme, item_msg(.CommentDelete(comment.id)))
+                        v.describe_label("Delete your comment of ${when}")
+                    })
+                })
+                item_blocks(s, cx, mut v, "body", comment.html.clone())
+            })
+        }
+    })
+}

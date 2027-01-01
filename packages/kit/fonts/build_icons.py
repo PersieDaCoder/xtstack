@@ -4,7 +4,7 @@
 The icons are read from the Rust sources of the app with regular expressions (no Rust toolchain):
   crates/xtstack-kit/src/icons.rs      carbon(...) / glyph(...) / Icon { ... } statics
   crates/xtstack-kit/src/bot_icons.rs  the six mascot body paths and the eyes of figure()
-  rune-kit-core/src/tokens/glyphs.rs   LOCK and CHEVRON_DOWN
+  rune-kit-core/src/tokens/glyphs.rs   LOCK, CHEVRON_DOWN and CHECK
 Strokes become outlines with skia-pathops (Path.stroke); fills are simplified; the path data is
 converted to TrueType quadratic outlines with fontTools; FontBuilder writes the font.
 
@@ -13,6 +13,7 @@ Code points:
   U+E100 + index   mascot body per kit.BotKind (index = position in the enum of bot_icons.blood)
   U+E200 + index   mascot eyes per kit.BotKind (white, drawn over the body)
   U+E300           the amber swoosh of the app mark (drawn in its own colour over AppMark)
+  U+E400 + index   one per kit.ViewerGlyph variant, from rune's glyphs.rs and diff/view/chrome.rs
 
 Run with the venv that has fonttools, skia-pathops: python3 build_icons.py
 """
@@ -41,6 +42,16 @@ GLYPH_BASE = 0xE000
 BOT_BODY_BASE = 0xE100
 BOT_EYES_BASE = 0xE200
 ACCENT_CODE = 0xE300
+VIEWER_BASE = 0xE400
+# The expand buttons of rune's diff viewer, beside its token glyphs.
+RUNE_DIFF = os.path.join(os.path.dirname(os.path.dirname(RUNE_GLYPHS)), "diff", "view", "chrome.rs")
+# kit.ViewerGlyph variant -> Rust static.
+VIEWER_SOURCES = {
+    "Folder": "FOLDER", "FolderOpen": "FOLDER_OPEN", "File": "FILE", "FileCode": "FILE_CODE",
+    "FileText": "FILE_TEXT", "FileImage": "FILE_IMAGE", "ChevronRight": "CHEVRON_RIGHT",
+    "TriangleDown": "TRIANGLE_DOWN", "TriangleRight": "TRIANGLE_RIGHT", "ExpandUp": "EXPAND_UP",
+    "ExpandDown": "EXPAND_DOWN", "ExpandAll": "EXPAND_ALL",
+}
 EM = 1000
 EYE_WIDTH = 9.5  # the eyes are 0.095 of the 100 box, as in mascot()
 
@@ -56,7 +67,7 @@ GLYPH_SOURCES = {
     "StatusRemoved": "STATUS_REMOVED", "Auto": "AUTO", "Draft": "DRAFT", "Comment": "COMMENT",
     "Bell": "BELL", "Warning": "WARNING", "Search": "SEARCH", "Board": "BOARD", "Repos": "REPOS",
     "Grid": "GRID", "Page": "PAGE", "People": "PEOPLE", "Keys": "KEYS", "AppMark": "XT_MARK",
-    "Lock": "LOCK", "ChevronDown": "CHEVRON_DOWN",
+    "Lock": "LOCK", "ChevronDown": "CHEVRON_DOWN", "Check": "CHECK",
 }
 
 ICON_RE = re.compile(
@@ -78,9 +89,22 @@ def enum_variants(path, name):
     return [v.strip() for v in body.replace("\n", " ").split(",") if v.strip()]
 
 
+def joined(text):
+    """The source with each named body constant and each concat! of raw strings written out."""
+    page = re.search(r'const PAGE: &str = (r#".*?"#);', text, re.S)
+    if page:
+        text = re.sub(r"body: PAGE\b", lambda _: "body: " + page.group(1), text)
+
+    def one(m):
+        parts = re.findall(r'r#"(.*?)"#', m.group(1), re.S)
+        return 'body: r#"' + "".join(parts) + '"#'
+
+    return re.sub(r"body:\s*concat!\((.*?)\)\s*,?\s*\}", lambda m: one(m) + " }", text, flags=re.S)
+
+
 def read_icons(path):
     """Rust static name -> (view, svg body)."""
-    text = open(path, encoding="utf-8").read()
+    text = joined(open(path, encoding="utf-8").read())
     out = {}
     for m in ICON_RE.finditer(text):
         if m.group(2):
@@ -256,6 +280,11 @@ def build_glyph_table(glyph_order_enum, bot_order):
             if v != "AppMark":
                 raise SystemExit("unexpected fixed colour in " + v)
             glyphs[ACCENT_CODE] = (union_all(accent), view)
+    viewer = read_icons(RUNE_GLYPHS)
+    viewer.update(read_icons(RUNE_DIFF))
+    for index, v in enumerate(enum_variants(os.path.join(KIT, "icons.blood"), "ViewerGlyph")):
+        view, body = viewer[VIEWER_SOURCES[v]]
+        glyphs[VIEWER_BASE + index] = (union_all([p for _, p in svg_pieces(body)]), view)
     for j, b in enumerate(bot_order):
         shape_name, eyes = figures[b]
         if shape_name not in consts:

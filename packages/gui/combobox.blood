@@ -10,8 +10,8 @@ pub enum ComboAct {
     Close,
     /// The search field changed.
     Typed { change: ui.FieldChange },
-    /// The highlight moves down (true) or up (false) among the options that show.
-    Step { down: bool },
+    /// The highlight moves down (true) or up (false) among the `hits` options that show.
+    Step { down: bool, hits: u64 },
     /// An option was picked. `at` is its index in the full list of options.
     Pick { at: u64 },
 }
@@ -75,31 +75,127 @@ pub fn combobox_step(move s: ComboboxState, hits: u64, down: bool) -> ComboboxSt
     s
 }
 
-/// The picker: a trigger that shows `caption`, and when it is open the search field and the options that match it.
-/// `chosen` is the index of the chosen option in the full list, or none.
-pub fn combobox<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, name: str, caption: str, options: [str], chosen: Option<u64>, s: ComboboxState, theme: kit.Theme, send: |ComboAct| -> Msg) {
-    let hits = combobox_hits(options, s.query.value.clone())
+/// One row of a picker: its label, its detail in the second ink, a leading avatar, its check mark and,
+/// at the right, a sample text in its own font (a font picker shows "Aa Bb 123" in each font).
+pub struct ComboRow { pub label: str, pub detail: str, pub leading: bool, pub checked: bool, pub sample: str = "", pub sample_font: Option<ui.Font> = .None }
+
+/// The height of one row of a picker.
+pub const COMBO_ROW_H: f32 = 28.0
+/// The height of a picker's list that the search head and the gaps take away from its greatest height.
+pub const COMBO_HEAD_H: f32 = 41.0
+
+/// After a pick: a single choice closes the list, a multi choice keeps it open.
+pub fn combobox_picked(move s: ComboboxState, multi: bool) -> ComboboxState {
+    if !multi {
+        s.open = false
+        s.at = 0
+    }
+    s
+}
+
+/// The indexes of the rows that show: all of them when the owner filters (`external`), else the ones that match the search.
+pub fn combobox_shown(rows: [ComboRow], query: str, external: bool) -> Vec<u64> {
+    if external { return combobox_hits(rows.map({ r => r.label.clone() }), "") }
+    combobox_hits(rows.map({ r => r.label.clone() }), query)
+}
+
+/// The top of the rows that keeps the highlighted row (its position among the shown rows) inside the list of `viewport` points.
+/// The rows are 28 pt each; the list moves only when the highlight goes below its last visible row.
+pub fn combobox_offset(at: u64, count: u64, viewport: f32) -> f32 {
+    let total = count.to_f32() * COMBO_ROW_H
+    if total <= viewport { return 0.0 }
+    let bottom = (at.to_f32() + 1.0) * COMBO_ROW_H
+    let offset = bottom - viewport
+    std.f32.clamp(offset, 0.0, total - viewport)
+}
+
+/// A search field with its accessible name apart from its hint: the hint shows while it is empty.
+pub fn combobox_search<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, name: str, hint: str, f: ui.TextField, theme: kit.Theme, send: |ComboAct| -> Msg) {
+    v.stack("${key}-box", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 } }, |mut v| {
+        kit.text_input(mut v, key, hint, f.clone(), theme, |move c: ui.FieldChange| -> Msg { send(ComboAct.Typed { change: c }) })
+        v.describe_label(name)
+    })
+}
+
+/// The picker of a filter or a setting. The trigger shows `caption`. When it is open, a list floats under it
+/// (an overlay: it takes no room, so the content below does not move) with the search field and the rows.
+/// `width` is the trigger's width and `list_w` the list's; 0 means the cell the picker is drawn in (it fills it).
+/// The list is at most `max_h` points high with its search field; its rows scroll to keep the highlight in view.
+/// `external` means the owner has filtered the rows already. `multi` keeps the list open after a pick.
+pub fn combobox_float<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, caption: str, lit: bool, rows: [ComboRow], external: bool, s: ComboboxState, width: f32, list_w: f32, max_h: f32, search_name: str, search_hint: str, empty: str, multi: bool, theme: kit.Theme, send: |ComboAct| -> Msg) {
+    let t = theme.tone
     let open = s.open
-    kit.menu_trigger(mut v, key, name, caption, open, theme, send(ComboAct.Toggle))
+    let shown = combobox_shown(rows.clone(), s.query.value.clone(), external)
+    let current = combobox_current(s.clone(), shown.clone())
+    let edge = if open { t.marker } else { t.outline }
+    let ink = if lit { t.ink } else { t.second }
+    let box_st = v.style(ui.Style { bg: .Some(t.canvas), border_w: 1.0, border: .Some(edge), radius: 8.0, pad: ui.Insets.xy(8.0, 0.0) })
+    let text_st = v.style(ui.Style { font: kit.body_font(), color: .Some(ink) })
+    let clear_st = v.style(ui.Style { color: .Some(ui.Color.clear()), font: kit.body_font() })
+    let trigger_w = if width > 0.0 { ui.Sizing.Fixed { pt: width } } else { ui.Sizing.Fill }
+    v.stack(key, ui.Box { w: trigger_w, h: .Fixed { pt: 30.0 } }, |mut v| {
+        v.row("${key}-box", ui.Box { style: box_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center }, |mut v| {
+            v.text("${key}-caption", caption.clone(), text_st)
+            v.row("${key}-fill", ui.Box { w: .Fill, h: .Fill }, |mut v| {})
+            kit.icon(mut v, "${key}-chevron", .ChevronDown, 12.0, if open { t.ink } else { t.second })
+        })
+        v.button_box("${key}-press", "", .Fill, .Fill, clear_st, send(ComboAct.Toggle))
+    })
     if open {
-        let labels: Vec<str> = []
-        let shown_chosen: u64 = std.u64.MAX
-        let k: u64 = 0
-        while k < hits.len() {
-            labels.push(options[hits[k]].clone())
-            if chosen == .Some(hits[k]) {
-                shown_chosen = k
-            }
-            k += 1
-        }
-        v.col("${key}-picker", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            v.key(ui.KeyIn.Down, ui.Mods {}, send(ComboAct.Step { down: true }))
-            v.key(ui.KeyIn.Up, ui.Mods {}, send(ComboAct.Step { down: false }))
-            v.key(ui.KeyIn.Escape, ui.Mods {}, send(ComboAct.Close))
-            kit.text_input(mut v, "${key}-search", "Search", s.query.clone(), theme, |move c: ui.FieldChange| -> Msg { send(ComboAct.Typed { change: c }) })
-            kit.menu_options(mut v, "${key}-options", labels, shown_chosen, theme, |i: u64| -> Msg {
-                send(ComboAct.Pick { at: hits[i] })
+        let over = v.style(ui.Style { overlay: true })
+        let panel_st = v.style(ui.Style { bg: .Some(t.float), border_w: 1.0, border: .Some(t.outline), radius: 12.0, clip_children: true })
+        let label_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+        let detail_st = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.second) })
+        let panel_w = if list_w > 0.0 { ui.Sizing.Fixed { pt: list_w } } else { ui.Sizing.Fill }
+        let viewport = std.f32.min(shown.len().to_f32() * COMBO_ROW_H, std.f32.max(max_h - COMBO_HEAD_H, COMBO_ROW_H))
+        let top = if s.at < shown.len() { combobox_offset(s.at, shown.len(), viewport) } else { 0.0 }
+        let first = (top / COMBO_ROW_H).floor().to_u64()
+        let count = shown.len()
+        let end = std.num.min(first + (viewport / COMBO_ROW_H).ceil().to_u64() + 2, count)
+        let at_list = ui.ListAt { first, end, anchor: first, top: first.to_f32() * COMBO_ROW_H - top, sticky: .None, count }
+        v.col("${key}-float", ui.Box { style: over, w: panel_w, h: .Hug, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0, specified: true } }, |mut v| {
+            v.col("${key}-panel", ui.Box { style: panel_st, w: panel_w, h: .Hug, gap: 4.0, pad: ui.Insets.xy(4.0, 4.0) }, |mut v| {
+                v.key(ui.KeyIn.Down, ui.Mods {}, send(ComboAct.Step { down: true, hits: shown.len() }))
+                v.key(ui.KeyIn.Up, ui.Mods {}, send(ComboAct.Step { down: false, hits: shown.len() }))
+                v.key(ui.KeyIn.Escape, ui.Mods {}, send(ComboAct.Close))
+                if current is .Some(at) { v.key(ui.KeyIn.Enter, ui.Mods {}, send(ComboAct.Pick { at })) }
+                combobox_search(mut v, "${key}-search", search_name, search_hint, s.query.clone(), theme, |act: ComboAct| -> Msg { send(act) })
+                if shown.is_empty() {
+                    v.text("${key}-empty", empty, detail_st)
+                }
+                v.list("${key}-rows", ui.Box { w: .Fill, h: .Fixed { pt: viewport } }, at_list, |mut v| {
+                    let k = first
+                    while k < end {
+                        let r = rows[shown[k]].clone()
+                        let at = shown[k]
+                        let lit_row = s.at == k
+                        let row_st = v.style(ui.Style { bg: if lit_row { .Some(if theme.dark { t.chosen } else { t.lift }) } else { .None }, radius: 8.0 })
+                        let sample_st = v.style(ui.Style { font: match r.sample_font.clone() { .Some(f) => f, .None => kit.body_font() }, color: .Some(t.ink) })
+                        v.stack("${key}-row-${k}", ui.Box { w: .Fill, h: .Fixed { pt: COMBO_ROW_H } }, |mut v| {
+                            v.row("${key}-line-${k}", ui.Box { style: row_st, w: .Fill, h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }, |mut v| {
+                                if r.leading { kit.avatar(mut v, "${key}-avatar-${k}", r.label.clone(), 18.0, theme) }
+                                v.text("${key}-label-${k}", r.label.clone(), label_st)
+                                v.row("${key}-gap-${k}", ui.Box { w: .Fill, h: .Fill }, |mut v| {})
+                                if r.detail != "" { v.text("${key}-detail-${k}", r.detail.clone(), detail_st) }
+                                if r.sample != "" { v.text("${key}-sample-${k}", r.sample.clone(), sample_st) }
+                                if r.checked { kit.icon(mut v, "${key}-check-${k}", .Check, 14.0, t.ink) }
+                            })
+                            v.button_box("${key}-pick-${k}", "", .Fill, .Fill, clear_st, send(ComboAct.Pick { at }))
+                        })
+                        k += 1
+                    }
+                })
             })
         })
     }
+}
+
+/// The picker of a setting: the trigger and the list of the labels, one choice. It fills the cell it is drawn in.
+pub fn combobox<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, name: str, caption: str, options: [str], chosen: Option<u64>, s: ComboboxState, theme: kit.Theme, send: |ComboAct| -> Msg) {
+    let rows: Vec<ComboRow> = []
+    for i in 0..options.len() {
+        let on = chosen == .Some(i)
+        rows.push(ComboRow { label: options[i].clone(), detail: "", leading: false, checked: on })
+    }
+    combobox_float(mut v, key, caption, false, rows, false, s, 0.0, 0.0, 381.0, name, "Search", "No match", false, theme, send)
 }

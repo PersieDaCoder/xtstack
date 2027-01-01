@@ -3,7 +3,11 @@ namespace gui
 
 pub struct Talk {
     pub text: ui.TextField = ui.TextField {}
+    /// The formats of the new comment. Its text is in `text`.
+    pub marks: Option<kit.RichDoc> = .None
     pub edit: Option<(u32, u32, ui.TextField)> = .None
+    /// The formats of the comment that is being changed.
+    pub edit_marks: Option<kit.RichDoc> = .None
 }
 
 /// The tag of an item that the plan and the notices show: the key of Jira, or the place and the id.
@@ -51,7 +55,7 @@ fn App.talk_store(mut s: App, move talk: Talk) {
 /// Stores the text that the comment field holds.
 pub fn App.talk_put_text(mut s: App, move f: ui.TextField) {
     if s.talk_or_new() is .Some(t) {
-        let next = Talk { text: f, edit: t.edit.clone() }
+        let next = Talk { text: f, marks: t.marks.clone(), edit: t.edit.clone(), edit_marks: t.edit_marks.clone() }
         s.talk_store(next)
     }
 }
@@ -60,7 +64,7 @@ pub fn App.talk_put_text(mut s: App, move f: ui.TextField) {
 pub fn App.talk_put_edit(mut s: App, move f: ui.TextField) {
     if s.talk_or_new() is .Some(t) {
         match t.edit.clone() {
-            .Some((id, version, _)) => s.talk_store(Talk { text: t.text.clone(), edit: .Some((id, version, f)) }),
+            .Some((id, version, _)) => s.talk_store(Talk { text: t.text.clone(), marks: t.marks.clone(), edit: .Some((id, version, f)), edit_marks: t.edit_marks.clone() }),
             .None => {},
         }
     }
@@ -111,7 +115,7 @@ pub fn App.plan_comment(mut s: App, mut tx: Tx) {
         .Some(t) => t.text.clone(),
         .None => return,
     }
-    let html = kit.html_from_plain(text.value.clone())
+    let html = item_comment_html(item_doc(s, .Comment))
     let plan = comment_plan("Add comment", s.item_line(), "Add comment", core.Write.Comment { spot, html })
     plan.texts.push(("Comment", text.value.clone()))
     plan.then = .Item(key)
@@ -120,12 +124,11 @@ pub fn App.plan_comment(mut s: App, mut tx: Tx) {
 
 /// Starts the edit of a comment: its text goes in the edit field, which takes the focus.
 pub fn App.edit_comment(mut s: App, comment: core.ItemComment, mut tx: Tx) {
-    let html = match comment.source.clone() {
-        .Some(h) => h,
-        .None => {
-            s.notice = .Some("This comment has formatting that the app cannot keep. Edit it in the browser.")
-            return
-        },
+    let html = comment.source.clone() ?? ""
+    let kept = comment.source.is_some() && item_keeps_html(html.clone())
+    if !kept {
+        s.notice = .Some("This comment has formatting that the app cannot keep. Edit it in the browser.")
+        return
     }
     let id = comment.id
     let version = comment.version
@@ -133,9 +136,19 @@ pub fn App.edit_comment(mut s: App, comment: core.ItemComment, mut tx: Tx) {
         .Some(t) => t,
         .None => return,
     }
-    let edit = area_field(kit.html_to_plain(html.clone()))
-    s.talk_store(Talk { text: talk.text.clone(), edit: .Some((id, version, edit)) })
+    let doc = item_comment_doc(html.clone())
+    let edit = area_field(kit.RichDoc.text(doc.clone()))
+    s.talk_store(Talk { text: talk.text.clone(), marks: talk.marks.clone(), edit: .Some((id, version, edit)), edit_marks: .Some(doc) })
+    let _ = s.areas.remove("comment-edit")
     tx.focus("comment-edit")
+}
+
+/// Whether every part of the HTML of a comment can be edited and written back.
+priv fn item_keeps_html(html: str) -> bool {
+    for part in core.html_parts(html) {
+        if !part.editable { return false }
+    }
+    true
 }
 
 /// Plans the change of the comment that is being edited.
@@ -155,7 +168,7 @@ pub fn App.plan_edit_comment(mut s: App, mut tx: Tx) {
         },
         .None => return,
     }
-    let html = kit.html_from_plain(text.value.clone())
+    let html = item_comment_html(item_doc(s, .OldComment))
     if html.trim().is_empty() {
         s.notice = .Some("Write a comment before saving.")
         return
@@ -216,8 +229,15 @@ pub fn App.talk_sent(mut s: App, move write: core.Write, move key: str, mut tx: 
     }
     let next = talk.clone()
     match write {
-        .Comment { .. } => next.text = field_of(""),
-        .EditComment { .. } => next.edit = .None,
+        .Comment { .. } => {
+            next.text = field_of("")
+            next.marks = .None
+            let _ = s.areas.remove("comment-new")
+        },
+        .EditComment { .. } => {
+            next.edit = .None
+            next.edit_marks = .None
+        },
         _ => {},
     }
     if next.text.value.trim().is_empty() && next.edit.is_none() {
@@ -237,13 +257,8 @@ pub fn App.mention(mut s: App, pad: Pad, id: str, mut tx: Tx) {
         .Some(p) => p,
         .None => return,
     }
-    let f = match s.pad_mut(pad, mut tx) {
-        .Some(f) => f,
-        .None => return,
-    }
-    f.commit("@${p.name} ", s.now().to_u64())
-    s.pad_store(pad, f)
-    tx.focus(s.pad_key(pad))
+    if s.pad_field(pad) is .None { return }
+    item_mention(mut s, pad, p, mut tx)
 }
 
 /// The comment of a demo write, kept in the form of the item as the service would keep it.

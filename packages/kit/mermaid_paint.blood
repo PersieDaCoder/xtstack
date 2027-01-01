@@ -1,0 +1,319 @@
+/// Drawing a Mermaid diagram: a port of the canvas of `rune-mermaid`. A diagram is drawn in its own points
+/// (fills, strokes and labels in paint order), then moved to the origin and scaled to fit its card.
+namespace kit
+
+/// The colours and the width of one diagram, as `xtstack_kit::diagrams::diagram` sets them.
+pub struct MmdStyle {
+    pub theme: kit.Theme
+    pub dark: bool
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub surface: ui.Color
+    pub surface_border: ui.Color
+    pub node_fill: ui.Color
+    pub node_border: ui.Color
+    pub line: ui.Color
+    pub cluster_fill: ui.Color
+    pub note_fill: ui.Color
+    pub note_border: ui.Color
+    pub max_width: f32
+}
+
+pub fn mmd_style(theme: kit.Theme, max_width: f32) -> kit.MmdStyle {
+    // The picture is composed in sRGB here, so the tone keeps the alphas of the design.
+    let t = kit.design_tone(theme.family, theme.dark)
+    kit.MmdStyle {
+        theme, dark: theme.dark, text: t.ink, muted: t.second, surface: t.panel, surface_border: t.hairline,
+        node_fill: t.lift, node_border: t.outline, line: t.second, cluster_fill: ui.Color.with_alpha(t.ink, 0.04),
+        note_fill: t.lift, note_border: t.outline, max_width,
+    }
+}
+
+/// The widest a drawing can be for its card to fit `max_width`.
+pub fn mmd_room(s: kit.MmdStyle) -> f32 { s.max_width - 34.0 }
+
+/// The room of a chart, never under `least`.
+pub fn mmd_chart_room(s: kit.MmdStyle, least: f32) -> f32 { std.f32.clamp(kit.mmd_room(s), least, 1000000.0) }
+
+// ---- Type ----
+
+/// A font of a diagram label, and its line height.
+@derive(Copy)
+pub struct MmdFont { pub size: f32, pub line: f32, pub bold: bool, pub mono: bool = false }
+
+pub fn MmdFont.face(f: kit.MmdFont) -> ui.Font {
+    let face = if f.mono { ui.FACE_MONO } else if f.bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    kit.type_font(f.size, face, f.line, 0.0)
+}
+
+pub fn mmd_base_font() -> kit.MmdFont { kit.MmdFont { size: 12.0, line: 18.0, bold: false } }
+pub fn mmd_small_font() -> kit.MmdFont { kit.MmdFont { size: 11.0, line: 16.0, bold: false } }
+pub fn mmd_title_font() -> kit.MmdFont { kit.MmdFont { size: 13.0, line: 20.0, bold: true } }
+pub fn mmd_bold(f: kit.MmdFont) -> kit.MmdFont { kit.MmdFont { bold: true, ..f } }
+
+/// A measured label: its lines and the box that they take.
+pub struct MmdText { pub text: str, pub w: f32, pub h: f32 }
+
+pub fn mmd_no_text() -> kit.MmdText { kit.MmdText { text: "", w: 0.0, h: 0.0 } }
+
+pub fn mmd_copy(m: kit.MmdText) -> kit.MmdText { kit.MmdText { text: m.text.clone(), w: m.w, h: m.h } }
+
+/// Measures `text`, wrapped at spaces to at most `most` points.
+pub fn mmd_measure_wrap(text: str, font: kit.MmdFont, most: f32, measure: |str, ui.Font| -> f32) -> kit.MmdText {
+    if text.len() == 0 { return kit.mmd_no_text() }
+    let face = kit.MmdFont.face(font)
+    let lines: Vec<str> = Vec.new()
+    for part in text.split("\n") {
+        if measure(part, face) <= most {
+            lines.push(part.clone())
+        } else {
+            let line = ""
+            for word in part.split(" ") {
+                let next = if line.len() == 0 { word.clone() } else { "$line $word" }
+                if line.len() > 0 && measure(next.clone(), face) > most {
+                    lines.push(line.clone())
+                    line = word.clone()
+                } else {
+                    line = next
+                }
+            }
+            if line.len() > 0 { lines.push(line) }
+        }
+    }
+    let wide: f32 = 0.0
+    let joined = ""
+    for i in 0..lines.len() {
+        wide = std.f32.max(wide, measure(lines[i].clone(), face))
+        let line = lines[i].clone()
+        joined = if i == 0 { line } else { "$joined\n$line" }
+    }
+    kit.MmdText { text: joined, w: wide, h: lines.len().to_f32() * font.line }
+}
+
+/// Measures a label, which wraps past 200 points.
+pub fn mmd_measure(text: str, font: kit.MmdFont, measure: |str, ui.Font| -> f32) -> kit.MmdText {
+    kit.mmd_measure_wrap(text, font, 200.0, measure)
+}
+
+// ---- Colours ----
+
+/// A linear sRGB colour from OKLCH.
+pub fn mmd_oklch(l: f32, c: f32, h: f32) -> ui.Color {
+    let turn = h * std.f32.TAU / 360.0
+    let a = c * turn.cos()
+    let b = c * turn.sin()
+    let x = l + 0.39633778 * a + 0.21580376 * b
+    let y = l - 0.105561346 * a - 0.06385417 * b
+    let z = l - 0.08948418 * a - 1.2914855 * b
+    let x3 = x * x * x
+    let y3 = y * y * y
+    let z3 = z * z * z
+    ui.Color {
+        r: std.f32.clamp(4.0767417 * x3 - 3.3077116 * y3 + 0.23096993 * z3, 0.0, 1.0),
+        g: std.f32.clamp(-1.268438 * x3 + 2.6097574 * y3 - 0.34131938 * z3, 0.0, 1.0),
+        b: std.f32.clamp(-0.0041960864 * x3 - 0.7034186 * y3 + 1.7076147 * z3, 0.0, 1.0),
+        a: 1.0,
+    }
+}
+
+priv fn mmd_cube_root(v: f32) -> f32 { if v <= 0.0 { 0.0 } else { std.f32.pow(v, 1.0 / 3.0) } }
+
+/// The OKLab lightness of a colour.
+pub fn mmd_lightness(c: ui.Color) -> f32 {
+    let l = mmd_cube_root(0.41222146 * c.r + 0.53633255 * c.g + 0.051445995 * c.b)
+    let m = mmd_cube_root(0.2119035 * c.r + 0.6806995 * c.g + 0.10739696 * c.b)
+    let s = mmd_cube_root(0.08830246 * c.r + 0.28183763 * c.g + 0.6299787 * c.b)
+    0.21045426 * l + 0.7936178 * m - 0.004072047 * s
+}
+
+pub fn mmd_alpha(c: ui.Color, a: f32) -> ui.Color { ui.Color.with_alpha(c, a) }
+
+/// The hue of series `i`.
+pub fn mmd_hue(i: u64) -> f32 {
+    let hues = [255.0f32, 25.0, 150.0, 70.0, 305.0, 195.0, 350.0, 110.0, 280.0, 170.0, 45.0, 225.0]
+    hues[i % 12]
+}
+
+/// A series' solid colour: pie slices, lines, swatches.
+pub fn mmd_solid(s: kit.MmdStyle, h: f32) -> ui.Color {
+    if s.dark { kit.mmd_oklch(0.62, 0.12, h) } else { kit.mmd_oklch(0.72, 0.12, h) }
+}
+
+/// A series' quiet fill.
+pub fn mmd_soft(s: kit.MmdStyle, h: f32) -> ui.Color {
+    if s.dark { kit.mmd_oklch(0.38, 0.07, h) } else { kit.mmd_oklch(0.9, 0.05, h) }
+}
+
+/// A series' outline, for `mmd_soft` fills.
+pub fn mmd_strong(s: kit.MmdStyle, h: f32) -> ui.Color {
+    if s.dark { kit.mmd_oklch(0.7, 0.12, h) } else { kit.mmd_oklch(0.56, 0.13, h) }
+}
+
+/// Text that reads on `fill`.
+pub fn mmd_ink_on(fill: ui.Color) -> ui.Color {
+    if kit.mmd_lightness(fill) > 0.6 { kit.mmd_oklch(0.22, 0.01, 260.0) } else { kit.mmd_oklch(0.97, 0.005, 260.0) }
+}
+
+/// `top` over an opaque `bottom`, blended in sRGB values.
+pub fn mmd_over(top: ui.Color, bottom: ui.Color) -> ui.Color {
+    if top.a >= 1.0 { return top }
+    ui.Color.over_srgb(bottom, ui.Color.with_alpha(top, 1.0), top.a)
+}
+
+/// Mixes two colours in OKLab, `t` of the way from `a` to `b`.
+pub fn mmd_oklab_mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color {
+    let al = mmd_cube_root(0.41222146 * a.r + 0.53633255 * a.g + 0.051445995 * a.b)
+    let am = mmd_cube_root(0.2119035 * a.r + 0.6806995 * a.g + 0.10739696 * a.b)
+    let as_ = mmd_cube_root(0.08830246 * a.r + 0.28183763 * a.g + 0.6299787 * a.b)
+    let bl = mmd_cube_root(0.41222146 * b.r + 0.53633255 * b.g + 0.051445995 * b.b)
+    let bm = mmd_cube_root(0.2119035 * b.r + 0.6806995 * b.g + 0.10739696 * b.b)
+    let bs = mmd_cube_root(0.08830246 * b.r + 0.28183763 * b.g + 0.6299787 * b.b)
+    let l = al + (bl - al) * t
+    let m = am + (bm - am) * t
+    let s = as_ + (bs - as_) * t
+    let x = l * l * l
+    let y = m * m * m
+    let z = s * s * s
+    ui.Color {
+        r: std.f32.clamp(4.0767417 * x - 3.3077116 * y + 0.23096993 * z, 0.0, 1.0),
+        g: std.f32.clamp(-1.268438 * x + 2.6097574 * y - 0.34131938 * z, 0.0, 1.0),
+        b: std.f32.clamp(-0.0041960864 * x - 0.7034186 * y + 1.7076147 * z, 0.0, 1.0),
+        a: a.a,
+    }
+}
+
+/// `top` over an opaque `bottom`, composited in linear light, as `over_color` of the canvas does.
+pub fn mmd_over_linear(top: ui.Color, bottom: ui.Color) -> ui.Color {
+    let a = std.f32.clamp(top.a, 0.0, 1.0)
+    ui.Color { r: top.r * a + bottom.r * (1.0 - a), g: top.g * a + bottom.g * (1.0 - a), b: top.b * a + bottom.b * (1.0 - a), a: 1.0 }
+}
+
+// ---- Geometry ----
+
+pub fn mmd_pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+pub fn mmd_dist(a: ui.canvas.Pt, b: ui.canvas.Pt) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    (dx * dx + dy * dy).sqrt()
+}
+
+pub fn mmd_lerp(a: ui.canvas.Pt, b: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    kit.mmd_pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+pub fn mmd_unit(a: ui.canvas.Pt, b: ui.canvas.Pt) -> ui.canvas.Pt {
+    let d = std.f32.max(kit.mmd_dist(a, b), 0.000001)
+    kit.mmd_pt((b.x - a.x) / d, (b.y - a.y) / d)
+}
+
+pub fn mmd_bezier(a: ui.canvas.Pt, c1: ui.canvas.Pt, c2: ui.canvas.Pt, b: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    let u = 1.0 - t
+    let k0 = u * u * u
+    let k1 = 3.0 * u * u * t
+    let k2 = 3.0 * u * t * t
+    let k3 = t * t * t
+    kit.mmd_pt(k0 * a.x + k1 * c1.x + k2 * c2.x + k3 * b.x, k0 * a.y + k1 * c1.y + k2 * c2.y + k3 * b.y)
+}
+
+/// A curve from `a` to `b` that leaves and arrives level (or upright).
+pub fn mmd_s_curve(a: ui.canvas.Pt, b: ui.canvas.Pt, upright: bool) -> Vec<ui.canvas.Pt> {
+    let mx = (a.x + b.x) / 2.0
+    let my = (a.y + b.y) / 2.0
+    let c1 = if upright { kit.mmd_pt(a.x, my) } else { kit.mmd_pt(mx, a.y) }
+    let c2 = if upright { kit.mmd_pt(b.x, my) } else { kit.mmd_pt(mx, b.y) }
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..=20 { out.push(kit.mmd_bezier(a, c1, c2, b, i.to_f32() / 20.0)) }
+    out
+}
+
+/// An ellipse's arc from `a0` to `a1` degrees, clockwise on screen.
+pub fn mmd_arc(c: ui.canvas.Pt, rx: f32, ry: f32, a0: f32, a1: f32, steps: u64) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..=steps {
+        let a = (a0 + (a1 - a0) * i.to_f32() / steps.to_f32()) * std.f32.TAU / 360.0
+        out.push(kit.mmd_pt(c.x + rx * a.cos(), c.y + ry * a.sin()))
+    }
+    out
+}
+
+pub fn mmd_ellipse(c: ui.canvas.Pt, rx: f32, ry: f32) -> Vec<ui.canvas.Pt> {
+    let all = kit.mmd_arc(c, rx, ry, 0.0, 360.0, 48)
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..48 { out.push(all[i]) }
+    out
+}
+
+/// A rectangle from `x0`, `y0` to `x1`, `y1` with corners of radius `r0`, as a polygon.
+pub fn mmd_rounded_rect(x0: f32, y0: f32, x1: f32, y1: f32, r0: f32) -> Vec<ui.canvas.Pt> {
+    let r = std.f32.max(std.f32.min(r0, std.f32.min((x1 - x0) / 2.0, (y1 - y0) / 2.0)), 0.0)
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    if r < 0.5 {
+        out.push(kit.mmd_pt(x0, y0))
+        out.push(kit.mmd_pt(x1, y0))
+        out.push(kit.mmd_pt(x1, y1))
+        out.push(kit.mmd_pt(x0, y1))
+        return out
+    }
+    let centres = [kit.mmd_pt(x1 - r, y0 + r), kit.mmd_pt(x1 - r, y1 - r), kit.mmd_pt(x0 + r, y1 - r), kit.mmd_pt(x0 + r, y0 + r)]
+    let starts = [-90.0f32, 0.0, 90.0, 180.0]
+    for k in 0..4 {
+        for i in 0..=6 {
+            let a = (starts[k] + 90.0 * i.to_f32() / 6.0) * std.f32.TAU / 360.0
+            out.push(kit.mmd_pt(centres[k].x + r * a.cos(), centres[k].y + r * a.sin()))
+        }
+    }
+    out
+}
+
+pub fn mmd_points(pts: [ui.canvas.Pt]) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..pts.len() { out.push(pts[i]) }
+    out
+}
+
+/// A filled arrowhead with its tip at `tip`, along the unit vector `dir`.
+pub fn mmd_arrowhead(tip: ui.canvas.Pt, dir: ui.canvas.Pt, len: f32, width: f32) -> Vec<ui.canvas.Pt> {
+    let bx = tip.x - dir.x * len
+    let by = tip.y - dir.y * len
+    let nx = -dir.y * width / 2.0
+    let ny = dir.x * width / 2.0
+    kit.mmd_points([tip, kit.mmd_pt(bx + nx, by + ny), kit.mmd_pt(bx - nx, by - ny)])
+}
+
+/// A diamond head with its tip at `tip`, along `dir`.
+pub fn mmd_diamond_head(tip: ui.canvas.Pt, dir: ui.canvas.Pt, len: f32, width: f32) -> Vec<ui.canvas.Pt> {
+    let mx = tip.x - dir.x * len / 2.0
+    let my = tip.y - dir.y * len / 2.0
+    let nx = -dir.y * width / 2.0
+    let ny = dir.x * width / 2.0
+    kit.mmd_points([tip, kit.mmd_pt(mx + nx, my + ny), kit.mmd_pt(tip.x - dir.x * len, tip.y - dir.y * len), kit.mmd_pt(mx - nx, my - ny)])
+}
+
+/// A smooth curve through `pts` (Catmull-Rom, as flattened cubics).
+pub fn mmd_smooth(pts: [ui.canvas.Pt]) -> Vec<ui.canvas.Pt> {
+    let n = pts.len()
+    if n < 3 { return kit.mmd_points(pts) }
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    out.push(pts[0])
+    for i in 0..n - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        let ta = mmd_tangent(pts, i)
+        let tb = mmd_tangent(pts, i + 1)
+        let c1 = kit.mmd_pt(a.x + ta.x / 3.0, a.y + ta.y / 3.0)
+        let c2 = kit.mmd_pt(b.x - tb.x / 3.0, b.y - tb.y / 3.0)
+        let long = kit.mmd_dist(a, c1) + kit.mmd_dist(c1, c2) + kit.mmd_dist(c2, b)
+        let steps = std.f32.clamp(std.f32.ceil(long / 4.0), 2.0, 48.0).to_u64()
+        for s in 1..=steps { out.push(kit.mmd_bezier(a, c1, c2, b, s.to_f32() / steps.to_f32())) }
+    }
+    out
+}
+
+priv fn mmd_tangent(pts: [ui.canvas.Pt], i: u64) -> ui.canvas.Pt {
+    let n = pts.len()
+    let a = if i == 0 { pts[0] } else if i == n - 1 { pts[n - 2] } else { pts[i - 1] }
+    let b = if i == 0 { pts[1] } else if i == n - 1 { pts[n - 1] } else { pts[i + 1] }
+    let k = if i == 0 || i == n - 1 { 1.0 } else { 0.5 }
+    kit.mmd_pt((b.x - a.x) * k, (b.y - a.y) * k)
+}

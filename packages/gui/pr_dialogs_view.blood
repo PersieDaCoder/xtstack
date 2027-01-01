@@ -1,164 +1,369 @@
 /// Ported from `pull_requests/pr_dialogs_view.rs`: the merge dialog and the new pull request dialog.
 namespace gui
 
+const PR_PULL_W: f32 = 680.0
+
+/// The edits of the fields of the two dialogs.
+pub enum PrFormMsg {
+    MergeMessage(ui.FieldChange),
+    Title(ui.FieldChange),
+    Description(ui.FieldChange),
+    /// The text of the comment that is written in the composer of a pull request.
+    Comment(ui.FieldChange),
+    WorkItems(ui.FieldChange),
+    Person(ui.FieldChange),
+    /// The reviewer search of the overview (true) or the link box of the activity page.
+    PageField(bool, ui.FieldChange),
+    /// The search field of the source or of the target branch.
+    Branch(bool, ui.FieldChange),
+    /// Copy, cut or paste in the text area with this key: the merge message or the description.
+    Clip(str, ui.EditKey),
+    /// The text that the window read from the clipboard for the text area with this key.
+    Pasted(str, str),
+}
+
+pub fn on_pr_form(mut s: App, move msg: PrFormMsg, mut tx: Tx) {
+    match move msg {
+        .MergeMessage(change) => pr_area_change(mut s, "merge-message", change),
+        .Description(change) => pr_area_change(mut s, "pull-description", change),
+        .Comment(change) => pr_area_change(mut s, COMPOSE_KEY, change),
+        .Title(change) => pr_new_field(mut s, change, { n, c => let _ = n.title.apply_change(c) }),
+        .WorkItems(change) => pr_new_field(mut s, change, { n, c => let _ = n.items.apply_change(c) }),
+        .Person(change) => {
+            pr_new_field(mut s, change, { n, c => let _ = n.person.apply_change(c) })
+            s.seek_pull_person(mut tx)
+        },
+        .PageField(reviewer, change) => {
+            if reviewer {
+                let _ = s.pulls.person.apply_change(change)
+                s.seek_reviewer(mut tx)
+            } else {
+                let _ = s.pulls.link.apply_change(change)
+            }
+        },
+        .Branch(source, change) => {
+            if source {
+                pr_new_field(mut s, change, { n, c => let _ = n.branch.apply_change(c) })
+            } else {
+                pr_new_field(mut s, change, { n, c => let _ = n.onto.apply_change(c) })
+            }
+            s.seek_branch(source, mut tx)
+        },
+        .Clip(key, edit) => pr_clip(mut s, key, edit, mut tx),
+        .Pasted(key, text) => {
+            let area = pr_area(s, key)
+            let change = ui.FieldChange { operation: .Paste, selection: area.range(), text: text.replace("\r\n", "\n") }
+            if area.apply(change) { pr_area_store(mut s, key, move area) }
+        },
+    }
+}
+
+priv fn pr_new_field(mut s: App, move change: ui.FieldChange, apply: fn(mut NewPull, ui.FieldChange) -> ()) {
+    if s.pulls.new is .Some(got) {
+        let form = got.clone()
+        apply(mut form, change)
+        s.pulls.new = .Some(form)
+    }
+}
+
+/// The text area with this key, with its undo history.
+priv fn pr_area(s: App, key: str) -> poraui.TextAreaState {
+    let text = if key == COMPOSE_KEY {
+        if s.compose is .Some(c) { c.body.value.clone() } else { "" }
+    } else if key == "merge-message" {
+        if s.pulls.merge is .Some(m) { m.message.value.clone() } else { "" }
+    } else if s.pulls.new is .Some(n) { n.description.value.clone() } else { "" }
+    area_of(s, key, text)
+}
+
+priv fn pr_area_store(mut s: App, key: str, move area: poraui.TextAreaState) {
+    let text = area.value().to_owned()
+    s.areas.insert(key.clone(), move area)
+    if key == COMPOSE_KEY {
+        if s.compose is .Some(got) {
+            let c = got.clone()
+            c.body.value = text
+            s.compose = .Some(c)
+        }
+    } else if key == "merge-message" {
+        if s.pulls.merge is .Some(got) {
+            let form = got.clone()
+            form.message.value = text
+            s.pulls.merge = .Some(form)
+        }
+    } else if s.pulls.new is .Some(got) {
+        let form = got.clone()
+        form.description.value = text
+        s.pulls.new = .Some(form)
+    }
+}
+
+priv fn pr_area_change(mut s: App, key: str, move change: ui.FieldChange) {
+    let area = pr_area(s, key)
+    let _ = area.apply(change)
+    pr_area_store(mut s, key, move area)
+}
+
+/// PoraUI leaves copy, cut and paste to the app. Only the window can read the clipboard, so a
+/// paste comes back as `PrFormMsg.Pasted`.
+priv fn pr_clip(mut s: App, key: str, edit: ui.EditKey, mut tx: Tx) {
+    if edit == .Paste {
+        tx.window.push(.PasteForm(key.clone()))
+        return
+    }
+    let area = pr_area(s, key)
+    let sel = area.range()
+    let text = area.value()[std.num.min(sel.anchor, sel.caret)..std.num.max(sel.anchor, sel.caret)].clone()
+    if text.is_empty() { return }
+    tx.put_clipboard(text)
+    if edit == .Cut && area.apply(ui.FieldChange { operation: .Paste, selection: sel, text: "" }) {
+        pr_area_store(mut s, key, move area)
+    }
+}
+
+priv fn pr_area_keys(area: str, e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Key { key, .. } {
+        // Cmd and Enter open the review, as from a field of one line. The text would take them otherwise.
+        if key == .Enter && e.mods.cmd && area != COMPOSE_KEY { return .Send(Msg.Key(KeyPress { key: .Enter, mods: ui.Mods { cmd: true } })) }
+        let edit = ui.edit_key(key, e.mods)
+        if edit is .Copy | .Cut | .Paste { return .Send(Msg.Pulls(.Form(.Clip(area.clone(), edit)))) }
+    }
+    .Pass
+}
+
+/// A one-line text field of the overview and activity pages: the reviewer search and the box that links work items.
+/// It is the field of the dialogs, as in Rust. Return in the link box plans the link.
+pub fn pr_text_input(mut v: ui.View<Msg>, theme: kit.Theme, key: str, hint: str, f: ui.TextField) {
+    let reviewer = key == "reviewer-search"
+    let name = if reviewer { "Add a reviewer" } else { "Link work items" }
+    let enter: Option<Msg> = if reviewer { .None } else { .Some(Msg.Pulls(.PlanLinkItems)) }
+    form_entry(mut v, key, name, hint, f, false, theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.Form(.PageField(reviewer, change))) }, enter)
+}
+
 /// True when a change of the pull request is still open: the conflicts of its merge.
 pub fn pr_has_conflicts(o: core.PrOverview) -> bool {
     if o.merge.is_empty() { o.pr.conflicts } else { o.merge == "conflicts" }
 }
 
-/// A one-line text field of a dialog. Its edits come back as `Msg.Nothing` until the field message exists.
-pub fn pr_text_input(mut v: ui.View<Msg>, theme: kit.Theme, key: str, name: str, f: ui.TextField) {
-    kit.text_input(mut v, key, name, f, theme, |move _c: ui.FieldChange| -> Msg { Msg.Nothing })
+/// A pressable row of the branches or of the people: 28 pt, a soft fill on hover.
+priv fn pr_hit_row(mut v: ui.View<Msg>, theme: kit.Theme, key: str, name: str, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let t = theme.tone
+    let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), radius: kit.CORNER_ROW, focus_for: v.scope_id().child(key) })
+    v.stack("${key}-box", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }, |mut v| {
+        v.row("${key}-cells", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_SM, align: .Center, pad: ui.Insets.xy(kit.SPACE_SM, 0.0) }, |mut v| {
+            v.decorative()
+            body(mut v)
+        })
+        v.button_box(key, "", .Fill, .Fill, press, move msg)
+        v.describe_label(name)
+    })
 }
 
 /// The merge dialog: the merge type, what still blocks the merge, the merge options and the merge message.
 pub fn merge_dialog(s: App, cx: Cx, mut v: ui.View<Msg>) {
     if s.plan.is_some() { return }
-    if s.pulls.merge.is_none() { return }
-    if s.pulls.overview.is_none() { return }
     let .Some(merge) = s.pulls.merge.clone() else { return }
     let .Some(o) = s.pulls.overview.clone() else { return }
     let t = cx.theme.tone
     let conflicts = pr_has_conflicts(o.clone())
     let waiting: Vec<str> = []
-    for c in o.blockers() {
-        waiting.push(c.name.clone())
-    }
+    for c in o.blockers() { waiting.push(c.name.clone()) }
     let title = if merge.auto { "Auto-complete" } else { "Complete" }
     let into = "${o.pr.source_branch} into ${o.pr.target_branch}"
-    kit.dialog(mut v, "merge", title, 560.0, cx.theme, Msg.Nothing, |mut v| {
-        kit.dialog_body(mut v, "merge-body", |mut v| {
-            let into_st = v.style(ui.Style { font: kit.body_long_font(), color: .Some(t.ink) })
-            v.text_box("merge-into", into, .Fill, .Hug, into_st)
+    let kind = strategy_name(merge.strategy)
+    form_dialog(mut v, cx, "merge", title, 560.0, Msg.Pulls(.CloseMerge), |mut v| {
+        v.col("merge-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 } }, |mut v| {
+            form_text(mut v, "merge-into", into, kit.body_long_font(), t.ink)
             if conflicts {
-                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
-                v.text_box("merge-conflicts", "Merge conflicts: this pull request cannot merge until they are resolved.", .Fill, .Hug, st)
+                form_text(mut v, "merge-conflicts", "Merge conflicts: this pull request cannot merge until they are resolved.", kit.body_font(), t.danger)
             }
-            if waiting.len() > 0 {
-                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
-                v.text_box("merge-waiting", "Not passed yet: ${std.text.join(waiting.clone(), ", ")}.", .Fill, .Hug, st)
+            if !waiting.is_empty() {
+                form_text(mut v, "merge-waiting", "Not passed yet: ${std.text.join(waiting.clone(), ", ")}.", kit.body_font(), t.second)
             }
             kit.fact(mut v, "merge-type-fact", "Merge type", cx.theme, |mut v| {
-                kit.menu_trigger(mut v, "merge-type", "", strategy_name(merge.strategy), false, cx.theme, Msg.Nothing)
+                // The closed picker is as wide as its words, its chevron and its insets.
+                let wide = kit.measure(mut v, kind, kit.body_font()) + 34.0
+                v.col("merge-type-wide", ui.Box { w: .Fixed { pt: wide }, h: .Hug }, |mut v| {
+                    form_menu(s, cx, mut v, "merge-type", "Merge type", kind, false)
+                })
             })
-            kit.check_line(mut v, "merge-delete", "Delete source branch", merge.delete_source, Msg.Nothing, cx.theme)
-            kit.check_line(mut v, "merge-close", "Complete linked work items", merge.close_items, Msg.Nothing, cx.theme)
-            pr_label(mut v, cx.theme, "merge-message-label", "Merge message")
-            pr_text_input(mut v, cx.theme, "merge-message", "Merge message", merge.message)
+            kit.check_line(mut v, "merge-delete", "Delete source branch", merge.delete_source, Msg.Pulls(.ToggleMergeDelete), cx.theme)
+            kit.check_line(mut v, "merge-close", "Complete linked work items", merge.close_items, Msg.Pulls(.ToggleMergeClose), cx.theme)
+            v.col("merge-message-part", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                form_text(mut v, "merge-message-label", "Merge message", kit.label_font(), t.second)
+                form_area(mut v, "merge-message", "Merge message", "Empty uses the usual message of the service", area_of(s, "merge-message", merge.message.value), 520.0, 2, 8, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.Form(.MergeMessage(change))) }, |e: ui.InputEvent| -> ui.Reply<Msg> { pr_area_keys("merge-message", e) })
+            })
         })
-        kit.dialog_foot(mut v, "merge-foot", |mut v| {
-            kit.quiet(mut v, "merge-cancel", "Cancel", cx.theme, Msg.Nothing)
-            kit.pill(mut v, "merge-review", "Review", kit.Look.Primary, cx.theme, Msg.Pulls(.PlanMerge))
-        })
+    }, |mut v| {
+        v.spacer("merge-grow", .Fill, .Hug)
+        kit.quiet(mut v, "merge-cancel", "Cancel", cx.theme, Msg.Pulls(.CloseMerge))
+        kit.pill(mut v, "merge-review", "Review", kit.Look.Primary, cx.theme, Msg.Pulls(.PlanMerge))
     })
 }
 
 /// A branch of the new pull request: the chosen one with a Change action, or the search field and the matching branches.
-pub fn pr_branch_box(s: App, mut v: ui.View<Msg>, theme: kit.Theme, key: str, name: str, chosen: str, edit: ui.TextField, source: bool) {
+priv fn pr_branch_box(s: App, mut v: ui.View<Msg>, theme: kit.Theme, key: str, name: str, chosen: str, edit: ui.TextField, source: bool) {
     let t = theme.tone
-    if chosen.len() > 0 {
+    if !chosen.is_empty() {
         kit.fact(mut v, "${key}-fact", name, theme, |mut v| {
             v.row("${key}-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
-                let st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
-                v.text_box("${key}-chosen", chosen, .Hug, .Hug, st)
-                kit.quiet(mut v, "${key}-change", "Change", theme, Msg.Nothing)
+                form_word(mut v, "${key}-chosen", chosen, kit.data_font(), t.ink)
+                kit.quiet(mut v, "${key}-change", "Change", theme, Msg.Pulls(.ClearBranch(source)))
             })
         })
-    } else {
-        let names = s.branches(edit.value.clone())
-        kit.fact(mut v, "${key}-fact", name, theme, |mut v| {
-            v.col("${key}-list", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
-                pr_text_input(mut v, theme, key, name, edit)
-                for i in 0..names.len() {
-                    let pick = Msg.Pulls(.PickBranch(source, i))
-                    kit.press_row(mut v, "${key}-${i}", names[i], theme, pick, |mut v| {
-                        let st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
-                        v.text_box("${key}-${i}-name", names[i], .Fill, .Hug, st)
-                    })
-                }
-            })
-        })
+        return
     }
+    let names = s.branches(edit.value.clone())
+    kit.fact(mut v, "${key}-fact", name, theme, |mut v| {
+        v.col("${key}-list", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            form_entry(mut v, key, name, "Type a part of the branch name", edit, false, theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.Form(.Branch(source, change))) }, .Some(Msg.Pulls(.PickBranch(source, 0))))
+            for i in 0..names.len() {
+                pr_hit_row(mut v, theme, "${key}-${i}", names[i], Msg.Pulls(.PickBranch(source, i)), |mut v| {
+                    form_text(mut v, "${key}-${i}-name", names[i], kit.data_font(), t.ink)
+                })
+            }
+        })
+    })
+}
+
+/// The reviewers of the new pull request: the chosen people, the search field and what it found.
+priv fn pr_pull_people(s: App, mut v: ui.View<Msg>, theme: kit.Theme, np: NewPull) {
+    let t = theme.tone
+    let typed = np.person.value.trim()
+    let long = pr_char_count(typed) >= 2
+    let hits: Vec<core.Person> = []
+    if long {
+        for p in s.match_people(np.place.clone(), typed) {
+            if !p.id.is_empty() && hits.len() < 5 { hits.push(p.clone()) }
+        }
+    }
+    v.col("pull-people", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+        for i in 0..np.reviewers.len() {
+            let person = np.reviewers[i].0.clone()
+            let kind = if np.reviewers[i].1 { "Required" } else { "Optional" }
+            v.row("pull-person-${i}", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                pr_person_line(mut v, theme, "pull-person-${i}-who", person.name.clone(), kit.body_font(), t.ink, 22.0)
+                let frame = v.style(ui.Style { border_w: 1.0, border: .Some(t.outline), radius: kit.CORNER_CHIP, pad: ui.Insets.xy(kit.SPACE_SM, 0.0) })
+                let words = v.style(ui.Style { font: kit.label_font(), color: .Some(t.ink) })
+                let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.05)), radius: kit.CORNER_CHIP })
+                kit.button_frame(mut v, "pull-person-kind-${i}", kind, .Hug, .Fixed { pt: 24.0 }, frame, words, press, Msg.Pulls(.ToggleReviewerRequired(i)))
+                kit.quiet(mut v, "pull-person-remove-${i}", "Remove", theme, Msg.Pulls(.DropPullPerson(i)))
+            })
+        }
+        form_entry(mut v, "pull-person", "Reviewers", "Add a reviewer: type a name", np.person, false, theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.Form(.Person(change))) }, .Some(Msg.Pulls(.TakePullPerson)))
+        if long && hits.is_empty() {
+            kit.note(mut v, "pull-people-note", s.people_note(np.place.clone(), typed), theme)
+        }
+        for i in 0..hits.len() {
+            let label = "${hits[i].name} (${hits[i].unique})"
+            pr_hit_row(mut v, theme, "pull-hit-${i}", label, Msg.Pulls(.AddPullPerson(hits[i].clone())), |mut v| {
+                kit.avatar(mut v, "pull-hit-${i}-face", hits[i].name.clone(), 22.0, theme)
+                form_text(mut v, "pull-hit-${i}-name", label, kit.body_font(), t.ink)
+            })
+        }
+    })
 }
 
 /// The new pull request dialog: the project and the repository, the branches, the texts, the reviewers and the draft flag.
 pub fn create_pr_dialog(s: App, cx: Cx, mut v: ui.View<Msg>) {
-    if s.plan.is_some() { return }
-    if !s.pulls.open { return }
-    if s.pulls.new.is_none() { return }
+    if s.plan.is_some() || !s.pulls.open { return }
     let .Some(np) = s.pulls.new.clone() else { return }
     let t = cx.theme.tone
     let place_text = core.place_name(np.place.org.clone(), np.place.project.clone())
     let repo_caption = if np.repo.is_empty() { "Choose" } else { np.repo.clone() }
     let problem = s.pull_problem()
     let repos_error = s.repos_problem()
-    let typed = np.person.value.trim()
-    let hits: Vec<core.Person> = []
-    if pr_char_count(typed) >= 2 {
-        let found = s.match_people(np.place.clone(), typed)
-        for p in found {
-            if p.id.len() > 0 && hits.len() < 5 { hits.push(p.clone()) }
-        }
-    }
-    let hint_note = if pr_char_count(typed) >= 2 && hits.len() == 0 { s.people_note(np.place.clone(), typed) } else { "" }
-    let show_note = hint_note.len() > 0
-    kit.dialog(mut v, "pull", "New pull request", 680.0, cx.theme, Msg.Pulls(.HidePull), |mut v| {
-        kit.dialog_body(mut v, "pull-body", |mut v| {
+    form_dialog(mut v, cx, "pull", "New pull request", PR_PULL_W, Msg.Pulls(.HidePull), |mut v| {
+        v.col("pull-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 } }, |mut v| {
             kit.fact(mut v, "pull-place-fact", "Project", cx.theme, |mut v| {
-                kit.menu_trigger(mut v, "pull-place", "", place_text, false, cx.theme, Msg.Nothing)
+                form_menu(s, cx, mut v, "pull-place", "Project", place_text, false)
             })
             kit.fact(mut v, "pull-repo-fact", "Repository", cx.theme, |mut v| {
-                kit.menu_trigger(mut v, "pull-repo", "", repo_caption, false, cx.theme, Msg.Nothing)
+                form_menu(s, cx, mut v, "pull-repo", "Repository", repo_caption, false)
             })
             if repos_error is .Some(text) {
-                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
-                v.text_box("pull-repos-error", text, .Fill, .Hug, st)
+                form_text(mut v, "pull-repos-error", text, kit.body_font(), t.danger)
             }
-            if np.repo.len() > 0 {
+            if !np.repo.is_empty() {
                 pr_branch_box(s, mut v, cx.theme, "pull-source", "From", np.source, np.branch, true)
                 pr_branch_box(s, mut v, cx.theme, "pull-target", "Into", np.target, np.onto, false)
             }
             kit.rule(mut v, "pull-rule", cx.theme)
-            pr_text_input(mut v, cx.theme, "pull-title", "Title", np.title)
-            pr_text_input(mut v, cx.theme, "pull-description", "Description", np.description)
-            pr_text_input(mut v, cx.theme, "pull-items", "Work items", np.items)
+            form_input(mut v, "pull-title", "Title", "Enter a title", np.title, false, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.Form(.Title(change))) })
+            form_area(mut v, "pull-description", "Description", "Description in Markdown", area_of(s, "pull-description", np.description.value), PR_PULL_W - 40.0, 4, 14, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.Form(.Description(change))) }, |e: ui.InputEvent| -> ui.Reply<Msg> { pr_area_keys("pull-description", e) })
+            form_input(mut v, "pull-items", "Work items", "Work item IDs", np.items, false, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Pulls(.Form(.WorkItems(change))) })
             kit.fact(mut v, "pull-reviewers", "Reviewers", cx.theme, |mut v| {
-                v.col("pull-people", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
-                    for i in 0..np.reviewers.len() {
-                        let person = np.reviewers[i].0.clone()
-                        let kind = if np.reviewers[i].1 { "Required" } else { "Optional" }
-                        v.row("pull-person-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
-                            pr_person_line(mut v, cx.theme, "pull-person-${i}-who", person.name.clone(), kit.body_font(), t.ink, 22.0)
-                            kit.pill(mut v, "pull-person-kind-${i}", kind, kit.Look.Outline, cx.theme, Msg.Nothing)
-                            kit.quiet(mut v, "pull-person-remove-${i}", "Remove", cx.theme, Msg.Pulls(.PlanRemoveReviewer(person.clone())))
-                        })
-                    }
-                    pr_text_input(mut v, cx.theme, "pull-person", "Reviewers", np.person)
-                    if show_note {
-                        kit.note(mut v, "pull-people-note", hint_note, cx.theme)
-                    }
-                    for i in 0..hits.len() {
-                        let label = "${hits[i].name} (${hits[i].unique})"
-                        let pick = Msg.Pulls(.AddPullPerson(hits[i].clone()))
-                        kit.press_row(mut v, "pull-hit-${i}", label, cx.theme, pick, |mut v| {
-                            kit.avatar(mut v, "pull-hit-${i}-face", hits[i].name.clone(), 22.0, cx.theme)
-                            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
-                            v.text_box("pull-hit-${i}-name", label, .Fill, .Hug, st)
-                        })
-                    }
-                })
+                pr_pull_people(s, mut v, cx.theme, np)
             })
-            kit.check_line(mut v, "pull-draft", "Create as draft", np.draft, Msg.Nothing, cx.theme)
+            kit.check_line(mut v, "pull-draft", "Create as draft", np.draft, Msg.Pulls(.ToggleNewDraft), cx.theme)
         })
-        kit.dialog_foot(mut v, "pull-foot", |mut v| {
-            v.col("pull-problem-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                if problem is .Some(text) {
-                    let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
-                    v.text_box("pull-problem", text, .Fill, .Hug, st)
-                }
-            })
+    }, |mut v| {
+        v.col("pull-problem-col", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            if problem is .Some(text) {
+                form_text(mut v, "pull-problem", text, kit.body_font(), t.second)
+            }
+        })
+        // The help node takes no room: it shares a box with its button, so the foot has no gap for it.
+        v.row("pull-close-box", ui.Box { w: .Hug, h: .Hug }, |mut v| {
             kit.quiet(mut v, "pull-close", "Close", cx.theme, Msg.Pulls(.HidePull))
-            kit.pill_if(mut v, "pull-review", "Review", kit.Look.Primary, problem.is_none(), cx.theme, Msg.Pulls(.PlanPull))
+            kit.help(mut v, "pull-close-tip", "The text is kept", cx.theme)
         })
+        let look = if problem.is_none() { kit.Look.Primary } else { kit.Look.Outline }
+        kit.pill_if(mut v, "pull-review", "Review", look, problem.is_none(), cx.theme, Msg.Pulls(.PlanPull))
     })
+}
+
+/// The choices of the pickers of the two dialogs, for the menu of a field: the key and the label.
+pub fn pr_menu_items(s: App, key: str) -> Vec<poraui.Item> {
+    let out: Vec<poraui.Item> = []
+    if key == "merge-type" {
+        if s.pulls.overview is .Some(o) {
+            for i in 0..o.strategies.len() { out.push(poraui.Item { key: "${i}", label: strategy_name(o.strategies[i]) }) }
+        }
+    } else if key == "pull-place" {
+        let shown = s.projects_for(.PrList)
+        for i in 0..shown.len() { out.push(poraui.Item { key: "${i}", label: core.place_name(shown[i].org.clone(), shown[i].project.clone()) }) }
+    } else if key == "pull-repo" {
+        for r in s.pull_repos() { out.push(poraui.Item { key: r.name.clone(), label: r.name.clone() }) }
+    }
+    out
+}
+
+/// The choice that the picker has now.
+pub fn pr_menu_current(s: App, key: str) -> str {
+    if key == "merge-type" {
+        if s.pulls.overview is .Some(o) && s.pulls.merge is .Some(m) {
+            for i in 0..o.strategies.len() {
+                if o.strategies[i] == m.strategy { return "${i}" }
+            }
+        }
+    } else if key == "pull-place" {
+        let shown = s.projects_for(.PrList)
+        if s.pulls.new is .Some(n) {
+            for i in 0..shown.len() {
+                if shown[i].org == n.place.org && shown[i].project == n.place.project { return "${i}" }
+            }
+        }
+    } else if key == "pull-repo" {
+        if s.pulls.new is .Some(n) { return n.repo.clone() }
+    }
+    ""
+}
+
+/// A choice of a picker of the two dialogs. False when the key names another menu.
+pub fn App.pr_menu_pick(mut s: App, key: str, id: str, mut tx: Tx) -> bool {
+    if key == "pull-repo" {
+        s.set_pull_repo(id, mut tx)
+        return true
+    }
+    if key != "merge-type" && key != "pull-place" { return false }
+    let at: Option<u64> = try std.num.parse_u64(id)
+    if at is .Some(i) {
+        if key == "pull-place" {
+            s.set_pull_place(i, mut tx)
+        } else if s.pulls.overview is .Some(o) && i < o.strategies.len() {
+            s.set_merge_strategy(o.strategies[i], mut tx)
+        }
+    }
+    true
 }
