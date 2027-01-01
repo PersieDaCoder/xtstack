@@ -1,0 +1,126 @@
+/// The completion scripts of the shells that the cli package does not know: PowerShell and Elvish. They have the
+/// commands and the options of the help pages, in the layout that the Rust program writes.
+namespace xtcli
+
+/// A word that a shell offers, and what it is.
+pub struct Offer { word: str, about: str, option: bool }
+
+/// The place of one command in a script, such as `xtstack;pr;list`, and what the shell offers there.
+pub struct OfferPlace { path: str, offers: Vec<Offer> }
+
+const HELP_ABOUT: str = "Print this message or the help of the given subcommand(s)"
+
+/// The parts of a text before and after the first `mark`, or the whole text and nothing.
+priv fn cut(text: str, mark: str) -> (str, str) {
+    let parts: Option<std.text.Pair> = try text.split_once(mark)
+    match parts {
+        .Some(p) => (p.before.clone(), p.after.clone()),
+        .None => (text.clone(), ""),
+    }
+}
+
+/// The words of a help page whose lines are not wrapped. An option with a short form gives two.
+pub fn page_offers(page: str) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    let commands: bool = false
+    let options: bool = false
+    for line in page.split("\n") {
+        if !line.starts_with(" ") {
+            if line.ends_with(":") {
+                commands = line == "Commands:"
+                options = line.ends_with("Options:")
+            }
+            continue
+        }
+        if !commands && !options { continue }
+        let row: str = line.trim().clone()
+        if options && !row.starts_with("-") { continue }
+        let (names, about) = cut(row, "  ")
+        about = about.trim().clone()
+        // The page adds where a value comes from. The Rust scripts do not have that part.
+        for note in [" [env: ", " [default: ", " [possible values: "] {
+            about = cut(about, note).0
+        }
+        for name in names.split(", ") {
+            let word: str = cut(name, " ").0
+            // An option without a description shows its name, as in Rust.
+            let says: str = if about.is_empty() { word.replace("--", "") } else { about.clone() }
+            out.push(Offer { word, about: says, option: options })
+        }
+    }
+    out
+}
+
+/// What a command offers, from its help page.
+priv fn offers_of(spec: cli.Spec, cmd: cli.CmdId) -> Vec<Offer> {
+    page_offers(cli.help(spec, cmd, cli.HelpLevel.Short))
+}
+
+/// Whether the command has commands of its own.
+pub fn is_group(spec: cli.Spec, cmd: cli.CmdId) -> bool {
+    offers_of(spec, cmd).any({ o => !o.option })
+}
+
+/// Adds the place of `cmd` and the places below it. `words_only` leaves the options out, as after `help`.
+priv fn add_places(spec: cli.Spec, cmd: cli.CmdId, path: str, words_only: bool, mut out: Vec<OfferPlace>) {
+    let offers: Vec<Offer> = []
+    let names: Vec<str> = []
+    for o in offers_of(spec, cmd) {
+        if !o.option { names.push(o.word.clone()) }
+        if !o.option || !words_only { offers.push(Offer { word: o.word.clone(), about: o.about.clone(), option: o.option }) }
+    }
+    let group: bool = names.len() > 0
+    if group && (!words_only || path.ends_with(";help")) { offers.push(Offer { word: "help", about: HELP_ABOUT, option: false }) }
+    out.push(OfferPlace { path: path.clone(), offers })
+    for name in names {
+        if spec.find_child(cmd, name) is .Some(child) { add_places(spec, child, "${path};${name}", words_only, mut out) }
+    }
+    if group && !words_only { add_places(spec, cmd, "${path};help", true, mut out) }
+    if group && words_only && path.ends_with(";help") { out.push(OfferPlace { path: "${path};help", offers: [] }) }
+}
+
+/// Every place of the program, with what the shell offers there.
+pub fn offer_places() -> Vec<OfferPlace> {
+    let spec: cli.Spec = cli.describe<Cli>("xtstack")
+    spec.wrap = 100000
+    let out: Vec<OfferPlace> = []
+    add_places(spec, cli.ROOT_CMD, "xtstack", false, mut out)
+    out
+}
+
+/// A text between single quotes. Both shells write a quote in it twice.
+priv fn quoted(text: str) -> str { "'${text.replace("'", "''")}'" }
+
+/// The script for PowerShell.
+pub fn powershell_script() -> str {
+    let out: str = POWERSHELL_HEAD
+    for place in offer_places() {
+        out.push("        ${quoted(place.path)} {\n")
+        for o in place.offers {
+            let kind: str = if o.option { "ParameterName" } else { "ParameterValue" }
+            // PowerShell takes -v and -V as one name, so a capital has a space after it in the list.
+            let shown: str = if o.word == "-V" { "-V " } else { o.word.clone() }
+            out.push("            [CompletionResult]::new(${quoted(o.word)}, ${quoted(shown)}, [CompletionResultType]::${kind}, ${quoted(o.about)})\n")
+        }
+        out.push("            break\n        }\n")
+    }
+    out.push(POWERSHELL_END)
+    out
+}
+
+/// The script for Elvish.
+pub fn elvish_script() -> str {
+    let out: str = ELVISH_HEAD
+    for place in offer_places() {
+        out.push("        &${quoted(place.path)}= {\n")
+        for o in place.offers { out.push("            cand ${o.word} ${quoted(o.about)}\n") }
+        out.push("        }\n")
+    }
+    out.push(ELVISH_END)
+    out
+}
+
+const POWERSHELL_HEAD: str = "\nusing namespace System.Management.Automation\nusing namespace System.Management.Automation.Language\n\nRegister-ArgumentCompleter -Native -CommandName 'xtstack' -ScriptBlock {\n    param($$wordToComplete, $$commandAst, $$cursorPosition)\n\n    $$commandElements = $$commandAst.CommandElements\n    $$command = @(\n        'xtstack'\n        for ($$i = 1; $$i -lt $$commandElements.Count; $$i++) {\n            $$element = $$commandElements[$$i]\n            if ($$element -isnot [StringConstantExpressionAst] -or\n                $$element.StringConstantType -ne [StringConstantType]::BareWord -or\n                $$element.Value.StartsWith('-') -or\n                $$element.Value -eq $$wordToComplete) {\n                break\n        }\n        $$element.Value\n    }) -join ';'\n\n    $$completions = @(switch ($$command) {\n"
+const POWERSHELL_END: str = "    })\n\n    $$completions.Where{ $$_.CompletionText -like \"$$wordToComplete*\" } |\n        Sort-Object -Property ListItemText\n}\n"
+const ELVISH_HEAD: str = "\nuse builtin;\nuse str;\n\nset edit:completion:arg-completer[xtstack] = {|@words|\n    fn spaces {|n|\n        builtin:repeat $$n ' ' | str:join ''\n    }\n    fn cand {|text desc|\n        edit:complex-candidate $$text &display=$$text' '(spaces (- 14 (wcswidth $$text)))$$desc\n    }\n    var command = 'xtstack'\n    for word $$words[1..-1] {\n        if (str:has-prefix $$word '-') {\n            break\n        }\n        set command = $$command';'$$word\n    }\n    var completions = [\n"
+const ELVISH_END: str = "    ]\n    $$completions[$$command]\n}\n"
