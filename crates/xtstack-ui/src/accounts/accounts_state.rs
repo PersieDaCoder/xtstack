@@ -294,7 +294,7 @@ impl App {
                 let token = flow.as_ref().map_or("token", |f| f.provider.token_name());
                 let name = flow.and_then(|f| f.verdict).map(|v| format!("{} on {}", v.account, org_name(&v.org))).unwrap_or_default();
                 self.notice = Some(if demo.is_empty() {
-                    format!("Saved {name}. The {token} is in the {}.", crate::widgets::controls::vault())
+                    format!("Saved {name}. The {token} is in the {}.", xtstack_kit::controls::vault())
                 } else {
                     format!("{demo}{name} is in this window only.")
                 });

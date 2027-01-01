@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use rune::{TextEdit, Tx};
-use rune_kit::diff::{Annotation, LineRef, Side};
+use xtstack_kit::base::diff::{Annotation, LineRef, Side};
 
 use crate::app::App;
 use crate::pull_requests::pr_filter_state::is_open;

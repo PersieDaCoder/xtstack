@@ -1,11 +1,11 @@
 use std::time::Instant;
 
 use rune::Tx;
-use rune_kit::diff::Side;
 use xtstack_core::data::write_dispatch::{Receipt, ReviewReport, Row as Sent, Write};
 use xtstack_core::data::write_edits::{Note, NoteTarget, Review};
 use xtstack_core::data::write_errors::WriteError;
 use xtstack_core::model::Vote;
+use xtstack_kit::base::diff::Side;
 
 use crate::app::{App, vote_label};
 use crate::data::write_queue_state::{Job, Snag};

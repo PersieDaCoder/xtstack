@@ -8,11 +8,11 @@ pub const SANS: &str = "'System Font', 'Segoe UI Variable Text', 'Segoe UI', 'Ad
 /// The face of IDs, paths, dates and code. It ships with the app.
 pub const MONO: &str = "JetBrains Mono";
 
-pub static INTER_FONT: &[u8] = include_bytes!("../../../../assets/fonts/inter-latin-wght-normal.woff2");
-pub static JETBRAINS_FONT: &[u8] = include_bytes!("../../../../assets/fonts/jetbrains-mono-latin-wght-normal.woff2");
-pub static PLEX_SANS_FONT: &[u8] = include_bytes!("../../../../assets/fonts/ibm-plex-sans-latin-wght-normal.woff2");
-pub static PLEX_MONO_400_FONT: &[u8] = include_bytes!("../../../../assets/fonts/ibm-plex-mono-latin-400-normal.woff2");
-pub static PLEX_MONO_500_FONT: &[u8] = include_bytes!("../../../../assets/fonts/ibm-plex-mono-latin-500-normal.woff2");
+pub static INTER_FONT: &[u8] = include_bytes!("../../../assets/fonts/inter-latin-wght-normal.woff2");
+pub static JETBRAINS_FONT: &[u8] = include_bytes!("../../../assets/fonts/jetbrains-mono-latin-wght-normal.woff2");
+pub static PLEX_SANS_FONT: &[u8] = include_bytes!("../../../assets/fonts/ibm-plex-sans-latin-wght-normal.woff2");
+pub static PLEX_MONO_400_FONT: &[u8] = include_bytes!("../../../assets/fonts/ibm-plex-mono-latin-400-normal.woff2");
+pub static PLEX_MONO_500_FONT: &[u8] = include_bytes!("../../../assets/fonts/ibm-plex-mono-latin-500-normal.woff2");
 
 pub static FONTS: &[&[u8]] = &[INTER_FONT, JETBRAINS_FONT, PLEX_SANS_FONT, PLEX_MONO_400_FONT, PLEX_MONO_500_FONT];
 

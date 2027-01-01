@@ -3,16 +3,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rune::{TextEdit, Tx};
-use rune_kit::diff::DiffState;
-use rune_kit::{ComboboxState, FileNode, FileTree, TableState, TreeModel};
 use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::data::write_errors::WriteError;
 use xtstack_core::dates::Day;
 use xtstack_core::model::{Account, Fault, ItemDetail, ItemForm, ItemRef, Person, PrDetail, PullRequest, Snapshot, Thread, Vote, WorkItem};
 use xtstack_core::storage::saved_settings::FontPrefs;
+use xtstack_kit::base::diff::DiffState;
+use xtstack_kit::base::{ComboboxState, FileNode, FileTree, TableState, TreeModel};
 
 use crate::demo;
+use crate::demo::components_state::Showcase;
 use crate::demo::demo_home;
 use crate::shell::project_scope_state::project_choices;
 use crate::work_items::work_list_state::haystack;
@@ -83,6 +84,8 @@ pub enum Screen {
     Board,
     Repos,
     Runs,
+    /// Every component of the UI package. Only the demo has it.
+    Components,
 }
 
 pub type DetailLoader = Arc<dyn Fn(PullRequest) + Send + Sync>;
@@ -233,7 +236,7 @@ pub struct App {
     /// Where Back goes from an item or a pull request that Home or the board opened.
     pub base: Screen,
     /// The view of the board canvas.
-    pub zoom: rune_kit::ZoomPan,
+    pub zoom: xtstack_kit::base::ZoomPan,
     /// The pull request that gets an approval when its changes are here.
     pub(crate) approve_due: Option<String>,
     pub choosers: BTreeMap<Slot, ComboboxState>,
@@ -249,6 +252,8 @@ pub struct App {
     pub agent: Agent,
     pub runs: Runs,
     pub tabs: ProjectTabs,
+    /// What the Components screen of the demo keeps.
+    pub showcase: Showcase,
 }
 
 pub fn key_of(org: &str, id: u32) -> String {
@@ -451,7 +456,7 @@ impl App {
             stale_at: None,
             from_home: false,
             base: Screen::Home,
-            zoom: rune_kit::ZoomPan::new(),
+            zoom: xtstack_kit::base::ZoomPan::new(),
             approve_due: None,
             choosers: BTreeMap::new(),
             choosing: None,
@@ -465,6 +470,7 @@ impl App {
             agent: Agent::default(),
             runs: Runs::default(),
             tabs: ProjectTabs::default(),
+            showcase: Showcase::default(),
         }
     }
 

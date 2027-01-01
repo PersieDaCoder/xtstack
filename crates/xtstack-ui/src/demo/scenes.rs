@@ -10,6 +10,9 @@ use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
 use crate::accounts::accounts_state::{Goal, Step};
 use crate::app::{App, Screen};
 use crate::data::write_queue_state::Snag;
+use crate::demo::chart_canvas_view::Shown;
+use crate::demo::chart_examples::Purpose;
+use crate::demo::components_state::Group;
 use crate::demo::demo_reads;
 use crate::demo::demo_services::{HARBOUR, SIGNAL, WEB, id_of};
 use crate::demo::scene_steps::{
@@ -22,16 +25,52 @@ use crate::pull_requests::pr_filter_state::Tab;
 use crate::pull_requests::pr_page_state::PrPage;
 use crate::pull_requests::pr_review_state::Compose;
 use crate::shell::split_panes_state::Pane;
-use crate::widgets::html_blocks::Fidelity;
 use crate::work_items::field_picker_state::Slot;
 use crate::work_items::work_list_state::Facet;
+use xtstack_kit::html_blocks::Fidelity;
 
 pub type Scene = (&'static str, fn(&mut App));
+
+fn showcase(s: &mut App, group: Group) {
+    s.go(Screen::Components);
+    s.showcase.group = group;
+}
+
+fn charts(s: &mut App, shown: Shown) {
+    showcase(s, Group::Canvas);
+    s.showcase.chart = shown;
+}
 
 pub const ALL: &[Scene] = &[
     ("home", |s| s.go(Screen::Home)),
     ("board", |s| s.go(Screen::Board)),
     ("repos", |s| s.go(Screen::Repos)),
+    ("components-style", |s| showcase(s, Group::Style)),
+    ("components-text", |s| showcase(s, Group::Text)),
+    ("components-buttons", |s| showcase(s, Group::Buttons)),
+    ("components-marks", |s| showcase(s, Group::Marks)),
+    ("components-forms", |s| showcase(s, Group::Forms)),
+    ("components-menus", |s| showcase(s, Group::Menus)),
+    ("components-rows", |s| showcase(s, Group::Rows)),
+    ("components-surfaces", |s| showcase(s, Group::Surfaces)),
+    ("components-tables", |s| showcase(s, Group::Tables)),
+    ("components-files", |s| showcase(s, Group::Files)),
+    ("components-panes", |s| showcase(s, Group::Panes)),
+    ("components-canvas", |s| showcase(s, Group::Canvas)),
+    ("charts-trend", |s| charts(s, Shown::Group(Purpose::Trend))),
+    ("charts-parts", |s| charts(s, Shown::Group(Purpose::Parts))),
+    ("charts-spread", |s| charts(s, Shown::Group(Purpose::Spread))),
+    ("charts-relation", |s| charts(s, Shown::Group(Purpose::Relation))),
+    ("charts-flow", |s| charts(s, Shown::Group(Purpose::Flow))),
+    ("charts-structure", |s| charts(s, Shown::Group(Purpose::Structure))),
+    ("charts-time", |s| charts(s, Shown::Group(Purpose::Time))),
+    ("charts-one", |s| charts(s, Shown::One(2))),
+    ("charts-all", |s| charts(s, Shown::All)),
+    ("components-icons", |s| showcase(s, Group::Icons)),
+    ("components-dialog", |s| {
+        showcase(s, Group::Surfaces);
+        s.showcase.dialog = true;
+    }),
     ("runs", |s| {
         tracked_runs(s);
         s.go(Screen::Runs);
@@ -152,7 +191,7 @@ pub const ALL: &[Scene] = &[
     }),
     ("settings-font-list", |s| {
         settings(s, crate::settings::settings_state::TableTab::Work, ThemeChoice::NightAscent, FontPrefs::default());
-        s.font_picks[0].step(rune_kit::ComboboxEvent::Toggle { current: None });
+        s.font_picks[0].step(xtstack_kit::base::ComboboxEvent::Toggle { current: None });
     }),
     ("work", |_| {}),
     ("bell", |s| {
@@ -273,7 +312,7 @@ pub const ALL: &[Scene] = &[
         s.open_delete();
     }),
     ("project-menu", |s| {
-        s.switcher.step(rune_kit::ComboboxEvent::Toggle { current: Some(crate::shell::project_scope_state::ALL_PROJECTS) });
+        s.switcher.step(xtstack_kit::base::ComboboxEvent::Toggle { current: Some(crate::shell::project_scope_state::ALL_PROJECTS) });
     }),
     ("project-work", |s| s.choose_project("river-demo/Lantern")),
     ("project-empty", |s| {
@@ -314,7 +353,7 @@ pub const ALL: &[Scene] = &[
     }),
     ("tabs-picker", |s| {
         tabs(s, false);
-        s.switcher.step(rune_kit::ComboboxEvent::Toggle { current: Some(crate::app::ALL_PROJECTS) });
+        s.switcher.step(xtstack_kit::base::ComboboxEvent::Toggle { current: Some(crate::app::ALL_PROJECTS) });
     }),
     // Jira has no pull requests, so the screen says so.
     ("tabs-gap", |s| {
@@ -341,7 +380,7 @@ pub const ALL: &[Scene] = &[
     }),
     ("item-picker", |s| {
         item(s, Fidelity::Editable);
-        s.choosers.entry(Slot::Assignee).or_default().step(rune_kit::ComboboxEvent::Toggle { current: None });
+        s.choosers.entry(Slot::Assignee).or_default().step(xtstack_kit::base::ComboboxEvent::Toggle { current: None });
     }),
     ("item-comment", |s| {
         commented(s);

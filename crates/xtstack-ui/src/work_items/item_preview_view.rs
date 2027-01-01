@@ -1,22 +1,26 @@
 use rune::{El, TextEdit, Tx, col, el, row};
-use rune_kit::{Kit, Menu, MenuItem, TextArea, TextAreaMetrics, TextInput};
 use xtstack_core::connectors::provider::{Provider, revision};
 use xtstack_core::connectors::provider::{item_name, org_name};
 use xtstack_core::model::ItemRef;
+use xtstack_kit::base::{Kit, Menu, MenuItem, TextAreaMetrics};
+use xtstack_kit::form_controls::menu_trigger;
+use xtstack_kit::form_controls::text_area;
+use xtstack_kit::form_controls::text_input;
 
 use crate::app::{App, Screen};
-use crate::shell::sync_view::empty;
-use crate::widgets::controls::{
-    Look, boxed, chevron, copy_key, dot, field, kind_chip, note, person_avatar_fit, pill, rule, section_title, status, value, words,
-};
-use crate::widgets::html_blocks::Block;
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_style, data_style, item_title_style};
-use crate::widgets::{html_blocks, prose_editor};
+use crate::widgets::prose_editor;
 use crate::work_items::field_picker_state::{Extra, Slot};
 use crate::work_items::field_picker_view::{chooser, tags};
 use crate::work_items::item_draft_state::{Body, Field};
-use crate::work_items::work_filter_view::{fact_row, quiet_action};
+use xtstack_kit::buttons::quiet_action;
+use xtstack_kit::controls::{
+    Look, chevron, copy_key, dot, fact, field, kind_chip, note, person_avatar_fit, pill, rule, section_title, status, value, words,
+};
+use xtstack_kit::html_blocks;
+use xtstack_kit::html_blocks::Block;
+use xtstack_kit::surfaces::empty;
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_style, data_style, item_title_style};
 
 pub fn blocks(s: &App, k: &Kit, source: &str) -> El {
     let t = tone(k.dark);
@@ -31,7 +35,7 @@ pub fn blocks(s: &App, k: &Kit, source: &str) -> El {
                 .child(row().h(22.0).items_center().child(el().size(4.0, 4.0).radius(corner::PILL).fill(t.second)))
                 .child(col().grow(1.0).min_w(0.0).child(words(content, body_long_style(), t.ink).wrap().selectable(true))),
             Block::Image(src, alt) => match s.picture(&src) {
-                Some(image) => crate::widgets::controls::picture(image, 640.0, 420.0, &alt),
+                Some(image) => xtstack_kit::controls::picture(image, 640.0, 420.0, &alt),
                 None => note(k, format!("Picture{}{alt}", if alt.is_empty() { "" } else { ": " })),
             },
             Block::Row(cells) => {
@@ -51,18 +55,14 @@ pub(crate) fn line(s: &App, k: &Kit, name: &'static str, key: &'static str, whic
     let edit = draft.field(which);
     if !s.can_write() {
         let shown = if edit.text.is_empty() { "Not set".to_owned() } else { edit.text.clone() };
-        return fact_row(k, name, value(shown, body_style(), tone(k.dark).ink));
+        return fact(k, name, value(shown, body_style(), tone(k.dark).ink));
     }
     let problem = draft.problem_in(which, s.today);
     let hint = s
         .suggested_remaining()
         .filter(|_| which == Field::Remaining)
         .map_or("Not set".to_owned(), |hours| format!("{hours}: Tab uses the estimate"));
-    let input = TextInput::new(edit)
-        .plain()
-        .width(None)
-        .label(name)
-        .placeholder(hint)
+    let input = text_input(edit, name, hint)
         .invalid(problem.is_some())
         .select_all_on_focus(which != Field::Title)
         .on_edit_opt(move |s: &mut App| s.draft.as_mut().map(|d| d.field_mut(which)))
@@ -85,7 +85,7 @@ pub(crate) fn line(s: &App, k: &Kit, name: &'static str, key: &'static str, whic
                 .child(words(problem, body_style(), tone(k.dark).danger).key(format!("{key}-problem")).w_full().wrap()),
         );
     }
-    fact_row(k, name, control)
+    fact(k, name, control)
 }
 
 fn state_menu(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
@@ -95,18 +95,8 @@ fn state_menu(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>) -> El {
         return row().px(space::MD).child(status(k, &draft.state));
     }
     let open = s.open_menu == Some("state");
-    let trigger = boxed(k, open, row())
-        .key("state-menu")
+    let trigger = menu_trigger(k, "state-menu", format!("State: {}", draft.state), open)
         .w_full()
-        .h(30.0)
-        .px(space::MD)
-        .gap(space::SM)
-        .items_center()
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(format!("State: {}", draft.state))
-        .focusable(true)
-        .expanded(open)
         .on_press(move |s: &mut App| {
             s.open_menu = if s.open_menu == Some("state") { None } else { Some("state") };
             s.need_item_choices(index);
@@ -168,27 +158,23 @@ pub fn id_button(s: &App, k: &Kit, index: usize, key: &'static str) -> El {
 
 fn extra(s: &App, k: &Kit, at: usize, extra: &Extra, layer: &mut Vec<El>) -> El {
     if !s.can_write() {
-        return fact_row(
+        return fact(
             k,
             extra.name.clone(),
             value(if extra.value.is_empty() { "Not set".to_owned() } else { extra.value.clone() }, body_style(), tone(k.dark).ink),
         );
     }
     if !extra.allowed.is_empty() {
-        return fact_row(k, extra.name.clone(), chooser(s, k, Slot::Extra(at), layer));
+        return fact(k, extra.name.clone(), chooser(s, k, Slot::Extra(at), layer));
     }
     let blank = TextEdit::new(extra.value.clone());
     let edit = s.draft.as_ref().and_then(|d| d.lines.get(&extra.field)).map_or(&blank, |l| &l.edit);
-    let input = TextInput::new(edit)
-        .plain()
-        .width(None)
-        .label(extra.name.clone())
-        .placeholder("Not set")
+    let input = text_input(edit, extra.name.clone(), "Not set")
         .on_edit_opt(move |s: &mut App| s.extra_edit(at))
         .on_key(App::on_confirm_key)
         .build(k)
         .key(format!("extra-{at}"));
-    fact_row(k, extra.name.clone(), col().w_full().child(field(k, edit.focused, input)))
+    fact(k, extra.name.clone(), col().w_full().child(field(k, edit.focused, input)))
 }
 
 fn parent_fact(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>, preview: bool) -> Option<El> {
@@ -209,7 +195,7 @@ fn parent_fact(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>, preview: boo
         if !preview && let Some(target) = target {
             control = control.child(open(&target, format!("{} {}", item_name(&target.org, target.id), target.title)));
         }
-        Some(fact_row(k, "Parent", control))
+        Some(fact(k, "Parent", control))
     } else {
         let label = target.as_ref().map_or_else(|| "No parent".to_owned(), |p| format!("{} {}", item_name(&p.org, p.id), p.title));
         let mut control = row().w_full().gap(space::MD).items_center().child(col().w(0.0).grow(1.0).min_w(0.0).child(value(
@@ -220,7 +206,7 @@ fn parent_fact(s: &App, k: &Kit, index: usize, layer: &mut Vec<El>, preview: boo
         if !preview && let Some(target) = target {
             control = control.child(open(&target, label));
         }
-        Some(fact_row(k, "Parent", control))
+        Some(fact(k, "Parent", control))
     }
 }
 
@@ -232,27 +218,26 @@ fn more_facts(s: &App, k: &Kit, index: usize, facts: El, layer: &mut Vec<El>, pr
     let areas = Provider::of(&item.org) == Provider::AzureDevOps;
     if s.can_write() {
         let have = s.draft.as_ref().map(|d| d.tags.clone()).unwrap_or_default();
-        facts = facts.child(fact_row(k, "Priority", chooser(s, k, Slot::Priority, layer)));
+        facts = facts.child(fact(k, "Priority", chooser(s, k, Slot::Priority, layer)));
         if areas {
-            facts = facts.child(fact_row(k, "Area", chooser(s, k, Slot::Area, layer)));
+            facts = facts.child(fact(k, "Area", chooser(s, k, Slot::Area, layer)));
         }
         if let Some(parent) = parent_fact(s, k, index, layer, preview) {
             facts = facts.child(parent);
         }
-        facts = facts.child(fact_row(k, "Tags", tags(s, k, Slot::Tag, &have, layer)));
+        facts = facts.child(fact(k, "Tags", tags(s, k, Slot::Tag, &have, layer)));
     } else {
         let or = |text: String| {
             if text.is_empty() { "Not set".to_owned() } else { text }
         };
-        facts =
-            facts.child(fact_row(k, "Priority", value(or(item.priority.map(|p| p.to_string()).unwrap_or_default()), body_style(), t.ink)));
+        facts = facts.child(fact(k, "Priority", value(or(item.priority.map(|p| p.to_string()).unwrap_or_default()), body_style(), t.ink)));
         if areas {
-            facts = facts.child(fact_row(k, "Area", value(item.area.clone(), body_style(), t.ink)));
+            facts = facts.child(fact(k, "Area", value(item.area.clone(), body_style(), t.ink)));
         }
         if let Some(parent) = parent_fact(s, k, index, layer, preview) {
             facts = facts.child(parent);
         }
-        facts = facts.child(fact_row(k, "Tags", value(or(item.tags.clone()), body_style(), t.ink)));
+        facts = facts.child(fact(k, "Tags", value(or(item.tags.clone()), body_style(), t.ink)));
     }
     for (at, one) in s.extras(index).iter().enumerate() {
         facts = facts.child(extra(s, k, at, one, layer));
@@ -266,21 +251,17 @@ pub fn facts(s: &App, k: &Kit, index: usize, preview: bool, layer: &mut Vec<El>)
     let children = s.child_count(index).map_or("Not loaded".to_owned(), |n| n.to_string());
     let person = if item.assigned_to.is_empty() { "Nobody".to_owned() } else { item.assigned_to.clone() };
     let mut facts = col().w_full();
-    facts = facts.child(fact_row(k, "State", state_menu(s, k, index, layer)));
+    facts = facts.child(fact(k, "State", state_menu(s, k, index, layer)));
     facts = if s.can_write() {
-        facts.child(fact_row(k, "Assignee", chooser(s, k, Slot::Assignee, layer))).child(fact_row(
-            k,
-            "Sprint",
-            chooser(s, k, Slot::Sprint, layer),
-        ))
+        facts.child(fact(k, "Assignee", chooser(s, k, Slot::Assignee, layer))).child(fact(k, "Sprint", chooser(s, k, Slot::Sprint, layer)))
     } else {
         facts
-            .child(fact_row(
+            .child(fact(
                 k,
                 "Assignee",
                 row().w_full().min_w(0.0).px(space::MD).child(person_avatar_fit(s, k, &person, body_style(), t.ink, 24.0)),
             ))
-            .child(fact_row(k, "Sprint", value(item.iteration.clone(), body_style(), t.ink)))
+            .child(fact(k, "Sprint", value(item.iteration.clone(), body_style(), t.ink)))
     };
     if Provider::of(&item.org).abilities().plan {
         facts = facts
@@ -292,7 +273,7 @@ pub fn facts(s: &App, k: &Kit, index: usize, preview: bool, layer: &mut Vec<El>)
     if !preview {
         return more_facts(s, k, index, facts, layer, preview);
     }
-    facts.child(fact_row(k, "Children", value(children, body_style(), t.ink)))
+    facts.child(fact(k, "Children", value(children, body_style(), t.ink)))
 }
 
 pub fn pending(s: &App, k: &Kit) -> El {
@@ -361,12 +342,7 @@ fn title_field(s: &App, k: &Kit, index: usize) -> El {
     let edit = &draft.title;
     let mut large = k.clone();
     large.metrics.text_area = Some(TextAreaMetrics { style: item_title_style(), padding: 0.0 });
-    let input = TextArea::new(edit)
-        .plain()
-        .width(None)
-        .auto_grow(1, 3)
-        .label("Title")
-        .placeholder("Enter a title")
+    let input = text_area(edit, "Title", "Enter a title", (1, 3))
         .on_edit_opt(|s: &mut App| s.draft.as_mut().map(|d| &mut d.title))
         .on_change(|s: &mut App, _| {
             if let Some(draft) = &mut s.draft

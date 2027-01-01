@@ -4,22 +4,23 @@ use std::sync::Mutex;
 
 use rune::{Anim, Color, Curve, Easing};
 use rune_kit::diff::DiffLook;
+use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{
     ButtonMetrics, BySize, ControlSize, DialogMetrics, FieldMetrics, FocusRingMetrics, KeybindMetrics, Kit, MenuMetrics, PaletteSeed,
     PopupRowMetrics, Radius, SegmentedLook, SegmentedMetrics, StateColors, TableStyle, TextAreaMetrics,
 };
 use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
 
-use crate::widgets::theme_fonts::{Faces, MONO, SANS, faces};
-use crate::widgets::theme_palettes::Tone;
-use crate::widgets::type_styles::{
+use crate::theme_fonts::{Faces, MONO, SANS, faces};
+use crate::theme_palettes::Tone;
+use crate::type_styles::{
     body_long_medium_style, body_long_style, body_medium_style, body_small_medium_style, body_small_style, body_style, code_style,
     data_style, field_style, label_style, panel_title_style,
 };
 
-pub use crate::widgets::design_tokens::{Role, RoleTone, corner};
-pub use crate::widgets::theme_fonts::{FONTS, font_options, register_fonts};
-pub use crate::widgets::theme_palettes::{AMBER, AMBER_HI, BRAND_NAVY, contrast, over, tone_for};
+pub use crate::design_tokens::{Role, RoleTone, corner};
+pub use crate::theme_fonts::{FONTS, font_options, register_fonts};
+pub use crate::theme_palettes::{AMBER, AMBER_HI, BRAND_NAVY, contrast, over, tone_for};
 
 pub(crate) fn sans_family(faces: Faces) -> &'static str {
     faces.text.unwrap_or(SANS)
@@ -38,10 +39,10 @@ pub fn runtime_font_families(fonts: &FontPrefs) -> (&'static str, &'static str) 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct Active {
-    pub(crate) theme: ThemeChoice,
-    pub(crate) faces: Faces,
-    pub(crate) dark: bool,
+pub struct Active {
+    pub theme: ThemeChoice,
+    pub faces: Faces,
+    pub dark: bool,
 }
 
 const DEFAULT_ACTIVE: Active =
@@ -51,7 +52,7 @@ thread_local! {
     static ACTIVE: Cell<Active> = const { Cell::new(DEFAULT_ACTIVE) };
 }
 
-pub(crate) fn active() -> Active {
+pub fn active() -> Active {
     ACTIVE.with(Cell::get)
 }
 
@@ -277,6 +278,30 @@ pub fn diff_grounds_for(theme: ThemeChoice, dark: bool) -> [(&'static str, Color
     ]
 }
 
+/// The colours of code: a few words in colour, the rest in ink and grey.
+pub fn syntax_theme(dark: bool) -> SyntaxTheme {
+    let t = tone(dark);
+    let quiet = t.second;
+    SyntaxTheme::neutral(dark)
+        .with(Syntax::Keyword, t.code)
+        .with(Syntax::Function, t.ink)
+        .with(Syntax::Type, t.ink)
+        .with(Syntax::Property, t.ink)
+        .with(Syntax::Variable, t.ink)
+        .with(Syntax::String, quiet)
+        .with(Syntax::Number, t.code)
+        .with(Syntax::Comment, quiet)
+        .with(Syntax::Punctuation, quiet)
+        .with(Syntax::Operator, quiet)
+        .with(Syntax::Attribute, quiet)
+        .with(Syntax::Heading, t.ink)
+        .with(Syntax::Link, t.code)
+        .with(Syntax::Regex, quiet)
+        .with(Syntax::Inserted, t.code)
+        .with(Syntax::Deleted, t.ink)
+}
+
+/// The look of a diff.
 pub fn diff_look(k: &Kit) -> DiffLook {
     let t = tone(k.dark);
     let ground = |i: usize| diff_grounds_for(active().theme, k.dark)[i].1;

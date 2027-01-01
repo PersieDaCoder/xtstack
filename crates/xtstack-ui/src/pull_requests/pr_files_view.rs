@@ -1,16 +1,17 @@
 use rune::{El, Tx, col, row};
-use rune_kit::diff::DiffView;
-use rune_kit::syntax::{Syntax, SyntaxTheme};
-use rune_kit::{FileNode, Kit, Tree, TreeItem, TreeStyle};
+use xtstack_kit::base::diff::DiffView;
+use xtstack_kit::base::{FileNode, Kit, Tree, TreeItem};
 
 use crate::app::{App, short_time};
 use crate::pull_requests::pr_review_state::{FileMark, Target};
 use crate::shell::split_panes_state::Pane;
-use crate::widgets::buttons::quiet;
-use crate::widgets::controls::{Look, Picker, check_box, label, picker, pill, section_title, words};
-use crate::widgets::theme::{corner, diff_look, space, tone};
-use crate::widgets::type_styles::{body_small_style, body_style, code_style, data_style};
-use crate::widgets::{split_panes, theme, type_styles};
+use crate::widgets::split_panes;
+use xtstack_kit::base::tree_style;
+use xtstack_kit::buttons::quiet;
+use xtstack_kit::controls::{Look, Picker, check_box, label, picker, pill, section_title, words};
+use xtstack_kit::theme::{corner, diff_look, space, syntax_theme, tone};
+use xtstack_kit::type_styles;
+use xtstack_kit::type_styles::{body_small_style, body_style, code_style, data_style};
 
 pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
@@ -20,10 +21,7 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
     let t = tone(k.dark);
     let read = s.reviewed.clone();
     let new = s.since.clone();
-    let mut style = TreeStyle::from_kit(k);
-    style.selected = t.chosen;
-    style.row_height = theme::ROW_H;
-    style = style.hover(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }));
+    let style = tree_style(k).hover(t.ink.alpha(if t.dark { 0.06 } else { 0.05 }));
     let tree = Tree::new(|s: &App| &s.tree, |s: &mut App| &mut s.tree, |n: &FileNode<FileMark>| n.name.as_str())
         .name("Changed files")
         .row(move |n, r| {
@@ -122,28 +120,6 @@ pub(crate) fn tree(s: &App, k: &Kit, width: f32) -> El {
         .child(tree)
 }
 
-pub fn syntax(dark: bool) -> SyntaxTheme {
-    let t = tone(dark);
-    let quiet = t.second;
-    SyntaxTheme::neutral(dark)
-        .with(Syntax::Keyword, t.code)
-        .with(Syntax::Function, t.ink)
-        .with(Syntax::Type, t.ink)
-        .with(Syntax::Property, t.ink)
-        .with(Syntax::Variable, t.ink)
-        .with(Syntax::String, quiet)
-        .with(Syntax::Number, t.code)
-        .with(Syntax::Comment, quiet)
-        .with(Syntax::Punctuation, quiet)
-        .with(Syntax::Operator, quiet)
-        .with(Syntax::Attribute, quiet)
-        .with(Syntax::Heading, t.ink)
-        .with(Syntax::Link, t.code)
-        .with(Syntax::Regex, quiet)
-        .with(Syntax::Inserted, t.code)
-        .with(Syntax::Deleted, t.ink)
-}
-
 pub(crate) fn diff(s: &App, k: &Kit) -> El {
     let heads = k.clone();
     let view = DiffView::new(|s: &App| &s.diff, |s: &mut App| &mut s.diff)
@@ -165,7 +141,7 @@ pub(crate) fn diff(s: &App, k: &Kit) -> El {
         .header_height(36.0)
         .focusable(true)
         .look(diff_look(k))
-        .syntax_theme(syntax(k.dark))
+        .syntax_theme(syntax_theme(k.dark))
         .code_font(code_style())
         .scroll_bar(true)
         .build(s, k);
@@ -192,14 +168,14 @@ pub(crate) fn compare_bar(s: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         .iter()
         .map(|&id| (if id == 0 { "All changes".to_owned() } else { format!("Since {}", name(id).to_lowercase()) }, id == detail.from))
         .collect();
-    let choice = Picker { key: "compare", name: "Compare", caption, options, choose: |s, i| s.compare_since(i) };
+    let choice = Picker { key: "compare", name: "Compare", caption, options, choose: |s: &mut App, i| s.compare_since(i) };
     let news: Vec<u32> = iterations.iter().map(|i| i.id).filter(|id| *id > detail.from).collect();
     let until = Picker {
         key: "compare-to",
         name: "Compare to",
         caption: format!("Push {} of {latest}", detail.seen),
         options: news.iter().map(|&id| (name(id), id == detail.seen)).collect(),
-        choose: |s, i| s.compare_until(i),
+        choose: |s: &mut App, i| s.compare_until(i),
     };
     let mut bar = row()
         .key("compare-bar")
@@ -225,9 +201,9 @@ pub(crate) fn compare_bar(s: &App, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 )
                 .key("behind"),
             )
-            .child(quiet(k, "show-new", "Show the new changes", "", move |s, _| s.compare(seen, latest)));
+            .child(quiet(k, "show-new", "Show the new changes", "", move |s: &mut App, _| s.compare(seen, latest)));
     } else if let Some(reviewed) = s.pulls.overview.as_ref().and_then(|o| o.reviewed).filter(|r| *r < latest && *r != detail.from) {
-        bar = bar.child(quiet(k, "since-mine", "Changes since my last comment", "", move |s, _| s.compare(reviewed, latest)));
+        bar = bar.child(quiet(k, "since-mine", "Changes since my last comment", "", move |s: &mut App, _| s.compare(reviewed, latest)));
     }
     Some(bar)
 }

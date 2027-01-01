@@ -1,15 +1,16 @@
 //! The Tasks group of the settings: the multiplexer, the agent and the folders of the runs.
 
 use rune::{El, TextEdit, Tx, col, row};
-use rune_kit::{Kit, TextInput};
 use xtstack_core::connectors::provider::place_name;
 use xtstack_core::runs::run_model::{Multiplexer, Ready, RunAgent};
+use xtstack_kit::base::Kit;
+use xtstack_kit::form_controls::text_input;
 
 use crate::app::App;
-use crate::settings::settings_view::section;
-use crate::widgets::controls::{Look, fact, field, note, pill, segmented, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_small_style, body_style};
+use xtstack_kit::controls::{Look, fact, field, note, pill, segmented, words};
+use xtstack_kit::surfaces::settings_section;
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::{body_small_style, body_style};
 
 const AGENTS: [(&str, &str); 4] = [("Claude Code", "runs-claude"), ("Codex", "runs-codex"), ("agy", "runs-agy"), ("dsh", "runs-dsh")];
 
@@ -63,11 +64,7 @@ fn project_folder(s: &App, k: &Kit, at: usize, id: &str, edit: &TextEdit) -> El 
     });
     let hint = found.and_then(|folder| folder.as_deref().ok()).filter(|_| edit.text.is_empty()).unwrap_or("No folder found");
     let key = id.to_owned();
-    let input = TextInput::new(edit)
-        .plain()
-        .width(None)
-        .label(format!("Folder of {name}"))
-        .placeholder(hint)
+    let input = text_input(edit, format!("Folder of {name}"), hint)
         .on_edit_opt(move |s: &mut App| s.settings.as_mut().and_then(|form| form.project_folders.get_mut(at)).map(|(_, edit)| edit))
         .on_change(move |s: &mut App, _| s.edit_project_folder(&key))
         .build(k)
@@ -86,11 +83,7 @@ pub(crate) fn runs_section(s: &App, k: &Kit) -> El {
         for (at, (id, edit)) in form.project_folders.iter().enumerate() {
             body = body.child(project_folder(s, k, at, id, edit));
         }
-        let input = TextInput::new(&form.run_folder)
-            .plain()
-            .width(None)
-            .label("Folder of other projects")
-            .placeholder("For a project without a folder and without a clone")
+        let input = text_input(&form.run_folder, "Folder of other projects", "For a project without a folder and without a clone")
             .on_edit_opt(|s: &mut App| s.settings.as_mut().map(|form| &mut form.run_folder))
             .on_change(|s: &mut App, _| s.edit_run_folder())
             .build(k)
@@ -106,7 +99,7 @@ pub(crate) fn runs_section(s: &App, k: &Kit) -> El {
         }
         Some(_) => (format!("{name} is installed."), t.second),
     };
-    section(
+    settings_section(
         k,
         "settings-runs",
         "Tasks",

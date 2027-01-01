@@ -8,8 +8,8 @@ use crate::app::App;
 use crate::data::write_queue_state::{Plan, Then};
 use crate::demo::demo_reads;
 use crate::shell::urls::item_tag;
-use crate::widgets::rich_text::{can_edit, export, read};
 use crate::work_items::item_open_state::Pad;
+use xtstack_kit::rich_text::{can_edit, export, read};
 
 #[derive(Default)]
 pub struct Talk {

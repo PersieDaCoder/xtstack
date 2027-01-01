@@ -2,20 +2,22 @@
 //! zooms. Each card shows a live count and opens its queue.
 
 use rune::{Color, El, LineCap, Shape, Tx, col, el, icon, row};
-use rune_kit::{Canvas, Kit};
+use xtstack_kit::base::{Canvas, Kit};
 
 use crate::app::{App, Screen};
-use crate::board::connector_lines::{End, curve, dashed, elbow, foot, left, right, solid, top};
 use crate::home::home_state::row_id;
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::shell::command_palette_state::Command;
 use crate::shell::sidebar_view::skills;
-use crate::widgets::bot_icons::{BotKind, mascot};
-use crate::widgets::controls::{avatar_at, words};
-use crate::widgets::design_tokens::{DOT_PITCH, DOT_SIZE, dot_ink};
-use crate::widgets::icons;
-use crate::widgets::theme::{Role, RoleTone, active, corner, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_medium_style, body_semibold_style, body_small_style, body_style, code_style};
+use xtstack_kit::badges::{disc_mark, share_bar};
+use xtstack_kit::bot_icons::{BotKind, mascot};
+use xtstack_kit::connector_lines::{End, curve, dashed, elbow, foot, left, right, solid, top};
+use xtstack_kit::controls::{avatar_at, words};
+use xtstack_kit::design_tokens::DOT_PITCH;
+use xtstack_kit::icons;
+use xtstack_kit::surfaces::dot_grid;
+use xtstack_kit::theme::{Role, RoleTone, active, corner, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_medium_style, body_semibold_style, body_small_style, body_style, code_style};
 
 pub const CANVAS_KEY: &str = "board-canvas";
 pub const WORLD: [f32; 2] = [690.0, 890.0];
@@ -62,13 +64,6 @@ fn plural(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// A solid disc with a tick or a cross.
-fn mark(color: Color, good: bool, size: f32) -> El {
-    let shape = Shape::new().view_box(20.0, 20.0).fill_svg("M0 10A10 10 0 1 1 20 10A10 10 0 1 1 0 10Z", color);
-    let sign = if good { "M5.8 10.4L8.8 13.3L14.3 7.2" } else { "M6.8 6.8L13.2 13.2M13.2 6.8L6.8 13.2" };
-    el().size(size, size).a11y_hidden().shape(shape.stroke_svg(sign, size * 0.09, LineCap::Round, Color::WHITE))
-}
-
 fn input(k: &Kit, key: &'static str, y: f32, text: String, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
     let t = tone(k.dark);
     let node = frame(key, [30.0, y, 180.0, 40.0], t.canvas, t.outline)
@@ -102,36 +97,22 @@ fn verdict(s: &App, k: &Kit, key: &'static str, kind: BotKind, role: Role, y: f3
     let (t, hue) = (tone(k.dark), role_tone(k, role));
     let count = s.bot_count(kind);
     let node = frame(key, [446.0, y, 214.0, 60.0], hue.tint, hue.stroke).child(
-        row().size(214.0, 60.0).px(space::LG).gap(space::DENSE).items_center().child(mark(hue.solid, role == Role::Green, 24.0)).child(
-            col()
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .child(words(format!("{count} {}", kind.name().to_lowercase()), body_semibold_style(), t.ink).truncate())
-                .child(words(note, body_small_style(), t.second).truncate()),
-        ),
+        row()
+            .size(214.0, 60.0)
+            .px(space::LG)
+            .gap(space::DENSE)
+            .items_center()
+            .child(disc_mark(hue.solid, role == Role::Green, 24.0))
+            .child(
+                col()
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(words(format!("{count} {}", kind.name().to_lowercase()), body_semibold_style(), t.ink).truncate())
+                    .child(words(note, body_small_style(), t.second).truncate()),
+            ),
     );
     pressable(k, node, format!("{count} {} {note}", kind.name()), move |s, tx| s.open_bot(kind, tx))
-}
-
-fn bar(k: &Kit, name: &'static str, count: usize, total: usize, role: Role) -> El {
-    let (t, hue) = (tone(k.dark), role_tone(k, role));
-    let share = if total == 0 { 0.0 } else { count as f32 / total as f32 };
-    let filled = if count == 0 { 0.0 } else { (300.0 * share).max(20.0) };
-    row()
-        .w_full()
-        .h(28.0)
-        .gap(space::LG)
-        .items_center()
-        .child(words(name, body_semibold_style(), t.ink).w(30.0))
-        .child(
-            el().size(300.0, 20.0)
-                .radius(corner::PILL)
-                .fill(t.ink.alpha(0.07))
-                .child(el().size(filled, 20.0).radius(corner::PILL).fill(hue.solid)),
-        )
-        .child(mark(hue.solid, role == Role::Green, 20.0))
-        .child(words(format!("{count} of {total}"), code_style(), t.ink))
 }
 
 fn checks(s: &App, k: &Kit) -> El {
@@ -150,8 +131,8 @@ fn checks(s: &App, k: &Kit) -> El {
                     .min_w(0.0)
                     .gap(space::DENSE)
                     .child(words("Checks on my open pull requests", body_long_style(), t.ink))
-                    .child(bar(k, "Pass", tally.pass, tally.total, Role::Green))
-                    .child(bar(k, "Fail", tally.fail, tally.total, Role::Red)),
+                    .child(share_bar(k, "Pass", tally.pass, tally.total, Role::Green))
+                    .child(share_bar(k, "Fail", tally.fail, tally.total, Role::Red)),
             )
             .child(
                 col()
@@ -207,7 +188,7 @@ fn answers(s: &App, k: &Kit) -> Vec<El> {
                 .h(22.0)
                 .gap(space::MD)
                 .items_center()
-                .child(mark(if all { teal.solid } else { t.third }, all, 16.0))
+                .child(disc_mark(if all { teal.solid } else { t.third }, all, 16.0))
                 .child(words(format!("{done} of {}: {name}", tally.total), body_style(), t.ink).truncate()),
         );
     }
@@ -346,21 +327,11 @@ fn links(r: [[f32; 4]; 14], shape: Shape, ink: Color, [red, green, purple]: [Col
     dashed(shape, &elbow(&[from, [to[0], from[1]], to], 14.0), purple)
 }
 
-/// The dot grid: one shape, one point per dot. It reaches past the cards so that it fills the pane.
+/// The dots reach past the cards so that they fill the pane.
 fn dots(k: &Kit, reach: [f32; 2]) -> El {
-    let ink = dot_ink(tone(k.dark).ink, k.dark);
     let edge = |v: f32| (v / DOT_PITCH).ceil() * DOT_PITCH;
     let (x, y) = (edge(reach[0]), edge(reach[1]));
-    el().absolute(-x, -y).size(WORLD[0] + 2.0 * x, WORLD[1] + 2.0 * y).a11y_hidden().shape_with(move |[w, h], _| {
-        let (across, down) = ((w / DOT_PITCH) as usize, (h / DOT_PITCH) as usize);
-        let mut shape = Shape::with_capacity((across + 1) * (down + 1));
-        for i in 0..=across {
-            for j in 0..=down {
-                shape = shape.rect([i as f32 * DOT_PITCH, j as f32 * DOT_PITCH, DOT_SIZE, DOT_SIZE], ink);
-            }
-        }
-        shape
-    })
+    dot_grid(k).absolute(-x, -y).size(WORLD[0] + 2.0 * x, WORLD[1] + 2.0 * y)
 }
 
 pub fn board(s: &App, k: &Kit, pane: [f32; 2]) -> El {

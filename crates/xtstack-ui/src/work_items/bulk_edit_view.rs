@@ -1,30 +1,25 @@
 use rune::{El, Tx, col, row};
-use rune_kit::{Dialog, Kit, TextInput};
 use xtstack_core::connectors::provider::item_name;
+use xtstack_kit::base::Kit;
+use xtstack_kit::form_controls::text_input;
+use xtstack_kit::surfaces::dialog;
+use xtstack_kit::surfaces::dialog_body;
 
 use crate::app::App;
 use crate::shell::urls::item_tag;
-use crate::widgets::controls::{Look, chip, fact, field, label, note, pill, section_title, send_key, words};
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_style, data_style};
 use crate::work_items::bulk_edit_state::side_tag;
 use crate::work_items::field_picker_state::Slot;
 use crate::work_items::field_picker_view::chooser;
+use xtstack_kit::controls::{Look, chip, fact, field, label, note, pill, section_title, send_key, words};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_style, data_style};
 
 pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let t = tone(k.dark);
     let Some(many) = &s.many else { return };
     let mut menus = Vec::new();
     let hours = |name: &'static str, key: &'static str, edit: &rune::TextEdit, get: fn(&mut App) -> Option<&mut rune::TextEdit>| {
-        let input = TextInput::new(edit)
-            .plain()
-            .width(None)
-            .label(name)
-            .placeholder("Keep")
-            .on_edit_opt(move |s: &mut App| get(s))
-            .on_key(App::on_confirm_key)
-            .build(k)
-            .key(key);
+        let input = text_input(edit, name, "Keep").on_edit_opt(move |s: &mut App| get(s)).on_key(App::on_confirm_key).build(k).key(key);
         fact(k, name, field(k, edit.focused, input))
     };
     let mut facts = col().w_full().gap(space::XS);
@@ -53,12 +48,7 @@ pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         names = names.child(note(k, format!("{} more", many.items.len() - 12)));
     }
     let items = col().w_full().gap(space::SM).child(section_title("Items", t.ink)).child(names);
-    let body = col()
-        .key("many-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let body = dialog_body("many-body")
         .child(note(k, "Only the fields that you set here change. The next step shows each item."))
         .child(facts)
         .child(items);
@@ -79,15 +69,7 @@ pub fn many_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key("many-review"),
         );
     let title = format!("Change {} items", many.items.len());
-    Dialog::new("many", title)
-        .open(true)
-        .width(640.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.many = None)
-        .build(k, layer);
+    dialog("many", title, 640.0).child(body).footer(foot).on_close(|s: &mut App| s.many = None).build(k, layer);
     layer.append(&mut menus);
 }
 
@@ -121,11 +103,7 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                          hint: &'static str,
                          edit: &rune::TextEdit,
                          of: fn(&mut crate::work_items::bulk_edit_state::SplitRow) -> &mut rune::TextEdit| {
-            let input = TextInput::new(edit)
-                .plain()
-                .width(None)
-                .label(format!("{name}, task {}", i + 1))
-                .placeholder(hint)
+            let input = text_input(edit, format!("{name}, task {}", i + 1), hint)
                 .on_edit_opt(move |s: &mut App| s.split.as_mut().and_then(|p| p.rows.get_mut(i)).map(of))
                 .on_change(|s: &mut App, _| s.grow_split())
                 .on_key(App::on_confirm_key)
@@ -174,12 +152,7 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 ),
         );
     }
-    let body = col()
-        .key("split-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let body = dialog_body("split-body")
         .child(words(format!("{} \u{00B7} {}", item_tag(&parent.org, parent.id), parent.title), body_style(), t.second).key("split-parent").wrap())
         .child(note(k, "Each row becomes a task. It takes the sprint and area of this item, and you as assignee. FE, BE or AI at the start of a title becomes a tag."))
         .child(table);
@@ -201,13 +174,5 @@ pub fn split_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("split-review"),
         );
-    Dialog::new("split", "Break down")
-        .open(true)
-        .width(860.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.close_split())
-        .build(k, layer);
+    dialog("split", "Break down", 860.0).child(body).footer(foot).on_close(|s: &mut App| s.close_split()).build(k, layer);
 }

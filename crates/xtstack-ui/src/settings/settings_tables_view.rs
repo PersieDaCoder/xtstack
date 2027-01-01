@@ -1,33 +1,16 @@
 use rune::{El, Tx, col, icon, row};
-use rune_kit::{Kit, glyphs};
 use xtstack_core::storage::saved_settings::TableDensity;
+use xtstack_kit::base::{Kit, glyphs};
 
 use crate::app::App;
 use crate::settings::settings_state::TableTab;
-use crate::settings::settings_view::check_control;
-use crate::widgets::controls::{Look, label, pill, words};
 use crate::widgets::data_table;
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_small_style, body_style};
-
-/// A column every table keeps: shown as a static locked row rather than a disabled checkbox, so
-/// assistive technology reads it in the normal flow and the reason is on the row.
-fn always_row(k: &Kit, key: String, name: &str, note: &str) -> El {
-    let t = tone(k.dark);
-    let mut line = row()
-        .key(key)
-        .min_h(28.0)
-        .gap(space::MD)
-        .items_center()
-        .label(format!("{name}, always shown"))
-        .child(row().size(16.0, 16.0).items_center().justify_center().child(icon(&glyphs::LOCK, 12.0).color(t.second)))
-        .child(words(name.to_owned(), body_style(), t.ink))
-        .child(words("Always shown", body_small_style(), t.second));
-    if !note.is_empty() {
-        line = line.help(note.to_owned());
-    }
-    line
-}
+use xtstack_kit::controls::{Look, label, pill, words};
+use xtstack_kit::form_controls::check_control;
+use xtstack_kit::rows::locked_row;
+use xtstack_kit::table_frame::density_metrics;
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_small_style, body_style};
 
 fn move_button(
     k: &Kit,
@@ -80,7 +63,7 @@ pub(crate) fn table_section(s: &App, k: &Kit) -> El {
     for option in [TableDensity::Compact, TableDensity::Comfortable, TableDensity::Spacious] {
         let on = density == option;
         let look = if on { Look::Primary } else { Look::Outline };
-        let (row_h, header_h) = data_table::density_metrics(option);
+        let (row_h, header_h) = density_metrics(option);
         densities = densities.child(
             pill(k, density_name(option), look)
                 .help(format!(
@@ -93,7 +76,7 @@ pub(crate) fn table_section(s: &App, k: &Kit) -> El {
                 .a11y_selected(on),
         );
     }
-    let (row_h, header_h) = data_table::density_metrics(density);
+    let (row_h, header_h) = density_metrics(density);
     let density_hint =
         words(format!("{} · {row_h} px rows · {header_h} px header · all tables", density_name(density)), body_small_style(), t.second)
             .key("density-hint")
@@ -127,7 +110,7 @@ pub(crate) fn table_section(s: &App, k: &Kit) -> El {
             let base = format!("{}-{}", tab.key(), data_table::column_slug(choice.label));
             let id = choice.id.clone();
             let toggle = if choice.locked {
-                always_row(k, format!("table-fixed-{base}"), choice.label, choice.note)
+                locked_row(k, format!("table-fixed-{base}"), choice.label, choice.note)
             } else {
                 let on = choice.visible;
                 check_control(

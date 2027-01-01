@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
 use rune::{TextEdit, Tx};
-use rune_kit::ComboboxState;
 use xtstack_core::data::write_edits::field;
 use xtstack_core::model::{Account, Person, Project, WorkItem};
 use xtstack_core::work_items::search_items::{Link, parse_link};
+use xtstack_kit::base::ComboboxState;
 
 use crate::app::{App, key_of};
 use crate::data::read_queue_state::{Want, at};

@@ -1,19 +1,21 @@
 use rune::{El, Tx, col, row};
-use rune_kit::{Dialog, Kit};
 use xtstack_core::accounts::account_book::{Finding, Holder, Reach};
 use xtstack_core::accounts::account_desk::vault_name;
 use xtstack_core::connectors::provider::{Provider, org_name};
+use xtstack_kit::base::Kit;
+use xtstack_kit::surfaces::dialog;
+use xtstack_kit::surfaces::dialog_body;
+use xtstack_kit::surfaces::dialog_foot;
 
 use crate::accounts::accounts_state::{WARN_DAYS, days_left, left_text};
 use crate::accounts::add_account_view::{flow_view, list};
 use crate::accounts::service_words::{and_list, parts, results, space as space_name};
 use crate::app::App;
-use crate::widgets::controls::{
-    Look, avatar_at, callout, card, check_box, chip, dot, label, never_enter, note, pill, rule, screen_title, vault, words,
-};
-use crate::widgets::design_tokens::Role;
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{
+use xtstack_kit::badges::dot_line;
+use xtstack_kit::controls::{Look, avatar_at, callout, card, chip, label, never_enter, note, pill, rule, screen_title, vault, words};
+use xtstack_kit::design_tokens::Role;
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{
     body_long_medium_style, body_long_style, body_medium_style, body_small_style, body_style, data_style, item_title_style,
 };
 
@@ -76,26 +78,6 @@ pub(crate) fn quiet_danger(
     if disabled { button } else { button.hover_fill(t.danger.alpha(if k.dark { 0.08 } else { 0.06 })).on_press(press) }
 }
 
-/// A checkbox row with its name.
-pub(crate) fn check_row(k: &Kit, key: String, name: String, on: bool, press: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let t = tone(k.dark);
-    row()
-        .key(key)
-        .w_full()
-        .min_h(30.0)
-        .gap(space::MD)
-        .items_center()
-        .radius(corner::ROW)
-        .hover_fill(t.ink.alpha(0.04))
-        .role("checkbox")
-        .label(name.clone())
-        .checked(on)
-        .focusable(true)
-        .on_press(press)
-        .child(check_box(k, on, true))
-        .child(words(name, body_style(), t.ink))
-}
-
 pub(crate) fn reach(k: &Kit, finding: &Finding) -> El {
     let t = tone(k.dark);
     let (name, mark, ink) = match finding.reach {
@@ -105,7 +87,7 @@ pub(crate) fn reach(k: &Kit, finding: &Finding) -> El {
         Reach::Failed => ("Failed", t.danger, t.danger),
         Reach::Untested => ("Not tested", t.second, t.second),
     };
-    row().gap(space::SM).items_center().child(dot(mark)).child(words(name, body_style(), ink).truncate())
+    dot_line(mark, name, ink)
 }
 
 pub(crate) fn cell(content: El, width: f32) -> El {
@@ -398,35 +380,17 @@ pub fn remove_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             words(format!("{} on {}", h.account, org_name(&h.org)), body_long_medium_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).wrap(),
         )
     });
-    let body = col()
-        .key("remove-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
-        .children(accounts)
-        .children(remove_notes(s, &leaving).into_iter().map(|line| note(k, line)));
-    let foot = row()
-        .w_full()
-        .gap(space::MD)
-        .child(row().grow(1.0))
+    let body = dialog_body("remove-body").children(accounts).children(remove_notes(s, &leaving).into_iter().map(|line| note(k, line)));
+    let foot = dialog_foot()
         .child(
-            never_enter(pill(k, "Keep", Look::Quiet).on_press(|s: &mut App| s.keyring.removing = None).build(k).key("remove-keep"))
+            never_enter::<App>(pill(k, "Keep", Look::Quiet).on_press(|s: &mut App| s.keyring.removing = None).build(k).key("remove-keep"))
                 .autofocus(),
         )
-        .child(never_enter(
+        .child(never_enter::<App>(
             pill(k, "Remove account", Look::Danger)
                 .on_press(|s: &mut App, tx: &mut Tx| s.confirm_remove(tx))
                 .build(k)
                 .key("remove-confirm"),
         ));
-    Dialog::new("remove", "Remove account")
-        .open(true)
-        .width(520.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.keyring.removing = None)
-        .build(k, layer);
+    dialog("remove", "Remove account", 520.0).child(body).footer(foot).on_close(|s: &mut App| s.keyring.removing = None).build(k, layer);
 }

@@ -1,6 +1,14 @@
+pub mod chart_canvas_view;
+pub mod chart_examples;
+mod component_controls;
+mod component_data;
+mod component_surfaces;
+pub mod components_state;
+pub mod components_view;
 pub(crate) mod demo_home;
 pub(crate) mod demo_reads;
 pub mod demo_services;
+mod diagram_sources;
 mod scene_steps;
 pub mod scenes;
 

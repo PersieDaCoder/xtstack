@@ -1,45 +1,22 @@
 use std::collections::HashMap;
 
 use rune::{Block, ClipboardContent, El, InlineImage, Mark, TextEdit, Tx, col, row};
-use rune_kit::{ComboboxState, Kit, Markdown, MarkdownStyle, TextArea, TextInput};
 use xtstack_core::html::is_blank;
+use xtstack_kit::base::{ComboboxState, Kit};
 
 use crate::app::App;
-use crate::widgets::controls::{Look, card, chip, field, note, pill, section_title, words};
-use crate::widgets::html_blocks;
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_medium_style, body_semibold_style, code_style, section_title_style};
+use crate::widgets::browse::browse;
 use crate::work_items::field_picker_state::Slot;
 use crate::work_items::field_picker_view::chooser;
 use crate::work_items::item_draft_state::Body;
 use crate::work_items::item_open_state::Pad;
 use crate::work_items::item_preview_view::blocks;
-
-/// A formatting control in the composer toolbar: a quiet text action on the canvas. The mark it
-/// turns on takes a grey fill. No outline, no pill.
-fn tool(k: &Kit, key: String, face: &'static str, name: &'static str, on: bool, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let t = tone(k.dark);
-    let mark = words(face, if on { body_semibold_style() } else { body_medium_style() }, if on { t.ink } else { t.second });
-    let mut cell = row()
-        .key(key)
-        .h(24.0)
-        .min_w(24.0)
-        .px(space::SM)
-        .items_center()
-        .justify_center()
-        .radius(corner::CHIP)
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(name)
-        .help(name)
-        .focusable(true)
-        .on_press(act)
-        .child(mark);
-    if on {
-        cell = cell.fill(t.chosen);
-    }
-    cell
-}
+use xtstack_kit::buttons::format_tool;
+use xtstack_kit::controls::{Look, card, chip, field, note, pill, section_title};
+use xtstack_kit::form_controls::{text_area, text_input};
+use xtstack_kit::html_blocks;
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::body_long_style;
 
 pub fn tools(s: &App, k: &Kit, pad: Pad, key: &str, edit: &TextEdit, layer: &mut Vec<El>) -> El {
     let change = |apply: fn(&mut TextEdit), focus: String| {
@@ -57,10 +34,24 @@ pub fn tools(s: &App, k: &Kit, pad: Pad, key: &str, edit: &TextEdit, layer: &mut
         .w_full()
         .gap(space::XXS)
         .items_center()
-        .child(tool(k, format!("{key}-bold"), "B", "Bold", on(&Mark::Bold), change(|e| e.toggle_mark(Mark::Bold), key.to_owned())))
-        .child(tool(k, format!("{key}-italic"), "I", "Italic", on(&Mark::Italic), change(|e| e.toggle_mark(Mark::Italic), key.to_owned())))
-        .child(tool(k, format!("{key}-code"), "Code", "Code", on(&Mark::Code), change(|e| e.toggle_mark(Mark::Code), key.to_owned())))
-        .child(tool(
+        .child(format_tool(k, format!("{key}-bold"), "B", "Bold", on(&Mark::Bold), change(|e| e.toggle_mark(Mark::Bold), key.to_owned())))
+        .child(format_tool(
+            k,
+            format!("{key}-italic"),
+            "I",
+            "Italic",
+            on(&Mark::Italic),
+            change(|e| e.toggle_mark(Mark::Italic), key.to_owned()),
+        ))
+        .child(format_tool(
+            k,
+            format!("{key}-code"),
+            "Code",
+            "Code",
+            on(&Mark::Code),
+            change(|e| e.toggle_mark(Mark::Code), key.to_owned()),
+        ))
+        .child(format_tool(
             k,
             format!("{key}-heading"),
             "Heading",
@@ -68,8 +59,15 @@ pub fn tools(s: &App, k: &Kit, pad: Pad, key: &str, edit: &TextEdit, layer: &mut
             false,
             change(|e| e.toggle_block(Block::Heading(3)), key.to_owned()),
         ))
-        .child(tool(k, format!("{key}-list"), "List", "Bullet list", here, change(|e| e.toggle_block(Block::Bullet(0)), key.to_owned())))
-        .child(tool(
+        .child(format_tool(
+            k,
+            format!("{key}-list"),
+            "List",
+            "Bullet list",
+            here,
+            change(|e| e.toggle_block(Block::Bullet(0)), key.to_owned()),
+        ))
+        .child(format_tool(
             k,
             format!("{key}-numbers"),
             "1. 2.",
@@ -79,21 +77,24 @@ pub fn tools(s: &App, k: &Kit, pad: Pad, key: &str, edit: &TextEdit, layer: &mut
         ));
     let linking = s.linking.as_ref().filter(|l| l.0 == pad);
     bar = bar
-        .child(tool(k, format!("{key}-link"), "Link", "Link the selected text", linking.is_some(), move |s: &mut App, tx: &mut Tx| {
-            s.linking = if s.linking.as_ref().is_some_and(|l| l.0 == pad) { None } else { Some((pad, TextEdit::new(""))) };
-            if s.linking.is_some() {
-                tx.focus_when_shown("link-url", true);
-            }
-        }))
+        .child(format_tool(
+            k,
+            format!("{key}-link"),
+            "Link",
+            "Link the selected text",
+            linking.is_some(),
+            move |s: &mut App, tx: &mut Tx| {
+                s.linking = if s.linking.as_ref().is_some_and(|l| l.0 == pad) { None } else { Some((pad, TextEdit::new(""))) };
+                if s.linking.is_some() {
+                    tx.focus_when_shown("link-url", true);
+                }
+            },
+        ))
         .child(chooser(s, k, Slot::Mention(pad), layer));
     let Some((_, url)) = linking else { return bar };
     let focus = key.to_owned();
     let (go, enter) = (focus.clone(), focus);
-    let input = TextInput::new(url)
-        .plain()
-        .width(None)
-        .label("Address of the link")
-        .placeholder("https://")
+    let input = text_input(url, "Address of the link", "https://")
         .on_edit_opt(|s: &mut App| s.linking.as_mut().map(|l| &mut l.1))
         .on_key(move |s: &mut App, ev, tx: &mut Tx| {
             if ev.key == rune::Key::Enter && !ev.mods.cmd {
@@ -128,13 +129,8 @@ pub fn pad(
     layer: &mut Vec<El>,
 ) -> El {
     let shots = if edit.pills().next().is_some() { s.pictures() } else { HashMap::new() };
-    let input = TextArea::new(edit)
-        .plain()
-        .width(None)
-        .auto_grow(rows.0, rows.1)
+    let input = text_area(edit, name, hint, (rows.0, rows.1))
         .return_inserts_newline(true)
-        .label(name)
-        .placeholder(hint)
         .on_edit_opt(move |s: &mut App| s.pad_mut(which))
         .on_key(App::on_confirm_key)
         .on_input_paste(move |s: &mut App, content: &ClipboardContent, _: &mut Tx| s.paste_into(which, content))
@@ -153,46 +149,9 @@ pub fn pad(
     if open { col().w_full().gap(space::XS).child(tools(s, k, which, &key, edit, layer)).child(shell) } else { shell }
 }
 
-/// Prose and review comments: system sans body, semibold section heads, JetBrains Mono code,
-/// hairlines, and rounded code blocks and tables. The reading column keeps the full width the
-/// screen gives it.
+/// Markdown with the names of people, the pictures and the links of this app.
 pub fn prose(s: &App, k: &Kit, source: &str, font: rune::TextStyle) -> El {
-    let t = tone(k.dark);
-    let shown = s.name_mentions(source);
-    let mut style = MarkdownStyle::from_kit(k)
-        .body_font(font)
-        .text(t.ink)
-        .muted(t.second)
-        .link(t.active)
-        .heading_color(t.ink)
-        .code_block_font(code_style())
-        .code_block_padding(10.0, 8.0)
-        .code_block_radius(corner::ROW)
-        .code_block(t.panel, t.hairline)
-        .table_radius(corner::ROW)
-        .paragraph_margin(0.0, 12.0)
-        .rule(t.hairline)
-        .quote(t.hairline, 2.0, 10.0, t.second)
-        .list(20.0, 4.0)
-        .list_markers_outside(true)
-        .strong_weight(600.0)
-        .inline_code_bg(t.panel)
-        .inline_code_text(t.code);
-    for level in 1..=3 {
-        style = style.heading_font(level, section_title_style()).heading_rule(level, t.hairline, 6.0);
-    }
-    style = style.heading_margin(1, 16.0, 6.0).heading_margin(2, 14.0, 6.0).heading_margin(3, 12.0, 6.0);
-    let mut view = Markdown::new(shown)
-        .selectable(true)
-        .hard_breaks(true)
-        .html_as_text(true)
-        .autolink(true)
-        .on_link_tx(|s: &mut App, url: &str, tx: &mut rune::Tx| crate::widgets::browse::browse(s, tx, url));
-    let pictures = s.pictures();
-    if source.contains("![") {
-        view = view.images(move |src| pictures.get(src).cloned());
-    }
-    view.render(&style).w_full()
+    xtstack_kit::prose::prose(k, s.name_mentions(source), font, s.pictures(), |s: &mut App, url, tx| browse(s, tx, url))
 }
 
 pub fn body(s: &App, k: &Kit, which: Body, key: &'static str, source: &str, rows: usize, layer: &mut Vec<El>) -> El {

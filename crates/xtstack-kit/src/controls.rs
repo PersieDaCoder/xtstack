@@ -2,10 +2,10 @@ use rune::{Color, El, IntoTextStr, Key, TextStyle, Tx, col, el, icon, row, text}
 use rune_kit::{Button, ButtonSkin, ButtonVariant, ControlSize, Kit, Menu, MenuItem};
 use xtstack_core::model::PrStatus;
 
-use crate::app::App;
-use crate::widgets::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, Role, active, corner, space, tone};
-use crate::widgets::type_styles::{button_style, data_style, label_style};
-use crate::widgets::{icons, type_styles};
+use crate::hosts::{FaceHost, MenuHost};
+use crate::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, Role, active, corner, space, tone};
+use crate::type_styles::{button_style, data_style, label_style};
+use crate::{icons, type_styles};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Look {
@@ -106,13 +106,13 @@ pub fn pill(k: &Kit, name: &str, look: Look) -> Button {
 /// Rune Kit's: the kit version draws labels at 13/13, while every other control uses 13/20.
 /// Keeping the component here means selected ink, hover, focus and line height match the rest of
 /// the interface, and each segment keeps the same role/key/label contract.
-pub fn segmented(
+pub fn segmented<S: 'static>(
     k: &Kit,
     key: &'static str,
     options: &[(&'static str, &'static str)],
     selected: usize,
     width: Option<f32>,
-    on_pick: impl Fn(&mut App, usize, &mut Tx) + Copy + 'static,
+    on_pick: impl Fn(&mut S, usize, &mut Tx) + Copy + 'static,
 ) -> El {
     let t = tone(k.dark);
     let width = width.unwrap_or(232.0);
@@ -145,7 +145,7 @@ pub fn segmented(
             .focus_ring(2.0, 1.0, t.marker)
             // A hover fill replaces the fill, so the selected half needs a solid one.
             .hover_fill(if on { t.fill_hover } else { t.ink.alpha(0.06) })
-            .on_press(move |s: &mut App, tx: &mut Tx| on_pick(s, i, tx))
+            .on_press(move |s: &mut S, tx: &mut Tx| on_pick(s, i, tx))
             .child(words(*name, type_styles::body_medium_style(), if on { t.on_fill } else { t.second }));
         if on {
             segment = segment.fill(t.fill);
@@ -250,9 +250,9 @@ fn initials(name: &str) -> String {
     }
 }
 
-pub fn avatar_at(s: &App, k: &Kit, name: &str, size: f32) -> El {
+pub fn avatar_at(s: &impl FaceHost, k: &Kit, name: &str, size: f32) -> El {
     let name = name.trim();
-    if let Some(image) = s.avatar(name) {
+    if let Some(image) = s.face(name) {
         return avatar_image(image, size);
     }
     avatar_fallback(k, name, size)
@@ -276,7 +276,7 @@ pub fn avatar_fallback(k: &Kit, name: &str, size: f32) -> El {
         .child(words(letters, font, t.on_avatar))
 }
 
-pub fn person_avatar(s: &App, k: &Kit, name: &str, font: TextStyle, color: Color, size: f32) -> El {
+pub fn person_avatar(s: &impl FaceHost, k: &Kit, name: &str, font: TextStyle, color: Color, size: f32) -> El {
     let name = name.trim();
     if name.is_empty() || name.eq_ignore_ascii_case("nobody") || name.eq_ignore_ascii_case("unassigned") {
         return words(name.to_owned(), font, color).truncate();
@@ -285,7 +285,7 @@ pub fn person_avatar(s: &App, k: &Kit, name: &str, font: TextStyle, color: Color
 }
 
 /// Avatar and name inside a bounded width: the name truncates instead of overflowing into the next cell.
-pub fn person_avatar_fit(s: &App, k: &Kit, name: &str, font: TextStyle, color: Color, size: f32) -> El {
+pub fn person_avatar_fit(s: &impl FaceHost, k: &Kit, name: &str, font: TextStyle, color: Color, size: f32) -> El {
     let name = name.trim();
     if name.is_empty() || name.eq_ignore_ascii_case("nobody") || name.eq_ignore_ascii_case("unassigned") {
         return row().w_full().min_w(0.0).child(words(name.to_owned(), font, color).w(0.0).grow(1.0).min_w(0.0).truncate());
@@ -488,38 +488,38 @@ pub fn picture(image: &rune::Image, width: f32, height: f32, name: &str) -> El {
     })
 }
 
-pub fn never_enter(button: El) -> El {
-    button.no_press_on_return().on_key_preview(|_: &mut App, ev, _| ev.key == Key::Enter && !ev.mods.cmd)
+pub fn never_enter<S: 'static>(button: El) -> El {
+    button.no_press_on_return().on_key_preview(|_: &mut S, ev, _| ev.key == Key::Enter && !ev.mods.cmd)
 }
 
-pub struct Picker {
+pub struct Picker<S> {
     pub key: &'static str,
     pub name: &'static str,
     pub caption: String,
     pub options: Vec<(String, bool)>,
-    pub choose: fn(&mut App, usize),
+    pub choose: fn(&mut S, usize),
 }
 
-pub fn picker(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>) -> El {
+pub fn picker<S: MenuHost>(s: &S, k: &Kit, picker: Picker<S>, layer: &mut Vec<El>) -> El {
     picker_with_role(s, k, picker, layer, "button", None)
 }
 
 /// A form picker that fills the value column, so its box ends with every other field in the same
 /// form instead of shrinking to the caption's width.
-pub fn picker_full(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, width: f32) -> El {
+pub fn picker_full<S: MenuHost>(s: &S, k: &Kit, picker: Picker<S>, layer: &mut Vec<El>, width: f32) -> El {
     picker_with_role(s, k, picker, layer, "button", Some(width))
 }
 
 /// A picker exposed as a combobox (used by dialogs that describe their option
 /// controls as inputs). The trigger still opens the same menu.
-pub fn picker_combobox(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>) -> El {
+pub fn picker_combobox<S: MenuHost>(s: &S, k: &Kit, picker: Picker<S>, layer: &mut Vec<El>) -> El {
     picker_with_role(s, k, picker, layer, "combobox", None)
 }
 
-fn picker_with_role(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, role: &'static str, full: Option<f32>) -> El {
+fn picker_with_role<S: MenuHost>(s: &S, k: &Kit, picker: Picker<S>, layer: &mut Vec<El>, role: &'static str, full: Option<f32>) -> El {
     let t = tone(k.dark);
     let Picker { key, name, caption, options, choose } = picker;
-    let open = s.open_menu == Some(key);
+    let open = s.open_menu() == Some(key);
     let mut trigger = boxed(k, open, row())
         .key(key)
         .h(30.0)
@@ -531,7 +531,7 @@ fn picker_with_role(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, role:
         .label(format!("{name}: {caption}"))
         .focusable(true)
         .expanded(open)
-        .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(key) { None } else { Some(key) })
+        .on_press(move |s: &mut S| s.flip_menu(key))
         .child(words(caption, type_styles::body_style(), t.ink).truncate())
         .children(full.map(|_| row().grow(1.0)))
         .child(chevron(t.second));
@@ -539,12 +539,12 @@ fn picker_with_role(s: &App, k: &Kit, picker: Picker, layer: &mut Vec<El>, role:
         Some(width) => trigger.w(width),
         None => trigger.max_w(320.0),
     };
-    let mut menu = Menu::new(format!("{key}-menu")).trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
+    let mut menu = Menu::new(format!("{key}-menu")).trigger(trigger).open(open).on_close(|s: &mut S| s.set_menu(None));
     if open {
         for (i, (option, checked)) in options.into_iter().enumerate() {
             menu =
-                menu.item(MenuItem::new(option).key(format!("{key}-{i}")).checked(checked).on_select_tx(move |s: &mut App, _: &mut Tx| {
-                    s.open_menu = None;
+                menu.item(MenuItem::new(option).key(format!("{key}-{i}")).checked(checked).on_select_tx(move |s: &mut S, _: &mut Tx| {
+                    s.set_menu(None);
                     choose(s, i);
                 }));
         }

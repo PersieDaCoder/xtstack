@@ -1,5 +1,4 @@
 use rune::TextEdit;
-use rune_kit::diff::{LineRange, LineRef, Side};
 use xtstack_core::accounts::account_book::{Finding, Reach};
 use xtstack_core::accounts::account_desk::Trouble;
 use xtstack_core::connectors::provider::{guess, parse_any};
@@ -7,6 +6,7 @@ use xtstack_core::model::{Area, Fault, Hours, PrStatus, Vote};
 use xtstack_core::runs::run_model::{Job, Multiplexer, RunAgent, RunState, Wait};
 use xtstack_core::storage::saved_settings::{FontPrefs, ThemeChoice};
 use xtstack_core::tasks::task_prompts::TaskKind;
+use xtstack_kit::base::diff::{LineRange, LineRef, Side};
 
 use crate::accounts::accounts_state::{Flow, Goal, Step};
 use crate::app::{App, Mode, Screen};
@@ -16,8 +16,8 @@ use crate::pull_requests::pr_filter_state::Tab;
 use crate::pull_requests::pr_page_state::PrPage;
 use crate::pull_requests::pr_review_state::{DraftComment, Target};
 use crate::tasks::start_task_state::{demo_run, item_subject};
-use crate::widgets::html_blocks::{Fidelity, fidelity};
 use crate::work_items::create_item_state::NewItem;
+use xtstack_kit::html_blocks::{Fidelity, fidelity};
 
 pub(crate) fn typed_palette(words: &str) -> crate::shell::command_palette_state::Palette {
     crate::shell::command_palette_state::Palette { text: TextEdit::new(words), ..crate::shell::command_palette_state::Palette::default() }
@@ -312,14 +312,14 @@ pub(crate) fn long(s: &mut App) {
     new[3] = new[3].replace("a save fails", "the save or the network fails");
     new.remove(11);
     new.push("DEMO: tell the user what was kept.".into());
-    s.items[index].description_html = crate::widgets::html_blocks::from_plain(&old.join("\n"));
+    s.items[index].description_html = xtstack_kit::html_blocks::from_plain(&old.join("\n"));
     s.forms.clear();
     s.selected = None;
     s.select_item(index);
     if let Some(draft) = &mut s.draft {
         draft.state = "New".into();
         draft.remaining = TextEdit::new("6");
-        draft.description.set(&crate::widgets::html_blocks::from_plain(&new.join("\n")));
+        draft.description.set(&xtstack_kit::html_blocks::from_plain(&new.join("\n")));
         draft.title = TextEdit::new(format!("{} and in the monthly report for every school admin", draft.title.text));
         let criteria = draft.criteria.html().replace("an entry", "the first entry");
         draft.criteria.set(&criteria);

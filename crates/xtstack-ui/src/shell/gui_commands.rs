@@ -5,14 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use rune::Tx;
-use rune_kit::diff::{LineRef, Side};
-use rune_kit::{ComboboxState, SortDir};
 use xtstack_core::connectors::provider::place_name;
 use xtstack_core::data::read_dispatch::Read;
 use xtstack_core::home::home_view_model::{HomeRow, Target as Subject};
 use xtstack_core::model::PullRequest;
 use xtstack_core::shell::gui_protocol::{Act, Line, OpenPr, Page, Place, PrTab, Sorted, View};
 use xtstack_core::work_items::search_items::{Link, Matches};
+use xtstack_kit::base::diff::{LineRef, Side};
+use xtstack_kit::base::{ComboboxState, SortDir};
 
 use crate::app::{App, Screen};
 use crate::data::read_queue_state::Want;
@@ -21,9 +21,9 @@ use crate::pull_requests::pr_filter_state::Tab;
 use crate::pull_requests::pr_page_state::PrPage;
 use crate::shell::project_scope_state::{ALL_PROJECTS, ProjectChoice};
 use crate::shell::urls::any_link;
-use crate::widgets::controls::PrPhase;
 use crate::widgets::data_table;
 use crate::work_items::work_list_state::{FACETS, Facet};
+use xtstack_kit::controls::PrPhase;
 
 const OFF: &str = "Agents cannot move this window. The user can turn this on in XTStack: Settings, Agents.";
 const NO_PROJECT: &str = "This screen needs one project: xtstack gui project <org>/<project>.";
@@ -122,6 +122,7 @@ fn screen_name(screen: Screen) -> &'static str {
         Screen::Board => "board",
         Screen::Repos => "repos",
         Screen::Runs => "runs",
+        Screen::Components => "components",
     }
 }
 
@@ -294,7 +295,7 @@ impl App {
         match self.screen {
             Screen::Item => self.show(self.home, tx),
             Screen::PrReview => self.show(Screen::PrList, tx),
-            Screen::Home | Screen::Accounts | Screen::Board | Screen::Repos | Screen::Runs => {
+            Screen::Home | Screen::Accounts | Screen::Board | Screen::Repos | Screen::Runs | Screen::Components => {
                 return Err("This screen has no table. Show one first: xtstack gui show work, sprint, query or prs.".into());
             }
             _ => {}
@@ -608,7 +609,7 @@ impl App {
                 Screen::Query => self.queries.loading || self.queries.running,
                 Screen::PrList => self.is_reading_queue(),
                 Screen::PrReview => self.pr_loading || self.agent_reads_overview(),
-                Screen::Accounts | Screen::Runs => false,
+                Screen::Accounts | Screen::Runs | Screen::Components => false,
             }
     }
 
@@ -738,7 +739,7 @@ impl App {
                 });
                 trouble = self.pr_error.clone().or_else(|| self.pulls.error.clone());
             }
-            Screen::Accounts | Screen::Board | Screen::Repos | Screen::Runs => {}
+            Screen::Accounts | Screen::Board | Screen::Repos | Screen::Runs | Screen::Components => {}
         }
         if matches!(self.screen, Screen::PrList | Screen::PrReview) {
             view.tab = Some(

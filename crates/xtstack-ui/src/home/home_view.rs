@@ -1,8 +1,8 @@
 use rune::{El, ScrollSpec, Tx, col, row};
-use rune_kit::Kit;
 use xtstack_core::connectors::provider::org_name;
 use xtstack_core::home::home_data::SourceState;
 use xtstack_core::home::home_view_model::{GroupKind, HomeGroup, HomeRow, Reason, Target, Tone};
+use xtstack_kit::base::Kit;
 
 use crate::app::App;
 use crate::home::home_state::{act_name, group_name, row_id};
@@ -10,10 +10,10 @@ use crate::home::home_summary_view::GAP;
 use crate::home::{home_row_cells, home_summary_view};
 use crate::shell::split_panes_state::Pane;
 use crate::shell::sync_view::no_account;
-use crate::widgets::controls::{Look, card, dot, note, pill, section_title, words};
 use crate::widgets::split_panes;
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_long_style, body_medium_style, body_semibold_style, body_style, data_style, item_title_style};
+use xtstack_kit::controls::{Look, card, dot, note, pill, section_title, words};
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_medium_style, body_semibold_style, body_style, data_style, item_title_style};
 
 pub const LINE_H: f32 = 40.0;
 const LEFT: [GroupKind; 2] = [GroupKind::MyPrs, GroupKind::ToReview];

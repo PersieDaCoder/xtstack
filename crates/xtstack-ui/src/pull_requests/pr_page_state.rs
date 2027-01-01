@@ -210,7 +210,7 @@ impl App {
     pub fn compare(&mut self, from: u32, to: u32) {
         self.open_menu = None;
         let Some((key, pr)) = self.open_key().zip(self.open_pr.clone()) else { return };
-        let old = |target: &Target| matches!(target, Target::Lines(range) if range.end.side == rune_kit::diff::Side::Old);
+        let old = |target: &Target| matches!(target, Target::Lines(range) if range.end.side == xtstack_kit::base::diff::Side::Old);
         if self.detail.as_ref().is_some_and(|d| d.from != from) && self.drafts.iter().any(|d| old(&d.target)) {
             self.notice = Some("A draft is on a removed line. Send or remove it first: the old side changes with the comparison.".into());
             return;
@@ -304,7 +304,7 @@ impl App {
                 });
                 Ok((Spot { place, id }, format!("{} {} {}", item.kind, item.id, item.title)))
             }
-            [] => Err(format!("{id} is not read yet. Open it one time with {}, then link it.", crate::widgets::controls::combo("K"))),
+            [] => Err(format!("{id} is not read yet. Open it one time with {}, then link it.", xtstack_kit::controls::combo("K"))),
             _ => Err(format!("{id} is in more than one place. Paste the URL.")),
         }
     }

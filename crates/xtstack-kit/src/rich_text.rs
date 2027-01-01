@@ -1,7 +1,7 @@
 use rune::{HtmlImage, HtmlOptions, HtmlPill, TextEdit};
 use xtstack_core::html::{can_write, edit_loses, escape, is_blank, mention, parts, to_text};
 
-use crate::widgets::html_blocks::{attribute, unescape};
+use crate::html_blocks::{attribute, unescape};
 
 #[derive(Clone)]
 pub struct Piece {

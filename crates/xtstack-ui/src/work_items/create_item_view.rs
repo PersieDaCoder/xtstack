@@ -1,20 +1,23 @@
 use rune::{El, col, row};
-use rune_kit::{Dialog, Kit, TextInput};
 use xtstack_core::connectors::provider::place_name;
+use xtstack_kit::base::Kit;
+use xtstack_kit::form_controls::text_input;
+use xtstack_kit::surfaces;
+use xtstack_kit::surfaces::dialog_body;
 
 use crate::app::App;
 use crate::shell::write_plan_view::{mark, snag, who};
-use crate::widgets::controls::{
-    Look, Picker, avatar_at, callout, fact, field, icon_pill, never_enter, note, picker_full, pill, rule, section_title, send_key, value,
-    words,
-};
 use crate::widgets::prose_editor;
-use crate::widgets::theme::{Role, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_style};
 use crate::work_items::create_item_state::{CREATE_TITLE, KINDS, NewItem};
 use crate::work_items::field_picker_state::Slot;
 use crate::work_items::field_picker_view::{chooser, tags};
 use crate::work_items::item_open_state::Pad;
+use xtstack_kit::controls::{
+    Look, Picker, avatar_at, callout, fact, field, icon_pill, never_enter, note, picker_full, pill, rule, section_title, send_key, value,
+    words,
+};
+use xtstack_kit::theme::{Role, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_style};
 
 fn area(s: &App, k: &Kit, name: &'static str, key: &str, edit: &rune::TextEdit, which: Pad, layer: &mut Vec<El>) -> El {
     col().w_full().gap(space::SM).child(section_title(name, tone(k.dark).ink)).child(prose_editor::pad(
@@ -39,13 +42,7 @@ fn line(
     of: fn(&mut NewItem) -> &mut rune::TextEdit,
     first: bool,
 ) -> El {
-    let mut input = TextInput::new(edit)
-        .plain()
-        .width(None)
-        .label(name)
-        .placeholder(hint)
-        .on_edit_opt(move |s: &mut App| s.create.as_mut().map(of))
-        .on_key(App::on_confirm_key);
+    let mut input = text_input(edit, name, hint).on_edit_opt(move |s: &mut App| s.create.as_mut().map(of)).on_key(App::on_confirm_key);
     if first {
         input = input.autofocus();
     }
@@ -60,7 +57,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let mut menus = Vec::new();
-    let mut body = col().key("create-body").w_full().px(space::XXL).pb(space::XXL).gap(space::LG);
+    let mut body = dialog_body("create-body");
     body = body.child(match &form.place {
         Some(place) => row().key("creating-as").gap(space::SM).items_center().child(avatar_at(s, k, &place.account, 22.0)).child(
             words(format!("Creating as {} in {}", place.account, place_name(&place.org, &place.project)), body_long_style(), t.ink)
@@ -120,11 +117,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let entry = if rule.allowed.is_empty() {
             let (field_name, empty) = (rule.field.clone(), rune::TextEdit::new(""));
             let edit = form.more.get(&rule.field).unwrap_or(&empty);
-            let input = TextInput::new(edit)
-                .plain()
-                .width(None)
-                .label(rule.name.clone())
-                .placeholder("Required field")
+            let input = text_input(edit, rule.name.clone(), "Required field")
                 .invalid(missing)
                 .on_edit_opt(move |s: &mut App| {
                     s.create.as_mut().map(|c| c.more.entry(field_name.clone()).or_insert_with(|| rune::TextEdit::new("")))
@@ -177,27 +170,14 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key("create-review-open"),
         );
     let title = if form.parent.is_some() { "Add task" } else { "New item" };
-    Dialog::new("create", title)
-        .open(true)
-        .width(720.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.close_create())
-        .build(k, layer);
+    surfaces::dialog("create", title, 720.0).child(body).footer(foot).on_close(|s: &mut App| s.close_create()).build(k, layer);
     layer.append(&mut menus);
 }
 
 fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
     let t = tone(k.dark);
     let Some(place) = &form.place else { return };
-    let mut body = col()
-        .key("create-review-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let mut body = dialog_body("create-review-body")
         .child(who(s, k, &[(place.org.clone(), place.project.clone())], false))
         .child(words(format!("{} \u{00B7} new {}", place_name(&place.org, &place.project), form.kind), body_style(), t.second).wrap())
         .children(snag(s, k));
@@ -253,22 +233,18 @@ fn review(s: &App, k: &Kit, form: &NewItem, layer: &mut Vec<El>) {
         .child(mark(s, k))
         .child(row().grow(1.0))
         .child({
-            let back = icon_pill(k, &crate::widgets::icons::BACK, "Back", "Go back to the item fields").key("create-back");
+            let back = icon_pill(k, &xtstack_kit::icons::BACK, "Back", "Go back to the item fields").key("create-back");
             let back = if s.is_sending() { back.aria_disabled(true) } else { back.on_press(|s: &mut App| s.back_to_create()) };
             back.autofocus()
         })
-        .child(never_enter(
+        .child(never_enter::<App>(
             pill(k, &format!("{name} {}  {}", form.kind, send_key()), look)
                 .disabled(!ready)
                 .on_press(|s: &mut App| s.confirm_create())
                 .build(k)
                 .key("create-confirm"),
         ));
-    Dialog::new("create-review", "Review new item")
-        .open(true)
-        .width(720.0)
-        .fit()
-        .body_scrollable(true)
+    surfaces::dialog("create-review", "Review new item", 720.0)
         .child(body)
         .footer(foot)
         .on_close(|s: &mut App| s.back_to_create())

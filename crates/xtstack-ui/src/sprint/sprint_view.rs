@@ -1,21 +1,24 @@
 use crate::widgets::data_table::is_plan;
 use rune::{El, PayloadHoverPhase, ScrollSpec, Tx, col, el, icon, row};
-use rune_kit::{Kit, Menu, MenuItem, glyphs};
 use xtstack_core::connectors::provider::item_name;
+use xtstack_kit::base::{Kit, Menu, MenuItem, glyphs};
+use xtstack_kit::form_controls::menu_trigger;
 
 use crate::app::{App, Screen, missing_plan};
 use crate::shell::split_panes_state::Pane;
-use crate::shell::sync_view::empty;
 use crate::sprint::sprint_state::is_done;
-use crate::widgets::controls::{
-    Look, chevron, dot, label, note, person_avatar_fit, pill, rule, screen_title, section_title, status_mark, words,
-};
-use crate::widgets::data_table::{Col, fit};
-use crate::widgets::theme::{PAGE_TAB_GAP, Role, active, corner, space, tone};
-use crate::widgets::type_styles::{body_medium_style, body_small_style, body_style, data_style, figure_small_style};
-use crate::widgets::{controls, data_table, split_panes};
+use crate::widgets::data_table::query_col;
+use crate::widgets::{data_table, split_panes};
 use crate::work_items::item_preview_view;
 use crate::work_items::item_preview_view::{pending, review_button};
+use xtstack_kit::controls;
+use xtstack_kit::controls::{
+    Look, chevron, dot, label, note, person_avatar_fit, pill, rule, screen_title, section_title, status_mark, words,
+};
+use xtstack_kit::surfaces::empty;
+use xtstack_kit::table_frame::{Col, fit};
+use xtstack_kit::theme::{PAGE_TAB_GAP, Role, active, corner, space, tone};
+use xtstack_kit::type_styles::{body_medium_style, body_small_style, body_style, data_style, figure_small_style};
 
 #[derive(Clone)]
 struct CardKey(String);
@@ -34,18 +37,8 @@ fn head_picker(
 ) -> El {
     let t = tone(k.dark);
     let open = s.open_menu == Some(key);
-    let trigger = controls::boxed(k, open, row())
-        .key(key)
-        .h(30.0)
+    let trigger = menu_trigger(k, key, format!("{name}: {caption}"), open)
         .max_w(280.0)
-        .px(space::MD)
-        .gap(space::SM)
-        .items_center()
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(format!("{name}: {caption}"))
-        .focusable(true)
-        .expanded(open)
         .on_press(move |s: &mut App| s.open_menu = if s.open_menu == Some(key) { None } else { Some(key) })
         .child(label(name, t.third))
         .child(words(caption, body_style(), t.ink).truncate())
@@ -69,21 +62,16 @@ fn status_filter(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let selected = s.board.states.len();
     let caption = if selected == 0 { "Status".to_owned() } else { format!("Status {selected}") };
     let open = s.open_menu == Some("sprint-status");
-    let trigger = controls::boxed(k, open, row())
-        .key("sprint-status")
-        .h(30.0)
-        .px(space::MD)
-        .gap(space::SM)
-        .items_center()
-        .fill(if selected > 0 { t.chosen } else { t.canvas })
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(if selected == 0 { "Filter by status".to_owned() } else { format!("Filter by status: {selected} selected") })
-        .focusable(true)
-        .expanded(open)
-        .on_press(|s: &mut App| s.open_menu = if s.open_menu == Some("sprint-status") { None } else { Some("sprint-status") })
-        .child(words(caption, body_style(), if selected > 0 { t.ink } else { t.second }))
-        .child(chevron(t.second));
+    let trigger = menu_trigger(
+        k,
+        "sprint-status",
+        if selected == 0 { "Filter by status".to_owned() } else { format!("Filter by status: {selected} selected") },
+        open,
+    )
+    .fill(if selected > 0 { t.chosen } else { t.canvas })
+    .on_press(|s: &mut App| s.open_menu = if s.open_menu == Some("sprint-status") { None } else { Some("sprint-status") })
+    .child(words(caption, body_style(), if selected > 0 { t.ink } else { t.second }))
+    .child(chevron(t.second));
     let mut menu = Menu::new("sprint-status-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.open_menu = None);
     if open {
         menu = menu.item(MenuItem::new("All statuses").key("status-all").checked(selected == 0).on_select_tx(|s: &mut App, _: &mut Tx| {
@@ -246,7 +234,7 @@ fn columns(s: &App, room: f32) -> (Vec<Col>, usize) {
         .iter()
         .filter(|(id, _, _)| data_table::is_identity(Screen::Sprint, id) || !hidden.contains(*id))
         .filter(|(id, _, _)| s.has_plan() || !is_plan(id))
-        .filter_map(|(id, _, _)| Col::field(id))
+        .filter_map(|(id, _, _)| query_col(id))
         .map(|c| if c.id == "System.Id" { c.at_least(s.id_width()) } else { c })
         .collect();
     fit(wanted, room)

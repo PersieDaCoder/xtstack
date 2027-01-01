@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rune::{TextEdit, Tx};
-use rune_kit::headless::tab_strip::apply_tab_reorder;
-use rune_kit::headless::{TabDragState, next_active_after_close};
-use rune_kit::{TableState, ZoomPan};
 use xtstack_core::connectors::provider::{Abilities, Provider, place_name};
 use xtstack_core::storage::saved_settings::TabSettings;
+use xtstack_kit::base::tabs::apply_tab_reorder;
+use xtstack_kit::base::tabs::{TabDragState, next_active_after_close};
+use xtstack_kit::base::{TableState, ZoomPan};
 
 use crate::app::{App, Screen};
 use crate::pull_requests::pr_filter_state::Tab;

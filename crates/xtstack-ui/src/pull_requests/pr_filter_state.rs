@@ -33,7 +33,7 @@ fn by_latest_update(prs: &[PullRequest], a: usize, b: usize) -> std::cmp::Orderi
 fn by_column(prs: &[PullRequest], a: usize, b: usize, column: &str, down: bool) -> std::cmp::Ordering {
     let (x, y) = (&prs[a], &prs[b]);
     let words = |one: &str, other: &str| one.to_lowercase().cmp(&other.to_lowercase());
-    let status = |pr: &PullRequest| (crate::widgets::controls::PrPhase::of(pr.status, pr.draft, pr.auto_complete).label(), pr.conflicts);
+    let status = |pr: &PullRequest| (xtstack_kit::controls::PrPhase::of(pr.status, pr.draft, pr.auto_complete).label(), pr.conflicts);
     let threads = |pr: &PullRequest| pr.threads_loaded.then_some(pr.open_threads);
     let contributor = |pr: &PullRequest| if pr.contributors_loaded { pr.main_contributor.to_lowercase() } else { String::new() };
     let vote = |pr: &PullRequest| pr.my_vote.filter(|v| *v != Vote::NoVote).map_or("", vote_label);

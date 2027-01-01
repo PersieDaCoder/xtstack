@@ -1,7 +1,7 @@
 use rune::{El, Tx, col, icon, row};
-use rune_kit::Kit;
-use rune_kit::diff::DiffMode;
 use xtstack_core::model::PrStatus;
+use xtstack_kit::base::Kit;
+use xtstack_kit::base::diff::DiffMode;
 
 use crate::app::{App, vote_label};
 use crate::pull_requests::pr_files_view::{compare_bar, diff, tree};
@@ -9,15 +9,15 @@ use crate::pull_requests::pr_page_state::PrPage;
 use crate::pull_requests::pr_vote_view::vote_menu;
 use crate::pull_requests::{pr_activity_view, pr_overview_view};
 use crate::shell::split_panes_state::Pane;
-use crate::shell::sync_view::empty;
 use crate::shell::urls::repo_name;
-use crate::widgets::buttons::{primary_or_outline, quiet};
-use crate::widgets::controls::{
+use crate::widgets::split_panes;
+use xtstack_kit::buttons::{primary_or_outline, quiet};
+use xtstack_kit::controls::{
     Look, PrPhase, avatar_at, callout, chip, icon_pill, page_tab, pill, pr_badge, rule, segmented, send_key, words,
 };
-use crate::widgets::split_panes;
-use crate::widgets::theme::{PAGE_TAB_GAP, Role, space, tone};
-use crate::widgets::type_styles::{
+use xtstack_kit::surfaces::empty;
+use xtstack_kit::theme::{PAGE_TAB_GAP, Role, space, tone};
+use xtstack_kit::type_styles::{
     body_small_style, body_style, data_style, item_title_style, pr_route_narrow_style, pr_route_style, pr_title_narrow_style,
     pr_title_style,
 };
@@ -110,12 +110,12 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
                 .key("pr-conflicts")
                 .gap(space::SM)
                 .items_center()
-                .child(icon(&crate::widgets::icons::WARNING, 13.0).color(t.danger))
+                .child(icon(&xtstack_kit::icons::WARNING, 13.0).color(t.danger))
                 .child(words(conflict_words, body_style(), t.danger)),
         );
     }
     let back = (!s.from_home).then(|| {
-        icon_pill(k, &crate::widgets::icons::BACK, "Inbox", "One step back (Esc)")
+        icon_pill(k, &xtstack_kit::icons::BACK, "Inbox", "One step back (Esc)")
             .key("back")
             .on_press(|s: &mut App, tx: &mut Tx| s.go_back(tx))
     });
@@ -191,12 +191,12 @@ pub fn view(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) -> El {
         foot = foot.child(words("V read, ] file, T thread, N next, ? keys", body_style(), t.second).key("review-hint"));
     }
     if !s.since.is_empty() {
-        foot = foot.child(quiet(k, "show-all", "Show all files", "", |s, _| s.show_every_file()));
+        foot = foot.child(quiet(k, "show-all", "Show all files", "", |s: &mut App, _| s.show_every_file()));
     }
     if let Some(index) = next {
         let title: String = s.prs[index].title.chars().take(36).collect();
         foot = foot.child(
-            crate::widgets::controls::pill(k, &format!("Next: {title}"), Look::Outline)
+            xtstack_kit::controls::pill(k, &format!("Next: {title}"), Look::Outline)
                 .help("Open the next pull request of the list (N)")
                 .on_press(|s: &mut App, tx: &mut Tx| s.step_pr(true, tx))
                 .build(k)

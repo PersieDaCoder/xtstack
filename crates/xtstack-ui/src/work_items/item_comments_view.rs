@@ -1,16 +1,17 @@
-use rune::{El, TextEdit, Tx, col, row};
-use rune_kit::Kit;
+use rune::{El, TextEdit, col, row};
 use xtstack_core::connectors::provider::Provider;
 use xtstack_core::model::{HistoryEntry, ItemDetail};
+use xtstack_kit::base::Kit;
 
 use crate::app::{App, short_time};
-use crate::widgets::controls::{Look, note, person_avatar, person_avatar_fit, pill, words};
 use crate::widgets::prose_editor;
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_medium_style, body_semibold_style, body_style, data_style};
-use crate::work_items::item_detail_view::section;
 use crate::work_items::item_open_state::Pad;
 use crate::work_items::item_preview_view::blocks;
+use xtstack_kit::buttons::small_action;
+use xtstack_kit::controls::{Look, note, person_avatar, person_avatar_fit, pill, words};
+use xtstack_kit::surfaces::list_section;
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::{body_semibold_style, body_style, data_style};
 
 fn change_line(field: &str, old: &str, new: &str) -> String {
     let day = |text: &str| {
@@ -26,7 +27,7 @@ fn change_line(field: &str, old: &str, new: &str) -> String {
 
 pub(crate) fn history(s: &App, k: &Kit, entries: &[HistoryEntry]) -> El {
     let t = tone(k.dark);
-    let mut out = section(k, "History", None, "item-history");
+    let mut out = list_section(k, "History", None, "item-history");
     if entries.is_empty() {
         return out.child(note(k, "No history."));
     }
@@ -51,23 +52,6 @@ pub(crate) fn history(s: &App, k: &Kit, entries: &[HistoryEntry]) -> El {
     out
 }
 
-/// A quiet text action in a row: sentence case, a soft tint on hover.
-pub(crate) fn small(k: &Kit, name: &str, key: String, spoken: String, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let t = tone(k.dark);
-    row()
-        .key(key)
-        .h(24.0)
-        .px(space::SM)
-        .items_center()
-        .radius(corner::CHIP)
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(spoken)
-        .focusable(true)
-        .on_press(act)
-        .child(words(name.to_owned(), body_medium_style(), t.second))
-}
-
 pub(crate) fn comment_hint(org: &str) -> &'static str {
     if Provider::of(org).abilities().files { "Write a comment. Paste a screenshot here." } else { "Write a comment." }
 }
@@ -77,7 +61,7 @@ pub(crate) fn comments(s: &App, k: &Kit, detail: &ItemDetail, layer: &mut Vec<El
     let form = s.selected_index().and_then(|i| s.form_of(i));
     let count = form.map_or(detail.comments.len(), |f| f.comments.len());
     let total = count;
-    let mut out = section(k, "Comments", Some(count.to_string()), "item-comments");
+    let mut out = list_section(k, "Comments", Some(count.to_string()), "item-comments");
     let blank = TextEdit::new("");
     let talk = s.talk();
     if s.can_write() {
@@ -134,7 +118,7 @@ pub(crate) fn comments(s: &App, k: &Kit, detail: &ItemDetail, layer: &mut Vec<El
                 })
                 .build(k)
                 .key("comment-cancel");
-            let blank = xtstack_core::html::is_blank(&crate::widgets::rich_text::export(edit));
+            let blank = xtstack_core::html::is_blank(&xtstack_kit::rich_text::export(edit));
             // A blank save is disabled and falls back to a quiet text action instead of a faded
             // filled pill; once there is text to save it is the one primary in the comment block.
             let save = if blank {
@@ -161,19 +145,19 @@ pub(crate) fn comments(s: &App, k: &Kit, detail: &ItemDetail, layer: &mut Vec<El
             let (id, own) = (comment.id, comment.clone());
             row()
                 .gap(space::XS)
-                .child(small(
+                .child(small_action(
                     k,
                     "Edit",
                     format!("comment-change-{i}"),
                     format!("Edit your comment of {}", short_time(&comment.when)),
-                    move |s, tx| s.edit_comment(&own, tx),
+                    move |s: &mut App, tx| s.edit_comment(&own, tx),
                 ))
-                .child(small(
+                .child(small_action(
                     k,
                     "Delete",
                     format!("comment-delete-{i}"),
                     format!("Delete your comment of {}", short_time(&comment.when)),
-                    move |s, _| s.plan_delete_comment(id),
+                    move |s: &mut App, _| s.plan_delete_comment(id),
                 ))
         });
         out = out.child(shell(i, i + 1 == total, &comment.author.name, &comment.when, buttons).child(blocks(s, k, &comment.html)));

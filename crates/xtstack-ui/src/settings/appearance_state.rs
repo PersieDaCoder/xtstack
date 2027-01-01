@@ -48,7 +48,7 @@ impl App {
     pub(crate) fn sync_runtime_font(&mut self, tx: &mut Tx) {
         let fonts = &self.dash.settings.fonts;
         if self.font_applied.as_ref() != Some(fonts) {
-            let (sans, mono) = crate::widgets::theme::runtime_font_families(fonts);
+            let (sans, mono) = xtstack_kit::theme::runtime_font_families(fonts);
             tx.set_font_families(sans, mono);
             self.font_applied = Some(fonts.clone());
         }

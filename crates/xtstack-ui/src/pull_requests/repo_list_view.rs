@@ -1,25 +1,16 @@
 //! The Repos screen: repositories with open pull requests, grouped by project.
 
 use rune::{El, ScrollSpec, Tx, col, el, row};
-use rune_kit::Kit;
 use xtstack_core::connectors::provider::{Provider, org_name};
+use xtstack_kit::base::Kit;
 
 use crate::app::App;
 use crate::board::board_state::RepoLine;
 use crate::shell::sync_view::no_account;
-use crate::widgets::controls::{card, note, rule, screen_title, words};
-use crate::widgets::theme::{Role, active, corner, space, tone};
-use crate::widgets::type_styles::{body_semibold_style, body_small_medium_style, body_style, code_style, data_style};
-
-/// A tinted pill with one fact about a repository.
-fn tag(k: &Kit, role: Role, text: String) -> El {
-    let hue = role.tone(active().theme, k.dark);
-    row().h(22.0).px(space::DENSE).items_center().radius(corner::PILL).fill(hue.tint).border(1.0, hue.stroke.alpha(0.4)).child(words(
-        text,
-        body_small_medium_style(),
-        hue.label,
-    ))
-}
+use xtstack_kit::badges::tag;
+use xtstack_kit::controls::{card, note, rule, screen_title, words};
+use xtstack_kit::theme::{Role, corner, space, tone};
+use xtstack_kit::type_styles::{body_semibold_style, body_style, code_style, data_style};
 
 fn line(k: &Kit, at: usize, repo: &RepoLine) -> El {
     let t = tone(k.dark);

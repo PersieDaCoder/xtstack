@@ -4,7 +4,7 @@
 
 use rune::{Color, El, LineCap, Shape, el};
 
-use crate::widgets::design_tokens::Role;
+use crate::design_tokens::Role;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BotKind {

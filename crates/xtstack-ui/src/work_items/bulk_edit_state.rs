@@ -7,8 +7,8 @@ use xtstack_core::model::{Hours, Person, Project};
 use crate::app::App;
 use crate::data::write_queue_state::{Plan, Then};
 use crate::shell::urls::item_tag;
-use crate::widgets::rich_text::export;
 use crate::work_items::item_draft_state::{Draft, person_edit, plain_hours};
+use xtstack_kit::rich_text::export;
 
 #[derive(Default)]
 pub struct Many {

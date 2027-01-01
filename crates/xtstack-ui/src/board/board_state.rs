@@ -11,7 +11,7 @@ use xtstack_core::model::{CheckState, PrStatus, Vote};
 use crate::app::{App, Screen};
 use crate::home::home_state::row_id;
 use crate::pull_requests::pr_filter_state::Tab;
-use crate::widgets::bot_icons::BotKind;
+use xtstack_kit::bot_icons::BotKind;
 
 /// The bot whose queue has this row. Merged and finished rows have none.
 pub fn bot_of(kind: GroupKind, reason: &Reason) -> Option<BotKind> {

@@ -1,19 +1,20 @@
-use rune::{Color, El, Key, Mods, ScrollSpec, TextStyle, Tx, col, row};
-use rune_kit::Kit;
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, row};
 use xtstack_core::connectors::provider::item_name;
 use xtstack_core::dates::{Day, millis};
 use xtstack_core::home::home_data::{ItemWatch, PrWatch};
 use xtstack_core::home::home_view_model::{HomeRow, Target};
 use xtstack_core::model::{CheckState, PrKey, PrStatus, Vote};
+use xtstack_kit::base::Kit;
 
 use crate::app::App;
 use crate::home::home_summary_view::pad;
 use crate::home::home_view::{LINE_H, age};
 use crate::pull_requests::pr_page_state::PrPage;
-use crate::widgets::controls::{avatar_at, card, dot, label, person_avatar, person_avatar_fit, section_title, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::theme_palettes::Tone;
-use crate::widgets::type_styles::{body_semibold_style, body_small_style, body_style, data_style, figure_small_style};
+use xtstack_kit::controls::{avatar_at, dot, label, person_avatar, person_avatar_fit, section_title, words};
+use xtstack_kit::rows::press_row;
+use xtstack_kit::surfaces::panel;
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::{body_semibold_style, body_small_style, body_style, data_style, figure_small_style};
 
 pub const WHO_W: f32 = 112.0;
 pub const FACT_W: f32 = 56.0;
@@ -32,42 +33,6 @@ fn open_items(s: &App) -> impl Iterator<Item = &ItemWatch> {
 
 fn watch_of<'a>(s: &'a App, key: &PrKey) -> Option<&'a PrWatch> {
     s.dash.data.as_ref()?.prs.iter().find(|w| w.pr.id == key.id && w.pr.org.eq_ignore_ascii_case(&key.place.org))
-}
-
-fn press(shell: El, t: &Tone, label: String, open: impl Fn(&mut App, &mut Tx) + Clone + 'static) -> El {
-    let enter = open.clone();
-    shell
-        .w_full()
-        .px(space::XL)
-        .focus_ring(2.0, -2.0, t.marker)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .hover_fill(t.ink.alpha(0.04))
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.hairline)
-        .on_press(move |s: &mut App, tx: &mut Tx| open(s, tx))
-        .on_key_preview(move |s: &mut App, ev, tx: &mut Tx| {
-            let hit = ev.key == Key::Enter && ev.mods == Mods::default();
-            if hit {
-                enter(s, tx);
-            }
-            hit
-        })
-}
-
-fn head(t: &Tone, name: &'static str, count: usize) -> El {
-    row()
-        .w_full()
-        .h(40.0)
-        .px(space::XL)
-        .gap(space::LG)
-        .items_center()
-        .child(section_title(name, t.ink).role("heading"))
-        .children((count > 0).then(|| words(count.to_string(), data_style(), t.second)))
-}
-
-fn panel(k: &Kit, key: &'static str, name: &'static str, count: usize) -> El {
-    card(k).key(key).w_full().role("group").label(name).border(1.0, tone(k.dark).hairline).child(head(&tone(k.dark), name, count))
 }
 
 fn when(days: i64) -> String {
@@ -128,9 +93,9 @@ pub fn due(s: &App, k: &Kit, tight: bool) -> El {
     for (days, w) in due {
         let (id, text, item) = (w.item.id, when(days), w.item.reference());
         list = list.child(
-            press(
+            press_row(
+                k,
                 row().key(format!("due-{}-{id}", w.item.org)),
-                &t,
                 format!("{id} {} {text}", w.item.title),
                 move |s: &mut App, tx: &mut Tx| s.open_home_item(&item, tx),
             )
@@ -304,9 +269,9 @@ pub fn waiting(s: &App, k: &Kit) -> Option<El> {
         // The half-width waiting panel cannot fit repo/id, title, holder and age on one line:
         // give the title its own full-width line, with the holder and age above it.
         out = out.child(
-            press(
+            press_row(
+                k,
                 col().key(format!("waiting-{}-{}", watch.pr.org, watch.pr.id)),
-                &t,
                 format!("{name} {} {who} {since}", watch.pr.title),
                 move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, None, PrPage::Overview, tx),
             )
@@ -348,9 +313,9 @@ pub fn talk(s: &App, k: &Kit) -> Option<El> {
             (format!("{} {}", watch.pr.repo, watch.pr.id), age(s.now(), Some(&comment.when)), comment.author.name.clone());
         let (key, id) = (watch.pr.key(), thread.id);
         out = out.child(
-            press(
+            press_row(
+                k,
                 col().key(format!("talk-{}-{}-{id}", watch.pr.org, watch.pr.id)),
-                &t,
                 format!("{who} {name} {since} {body}"),
                 move |s: &mut App, tx: &mut Tx| s.open_home_pr(&key, Some(id), PrPage::Overview, tx),
             )
@@ -387,9 +352,9 @@ pub fn progress(s: &App, k: &Kit) -> Option<El> {
         let hours = watch.item.remaining_work.map(|h| format!("{} h", h.get())).unwrap_or_default();
         let item = watch.item.reference();
         out = out.child(
-            press(
+            press_row(
+                k,
                 row().key(format!("progress-{}-{}", watch.item.org, watch.item.id)),
-                &t,
                 format!("{} {} {text} {hours}", item_name(&watch.item.org, watch.item.id), watch.item.title),
                 move |s: &mut App, tx: &mut Tx| s.open_home_item(&item, tx),
             )

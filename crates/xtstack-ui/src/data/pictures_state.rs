@@ -208,7 +208,7 @@ impl App {
         let mut urls: Vec<String> =
             form.files.iter().filter(|f| is_picture(&f.name) && f.size <= PICTURE_LIMIT).map(|f| f.url.clone()).collect();
         let html = form.fields.values().chain(form.comments.iter().map(|c| &c.html));
-        urls.extend(html.flat_map(|h| crate::widgets::html_blocks::images(h)).map(|(src, _)| src).filter(|src| is_kept(&place.org, src)));
+        urls.extend(html.flat_map(|h| xtstack_kit::html_blocks::images(h)).map(|(src, _)| src).filter(|src| is_kept(&place.org, src)));
         self.need_picture_urls(&place, urls);
     }
 
@@ -218,7 +218,7 @@ impl App {
         let html = [detail.item.description_html.as_str(), detail.item.acceptance_html.as_str()]
             .into_iter()
             .chain(detail.comments.iter().map(|c| c.body.as_str()));
-        let urls = html.flat_map(crate::widgets::html_blocks::images).map(|(src, _)| src).filter(|src| is_kept(&place.org, src)).collect();
+        let urls = html.flat_map(xtstack_kit::html_blocks::images).map(|(src, _)| src).filter(|src| is_kept(&place.org, src)).collect();
         self.need_picture_urls(&place, urls);
     }
 

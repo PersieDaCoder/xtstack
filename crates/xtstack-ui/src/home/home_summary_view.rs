@@ -1,15 +1,15 @@
 use rune::{Color, El, LineCap, Shape, Tx, canvas_with, col, row};
-use rune_kit::Kit;
 use xtstack_core::dates::millis;
 use xtstack_core::home::home_view_model::{GroupKind, HomeRow, Reason};
+use xtstack_kit::base::Kit;
 
 use crate::app::{App, Screen};
 use crate::home::home_row_cells;
 use crate::home::home_state::row_id;
 use crate::pull_requests::pr_filter_state::Tab;
-use crate::widgets::controls::{dot, section_title, words};
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_small_style, body_style, data_style, figure_big_style, figure_small_style, figure_style};
+use xtstack_kit::controls::{dot, section_title, words};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_small_style, body_style, data_style, figure_big_style, figure_small_style, figure_style};
 
 /// Home fields are rounded cards with a hairline.
 pub const CARD: f32 = corner::CARD;

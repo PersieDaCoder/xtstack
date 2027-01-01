@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
 use rune::{El, Tx, col, row};
-use rune_kit::{Combobox, ComboboxOption, ComboboxState, Kit};
+use xtstack_kit::base::{Combobox, ComboboxOption, ComboboxState, Kit};
 
 use crate::app::App;
-use crate::widgets::controls::{avatar_at, avatar_fallback, avatar_image, boxed, chevron, words};
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::body_style;
 use crate::work_items::field_picker_state::Slot;
+use xtstack_kit::controls::{avatar_at, avatar_fallback, avatar_image, boxed, chevron, words};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::body_style;
 
 pub fn chooser(s: &App, k: &Kit, slot: Slot, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);

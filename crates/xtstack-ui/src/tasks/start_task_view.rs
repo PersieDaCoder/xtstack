@@ -1,16 +1,17 @@
 //! The dialog that starts a task on work items or on pull requests.
 
 use rune::{El, Tx, col, row};
-use rune_kit::{Dialog, Kit};
 use xtstack_core::runs::run_model::{MAX_OPEN, RunAgent};
 use xtstack_core::tasks::task_prompts::{Subject, TaskKind};
+use xtstack_kit::base::Kit;
+use xtstack_kit::surfaces;
 
 use crate::app::App;
 use crate::pull_requests::pr_dialogs_view::area;
 use crate::tasks::start_task_state::TaskForm;
-use crate::widgets::controls::{Look, callout, card, kind_chip, label, note, pill, segmented, send_key, words};
-use crate::widgets::theme::{Role, space, tone};
-use crate::widgets::type_styles::{body_style, code_style, data_style};
+use xtstack_kit::controls::{Look, callout, card, kind_chip, label, note, pill, segmented, send_key, words};
+use xtstack_kit::theme::{Role, space, tone};
+use xtstack_kit::type_styles::{body_style, code_style, data_style};
 
 const KINDS: [(&str, &str); 3] = [("Build feature", "task-build-feature"), ("Fix bug", "task-fix-bug"), ("Refactor", "task-refactor")];
 const SESSIONS: [(&str, &str); 2] = [("One for all", "task-one"), ("One for each", "task-each")];
@@ -165,11 +166,7 @@ pub fn dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("task-confirm"),
         );
-    Dialog::new("task", if pulls { "Resolve pull requests" } else { "Start task" })
-        .open(true)
-        .width(640.0)
-        .fit()
-        .body_scrollable(true)
+    surfaces::dialog("task", if pulls { "Resolve pull requests" } else { "Start task" }, 640.0)
         .child(body)
         .footer(foot)
         .on_close_tx(|s: &mut App, tx: &mut Tx| s.close_task(tx))

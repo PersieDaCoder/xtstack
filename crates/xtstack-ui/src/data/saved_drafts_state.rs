@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use rune::{TextEdit, Tx};
-use rune_kit::diff::{LineRange, LineRef, Side};
 use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::write_edits::{FieldValue, ItemPatch, LinkEdit, Note, NoteTarget, field};
 use xtstack_core::model::{PrKey, Project, Side as OldNew, Vote};
 use xtstack_core::storage::store::Draft as Kept;
+use xtstack_kit::base::diff::{LineRange, LineRef, Side};
 
 use crate::app::{App, key_of};
 use crate::data::pictures_state::{drop_local, drop_local_marks, html_of};
@@ -14,9 +14,9 @@ use crate::home::home_state::Keep;
 use crate::pull_requests::pr_page_state::NewPull;
 use crate::pull_requests::pr_review_state::{DraftComment, ParkedReview, Target};
 use crate::shell::urls::item_tag;
-use crate::widgets::rich_text::{export, read};
 use crate::work_items::bulk_edit_state::{Split, SplitRow};
 use crate::work_items::item_draft_state::{Draft, Pick};
+use xtstack_kit::rich_text::{export, read};
 
 const EVERY: f64 = 3.0;
 

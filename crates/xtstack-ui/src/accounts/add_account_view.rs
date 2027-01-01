@@ -1,20 +1,23 @@
 use rune::{El, Tx, col, row, secret_input};
-use rune_kit::{Kit, Menu, MenuItem, TextInput};
 use xtstack_core::accounts::account_book::{Finding, Place};
 use xtstack_core::connectors::provider::{Provider, org_name, place_name, token_page, token_scopes};
+use xtstack_kit::base::{Kit, Menu, MenuItem};
+use xtstack_kit::form_controls::menu_trigger;
 
 use crate::accounts::accounts_state::{Flow, Goal, Step, WARN_DAYS, Wait};
 use crate::accounts::accounts_view::{
-    CELL_W, CONFIRM_W, PLACE_GAP, PROJECT_SHARE, REMOVE_W, busy, cell, check_row, heads, ledger, mixed, quiet_danger, reach, trouble,
+    CELL_W, CONFIRM_W, PLACE_GAP, PROJECT_SHARE, REMOVE_W, busy, cell, heads, ledger, mixed, quiet_danger, reach, trouble,
 };
 use crate::accounts::service_words::{self, and_list, results, site, space as space_name, token_steps};
 use crate::app::{App, Mode};
-use crate::widgets::controls::{
-    Look, avatar_at, boxed, card, chevron, dot, fact, field, label, machine, never_enter, note, pill, rule, section_title, segmented,
-    send_key, vault, words,
+use xtstack_kit::controls::{
+    Look, avatar_at, card, chevron, dot, fact, field, label, machine, never_enter, note, pill, rule, section_title, segmented, send_key,
+    vault, words,
 };
-use crate::widgets::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, corner, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_style, data_style, item_title_style};
+use xtstack_kit::form_controls::{check_line, text_input};
+use xtstack_kit::rows::step_list;
+use xtstack_kit::theme::{FACT_GAP, FACT_LABEL_W, FACT_ROW_H, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_style, item_title_style};
 
 fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
@@ -28,27 +31,13 @@ fn route_picker(s: &App, k: &Kit, place: &Place, code: bool, layer: &mut Vec<El>
     let caption = now.clone().unwrap_or_else(|| "No account".into());
     let open = s.keyring.menu.as_ref() == Some(&key);
     let press = key.clone();
-    let trigger = boxed(
-        k,
-        open,
-        row()
-            .key(key.clone())
-            .h(30.0)
-            .w_full()
-            .min_w(0.0)
-            .px(space::MD)
-            .gap(space::SM)
-            .items_center()
-            .hover_fill(t.ink.alpha(0.06))
-            .role("button")
-            .label(format!("{kind} of {}: {caption}", place.project))
-            .focusable(true)
-            .expanded(open)
-            .on_press(move |s: &mut App| s.keyring.menu = if s.keyring.menu.as_ref() == Some(&press) { None } else { Some(press.clone()) })
-            .children(now.as_ref().map(|account| avatar_at(s, k, account, 22.0)))
-            .child(row().w(0.0).grow(1.0).min_w(0.0).child(words(caption, body_style(), t.ink).truncate()))
-            .child(chevron(t.second)),
-    );
+    let trigger = menu_trigger(k, key.clone(), format!("{kind} of {}: {caption}", place.project), open)
+        .w_full()
+        .min_w(0.0)
+        .on_press(move |s: &mut App| s.keyring.menu = if s.keyring.menu.as_ref() == Some(&press) { None } else { Some(press.clone()) })
+        .children(now.as_ref().map(|account| avatar_at(s, k, account, 22.0)))
+        .child(row().w(0.0).grow(1.0).min_w(0.0).child(words(caption, body_style(), t.ink).truncate()))
+        .child(chevron(t.second));
     let mut menu = Menu::new(format!("{key}-menu")).trigger(trigger).open(open).on_close(|s: &mut App| s.keyring.menu = None);
     if open {
         let options = s.candidates(place).into_iter().map(Some).chain([None]);
@@ -185,38 +174,6 @@ pub(crate) fn list(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     col().key("accounts-list").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(body)
 }
 
-fn step_list(k: &Kit, flow: &Flow) -> El {
-    let t = tone(k.dark);
-    let now = flow.at();
-    let mut out = col()
-        .key("flow-steps")
-        .w(220.0)
-        .h_full()
-        .px(space::XL)
-        .py(space::XL)
-        .gap(space::XXS)
-        .border_sides([0.0, 1.0, 0.0, 0.0], t.hairline);
-    for (i, step) in flow.steps().iter().enumerate() {
-        let ink = if i == now { t.ink } else { t.second };
-        let mut line = row()
-            .w_full()
-            .h(30.0)
-            .px(space::MD)
-            .gap(space::DENSE)
-            .items_center()
-            .child(words(format!("{}", i + 1), data_style(), if i == now { t.ink } else { t.second }))
-            .child(words(step.name(flow.provider), body_style(), ink));
-        if i == now {
-            line = line.fill(t.chosen).radius(corner::ROW);
-        }
-        if i < now {
-            line = line.child(row().grow(1.0)).child(words("Done", body_style(), t.active));
-        }
-        out = out.child(line);
-    }
-    out
-}
-
 pub(crate) fn flow_view(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let content = match flow.step {
@@ -244,10 +201,12 @@ pub(crate) fn flow_view(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> E
         .child(words(title, item_title_style(), t.ink).key("flow-title").role("heading").wrap())
         .children(trouble(s, k))
         .child(content);
-    let page =
-        row().w_full().grow(1.0).min_h(0.0).child(step_list(k, flow)).child(
-            col().key("flow-body").w(0.0).grow(1.0).min_w(0.0).h_full().scroll(rune::ScrollSpec { stick_bottom: false }).child(body),
-        );
+    let page = row()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(step_list(k, "flow-steps", flow.steps().iter().map(|step| step.name(flow.provider)), flow.at()))
+        .child(col().key("flow-body").w(0.0).grow(1.0).min_w(0.0).h_full().scroll(rune::ScrollSpec { stick_bottom: false }).child(body));
     let blocked = s.flow_blocked();
     let verifying = matches!(s.keyring.waiting, Some((_, Wait::Verify)));
     let locked = busy(s) && !verifying;
@@ -282,12 +241,12 @@ pub(crate) fn flow_view(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> E
                 .key("flow-cancel"),
         )
         .children((flow.at() > 0).then(|| {
-            let back = crate::widgets::controls::icon_pill(k, &crate::widgets::icons::BACK, "Back", "Previous step")
+            let back = xtstack_kit::controls::icon_pill(k, &xtstack_kit::icons::BACK, "Back", "Previous step")
                 .key("flow-back")
                 .aria_disabled(locked);
             if locked { back } else { back.on_press(|s: &mut App, tx: &mut Tx| s.flow_back(tx)) }
         }))
-        .child(never_enter(
+        .child(never_enter::<App>(
             pill(k, &format!("{next}  {}", send_key()), if blocked.is_some() { Look::Outline } else { Look::Primary })
                 .disabled(blocked.is_some())
                 .on_press(|s: &mut App, tx: &mut Tx| s.flow_next(tx))
@@ -313,11 +272,7 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
         Some(440.0),
         |s: &mut App, i, tx: &mut Tx| s.choose_service(Provider::ALL[i], tx),
     );
-    let input = TextInput::new(&flow.address)
-        .plain()
-        .width(None)
-        .label(says.label)
-        .placeholder(says.example)
+    let input = text_input(&flow.address, says.label, says.example)
         .on_edit_opt(|s: &mut App| s.keyring.flow.as_mut().map(|f| &mut f.address))
         .on_change(|s: &mut App, _| s.flow_address_typed())
         .on_submit(|s: &mut App, tx: &mut Tx| s.flow_next(tx))
@@ -347,26 +302,12 @@ fn address(s: &App, k: &Kit, flow: &Flow, layer: &mut Vec<El>) -> El {
                 let fresh = "A new account".to_owned();
                 let caption = flow.account.as_ref().map_or(fresh.clone(), |a| format!("{a}, with its saved {token}"));
                 let open = s.keyring.menu.as_deref() == Some("flow-account");
-                let trigger = boxed(
-                    k,
-                    open,
-                    row()
-                        .key("flow-account")
-                        .h(30.0)
-                        .w_full()
-                        .max_w(420.0)
-                        .px(space::MD)
-                        .gap(space::SM)
-                        .items_center()
-                        .hover_fill(t.ink.alpha(0.06))
-                        .role("button")
-                        .label(format!("Account: {caption}"))
-                        .focusable(true)
-                        .expanded(open)
-                        .on_press(move |s: &mut App| s.keyring.menu = (!open).then(|| "flow-account".to_owned()))
-                        .child(words(caption, body_style(), t.ink).truncate())
-                        .child(chevron(t.second)),
-                );
+                let trigger = menu_trigger(k, "flow-account", format!("Account: {caption}"), open)
+                    .w_full()
+                    .max_w(420.0)
+                    .on_press(move |s: &mut App| s.keyring.menu = (!open).then(|| "flow-account".to_owned()))
+                    .child(words(caption, body_style(), t.ink).truncate())
+                    .child(chevron(t.second));
                 let mut menu = Menu::new("flow-account-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.keyring.menu = None);
                 if open {
                     for (i, option) in [None].into_iter().chain(known.into_iter().map(Some)).enumerate() {
@@ -473,11 +414,7 @@ fn token(s: &App, k: &Kit, flow: &Flow) -> El {
         .placeholder(format!("Paste the {token}"), t.second)
         .on_secret_edit_opt(|s: &mut App| s.keyring.flow.as_mut().map(|f| &mut f.token))
         .on_submit(|s: &mut App, tx: &mut Tx| s.flow_next(tx));
-    let expires = TextInput::new(&flow.expires)
-        .plain()
-        .width(None)
-        .label("Expiry date, optional")
-        .placeholder("2027-03-31, 31/3 or +90")
+    let expires = text_input(&flow.expires, "Expiry date, optional", "2027-03-31, 31/3 or +90")
         .on_edit_opt(|s: &mut App| s.keyring.flow.as_mut().map(|f| &mut f.expires))
         .on_submit(|s: &mut App, tx: &mut Tx| s.flow_next(tx))
         .build(k)
@@ -488,11 +425,7 @@ fn token(s: &App, k: &Kit, flow: &Flow) -> El {
         Ok(None) => words(format!("Without a date the app cannot warn you before the {token} expires."), body_style(), t.second),
     };
     let email = flow.needs_email().then(|| {
-        let input = TextInput::new(&flow.email)
-            .plain()
-            .width(None)
-            .label("Email of the Atlassian account")
-            .placeholder("you@example.com")
+        let input = text_input(&flow.email, "Email of the Atlassian account", "you@example.com")
             .on_edit_opt(|s: &mut App| s.keyring.flow.as_mut().map(|f| &mut f.email))
             .on_submit(|_: &mut App, tx: &mut Tx| tx.focus("flow-token", false))
             .build(k)
@@ -604,11 +537,7 @@ pub(crate) fn access(s: &App, k: &Kit, flow: &Flow) -> El {
 pub(crate) fn projects(s: &App, k: &Kit, flow: &Flow) -> El {
     let t = tone(k.dark);
     let words_typed = flow.find.text.trim().to_lowercase();
-    let input = TextInput::new(&flow.find)
-        .plain()
-        .width(None)
-        .label("Find or type a project")
-        .placeholder("Find a project, or type its name")
+    let input = text_input(&flow.find, "Find or type a project", "Find a project, or type its name")
         .on_edit_opt(|s: &mut App| s.keyring.flow.as_mut().map(|f| &mut f.find))
         .on_key_preview(App::on_confirm_key)
         .on_submit(|s: &mut App, _: &mut Tx| s.add_typed_project())
@@ -630,7 +559,7 @@ pub(crate) fn projects(s: &App, k: &Kit, flow: &Flow) -> El {
     if let Some(name) = s.typed_project() {
         out = out.child(
             row().child(
-                crate::widgets::controls::pill(k, &format!("Add {name}"), Look::Quiet)
+                xtstack_kit::controls::pill(k, &format!("Add {name}"), Look::Quiet)
                     .on_press(|s: &mut App| s.add_typed_project())
                     .build(k)
                     .key("flow-add-typed"),
@@ -644,9 +573,9 @@ pub(crate) fn projects(s: &App, k: &Kit, flow: &Flow) -> El {
         let pick = name.clone();
         let there = saved.is_some_and(|h| h.on(name).is_some());
         let caption = if there { format!("{name} (already added)") } else { name.clone() };
-        rows = rows
-            .child(rule(k))
-            .child(check_row(k, format!("pick-{name}"), caption, chosen, move |s: &mut App, _: &mut Tx| s.pick_project(&pick)));
+        rows = rows.child(rule(k)).child(
+            check_line(k, format!("pick-{name}"), &caption, chosen, move |s: &mut App, _| s.pick_project(&pick)).w_full().min_h(30.0),
+        );
     }
     out.child(rows)
 }

@@ -1,15 +1,16 @@
 //! The Runs screen: one card for each session that does a task.
 
-use rune::{El, ScrollSpec, Tx, col, el, row};
-use rune_kit::Kit;
+use rune::{El, ScrollSpec, Tx, col, row};
 use xtstack_core::runs::run_model::{Multiplexer, Run, RunState, STEPS};
+use xtstack_kit::base::Kit;
 
 use crate::app::{App, clock_of};
 use crate::runs::runs_state::bot_of_run;
-use crate::widgets::bot_icons::mascot;
-use crate::widgets::controls::{Look, callout, card, note, pill, rule, screen_title, words};
-use crate::widgets::theme::{Role, active, corner, space, tone};
-use crate::widgets::type_styles::{body_semibold_style, body_small_medium_style, body_small_style, body_style, data_style};
+use xtstack_kit::badges::{step_bars, tag};
+use xtstack_kit::bot_icons::mascot;
+use xtstack_kit::controls::{Look, callout, card, note, pill, rule, screen_title, words};
+use xtstack_kit::theme::{Role, space, tone};
+use xtstack_kit::type_styles::{body_semibold_style, body_small_style, body_style, data_style};
 
 fn role_of(state: RunState) -> Role {
     match state {
@@ -21,33 +22,18 @@ fn role_of(state: RunState) -> Role {
     }
 }
 
-fn state_pill(k: &Kit, state: RunState) -> El {
-    let hue = role_of(state).tone(active().theme, k.dark);
-    row().h(22.0).px(space::DENSE).items_center().radius(corner::PILL).fill(hue.tint).border(1.0, hue.stroke.alpha(0.4)).child(words(
-        state.name(),
-        body_small_medium_style(),
-        hue.label,
-    ))
-}
-
-/// Five bars. The steps up to the newest one are filled.
-fn progress(k: &Kit, run: &Run) -> Option<El> {
-    let t = tone(k.dark);
-    let line = run.step_line()?;
-    let done = run.step_number().unwrap_or(0);
-    let mut bars = row().w_full().gap(space::XS).a11y_hidden();
-    for at in 0..STEPS.len() {
-        let color = if at < done { role_of(run.state).solid() } else { t.ink.alpha(0.12) };
-        bars = bars.child(el().h(4.0).w(0.0).grow(1.0).radius(corner::PILL).fill(color));
-    }
-    let bars = (done > 0).then_some(bars);
-    Some(col().w_full().gap(space::XS).child(words(line, body_small_style(), t.second)).children(bars))
-}
-
 /// Work items or pull requests that a card shows as buttons.
 const SUBJECTS: usize = 8;
 
 /// What the task is about. Each one opens in XTStack.
+/// Five bars. The steps up to the newest one are filled.
+fn progress(k: &Kit, run: &Run) -> Option<El> {
+    let line = run.step_line()?;
+    let done = run.step_number().unwrap_or(0);
+    let bars = (done > 0).then(|| step_bars(k, done, STEPS.len(), role_of(run.state).solid()));
+    Some(col().w_full().gap(space::XS).child(words(line, body_small_style(), tone(k.dark).second)).children(bars))
+}
+
 fn subjects(k: &Kit, at: usize, run: &Run) -> El {
     let mut out = row().w(0.0).grow(1.0).min_w(0.0).flex_wrap().gap(space::XS).items_center();
     for (n, subject) in run.subjects.iter().take(SUBJECTS).enumerate() {
@@ -102,7 +88,7 @@ fn run_card(k: &Kit, at: usize, run: &Run) -> El {
                 .truncate(),
             ),
         )
-        .child(state_pill(k, run.state));
+        .child(tag(k, role_of(run.state), run.state.name()));
     let foot = row()
         .w_full()
         .gap(space::MD)

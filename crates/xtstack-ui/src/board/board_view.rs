@@ -1,16 +1,16 @@
 //! The Board screen: the canvas and, on its right, the decisions.
 
 use rune::{El, Tx, col, row};
-use rune_kit::Kit;
+use xtstack_kit::base::Kit;
 
 use crate::app::App;
 use crate::board::{board_canvas, decision_cards_view};
 use crate::shell::sync_view::no_account;
 use crate::shell::window_view::TOP_H;
-use crate::widgets::buttons::quiet;
-use crate::widgets::controls::{rule, screen_title, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::data_style;
+use xtstack_kit::buttons::quiet;
+use xtstack_kit::controls::{rule, screen_title, words};
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::data_style;
 
 const HEAD_H: f32 = 56.0;
 
@@ -33,9 +33,9 @@ pub fn view(s: &App, k: &Kit, size: (f32, f32)) -> El {
         .items_center()
         .child(screen_title("Board", t.ink).key("screen-title").role("heading"))
         .child(row().grow(1.0))
-        .child(quiet(k, "board-out", "\u{2212}", "Zoom out (-)", |s, tx| s.zoom.zoom_by(1.0 / 1.2, tx)))
+        .child(quiet(k, "board-out", "\u{2212}", "Zoom out (-)", |s: &mut App, tx| s.zoom.zoom_by(1.0 / 1.2, tx)))
         .child(words(format!("{:.0}%", s.zoom.scale() * 100.0), data_style(), t.second).key("board-scale"))
-        .child(quiet(k, "board-in", "+", "Zoom in (+)", |s, tx| s.zoom.zoom_by(1.2, tx)))
+        .child(quiet(k, "board-in", "+", "Zoom in (+)", |s: &mut App, tx| s.zoom.zoom_by(1.2, tx)))
         .child(quiet(k, "board-fit", "Fit", "Show the whole board (0)", |s: &mut App, tx: &mut Tx| s.zoom.fit(tx)));
     page.child(head).child(rule(k)).child(
         row()

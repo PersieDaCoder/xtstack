@@ -6,11 +6,11 @@ The app was native Rune before this change, so no platform code moved. This chan
 
 | Brief | File in `crates/xtstack-ui/src` |
 |---|---|
-| `ui/theme.rs` | `widgets/design_tokens.rs` (radii, dots, roles), `widgets/theme_palettes.rs`, `widgets/type_styles.rs`, `widgets/theme_fonts.rs` |
+| `ui/theme.rs` | In `crates/xtstack-kit/src`: `design_tokens.rs` (radii, dots, roles), `theme_palettes.rs`, `type_styles.rs`, `theme_fonts.rs` |
 | `ui/window.rs` | `shell/window_view.rs`; the title bar and backdrop are in `crates/xtstack-app/src/main.rs` (`framed`) |
-| `ui/bot_icons.rs` | `widgets/bot_icons.rs` |
+| `ui/bot_icons.rs` | `crates/xtstack-kit/src/bot_icons.rs` |
 | `ui/sidebar.rs` | `shell/sidebar_view.rs` |
-| `ui/board_canvas.rs` | `board/board_canvas.rs`, `board/connector_lines.rs`, `board/board_view.rs`, `board/board_state.rs` |
+| `ui/board_canvas.rs` | `board/board_canvas.rs`, `crates/xtstack-kit/src/connector_lines.rs`, `board/board_view.rs`, `board/board_state.rs` |
 | `ui/cards_and_repos.rs` | `board/decision_cards_view.rs`, `pull_requests/repo_list_view.rs` |
 
 The files keep the feature folders of the repository, because `repo_structure_tests` needs unique file names.
@@ -39,6 +39,30 @@ The files keep the feature folders of the repository, because `repo_structure_te
 | Missing plan table keeps Type first | Type drops first, so the names of the empty fields stay |
 
 These keys did not change: `rail`, `brand`, `rail-home`, `rail-work`, `rail-prs`, `rail-sprint`, `rail-query`, `sidebar-toggle`, `settings-open`.
+
+## The UI package
+
+All components are in `crates/xtstack-kit`. `xtstack-ui` and `xtstack-app` have no dependency on `rune-kit`: they take each control from the package. A component gets its data as arguments and does not know `App`. What it may ask of an app is in `hosts.rs` (`MenuHost`, `FaceHost`); `widgets/app_hosts.rs` implements both for `App`.
+
+| Before, in `crates/xtstack-ui/src` | Now, in `crates/xtstack-kit/src` |
+|---|---|
+| `widgets/`: `theme`, `theme_palettes`, `theme_fonts`, `design_tokens`, `type_styles`, `icons`, `bot_icons`, `html_blocks`, `rich_text`, `controls`, `buttons` | The same file names |
+| `board/connector_lines.rs` | `connector_lines.rs` |
+| `rune_kit::…` in a screen | `base.rs`, for the controls without a wrapper |
+| `Dialog::new`, the dialog body and its buttons | `surfaces::dialog`, `dialog_body`, `dialog_foot` |
+| `TextInput::new`, `TextArea::new`, `check_line`, the closed face of a menu | `form_controls::text_input`, `text_area`, `check_line`, `menu_trigger` |
+| `section` in `settings_view.rs` and in `item_detail_view.rs` | `surfaces::settings_section` and `surfaces::list_section` |
+| `always_row` in `settings_tables_view.rs` | `rows::locked_row` |
+| `Line`, `line`, `group`, `tool` in `sidebar_view.rs` | `rows::NavRow`, `rows::nav_row`, `rows::nav_group`, `buttons::nav_tool` |
+| `syntax` in `pr_files_view.rs` | `theme::syntax_theme` |
+
+**Charts.** `chart_plot.rs` has the axes, the legend, the colours and the accessible name. `bar_charts`, `line_charts`, `point_charts`, `grid_charts`, `round_charts`, `graph_charts`, `compare_charts`, `change_charts`, `matrix_charts` and `hierarchy_charts` draw the charts. `diagrams::diagram` draws Mermaid text with Rune, so `rune-kit` has the feature `mermaid`. The Canvas page shows each one by purpose: the list and the surface are in `demo/chart_canvas_view.rs`, the data in `demo/chart_examples.rs` and the Mermaid text in `demo/diagram_sources.rs`. Keys: `chart-list`, `chart-all`, `chart-group-N`, `chart-pick-N`, `chart-open-N`, `chart-canvas`, `chart-zoom-in`, `chart-zoom-out` and `chart-fit`. Scenes: `charts-trend`, `-parts`, `-spread`, `-relation`, `-flow`, `-structure`, `-time`, `-one` and `-all`.
+
+Table, tab and split parts: `table_frame.rs`, `tab_chip.rs`, `split_layout.rs`.
+
+**Components screen.** `Screen::Components` shows each component, live, with its name. Only the demo has it: the row `dev-components` under Developer in the sidebar, and the command palette. In live mode `App::go` refuses it. The files are `demo/components_*.rs` and `demo/component_*.rs`. Its scenes are `components-style`, `-text`, `-buttons`, `-marks`, `-forms`, `-menus`, `-rows`, `-surfaces`, `-tables`, `-files`, `-panes`, `-canvas`, `-icons` and `-dialog`.
+
+When you add a component to the package, add it to this screen too. `tests/components_screen_tests.rs` fails until you do, and it also fails when an app uses `rune_kit`.
 
 ## New hooks
 

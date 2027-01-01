@@ -2,12 +2,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use rune::TextEdit;
-use rune_kit::{TableState, TreeModel};
 use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::model::{Project, QueryTree, SavedQuery};
 use xtstack_core::query::wiql;
 use xtstack_core::query::wiql::{Clause, FIELDS, Op, Query, field};
 use xtstack_core::storage::store::LocalQuery;
+use xtstack_kit::base::{TableState, TreeModel};
 
 use crate::app::{App, Mode};
 use crate::widgets::data_table;
@@ -273,11 +273,7 @@ impl Queries {
 
     pub fn fill_tree(&mut self) {
         let mut tree = TreeModel::new().key("query-tree");
-        tree.insert_branch(
-            None,
-            "local",
-            QueryNode { name: format!("On {}", crate::widgets::controls::machine()), wiql: None, local: true },
-        );
+        tree.insert_branch(None, "local", QueryNode { name: format!("On {}", xtstack_kit::controls::machine()), wiql: None, local: true });
         if let Some(place) = &self.place {
             let here = |q: &&LocalQuery| q.org.eq_ignore_ascii_case(&place.org) && q.project.eq_ignore_ascii_case(&place.project);
             for query in self.locals.iter().filter(here) {
@@ -461,7 +457,7 @@ impl App {
         }
         self.keep_locals(&format!(
             "Saved \u{201C}{name}\u{201D} on {}. {} was not changed.",
-            crate::widgets::controls::machine(),
+            xtstack_kit::controls::machine(),
             self.service()
         ));
         self.queries.tree.select(&format!("local/{name}"));
@@ -475,7 +471,7 @@ impl App {
         self.keep_locals(&format!(
             "Removed \u{201C}{}\u{201D} from {}. The rows are still here, so Save puts it back.",
             gone.name,
-            crate::widgets::controls::machine()
+            xtstack_kit::controls::machine()
         ));
     }
 

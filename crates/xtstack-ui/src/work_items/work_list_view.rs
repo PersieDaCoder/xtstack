@@ -1,17 +1,18 @@
 use rune::{El, col, row};
-use rune_kit::Kit;
 use xtstack_core::connectors::provider::place_name;
+use xtstack_kit::base::Kit;
 
 use crate::app::{App, Screen};
 use crate::shell::split_panes_state::Pane;
-use crate::shell::sync_view::{empty, no_account, sync};
-use crate::widgets::controls::{Look, pill, rule, screen_title, words};
-use crate::widgets::data_table::Col;
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::data_style;
+use crate::shell::sync_view::{no_account, sync};
 use crate::widgets::{data_table, split_panes};
 use crate::work_items::item_preview_view::detail;
 use crate::work_items::work_filter_view::{active_filter_count, filters, picker_press};
+use xtstack_kit::controls::{Look, pill, rule, screen_title, words};
+use xtstack_kit::surfaces::empty;
+use xtstack_kit::table_frame::{Col, fit_with};
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::data_style;
 
 fn list(s: &App, k: &Kit, width: f32) -> El {
     if s.needs_account() {
@@ -86,7 +87,7 @@ fn list(s: &App, k: &Kit, width: f32) -> El {
     } else if !hidden.contains("changed") {
         cols.push(Col::new("changed", "Changed", if tight { 96.0 } else { 106.0 }, if tight { 3 } else { 1 }));
     }
-    data_table::table(s, k, Screen::Work, data_table::fit_with(cols, room, title_min).0, wide_missing)
+    data_table::table(s, k, Screen::Work, fit_with(cols, room, title_min).0, wide_missing)
 }
 
 /// The page's own title row: "My work" with a mono count/scope line. It spans the list

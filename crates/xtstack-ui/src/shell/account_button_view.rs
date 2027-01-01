@@ -4,10 +4,10 @@ use xtstack_core::connectors::provider::{Provider, org_name};
 
 use crate::accounts::accounts_state::left_text;
 use crate::app::{App, Screen};
-use crate::widgets::controls;
-use crate::widgets::controls::words;
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::body_style;
+use xtstack_kit::controls;
+use xtstack_kit::controls::words;
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::body_style;
 
 fn account_info(s: &App) -> (String, Option<String>, Option<String>, String) {
     let account = match s.screen {
@@ -38,11 +38,11 @@ fn account_info(s: &App) -> (String, Option<String>, Option<String>, String) {
     (who, avatar, warning, spoken)
 }
 
-pub(crate) fn account_button(s: &App, k: &rune_kit::Kit) -> El {
+pub(crate) fn account_button(s: &App, k: &xtstack_kit::base::Kit) -> El {
     account_button_limit(s, k, 300.0)
 }
 
-pub(crate) fn account_button_limit(s: &App, k: &rune_kit::Kit, max_w: f32) -> El {
+pub(crate) fn account_button_limit(s: &App, k: &xtstack_kit::base::Kit, max_w: f32) -> El {
     let t = tone(k.dark);
     let (who, avatar, warning, spoken) = account_info(s);
     let text_w = rune::text::measure(&who, &[], body_style(), None).0.ceil();

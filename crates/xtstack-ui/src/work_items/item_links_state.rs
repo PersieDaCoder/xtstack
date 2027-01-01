@@ -80,7 +80,7 @@ impl App {
         let (Some(at), Some(index)) = (self.known_pr(org, id), self.selected_index()) else {
             self.notice = Some(format!(
                 "Pull request {id} is not loaded. Open it with {}, then link the item on its Overview.",
-                crate::widgets::controls::combo("K")
+                xtstack_kit::controls::combo("K")
             ));
             return;
         };

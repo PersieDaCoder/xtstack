@@ -3,7 +3,7 @@
 
 use rune::Color;
 
-use crate::widgets::theme_palettes::{Hex, over, tone_for};
+use crate::theme_palettes::{Hex, over, tone_for};
 use xtstack_core::storage::saved_settings::ThemeChoice;
 
 /// Corner radii. Every box in the app takes one of these. Only three things are square: a rule on

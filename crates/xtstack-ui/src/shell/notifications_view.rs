@@ -1,16 +1,16 @@
 //! The bell on the upper right and the list of notifications behind it.
 
 use rune::{El, ScrollSpec, Tx, col, el, icon, row};
-use rune_kit::{Kit, Placement, Popover};
 use xtstack_core::home::home_events::{EventKind, Told};
+use xtstack_kit::base::{Kit, Placement, Popover};
 
 use crate::app::App;
 use crate::home::home_view::age;
 use crate::shell::notifications_state::BELL;
-use crate::widgets::controls::{Look, combo_shift, dot, note, pill, rule, section_title, words};
-use crate::widgets::icons;
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_medium_style, body_small_style, body_style, data_style};
+use xtstack_kit::controls::{Look, combo_shift, dot, note, pill, rule, section_title, words};
+use xtstack_kit::icons;
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_medium_style, body_small_style, body_style, data_style};
 
 const WIDTH: f32 = 440.0;
 const HEIGHT: f32 = 460.0;

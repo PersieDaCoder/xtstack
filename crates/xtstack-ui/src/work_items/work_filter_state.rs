@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::TextEdit;
-use rune_kit::ComboboxState;
 use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::model::Project;
 use xtstack_core::work_items::read_item_lists::TaskFilter;
+use xtstack_kit::base::ComboboxState;
 
 use crate::app::{App, Screen};
 use crate::data::read_queue_state::{Want, at};

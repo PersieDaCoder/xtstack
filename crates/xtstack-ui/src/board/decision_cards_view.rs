@@ -1,16 +1,16 @@
 //! The cards that ask for a decision: a mascot, what it is about, and one or two buttons.
 
 use rune::{El, ScrollSpec, Tx, col, row};
-use rune_kit::Kit;
 use xtstack_core::home::home_view_model::{HomeRow, Reason};
+use xtstack_kit::base::Kit;
 
 use crate::app::{App, Screen};
 use crate::home::home_state::row_id;
 use crate::home::home_view::age;
-use crate::widgets::bot_icons::{BotKind, mascot};
-use crate::widgets::controls::{Look, note, pill, section_title, words};
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_medium_style, body_small_style};
+use xtstack_kit::bot_icons::{BotKind, mascot};
+use xtstack_kit::controls::{Look, note, pill, section_title, words};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_medium_style, body_small_style};
 
 const MOST: usize = 12;
 

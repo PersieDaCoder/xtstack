@@ -3,7 +3,7 @@ use rune::{AppSpec, ChromeInsets, Cx, El, Tx, col, row};
 use crate::accounts::accounts_view;
 use crate::app::{App, Screen};
 use crate::board::board_view;
-use crate::demo::scenes;
+use crate::demo::{components_view, scenes};
 use crate::home::home_view;
 use crate::pull_requests::{pr_dialogs_view, pr_list_view, pr_review_view, pr_vote_view, repo_list_view};
 use crate::query::query_view;
@@ -14,10 +14,10 @@ use crate::shell::sidebar_view::{Backing, sidebar};
 use crate::shell::{command_palette_view, notices_view, notifications_view, project_tabs_view, sync_view, write_plan_view};
 use crate::sprint::sprint_view;
 use crate::tasks::{selection_bar_view, start_task_view};
-use crate::widgets::controls::{Look, combo, pill, rule};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::{controls, icons, theme, theme_fonts};
 use crate::work_items::{bulk_edit_view, create_item_view, item_detail_view, item_save_view, work_list_view};
+use xtstack_kit::controls::{Look, combo, pill, rule};
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::{controls, icons, theme, theme_fonts};
 
 pub const SIZE: (f32, f32) = (1440.0, 900.0);
 /// The band of the window buttons: the top of the sidebar and the top row.
@@ -28,7 +28,7 @@ const GRIP_W: f32 = 40.0;
 const UPDATE_W: f32 = 180.0;
 pub const VERSION: &str = xtstack_core::settings::release_check::CURRENT_VERSION;
 
-fn top(s: &App, k: &rune_kit::Kit, window: f32, insets: ChromeInsets, layer: &mut Vec<El>) -> El {
+fn top(s: &App, k: &xtstack_kit::base::Kit, window: f32, insets: ChromeInsets, layer: &mut Vec<El>) -> El {
     let update = match &s.install {
         InstallState::Ready { .. } => Some(
             pill(k, "Restart to update", Look::Quiet)
@@ -107,6 +107,7 @@ fn view_inner(s: &App, cx: &mut Cx<App>, dark: bool) -> El {
         Screen::Board => board_view::view(s, k, cx.window_size()),
         Screen::Repos => repo_list_view::view(s, k),
         Screen::Runs => runs_view::view(s, k),
+        Screen::Components => components_view::view(s, k, window - s.rail_w(window), &mut layer),
     };
     let main = col()
         .w(0.0)
@@ -143,7 +144,7 @@ fn view_inner(s: &App, cx: &mut Cx<App>, dark: bool) -> El {
         .h_full()
         .child(sidebar(s, k, window, backing, insets.leading))
         .child(main);
-    rune_kit::root(page, layer)
+    xtstack_kit::base::root(page, layer)
 }
 
 pub fn spec(init: fn() -> App) -> AppSpec<App> {

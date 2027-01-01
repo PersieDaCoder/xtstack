@@ -1,17 +1,18 @@
 use rune::{El, ScrollSpec, col, row};
-use rune_kit::Kit;
 use xtstack_core::connectors::provider::item_name;
 use xtstack_core::model::PrOverview;
+use xtstack_kit::base::Kit;
 
 use crate::app::{App, short_time};
 use crate::pull_requests::pr_dialogs_view::input;
-use crate::pull_requests::pr_overview_view::{line, overview_missing, padded, rows, section};
+use crate::pull_requests::pr_overview_view::{line, overview_missing, padded};
 use crate::pull_requests::pr_page_state::{PrPage, check_name};
 use crate::pull_requests::pr_status_view::check_color;
-use crate::widgets::buttons::{quiet, quiet_if};
-use crate::widgets::controls::{chip, dot, note, person_avatar, rule, words};
-use crate::widgets::theme::{space, tone};
-use crate::widgets::type_styles::{body_style, data_style};
+use xtstack_kit::buttons::{quiet, quiet_if};
+use xtstack_kit::controls::{chip, dot, note, person_avatar, rule, words};
+use xtstack_kit::surfaces::{card_rows, section_card};
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::{body_style, data_style};
 
 fn checks(s: &App, k: &Kit, o: &PrOverview) -> El {
     let t = tone(k.dark);
@@ -64,7 +65,7 @@ fn checks(s: &App, k: &Kit, o: &PrOverview) -> El {
                 .child(quiet(k, "build-open", "Open", "", move |s, tx| crate::widgets::browse::browse(s, tx, &url))),
         );
     }
-    section(k, "Builds", Some(builds.len() + extra), "pr-checks", Vec::new(), rows(k, entries))
+    section_card(k, "Builds", Some(builds.len() + extra), "pr-checks", Vec::new(), card_rows(k, entries))
 }
 
 pub(crate) fn items(s: &App, k: &Kit, o: &PrOverview) -> El {
@@ -78,14 +79,14 @@ pub(crate) fn items(s: &App, k: &Kit, o: &PrOverview) -> El {
         let mut entry = line(format!("pr-item-{i}"))
             .child(words(item_name(&item.org, item.id), data_style(), t.second))
             .child(col().w(0.0).grow(1.0).min_w(0.0).child(words(item.title.clone(), body_style(), t.ink).wrap()))
-            .child(crate::widgets::controls::status(k, &item.state))
-            .child(quiet(k, "pr-item-open", "Open", "", move |s, tx| s.open_reference(&open, tx)));
+            .child(xtstack_kit::controls::status(k, &item.state))
+            .child(quiet(k, "pr-item-open", "Open", "", move |s: &mut App, tx| s.open_reference(&open, tx)));
         if s.can_write() {
-            entry = entry.child(quiet(k, "pr-item-cut", "Unlink", "", move |s, _| s.plan_unlink(&cut)));
+            entry = entry.child(quiet(k, "pr-item-cut", "Unlink", "", move |s: &mut App, _| s.plan_unlink(&cut)));
         }
         entries.push(entry);
     }
-    let mut body = col().w_full().child(rows(k, entries));
+    let mut body = col().w_full().child(card_rows(k, entries));
     if s.can_write() {
         let link = row()
             .w_full()
@@ -101,10 +102,10 @@ pub(crate) fn items(s: &App, k: &Kit, o: &PrOverview) -> El {
                 |_| (),
                 App::plan_link_items,
             )))
-            .child(quiet_if(k, "pr-link-add", "Link", "", !s.pulls.link.text.trim().is_empty(), |s, _| s.plan_link_items()));
+            .child(quiet_if(k, "pr-link-add", "Link", "", !s.pulls.link.text.trim().is_empty(), |s: &mut App, _| s.plan_link_items()));
         body = body.child(rule(k)).child(padded(link));
     }
-    section(k, "Work items", Some(o.items.len()), "pr-items", Vec::new(), body)
+    section_card(k, "Work items", Some(o.items.len()), "pr-items", Vec::new(), body)
 }
 
 fn commits(s: &App, k: &Kit, o: &PrOverview) -> El {
@@ -128,7 +129,7 @@ fn commits(s: &App, k: &Kit, o: &PrOverview) -> El {
                 .child(words(short_time(&commit.when), data_style(), t.second)),
         );
     }
-    section(k, "Commits", Some(o.commits.len()), "pr-commits", Vec::new(), rows(k, entries))
+    section_card(k, "Commits", Some(o.commits.len()), "pr-commits", Vec::new(), card_rows(k, entries))
 }
 
 fn pushes(s: &App, k: &Kit, o: &PrOverview) -> El {
@@ -148,14 +149,14 @@ fn pushes(s: &App, k: &Kit, o: &PrOverview) -> El {
         }
         entry = entry.child(words(short_time(&push.when), data_style(), t.second));
         if id < latest && !s.pr_loading {
-            entry = entry.child(quiet(k, "push-since", "Changes since", "", move |s, _| {
+            entry = entry.child(quiet(k, "push-since", "Changes since", "", move |s: &mut App, _| {
                 s.show_page(PrPage::Files);
                 s.compare(id, latest);
             }));
         }
         entries.push(entry);
     }
-    section(k, "Pushes", Some(o.iterations.len()), "pr-pushes", Vec::new(), rows(k, entries))
+    section_card(k, "Pushes", Some(o.iterations.len()), "pr-pushes", Vec::new(), card_rows(k, entries))
 }
 
 pub fn activity(s: &App, k: &Kit, _: &mut Vec<El>) -> El {

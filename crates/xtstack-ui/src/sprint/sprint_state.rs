@@ -1,10 +1,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use rune::{Key, KeyEvent, Tx};
-use rune_kit::TableState;
 use xtstack_core::data::read_dispatch::{Reply, Request};
 use xtstack_core::dates::Day;
 use xtstack_core::model::{Project, Sprint, SprintPlan};
+use xtstack_kit::base::TableState;
 
 use crate::app::{App, Mode, missing_plan};
 use crate::demo;

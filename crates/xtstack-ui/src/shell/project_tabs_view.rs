@@ -1,22 +1,22 @@
 //! The tabs of the top band: All projects, one tab for each open project, and the button that opens one more.
 
 use rune::{El, Key, KeyEvent, Tx, col, icon, row};
-use rune_kit::headless::tab_strip::shrink_tab_width;
-use rune_kit::headless::{TabActivation, TabDragPhase, TabStrip, TabStripItem, TabStripItemState};
-use rune_kit::{Combobox, ComboboxOption, Kit};
 use xtstack_core::connectors::provider::{Provider, place_name};
+use xtstack_kit::base::tabs::shrink_tab_width;
+use xtstack_kit::base::tabs::{TabActivation, TabDragPhase, TabStrip, TabStripItem, TabStripItemState};
+use xtstack_kit::base::{Combobox, ComboboxOption, Kit};
 
 use crate::accounts::accounts_state::ADD_PLACE;
 use crate::app::{App, Screen};
 use crate::shell::project_scope_state::{ALL_PROJECTS, PROJECT_KEY, split_id};
 use crate::shell::project_tabs_state::{TABS_KEY, TABS_SCROLL, tab_names};
-use crate::widgets::controls::{Look, combo, pill, words};
-use crate::widgets::icons;
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_medium_style, body_small_style, body_style, item_title_style};
+use xtstack_kit::controls::{Look, combo, pill, words};
+use xtstack_kit::icons;
+use xtstack_kit::tab_chip::{TAB_CLOSE_IN, TAB_H, TabFace, tab_chip, tab_close};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_style, item_title_style};
 
 const ADD_LABEL: &str = "Add account or project";
-const TAB_H: f32 = 32.0;
 const MIN_W: f32 = 116.0;
 const MAX_W: f32 = 236.0;
 /// From this width on, a tab shows the organization too.
@@ -24,22 +24,31 @@ const FULL_W: f32 = 190.0;
 const ALL_W: f32 = 156.0;
 const ALL_TIGHT_W: f32 = 36.0;
 const GAP: f32 = space::XS;
-const CLOSE_W: f32 = 24.0;
-const CLOSE_IN: f32 = (TAB_H - CLOSE_W) / 2.0;
 
 /// What a tab draws. The strip calls the drawing later, so this holds its own copy.
 struct Face {
     id: String,
-    mark: &'static rune::Icon,
-    name: String,
     full: String,
-    label: String,
-    reviews: usize,
-    width: f32,
+    chip: TabFace,
     /// How far a drag moves this tab from its place.
     shift: f32,
     held: bool,
-    icon_only: bool,
+}
+
+/// One tab with its hint and the keys that close it.
+fn tab(face: &Face, st: TabStripItemState<'_>, dark: bool) -> El {
+    let id = face.id.clone();
+    let help = match st.closable {
+        true => format!("{} ({} closes it)", face.full, combo("W")),
+        false => format!("{} ({})", face.full, combo("0")),
+    };
+    tab_chip(dark, &face.chip, st.selected, st.closable).help(help).on_key(move |s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
+        let closes = matches!(ev.key, Key::Delete | Key::Backspace) && id != ALL_PROJECTS;
+        if closes {
+            close(s, &id, tx);
+        }
+        closes
+    })
 }
 
 fn service_of(id: &str) -> Option<Provider> {
@@ -75,84 +84,20 @@ fn faces(s: &App, room: f32) -> Vec<Face> {
             }
             Face {
                 id: (*id).to_owned(),
-                mark: service.map_or(&icons::GRID, icons::service_mark),
-                name: if width >= FULL_W { full.clone() } else { short },
+                chip: TabFace {
+                    mark: service.map_or(&icons::GRID, icons::service_mark),
+                    name: if width >= FULL_W { full.clone() } else { short },
+                    label,
+                    count: reviews,
+                    width: if service.is_some() { width } else { all_w },
+                    icon_only: icon_only && service.is_none(),
+                },
                 full,
-                label,
-                reviews,
-                width: if service.is_some() { width } else { all_w },
                 shift: shift(at),
                 held: s.tabs.drag.is_dragging() && s.tabs.drag.dragged_index() == Some(at),
-                icon_only: icon_only && service.is_none(),
             }
         })
         .collect()
-}
-
-fn tab(face: &Face, st: TabStripItemState<'_>, dark: bool) -> El {
-    let t = tone(dark);
-    let ink = if st.selected { t.ink } else { t.second };
-    let id = face.id.clone();
-    let help = match st.closable {
-        true => format!("{} ({} closes it)", face.full, combo("W")),
-        false => format!("{} ({})", face.full, combo("0")),
-    };
-    let mut out = row()
-        .w(face.width)
-        .h(TAB_H)
-        .items_center()
-        .radius(corner::ROW)
-        .hover_fill(t.ink.alpha(0.04))
-        .focus_ring(2.0, -2.0, t.marker)
-        .label(face.label.clone())
-        .help(help)
-        .on_key(move |s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            let closes = matches!(ev.key, Key::Delete | Key::Backspace) && id != ALL_PROJECTS;
-            if closes {
-                close(s, &id, tx);
-            }
-            closes
-        });
-    if st.selected {
-        out = out.fill(t.ink.alpha(if dark { 0.10 } else { 0.06 }));
-    }
-    let mark = icon(face.mark, 14.0).color(ink);
-    if face.icon_only {
-        return out.justify_center().child(mark);
-    }
-    let font = if st.selected { body_medium_style() } else { body_style() };
-    out = out
-        .pl(space::DENSE)
-        .pr(if st.closable && st.selected { CLOSE_W + 2.0 * CLOSE_IN } else { space::DENSE })
-        .gap(space::SM)
-        .child(mark)
-        .child(words(face.name.clone(), font, ink).w(0.0).grow(1.0).min_w(0.0).truncate());
-    if face.reviews > 0 {
-        let count = row()
-            .h(18.0)
-            .min_w(18.0)
-            .px(space::XS)
-            .center()
-            .radius(corner::PILL)
-            .fill(t.ink.alpha(if dark { 0.12 } else { 0.07 }))
-            .child(words(face.reviews.to_string(), body_small_style(), t.ink));
-        // The close button takes the place of the count while the pointer is on the tab.
-        out = out.child(if st.closable && !st.selected { count.group_opacity(1.0, 0.0) } else { count });
-    }
-    out
-}
-
-fn close_button(face: &Face, st: TabStripItemState<'_>, dark: bool) -> El {
-    let t = tone(dark);
-    let out = row()
-        .size(CLOSE_W, CLOSE_W)
-        .center()
-        .radius(corner::CHIP)
-        .hover_fill(t.ink.alpha(0.10))
-        .label(format!("Close {}", face.full))
-        .help(format!("Close {}", face.full))
-        .child(icon(&icons::CLOSE, 11.0).color(t.second));
-    if st.selected { out } else { out.group_opacity(0.0, 1.0) }
 }
 
 fn go(s: &mut App, id: &str, tx: &mut Tx) {
@@ -173,10 +118,10 @@ pub fn strip(s: &App, k: &Kit, room: f32, layer: &mut Vec<El>) -> El {
     let (t, dark) = (tone(k.dark), k.dark);
     let faces = std::rc::Rc::new(faces(s, room - TAB_H - GAP));
     let tabs = faces.iter().map(|face| {
-        TabStripItem::new(face.id.clone(), face.label.clone())
+        TabStripItem::new(face.id.clone(), face.chip.label.clone())
             .pinned(face.id == ALL_PROJECTS)
             .closable(face.id != ALL_PROJECTS)
-            .pitch(face.width + GAP)
+            .pitch(face.chip.width + GAP)
     });
     let (drawn, shut, around) = (faces.clone(), faces.clone(), faces.clone());
     let list = TabStrip::new(TABS_KEY)
@@ -185,14 +130,14 @@ pub fn strip(s: &App, k: &Kit, room: f32, layer: &mut Vec<El>) -> El {
         .selected(s.tabs.active_at())
         .tabs(tabs)
         .render_tab(move |st| tab(&drawn[st.index], st, dark))
-        .render_close(move |st| close_button(&shut[st.index], st, dark))
+        .render_close(move |st| tab_close(dark, &shut[st.index].full, st.selected))
         .render_tab_wrapper(move |st, tab, close| {
             let face = &around[st.index];
             let mut out = row()
                 .hover_group()
                 .hover_group_focus()
                 .child(tab)
-                .children(close.map(|close| close.pin(None, Some(CLOSE_IN), Some(CLOSE_IN), None)));
+                .children(close.map(|close| close.pin(None, Some(TAB_CLOSE_IN), Some(TAB_CLOSE_IN), None)));
             if st.pinned {
                 // All projects stays at the left edge. The tabs that scroll go behind it.
                 return out.sticky_left(0.0).fill(t.canvas);
@@ -285,7 +230,7 @@ fn picker(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// The page that takes the place of a screen that this tab cannot show.
 pub fn instead(s: &App, k: &Kit) -> Option<El> {
-    if matches!(s.screen, Screen::Accounts | Screen::Runs) || s.needs_account() {
+    if matches!(s.screen, Screen::Accounts | Screen::Runs | Screen::Components) || s.needs_account() {
         return None;
     }
     let (org, project) = s.scope()?;

@@ -1,19 +1,23 @@
 use rune::{El, ScrollSpec, Tx, col, el, row};
-use rune_kit::{Kit, Menu, MenuItem, TextArea, TextAreaMetrics, TextInput, Tree, TreeItem, TreeSelectCause, TreeStyle};
 use xtstack_core::query::wiql::{FIELDS, Op, field};
+use xtstack_kit::base::{Kit, Menu, MenuItem, TextAreaMetrics, Tree, TreeItem, TreeSelectCause};
 
 use crate::app::{App, Screen};
 use crate::query::query_state::{ClauseRow, QueryNode};
 use crate::shell::split_panes_state::Pane;
-use crate::shell::sync_view::empty;
-use crate::widgets::controls::{
+use crate::widgets::data_table::query_col;
+use crate::widgets::{data_table, split_panes};
+use crate::work_items::item_preview_view;
+use xtstack_kit::base::tree_style;
+use xtstack_kit::controls::{
     Look, chevron, dot, icon_pill, label, machine, note, pill, rule, screen_title, section_title, send_key, words,
 };
-use crate::widgets::data_table::{Col, fit};
-use crate::widgets::theme::{Role, active, corner, space, tone};
-use crate::widgets::type_styles::{body_medium_style, body_style, code_style, data_style};
-use crate::widgets::{controls, data_table, icons, split_panes, theme};
-use crate::work_items::item_preview_view;
+use xtstack_kit::form_controls::{menu_trigger, text_area, text_input};
+use xtstack_kit::surfaces::empty;
+use xtstack_kit::table_frame::{Col, fit};
+use xtstack_kit::theme::{Role, active, corner, space, tone};
+use xtstack_kit::type_styles::{body_medium_style, body_style, code_style, data_style};
+use xtstack_kit::{controls, icons};
 
 pub const NAME_KEY: &str = "query-name";
 
@@ -24,18 +28,8 @@ fn toggle(name: &'static str) -> impl Fn(&mut App) {
 /// A menu trigger for one clause: a boxed value at a fixed width, with a chevron.
 fn clause_trigger(k: &Kit, key: String, caption: String, about: String, open: bool, width: f32) -> El {
     let t = tone(k.dark);
-    controls::boxed(k, open, row())
-        .key(key)
+    menu_trigger(k, key, about, open)
         .w(width)
-        .h(30.0)
-        .px(space::MD)
-        .gap(space::SM)
-        .items_center()
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(about)
-        .focusable(true)
-        .expanded(open)
         .child(words(caption, body_style(), t.ink).w(0.0).grow(1.0).min_w(0.0).truncate())
         .child(chevron(t.second))
 }
@@ -43,18 +37,12 @@ fn clause_trigger(k: &Kit, key: String, caption: String, about: String, open: bo
 fn saved(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
     let red = Role::Red.tone(active().theme, k.dark);
-    let input = TextInput::new(&s.queries.search)
-        .plain()
-        .width(None)
-        .placeholder("Find a saved query")
-        .label("Find a saved query")
+    let input = text_input(&s.queries.search, "Find a saved query", "Find a saved query")
         .on_edit(|s: &mut App| &mut s.queries.search)
         .on_change(|s: &mut App, _| s.queries.filter_tree())
         .build(k)
         .key("query-search");
-    let mut style = TreeStyle::from_kit(k);
-    style.selected = t.chosen;
-    style.row_height = theme::ROW_H;
+    let mut style = tree_style(k);
     style.indent = 14.0;
     style.padding = 10.0;
     style.guides = true;
@@ -257,11 +245,7 @@ fn clause(s: &App, k: &Kit, i: usize, clause: &ClauseRow, layer: &mut Vec<El>) -
         .child(fields.build(k, layer))
         .child(ops.build(k, layer));
     if clause.op.takes_value() {
-        let input = TextInput::new(&clause.value)
-            .plain()
-            .width(None)
-            .label(format!("Value for {name}"))
-            .placeholder("Empty")
+        let input = text_input(&clause.value, format!("Value for {name}"), "Empty")
             .on_edit_opt(move |s: &mut App| s.queries.clauses.get_mut(i).map(|c| &mut c.value))
             .on_change(|s: &mut App, _| s.queries.rows_changed())
             .on_submit(|s: &mut App, _| s.run_query())
@@ -319,11 +303,7 @@ fn column_menu(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
 fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let t = tone(k.dark);
     let q = &s.queries;
-    let name = TextInput::new(&q.name)
-        .plain()
-        .width(None)
-        .placeholder("Name this query to save it")
-        .label("Query name")
+    let name = text_input(&q.name, "Query name", "Name this query to save it")
         .on_edit(|s: &mut App| &mut s.queries.name)
         .on_submit(|s: &mut App, _| s.save_query())
         .build(k)
@@ -445,12 +425,8 @@ fn editor(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     } else if q.show_text {
         let mut code = k.clone();
         code.metrics.text_area = Some(TextAreaMetrics { style: code_style(), padding: 0.0 });
-        let input = TextArea::new(&q.text)
-            .plain()
-            .width(None)
-            .auto_grow(6, 10)
+        let input = text_area(&q.text, "WIQL text", "", (6, 10))
             .return_inserts_newline(true)
-            .label("WIQL text")
             .on_edit(|s: &mut App| &mut s.queries.text)
             .on_change(|s: &mut App, _| s.queries.text_changed())
             .on_key(App::on_confirm_key)
@@ -584,7 +560,7 @@ fn foot(s: &App, k: &Kit, dropped: usize, room: f32) -> El {
 fn results(s: &App, k: &Kit, room: f32) -> El {
     let red = Role::Red.tone(active().theme, k.dark);
     let q = &s.queries;
-    let cols: Vec<Col> = data_table::effective_query_columns(&q.columns).iter().filter_map(|c| Col::field(c)).collect();
+    let cols: Vec<Col> = data_table::effective_query_columns(&q.columns).iter().filter_map(|c| query_col(c)).collect();
     let (cols, dropped) = fit(cols, room - 16.0);
     let table_shown = !q.running && q.run_error.is_none() && q.ran.is_some() && !q.rows.is_empty();
     let body = if q.running {

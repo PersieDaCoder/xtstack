@@ -4,7 +4,7 @@ use xtstack_core::data::read_dispatch::Read;
 use xtstack_core::model::{ItemSet, Project, PullRequest};
 use xtstack_core::work_items::search_items::{Link, Matches};
 
-use crate::app::{App, Screen};
+use crate::app::{App, Mode, Screen};
 use crate::data::read_queue_state::Want;
 use crate::shell::urls::{any_link, repo_name};
 
@@ -90,7 +90,7 @@ pub struct Palette {
     pub notes: Vec<String>,
 }
 
-const SCREENS: [(Screen, &str); 8] = [
+const SCREENS: [(Screen, &str); 9] = [
     (Screen::Home, "Home"),
     (Screen::Work, "My work"),
     (Screen::PrList, "Pull requests"),
@@ -99,6 +99,7 @@ const SCREENS: [(Screen, &str); 8] = [
     (Screen::Board, "Board"),
     (Screen::Repos, "Repos"),
     (Screen::Runs, "Runs"),
+    (Screen::Components, "Components"),
 ];
 
 impl App {
@@ -160,6 +161,7 @@ impl App {
         out.extend(
             SCREENS
                 .iter()
+                .filter(|(screen, _)| *screen != Screen::Components || self.mode == Mode::Demo)
                 .filter(|(screen, name)| hit(name) && self.gap_on(*screen).is_none())
                 .map(|(screen, name)| (Hit::Go(*screen), (*name).to_owned(), "Screen".into())),
         );

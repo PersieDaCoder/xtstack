@@ -1,14 +1,15 @@
-use rune::{El, Tx, col, icon, row};
-use rune_kit::Kit;
+use rune::{El, col, icon, row};
 use xtstack_core::connectors::provider::Provider;
 use xtstack_core::data::write_edits::Finish;
 use xtstack_core::model::{CheckState, PrOverview, PrStatus};
+use xtstack_kit::base::Kit;
 
 use crate::app::App;
-use crate::widgets::buttons::quiet;
-use crate::widgets::controls::{Look, callout, chip, dot, label, pill, words};
-use crate::widgets::theme::{Role, corner, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_medium_style, body_small_style, body_style, data_style, heading_style};
+use xtstack_kit::buttons::quiet;
+use xtstack_kit::buttons::quiet_danger;
+use xtstack_kit::controls::{Look, callout, chip, dot, label, pill, words};
+use xtstack_kit::theme::{Role, corner, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_small_style, body_style, data_style, heading_style};
 
 pub(crate) fn check_color(k: &Kit, state: CheckState) -> (rune::Color, rune::Color) {
     let t = tone(k.dark);
@@ -22,26 +23,6 @@ pub(crate) fn check_color(k: &Kit, state: CheckState) -> (rune::Color, rune::Col
 
 pub(crate) fn has_conflicts(o: &PrOverview) -> bool {
     if o.merge.is_empty() { o.pr.conflicts } else { o.merge == "conflicts" }
-}
-
-/// A quiet destructive action: sentence case, danger ink, no ring, with a soft danger tint on
-/// hover. Abandon stays a secondary action but is visibly different from neutral chrome.
-fn quiet_danger(k: &Kit, key: &'static str, name: &'static str, help: &'static str, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let t = tone(k.dark);
-    let action = row()
-        .key(key)
-        .min_w(28.0)
-        .h(28.0)
-        .px(space::XS)
-        .items_center()
-        .radius(corner::CHIP)
-        .hover_fill(t.danger.alpha(if k.dark { 0.08 } else { 0.06 }))
-        .role("button")
-        .label(name.to_owned())
-        .focusable(true)
-        .on_press(act)
-        .child(words(name.to_owned(), body_medium_style(), t.danger));
-    if help.is_empty() { action } else { action.help(help) }
 }
 
 /// The explicit Auto-complete row. It always states On/Off/Not available — the old state line
@@ -167,13 +148,14 @@ pub(crate) fn state_line(s: &App, k: &Kit, o: &PrOverview) -> El {
     if s.can_write() {
         match o.status {
             PrStatus::Active => {
-                out = out.child(quiet(k, "pr-draft", if o.pr.draft { "Publish" } else { "Mark as draft" }, "", |s, _| s.plan_draft()));
+                out = out
+                    .child(quiet(k, "pr-draft", if o.pr.draft { "Publish" } else { "Mark as draft" }, "", |s: &mut App, _| s.plan_draft()));
                 out = out.child(quiet_danger(
                     k,
                     "pr-abandon",
                     "Abandon",
                     "Abandon this pull request. It can be reactivated while it stays open here.",
-                    |s, _| s.plan_finish(Finish::Abandon),
+                    |s: &mut App, _| s.plan_finish(Finish::Abandon),
                 ));
                 if !o.pr.draft {
                     let ready = blockers == 0 && !falling;
@@ -233,7 +215,7 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
                 .w_full()
                 .gap(space::MD)
                 .items_center()
-                .child(icon(&crate::widgets::icons::WARNING, 15.0).color(t.danger))
+                .child(icon(&xtstack_kit::icons::WARNING, 15.0).color(t.danger))
                 .child(words(heading, heading_style(), t.danger).key("pr-conflict-heading").w(0.0).grow(1.0).min_w(0.0).wrap_anywhere().help(heading_help)),
         )
         .child(words("This pull request cannot merge until the conflicts are resolved.", body_style(), t.ink).key("pr-conflict-summary").wrap())
@@ -273,7 +255,7 @@ pub(crate) fn conflict_panel(s: &App, k: &Kit, o: &PrOverview) -> El {
     };
     let mut actions = row().w_full().gap(space::MD).items_center().child(row().grow(1.0));
     if let Some((label, open_all)) = toggle {
-        actions = actions.child(quiet(k, "pr-conflicts-toggle", &label, "", move |s, _| s.pulls.conflicts_open = open_all));
+        actions = actions.child(quiet(k, "pr-conflicts-toggle", &label, "", move |s: &mut App, _| s.pulls.conflicts_open = open_all));
     }
     let url = o.url.clone();
     actions = actions.child(quiet(

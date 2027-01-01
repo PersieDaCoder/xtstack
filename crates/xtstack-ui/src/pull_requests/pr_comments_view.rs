@@ -1,17 +1,18 @@
 use rune::{El, Tx, col, row};
-use rune_kit::{Kit, TextArea};
 use xtstack_core::model::{Comment, Thread, ThreadStatus};
+use xtstack_kit::base::Kit;
+use xtstack_kit::form_controls::text_area;
 
 use crate::app::{App, short_time};
 use crate::pull_requests::pr_files_view::file_name;
 use crate::pull_requests::pr_filter_state::is_open;
 use crate::pull_requests::pr_page_state::thread_name;
 use crate::pull_requests::pr_review_state::{COMPOSE_KEY, Compose, DraftComment, Target};
-use crate::widgets::buttons::{primary_or_outline, quiet};
-use crate::widgets::controls::{Look, card, chip, dot, field, label, note, person_avatar, pill, section_title, words};
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_semibold_style, body_small_style, body_style, data_style};
 use crate::work_items::item_comments_view::comment_hint;
+use xtstack_kit::buttons::{primary_or_outline, quiet};
+use xtstack_kit::controls::{Look, card, chip, dot, field, label, note, person_avatar, pill, section_title, words};
+use xtstack_kit::theme::{corner, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_semibold_style, body_small_style, body_style, data_style};
 
 fn composer(s: &App, k: &Kit, compose: &Compose) -> El {
     let t = tone(k.dark);
@@ -23,13 +24,8 @@ fn composer(s: &App, k: &Kit, compose: &Compose) -> El {
         Target::Reply(_) => "Reply".into(),
         Target::Pr => "Comment on the pull request".into(),
     };
-    let input = TextArea::new(&compose.body)
-        .plain()
-        .width(None)
-        .auto_grow(2, 8)
+    let input = text_area(&compose.body, name.clone(), s.open_pr.as_ref().map_or("Write a comment.", |pr| comment_hint(&pr.org)), (2, 8))
         .return_inserts_newline(true)
-        .label(name.clone())
-        .placeholder(s.open_pr.as_ref().map_or("Write a comment.", |pr| comment_hint(&pr.org)))
         .on_edit_opt(|s: &mut App| s.compose.as_mut().map(|c| &mut c.body))
         .on_input_paste(|s: &mut App, content: &rune::ClipboardContent, _: &mut Tx| s.paste_markdown(content))
         .on_key(App::on_confirm_key)
@@ -54,7 +50,7 @@ fn composer(s: &App, k: &Kit, compose: &Compose) -> El {
                 "compose-cancel",
                 if compose.editing.is_some() { "Undo edit" } else { "Discard" },
                 "Esc keeps the text as a draft",
-                |s, _| s.cancel_compose(),
+                |s: &mut App, _| s.cancel_compose(),
             )),
     )
 }
@@ -80,8 +76,8 @@ fn draft_card(k: &Kit, draft: &DraftComment) -> El {
                     .key("draft-place"),
                 )
                 .child(row().grow(1.0))
-                .child(quiet(k, format!("edit-draft-{id}"), "Edit", "", move |s, tx| s.edit_draft(id, tx)))
-                .child(quiet(k, format!("remove-draft-{id}"), "Remove", "", move |s, _| s.drop_draft(id))),
+                .child(quiet(k, format!("edit-draft-{id}"), "Edit", "", move |s: &mut App, tx| s.edit_draft(id, tx)))
+                .child(quiet(k, format!("remove-draft-{id}"), "Remove", "", move |s: &mut App, _| s.drop_draft(id))),
         )
         .child(words(draft.body.clone(), body_long_style(), t.ink).wrap().selectable(true))
 }
@@ -120,7 +116,7 @@ fn status_row(s: &App, k: &Kit, thread: &Thread) -> El {
             .build(k)
             .key(format!("thread-quick-{id}")),
     )
-    .child(quiet(k, format!("thread-status-{id}"), "Status", "Choose another status", move |s, _| s.status_for = Some(id)))
+    .child(quiet(k, format!("thread-status-{id}"), "Status", "Choose another status", move |s: &mut App, _| s.status_for = Some(id)))
 }
 
 fn comment_head(s: &App, k: &Kit, author: &str, verb: &str, when: &str) -> El {
@@ -228,8 +224,11 @@ fn thread_card(s: &App, k: &Kit, thread: &Thread) -> El {
         card = card.child(group);
     }
     if !composing {
-        card = card
-            .child(row().w_full().child(quiet(k, format!("reply-{id}"), "Reply", "", move |s, tx| s.start_compose(Target::Reply(id), tx))));
+        card = card.child(
+            row()
+                .w_full()
+                .child(quiet(k, format!("reply-{id}"), "Reply", "", move |s: &mut App, tx| s.start_compose(Target::Reply(id), tx))),
+        );
     }
     card
 }

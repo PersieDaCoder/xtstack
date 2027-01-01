@@ -1,14 +1,19 @@
 use rune::{El, Tx, col, row};
-use rune_kit::{Dialog, Kit};
+use xtstack_kit::base::Kit;
+use xtstack_kit::surfaces;
+use xtstack_kit::surfaces::dialog_body;
+use xtstack_kit::surfaces::dialog_foot;
 
 use crate::app::App;
 use crate::settings::app_update_state::{InstallState, UpdateState};
 use crate::settings::settings_appearance_view::{font_section, mode_section, size_section, theme_section};
 use crate::settings::settings_runs_view::runs_section;
 use crate::settings::settings_tables_view::table_section;
-use crate::widgets::controls::{Look, check_box, never_enter, pill, rule, section_title, words};
-use crate::widgets::theme::{corner, space, tone};
-use crate::widgets::type_styles::{body_small_style, body_style, data_style};
+use xtstack_kit::controls::{Look, never_enter, pill, rule, words};
+use xtstack_kit::form_controls::check_line;
+use xtstack_kit::surfaces::settings_section;
+use xtstack_kit::theme::{space, tone};
+use xtstack_kit::type_styles::{body_small_style, body_style, data_style};
 
 const WIDTH: f32 = 1120.0;
 
@@ -28,48 +33,6 @@ const SWITCHES: [&str; 9] = [
     "Work items assigned to me",
     "Comments and new states on my work items",
 ];
-
-/// A checkbox with its name.
-pub fn check_line(k: &Kit, key: String, name: &str, on: bool, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    check_control(k, key, name, on, "", true, act)
-}
-
-pub(crate) fn check_control(
-    k: &Kit,
-    key: String,
-    name: &str,
-    on: bool,
-    help: &str,
-    enabled: bool,
-    act: impl Fn(&mut App, &mut Tx) + 'static,
-) -> El {
-    let t = tone(k.dark);
-    let ink = if enabled { t.ink } else { t.second };
-    let mut line = row()
-        .key(key)
-        .min_h(28.0)
-        .gap(space::MD)
-        .items_center()
-        .radius(corner::ROW)
-        .hover_fill(t.ink.alpha(0.04))
-        .role("checkbox")
-        .label(name.to_owned())
-        .checked(on)
-        .focusable(enabled)
-        .aria_disabled(!enabled)
-        .disabled(!enabled)
-        .on_press(move |s: &mut App, tx: &mut Tx| {
-            if enabled {
-                act(s, tx);
-            }
-        })
-        .child(check_box(k, on, enabled))
-        .child(words(name.to_owned(), body_style(), ink));
-    if !help.is_empty() {
-        line = line.help(help.to_owned());
-    }
-    line
-}
 
 fn update_block(s: &App, k: &Kit) -> El {
     let t = tone(k.dark);
@@ -176,16 +139,6 @@ fn update_block(s: &App, k: &Kit) -> El {
     }
 }
 
-/// One settings group: its name and a short note on the left, its controls on the right.
-pub(crate) fn section(k: &Kit, key: &'static str, name: &str, note: &str, controls: El) -> El {
-    let t = tone(k.dark);
-    let mut head = col().w(NAME_W).gap(space::XS).child(section_title(name.to_owned(), t.ink));
-    if !note.is_empty() {
-        head = head.child(words(note.to_owned(), body_small_style(), t.second).wrap());
-    }
-    row().key(key).w_full().gap(space::XXXL).items_start().child(head).child(col().w(0.0).grow(1.0).min_w(0.0).child(controls))
-}
-
 fn notification_section(s: &App, k: &Kit) -> El {
     let on = s.dash.settings.switches;
     let states = [on.comments, on.checks, on.merged, on.review, on.answered, on.votes, on.mentions, on.assigned, on.items];
@@ -235,7 +188,7 @@ fn notification_section(s: &App, k: &Kit) -> El {
         _ => None,
     };
     lines = lines.children(answer.map(|text| words(text.to_owned(), body_small_style(), t.second).key("banner-answer").wrap()));
-    section(k, "settings-notifications", "Notifications", "", lines)
+    settings_section(k, "settings-notifications", "Notifications", "", lines)
 }
 
 fn agent_section(s: &App, k: &Kit) -> El {
@@ -246,7 +199,7 @@ fn agent_section(s: &App, k: &Kit) -> El {
     } else {
         "Off. The xtstack gui commands do nothing in this window."
     };
-    section(
+    settings_section(
         k,
         "settings-agents",
         "Agents",
@@ -254,7 +207,7 @@ fn agent_section(s: &App, k: &Kit) -> El {
         col()
             .w_full()
             .gap(space::XS)
-            .child(check_line(k, "agents-switch".into(), "Let agents move this window", on, |s: &mut App, _| s.flip_agents()))
+            .child(check_line(k, "agents-switch", "Let agents move this window", on, |s: &mut App, _| s.flip_agents()))
             .child(words(hint, body_small_style(), t.second).key("agents-hint").wrap()),
     )
 }
@@ -265,7 +218,7 @@ fn agents_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let t = tone(k.dark);
-    let mut body = col().key("agents-body").w_full().px(space::XXL).pb(space::XXL).gap(space::LG);
+    let mut body = dialog_body("agents-body");
     for line in [
         "Every program that runs as you on this computer can then move this window and read the IDs, titles and states that it shows.",
         "A move looks the same as your own click. There is no notice, it can occur while you type, and an item or pull request that an agent opens counts as seen.",
@@ -273,10 +226,7 @@ fn agents_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     ] {
         body = body.child(words(line, body_style(), t.ink).wrap());
     }
-    let foot = row()
-        .w_full()
-        .gap(space::MD)
-        .child(row().grow(1.0))
+    let foot = dialog_foot()
         .child(
             pill(k, "Keep it off", Look::Quiet)
                 .on_press(|s: &mut App, tx: &mut Tx| s.answer_agents(false, tx))
@@ -284,17 +234,13 @@ fn agents_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .key("agents-cancel")
                 .autofocus(),
         )
-        .child(never_enter(
+        .child(never_enter::<App>(
             pill(k, "Let agents move it", Look::Danger)
                 .on_press(|s: &mut App, tx: &mut Tx| s.answer_agents(true, tx))
                 .build(k)
                 .key("agents-confirm"),
         ));
-    Dialog::new("agents", "Let agents move this window")
-        .open(true)
-        .width(560.0)
-        .fit()
-        .body_scrollable(true)
+    surfaces::dialog("agents", "Let agents move this window", 560.0)
         .child(body)
         .footer(foot)
         .on_close_tx(|s: &mut App, tx: &mut Tx| s.answer_agents(false, tx))
@@ -313,11 +259,11 @@ pub fn dialog(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) {
         theme_section(s, k, room),
         font_section(s, k, &mut lists),
         size_section(s, k),
-        section(k, "settings-tables", "Tables", "Row height and columns.", table_section(s, k)),
+        settings_section(k, "settings-tables", "Tables", "Row height and columns.", table_section(s, k)),
         notification_section(s, k),
         runs_section(s, k),
         agent_section(s, k),
-        section(k, "settings-updates", "Updates", "", update_block(s, k)),
+        settings_section(k, "settings-updates", "Updates", "", update_block(s, k)),
     ];
     let mut body = col()
         .key("settings-body")
@@ -333,11 +279,7 @@ pub fn dialog(s: &App, k: &Kit, window: f32, layer: &mut Vec<El>) {
         }
         body = body.child(group);
     }
-    Dialog::new("settings", "Settings")
-        .open(true)
-        .width(width)
-        .fit()
-        .body_scrollable(true)
+    surfaces::dialog("settings", "Settings", width)
         .child(body)
         .on_close_tx(|s: &mut App, tx: &mut Tx| s.close_settings(tx))
         .build(k, layer);

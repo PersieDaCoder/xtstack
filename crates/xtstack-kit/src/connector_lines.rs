@@ -78,7 +78,12 @@ pub fn solid(shape: Shape, line: Vec<Point>, end: End, color: Color) -> Shape {
 }
 
 /// A dashed line with an arrowhead: the way back in a loop.
-pub fn dashed(mut shape: Shape, line: &[Point], color: Color) -> Shape {
+pub fn dashed(shape: Shape, line: &[Point], color: Color) -> Shape {
+    head(dashes(shape, line, WIDTH, color), line, color)
+}
+
+/// The dashes of a line, without an arrowhead.
+pub(crate) fn dashes(mut shape: Shape, line: &[Point], width: f32, color: Color) -> Shape {
     let (on, off) = DASH;
     let mut at = 0.0;
     let mut dash: Vec<Point> = Vec::new();
@@ -99,14 +104,14 @@ pub fn dashed(mut shape: Shape, line: &[Point], color: Color) -> Shape {
             done += step;
             at += step;
             if drawn && phase + step >= on - 0.01 {
-                shape = shape.stroke(std::mem::take(&mut dash), WIDTH, color);
+                shape = shape.stroke(std::mem::take(&mut dash), width, color);
             }
         }
     }
     if dash.len() > 1 {
-        shape = shape.stroke(dash, WIDTH, color);
+        shape = shape.stroke(dash, width, color);
     }
-    head(shape, line, color)
+    shape
 }
 
 pub fn left(r: [f32; 4]) -> Point {

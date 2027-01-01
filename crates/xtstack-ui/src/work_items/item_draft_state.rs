@@ -6,7 +6,7 @@ use xtstack_core::dates::{Day, typed};
 use xtstack_core::html::to_text;
 use xtstack_core::model::{Hours, ItemForm, Person, WorkItem};
 
-use crate::widgets::rich_text::Rich;
+use xtstack_kit::rich_text::Rich;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Field {

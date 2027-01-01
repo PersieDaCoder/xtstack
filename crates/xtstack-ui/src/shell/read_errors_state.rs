@@ -62,7 +62,7 @@ impl App {
             Screen::Home | Screen::Board => true,
             Screen::Work | Screen::Item | Screen::Sprint | Screen::Query => area != Area::Code,
             Screen::PrList | Screen::PrReview | Screen::Repos => area != Area::Items,
-            Screen::Accounts | Screen::Runs => false,
+            Screen::Accounts | Screen::Runs | Screen::Components => false,
         }
     }
 

@@ -1,12 +1,18 @@
 use rune::Tx;
 
-use crate::app::{App, Screen};
+use crate::app::{App, Mode, Screen};
 use crate::board::board_canvas::CANVAS_KEY;
 use crate::pull_requests::pr_page_state::PrPage;
 use crate::shell::project_scope_state::PROJECT_KEY;
 
 impl App {
     pub fn go(&mut self, screen: Screen) {
+        if screen == Screen::Components && self.mode != Mode::Demo {
+            return;
+        }
+        if screen == Screen::Components {
+            self.showcase.load_picture();
+        }
         self.open_menu = None;
         self.switcher.close();
         self.notice = None;
@@ -80,7 +86,7 @@ impl App {
         // `/`, Esc) still show it. Programmatic and background opens pass `false` and stay
         // ringless.
         let ring = tx.by_keys();
-        if !matches!(self.screen, Screen::Accounts | Screen::Runs) {
+        if !matches!(self.screen, Screen::Accounts | Screen::Runs | Screen::Components) {
             // A page that explains takes the place of the screen.
             if self.waits_for_project() {
                 return tx.focus(if self.loading || self.refreshing { PROJECT_KEY } else { "tab-accounts" }, ring);
@@ -150,6 +156,7 @@ impl App {
                 false,
             ),
             Screen::Runs => tx.focus(if self.runs.list.is_empty() { "rail-runs" } else { "run-show-0" }, ring),
+            Screen::Components => tx.focus(self.showcase.group.key(), ring),
             Screen::Accounts => self.focus_accounts(tx),
             // Without this, the focus goes to the last control of the top row, and Enter presses it.
             Screen::Item => tx.blur(),
@@ -168,7 +175,7 @@ impl App {
     pub fn open_switcher(&mut self, tx: &mut Tx) {
         self.open_menu = None;
         let current = self.tabs.active().to_owned();
-        rune_kit::headless::toggle_combobox(&mut self.switcher, Some(&current), PROJECT_KEY, tx);
+        xtstack_kit::base::toggle_combobox(&mut self.switcher, Some(&current), PROJECT_KEY, tx);
     }
 
     pub fn has_dialog(&self) -> bool {
@@ -185,6 +192,7 @@ impl App {
             || self.create.is_some()
             || self.show_errors
             || self.show_keys
+            || self.showcase.dialog
             || self.leaving
             || self.keyring.removing.is_some()
     }

@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use rune::{TextEdit, Tx};
-use rune_kit::TableState;
 use xtstack_core::home::home_data::Switches;
 use xtstack_core::storage::saved_settings::{TableDensity, TablePrefs};
 use xtstack_core::storage::write_log::WriteLog;
+use xtstack_kit::base::TableState;
 
 use crate::app::{App, Mode, Screen};
 use crate::demo;
 use crate::widgets::data_table;
+use xtstack_kit::table_frame::{boxes_first, without_boxes};
 
 pub type Auditor = Arc<dyn Fn() -> Vec<WriteLog> + Send + Sync>;
 
@@ -383,7 +384,7 @@ impl App {
             self.queries.toggle_column(id);
             let order = data_table::effective_query_columns(&self.queries.columns);
             self.queries.columns = order.clone();
-            self.queries.table.set_column_order(data_table::boxes_first(order));
+            self.queries.table.set_column_order(boxes_first(order));
         } else {
             let prefs = self.table_prefs_mut(home);
             if visible {
@@ -392,7 +393,7 @@ impl App {
                 prefs.hidden.insert(id.to_owned());
             }
             let order: Vec<String> = self.table_columns(home).into_iter().map(|choice| choice.id).collect();
-            self.grid_mut(home).set_column_order(data_table::boxes_first(order));
+            self.grid_mut(home).set_column_order(boxes_first(order));
             self.keep_settings();
         }
     }
@@ -457,7 +458,7 @@ impl App {
             order.swap(at, to);
             self.queries.columns = order.clone();
             self.queries.rows_changed();
-            self.queries.table.set_column_order(data_table::boxes_first(order));
+            self.queries.table.set_column_order(boxes_first(order));
         } else {
             let mut order: Vec<String> = self.table_columns(home).into_iter().map(|choice| choice.id).collect();
             let Some(at) = order.iter().position(|column| column == id) else {
@@ -466,7 +467,7 @@ impl App {
             let to = if up { at - 1 } else { at + 1 };
             order.swap(at, to);
             self.table_prefs_mut(home).order = order.clone();
-            self.grid_mut(home).set_column_order(data_table::boxes_first(order));
+            self.grid_mut(home).set_column_order(boxes_first(order));
             self.keep_settings();
         }
     }
@@ -478,7 +479,7 @@ impl App {
             if self.queries.show_text || self.queries.text_only.is_some() {
                 return;
             }
-            let moved = data_table::without_boxes(self.queries.table.column_order());
+            let moved = without_boxes(self.queries.table.column_order());
             if moved.is_empty() {
                 return;
             }
@@ -496,11 +497,11 @@ impl App {
                 full[slot] = id;
             }
             self.queries.columns = full.clone();
-            self.queries.table.set_column_order(data_table::boxes_first(full));
+            self.queries.table.set_column_order(boxes_first(full));
             self.queries.rows_changed();
             return;
         }
-        let moved = data_table::without_boxes(self.grid(home).column_order());
+        let moved = without_boxes(self.grid(home).column_order());
         if moved.is_empty() {
             return;
         }
@@ -514,7 +515,7 @@ impl App {
             full[slot] = id;
         }
         self.table_prefs_mut(home).order = full.clone();
-        self.grid_mut(home).set_column_order(data_table::boxes_first(full));
+        self.grid_mut(home).set_column_order(boxes_first(full));
         self.keep_settings();
     }
 
@@ -556,7 +557,7 @@ impl App {
             _ => prefs.order.clone(),
         };
         let state = self.grid_mut(home);
-        state.set_column_order(data_table::boxes_first(order));
+        state.set_column_order(boxes_first(order));
         for (id, width) in prefs.widths {
             state.set_column_width(id, width);
         }

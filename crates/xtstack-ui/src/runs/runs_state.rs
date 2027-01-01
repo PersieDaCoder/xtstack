@@ -13,7 +13,7 @@ use xtstack_core::tasks::task_prompts::{Subject, TaskKind};
 use crate::app::{App, Mode, Screen, key_of};
 use crate::home::home_state::Keep;
 use crate::tasks::start_task_state::TaskForm;
-use crate::widgets::bot_icons::BotKind;
+use xtstack_kit::bot_icons::BotKind;
 
 pub type RunSender = Arc<dyn Fn(RunAsk) + Send + Sync>;
 

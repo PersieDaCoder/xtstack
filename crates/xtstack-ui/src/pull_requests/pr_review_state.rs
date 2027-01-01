@@ -1,10 +1,10 @@
 use std::collections::{BTreeSet, HashSet};
 
 use rune::{Key, KeyEvent, TextEdit, Tx};
-use rune_kit::FileTree;
-use rune_kit::diff::{DiffMode, DiffState, FileDiff, LineRange};
 use xtstack_core::model::{ChangedFile, PrDetail, PullRequest, Vote};
 use xtstack_core::work_items::search_items::Link;
+use xtstack_kit::base::FileTree;
+use xtstack_kit::base::diff::{DiffMode, DiffState, FileDiff, LineRange};
 
 use crate::app::{App, Mode, Screen};
 use crate::demo;

@@ -8,9 +8,9 @@ use xtstack_core::model::{FieldRule, Hours, Person, Project, WorkItem};
 
 use crate::app::{App, Screen};
 use crate::data::write_queue_state::{Act, Job};
-use crate::widgets::rich_text::{export, read};
 use crate::work_items::item_draft_state::person_edit;
 use crate::work_items::item_save_state::REVIEW_LIMIT;
+use xtstack_kit::rich_text::{export, read};
 
 pub const KINDS: [&str; 5] = ["User Story", "Task", "Bug", "Feature", "Epic"];
 pub const CREATE_TITLE: &str = "create-title";

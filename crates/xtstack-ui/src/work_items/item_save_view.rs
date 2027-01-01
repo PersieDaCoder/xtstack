@@ -1,17 +1,20 @@
 use rune::{Color, El, TextHighlight, Tx, col, row};
-use rune_kit::{Dialog, Kit, TextInput};
 use xtstack_core::connectors::provider::{item_name, revision};
+use xtstack_kit::base::Kit;
+use xtstack_kit::form_controls::text_input;
+use xtstack_kit::surfaces;
+use xtstack_kit::surfaces::dialog_body;
 
 use crate::app::App;
 use crate::shell::urls::item_tag;
 use crate::shell::write_plan_view::{mark, snag, who};
-use crate::widgets::controls::{Look, callout, card, fact, field, kind_chip, label, never_enter, note, pill, rule, send_key, value, words};
-use crate::widgets::theme::{Role, corner, diff_grounds, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_style, data_style};
 use crate::work_items::item_draft_state::{Change, is_long};
 use crate::work_items::item_save_state::DELETE_KEY;
 use crate::work_items::text_diff;
 use crate::work_items::text_diff::Line;
+use xtstack_kit::controls::{Look, callout, card, fact, field, kind_chip, label, never_enter, note, pill, rule, send_key, value, words};
+use xtstack_kit::theme::{Role, corner, diff_grounds, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_style, data_style};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mark {
@@ -196,12 +199,7 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     }
     let head = head.child(heading(if conflict { "Your draft" } else { "New" }, !conflict)).children((!conflict).then(|| row().w(28.0)));
     let (long, short): (Vec<&Change>, Vec<&Change>) = review.changes.iter().partition(|c| is_long(&c.field));
-    let mut body = col()
-        .key("review-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let mut body = dialog_body("review-body")
         .child(who(s, k, &[(item.org.clone(), item.project.clone())], false))
         .child(
             words(
@@ -253,7 +251,7 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         let name = if s.out.unsure.is_some() { "Check and send" } else { "Update" };
         let ready = s.may_send(&item.org, &item.project, false);
         let look = if ready { Look::Primary } else { Look::Outline };
-        never_enter(
+        never_enter::<App>(
             pill(k, &format!("{name} {}  {}", item_name(&item.org, item.id), send_key()), look)
                 .disabled(!ready)
                 .on_press(|s: &mut App, tx: &mut Tx| s.send_review(tx))
@@ -262,11 +260,7 @@ pub fn review_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         )
     };
     let foot = row().w_full().gap(space::MD).items_center().child(mark(s, k)).child(row().grow(1.0)).child(cancel).child(send);
-    Dialog::new("review", "Review changes")
-        .open(true)
-        .width(if conflict { 880.0 } else { 720.0 })
-        .fit()
-        .body_scrollable(true)
+    surfaces::dialog("review", "Review changes", if conflict { 880.0 } else { 720.0 })
         .child(body)
         .footer(foot)
         .on_close(|s: &mut App| s.close_review())
@@ -282,22 +276,13 @@ pub fn delete_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
     let item = &s.items[index];
     let children = s.child_count(index).map_or("Not loaded".to_owned(), |n| n.to_string());
     let id = item.id.to_string();
-    let input = TextInput::new(&dialog.typed)
-        .plain()
-        .width(None)
-        .label("Work item ID")
-        .placeholder(format!("Type {id}"))
+    let input = text_input(&dialog.typed, "Work item ID", format!("Type {id}"))
         .on_edit_opt(|s: &mut App| s.delete.as_mut().map(|d| &mut d.typed))
         .autofocus()
         .on_key(App::on_confirm_key)
         .build(k)
         .key(DELETE_KEY);
-    let body = col()
-        .key("delete-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let body = dialog_body("delete-body")
         .child(who(s, k, &[(item.org.clone(), item.project.clone())], false))
         .children(snag(s, k))
         .child(
@@ -327,20 +312,12 @@ pub fn delete_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("delete-cancel"),
         )
-        .child(never_enter(
+        .child(never_enter::<App>(
             pill(k, &format!("Delete {id}"), Look::Danger)
                 .disabled(!s.can_delete() || !s.may_send(&item.org, &item.project, false))
                 .on_press(|s: &mut App| s.confirm_delete())
                 .build(k)
                 .key("delete-confirm"),
         ));
-    Dialog::new("delete", "Delete work item")
-        .open(true)
-        .width(520.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.close_delete())
-        .build(k, layer);
+    surfaces::dialog("delete", "Delete work item", 520.0).child(body).footer(foot).on_close(|s: &mut App| s.close_delete()).build(k, layer);
 }

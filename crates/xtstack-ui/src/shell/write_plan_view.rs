@@ -1,11 +1,13 @@
 use rune::{El, Tx, col, row};
-use rune_kit::{Dialog, Kit};
+use xtstack_kit::base::Kit;
+use xtstack_kit::surfaces::dialog;
+use xtstack_kit::surfaces::dialog_body;
 
 use crate::app::{App, Mode};
 use crate::data::write_queue_state::{Pen, Snag};
-use crate::widgets::controls::{Look, avatar_at, callout, dot, label, never_enter, pill, send_key, value, words};
-use crate::widgets::theme::{Role, space, tone};
-use crate::widgets::type_styles::{body_long_style, body_style};
+use xtstack_kit::controls::{Look, avatar_at, callout, dot, label, never_enter, pill, send_key, value, words};
+use xtstack_kit::theme::{Role, space, tone};
+use xtstack_kit::type_styles::{body_long_style, body_style};
 
 pub fn who(s: &App, k: &Kit, places: &[(String, String)], code: bool) -> El {
     let t = tone(k.dark);
@@ -99,12 +101,7 @@ pub fn plan_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
             places.push(at);
         }
     }
-    let mut body = col()
-        .key("plan-body")
-        .w_full()
-        .px(space::XXL)
-        .pb(space::XXL)
-        .gap(space::LG)
+    let mut body = dialog_body("plan-body")
         .child(who(s, k, &places, plan.code))
         .child(words(plan.about.clone(), body_style(), t.second).key("plan-about").wrap());
     if let Some(warn) = &plan.warn {
@@ -188,7 +185,7 @@ pub fn plan_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         } else {
             Look::Outline
         };
-        never_enter(
+        never_enter::<App>(
             pill(k, &format!("{}  {}", plan.button, send_key()), look)
                 .disabled(!s.plan_ready())
                 .on_press(|s: &mut App| s.confirm_plan())
@@ -197,13 +194,5 @@ pub fn plan_dialog(s: &App, k: &Kit, layer: &mut Vec<El>) {
         )
     };
     let foot = row().w_full().gap(space::MD).items_center().child(mark(s, k)).child(row().grow(1.0)).child(cancel).child(send);
-    Dialog::new("plan", plan.title)
-        .open(true)
-        .width(640.0)
-        .fit()
-        .body_scrollable(true)
-        .child(body)
-        .footer(foot)
-        .on_close(|s: &mut App| s.close_plan())
-        .build(k, layer);
+    dialog("plan", plan.title, 640.0).child(body).footer(foot).on_close(|s: &mut App| s.close_plan()).build(k, layer);
 }

@@ -9,7 +9,6 @@ mod board {
     pub mod board_canvas;
     pub mod board_state;
     pub mod board_view;
-    pub mod connector_lines;
     pub mod decision_cards_view;
 }
 
@@ -101,21 +100,11 @@ mod tasks {
 }
 
 mod widgets {
-    pub mod bot_icons;
+    mod app_hosts;
     pub mod browse;
-    pub mod buttons;
-    pub mod controls;
     pub mod data_table;
-    pub mod design_tokens;
-    pub mod html_blocks;
-    pub mod icons;
     pub mod prose_editor;
-    pub mod rich_text;
     pub mod split_panes;
-    pub mod theme;
-    pub mod theme_fonts;
-    pub mod theme_palettes;
-    pub mod type_styles;
 }
 
 mod work_items {
@@ -147,5 +136,5 @@ pub mod demo;
 
 pub use demo::scenes;
 pub use shell::window_view::{SIZE, TOP_H, VERSION, spec, view};
-pub use widgets::bot_icons::BotKind;
-pub use widgets::theme;
+pub use xtstack_kit::bot_icons::BotKind;
+pub use xtstack_kit::theme;

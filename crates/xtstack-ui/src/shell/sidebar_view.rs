@@ -1,26 +1,25 @@
 //! The sidebar: who you are, search, the screens, and the groups below them.
 
 use rune::{El, ScrollSpec, Tx, col, el, icon, row};
-use rune_kit::Kit;
 use xtstack_core::connectors::provider::{Provider, org_name, place_name};
 use xtstack_core::runs::run_model::RunState;
+use xtstack_kit::base::Kit;
 
-use crate::app::{App, Screen};
+use crate::app::{App, Mode, Screen};
 use crate::pull_requests::pr_filter_state::Tab;
 use crate::runs::runs_state::bot_of_run;
 use crate::shell::command_palette_state::Command;
 use crate::shell::project_scope_state::ALL_PROJECTS;
 use crate::shell::window_view::TOP_H;
-use crate::widgets::bot_icons::mascot;
-use crate::widgets::controls::{avatar_at, combo, words};
-use crate::widgets::design_tokens::sidebar_stops;
-use crate::widgets::icons;
-use crate::widgets::theme::{active, corner, space, tone};
-use crate::widgets::type_styles::{
-    body_long_medium_style, body_medium_style, body_small_medium_style, body_small_style, body_style, code_style,
-};
+use xtstack_kit::bot_icons::mascot;
+use xtstack_kit::buttons::nav_tool;
+use xtstack_kit::controls::{avatar_at, combo, words};
+use xtstack_kit::design_tokens::sidebar_stops;
+use xtstack_kit::icons;
+use xtstack_kit::rows::{NavRow, nav_group, nav_row};
+use xtstack_kit::theme::{active, corner, space, tone};
+use xtstack_kit::type_styles::{body_long_medium_style, body_small_style};
 
-const ROW_H: f32 = 32.0;
 const PROJECTS: usize = 4;
 const PINNED: usize = 4;
 const BOTS: usize = 6;
@@ -50,76 +49,6 @@ pub fn skills(s: &App) -> Vec<(&'static str, Command)> {
 }
 
 /// One row: a mark, a name and a short fact at the end. Closed, only the mark shows.
-struct Line {
-    key: String,
-    open: bool,
-    on: bool,
-    mark: El,
-    name: String,
-    label: String,
-    help: String,
-    fact: Option<String>,
-    mono: bool,
-    /// The fact is news, so it shows as a pill.
-    badge: bool,
-}
-
-/// The label of a row says the text that shows, so voice control finds the row by that text.
-fn spoken(label: String, name: &str, fact: Option<&str>) -> String {
-    let Some(fact) = fact else { return label };
-    match label.find(name) {
-        Some(at) => {
-            let (before, after) = label.split_at(at + name.len());
-            format!("{before} {fact}{after}")
-        }
-        None => format!("{label}: {name} {fact}"),
-    }
-}
-
-fn line(k: &Kit, line: Line, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let t = tone(k.dark);
-    let Line { key, open, on, mark, name, label, help, fact, mono, badge } = line;
-    let label = spoken(label, &name, fact.as_deref().filter(|_| open));
-    let mut out = row()
-        .key(key)
-        .h(ROW_H)
-        .items_center()
-        .radius(corner::ROW)
-        .role("button")
-        .label(label)
-        .help(help)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, t.marker)
-        .hover_fill(t.ink.alpha(0.04))
-        .on_press(move |s: &mut App, tx: &mut Tx| act(s, tx))
-        .child(row().size(20.0, 20.0).center().child(mark));
-    if on {
-        out = out.fill(t.ink.alpha(if k.dark { 0.10 } else { 0.06 })).a11y_selected(true);
-    }
-    if !open {
-        return out.w(36.0).justify_center();
-    }
-    let font = match (mono, on) {
-        (true, _) => code_style(),
-        (_, true) => body_medium_style(),
-        _ => body_style(),
-    };
-    out.w_full().px(space::MD).gap(space::DENSE).child(words(name, font, t.ink).w(0.0).grow(1.0).min_w(0.0).truncate()).children(fact.map(
-        |fact| {
-            if !badge {
-                return words(fact, body_small_style(), t.second);
-            }
-            row()
-                .h(20.0)
-                .px(space::SM)
-                .items_center()
-                .radius(corner::PILL)
-                .fill(t.ink.alpha(if k.dark { 0.12 } else { 0.07 }))
-                .child(words(fact, body_small_style(), t.ink))
-        },
-    ))
-}
-
 fn screens(s: &App, k: &Kit, open: bool) -> Vec<El> {
     let t = tone(k.dark);
     let count = |n: usize| (n > 0).then(|| n.to_string());
@@ -148,23 +77,10 @@ fn screens(s: &App, k: &Kit, open: bool) -> Vec<El> {
             let mark = icon(glyph, 18.0).color(if on { t.ink } else { t.second });
             let help = format!("{full} ({})", combo(press));
             let entry =
-                Line { key: key.into(), open, on, mark, name: name.into(), label: full.into(), help, fact, mono: false, badge: false };
-            line(k, entry, move |s, tx| s.show(screen, tx))
+                NavRow { key: key.into(), open, on, mark, name: name.into(), label: full.into(), help, fact, mono: false, badge: false };
+            nav_row(k, entry, move |s: &mut App, tx| s.show(screen, tx))
         })
         .collect()
-}
-
-fn group(k: &Kit, name: &'static str, rows: Vec<El>) -> Option<El> {
-    let t = tone(k.dark);
-    (!rows.is_empty()).then(|| {
-        col()
-            .key(format!("side-{}", name.to_lowercase()))
-            .w_full()
-            .role("group")
-            .label(name)
-            .child(row().h(28.0).px(space::MD).items_center().child(words(name, body_small_medium_style(), t.second).role("heading")))
-            .children(rows)
-    })
 }
 
 fn projects(s: &App, k: &Kit) -> Vec<El> {
@@ -172,7 +88,7 @@ fn projects(s: &App, k: &Kit) -> Vec<El> {
     let counts = s.project_counts();
     let mut order: Vec<usize> = (0..s.projects.len()).collect();
     order.sort_by_key(|&i| (s.recent.iter().position(|r| *r == s.projects[i].id()).unwrap_or(usize::MAX), i));
-    let all = Line {
+    let all = NavRow {
         key: "side-project-all".into(),
         open: true,
         on: s.scope().is_none(),
@@ -184,14 +100,14 @@ fn projects(s: &App, k: &Kit) -> Vec<El> {
         mono: false,
         badge: false,
     };
-    let mut out = vec![line(k, all, |s, tx| {
+    let mut out = vec![nav_row(k, all, |s: &mut App, tx| {
         s.choose_project(ALL_PROJECTS);
         s.focus_screen(tx);
     })];
     out.extend(order.into_iter().take(PROJECTS).map(|i| {
         let (project, reviews) = (&s.projects[i], counts[i].1);
         let id = project.id();
-        let entry = Line {
+        let entry = NavRow {
             key: format!("side-project-{i}"),
             open: true,
             on: s.project == Some(i),
@@ -203,12 +119,31 @@ fn projects(s: &App, k: &Kit) -> Vec<El> {
             mono: false,
             badge: false,
         };
-        line(k, entry, move |s, tx| {
+        nav_row(k, entry, move |s: &mut App, tx| {
             s.choose_project(&id);
             s.focus_screen(tx);
         })
     }));
     out
+}
+
+/// The row of the Components screen. Only the demo has it.
+fn developer(s: &App, k: &Kit, open: bool) -> Option<El> {
+    let on = s.screen == Screen::Components;
+    let t = tone(k.dark);
+    let entry = NavRow {
+        key: "dev-components".into(),
+        open,
+        on,
+        mark: icon(&icons::COLUMNS, 18.0).color(if on { t.ink } else { t.second }),
+        name: "Components".into(),
+        label: "Components".into(),
+        help: "Components: every part of the UI package".into(),
+        fact: None,
+        mono: false,
+        badge: false,
+    };
+    (s.mode == Mode::Demo).then(|| nav_row(k, entry, |s: &mut App, tx| s.show(Screen::Components, tx)))
 }
 
 /// One bot for each run that is tracked.
@@ -220,7 +155,7 @@ fn bots(s: &App, k: &Kit) -> Vec<El> {
         .enumerate()
         .map(|(at, run)| {
             let name = run.title();
-            let entry = Line {
+            let entry = NavRow {
                 key: format!("bot-run-{at}"),
                 open: true,
                 on: false,
@@ -232,7 +167,7 @@ fn bots(s: &App, k: &Kit) -> Vec<El> {
                 mono: false,
                 badge: run.state.waits_for_user(),
             };
-            line(k, entry, |s, tx| s.show(Screen::Runs, tx))
+            nav_row(k, entry, |s: &mut App, tx| s.show(Screen::Runs, tx))
         })
         .collect()
 }
@@ -256,7 +191,7 @@ fn commands(s: &App, k: &Kit) -> Vec<El> {
     skills(s)
         .into_iter()
         .map(|(slash, command)| {
-            let entry = Line {
+            let entry = NavRow {
                 key: format!("skill{slash}"),
                 open: true,
                 on: false,
@@ -268,7 +203,7 @@ fn commands(s: &App, k: &Kit) -> Vec<El> {
                 mono: true,
                 badge: false,
             };
-            line(k, entry, move |s, tx| s.run_command(command, tx))
+            nav_row(k, entry, move |s: &mut App, tx| s.run_command(command, tx))
         })
         .collect()
 }
@@ -282,7 +217,7 @@ fn pinned(s: &App, k: &Kit) -> Vec<El> {
         .enumerate()
         .map(|(at, key)| {
             let title = s.index_of(&key).map_or_else(|| key.clone(), |i| s.items[i].title.clone());
-            let entry = Line {
+            let entry = NavRow {
                 key: format!("pinned-{at}"),
                 open: true,
                 on: s.screen == Screen::Item && s.selected.as_ref() == Some(&key),
@@ -294,7 +229,7 @@ fn pinned(s: &App, k: &Kit) -> Vec<El> {
                 mono: false,
                 badge: false,
             };
-            line(k, entry, move |s, tx| {
+            nav_row(k, entry, move |s: &mut App, tx| {
                 s.open_item_key(&key);
                 s.focus_screen(tx);
             })
@@ -340,26 +275,9 @@ fn header(s: &App, k: &Kit) -> El {
         )
 }
 
-fn tool(k: &Kit, key: &'static str, glyph: &'static rune::Icon, name: &'static str, act: impl Fn(&mut App, &mut Tx) + 'static) -> El {
-    let t = tone(k.dark);
-    row()
-        .key(key)
-        .size(36.0, ROW_H)
-        .center()
-        .radius(corner::ROW)
-        .hover_fill(t.ink.alpha(0.06))
-        .role("button")
-        .label(name)
-        .help(name)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, t.marker)
-        .on_press(move |s: &mut App, tx: &mut Tx| act(s, tx))
-        .child(icon(glyph, 18.0).color(t.second))
-}
-
 fn tools(s: &App, k: &Kit, open: bool, room: bool) -> El {
-    let settings = tool(k, "settings-open", &icons::SETTINGS, "Settings", |s, tx| s.open_settings(tx));
-    let flip = |glyph, name| tool(k, "sidebar-toggle", glyph, name, |s, _| s.toggle_sidebar());
+    let settings = nav_tool(k, "settings-open", &icons::SETTINGS, "Settings", |s: &mut App, tx| s.open_settings(tx));
+    let flip = |glyph, name| nav_tool(k, "sidebar-toggle", glyph, name, |s: &mut App, _| s.toggle_sidebar());
     if !open {
         // A window with no room for the open sidebar has no switch, because it would do nothing.
         let expand = (room && !s.dash.settings.sidebar_open).then(|| flip(&icons::EXPAND, "Expand the sidebar"));
@@ -372,8 +290,8 @@ fn tools(s: &App, k: &Kit, open: bool, room: bool) -> El {
         .items_center()
         .justify_between()
         .child(settings)
-        .child(tool(k, "sidebar-accounts", &icons::PEOPLE, "Accounts, tokens and projects", |s, tx| s.open_accounts(tx)))
-        .child(tool(k, "sidebar-keys", &icons::KEYS, "Show the keys (?)", |s, _| s.show_keys = true))
+        .child(nav_tool(k, "sidebar-accounts", &icons::PEOPLE, "Accounts, tokens and projects", |s: &mut App, tx| s.open_accounts(tx)))
+        .child(nav_tool(k, "sidebar-keys", &icons::KEYS, "Show the keys (?)", |s: &mut App, _| s.show_keys = true))
         .child(flip(&icons::COLLAPSE, "Collapse the sidebar"))
 }
 
@@ -391,7 +309,7 @@ pub fn sidebar(s: &App, k: &Kit, window: f32, backing: Backing, lights: f32) -> 
         (false, true) => brand,
         (false, false) => brand.justify_center().child(icon(&icons::XT_MARK, 28.0).color(t.ink)),
     };
-    let search = Line {
+    let search = NavRow {
         key: "sidebar-search".into(),
         open,
         on: false,
@@ -403,9 +321,10 @@ pub fn sidebar(s: &App, k: &Kit, window: f32, backing: Backing, lights: f32) -> 
         mono: false,
         badge: false,
     };
-    let mut nav = col().w_full().gap(space::XXS).child(line(k, search, |s, tx| s.open_palette(tx))).children(screens(s, k, open));
+    let mut nav =
+        col().w_full().gap(space::XXS).child(nav_row(k, search, |s: &mut App, tx| s.open_palette(tx))).children(screens(s, k, open));
     if !open {
-        nav = nav.items_center();
+        nav = nav.children(developer(s, k, false)).items_center();
     }
     let mut out = col()
         .key("rail")
@@ -434,9 +353,10 @@ pub fn sidebar(s: &App, k: &Kit, window: f32, backing: Backing, lights: f32) -> 
         .scroll(ScrollSpec { stick_bottom: false })
         .child(header(s, k))
         .child(nav)
-        .children(group(k, "Projects", projects(s, k)))
-        .children(group(k, "Bots", bots(s, k)))
-        .children(SHOW_SKILLS.then(|| group(k, "Skills", commands(s, k))).flatten())
-        .children(group(k, "Pinned", pinned(s, k)));
+        .children(nav_group(k, "Projects", projects(s, k)))
+        .children(nav_group(k, "Bots", bots(s, k)))
+        .children(SHOW_SKILLS.then(|| nav_group(k, "Skills", commands(s, k))).flatten())
+        .children(nav_group(k, "Pinned", pinned(s, k)))
+        .children(nav_group(k, "Developer", developer(s, k, true).into_iter().collect()));
     out.child(groups).child(tools(s, k, true, true))
 }

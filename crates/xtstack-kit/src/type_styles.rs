@@ -1,8 +1,8 @@
 use rune::TextStyle;
 use rune::tok::Family;
 
-use crate::widgets::theme::{active_faces, mono_family, sans_family};
-use crate::widgets::theme_fonts::{Faces, keep, quoted};
+use crate::theme::{active_faces, mono_family, sans_family};
+use crate::theme_fonts::{Faces, keep, quoted};
 
 /// A short sample of a family in its own face, for the font pickers.
 pub fn font_sample_style(name: &'static str) -> TextStyle {
