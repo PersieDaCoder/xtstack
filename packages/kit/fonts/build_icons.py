@@ -50,7 +50,7 @@ VIEWER_SOURCES = {
     "Folder": "FOLDER", "FolderOpen": "FOLDER_OPEN", "File": "FILE", "FileCode": "FILE_CODE",
     "FileText": "FILE_TEXT", "FileImage": "FILE_IMAGE", "ChevronRight": "CHEVRON_RIGHT",
     "TriangleDown": "TRIANGLE_DOWN", "TriangleRight": "TRIANGLE_RIGHT", "ExpandUp": "EXPAND_UP",
-    "ExpandDown": "EXPAND_DOWN", "ExpandAll": "EXPAND_ALL",
+    "ExpandDown": "EXPAND_DOWN", "ExpandAll": "EXPAND_ALL", "ChevronLeft": "CHEVRON_LEFT",
 }
 EM = 1000
 EYE_WIDTH = 9.5  # the eyes are 0.095 of the 100 box, as in mascot()
