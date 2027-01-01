@@ -1,0 +1,262 @@
+/// Ported from `main.rs` (the window): its size, its close question, and the work that the state asks of it.
+/// The state never touches the window. It leaves `WindowAct`s and `Effect`s in `gui.Tx`, and this file does them.
+namespace app
+
+/// The title of the window.
+pub const TITLE: str = "XTStack"
+/// The smallest size of the window, in points.
+pub const MIN_W: f32 = 1100.0
+pub const MIN_H: f32 = 640.0
+/// Where the three window buttons of macOS are, from the top left corner.
+const LIGHTS_X: f32 = 16.0
+const LIGHTS_Y: f32 = 17.0
+/// The state looks at its clock at least this often, in milliseconds.
+const TICK_MS: i64 = 1000
+/// The wait for the next event while something moves on the screen, in milliseconds.
+const FRAME_MS: u64 = 16
+
+/// A message that the state wants later. `due` is in milliseconds since 1970.
+pub struct Timer { pub due: i64, pub msg: gui.Msg }
+
+/// The state and all that the window still has to do for it.
+pub struct Stage {
+    pub app: gui.App
+    pub tx: gui.Tx = gui.Tx {}
+    pub timers: Vec<Timer> = []
+    /// The effects that a worker must do. The demo has no worker, and leaves them here to be dropped.
+    pub jobs: Vec<gui.Effect> = []
+    pub quit: bool = false
+    /// The element that gets the keyboard with the next message. None takes the keyboard away.
+    pub wish: Option<ui.Id> = .None
+    /// The last frame asked the screen for more frames.
+    pub moving: bool = false
+}
+
+pub fn stage_draw(st: Stage, mut v: ui.View<gui.Msg>) { gui.draw_app(st.app, mut v) }
+
+pub fn stage_on(mut st: Stage, move msg: gui.Msg, move cmds: ui.Cmds<gui.Msg>) -> ui.Cmds<gui.Msg> {
+    gui.on_msg(mut st.app, msg, mut st.tx)
+    let out = move cmds
+    if st.wish is .Some(id) {
+        st.wish = .None
+        out.focus(id)
+    }
+    out
+}
+
+/// Gives a message to the state that did not come from an element of the window.
+pub fn Stage.send(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move msg: gui.Msg) {
+    gui.on_msg(mut st.app, msg, mut st.tx)
+    scene.invalidate()
+}
+
+/// How long the window may sleep, in milliseconds.
+pub fn Stage.rest(st: Stage, now: i64) -> u64 {
+    if st.moving { return FRAME_MS }
+    let wait = TICK_MS
+    for t in st.timers { wait = std.num.min(wait, t.due - now) }
+    std.num.max(wait, 0).to_u64()
+}
+
+/// Takes the messages that are due, the earliest first.
+pub fn Stage.due(mut st: Stage, now: i64) -> Vec<gui.Msg> {
+    let rest: Vec<Timer> = []
+    let ready: Vec<Timer> = []
+    let all = move st.timers
+    st.timers = []
+    for t in move all {
+        if t.due <= now { ready.push(move t) } else { rest.push(move t) }
+    }
+    st.timers = rest
+    ready.sort_by(|a, b| a.due.cmp(b.due))
+    let out: Vec<gui.Msg> = []
+    for t in move ready { out.push(move t.msg) }
+    out
+}
+
+/// Scrolls the boxes around an element until the element is in view.
+priv fn show_element(mut scene: ui.Scene<gui.Msg>, key: str) {
+    let .Some(at) = gui.find_key(scene.slab.v.decl, key) else { return }
+    let .Some(found) = scene.rect_of(scene.slab.v.decl.id[at]) else { return }
+    let (top, height) = (found.y, found.h)
+    let up = scene.slab.v.decl.parent[at]
+    while up != ui.NO_NODE {
+        let p = up.to_u64()
+        let id = scene.slab.v.decl.id[p]
+        if scene.rect_of(id) is .Some(port) {
+            let below = top + height - port.y - port.h
+            let dy: f32 = if top < port.y { top - port.y } else if below > 0.0 { std.f32.min(below, top - port.y) } else { 0.0 }
+            if dy != 0.0 {
+                let moved = match scene.slab.v.decl.kind[p] {
+                    .Scroll => scene.set_host_scroll(id, std.f32.max(scene.scroll_of(id) + dy, 0.0), .Settled, scene.now_ns),
+                    .List { .. } => scene.shift_list(id, dy),
+                    _ => false,
+                }
+                if moved { top = top - dy }
+            }
+        }
+        up = scene.slab.v.decl.parent[p]
+    }
+}
+
+/// The host takes the focus only for an element that is on the screen. A command waits for that, an input does not.
+priv fn give_focus(mut st: Stage, mut scene: ui.Scene<gui.Msg>, id: ui.Id) {
+    st.wish = .Some(id)
+    ui.dispatch_with(mut scene, mut st, .Nothing, stage_draw, stage_on)
+}
+
+priv fn do_act(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, move act: gui.WindowAct) needs { ui.WindowHost } {
+    match move act {
+        .Focus(key) => if gui.find_key(scene.slab.v.decl, key) is .Some(at) { give_focus(mut st, mut scene, scene.slab.v.decl.id[at]) },
+        .FocusId(id) => give_focus(mut st, mut scene, id),
+        .Blur => give_focus(mut st, mut scene, ui.Id.none()),
+        .Reveal(key) => show_element(mut scene, key),
+        .Copy(text) => if !sh.clipboard_write(text) { st.app.notice = .Some("The text was not copied: the clipboard is not available.") },
+        .Paste(pad) => if sh.clipboard_read() is .Some(text) { st.send(mut scene, gui.Msg.Items(.CreatePasted(pad, text.clone()))) },
+        .Raise => sh.set_visible(true),
+        .FullScreen => { let _ = ui.WindowHost.toggle_fullscreen(sh.host_handle()) },
+        .Quit => st.quit = true,
+        .Scheme { dark } => { let _ = sh.set_theme(window_theme(dark)) },
+        // The host gives the text of the app the font of the system and takes other fonts only for the code face.
+        .Fonts { mono, .. } => { let _ = sh.font(kit.FACE_CODE, mono, 0u8) },
+        .After { ms, msg } => st.timers.push(Timer { due: st.tx.now + ms.to_i64(), msg: move msg }),
+    }
+}
+
+/// Draws, and does what the state asked of the window, until nothing is left to do.
+pub fn Stage.settle(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>) needs { ui.WindowHost } {
+    for _ in 0..8 {
+        let kind = scene.step_host_with(st, mut sh, stage_draw)
+        let active = scene.wants_frame_now()
+        if !(kind is .Idle) || sh.has_pending_submit() || active != st.moving {
+            let _ = sh.present(mut scene, kind, active)
+        }
+        st.moving = active
+        if gui.place_menu(mut st.app, scene) {
+            scene.invalidate()
+            continue
+        }
+        if st.tx.window.is_empty() { break }
+        let acts = move st.tx.window
+        st.tx.window = []
+        for act in move acts { do_act(mut st, mut sh, mut scene, move act) }
+    }
+    let _ = sh.set_cursor(scene.cursor())
+    let effects = move st.tx.effects
+    st.tx.effects = []
+    for effect in move effects { st.jobs.push(move effect) }
+}
+
+/// What the state must know before it gets an input.
+priv fn Stage.look(mut st: Stage, scene: ui.Scene<gui.Msg>, by_key: bool) needs { std.sys.Clock } {
+    st.tx.now = core.now_ms()
+    st.tx.typing = scene.field_route(scene.focused()) is .Some(_)
+    st.tx.within = gui.keys_with_focus(st.app, scene.slab.v.decl, scene.focused())
+    st.tx.keyboard = by_key
+}
+
+priv fn Stage.event(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, ev: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock } {
+    st.look(scene, ev.kind == ui.engine.EV_KEY)
+    if ev.kind == ui.engine.EV_QUIT {
+        // The window stays while the user has text that is not sent: the state then shows its question.
+        if st.app.may_leave(mut st.tx) { st.quit = true }
+        scene.invalidate()
+        return
+    }
+    if !sh.route_event_with(ev, mut scene, mut st, stage_draw, stage_on) { st.quit = true }
+    if ev.kind == ui.engine.EV_RESIZE {
+        let size = scene.vp()
+        st.send(mut scene, .Size { w: size.w, h: size.h })
+    }
+    if ev.kind == ui.engine.EV_FOCUS { st.send(mut scene, .Active(true)) }
+    if ev.kind == ui.engine.EV_BLUR { st.send(mut scene, .Active(false)) }
+}
+
+/// One turn of the window: the timers, the clock of the state, a frame, and the events that came. `longest` limits the
+/// wait for an event, in milliseconds. False when the window must close.
+pub fn Stage.turn(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, longest: u64) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    st.look(scene, false)
+    let ready = st.due(st.tx.now)
+    for msg in move ready { st.send(mut scene, move msg) }
+    if st.app.tick(st.tx.now.to_f64() / 1000.0, mut st.tx) || !st.tx.effects.is_empty() { scene.invalidate() }
+    st.settle(mut sh, mut scene)
+    if st.quit { return false }
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let got = sh.poll_window(std.num.min(st.rest(core.now_ms()), longest), mut events, mut scene, ui.OutlineText {})
+    for i in 0..got {
+        st.event(mut sh, mut scene, events[i])
+        // The next key must go to the element that this event gave the focus.
+        if !st.tx.window.is_empty() { st.settle(mut sh, mut scene) }
+        if st.quit { return false }
+    }
+    true
+}
+
+pub fn window_theme(dark: bool) -> ui.tokens.Theme { if dark { .Dark } else { .Light } }
+
+/// The state of `--demo`: made-up data of all services, on the Home screen.
+pub fn demo_stage() -> Stage needs { std.sys.Clock } {
+    let st = Stage { app: gui.App.demo() }
+    st.tx.now = core.now_ms()
+    gui.services_add(mut st.app, false, mut st.tx)
+    st.app.show(.Home, mut st.tx)
+    st
+}
+
+/// Opens a window for the state. The caller closes it. `None` when the system has no screen or no graphics.
+pub fn open_window(st: Stage, mode: ui.SurfaceMode, fonts: str) -> Option<ui.Window> needs { ui.WindowHost } {
+    let dark = st.app.theme ?? st.app.was_dark
+    let sh = ui.Window.open(gui.WINDOW_W, gui.WINDOW_H, TITLE, window_theme(dark), mode)
+    if !sh.is_open() { return .None }
+    let _ = sh.set_traffic_light_inset(.Some(ui.TrafficLightInset { start: LIGHTS_X, top: LIGHTS_Y }))
+    let _ = kit.register_fonts(mut sh, fonts)
+    .Some(sh)
+}
+
+pub fn window_mode() -> ui.SurfaceMode { .Standard { tabbed: true, min_w_pt: MIN_W, min_h_pt: MIN_H } }
+
+/// Runs the demo until its window closes. Links open in the browser; nothing else leaves the window.
+pub fn run_demo(fonts: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let st = demo_stage()
+    if system_dark() is .Some(dark) { st.app.was_dark = dark }
+    let .Some(opened) = open_window(st, window_mode(), fonts) else { return false }
+    let sh = opened
+    defer sh.close()
+    let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
+    defer scene.close()
+    st.app.window = gui.WINDOW_W
+    while st.turn(mut sh, mut scene, TICK_MS.to_u64()) {
+        let jobs = move st.jobs
+        st.jobs = []
+        for job in move jobs {
+            if job is .OpenUrl(url) {
+                if platform.open_target(url) is .Err(text) { st.send(mut scene, .Host(.Trouble(text.clone()))) }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the system is dark. `None` when this system does not tell.
+pub fn system_dark() -> Option<bool> needs { std.sys.Process } {
+    if !std.os.macos() { return .None }
+    let cmd = std.sys.command("/usr/bin/defaults")
+    for word in ["read", "-g", "AppleInterfaceStyle"] { std.sys.arg(mut cmd, word) }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    .Some(out.stdout.trim() == "Dark")
+}
+
+/// The folder with the fonts of the app: next to the program, in the bundle of macOS, or in the source.
+pub fn fonts_folder() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let places: Vec<str> = []
+    if std.os.argv0_bytes() is .Some(own) {
+        let here = std.path.parent(std.text.from_utf8_lossy(own.view_of())) ?? "."
+        places.push(std.path.join(here, "fonts"))
+        places.push(std.path.join(here, "../Resources/fonts"))
+    }
+    places.push("packages/kit/fonts")
+    for place in places {
+        if std.sys.Fs.exists(std.path.join(place, kit.FONT_ICON_FILE)) ?? false { return .Some(place.clone()) }
+    }
+    .None
+}
