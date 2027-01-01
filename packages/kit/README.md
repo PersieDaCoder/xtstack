@@ -164,8 +164,7 @@ Every chart takes `mut v: ui.View<Msg>`, `key`, `theme: kit.Theme`, `size: ui.Si
 
 | Call | Does |
 |---|---|
-| `kit.help(mut v, key, text, theme)` | call it right after the control. When the pointer rests on that control for 450 ms (rune's delay), a bubble with `text` shows after it; the bubble takes no input and fades in over 120 ms. The text is also the description of the help node (`v.describe`), so it is the accessible help of the control. Help is not clamped to the window edge: keep it off controls at the right or bottom edge. |
-| `kit.help_elapsed(x, duration)`, `kit.help_opacity(t)`, `kit.HELP_DELAY_S` | the timing, as pure functions |
+| `kit.help(mut v, key, text, theme)` | call it right after the control. When the pointer rests on that control for 450 ms (rune's delay, kept by the window, which then calls `kit.note_rest`), a bubble with `text` shows after it; the bubble takes no input and fades in over 120 ms. The text is also the description of the help node (`v.describe`), so it is the accessible help of the control. Help is not clamped to the window edge: keep it off controls at the right or bottom edge. |
 
 Example: `kit.pill(mut v, "refresh", "Refresh", kit.Look.Outline, theme, msg)` then `kit.help(mut v, "refresh", "Read the newest data (Cmd+R or F5)", theme)`.
 

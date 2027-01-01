@@ -1,279 +1,374 @@
-/// Gantt charts: a port of `chart/gantt.rs` and the calendar of `chart/date.rs`. Times are whole days counted
-/// from 1970-01-01.
+/// Gantt charts: a port of `chart/gantt.rs`. Times are milliseconds from 1970-01-01.
 namespace kit
+
+const MMD_GANTT_ITEMS: u64 = 400
 
 pub struct MmdBarTask {
     pub name: str
-    pub id: str
-    pub after: str
     pub section: u64
-    pub start: i64
-    pub days: i64
+    pub start: f64
+    pub end: f64
     pub done: bool
     pub active: bool
     pub crit: bool
     pub milestone: bool
-    pub placed: bool
+    /// A vertical marker across the chart rather than a bar.
+    pub vert: bool
 }
+
+/// The days left out of durations: by weekday (0 Sunday), and by date.
+pub struct MmdExcludes { pub weekdays: Vec<bool>, pub days: Vec<i64> }
 
 /// A gantt chart. A task's `section` is its index plus one; 0 means no section.
-pub struct MmdGantt { pub axis: str, pub sections: Vec<str>, pub tasks: Vec<kit.MmdBarTask> }
-
-/// The days from 1970-01-01 to a date.
-pub fn mmd_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y0 - 1 } else { y0 }
-    let era = (if y >= 0 { y } else { y - 399 }) / 400
-    let yoe = y - era * 400
-    let mp = if m > 2 { m - 3 } else { m + 9 }
-    let doy = (153 * mp + 2) / 5 + d - 1
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-    era * 146097 + doe - 719468
+pub struct MmdGantt {
+    pub title: str
+    pub axis: str
+    pub sections: Vec<str>
+    pub tasks: Vec<kit.MmdBarTask>
+    pub tick: Option<kit.MmdStep>
+    pub excludes: kit.MmdExcludes
 }
 
-@derive(Copy)
-pub struct MmdDate { pub y: i64, pub m: i64, pub d: i64 }
-
-pub fn mmd_civil_from_days(z0: i64) -> kit.MmdDate {
-    let z = z0 + 719468
-    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
-    let doe = z - era * 146097
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-    let y = yoe + era * 400
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    let mp = (5 * doy + 2) / 153
-    let d = doy - (153 * mp + 2) / 5 + 1
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }
-    kit.MmdDate { y: if m <= 2 { y + 1 } else { y }, m, d }
+/// A task as written: where it starts (0 after the one before, 1 at a time, 2 after named tasks) and
+/// where it ends (0 at a time, 1 after a span, 2 when named tasks start).
+priv struct MmdRaw {
+    task: kit.MmdBarTask
+    id: str
+    from: u8
+    at: f64
+    after: Vec<str>
+    to: u8
+    to_at: f64
+    span: kit.MmdLength
+    until: Vec<str>
 }
 
-priv fn mmd_whole(text: str) -> Option<i64> {
-    if kit.mmd_number(text) is .Some(v) { return .Some(v.to_i64()) }
+priv fn mmd_words(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if kit.mmd_is_space(text.byte(i)) {
+            if i > from { out.push(text[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    if text.len() > from { out.push(text[from..text.len()].clone()) }
+    out
+}
+
+/// The parts of a list written with commas or spaces.
+priv fn mmd_list_parts(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for piece in text.split(",") { for w in mmd_words(piece.clone()) { out.push(w.clone()) } }
+    out
+}
+
+/// `crit, active, id, after a b, 3d` and the shorter forms.
+priv fn mmd_task(name: str, section: u64, meta: str, format: str, inclusive: bool) -> Option<MmdRaw> {
+    let t = kit.MmdBarTask { name: name.clone(), section, start: 0.0, end: 0.0, done: false, active: false, crit: false, milestone: false, vert: false }
+    let fields: Vec<str> = Vec.new()
+    for part in meta.split(",") {
+        let f = part.trim().clone()
+        if fields.len() == 0 {
+            if f == "done" {
+                t.done = true
+                continue
+            }
+            if f == "active" {
+                t.active = true
+                continue
+            }
+            if f == "crit" {
+                t.crit = true
+                continue
+            }
+            if f == "milestone" {
+                t.milestone = true
+                continue
+            }
+            if f == "vert" {
+                t.vert = true
+                continue
+            }
+        }
+        fields.push(f)
+    }
+    let n = fields.len()
+    if n < 1 || n > 3 { return .None }
+    let raw = MmdRaw { task: t, id: "", from: 0u8, at: 0.0, after: Vec.new(), to: 0u8, to_at: 0.0, span: kit.MmdLength { months: false, v: 0.0 }, until: Vec.new() }
+    if n == 3 { raw.id = fields[0].clone() }
+    if n >= 2 {
+        let from = fields[n - 2].clone()
+        if from.starts_with("after ") {
+            raw.from = 2u8
+            raw.after = mmd_words(from[6..from.len()].clone())
+        } else if kit.mmd_parse_time(from, format) is .Some(at) {
+            raw.from = 1u8
+            raw.at = at
+        } else {
+            return .None
+        }
+    }
+    let to = fields[n - 1].clone()
+    if to.starts_with("until ") {
+        raw.to = 2u8
+        raw.until = mmd_words(to[6..to.len()].clone())
+    } else if kit.mmd_span_of(to) is .Some(span) {
+        raw.to = 1u8
+        raw.span = span
+    } else if kit.mmd_parse_time(to, format) is .Some(at) {
+        // `inclusiveEndDates` makes an end date the last day of the task, not the day after.
+        raw.to_at = at + (if inclusive { kit.MMD_DAY } else { 0.0 })
+    } else {
+        return .None
+    }
+    .Some(raw)
+}
+
+priv fn mmd_is_excluded(x: kit.MmdExcludes, day: i64) -> bool {
+    if x.weekdays[kit.mmd_mod(day + 4, 7).to_u64()] { return true }
+    for i in 0..x.days.len() { if x.days[i] == day { return true } }
+    false
+}
+
+/// `end` pushed back a day for each excluded day from `start` up to it.
+pub fn mmd_skip_excluded(start: f64, end0: f64, excludes: kit.MmdExcludes) -> f64 {
+    let any = excludes.days.len() > 0
+    for i in 0..7 { if excludes.weekdays[i] { any = true } }
+    let end = end0
+    if !any { return end }
+    let day = kit.mmd_day(start)
+    for _k in 0..3660 {
+        if day.to_f64() * kit.MMD_DAY >= end { break }
+        if mmd_is_excluded(excludes, day) { end = end + kit.MMD_DAY }
+        day = day + 1
+    }
+    end
+}
+
+/// The last task with the id.
+priv fn mmd_by_id(raws: [MmdRaw], name: str) -> Option<u64> {
+    let i = raws.len()
+    while i > 0 {
+        i = i - 1
+        if raws[i].id.len() > 0 && raws[i].id == name { return .Some(i) }
+    }
     .None
 }
 
-priv fn mmd_day_of(text: str) -> Option<i64> {
-    let parts = text.trim().split("-")
-    if parts.len() != 3 { return .None }
-    let y = mmd_whole(parts[0].clone())
-    let m = mmd_whole(parts[1].clone())
-    let d = mmd_whole(parts[2].clone())
-    if !y.is_some() || !m.is_some() || !d.is_some() { return .None }
-    .Some(kit.mmd_days_from_civil(y ?? 0, m ?? 1, d ?? 1))
+/// Starts and ends for every task that has them, following links in any order; a task left without
+/// one (a link to nothing, a loop) is dropped.
+priv fn mmd_resolve(raws: [MmdRaw], excludes: kit.MmdExcludes) -> Vec<kit.MmdBarTask> {
+    let n = raws.len()
+    let done: Vec<bool> = Vec.filled(n, false)
+    let starts: Vec<f64> = Vec.filled(n, 0.0f64)
+    let ends: Vec<f64> = Vec.filled(n, 0.0f64)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n {
+            if done[i] { continue }
+            let from = raws[i].from
+            let to = raws[i].to
+            // Every task it waits on has its times, and each list of links names one.
+            let ready = from != 0u8 || (i > 0 && done[i - 1])
+            let start: f64 = 0.0
+            if from == 1u8 { start = raws[i].at }
+            if from == 0u8 && ready { start = ends[i - 1] }
+            if from == 2u8 {
+                let any = false
+                for j in 0..raws[i].after.len() {
+                    if mmd_by_id(raws, raws[i].after[j].clone()) is .Some(k) {
+                        if !done[k] { ready = false }
+                        start = if any { std.f64.max(start, ends[k]) } else { ends[k] }
+                        any = true
+                    }
+                }
+                if !any { ready = false }
+            }
+            let end: f64 = raws[i].to_at
+            if to == 2u8 {
+                let any = false
+                for j in 0..raws[i].until.len() {
+                    if mmd_by_id(raws, raws[i].until[j].clone()) is .Some(k) {
+                        if !done[k] { ready = false }
+                        end = if any { std.f64.min(end, starts[k]) } else { starts[k] }
+                        any = true
+                    }
+                }
+                if !any { ready = false }
+            }
+            if !ready { continue }
+            if to == 1u8 { end = mmd_skip_excluded_of(start, raws[i].span, excludes) }
+            starts[i] = start
+            ends[i] = std.f64.max(end, start)
+            done[i] = true
+            changed = true
+        }
+    }
+    let out: Vec<kit.MmdBarTask> = Vec.new()
+    for i in 0..n {
+        if done[i] {
+            let t = mmd_bar_copy(raws[i].task)
+            t.start = starts[i]
+            t.end = ends[i]
+            out.push(t)
+        }
+    }
+    out
 }
 
-/// A duration in days: `5d`, `2w`.
-priv fn mmd_span(text: str) -> Option<i64> {
-    let t = text.trim()
-    let n = t.len()
-    if n < 2 { return .None }
-    let unit = t[n - 1..n].clone()
-    let v = mmd_whole(t[0..n - 1].clone())
-    if !v.is_some() { return .None }
-    if unit == "d" { return v }
-    if unit == "w" { return .Some((v ?? 0) * 7) }
-    .None
+priv fn mmd_skip_excluded_of(start: f64, span: kit.MmdLength, excludes: kit.MmdExcludes) -> f64 {
+    kit.mmd_skip_excluded(start, kit.mmd_span_after(span, start), excludes)
 }
 
 pub fn mmd_parse_gantt(source: str) -> Option<kit.MmdGantt> {
-    let lines = kit.mmd_lines(source)
-    let g = kit.MmdGantt { axis: "%Y-%m-%d", sections: Vec.new(), tasks: Vec.new() }
-    for k in 1..lines.len() {
-        let line = lines[k].clone()
-        if line.starts_with("axisFormat ") {
-            g.axis = line[11..line.len()].trim().clone()
-            continue
+    let text = kit.mmd_chart_text(source, ["gantt"])
+    if text is .Some(chart) {
+        let g = kit.MmdGantt { title: "", axis: "%Y-%m-%d", sections: Vec.new(), tasks: Vec.new(), tick: .None, excludes: kit.MmdExcludes { weekdays: Vec.filled(7, false), days: Vec.new() } }
+        let format = "YYYY-MM-DD"
+        let inclusive = false
+        let weekend_friday = false
+        let weekends = false
+        // `dateFormat` applies to every task, wherever it is set, so tasks are read after it.
+        let lines: Vec<str> = Vec.new()
+        for stmt in kit.mmd_chart_statements(chart) {
+            let cut: u64 = 0
+            while cut < stmt.len() && !kit.mmd_is_space(stmt.byte(cut)) { cut = cut + 1 }
+            let word = stmt[0..cut].clone()
+            let rest = stmt[cut..stmt.len()].trim().clone()
+            if word == "dateFormat" && rest.len() > 0 {
+                format = rest.clone()
+            } else if word == "axisFormat" && rest.len() > 0 {
+                g.axis = rest.clone()
+            } else if word == "tickInterval" {
+                if kit.mmd_step_of(rest) is .Some(step) { g.tick = .Some(step) }
+            } else if word == "inclusiveEndDates" {
+                inclusive = true
+            } else if word == "weekend" {
+                weekend_friday = rest.lower() == "friday"
+            } else if word == "title" {
+                g.title = kit.mmd_clean_quoted(rest)
+            } else if word == "excludes" {
+                let names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+                let dates = false
+                for part in mmd_list_parts(rest) {
+                    let low = part.lower()
+                    if low == "weekends" {
+                        weekends = true
+                    } else {
+                        let known = false
+                        for d in 0..7 {
+                            if low == names[d] {
+                                g.excludes.weekdays[d] = true
+                                known = true
+                            }
+                        }
+                        if !known { dates = true }
+                    }
+                }
+                // Dates read once `dateFormat` is known.
+                if dates { lines.push(stmt.clone()) }
+            } else if !(word == "includes" || word == "todayMarker" || word == "topAxis" || word == "weekday" || word == "displayMode" || word == "click" || word == "accTitle" || word == "accDescr") {
+                lines.push(stmt.clone())
+            }
         }
-        if line.starts_with("section ") {
-            g.sections.push(line[8..line.len()].trim().clone())
-            continue
+        if weekends {
+            let a: u64 = if weekend_friday { 5 } else { 6 }
+            let b: u64 = if weekend_friday { 6 } else { 0 }
+            g.excludes.weekdays[a] = true
+            g.excludes.weekdays[b] = true
         }
-        if line.starts_with("title ") || line.starts_with("dateFormat ") || line.starts_with("excludes ") { continue }
-        let colon: Option<u64> = try line.find_from(":", 0)
-        if !colon.is_some() { continue }
-        let at = colon ?? 0
-        let task = kit.MmdBarTask { name: line[0..at].trim().clone(), id: "", after: "", section: g.sections.len(), start: 0, days: 0, done: false, active: false, crit: false, milestone: false, placed: false }
-        let fields: Vec<str> = Vec.new()
-        let meta = line[at + 1..line.len()].clone()
-        for raw in meta.split(",") {
-            let field = raw.trim()
-            if fields.len() == 0 && field == "done" { task.done = true } else if fields.len() == 0 && field == "active" { task.active = true } else if fields.len() == 0 && field == "crit" { task.crit = true } else if fields.len() == 0 && field == "milestone" { task.milestone = true } else { fields.push(field.clone()) }
-        }
-        if fields.len() == 0 || fields.len() > 3 { continue }
-        if fields.len() == 3 { task.id = fields[0].clone() }
-        let from = if fields.len() >= 2 { fields[fields.len() - 2].clone() } else { "" }
-        let to = fields[fields.len() - 1].clone()
-        if from.starts_with("after ") {
-            task.after = from[6..from.len()].trim().clone()
-        } else if from.len() > 0 {
-            let day = mmd_day_of(from)
-            if !day.is_some() { continue }
-            task.start = day ?? 0
-            task.placed = true
-        }
-        let span = mmd_span(to.clone())
-        if span.is_some() {
-            task.days = span ?? 0
-        } else {
-            let end = mmd_day_of(to)
-            if !end.is_some() { continue }
-            task.days = (end ?? 0) - task.start
-        }
-        g.tasks.push(task)
-    }
-    // Starts that follow other tasks.
-    for _round in 0..g.tasks.len() {
-        for i in 0..g.tasks.len() {
-            if g.tasks[i].placed { continue }
-            let after = g.tasks[i].after.clone()
-            if after.len() == 0 {
-                if i > 0 && g.tasks[i - 1].placed {
-                    g.tasks[i].start = g.tasks[i - 1].start + g.tasks[i - 1].days
-                    g.tasks[i].placed = true
+        let raws: Vec<MmdRaw> = Vec.new()
+        for k in 0..lines.len() {
+            let stmt = lines[k].clone()
+            if stmt.starts_with("excludes") {
+                for part in mmd_list_parts(stmt[8..stmt.len()].clone()) {
+                    if kit.mmd_parse_time(part.clone(), format) is .Some(t) { g.excludes.days.push(kit.mmd_day(t)) }
                 }
                 continue
             }
-            for j in 0..g.tasks.len() {
-                if g.tasks[j].placed && after == g.tasks[j].id {
-                    g.tasks[i].start = g.tasks[j].start + g.tasks[j].days
-                    g.tasks[i].placed = true
+            if stmt.starts_with("section") {
+                if g.sections.len() + raws.len() >= MMD_GANTT_ITEMS { return .None }
+                g.sections.push(kit.mmd_clean(stmt[7..stmt.len()].clone()))
+                continue
+            }
+            let colon: Option<u64> = try stmt.find_from(":", 0)
+            if colon is .Some(at) {
+                if mmd_task(kit.mmd_clean(stmt[0..at].clone()), g.sections.len(), stmt[at + 1..stmt.len()].clone(), format, inclusive) is .Some(raw) {
+                    if g.sections.len() + raws.len() >= MMD_GANTT_ITEMS { return .None }
+                    raws.push(raw)
                 }
             }
         }
+        g.tasks = mmd_resolve(raws, g.excludes)
+        if g.tasks.len() == 0 { return .None }
+        if g.title.len() == 0 { g.title = chart.title.clone() }
+        return .Some(g)
     }
-    let done: Vec<kit.MmdBarTask> = Vec.new()
-    for i in 0..g.tasks.len() {
-        if g.tasks[i].placed { done.push(mmd_bar_copy(g.tasks[i])) }
-    }
-    g.tasks = done
-    if g.tasks.len() == 0 { return .None }
-    .Some(g)
+    .None
 }
 
 priv fn mmd_bar_copy(t: kit.MmdBarTask) -> kit.MmdBarTask {
-    kit.MmdBarTask { name: t.name.clone(), id: t.id.clone(), after: t.after.clone(), section: t.section, start: t.start, days: t.days, done: t.done, active: t.active, crit: t.crit, milestone: t.milestone, placed: t.placed }
-}
-
-priv fn mmd_two(v: i64) -> str { if v < 10 { "0$v" } else { "$v" } }
-
-/// A day printed with a d3 time format.
-pub fn mmd_format_day(day: i64, fmt: str) -> str {
-    let date = kit.mmd_civil_from_days(day)
-    let months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
-    let weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
-    let wd = ((day + 4) % 7).to_u64()
-    let mo = (date.m - 1).to_u64()
-    let parts = fmt.split("%")
-    let out = parts[0].clone()
-    for i in 1..parts.len() {
-        let part = parts[i].clone()
-        if part.len() == 0 { continue }
-        let code = part[0..1].clone()
-        let rest = part[1..part.len()].clone()
-        let value = if code == "Y" {
-            "${date.y}"
-        } else if code == "y" {
-            mmd_two(date.y % 100)
-        } else if code == "m" {
-            mmd_two(date.m)
-        } else if code == "d" {
-            mmd_two(date.d)
-        } else if code == "e" {
-            if date.d < 10 { " ${date.d}" } else { "${date.d}" }
-        } else if code == "b" {
-            let name = months[mo]
-            name[0..3].clone()
-        } else if code == "B" {
-            months[mo].clone()
-        } else if code == "a" {
-            let name = weekdays[wd]
-            name[0..3].clone()
-        } else if code == "A" {
-            weekdays[wd].clone()
-        } else {
-            code
-        }
-        out = "$out$value$rest"
-    }
-    out
-}
-
-/// The days of the ticks of a step: `months` apart on the first of a month, or `days` apart.
-priv fn mmd_ticks(lo: i64, hi: i64, days: i64, months: i64) -> Vec<i64> {
-    let out: Vec<i64> = Vec.new()
-    if months > 0 {
-        let first = kit.mmd_civil_from_days(lo)
-        let m = first.y * 12 + first.m - 1
-        if first.d > 1 { m = m + 1 }
-        while m % months != 0 { m = m + 1 }
-        while out.len() < 200 {
-            let day = kit.mmd_days_from_civil(m / 12, m % 12 + 1, 1)
-            if day > hi { break }
-            out.push(day)
-            m = m + months
-        }
-        return out
-    }
-    let day = lo
-    if days == 7 || days == 14 {
-        day = lo + (7 - (lo + 4) % 7) % 7
-    } else {
-        while (kit.mmd_civil_from_days(day).d - 1) % days != 0 { day = day + 1 }
-    }
-    while day <= hi && out.len() < 200 {
-        out.push(day)
-        let next = day + days
-        if days < 7 {
-            // Back to the 1st at month ends, as d3 does.
-            let a = kit.mmd_civil_from_days(day)
-            let b = kit.mmd_civil_from_days(next)
-            if a.m != b.m && b.d > 1 { next = kit.mmd_days_from_civil(b.y, b.m, 1) }
-        }
-        day = next
-    }
-    out
+    kit.MmdBarTask { name: t.name.clone(), section: t.section, start: t.start, end: t.end, done: t.done, active: t.active, crit: t.crit, milestone: t.milestone, vert: t.vert }
 }
 
 const MMD_BAR: f32 = 22.0
 const MMD_PITCH: f32 = 28.0
+/// The hue of a critical task, left out of the section hues.
+const MMD_CRIT: f32 = 25.0
 
 priv fn mmd_section_hue(s: u64) -> f32 {
     let hues = [255.0f32, 150.0, 70.0, 305.0, 195.0, 110.0, 280.0, 225.0]
     hues[s % 8]
 }
 
+/// Where a time stands across the chart.
+priv fn mmd_gantt_x(t: f64, lo: f64, span: f64, x0: f32, x1: f32) -> f32 { x0 + ((t - lo) / span).to_f32() * (x1 - x0) }
+
 pub fn mmd_gantt_scene(g: kit.MmdGantt, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
     let small = kit.mmd_small_font()
     let bold = kit.mmd_bold(small)
     let w = kit.mmd_chart_room(style, 120.0)
-    let count = g.tasks.len()
+    // Vertical markers are apart from the bar rows.
+    let rows: Vec<u64> = Vec.new()
+    let marks: Vec<u64> = Vec.new()
+    for i in 0..g.tasks.len() { if g.tasks[i].vert { marks.push(i) } else { rows.push(i) } }
+    let count = rows.len()
     let side = std.f32.floor(w * 0.28)
     let titles: Vec<kit.MmdText> = Vec.new()
     for s in 0..g.sections.len() { titles.push(kit.mmd_measure_wrap(g.sections[s].clone(), bold, std.f32.max(side - 16.0, 24.0), measure)) }
     let left: f32 = 0.0
-    for i in 0..count {
-        let s = g.tasks[i].section
+    for r in 0..count {
+        let s = g.tasks[rows[r]].section
         if s > 0 { left = std.f32.max(left, titles[s - 1].w + 16.0) }
     }
     left = std.f32.min(left, side)
     let x0 = left + 4.0
     let x1 = w - 4.0
     let lo = g.tasks[0].start
-    let hi = g.tasks[0].start + g.tasks[0].days
-    for i in 0..count {
-        lo = std.num.min(lo, g.tasks[i].start)
-        hi = std.num.max(hi, g.tasks[i].start + g.tasks[i].days)
+    let hi = g.tasks[0].end
+    for i in 0..g.tasks.len() {
+        lo = std.f64.min(lo, g.tasks[i].start)
+        hi = std.f64.max(hi, g.tasks[i].end)
     }
-    if hi - lo < 1 { hi = lo + 1 }
-    let per_day = (x1 - x0) / (hi - lo).to_f32()
+    if hi - lo < 1.0 { hi = lo + kit.MMD_DAY }
+    let span = hi - lo
+    let mark_labels: Vec<kit.MmdText> = Vec.new()
     let top: f32 = 0.0
+    for k in 0..marks.len() {
+        let m = kit.mmd_measure(g.tasks[marks[k]].name.clone(), small, measure)
+        top = std.f32.max(top, m.h + 6.0)
+        mark_labels.push(m)
+    }
     let bottom = top + count.to_f32() * MMD_PITCH + 4.0
     let c = kit.mmd_canvas()
-    // Section bands, then the grid, then bars.
+    // Section bands, then shaded excluded days, then the grid, then bars.
     let r0: u64 = 0
     while r0 < count {
-        let sec = g.tasks[r0].section
+        let sec = g.tasks[rows[r0]].section
         let r1 = r0
-        while r1 < count && g.tasks[r1].section == sec { r1 = r1 + 1 }
+        while r1 < count && g.tasks[rows[r1]].section == sec { r1 = r1 + 1 }
         let y0 = top + r0.to_f32() * MMD_PITCH
         let y1 = top + r1.to_f32() * MMD_PITCH + (if r1 == count { 4.0 } else { 0.0 })
         if sec > 0 {
@@ -282,40 +377,66 @@ pub fn mmd_gantt_scene(g: kit.MmdGantt, style: kit.MmdStyle, measure: |str, ui.F
         }
         r0 = r1
     }
-    let probe = kit.mmd_measure(kit.mmd_format_day(lo, g.axis.clone()), small, measure).w + 16.0
-    let steps = [(1i64, 0i64), (2, 0), (7, 0), (14, 0), (0, 1), (0, 3), (0, 6), (0, 12), (0, 60)]
-    let days: i64 = 0
-    let months: i64 = 60
-    let found = false
-    for step in steps {
-        let long = if step.1 > 0 { step.1.to_f32() * 30.44 } else { step.0.to_f32() }
-        if !found && long * per_day >= probe && (hi - lo).to_f32() / long <= 40.0 {
-            days = step.0
-            months = step.1
-            found = true
+    let d0 = kit.mmd_day(lo)
+    let d1 = kit.mmd_day(hi)
+    if d1.to_f64() * kit.MMD_DAY < hi { d1 = d1 + 1 }
+    let any = g.excludes.days.len() > 0
+    for i in 0..7 { if g.excludes.weekdays[i] { any = true } }
+    if any && d1 - d0 <= 400 {
+        let day = d0
+        while day < d1 {
+            if mmd_is_excluded(g.excludes, day) {
+                let a = std.f32.max(mmd_gantt_x(day.to_f64() * kit.MMD_DAY, lo, span, x0, x1), x0)
+                let b = std.f32.min(mmd_gantt_x((day + 1).to_f64() * kit.MMD_DAY, lo, span, x0, x1), x1)
+                c.fill([kit.mmd_pt(a, top), kit.mmd_pt(b, top), kit.mmd_pt(b, bottom), kit.mmd_pt(a, bottom)], kit.mmd_alpha(style.text, 0.05))
+            }
+            day = day + 1
+        }
+    }
+    let probe = kit.mmd_measure(kit.mmd_format_time(lo, g.axis.clone()), small, measure).w + 16.0
+    let step = kit.MmdStep { unit: 3u8, n: 60 }
+    if g.tick is .Some(t) {
+        step = t
+    } else {
+        let found = false
+        for s in kit.mmd_step_ladder() {
+            let long = kit.mmd_step_len(s)
+            if !found && (long / span).to_f32() * (x1 - x0) >= probe && span / long <= 40.0 {
+                step = s
+                found = true
+            }
         }
     }
     // The axis: grid lines, and each label kept inside and clear of the last.
     let grid = kit.mmd_alpha(style.text, 0.08)
     c.line(kit.mmd_pt(x0, bottom), kit.mmd_pt(x1, bottom), 1.0, style.surface_border)
-    let ticks = mmd_ticks(lo, hi, days, months)
+    let ticks = kit.mmd_step_ticks(step, lo, hi, 200)
     let right: f32 = -1000000.0
     for i in 0..ticks.len() {
-        let x = x0 + (ticks[i] - lo).to_f32() * per_day
+        let x = mmd_gantt_x(ticks[i], lo, span, x0, x1)
         if x < x0 - 0.5 || x > x1 + 0.5 { continue }
         c.line(kit.mmd_pt(x, top), kit.mmd_pt(x, bottom), 1.0, grid)
         c.line(kit.mmd_pt(x, bottom), kit.mmd_pt(x, bottom + 4.0), 1.0, style.surface_border)
-        let m = kit.mmd_measure(kit.mmd_format_day(ticks[i], g.axis.clone()), small, measure)
+        let m = kit.mmd_measure(kit.mmd_format_time(ticks[i], g.axis.clone()), small, measure)
         let wide = m.w
         let at = std.f32.clamp(x - wide / 2.0, x0, std.f32.max(x1 - wide, x0))
         if at < right + 8.0 { continue }
         c.label_at(m, kit.mmd_pt(at, bottom + 6.0), small, style.muted, 0u8)
         right = at + wide
     }
+    // Markers under the bars, so a bar's text stays whole.
+    for k in 0..marks.len() {
+        let x = mmd_gantt_x(g.tasks[marks[k]].start, lo, span, x0, x1)
+        let color = if g.tasks[marks[k]].crit { kit.mmd_strong(style, MMD_CRIT) } else { style.muted }
+        c.dashed([kit.mmd_pt(x, top - 2.0), kit.mmd_pt(x, bottom)], 1.25, color, 4.0, 3.0)
+        let m = kit.mmd_copy(mark_labels[k])
+        let wide = m.w
+        c.label_at(m, kit.mmd_pt(std.f32.clamp(x - wide / 2.0, 0.0, std.f32.max(x1 - wide, 0.0)), 0.0), small, color, 0u8)
+    }
     for r in 0..count {
-        let t = mmd_bar_copy(g.tasks[r])
+        let t = mmd_bar_copy(g.tasks[rows[r]])
         let y = top + r.to_f32() * MMD_PITCH + (MMD_PITCH - MMD_BAR) / 2.0 + 2.0
-        let h = if t.crit { 25.0 } else { mmd_section_hue(if t.section == 0 { 0 } else { t.section - 1 }) }
+        let h = if t.crit { MMD_CRIT } else { mmd_section_hue(if t.section == 0 { 0 } else { t.section - 1 }) }
         let fill = kit.mmd_soft(style, h)
         let border = kit.mmd_strong(style, h)
         let width: f32 = 1.0
@@ -330,8 +451,8 @@ pub fn mmd_gantt_scene(g: kit.MmdGantt, style: kit.MmdStyle, measure: |str, ui.F
         let m = kit.mmd_measure(t.name.clone(), small, measure)
         let mw = m.w
         let mh = m.h
-        let a = x0 + (t.start - lo).to_f32() * per_day
-        let b = std.f32.max(x0 + (t.start + t.days - lo).to_f32() * per_day, a + 2.0)
+        let a = mmd_gantt_x(t.start, lo, span, x0, x1)
+        let b = std.f32.max(mmd_gantt_x(t.end, lo, span, x0, x1), a + 2.0)
         let mid = y + MMD_BAR / 2.0
         if t.milestone {
             let radius = MMD_BAR / 2.0
@@ -345,5 +466,6 @@ pub fn mmd_gantt_scene(g: kit.MmdGantt, style: kit.MmdStyle, measure: |str, ui.F
         let x = if inside { (a + b - mw) / 2.0 } else if b + 6.0 + mw <= x1 { b + 6.0 } else { std.f32.max(a - 6.0 - mw, 0.0) }
         c.label_at(m, kit.mmd_pt(x, mid - mh / 2.0), small, if inside { kit.mmd_ink_on(fill) } else { style.text }, 0u8)
     }
-    c.finish_fit(style)
+    if c.finish_fit(style) is .Some(s) { return .Some(kit.mmd_titled(s, g.title, measure)) }
+    .None
 }

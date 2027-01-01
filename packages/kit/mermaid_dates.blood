@@ -1,0 +1,431 @@
+/// The calendar of gantt charts: a port of `chart/date.rs`. Times are milliseconds from 1970-01-01.
+namespace kit
+
+pub const MMD_SEC: f64 = 1000.0
+pub const MMD_MIN: f64 = 60000.0
+pub const MMD_HOUR: f64 = 3600000.0
+pub const MMD_DAY: f64 = 86400000.0
+
+/// The days from 1970-01-01 to a date.
+pub fn mmd_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = mmd_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+@derive(Copy)
+pub struct MmdDate { pub y: i64, pub m: i64, pub d: i64 }
+
+pub fn mmd_civil_from_days(z0: i64) -> kit.MmdDate {
+    let z = z0 + 719468
+    let era = mmd_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    kit.MmdDate { y: if m <= 2 { y + 1 } else { y }, m, d }
+}
+
+pub fn mmd_mod(a: i64, b: i64) -> i64 { ((a % b) + b) % b }
+
+priv fn mmd_div(a: i64, b: i64) -> i64 { (a - mmd_mod(a, b)) / b }
+
+priv fn mmd_floor_day(t: f64) -> i64 {
+    let q = t / MMD_DAY
+    let i = q.to_i64()
+    if i.to_f64() > q { i - 1 } else { i }
+}
+
+/// The day that a time stands on.
+pub fn mmd_day(t: f64) -> i64 { mmd_floor_day(t) }
+
+priv fn mmd_month_len(y: i64, m: i64) -> i64 {
+    if m == 2 { return if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 } }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+/// The calendar fields of a time; `wd` is 0 on Sunday.
+@derive(Copy)
+pub struct MmdFields { pub y: i64, pub mo: i64, pub d: i64, pub h: i64, pub mi: i64, pub s: i64, pub ms: i64, pub wd: i64 }
+
+pub fn mmd_fields(t: f64) -> kit.MmdFields {
+    let day = mmd_floor_day(t)
+    let left = t - day.to_f64() * MMD_DAY
+    let rest = if left > 0.0 { left.to_i64() } else { 0 }
+    if rest >= 86400000 {
+        day = day + 1
+        rest = 0
+    }
+    let date = kit.mmd_civil_from_days(day)
+    kit.MmdFields { y: date.y, mo: date.m, d: date.d, h: rest / 3600000, mi: rest / 60000 % 60, s: rest / 1000 % 60, ms: rest % 1000, wd: mmd_mod(day + 4, 7) }
+}
+
+priv fn mmd_civil_ms(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, ms: i64) -> f64 {
+    kit.mmd_days_from_civil(y, mo, d).to_f64() * MMD_DAY + (h * 3600000 + mi * 60000 + s * 1000 + ms).to_f64()
+}
+
+/// The time of the fields, or none when they are out of range.
+pub fn mmd_time_at(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64, ms: i64) -> Option<f64> {
+    if mo < 1 || mo > 12 || d < 1 || d > mmd_month_len(y, mo) || h >= 24 || mi >= 60 || s >= 60 || y < -9999 || y > 9999 { return .None }
+    .Some(mmd_civil_ms(y, mo, d, h, mi, s, ms))
+}
+
+/// `t` moved by `n` calendar months, keeping its day where the month has it.
+pub fn mmd_add_months(t: f64, n: i64) -> f64 {
+    let f = kit.mmd_fields(t)
+    let m0 = f.y * 12 + f.mo - 1 + n
+    let y = mmd_div(m0, 12)
+    let mo = mmd_mod(m0, 12) + 1
+    mmd_civil_ms(y, mo, std.num.min(f.d, mmd_month_len(y, mo)), f.h, f.mi, f.s, f.ms)
+}
+
+priv fn mmd_month_name(k: i64) -> str {
+    let names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    names[k.to_u64()].clone()
+}
+
+priv fn mmd_weekday_name(k: i64) -> str {
+    let names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+    names[k.to_u64()].clone()
+}
+
+priv fn mmd_low(b: u8) -> u8 { if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b } }
+
+/// Whether `s` at `at` starts with the first `n` bytes of `word`, without regard to case.
+priv fn mmd_starts_word(s: str, at: u64, word: str, n: u64) -> bool {
+    if at + n > s.len() || n > word.len() { return false }
+    for i in 0..n { if mmd_low(s.byte(at + i)) != mmd_low(word.byte(i)) { return false } }
+    true
+}
+
+priv fn mmd_date_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+/// Up to `max` digits at `at`: their value and how many they are.
+priv fn mmd_digits(s: str, at: u64, max: u64) -> Option<(i64, u64)> {
+    let v: i64 = 0
+    let n: u64 = 0
+    while n < max && at + n < s.len() && mmd_date_digit(s.byte(at + n)) {
+        v = v * 10 + (s.byte(at + n) - 48u8).to_u64().to_i64()
+        n = n + 1
+    }
+    if n == 0 { return .None }
+    .Some((v, n))
+}
+
+priv fn mmd_with_format(s: str, format: str) -> Option<f64> {
+    let y: i64 = 1970
+    let mo: i64 = 1
+    let d: i64 = 1
+    let h: i64 = 0
+    let mi: i64 = 0
+    let sec: i64 = 0
+    let ms: i64 = 0
+    let half: Option<bool> = .None
+    let i: u64 = 0
+    let r: u64 = 0
+    let tokens = ["YYYY", "MMMM", "MMM", "SSS", "YY", "MM", "DD", "HH", "hh", "mm", "ss", "Do", "M", "D", "H", "h", "m", "s", "A", "a"]
+    while i < format.len() {
+        let b = format.byte(i)
+        if b == 91u8 {
+            let end = i + 1
+            while end < format.len() && format.byte(end) != 93u8 { end = end + 1 }
+            for k in i + 1..end {
+                if r >= s.len() || s.byte(r) != format.byte(k) { return .None }
+                r = r + 1
+            }
+            i = end + 1
+            continue
+        }
+        if b == 88u8 || b == 120u8 {
+            let from = r
+            while from < s.len() && s.byte(from) == 45u8 { from = from + 1 }
+            let end = from
+            while end < s.len() && (mmd_date_digit(s.byte(end)) || s.byte(end) == 46u8) { end = end + 1 }
+            let parsed: Option<f64> = try std.num.parse_f64(s[from..end])
+            if parsed is .Some(n) {
+                let signed = if from > r { -n } else { n }
+                let v = if b == 88u8 { signed * MMD_SEC } else { signed }
+                if s[end..s.len()].trim().len() == 0 && v < 250000000000000.0 && v > -250000000000000.0 { return .Some(v) }
+            }
+            return .None
+        }
+        let tok = ""
+        for t in tokens {
+            if tok.len() == 0 && i + t.len() <= format.len() {
+                let same = true
+                for k in 0..t.len() { if format.byte(i + k) != t.byte(k) { same = false } }
+                if same { tok = t.clone() }
+            }
+        }
+        if tok.len() == 0 {
+            if r >= s.len() || s.byte(r) != b { return .None }
+            r = r + 1
+            i = i + 1
+            continue
+        }
+        if tok == "MMMM" || tok == "MMM" {
+            let found: i64 = 0
+            for k in 0..12 {
+                if found != 0 { break }
+                let name = mmd_month_name(k.to_i64())
+                if mmd_starts_word(s, r, name, name.len()) {
+                    found = k.to_i64() + 1
+                    r = r + name.len()
+                } else if mmd_starts_word(s, r, name, 3) {
+                    found = k.to_i64() + 1
+                    r = r + 3
+                }
+            }
+            if found == 0 { return .None }
+            mo = found
+        } else if tok == "A" || tok == "a" {
+            if mmd_starts_word(s, r, "am", 2) { half = .Some(false) } else if mmd_starts_word(s, r, "pm", 2) { half = .Some(true) } else { return .None }
+            r = r + 2
+        } else {
+            let most: u64 = if tok == "YYYY" { 4 } else if tok == "SSS" { 3 } else { 2 }
+            if mmd_digits(s, r, most) is .Some(got) {
+                let v = got.0
+                r = r + got.1
+                if tok == "YYYY" { y = v } else if tok == "YY" { y = 2000 + v } else if tok == "MM" || tok == "M" { mo = v } else if tok == "DD" || tok == "D" || tok == "Do" { d = v } else if tok == "mm" || tok == "m" { mi = v } else if tok == "ss" || tok == "s" { sec = v } else if tok == "SSS" { ms = v } else { h = v }
+                // `1st`, `2nd`: two letters follow the number.
+                if tok == "Do" {
+                    if r + 2 > s.len() { return .None }
+                    let c = mmd_low(s.byte(r))
+                    if c < 97u8 || c > 122u8 { return .None }
+                    r = r + 2
+                }
+            } else {
+                return .None
+            }
+        }
+        i = i + tok.len()
+    }
+    if s[r..s.len()].trim().len() != 0 { return .None }
+    if half is .Some(pm) { h = h % 12 + (if pm { 12 } else { 0 }) }
+    kit.mmd_time_at(y, mo, d, h, mi, sec, ms)
+}
+
+/// `s` read with a dayjs format (`YYYY-MM-DD`, `DD/MM/YYYY HH:mm`, `X`, …), or, failing that, as an
+/// ISO date and time.
+pub fn mmd_parse_time(s0: str, format: str) -> Option<f64> {
+    let s = s0.trim().clone()
+    let out = mmd_with_format(s, format)
+    if out is .Some(_) { return out }
+    let iso = ["YYYY-MM-DD[T]HH:mm:ss", "YYYY-MM-DD HH:mm:ss", "YYYY-MM-DD[T]HH:mm", "YYYY-MM-DD HH:mm", "YYYY-MM-DD"]
+    for f in iso {
+        let t = mmd_with_format(s, f)
+        if t is .Some(_) { return t }
+    }
+    .None
+}
+
+/// A length of time: milliseconds, or calendar months.
+@derive(Copy)
+pub struct MmdLength { pub months: bool, pub v: f64 }
+
+pub fn mmd_span_after(span: kit.MmdLength, t: f64) -> f64 {
+    if !span.months { return t + span.v }
+    let whole = span.v.to_i64()
+    kit.mmd_add_months(t, whole) + (span.v - whole.to_f64()) * 30.0 * MMD_DAY
+}
+
+/// `3d`, `1.5h`, `2w`, `30m`, `250ms`, `1M` (a month), `1y`.
+pub fn mmd_span_of(text: str) -> Option<kit.MmdLength> {
+    let s = text.trim().clone()
+    let n: u64 = 0
+    while n < s.len() && (mmd_date_digit(s.byte(n)) || s.byte(n) == 46u8) { n = n + 1 }
+    if n == 0 { return .None }
+    let parsed: Option<f64> = try std.num.parse_f64(s[0..n])
+    if parsed is .Some(v) {
+        if !(v <= 1000000.0) { return .None }
+        let unit = s[n..s.len()].trim().clone()
+        if unit == "ms" { return .Some(kit.MmdLength { months: false, v }) }
+        if unit == "s" { return .Some(kit.MmdLength { months: false, v: v * MMD_SEC }) }
+        if unit == "m" { return .Some(kit.MmdLength { months: false, v: v * MMD_MIN }) }
+        if unit == "h" { return .Some(kit.MmdLength { months: false, v: v * MMD_HOUR }) }
+        if unit == "d" { return .Some(kit.MmdLength { months: false, v: v * MMD_DAY }) }
+        if unit == "w" { return .Some(kit.MmdLength { months: false, v: v * 7.0 * MMD_DAY }) }
+        if unit == "M" { return .Some(kit.MmdLength { months: true, v }) }
+        if unit == "y" { return .Some(kit.MmdLength { months: true, v: v * 12.0 }) }
+    }
+    .None
+}
+
+/// `v` in at least `width` places; the pad is `0`, `_` for spaces, or `-` for none.
+priv fn mmd_padded(v: i64, width: u64, pad: u8) -> str {
+    let sign = if v < 0 { "-" } else { "" }
+    let digits = "${if v < 0 { -v } else { v }}"
+    let fill = if pad == 45u8 { "" } else if pad == 95u8 { " " } else { "0" }
+    let n = digits.len() + sign.len()
+    while n < width && fill.len() > 0 {
+        digits = "${fill}${digits}"
+        n = n + 1
+    }
+    "${sign}${digits}"
+}
+
+/// A time printed with a d3 format: `%Y %y %m %d %e %H %I %M %S %L %p %b %B %a %A %j %%`, with `-`, `_`
+/// or `0` after `%` for no, space or zero padding.
+pub fn mmd_format_time(t: f64, fmt: str) -> str {
+    let f = kit.mmd_fields(t)
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < fmt.len() {
+        if fmt.byte(i) != 37u8 {
+            i = i + 1
+            continue
+        }
+        out = "${out}${fmt[from..i]}"
+        let k = i + 1
+        let pad: u8 = 0u8
+        if k < fmt.len() && (fmt.byte(k) == 45u8 || fmt.byte(k) == 95u8 || fmt.byte(k) == 48u8) {
+            pad = fmt.byte(k)
+            k = k + 1
+        }
+        let code: u8 = if k < fmt.len() { fmt.byte(k) } else { 37u8 }
+        let zero = if pad == 0u8 { 48u8 } else { pad }
+        let value = if code == 89u8 {
+            mmd_padded(f.y, 4, zero)
+        } else if code == 121u8 {
+            mmd_padded(mmd_mod(f.y, 100), 2, zero)
+        } else if code == 109u8 {
+            mmd_padded(f.mo, 2, zero)
+        } else if code == 100u8 {
+            mmd_padded(f.d, 2, zero)
+        } else if code == 101u8 {
+            mmd_padded(f.d, 2, if pad == 0u8 { 95u8 } else { pad })
+        } else if code == 72u8 {
+            mmd_padded(f.h, 2, zero)
+        } else if code == 73u8 {
+            mmd_padded((f.h + 11) % 12 + 1, 2, zero)
+        } else if code == 77u8 {
+            mmd_padded(f.mi, 2, zero)
+        } else if code == 83u8 {
+            mmd_padded(f.s, 2, zero)
+        } else if code == 76u8 {
+            mmd_padded(f.ms, 3, zero)
+        } else if code == 106u8 {
+            mmd_padded(kit.mmd_days_from_civil(f.y, f.mo, f.d) - kit.mmd_days_from_civil(f.y, 1, 1) + 1, 3, zero)
+        } else if code == 112u8 {
+            if f.h < 12 { "AM" } else { "PM" }
+        } else if code == 98u8 {
+            let name = mmd_month_name(f.mo - 1)
+            name[0..3].clone()
+        } else if code == 66u8 {
+            mmd_month_name(f.mo - 1)
+        } else if code == 97u8 {
+            let name = mmd_weekday_name(f.wd)
+            name[0..3].clone()
+        } else if code == 65u8 {
+            mmd_weekday_name(f.wd)
+        } else if code < 128u8 && k < fmt.len() {
+            fmt[k..k + 1].clone()
+        } else if k < fmt.len() {
+            // A code past ASCII: the bytes after `%` are written as they stand.
+            ""
+        } else {
+            "%"
+        }
+        out = "${out}${value}"
+        from = if code >= 128u8 { k } else { std.num.min(k + 1, fmt.len()) }
+        i = from
+    }
+    "${out}${fmt[from..fmt.len()]}"
+}
+
+/// A step between axis ticks, aligned to the calendar: `unit` 0 is milliseconds, 1 days, 2 weeks, 3 months.
+@derive(Copy)
+pub struct MmdStep { pub unit: u8, pub n: i64 }
+
+/// The step's rough length, for spacing ticks.
+pub fn mmd_step_len(s: kit.MmdStep) -> f64 {
+    let n = s.n.to_f64()
+    if s.unit == 0u8 { return n }
+    if s.unit == 1u8 { return n * MMD_DAY }
+    if s.unit == 2u8 { return n * 7.0 * MMD_DAY }
+    n * 30.44 * MMD_DAY
+}
+
+/// `1day`, `2week`, `6hour`, `1month` (Mermaid's `tickInterval`).
+pub fn mmd_step_of(text: str) -> Option<kit.MmdStep> {
+    let s = text.trim().clone()
+    if mmd_digits(s, 0, 9) is .Some(got) {
+        let v = got.0
+        if v < 1 || v > 1000 || (got.1 < s.len() && mmd_date_digit(s.byte(got.1))) { return .None }
+        let unit = s[got.1..s.len()].trim().clone()
+        if unit == "millisecond" { return .Some(kit.MmdStep { unit: 0u8, n: v }) }
+        if unit == "second" { return .Some(kit.MmdStep { unit: 0u8, n: v * 1000 }) }
+        if unit == "minute" { return .Some(kit.MmdStep { unit: 0u8, n: v * 60000 }) }
+        if unit == "hour" { return .Some(kit.MmdStep { unit: 0u8, n: v * 3600000 }) }
+        if unit == "day" { return .Some(kit.MmdStep { unit: 1u8, n: v }) }
+        if unit == "week" { return .Some(kit.MmdStep { unit: 2u8, n: v }) }
+        if unit == "month" { return .Some(kit.MmdStep { unit: 3u8, n: v }) }
+    }
+    .None
+}
+
+/// The steps an axis picks from, finest first.
+pub fn mmd_step_ladder() -> Vec<kit.MmdStep> {
+    let out: Vec<kit.MmdStep> = Vec.new()
+    let ms: [i64; 12] = [1000i64, 5000, 15000, 30000, 60000, 300000, 900000, 1800000, 3600000, 10800000, 21600000, 43200000]
+    for n in ms { out.push(kit.MmdStep { unit: 0u8, n }) }
+    let rest = [(1u8, 1i64), (1u8, 2), (2u8, 1), (2u8, 2), (3u8, 1), (3u8, 3), (3u8, 6), (3u8, 12), (3u8, 60)]
+    for s in rest { out.push(kit.MmdStep { unit: s.0, n: s.1 }) }
+    out
+}
+
+/// Ticks from `lo` to `hi` inclusive, at most `most` of them: midnights for days, Sundays for weeks,
+/// the first of the month for months.
+pub fn mmd_step_ticks(step: kit.MmdStep, lo: f64, hi: f64, most: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new()
+    let day = mmd_floor_day(lo)
+    if day.to_f64() * MMD_DAY < lo { day = day + 1 }
+    let t: f64 = 0.0
+    if step.unit == 0u8 {
+        let n = step.n.to_f64()
+        let q = (lo / n).to_i64()
+        if q.to_f64() * n < lo { q = q + 1 }
+        t = q.to_f64() * n
+    } else if step.unit == 1u8 {
+        while (kit.mmd_civil_from_days(day).d - 1) % step.n != 0 { day = day + 1 }
+        t = day.to_f64() * MMD_DAY
+    } else if step.unit == 2u8 {
+        t = (day + (7 - mmd_mod(day + 4, 7)) % 7).to_f64() * MMD_DAY
+    } else {
+        let f = kit.mmd_fields(lo)
+        let m0 = f.y * 12 + f.mo - 1
+        if mmd_civil_ms(f.y, f.mo, 1, 0, 0, 0, 0) < lo { m0 = m0 + 1 }
+        while mmd_mod(m0, step.n) != 0 { m0 = m0 + 1 }
+        t = mmd_civil_ms(mmd_div(m0, 12), mmd_mod(m0, 12) + 1, 1, 0, 0, 0, 0)
+    }
+    while t <= hi + 0.000001 && out.len() < most {
+        let cur = t
+        out.push(cur)
+        let next = cur
+        if step.unit == 0u8 {
+            next = cur + step.n.to_f64()
+        } else if step.unit == 2u8 {
+            next = cur + step.n.to_f64() * 7.0 * MMD_DAY
+        } else if step.unit == 1u8 {
+            next = cur + step.n.to_f64() * MMD_DAY
+            let f = kit.mmd_fields(cur)
+            let g = kit.mmd_fields(next)
+            // Back to the 1st at month ends, as d3 does.
+            if g.mo != f.mo && g.d > 1 { next = mmd_civil_ms(g.y, g.mo, 1, 0, 0, 0, 0) }
+        } else {
+            next = kit.mmd_add_months(cur, step.n)
+        }
+        if !(next > cur) { break }
+        t = next
+    }
+    out
+}

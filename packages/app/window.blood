@@ -15,6 +15,9 @@ const TICK_MS: i64 = 1000
 /// The wait for the next event while something moves on the screen, in milliseconds.
 const FRAME_MS: u64 = 16
 
+/// How long after an input its changes may move, in milliseconds: the longest spring, and time for the reply.
+const GLIDE_MS: i64 = 700
+
 /// A message that the state wants later. `due` is in milliseconds since 1970.
 pub struct Timer { pub due: i64, pub msg: gui.Msg }
 
@@ -32,6 +35,29 @@ pub struct Stage {
     pub wish: Option<ui.Id> = .None
     /// The last frame asked the screen for more frames.
     pub moving: bool = false
+    /// Until when a change on the screen moves, in milliseconds since 1970: the user made it with a press or a key.
+    pub glide_until: i64 = 0
+    /// A mouse button is down: what follows the pointer is in its place at once.
+    pub held: bool = false
+    /// The screen of the last frame.
+    pub drawn: Option<gui.Screen> = .None
+    /// The control under the pointer, and when its help shows, in milliseconds since 1970. Zero when nothing waits.
+    pub hovered: ui.Id = ui.Id.none()
+    pub help_due: i64 = 0
+}
+
+/// Whether the change that an input makes moves on the screen, as in the Rust app. A press and a key move it. A drag, a
+/// scroll, a new window size and typing show at once. New data has no input, so it shows at once too.
+pub fn Stage.feel(mut st: Stage, kind: u32, now: i64) {
+    match kind {
+        ui.engine.EV_DOWN | ui.engine.EV_UP | ui.engine.EV_KEY | ui.engine.EV_MENU | ui.engine.EV_A11Y_ACTION | ui.engine.EV_QUIT => st.glide_until = now + GLIDE_MS,
+        ui.engine.EV_SCROLL | ui.engine.EV_RESIZE | ui.engine.EV_TEXT | ui.engine.EV_PREEDIT | ui.engine.EV_COMMIT => st.glide_until = 0,
+        ui.engine.EV_MOVE => if st.held { st.glide_until = 0 },
+        _ => {},
+    }
+    if kind == ui.engine.EV_DOWN { st.held = true }
+    if kind == ui.engine.EV_UP { st.held = false }
+    st.app.glide = now < st.glide_until
 }
 
 pub fn stage_draw(st: Stage, mut v: ui.View<gui.Msg>) { gui.draw_app(st.app, mut v) }
@@ -57,6 +83,7 @@ pub fn Stage.rest(st: Stage, now: i64) -> u64 {
     if st.moving { return FRAME_MS }
     let wait = TICK_MS
     for t in st.timers { wait = std.num.min(wait, t.due - now) }
+    if st.help_due != 0 { wait = std.num.min(wait, st.help_due - now) }
     std.num.max(wait, 0).to_u64()
 }
 
@@ -128,9 +155,29 @@ priv fn do_act(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, m
     }
 }
 
+/// Starts the wait for the help when the pointer comes to another control, and ends the help of the old one.
+priv fn Stage.watch_hover(mut st: Stage, scene: ui.Scene<gui.Msg>) {
+    if scene.eph.hover == st.hovered { return }
+    st.hovered = scene.eph.hover
+    st.app.rested = false
+    st.help_due = if st.hovered.is_none() { 0 } else { st.tx.now + kit.HELP_DELAY_MS }
+}
+
+/// Says what may fade out when the next frame replaces this one: all of it on the way to another screen, all but the
+/// rows of the lists on the same screen, and nothing when no input made the change.
+priv fn Stage.keep_exits(mut st: Stage, mut scene: ui.Scene<gui.Msg>) {
+    // Only a new draw takes an element away. A frame without one keeps what the next draw has to know.
+    if !(scene.pending is ui.engine.FrameKind.Rebuild { cause: _ }) { return }
+    let same = st.drawn == .Some(st.app.screen)
+    if !st.app.glide { kit.drop_exits(mut scene, false) } else if same { kit.drop_exits(mut scene, true) }
+    st.drawn = .Some(st.app.screen)
+}
+
 /// Draws, and does what the state asked of the window, until nothing is left to do.
 pub fn Stage.settle(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>) needs { ui.WindowHost } {
     for _ in 0..8 {
+        st.watch_hover(scene)
+        st.keep_exits(mut scene)
         let kind = scene.step_host_with(st, mut sh, stage_draw)
         let active = scene.wants_frame_now()
         if !(kind is .Idle) || sh.has_pending_submit() || active != st.moving {
@@ -163,12 +210,14 @@ priv fn Stage.look(mut st: Stage, scene: ui.Scene<gui.Msg>, by_key: bool) needs 
 
 priv fn Stage.event(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, ev: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock } {
     st.look(scene, ev.kind == ui.engine.EV_KEY)
+    st.feel(ev.kind, st.tx.now)
     if ev.kind == ui.engine.EV_QUIT {
         // The window stays while the user has text that is not sent: the state then shows its question.
         if st.app.may_leave(mut st.tx) { st.quit = true }
         scene.invalidate()
         return
     }
+    st.keep_exits(mut scene)
     if !sh.route_event_with(ev, mut scene, mut st, stage_draw, stage_on) { st.quit = true }
     if ev.kind == ui.engine.EV_RESIZE {
         let size = scene.vp()
@@ -182,6 +231,12 @@ priv fn Stage.event(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Ms
 /// wait for an event, in milliseconds. False when the window must close.
 pub fn Stage.turn(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, longest: u64) -> bool needs { ui.WindowHost, std.sys.Clock } {
     st.look(scene, false)
+    st.app.glide = st.tx.now < st.glide_until
+    if st.help_due != 0 && st.tx.now >= st.help_due {
+        st.help_due = 0
+        st.app.rested = true
+        scene.invalidate()
+    }
     let ready = st.due(st.tx.now)
     for msg in move ready { st.send(mut scene, move msg) }
     if st.app.tick(st.tx.now.to_f64() / 1000.0, mut st.tx) || !st.tx.effects.is_empty() { scene.invalidate() }
@@ -233,6 +288,8 @@ pub fn run_demo(fonts: str) -> bool needs { ui.WindowHost, std.sys.Clock, std.sy
     defer sh.close()
     let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
     defer scene.close()
+    // A user who asked the system for less motion gets the fades and no movement.
+    if system_calm() { scene.prefer(.Reduced) }
     st.app.window = gui.WINDOW_W
     // The installed families are read once, on a task of their own: the window does not wait for them. The
     // pickers take them when they are there (see `scanned_choices`).
@@ -280,6 +337,15 @@ pub fn system_dark() -> Option<bool> needs { std.sys.Process } {
     for word in ["read", "-g", "AppleInterfaceStyle"] { std.sys.arg(mut cmd, word) }
     let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
     .Some(out.stdout.trim() == "Dark")
+}
+
+/// Whether the user asked the system for less motion. False when this system does not tell.
+pub fn system_calm() -> bool needs { std.sys.Process } {
+    if !std.os.macos() { return false }
+    let cmd = std.sys.command("/usr/bin/defaults")
+    for word in ["read", "com.apple.universalaccess", "reduceMotion"] { std.sys.arg(mut cmd, word) }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    out.stdout.trim() == "1"
 }
 
 /// The folder with the fonts of the app: next to the program, in the bundle of macOS, or in the source.
