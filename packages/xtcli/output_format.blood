@@ -24,10 +24,107 @@ priv fn output_pretty_or_same(text: str) -> str {
     }
 }
 
+/// The index of the first byte that is not a space, a tab, a line break or a return.
+priv fn sorted_skip_ws(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() && (s.byte(i) == 32 || s.byte(i) == 9 || s.byte(i) == 10 || s.byte(i) == 13) {
+        i += 1
+    }
+    i
+}
+
+/// The index after the closing quote of the string that starts at `at`.
+priv fn sorted_string_end(s: str, at: u64) -> u64 {
+    let i: u64 = at + 1
+    while s.byte(i) != 34 {
+        if s.byte(i) == 92 {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    i + 1
+}
+
+/// The object members or array items of a JSON text, each as encoded text, with the index after the value.
+priv fn sorted_value(s: str, at: u64) -> (str, u64) {
+    let i: u64 = sorted_skip_ws(s, at)
+    let c: u8 = s.byte(i)
+    if c == 123 {
+        return sorted_object(s, i)
+    }
+    if c == 91 {
+        return sorted_array(s, i)
+    }
+    if c == 34 {
+        let e: u64 = sorted_string_end(s, i)
+        return (s[i..e].clone(), e)
+    }
+    let e: u64 = i
+    while e < s.len() && s.byte(e) != 44 && s.byte(e) != 125 && s.byte(e) != 93 && s.byte(e) != 32 && s.byte(e) != 10 {
+        e += 1
+    }
+    (s[i..e].clone(), e)
+}
+
+/// An object with its keys in sorted order (serde_json writes its maps sorted).
+priv fn sorted_object(s: str, at: u64) -> (str, u64) {
+    let pairs: Vec<(str, str)> = []
+    let i: u64 = sorted_skip_ws(s, at + 1)
+    while s.byte(i) != 125 {
+        if s.byte(i) == 44 {
+            i = sorted_skip_ws(s, i + 1)
+        } else {
+            let ke: u64 = sorted_string_end(s, i)
+            let key: str = s[i + 1..ke - 1].clone()
+            let colon: u64 = sorted_skip_ws(s, ke)
+            let (value, ve) = sorted_value(s, colon + 1)
+            pairs.push((key, value))
+            i = sorted_skip_ws(s, ve)
+        }
+    }
+    for k in 1..pairs.len() {
+        let j: u64 = k
+        while j > 0 && pairs[j - 1].0 > pairs[j].0 {
+            let tmp: (str, str) = pairs[j - 1].clone()
+            pairs[j - 1] = pairs[j].clone()
+            pairs[j] = tmp
+            j -= 1
+        }
+    }
+    let parts: Vec<str> = []
+    for pair in pairs {
+        parts.push("\"${pair.0}\":${pair.1}")
+    }
+    ("{${std.text.join(parts, ",")}}", i + 1)
+}
+
+/// An array with its items in order, each sorted inside.
+priv fn sorted_array(s: str, at: u64) -> (str, u64) {
+    let items: Vec<str> = []
+    let i: u64 = sorted_skip_ws(s, at + 1)
+    while s.byte(i) != 93 {
+        if s.byte(i) == 44 {
+            i = sorted_skip_ws(s, i + 1)
+        } else {
+            let (value, ve) = sorted_value(s, i)
+            items.push(value)
+            i = sorted_skip_ws(s, ve)
+        }
+    }
+    ("[${std.text.join(items, ",")}]", i + 1)
+}
+
+/// The same JSON text with the keys of every object in sorted order, as the Rust program prints its values.
+pub fn json_sorted(text: str) -> str {
+    let (out, _) = sorted_value(text, 0)
+    out
+}
+
 /// Prints a value as JSON data, when the output is JSON. Text output prints nothing here.
 pub fn Format.data<T: std.Json>(f: Format, value: T) -> () needs { std.sys.Stdio } fails { std.json.Bad, std.sys.IoError } {
     if f.json {
-        let text: str = format_ok_text(std.json.encode(value))?
+        let text: str = format_ok_text(json_sorted(std.json.encode(value)))?
         std.sys.Stdio.write_out("${text}\n")?
     }
 }
@@ -35,7 +132,7 @@ pub fn Format.data<T: std.Json>(f: Format, value: T) -> () needs { std.sys.Stdio
 /// Prints JSON data that is already encoded, when the output is JSON. It never fails the command.
 pub fn Format.value_text(f: Format, data_json: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
     if f.json {
-        let text: Option<str> = try format_ok_text(data_json)
+        let text: Option<str> = try format_ok_text(json_sorted(data_json))
         if text is .Some(body) {
             std.sys.Stdio.write_out("${body}\n")?
         }
@@ -148,4 +245,8 @@ test "text columns widen to the longest first line of a column" {
 
 test "the data envelope is pretty printed with its keys sorted" {
     assert format_ok_text("1")? == "{\n  \"data\": 1,\n  \"ok\": true\n}"
+}
+
+test "json keys are sorted at every level, as serde writes them" {
+    assert json_sorted("{\"b\":1,\"a\":{\"d\":[{\"z\":1,\"y\":\"q\\\"x\"}],\"c\":null}}") == "{\"a\":{\"c\":null,\"d\":[{\"y\":\"q\\\"x\",\"z\":1}]},\"b\":1}"
 }

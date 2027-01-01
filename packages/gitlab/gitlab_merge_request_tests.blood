@@ -140,6 +140,125 @@ pub fn gl_mr_lines(side: core.Side, first: u32, last: u32) -> core.Note {
     core.Note { target: core.NoteTarget.Lines { path: "src/a b.rs", side: side, first: first, last: last, last_width: 3 }, text: "Rename this" }
 }
 
+test "an overview has votes checks pushes and issues" {
+    let routes = gl_mr_whole([])
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let data = gitlab.read(gl_t_found(), core.Read.Overview(gl_t_key(11)))?
+        if data is .Overview(view) {
+            assert view.notes.is_empty()
+            assert view.pr.title == "New login"
+            assert view.head == "bbb2"
+            assert view.merge == "succeeded"
+            assert view.url == "https://git.example.org/team/apps/web/-/merge_requests/11"
+            assert view.reviewers.len() == 2
+            assert view.reviewers[0].person.unique == "sam"
+            assert view.reviewers[0].vote == core.Vote.Approved
+            assert view.reviewers[0].me
+            assert view.reviewers[1].person.unique == "ola"
+            assert !view.reviewers[1].me
+            assert view.checks.len() == 2
+            assert view.checks[0].name == "Pipeline"
+            assert view.checks[0].state == core.CheckState.Approved
+            assert view.checks[0].blocking
+            assert view.checks[1].name == "Approvals: 1 of 2"
+            assert view.checks[1].state == core.CheckState.Queued
+            assert view.iterations.len() == 2
+            assert view.iterations[0].id == 1
+            assert view.iterations[0].commit == "bbb1"
+            assert view.iterations[1].commit == "bbb2"
+            assert view.reviewed == .Some(2)
+            assert view.items.len() == 2
+            assert view.items[0].id == 5
+            assert view.items[1].id == 6
+            assert view.strategies == [core.MergeStrategy.NoFastForward, core.MergeStrategy.Squash]
+            assert view.threads.len() == 1
+            assert view.threads[0].id == 4
+            assert view.threads[0].first == .Some(2)
+            assert view.threads[0].status == core.ThreadStatus.Active
+            assert view.threads[0].comments.len() == 2
+            assert view.threads[0].comments[1].parent == 4
+            assert view.threads[0].comments[1].mine
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a diff reads both sides at the commits of the version" {
+    let extra: Vec<core.FakeRoute> = []
+    extra.push(gl_t_route("/repository/files/src%2Fa%20b.rs/raw?ref=aaa0", "one\ntwo\nthree\n"))
+    extra.push(gl_t_route("/repository/files/src%2Fa%20b.rs/raw?ref=bbb1", "one\n2\nthree\n"))
+    extra.push(gl_t_route("/repository/files/src%2Fa%20b.rs/raw?ref=bbb2", "one\n2\n2b\nthree\n"))
+    extra.push(gl_mr_binary_route("/repository/files/logo.png/raw?ref=bbb2"))
+    let routes = gl_mr_whole(extra)
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let data = gitlab.read(gl_t_found(), core.Read.Overview(gl_t_key(11)))?
+        if data is .Overview(view) {
+            let pr = view.pr.clone()
+            let detail = gitlab.pr_detail(gl_t_found(), pr.clone(), core.Limits {})?
+            assert detail.from == 0
+            assert detail.seen == 2
+            assert detail.pr.open_threads == 1
+            assert detail.files[0].path == "src/a b.rs"
+            assert detail.files[0].old_text == "one\ntwo\nthree\n"
+            assert detail.files[0].new_text == "one\n2\n2b\nthree\n"
+            assert detail.errors == ["logo.png: binary file, not shown"]
+            let two = gitlab.read(gl_t_found(), core.Read.Compare { pr: pr.clone(), from: 1, to: 2 })?
+            if two is .Compare(c) {
+                assert c.files[0].old_text == "one\n2\nthree\n"
+                assert c.from == 1
+                assert c.seen == 2
+            } else {
+                assert false
+            }
+            let same: Result<core.Data, core.Problem> = try gitlab.read(gl_t_found(), core.Read.Compare { pr: pr.clone(), from: 2, to: 2 })
+            if same is .Err(p) {
+                assert p.text == "Choose an older iteration on the left."
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+pub fn gl_mr_binary_route(move part: str) -> core.FakeRoute {
+    let bytes: Vec<u8> = [0, 1]
+    core.FakeRoute { part: part, reply: core.FakeReply { bytes: .Some(bytes) } }
+}
+
+test "branches pipelines and people come from the project" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/repository/branches?search=log", "[{\"name\": \"login\", \"commit\": {\"id\": \"bbb2\"}}]"))
+    routes.push(gl_t_route("/merge_requests/11/pipelines", "[{\"id\": 5000000001, \"iid\": 88, \"status\": \"failed\", \"updated_at\": \"2026-05-04T10:00:00.000Z\", \"web_url\": \"https://git.example.org/p/1\"}, {\"id\": 5000000002, \"iid\": 89, \"status\": \"running\", \"web_url\": \"https://git.example.org/p/2\"}]"))
+    routes.push(gl_t_route("/merge_requests/12/commits", "[]"))
+    routes.push(gl_t_route("/merge_requests/11/pipelines", "[]"))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let branches = gitlab.read(gl_t_found(), core.Read.Branches { place: gl_t_place(), repo: "web", wanted: "log" })?
+        if branches is .Branches(list) { assert list[0].name == "login" }
+        let builds = gitlab.read(gl_t_found(), core.Read.Builds(gl_t_key(11)))?
+        if builds is .Builds(rows) {
+            assert rows.len() == 2
+            assert rows[0].number == "88"
+            assert rows[0].status == "completed"
+            assert rows[0].result == "failed"
+            assert rows[1].number == "89"
+            assert rows[1].status == "inProgress"
+            assert rows[1].result == ""
+        } else {
+            assert false
+        }
+        let people = gitlab.read(gl_t_found(), core.Read.Contributors([gl_t_key(12), gl_t_key(13)]))?
+        if people is .Contributors(all) {
+            assert all[0].who.is_ok()
+            assert all[1].who.is_err()
+        } else {
+            assert false
+        }
+    }
+}
+
 test "a review puts comments on lines and then votes" {
     let extra: Vec<core.FakeRoute> = []
     extra.push(gl_t_route("/merge_requests/11/discussions/aaaa1111/notes", gl_t_note(60, gl_t_sam(), "Yes")))
@@ -372,6 +491,12 @@ test "a merge request is created and edited" {
 }
 
 test "a reviewer joins the others or the answer says why not" {
+    let joined: Vec<core.FakeReply> = [gl_t_ok(gl_t_merge_request(11)), gl_t_ok(gl_t_with(gl_t_merge_request(11), "\"reviewers\": [${gl_t_sam()}, ${gl_t_kim()}]"))]
+    provide { core.Web.Fake(joined, gl_t_signed()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let added = gl_mr_write(core.Write.AddReviewer { pr: gl_t_key(11), person: gl_mr_person("8", "Kim"), required: false })?
+        if added is .Pr(_) {} else { assert false }
+        assert gl_mr_field(gl_mr_sent()[0].2.clone(), "reviewer_ids") == "[7,8]"
+    }
     let open: Vec<core.FakeRoute> = gl_mr_signed_and([gl_t_route("Fweb/merge_requests/11", gl_t_merge_request(11))])
     provide { core.Web.Fake(Vec.new<core.FakeReply>(), open), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
         let add = core.Write.AddReviewer { pr: gl_t_key(11), person: gl_mr_person("8", "Kim"), required: false }

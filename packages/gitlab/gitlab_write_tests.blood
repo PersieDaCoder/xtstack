@@ -1,0 +1,348 @@
+namespace gitlab
+
+// Writes to GitLab issues: the edits, the stale checks, the links, the new issues, the comments, the files and the delete. Ported from tests/gitlab_write_tests.rs.
+// The fake answers by address only: a read and a write of one address take their replies in order from the queue of the fake.
+
+pub fn gl_w_patch(move edits: Vec<core.FieldEdit>) -> core.ItemPatch {
+    core.ItemPatch { place: gl_t_place(), id: 5, rev: GL_T_REV, edits: edits, links: [] }
+}
+
+/// Whether the body of a request holds this text, byte by byte.
+pub fn gl_w_has(r: core.HttpRequest, needle: str) -> bool {
+    match r.body.clone() {
+        .None => false,
+        .Some(hay) => {
+            let n = std.bytes.of_str(needle)
+            let found = false
+            let i: u64 = 0
+            while i + n.len() <= hay.len() {
+                let same = true
+                for j in 0..n.len() {
+                    if hay[i + j] != n[j] { same = false }
+                }
+                if same { found = true }
+                i += 1
+            }
+            found
+        },
+    }
+}
+
+pub fn gl_w_spot(id: u32) -> core.Spot {
+    core.Spot { place: gl_t_place(), id: id }
+}
+
+pub fn gl_w_new_item(move title: str) -> core.NewItem {
+    core.NewItem {
+        kind: "Incident",
+        title: title,
+        description: "<p>It <em>stops</em></p><p>/close</p>",
+        edits: [core.FieldEdit.assignee(.Some(gl_mr_person("8", "Kim"))), core.FieldEdit.tags(["bug", "ops"]), core.FieldEdit.text(core.FIELD_SEVERITY, "high")],
+        parent: .None,
+        links: [],
+    }
+}
+
+test "an edit sends only what changed and keeps the other assignee" {
+    let replies: Vec<core.FakeReply> = [gl_t_ok(gl_t_with(gl_t_issue(5), "\"lock_version\": 4")), gl_t_ok(gl_t_with(gl_t_issue(5), "\"title\": \"Login fails on Safari\", \"state\": \"closed\", \"updated_at\": \"2026-05-04T10:05:00.000Z\", \"labels\": [\"team::web\", \"urgent\"], \"due_date\": null, \"assignees\": [{\"id\": 9, \"username\": \"ola\", \"name\": \"Ola Berg\", \"state\": \"active\"}, ${gl_t_kim()}], \"milestone\": {\"id\": 62, \"title\": \"Sprint 5\"}, \"description\": \"Steps **here**\\n\\nMore\""))]
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/milestones", "[{\"id\": 62, \"title\": \"Sprint 5\", \"state\": \"active\"}]"))
+    provide { core.Web.Fake(replies, routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Login fails on Safari"), core.FieldEdit.text(core.FIELD_STATE, "Closed"), core.FieldEdit.assignee(.Some(gl_mr_person("9", "Ola Berg"))), core.FieldEdit.text(core.FIELD_ITERATION, "Sprint 5"), core.FieldEdit.tags(["team::web", "urgent"]), core.FieldEdit.new(core.FIELD_FINISH, .None), core.FieldEdit.html(core.FIELD_DESCRIPTION, "<p>Steps <strong>here</strong></p><p>More</p>")]
+        let receipt = gl_mr_write(core.Write.Update(gl_w_patch(edits)))?
+        if receipt is .Item { item: it, notes: notes } {
+            assert it.state == "Closed"
+            assert std.text.join(notes.clone(), "|") == ""
+        } else {
+            assert false
+        }
+        let sent = gl_mr_sent()
+        assert sent.len() == 1
+        assert sent[0].0 == "PUT"
+        assert sent[0].1.ends_with("/issues/5")
+        assert gl_mr_field(sent[0].2.clone(), "title") == "\"Login fails on Safari\""
+        assert gl_mr_field(sent[0].2.clone(), "state_event") == "\"close\""
+        assert gl_mr_field(sent[0].2.clone(), "assignee_ids") == "[9,8]"
+        assert gl_mr_field(sent[0].2.clone(), "milestone_id") == "62"
+        assert gl_mr_field(sent[0].2.clone(), "add_labels") == "\"urgent\""
+        assert gl_mr_field(sent[0].2.clone(), "remove_labels") == "\"bug\""
+        assert gl_mr_field(sent[0].2.clone(), "due_date") == "\"\""
+        assert gl_mr_field(sent[0].2.clone(), "description") == "\"Steps **here**\\n\\nMore\""
+        assert gl_mr_field(sent[0].2.clone(), "lock_version") == "4"
+    }
+}
+
+test "an edit that changes nothing sends nothing" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_issue(5)))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Login fails"), core.FieldEdit.text(core.FIELD_STATE, "Open"), core.FieldEdit.assignee(.Some(gl_mr_person("7", "Sam Lee")))]
+        let receipt = gl_mr_write(core.Write.Update(gl_w_patch(edits)))?
+        if receipt is .Item { item: _, notes: notes } {
+            assert notes == ["the item already has these values"]
+        } else {
+            assert false
+        }
+        assert gl_mr_sent().is_empty()
+    }
+}
+
+test "an issue that changed is not overwritten" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/issues/5/notes", "[${gl_t_note(1, gl_t_kim(), "changed title")}]"))
+    routes.push(gl_t_route("/issues/5/resource_state_events", "[]"))
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_with(gl_t_issue(5), "\"title\": \"Theirs\", \"updated_at\": \"2026-05-04T10:05:00.000Z\"")))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Mine")]
+        let failed: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.Update(gl_w_patch(edits)))
+        match failed {
+            .Err(.Stale(stale)) => {
+                assert stale.by.name == "Kim Roe"
+                assert stale.changes[0].now == "Theirs"
+                assert stale.changes[0].mine == .Some("Mine")
+            },
+            _ => assert false,
+        }
+        assert gl_mr_sent().is_empty()
+    }
+}
+
+test "a change between the read and the write is seen" {
+    let replies: Vec<core.FakeReply> = [gl_t_ok(gl_t_with(gl_t_issue(5), "\"lock_version\": 4")), gl_t_status(409), gl_t_ok(gl_t_with(gl_t_issue(5), "\"lock_version\": 5, \"updated_at\": \"2026-05-04T10:05:00.000Z\""))]
+    provide { core.Web.Fake(replies, gl_t_signed()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Mine")]
+        let failed: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.Update(gl_w_patch(edits)))
+        assert failed.is_err()
+        if failed is .Err(.Stale(_)) {} else { assert false }
+    }
+    // GitLab can have saved the state already, so the answer does not say that nothing was written.
+    let again: Vec<core.FakeReply> = [gl_t_ok(gl_t_with(gl_t_issue(5), "\"lock_version\": 4")), gl_t_status(409)]
+    provide { core.Web.Fake(again, gl_t_signed()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Mine"), core.FieldEdit.text(core.FIELD_STATE, "Closed")]
+        let failed: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.Update(gl_w_patch(edits)))
+        if failed is .Err(e) {
+            assert e.unsure()
+        } else {
+            assert false
+        }
+    }
+}
+
+test "a write is sent once and an unknown result is unsure" {
+    let replies: Vec<core.FakeReply> = [gl_t_ok(gl_t_issue(5)), gl_t_status(502)]
+    provide { core.Web.Fake(replies, gl_t_signed()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Mine")]
+        let batch: Vec<core.ItemPatch> = [gl_w_patch(edits)]
+        let got = gl_mr_write(core.Write.UpdateMany { patches: batch, before: [] })?
+        if got is .Items(rows) {
+            assert rows[0] is .Unsure(_)
+        } else {
+            assert false
+        }
+        assert gl_mr_sent().len() == 1
+    }
+    let saved: Vec<core.FakeReply> = [gl_t_ok(gl_t_with(gl_t_issue(5), "\"title\": \"Mine\", \"updated_at\": \"2026-05-04T10:05:00.000Z\""))]
+    provide { core.Web.Fake(saved, gl_t_signed()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Mine")]
+        let batch: Vec<core.ItemPatch> = [gl_w_patch(edits)]
+        let before: Vec<core.Row<core.WorkItem>> = [core.Row.Unsure(core.WriteError.Setup("lost"))]
+        let got = gl_mr_write(core.Write.UpdateMany { patches: batch, before: before })?
+        if got is .Items(rows) {
+            assert rows[0] is .Done(_)
+        } else {
+            assert false
+        }
+        assert gl_mr_sent().is_empty()
+    }
+}
+
+test "a field that gitlab does not have stops before the first write" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_issue(5)))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let ops: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_PRIORITY, "1"), core.FieldEdit.text(core.FIELD_SEVERITY, "low"), core.FieldEdit.text(core.FIELD_STATE, "Doing")]
+        for edit in move ops {
+            let edits: Vec<core.FieldEdit> = [edit]
+            let failed: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.Update(gl_w_patch(edits)))
+            if failed is .Err(.Plan(_)) {} else { assert false }
+        }
+        let parent = core.ItemPatch { place: gl_t_place(), id: 5, rev: GL_T_REV, edits: [], links: [core.LinkEdit.Parent(.Some(3))] }
+        let refused: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.Update(parent))
+        if refused is .Err(.Setup(_)) {} else { assert false }
+        assert gl_mr_sent().is_empty()
+    }
+}
+
+test "only the chosen account writes and only for a short time" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_issue(5)))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Mine")]
+        let change = core.Write.Update(gl_w_patch(edits))
+        let expired: Result<core.Receipt, core.WriteError> = try gitlab.write(gl_t_found(), change.clone(), -960000)
+        if expired is .Err(.Expired) {} else { assert false }
+        let route = core.Place { org: GL_T_ORG, project: "web", work: .Some("kim"), code: .None, confirmed: true }
+        let other = core.Import { routes: [route], ..gl_t_found() }
+        let wrong: Result<core.Receipt, core.WriteError> = try gitlab.write(other, change, 0)
+        if wrong is .Err(.Plan(.WrongAccount { project: _, account: _ })) {} else { assert false }
+        assert core.FakeWeb.asked().is_empty()
+    }
+}
+
+test "links are added and removed with their own requests" {
+    let old = gl_t_with(gl_t_issue(6), "\"link_type\": \"relates_to\", \"issue_link_id\": 77")
+    let routes = gl_t_signed()
+    routes.push(gl_t_route_status("/issues/5/links/77", 204))
+    routes.push(gl_t_route("/issues/5/links", "[${old}]"))
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_issue(5)))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let links: Vec<core.LinkEdit> = [core.LinkEdit.Item { rel: core.ItemRel.Related, id: 6 }, core.LinkEdit.Item { rel: core.ItemRel.Successor, id: 8 }, core.LinkEdit.Remove { rel: "System.LinkTypes.Related", url: "https://git.example.org/team/apps/web/-/issues/6" }]
+        let change = core.Write.Update(core.ItemPatch { place: gl_t_place(), id: 5, rev: GL_T_REV, edits: [], links: links })
+        let receipt = gl_mr_write(change)?
+        if receipt is .Item { item: _, notes: _ } {} else { assert false }
+        let sent = gl_mr_sent()
+        assert sent.len() == 2
+        assert sent[0].0 == "POST"
+        assert sent[0].1.ends_with("/issues/5/links")
+        assert gl_mr_field(sent[0].2.clone(), "target_project_id") == "31"
+        assert gl_mr_field(sent[0].2.clone(), "target_issue_iid") == "8"
+        assert gl_mr_field(sent[0].2.clone(), "link_type") == "\"blocks\""
+        assert sent[1].0 == "DELETE"
+        assert sent[1].1.ends_with("/issues/5/links/77")
+    }
+}
+
+test "a new issue runs no command and a lost one is found again" {
+    let replies: Vec<core.FakeReply> = [gl_t_ok(gl_t_with(gl_t_issue(40), "\"title\": \"One\"")), gl_t_status(504)]
+    let items: Vec<core.NewItem> = [gl_w_new_item("One"), gl_w_new_item("Two")]
+    provide { core.Web.Fake(replies, gl_t_signed()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let made = gl_mr_write(core.Write.Create { place: gl_t_place(), items: items.clone(), before: [] })?
+        let first: Vec<core.Row<core.WorkItem>> = []
+        if made is .Items(rows) {
+            assert rows[0] is .Done(_)
+            assert rows[1] is .Unsure(_)
+            first = rows.clone()
+        } else {
+            assert false
+        }
+        let sent = gl_mr_sent()
+        assert sent.len() == 2
+        assert sent[0].1.ends_with("/issues")
+        assert gl_mr_field(sent[0].2.clone(), "title") == "\"One\""
+        assert gl_mr_field(sent[0].2.clone(), "issue_type") == "\"incident\""
+        assert gl_mr_field(sent[0].2.clone(), "description") == std.json.encode("It *stops*\n\n\\/close")
+        assert gl_mr_field(sent[0].2.clone(), "assignee_id") == "8"
+        assert gl_mr_field(sent[0].2.clone(), "labels") == "\"bug,ops\""
+        assert gl_mr_field(sent[0].2.clone(), "severity") == "\"high\""
+        let listed = gl_t_signed()
+        listed.push(gl_t_route("/issues?scope=all&state=all&author_id=7", "[${gl_t_with(gl_t_issue(41), "\"title\": \"Two more\", \"iid\": 39")}, ${gl_t_with(gl_t_issue(41), "\"title\": \"Two\", \"issue_type\": \"incident\"")}]"))
+        provide { core.Web.Fake(Vec.new<core.FakeReply>(), listed), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+            let again = gl_mr_write(core.Write.Create { place: gl_t_place(), items: items.clone(), before: first })?
+            if again is .Items(rows2) {
+                assert rows2[1] is .Done(_)
+            } else {
+                assert false
+            }
+            assert gl_mr_sent().is_empty()
+        }
+    }
+}
+
+test "a new issue without its link is not made again" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route_status("/issues/40/links", 403))
+    routes.push(gl_t_route("Fweb/issues", gl_t_issue(40)))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let item = gl_w_new_item("One")
+        let linked = core.NewItem { links: [core.LinkEdit.Item { rel: core.ItemRel.Related, id: 6 }], ..item }
+        let made = gl_mr_write(core.Write.Create { place: gl_t_place(), items: [linked], before: [] })?
+        if made is .Items(rows) {
+            match rows[0].clone() {
+                .Unsure(e) => assert "${e}".contains("#40 was created"),
+                _ => assert false,
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "comments are written as markdown and only yours can change" {
+    let mine = gl_t_with(gl_t_note(410065409, gl_t_sam(), "Old **text**"), "\"updated_at\": \"2026-05-04T10:00:00.000Z\"")
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/issues/5/notes/410065409", gl_t_note(410065409, gl_t_sam(), "New")))
+    routes.push(gl_t_route("/issues/5/notes?", "[${mine}, ${gl_t_note(8, gl_t_kim(), "Theirs")}]"))
+    routes.push(gl_t_route("/issues/5/notes", gl_t_note(10, gl_t_sam(), "Hi")))
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_issue(5)))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let html = "<p>See <a href=\"https://example.org/a\">this</a></p><p>/assign @kim</p>"
+        let posted = gl_mr_write(core.Write.Comment { spot: gl_w_spot(5), html: html })?
+        if posted is .Comment(new) {
+            assert new.mine
+        } else {
+            assert false
+        }
+        let theirs: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.EditComment { spot: gl_w_spot(5), comment: 8, version: 0, html: "<p>New</p>" })
+        if theirs is .Err(.Plan(.NotYours)) {} else { assert false }
+        let changed: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.EditComment { spot: gl_w_spot(5), comment: 410065409, version: GL_T_REV - 1, html: "<p>New</p>" })
+        if changed is .Err(.Plan(.Changed(_))) {} else { assert false }
+        let edited = gl_mr_write(core.Write.EditComment { spot: gl_w_spot(5), comment: 410065409, version: GL_T_REV, html: "<p>New</p>" })?
+        if edited is .Comment(_) {} else { assert false }
+        let done = gl_mr_write(core.Write.DeleteComment { spot: gl_w_spot(5), comment: 410065409 })?
+        assert done == core.Receipt.Gone(410065409)
+        let sent = gl_mr_sent()
+        assert sent.len() == 3
+        assert sent[0].0 == "POST"
+        assert gl_mr_field(sent[0].2.clone(), "body") == std.json.encode("See [this](https://example.org/a)\n\n\\/assign @kim")
+        assert sent[1].0 == "PUT"
+        assert sent[2].0 == "DELETE"
+    }
+}
+
+test "files are uploaded first and then named in the description" {
+    let bytes: Vec<u8> = [137, 80, 78, 71]
+    let file = core.Upload { name: "shot.png", bytes: bytes.clone(), url: .None }
+    let change = core.Write.AttachFiles { spot: gl_w_spot(5), rev: GL_T_REV, files: [file.clone()] }
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("Fweb/uploads", "{\"url\": \"/uploads/abc123/shot.png\", \"alt\": \"shot\"}"))
+    let replies: Vec<core.FakeReply> = [gl_t_ok(gl_t_issue(5)), gl_t_ok(gl_t_with(gl_t_issue(5), "\"updated_at\": \"2026-05-04T10:05:00.000Z\""))]
+    provide { core.Web.Fake(replies, routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let receipt = gl_mr_write(change.clone())?
+        if receipt is .Item { item: _, notes: _ } {} else { assert false }
+        let sent = gl_mr_sent()
+        assert sent[0].0 == "POST"
+        assert sent[0].1.ends_with("/uploads")
+        let asked = core.FakeWeb.asked()
+        assert asked[1].url.ends_with("/uploads")
+        assert gl_w_has(asked[1].clone(), "name=\"file\"; filename=\"shot.png\"")
+        assert gl_w_has(asked[1].clone(), "PNG")
+        assert sent[1].0 == "PUT"
+        assert gl_mr_field(sent[1].2.clone(), "description") == std.json.encode("Steps **here**\n\n![shot.png](/uploads/abc123/shot.png)")
+    }
+    let routes2 = gl_t_signed()
+    routes2.push(gl_t_route("Fweb/uploads", "{\"url\": \"/uploads/abc123/shot.png\"}"))
+    let stale: Vec<core.FakeReply> = [gl_t_ok(gl_t_with(gl_t_issue(5), "\"updated_at\": \"2026-05-04T10:05:00.000Z\""))]
+    provide { core.Web.Fake(stale, routes2), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let failed: Result<core.Receipt, core.WriteError> = gl_mr_write(change)
+        match failed {
+            .Err(.NotAttached { files: files, cause: cause }) => {
+                assert files[0].url == .Some("https://git.example.org/team/apps/web/uploads/abc123/shot.png")
+                assert cause is .Stale(_)
+            },
+            .Err(e) => assert "${e}" == "x",
+            .Ok(_) => assert "ok" == "x",
+        }
+    }
+}
+
+test "an issue is never deleted for good" {
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), []), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let failed: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.Delete { spot: gl_w_spot(5), rev: GL_T_REV, typed: 5 })
+        if failed is .Err(.Setup(reason)) {
+            assert reason.starts_with("GitLab has no recycle bin")
+        } else {
+            assert false
+        }
+        assert core.FakeWeb.asked().is_empty()
+    }
+}

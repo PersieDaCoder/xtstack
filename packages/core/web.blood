@@ -44,6 +44,10 @@ pub struct HttpResponse {
 /// No reply came. `reason` is for the user.
 pub struct SendError { pub reason: str }
 
+/// What a download left: the status, the bytes written and their SHA-256 in hex. A reply that is not 2xx writes nothing.
+/// A body over the limit stops the copy, removes the file and sets `too_large`.
+pub struct DownloadReply { pub status: u16, pub size: u64, pub sha256: str, pub too_large: bool }
+
 /// The part of `text` before the first `mark`, or all of it.
 pub fn before(text: str, mark: str) -> str {
     let at = text.find(mark) catch { NotFound { .. } => { return text.clone() } }
@@ -61,6 +65,10 @@ pub struct KeptItem { pub id: u64, pub value: std.json.Value }
 
 pub shareable service Web {
     fn send(request: HttpRequest) -> HttpResponse fails { SendError }
+    /// Streams the reply to `dest` as it arrives and hashes it. Only the live layer writes files; the others say they do not.
+    fn download(request: HttpRequest, _dest: str, _max_bytes: u64) -> DownloadReply fails { SendError } {
+        fail SendError { reason: "this layer does not download" }
+    }
     fn pause(seconds: u64)
 
     /// What this process already read and may use again for a short time. Only the same token gets it.
@@ -156,12 +164,83 @@ priv fn send_live(request: HttpRequest) -> HttpResponse needs { http.Client } fa
     }
 }
 
+/// Writes the body to `dest` as it comes, and hashes it. A body over `max_bytes` stops the copy with `too_large` set.
+priv fn stream_to_file(mut handle: http.BodyHandle, dest: str, status: u16, max_bytes: u64) -> DownloadReply needs { http.Client, std.sys.Fs } fails { SendError } {
+    let fd = std.sys.Fs.open(dest, std.sys.OpenHow.Truncate) catch {
+        std.sys.IoError { kind, .. } => fail SendError { reason: "could not save the download (${std.sys.IoKind.message(kind)})" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher = std.crypto.Sha256.new()
+    let size: u64 = 0
+    let done = false
+    let too_large = false
+    while !done {
+        let chunk = http.Client.read_body(mut handle, 65536) catch { e => fail SendError { reason: reason_of(e) } }
+        if size + chunk.data.len() > max_bytes {
+            too_large = true
+            break
+        }
+        hasher.update(chunk.data.view_of())
+        std.sys.Fs.write_all(fd, chunk.data.view_of()) catch {
+            std.sys.IoError { kind, .. } => fail SendError { reason: "could not save the download (${std.sys.IoKind.message(kind)})" },
+        }
+        size = size + chunk.data.len()
+        done = chunk.done
+    }
+    if too_large {
+        DownloadReply { status, size, sha256: "", too_large: true }
+    } else {
+        DownloadReply { status, size, sha256: std.enc.hex_32(hasher.finish()), too_large: false }
+    }
+}
+
+/// A download with the limits of `send_live`. The file is removed when the body is too large.
+priv fn download_live(request: HttpRequest, dest: str, max_bytes: u64) -> DownloadReply needs { http.Client, std.sys.Fs } fails { SendError } {
+    try {
+        let size = if request.body is .Some(b) { b.len() } else { 0 }
+        let total = (60 + size / SLOWEST_UPLOAD) * 1000
+        let r = http.ClientRequest.new(to_http(request.method), request.url)
+            .with_timeout(http.ClientTimeout { total_ms: total, headers_ms: total })
+            .with_max_response_bytes(max_bytes + 1)
+        for h in request.headers { r = (move r).with_header(h.name, h.value)? }
+        if request.body is .Some(b) { r = (move r).with_bytes_body(b.clone()) }
+        let opened = http.Client.open(r)?
+        let (status, _headers, handle) = (move opened).into_parts()
+        if status < 200 || status > 299 {
+            (move handle).close_quiet()
+            DownloadReply { status, size: 0, sha256: "", too_large: false }
+        } else {
+            let reply = try stream_to_file(mut handle, dest, status, max_bytes)
+            (move handle).close_quiet()
+            match reply {
+                .Ok(done) => {
+                    if done.too_large {
+                        std.sys.Fs.remove(dest) catch { std.sys.IoError { .. } => {} }
+                    }
+                    done
+                },
+                .Err(failed) => {
+                    std.sys.Fs.remove(dest) catch { std.sys.IoError { .. } => {} }
+                    fail failed
+                },
+            }
+        }
+    } catch {
+        http.ClientError.Request { method, url, kind } => fail SendError { reason: reason_of(.Request { method, url, kind }) },
+        http.ClientError.Response { method, url, status, headers, body, kind } => fail SendError { reason: reason_of(.Response { method, url, status, headers, body, kind }) },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail SendError { reason: "a header of the request is not valid" },
+        SendError { reason } => fail SendError { reason },
+    }
+}
+
 priv fn live_state() -> std.sync.Mutex<LiveState> { std.sync.Mutex.new(LiveState {}) }
 
-pub layer Web.Live: Web needs { http.Client, std.sys.Clock } {
+pub layer Web.Live: Web needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let state: std.sync.Mutex<LiveState> = live_state()
 
     fn send(request: HttpRequest) -> HttpResponse fails { SendError } { send_live(request)? }
+
+    fn download(request: HttpRequest, dest: str, max_bytes: u64) -> DownloadReply fails { SendError } { download_live(request, dest, max_bytes)? }
 
     fn pause(seconds: u64) { std.time.sleep(std.time.seconds(seconds.to_i64())) }
 

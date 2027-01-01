@@ -1,7 +1,7 @@
 namespace github
 
-// The pull request reads of the GitHub connector, from `github_pull_tests.rs`. The write cases of pull requests
-// are not here: another agent ports them. Each test answers from the fake web of `github_fake_web.blood`.
+// The pull request tests of the GitHub connector, from `github_pull_tests.rs`: the reads first, then the writes.
+// Each test answers from the fake web of `github_fake_web.blood`, and reads back the requests that it sent.
 
 priv fn pl_png() -> Vec<u8> {
     let b = std.bytes.Bytes.new()
@@ -121,5 +121,454 @@ test "contributors take one request" {
         let all = gh_contributors(fx_found(), [fx_key(12), fx_key(13)])
         assert all.len() == 2
         assert fx_count(GhAsked.asked(), "/graphql") == 1
+    }
+}
+
+// ---- The writes: the pull request changes of the connector, from the write cases of github_pull_tests.rs. ----
+
+priv fn pw_json(text: str) -> std.json.Value {
+    let v: Option<std.json.Value> = try std.json.Value.parse(text)
+    v ?? std.json.Value.Null
+}
+
+/// The JSON as text with the members sorted, so that the order of the members does not count.
+priv fn pw_canon(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            let k: u64 = 0
+            while k < keys.len() {
+                parts.push("${keys[k]}=${pw_canon(values[k].clone())}")
+                k += 1
+            }
+            parts.sort()
+            "{${std.text.join(parts, ",")}}"
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            let k: u64 = 0
+            while k < items.len() {
+                parts.push(pw_canon(items[k].clone()))
+                k += 1
+            }
+            "[${std.text.join(parts, ",")}]"
+        }
+        other => std.json.encode(other),
+    }
+}
+
+/// Whether two JSON values are the same, whatever the order of their members.
+priv fn pw_same(a: std.json.Value, b: std.json.Value) -> bool { pw_canon(a) == pw_canon(b) }
+
+/// The member of a JSON object, or null. Used for the nested members of GraphQL mutations.
+priv fn pw_child(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let k: u64 = 0
+            while k < keys.len() {
+                if keys[k] == key { return values[k].clone() }
+                k += 1
+            }
+            std.json.Value.Null
+        }
+        _ => std.json.Value.Null,
+    }
+}
+
+/// The changes that were sent, as the Rust tests see them: the method, the path and the body. Questions of GraphQL
+/// are not changes, but the mutations of GraphQL are.
+priv fn pw_changes(asked: [core.HttpRequest]) -> Vec<(core.Method, str, std.json.Value)> {
+    let out: Vec<(core.Method, str, std.json.Value)> = []
+    for r in asked {
+        if r.method == core.Method.Get { continue }
+        let path = r.url.replace("https://api.github.com", "").replace("/repos/acme/rocket", "")
+        let body = match r.body.clone() {
+            .Some(b) => pw_json(std.text.from_utf8_slice(b.view_of()) ?? ""),
+            .None => std.json.Value.Null,
+        }
+        if core.text_at(body.clone(), "/query").starts_with("query") { continue }
+        out.push((r.method, path, body))
+    }
+    out
+}
+
+priv fn pw_person(login: str) -> core.Person {
+    core.Person { id: login.clone(), name: login.clone(), unique: login.clone() }
+}
+
+/// One write, as the connector sends it, with the clock of now (the review lasts 15 minutes).
+priv fn pw_send(change: core.Write) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    write(fx_found(), change, core.now_ms())?
+}
+
+priv fn pw_review(move notes: Vec<core.Note>, move vote: Option<core.Vote>) -> core.Review {
+    core.Review { pr: fx_key(12), seen: 2, compared_from: .Some(0), notes: notes, vote: vote, before: .None }
+}
+
+/// A place in the files of the review: the lines of src/a.rs.
+priv fn pw_lines(move side: core.Side, first: u32, last: u32) -> core.NoteTarget {
+    core.NoteTarget.Lines { path: "src/a.rs", side: side, first: first, last: last, last_width: 3 }
+}
+
+priv fn pw_merge(move strategy: core.MergeStrategy) -> core.MergeOptions {
+    core.MergeOptions { strategy: strategy, delete_source: false, close_items: true, message: .Some("Add wings\n\nAll of them") }
+}
+
+priv fn pw_complete(seen: u32, move options: core.MergeOptions) -> core.Finish {
+    core.Finish.Complete { seen: seen, options: options }
+}
+
+priv fn pw_spot(id: u32) -> core.Spot {
+    core.Spot { place: fx_place(), id: id }
+}
+
+priv fn pw_new_pr() -> core.NewPr {
+    let reviewers: Vec<(core.Person, bool)> = [(pw_person("cleo"), true)]
+    let items: Vec<u32> = [7, 8]
+    core.NewPr { place: fx_place(), repo: "rocket", source: "refs/heads/wings", target: "main", title: "Add wings", description: "Why", draft: true, reviewers: reviewers, items: items }
+}
+
+test "a review sends each comment and then the vote" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_get("/pulls/12/files", fx_list([fx_q("{'filename': 'src/a.rs', 'status': 'modified'}")])))
+    extra.push(fx_on(core.Method.Post, "/issues/12/comments", fx_q("{'id': 80}"), 201))
+    extra.push(fx_on(core.Method.Post, "/pulls/12/comments", fx_q("{'id': 4294967381}"), 201))
+    extra.push(fx_on(core.Method.Post, "/pulls/12/comments/4294967300/replies", fx_q("{'id': 82}"), 201))
+    extra.push(fx_on(core.Method.Post, "/pulls/12/reviews", fx_q("{'id': 83, 'state': 'APPROVED'}"), 200))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let notes: Vec<core.Note> = []
+        notes.push(core.Note { target: core.NoteTarget.Pr, text: "All, @<bob>" })
+        notes.push(core.Note { target: pw_lines(core.Side.New, 4, 5), text: "Two lines" })
+        notes.push(core.Note { target: pw_lines(core.Side.Old, 3, 3), text: "One line" })
+        notes.push(core.Note { target: core.NoteTarget.File("src/a.rs"), text: "The file" })
+        notes.push(core.Note { target: core.NoteTarget.Reply(4), text: "Yes" })
+        let got = pw_send(core.Write.Review(pw_review(notes, .Some(core.Vote.Approved))))?
+        let .Review(report) = got else { assert false; return }
+        assert report.complete()
+        let done: Vec<u32> = []
+        for n in report.notes { done.push(core.Row.done(n.clone()) ?? 0) }
+        assert done.len() == 5 && done[0] == 1 && done[1] == 85 && done[2] == 85 && done[3] == 85 && done[4] == 4
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 6
+        assert pw_same(sent[0].2.clone(), pw_json(fx_q("{'body': 'All, @bob'}")))
+        assert pw_same(sent[1].2.clone(), pw_json(fx_q("{'body': 'Two lines', 'commit_id': 'sha2', 'path': 'src/a.rs', 'line': 5, 'side': 'RIGHT', 'start_line': 4, 'start_side': 'RIGHT'}")))
+        assert pw_same(sent[2].2.clone(), pw_json(fx_q("{'body': 'One line', 'commit_id': 'sha2', 'path': 'src/a.rs', 'line': 3, 'side': 'LEFT'}")))
+        assert pw_same(sent[3].2.clone(), pw_json(fx_q("{'body': 'The file', 'commit_id': 'sha2', 'path': 'src/a.rs', 'subject_type': 'file'}")))
+        assert pw_same(sent[4].2.clone(), pw_json(fx_q("{'body': 'Yes'}")))
+        assert pw_same(sent[5].2.clone(), pw_json(fx_q("{'commit_id': 'sha2', 'event': 'APPROVE'}")))
+    }
+}
+
+test "a review of an old push sends nothing" {
+    provide { core.Web.GhFake(pl_with([], []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let notes: Vec<core.Note> = [core.Note { target: core.NoteTarget.Pr, text: "Late" }]
+        let old = core.Review { seen: 1, ..pw_review(notes, .Some(core.Vote.Approved)) }
+        let r = try pw_send(core.Write.Review(old))
+        let .Err(core.WriteError.NewPush(push)) = r else { assert false; return }
+        assert push.seen == 1 && push.latest == 2 && push.pushed[0].commit == "sha2"
+        let v = try pw_send(core.Write.Vote { pr: fx_key(12), seen: 1, vote: core.Vote.Approved })
+        let .Err(core.WriteError.NewPush(_)) = v else { assert false; return }
+        assert pw_changes(GhAsked.asked()).is_empty()
+    }
+}
+
+test "a review that cannot work is refused as a whole" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_get("/pulls/12/files", fx_list([fx_q("{'filename': 'src/a.rs'}")])))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let notes: Vec<core.Note> = [core.Note { target: core.NoteTarget.Pr, text: "ok" }, core.Note { target: core.NoteTarget.File("src/b.rs"), text: "x" }]
+        let r = try pw_send(core.Write.Review(pw_review(notes, .None)))
+        let .Err(error) = r else { assert false; return }
+        assert error == core.WriteError.Plan(core.PlanError.NoFile("src/b.rs"))
+        let part_notes: Vec<core.Note> = [core.Note { target: pw_lines(core.Side.Old, 3, 3), text: "x" }]
+        let part = core.Review { compared_from: .Some(1), ..pw_review(part_notes, .None) }
+        let p = try pw_send(core.Write.Review(part))
+        assert p is .Err(core.WriteError.Setup(_))
+        assert pw_changes(GhAsked.asked()).is_empty()
+    }
+    provide { core.Web.GhFake(pl_with([], [("author", fx_q("{'login': 'ana'}"))]), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let notes: Vec<core.Note> = [core.Note { target: core.NoteTarget.Pr, text: "ok" }]
+        let o = try pw_send(core.Write.Review(pw_review(notes, .Some(core.Vote.Approved))))
+        let .Err(own) = o else { assert false; return }
+        assert own.text().contains("your own pull request")
+        assert pw_changes(GhAsked.asked()).is_empty()
+    }
+}
+
+test "a lost comment is looked for before it is sent again" {
+    let before = core.ReviewReport {}
+    let lost: Vec<GhRoute> = []
+    lost.push(GhRoute { method: core.Method.Post, part: "/issues/12/comments", replies: [GhReply { broken: true }] })
+    provide { core.Web.GhFake(pl_with(lost, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let notes: Vec<core.Note> = [core.Note { target: core.NoteTarget.Reply(1), text: "Nice" }]
+        let got = pw_send(core.Write.Review(pw_review(notes, .Some(core.Vote.Approved))))?
+        let .Review(report) = got else { assert false; return }
+        assert report.notes[0] is .Unsure(_)
+        assert report.vote is .Some(.NotSent)
+        assert pw_changes(GhAsked.asked()).len() == 1
+        before = report
+    }
+    let there = fx_talk().replace(fx_q("'comments': {'nodes': [{'fullDatabaseId': '70', 'body': 'Nice', 'createdAt': '2026-01-03T00:00:00Z', 'author': {'login': 'cleo'}}]}"), fx_q("'comments': {'nodes': [{'fullDatabaseId': '72', 'body': 'Nice', 'createdAt': '2026-01-05T00:00:00Z', 'author': {'login': 'ana'}}]}"))
+    assert there != fx_talk()
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_graph(FX_NOW, fx_repo([("pullRequest", fx_pull(12, []))])))
+    routes.push(fx_graph(FX_TALK, there))
+    routes.push(fx_on(core.Method.Post, "/pulls/12/reviews", fx_q("{'state': 'APPROVED'}"), 200))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let notes: Vec<core.Note> = [core.Note { target: core.NoteTarget.Reply(1), text: "Nice" }]
+        let again = core.Review { before: .Some(before), ..pw_review(notes, .Some(core.Vote.Approved)) }
+        let got = pw_send(core.Write.Review(again))?
+        let .Review(report) = got else { assert false; return }
+        assert report.complete()
+        assert pw_changes(GhAsked.asked()).len() == 1
+    }
+}
+
+test "votes are reviews" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_get("/pulls/12/reviews", fx_list([
+        fx_obj([("id", "5"), ("state", fx_s("APPROVED")), ("user", fx_q("{'login': 'ana'}"))]),
+        fx_obj([("id", "6"), ("state", fx_s("APPROVED")), ("user", fx_q("{'login': 'cleo'}"))]),
+        fx_obj([("id", "7"), ("state", fx_s("COMMENTED")), ("user", fx_q("{'login': 'ana'}"))]),
+    ])))
+    extra.push(fx_on(core.Method.Post, "/pulls/12/reviews", fx_q("{'state': 'CHANGES_REQUESTED'}"), 200))
+    extra.push(fx_on(core.Method.Put, "/pulls/12/reviews/5/dismissals", fx_q("{'state': 'DISMISSED'}"), 200))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let rejected = pw_send(core.Write.Vote { pr: fx_key(12), seen: 2, vote: core.Vote.Rejected })?
+        assert rejected == core.Receipt.Vote(core.Vote.Waiting)
+        let none = pw_send(core.Write.Vote { pr: fx_key(12), seen: 2, vote: core.Vote.NoVote })?
+        assert none == core.Receipt.Vote(core.Vote.NoVote)
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() >= 2
+        assert core.text_at(sent[0].2.clone(), "/event") == "REQUEST_CHANGES"
+        assert sent[1].1 == "/pulls/12/reviews/5/dismissals"
+    }
+}
+
+test "a thread is resolved by its own name" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_graph("mutation", fx_q("{'unresolveReviewThread': {'thread': {'isResolved': false}}}")))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let a = pw_send(core.Write.Thread { pr: fx_key(12), thread: 4, status: core.ThreadStatus.Active })?
+        assert a == core.Receipt.Thread(core.ThreadStatus.Active)
+        let b = pw_send(core.Write.Thread { pr: fx_key(12), thread: 4, status: core.ThreadStatus.Closed })?
+        assert b == core.Receipt.Thread(core.ThreadStatus.Fixed)
+        let c = try pw_send(core.Write.Thread { pr: fx_key(12), thread: 1, status: core.ThreadStatus.Fixed })
+        let .Err(conversation) = c else { assert false; return }
+        assert conversation.text().contains("conversation")
+        let d = try pw_send(core.Write.Thread { pr: fx_key(12), thread: 99, status: core.ThreadStatus.Fixed })
+        assert d.is_err()
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 1
+        assert pw_same(pw_child(pw_child(sent[0].2.clone(), "variables"), "input"), pw_json(fx_q("{'threadId': 'T_done'}")))
+        assert core.text_at(sent[0].2.clone(), "/query").contains("UnresolveReviewThreadInput!")
+    }
+}
+
+test "issues are linked in the description" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_on(core.Method.Patch, "/pulls/12", fx_q("{'number': 12}"), 200))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let other = core.Spot { place: core.Project { org: "github:acme/plans", project: "plans", account: "ana" }, id: 3 }
+        let adds: Vec<core.Spot> = [pw_spot(7), pw_spot(9), other]
+        let removes: Vec<core.Spot> = [pw_spot(7), pw_spot(8)]
+        let before: Vec<core.Row<u32>> = []
+        let got = pw_send(core.Write.LinkItems { pr: fx_key(12), add: adds, remove: removes, before: before })?
+        let .Links(rows) = got else { assert false; return }
+        assert rows[4] is .Failed(_)
+        let ids: Vec<u32> = []
+        for r in rows { ids.push(core.Row.done(r.clone()) ?? 0) }
+        assert ids.len() == 5 && ids[0] == 7 && ids[1] == 9 && ids[2] == 3 && ids[3] == 7
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 3
+        assert core.text_at(sent[0].2.clone(), "/body") == "Why.\n\nCloses #7\nCloses #9"
+        assert core.text_at(sent[1].2.clone(), "/body") == "Why.\n\nCloses #7\nCloses acme/plans#3"
+        assert core.text_at(sent[2].2.clone(), "/body") == "Why."
+    }
+}
+
+test "a new pull request asks for reviews and says when that failed" {
+    let made = fx_obj([("number", "13"), ("state", fx_s("open")), ("draft", "true"), ("mergeable", "null")])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_on(core.Method.Post, "/pulls", made, 201))
+    routes.push(fx_on(core.Method.Post, "/pulls/13/requested_reviewers", "{}", 201))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let got = pw_send(core.Write.CreatePr(pw_new_pr()))?
+        let .Pr(state) = got else { assert false; return }
+        assert state.id == 13 && state.draft && state.url == "https://github.com/acme/rocket/pull/13"
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 2
+        assert pw_same(sent[0].2.clone(), pw_json(fx_q("{'title': 'Add wings', 'head': 'wings', 'base': 'main', 'body': 'Why\\n\\nCloses #7\\nCloses #8', 'draft': true}")))
+        assert pw_same(sent[1].2.clone(), pw_json(fx_q("{'reviewers': ['cleo']}")))
+    }
+    let failing: Vec<GhRoute> = []
+    failing.push(fx_on(core.Method.Post, "/pulls", made, 201))
+    failing.push(fx_on(core.Method.Post, "/requested_reviewers", "{}", 422))
+    provide { core.Web.GhFake(failing, false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let r = try pw_send(core.Write.CreatePr(pw_new_pr()))
+        let .Err(error) = r else { assert false; return }
+        assert error.unsure() && error.text().contains("Pull request 13 is made")
+    }
+}
+
+test "an edit of a pull request checks the old words" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_on(core.Method.Patch, "/pulls/12", fx_q("{'number': 12, 'state': 'open'}"), 200))
+    extra.push(fx_graph("mutation", fx_q("{'convertPullRequestToDraft': {'pullRequest': {'isDraft': true}}}")))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let good = core.PrEdit {
+            title: .Some(core.Swap { old: "Add wings", new: "Wings" }),
+            description: .Some(core.Swap { old: "Why.\n\nCloses #7", new: "So" }),
+            target: .Some(core.Swap { old: "main", new: "dev" }),
+            draft: .Some(true),
+        }
+        let got = pw_send(core.Write.EditPr { pr: fx_key(12), edit: good })?
+        let .Pr(state) = got else { assert false; return }
+        assert state.draft
+        let stale = try pw_send(core.Write.EditPr { pr: fx_key(12), edit: core.PrEdit { title: .Some(core.Swap { old: "Other", new: "Wings" }) } })
+        let .Err(changed) = stale else { assert false; return }
+        assert changed == core.WriteError.Plan(core.PlanError.Changed("title"))
+        let nothing = try pw_send(core.Write.EditPr { pr: fx_key(12), edit: core.PrEdit { draft: .Some(false) } })
+        let .Err(same) = nothing else { assert false; return }
+        assert same == core.WriteError.Plan(core.PlanError.NoChanges)
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 2
+        assert pw_same(sent[0].2.clone(), pw_json(fx_q("{'title': 'Wings', 'body': 'So', 'base': 'dev'}")))
+        assert core.text_at(sent[1].2.clone(), "/variables/input/pullRequestId") == "PR_node"
+    }
+}
+
+test "reviewers are asked and taken back" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_on(core.Method.Post, "/pulls/12/requested_reviewers", "{}", 201))
+    extra.push(fx_on(core.Method.Delete, "/pulls/12/requested_reviewers", "{}", 200))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let _ = pw_send(core.Write.AddReviewer { pr: fx_key(12), person: pw_person("dora"), required: true })?
+        let _ = pw_send(core.Write.RemoveReviewer { pr: fx_key(12), person: pw_person("ana") })?
+        let again = try pw_send(core.Write.AddReviewer { pr: fx_key(12), person: pw_person("ana"), required: true })
+        let .Err(nothing) = again else { assert false; return }
+        assert nothing == core.WriteError.Plan(core.PlanError.NoChanges)
+        let own = try pw_send(core.Write.AddReviewer { pr: fx_key(12), person: pw_person("bob"), required: true })
+        let .Err(author) = own else { assert false; return }
+        assert author.text().contains("author")
+        let gave = try pw_send(core.Write.RemoveReviewer { pr: fx_key(12), person: pw_person("cleo") })
+        let .Err(reviewed) = gave else { assert false; return }
+        assert reviewed.text().contains("gave a review already")
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 2
+        assert sent[1].0 == core.Method.Delete && pw_same(sent[1].2.clone(), pw_json(fx_q("{'reviewers': ['ana']}")))
+    }
+}
+
+test "a merge names the commit that you saw" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_on(core.Method.Put, "/pulls/12/merge", fx_q("{'merged': true, 'sha': 'm'}"), 200))
+    extra.push(fx_on(core.Method.Delete, "/git/refs/heads/wings", "{}", 204))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let options = core.MergeOptions { delete_source: true, ..pw_merge(core.MergeStrategy.Squash) }
+        let got = pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, options) })?
+        let .Pr(state) = got else { assert false; return }
+        assert state.status == core.PrStatus.Completed
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 2
+        assert pw_same(sent[0].2.clone(), pw_json(fx_q("{'sha': 'sha2', 'merge_method': 'squash', 'commit_title': 'Add wings', 'commit_message': 'All of them'}")))
+        assert sent[1].1 == "/git/refs/heads/wings"
+    }
+    let refused: Vec<GhRoute> = []
+    refused.push(fx_on(core.Method.Put, "/pulls/12/merge", fx_q("{'merged': true, 'sha': 'm'}"), 200))
+    refused.push(fx_on(core.Method.Delete, "/git/refs/heads/wings", "{}", 403))
+    provide { core.Web.GhFake(pl_with(refused, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let options = core.MergeOptions { delete_source: true, ..pw_merge(core.MergeStrategy.Squash) }
+        let r = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, options) })
+        let .Err(e) = r else { assert false; return }
+        assert e.unsure() && e.text().contains("The pull request is merged")
+    }
+}
+
+test "a merge that is not ready sends nothing" {
+    let none: Vec<GhRoute> = []
+    provide { core.Web.GhFake(pl_with(none, [("isDraft", "true")]), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let r = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, pw_merge(core.MergeStrategy.Squash)) })
+        let .Err(e) = r else { assert false; return }
+        assert e == core.WriteError.Plan(core.PlanError.PrDraft)
+        assert pw_changes(GhAsked.asked()).is_empty()
+    }
+    provide { core.Web.GhFake(pl_with(none, [("mergeable", fx_s("CONFLICTING"))]), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let r = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, pw_merge(core.MergeStrategy.Squash)) })
+        let .Err(e) = r else { assert false; return }
+        assert e == core.WriteError.Plan(core.PlanError.PrConflict)
+        assert pw_changes(GhAsked.asked()).is_empty()
+    }
+    provide { core.Web.GhFake(pl_with(none, [("state", fx_s("MERGED"))]), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let r = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, pw_merge(core.MergeStrategy.Squash)) })
+        let .Err(e) = r else { assert false; return }
+        assert e == core.WriteError.Plan(core.PlanError.PrClosed)
+        assert pw_changes(GhAsked.asked()).is_empty()
+    }
+    provide { core.Web.GhFake(pl_with(none, [("headRepository", fx_q("{'nameWithOwner': 'bob/rocket'}"))]), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let newer = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(1, pw_merge(core.MergeStrategy.Squash)) })
+        let .Err(core.WriteError.NewPush(_)) = newer else { assert false; return }
+        let rebase = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, pw_merge(core.MergeStrategy.Rebase)) })
+        let .Err(strategy) = rebase else { assert false; return }
+        assert strategy == core.WriteError.Plan(core.PlanError.Strategy(core.MergeStrategy.Rebase))
+        let fork = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, core.MergeOptions { delete_source: true, ..pw_merge(core.MergeStrategy.Squash) }) })
+        assert fork is .Err(core.WriteError.Setup(_))
+        let unclosed = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, core.MergeOptions { close_items: false, ..pw_merge(core.MergeStrategy.Squash) }) })
+        assert unclosed is .Err(core.WriteError.Setup(_))
+        assert pw_changes(GhAsked.asked()).is_empty()
+    }
+    let red: Vec<GhRoute> = []
+    red.push(fx_graph(FX_NOW, fx_repo([("pullRequest", fx_pull(12, []))])))
+    red.push(fx_graph(FX_CHECKS, fx_checks("FAILURE", [])))
+    provide { core.Web.GhFake(red, false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let r = try pw_send(core.Write.Finish { pr: fx_key(12), how: pw_complete(2, pw_merge(core.MergeStrategy.Squash)) })
+        let .Err(core.WriteError.Policy(waiting)) = r else { assert false; return }
+        assert waiting[0].name == "CI / test"
+        assert pw_changes(GhAsked.asked()).is_empty()
+    }
+}
+
+test "auto complete, close and reopen" {
+    let extra: Vec<GhRoute> = []
+    extra.push(fx_graph("mutation", "{}"))
+    extra.push(fx_on(core.Method.Patch, "/pulls/12", fx_q("{'number': 12, 'state': 'closed', 'merged': false}"), 200))
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let got = pw_send(core.Write.Finish { pr: fx_key(12), how: core.Finish.AutoComplete { seen: 2, options: pw_merge(core.MergeStrategy.Squash) } })?
+        let .Pr(state) = got else { assert false; return }
+        let who: str = match state.auto_complete.clone() {
+            .Some(p) => p.unique,
+            .None => "",
+        }
+        assert who == "ana"
+        let _ = pw_send(core.Write.Finish { pr: fx_key(12), how: core.Finish.CancelAutoComplete })?
+        let abandoned = pw_send(core.Write.Finish { pr: fx_key(12), how: core.Finish.Abandon })?
+        let .Pr(closed) = abandoned else { assert false; return }
+        assert closed.status == core.PrStatus.Abandoned
+        let reopen = try pw_send(core.Write.Finish { pr: fx_key(12), how: core.Finish.Reactivate })
+        let .Err(e) = reopen else { assert false; return }
+        assert e == core.WriteError.Plan(core.PlanError.PrClosed)
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 3
+        assert core.text_at(sent[0].2.clone(), "/variables/input/expectedHeadOid") == "sha2"
+        assert pw_same(sent[2].2.clone(), pw_json(fx_q("{'state': 'closed'}")))
+    }
+    let reopening: Vec<GhRoute> = []
+    reopening.push(fx_on(core.Method.Patch, "/pulls/12", fx_q("{'number': 12, 'state': 'open'}"), 200))
+    provide { core.Web.GhFake(pl_with(reopening, [("state", fx_s("CLOSED"))]), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let _ = pw_send(core.Write.Finish { pr: fx_key(12), how: core.Finish.Reactivate })?
+        let sent = pw_changes(GhAsked.asked())
+        assert sent.len() == 1
+        assert pw_same(sent[0].2.clone(), pw_json(fx_q("{'state': 'open'}")))
+    }
+}
+
+test "a refused mutation says that nothing was written" {
+    let extra: Vec<GhRoute> = []
+    extra.push(GhRoute { method: core.Method.Post, part: "/graphql", words: "mutation", replies: [GhReply { body: fx_q("{'data': {'enablePullRequestAutoMerge': null}, 'errors': [{'type': 'UNPROCESSABLE', 'message': 'Auto merge is not allowed for this repository'}]}") }] })
+    provide { core.Web.GhFake(pl_with(extra, []), false), std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let r = try pw_send(core.Write.Finish { pr: fx_key(12), how: core.Finish.AutoComplete { seen: 2, options: pw_merge(core.MergeStrategy.Squash) } })
+        let .Err(e) = r else { assert false; return }
+        assert !e.unsure()
+        assert e.text().contains("Auto merge is not allowed") && e.text().contains("Nothing was written")
     }
 }

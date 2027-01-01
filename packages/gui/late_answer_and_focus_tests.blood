@@ -250,7 +250,219 @@ test "v marks a file read and goes to the next unread file, in the state" {
         assert app.reviewed.contains(0)
         // The diff of the window goes there when it is drawn next.
         assert app.diff.reveal == .Some((late_files(app)[2].path.clone(), .None))
+        // Shift+V takes the mark away again. The diff is at file 0, as after the scroll of the Rust test.
+        app.set_unread_only(true, mut tx)
+        app.diff.visible = .Some(late_files(app)[0].path.clone())
+        assert app.on_review_key(KeyPress { key: .Char { ch: 'V' } }, mut tx)
+        assert !app.reviewed.contains(0)
     }
+}
+
+priv fn late_remaining(mut app: App, text: str) {
+    if app.draft.take() is .Some(d) {
+        let next = move d
+        next.remaining = field_of(text)
+        app.draft = .Some(move next)
+    }
+}
+
+priv fn late_scene(name: str, mut tx: Tx) -> App needs { std.sys.Clock } {
+    let app = App.demo()
+    assert scene_apply(name, mut app, mut tx)
+    app
+}
+
+priv fn late_changes(app: App) -> u64 {
+    match app.review {
+        .Some(r) => r.changes.len(),
+        .None => 0,
+    }
+}
+
+priv fn late_item_url(app: App, index: u64) -> str {
+    core.item_page(app.items[index].org.clone(), app.items[index].project.clone(), app.items[index].id)
+}
+
+test "the detail follows the filter unless it has edits, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = App.demo()
+        app.select_item(5, mut tx)
+        app.set_filter(.Org, .Some("river-demo"), mut tx)
+        let index = app.selected_index() ?? 0
+        assert app.items[index].org == "river-demo"
+        assert app.visible.len() > 2 && app.visible[2] == index
+        late_remaining(mut app, "77")
+        app.set_filter(.Org, .Some("north-demo"), mut tx)
+        assert app.selected_index() == .Some(index)
+        assert app.is_outside()
+    }
+}
+
+test "a confirmed update goes to the next row, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_scene("work-selected", mut tx)
+        let index = app.selected_index() ?? 0
+        late_remaining(mut app, "6")
+        // A review expires, so its time must be the time of the app.
+        tx.now = app.now()
+        app.open_review(mut tx)
+        let item = match app.review {
+            .Some(r) => r.item.clone(),
+            .None => "",
+        }
+        assert item == app.item_key(index)
+        app.send_review(mut tx)
+        assert app.selected_index() == .Some(index + 1)
+    }
+}
+
+test "a change can be taken out of the update, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_scene("review-changes", mut tx)
+        let before = late_changes(app)
+        app.drop_change("Remaining", mut tx)
+        assert late_changes(app) == before - 1
+        assert !app.pending().any { c => c.field == "Remaining" }
+    }
+}
+
+test "unsent work is counted filtered and asked about, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = App.demo()
+        for at in [3u64, 7u64] {
+            app.select_item(at, mut tx)
+            late_remaining(mut app, "77")
+        }
+        app.select_item(1, mut tx)
+        assert app.edited_keys().len() == 2
+        assert app.unsent() == ["2 work items with unsent changes"]
+        app.show_edited(mut tx)
+        assert app.visible == [3, 7]
+        assert !app.may_leave(mut tx)
+        assert app.leaving
+        let clean = App.demo()
+        assert clean.may_leave(mut tx)
+    }
+}
+
+test "an id ignores filters and enter opens the only match, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = App.demo()
+        app.choose_project("river-demo/Lantern", mut tx)
+        app.set_filter(.State, .Some("Closed"), mut tx)
+        app.search = field_of(late_item_url(app, 5))
+        app.refilter(mut tx)
+        assert app.visible == [5]
+        assert app.ignores_filters()
+        assert app.search_key(KeyPress { key: .Enter }, mut tx)
+        assert app.screen == .Item && app.selected_index() == .Some(5)
+    }
+}
+
+test "the search field leads to the list, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = App.demo()
+        app.search = field_of("1234")
+        app.refilter(mut tx)
+        assert app.visible.len() == 3
+        assert app.search_key(KeyPress { key: .Enter }, mut tx)
+        assert app.screen == .Work
+        assert app.search_key(KeyPress { key: .Escape }, mut tx)
+        assert app.search.value.is_empty()
+    }
+}
+
+priv fn late_refreshes(tx: Tx) -> u64 {
+    let n: u64 = 0
+    for effect in tx.effects {
+        if effect is .Refresh { n += 1 }
+    }
+    n
+}
+
+test "a refresh keeps the selection and the edits, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = App.demo()
+        app.mode = .Live
+        app.refresher = true
+        app.select_item(9, mut tx)
+        late_remaining(mut app, "77")
+        app.select_item(5, mut tx)
+        let (key, edited) = (app.item_key(5), app.item_key(9))
+        app.sync_now(mut tx)
+        app.sync_now(mut tx)
+        assert late_refreshes(tx) == 1
+        assert app.visible.len() == ITEM_COUNT && app.refreshing
+        let (id, org) = (app.items[9].id, app.items[9].org.clone())
+        let fresh = snapshot()
+        // Rust: rotate_left(100), then a new revision of the item that was edited.
+        let turned: Vec<core.WorkItem> = []
+        let count = fresh.work_items.len()
+        for i in 0..count {
+            let item = fresh.work_items[(i + 100) % count].clone()
+            if item.id == id && item.org == org { item.rev += 1 }
+            turned.push(move item)
+        }
+        fresh.work_items = move turned
+        app.receive(move fresh, mut tx)
+        assert app.selected == .Some(key)
+        assert app.is_edited(edited) && app.server.contains(edited)
+        assert app.draft_of(edited).map({ move d => d.remaining.value.clone() }) == .Some("77")
+        assert !app.refreshing
+    }
+}
+
+test "a failed refresh keeps the old list, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = App.demo()
+        let broken = snapshot()
+        broken.work_items = []
+        broken.pull_requests = []
+        broken.errors = ["no network"]
+        app.receive(move broken, mut tx)
+        assert app.visible.len() == ITEM_COUNT
+        let notice = app.notice ?? ""
+        assert notice.contains("refresh failed")
+    }
+}
+
+test "copy gives the link or the id, in the state" {
+    provide { std.sys.Clock.Live } {
+        let tx = Tx {}
+        let app = late_scene("work-selected", mut tx)
+        let index = app.selected_index() ?? 0
+        let url = late_item_url(app, index)
+        let id = app.items[index].id
+        app.copy_link(mut tx)
+        let link = app.notice ?? ""
+        assert link.contains(url)
+        app.copy_id(mut tx)
+        let copied = app.notice ?? ""
+        assert copied.contains("Copied $id")
+    }
+}
+
+test "the clock and the focus of the window reach the state" {
+    let app = App.empty(.Demo, core.Day { days: 20487 })
+    app.notice = .Some("DEMO")
+    let tx = Tx {}
+    on_msg(mut app, Msg.Tick, mut tx)
+    assert app.notice == .Some("DEMO")
+    tx.now = 10000
+    on_msg(mut app, Msg.Tick, mut tx)
+    assert app.notice.is_none()
+    on_msg(mut app, Msg.Active(false), mut tx)
+    assert app.is_away()
+    on_msg(mut app, Msg.Active(true), mut tx)
+    assert !app.is_away()
 }
 
 // The tests below are not in the Rust file: they hold the way of each answer of the hub to the state.

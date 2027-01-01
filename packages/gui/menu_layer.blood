@@ -1,0 +1,237 @@
+/// The menu of a field: a list under the field, above the dialogs, with a search field when the service is searched.
+/// One menu is open at a time. The list, its keys and its place on the screen are PoraUI; the field is the kit.
+namespace gui
+
+const MENU_ROW_H: f32 = 32.0
+const MENU_ROWS: u64 = 8
+/// The width of a menu with a search field.
+const MENU_SEARCH_W: f32 = 380.0
+
+pub struct OpenMenu {
+    pub key: str
+    pub words: ui.TextField = ui.TextField {}
+    pub list: poraui.Collection
+    /// The items that the list has now.
+    pub mark: u64 = 0
+    /// Where the field is. The window sets it after the press, because only the window knows.
+    pub at: Option<ui.Rect> = .None
+}
+
+pub enum MenuMsg {
+    Open(str),
+    Words(ui.FieldChange),
+    List(poraui.ListEvent),
+    /// The arrow keys in the search field.
+    Step(bool),
+    /// Enter in the search field.
+    Take,
+    Close,
+}
+
+/// The field of the create form that a menu key names.
+priv fn menu_slot(key: str) -> Option<Slot> {
+    let slots: Vec<Slot> = [.NewAssignee, .NewSprint, .NewArea, .NewTag, .NewPriority]
+    for at in 0..20 { slots.push(.NewExtra(at)) }
+    for slot in slots {
+        if slot.key() == key { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn menu_items(s: App, key: str) -> Vec<poraui.Item> {
+    let out: Vec<poraui.Item> = []
+    if key == "create-kind" {
+        for kind in create_kinds() { out.push(poraui.Item { key: kind.clone(), label: kind.clone() }) }
+    } else if key == "create-project" {
+        for i in 0..s.projects.len() { out.push(poraui.Item { key: "${i}", label: core.place_name(s.projects[i].org, s.projects[i].project) }) }
+    } else if menu_slot(key) is .Some(slot) {
+        for c in s.options_for(slot) { out.push(poraui.Item { key: c.id.clone(), label: c.name.clone(), detail: c.about.clone() }) }
+    }
+    out
+}
+
+/// The option that the field has now.
+priv fn menu_current(s: App, key: str) -> str {
+    if key == "create-kind" {
+        return if s.create is .Some(form) { form.kind.clone() } else { "" }
+    }
+    if menu_slot(key) is .Some(slot) { return s.chosen(slot).0 }
+    ""
+}
+
+/// Gives the list the items of now. An answer of the service can change them while the menu is open.
+pub fn App.refresh_menu(mut s: App) {
+    let key = if s.menu is .Some(m) { m.key.clone() } else { return }
+    let items = menu_items(s, key)
+    let mark = items.hash()
+    if s.menu.take() is .Some(got) {
+        let m = move got
+        if m.mark != mark {
+            m.mark = mark
+            m.list.replace(move items)
+        }
+        s.menu = .Some(move m)
+    }
+}
+
+priv fn App.shut_menu(mut s: App) {
+    if s.menu is .Some(m) {
+        if menu_slot(m.key) is .Some(slot) { let _ = s.choosers.remove(slot) }
+    }
+    s.menu = .None
+    s.open_menu = .None
+}
+
+priv fn App.pick_menu(mut s: App, index: u64, mut tx: Tx) {
+    let (key, id) = if s.menu is .Some(m) {
+        match m.list.item(index) {
+            .Some(item) => (m.key.clone(), item.key.clone()),
+            .None => return,
+        }
+    } else { return }
+    s.shut_menu()
+    if key == "create-kind" {
+        s.set_create_kind(id, mut tx)
+    } else if key == "create-project" {
+        let at: Option<u64> = try std.num.parse_u64(id)
+        if at is .Some(n) { s.set_create_place(n, mut tx) }
+    } else if menu_slot(key) is .Some(slot) {
+        s.choose(slot, id, mut tx)
+    }
+    tx.focus(key)
+}
+
+pub fn on_menu(mut s: App, move msg: MenuMsg, mut tx: Tx) {
+    match move msg {
+        .Open(key) => {
+            let same = s.open_menu == .Some(key.clone())
+            s.shut_menu()
+            if same { return }
+            s.open_menu = .Some(key.clone())
+            if menu_slot(key) is .Some(slot) {
+                s.choosers.insert(slot, ComboboxState { open: true })
+                s.seek_choice(slot, mut tx)
+                tx.focus("menu-search")
+            }
+            let items = menu_items(s, key)
+            let mark = items.hash()
+            let list = poraui.Collection.new(move items, .Single)
+            list.selected = poraui.core.SelectedKeys.from_keys([menu_current(s, key)], .Single)
+            s.menu = .Some(OpenMenu { key, list: move list, mark })
+        },
+        .Words(change) => {
+            let open: Option<(str, ui.TextField)> = .None
+            if s.menu.take() is .Some(got) {
+                let m = move got
+                let _ = m.words.apply_change(change)
+                open = .Some((m.key.clone(), m.words.clone()))
+                s.menu = .Some(move m)
+            }
+            if open is .Some((key, words)) {
+                if menu_slot(key) is .Some(slot) {
+                    s.choosers.insert(slot, ComboboxState { open: true, query: words.clone() })
+                    s.seek_choice(slot, mut tx)
+                }
+            }
+            s.refresh_menu()
+        },
+        .List(event) => {
+            if event is .Pick(index) {
+                s.pick_menu(index, mut tx)
+                return
+            }
+            if s.menu.take() is .Some(got) {
+                let m = move got
+                let cmds = ui.Cmds.new<Msg>()
+                let _ = m.list.apply(event, mut cmds)
+                while cmds.pop() is .Some(effect) {
+                    if effect is .Focus(id) { tx.window.push(.FocusId(id)) }
+                }
+                s.menu = .Some(move m)
+            }
+        },
+        .Step(down) => menu_step(mut s, down),
+        .Take => {
+            let index: Option<u64> = if s.menu is .Some(m) { if m.list.active() is .Some(i) { .Some(i) } else { m.list.source(0) } } else { .None }
+            if index is .Some(i) { s.pick_menu(i, mut tx) }
+        },
+        .Close => {
+            let key = s.open_menu.clone()
+            s.shut_menu()
+            if key is .Some(name) { tx.focus(name) }
+        },
+    }
+}
+
+/// Moves the marked row, and the list with it when the row is out of view. The search field keeps the keyboard.
+priv fn menu_step(mut s: App, down: bool) {
+    if s.menu.take() is .Some(got) {
+        let m = move got
+        let n = m.list.len()
+        if n > 0 {
+            let at: Option<u64> = .None
+            for i in 0..n {
+                if m.list.source(i) == m.list.active() { at = .Some(i) }
+            }
+            let next = match at {
+                .Some(i) => if down { (i + 1) % n } else { (i + n - 1) % n },
+                .None => if down { 0 } else { n - 1 },
+            }
+            let top = next.to_f32() * MENU_ROW_H
+            let seen = MENU_ROWS.to_f32() * MENU_ROW_H
+            let from = m.list.scroll_offset()
+            let offset = if top < from { top } else if top + MENU_ROW_H > from + seen { top + MENU_ROW_H - seen } else { from }
+            let cmds = ui.Cmds.new<Msg>()
+            if m.list.source(next) is .Some(index) {
+                let _ = m.list.apply(.Navigate { index, target: ui.Id.none(), offset }, mut cmds)
+            }
+        }
+        s.menu = .Some(move m)
+    }
+}
+
+/// Keeps where the field of the open menu is. The window calls it after a frame. True when the menu can now be drawn.
+pub fn place_menu(mut s: App, scene: ui.Scene<Msg>) -> bool {
+    let key = if s.menu is .Some(m) { m.key.clone() } else { return false }
+    let .Some(i) = find_key(scene.slab.v.decl, key) else { return false }
+    let at = scene.rect_of(scene.slab.v.decl.id[i])
+    if s.menu.take() is .Some(got) {
+        let m = move got
+        let moved = match (m.at, at) {
+            (.Some(a), .Some(b)) => a.x != b.x || a.y != b.y || a.w != b.w,
+            (.None, .Some(_)) => true,
+            _ => false,
+        }
+        if moved { m.at = at }
+        s.menu = .Some(move m)
+        return moved
+    }
+    false
+}
+
+/// The open menu, above everything else.
+pub fn menu_layer(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let .Some(m) = s.menu.clone() else { return }
+    let .Some(at) = m.at else { return }
+    let slot = menu_slot(m.key)
+    let n = m.list.len()
+    let rows = std.num.clamp(n, 1u64, MENU_ROWS)
+    let list_h = rows.to_f32() * MENU_ROW_H
+    let height = list_h + 16.0 + (if slot.is_some() { 38.0 } else { 0.0 })
+    let width = if slot.is_some() { std.f32.max(at.w, MENU_SEARCH_W) } else { at.w }
+    let t = pora_theme(cx.theme)
+    poraui.popover(mut v, "menu", t, poraui.Popover { anchor: at, width, height, offset: 4.0, padding: 8.0 }, Msg.Menu(.Close)) { mut v =>
+        if slot is .Some(sl) {
+            kit.text_input(mut v, "menu-search", sl.hint(), m.words, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Menu(.Words(change)) })
+            v.on_key(.Down, ui.Mods {}, Msg.Menu(.Step(true)))
+            v.on_key(.Up, ui.Mods {}, Msg.Menu(.Step(false)))
+            v.on_key(.Enter, ui.Mods {}, Msg.Menu(.Take))
+            v.on_key(.Escape, ui.Mods {}, Msg.Menu(.Close))
+        }
+        if n == 0 {
+            kit.note(mut v, "menu-note", if slot is .Some(sl) { s.choice_note(sl) } else { "Nothing matches." }, cx.theme)
+        } else {
+            poraui.list_box(mut v, "menu-list", m.list, t, poraui.ListBox { row_height: MENU_ROW_H, rows: MENU_ROWS, surface: false, highlight_active: true }) { e => Msg.Menu(.List(e)) }
+        }
+    }
+}

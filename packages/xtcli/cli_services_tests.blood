@@ -1,0 +1,163 @@
+namespace xtcli
+
+// Tests of the command line with the services and the folders, in process: the commands run on temporary
+// folders that are passed as --config-dir and --data-dir, with a fake web and an empty credential store, so no
+// real account, token or server is used. Ported from crates/xtstack-cli/tests/cli_local_tests.rs and cli_services_tests.rs.
+
+/// The credential store of a test: it holds no token.
+pub layer core.Vault.Empty: core.Vault {
+    fn read_secret(name: str) -> Option<core.Secret> fails { core.VaultError } {
+        .None
+    }
+    fn write_secret(name: str, secret: core.Secret) fails { core.VaultError } {
+        fail core.VaultError { reason: "the test store keeps nothing" }
+    }
+    fn delete_secret(name: str) fails { core.VaultError } {
+        fail core.VaultError { reason: "the test store keeps nothing" }
+    }
+}
+
+/// A new folder for one test, under the temporary folder of the system. Nothing is removed afterwards.
+priv fn xs_temp(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let root: str = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let dir: str = std.path.join(root, "xtcli-${name}-${std.time.wall_ns()}")
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+/// The options of a test run: the two folders, and the output as JSON or text.
+priv fn xs_options(config: str, data: str, json: bool) -> Options {
+    Options {
+        org: .None,
+        project: .None,
+        account: .None,
+        team: .None,
+        config_dir: .Some(std.path.OsPath.from_str(config)),
+        data_dir: .Some(std.path.OsPath.from_str(data)),
+        json: json,
+        quiet: false,
+        yes: false,
+        dry_run: false,
+    }
+}
+
+test "paths reports the shared folders as json" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let config = xs_temp("paths")?
+            let ctx = Context.new(xs_options(config.clone(), config.clone(), true))?
+            let outcome: str = try { run_paths(ctx)?; "" } catch { std.sys.IoError { .. } => "io failure" }
+            Context.close(move ctx)
+            assert outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            let value = std.json.Value.parse(text)?
+            let shown: str = value.get("data")?.get("config")?.as_str() ?? ""
+            assert value.get("ok")?.as_bool() ?? false
+            assert shown == config
+        }
+    }
+}
+
+test "auth list is empty before login" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = xs_temp("list")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let ctx = Context.new(xs_options(config.clone(), config.clone(), true))?
+                let outcome: str = try { run_auth(AuthCmd.List, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure" }
+                Context.close(move ctx)
+                assert outcome == ""
+            }
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            let value = std.json.Value.parse(text)?
+            let holders: u64 = value.get("data")?.get("holders")?.len()
+            assert value.get("ok")?.as_bool() ?? false
+            assert holders == 0
+        }
+    }
+}
+
+test "config emails round trip" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let config = xs_temp("config")?
+            let set = Context.new(xs_options(config.clone(), config.clone(), true))?
+            let set_outcome: str = try { run_config(ConfigCmd.SetEmail { account: "alice@example.com", email: "a@example.com" }, set)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move set)
+            assert set_outcome == ""
+            std.sys.Stdio.Capture.clear_stdout()
+            let show = Context.new(xs_options(config.clone(), config.clone(), true))?
+            let show_outcome: str = try { run_config(ConfigCmd.Show, show)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move show)
+            assert show_outcome == ""
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            let value = std.json.Value.parse(text)?
+            let first = value.get("data")?.get("emails")?.at(0)?
+            let account: str = first.at(0)?.as_str() ?? ""
+            let email: str = first.at(1)?.as_str() ?? ""
+            assert account == "alice@example.com"
+            assert email == "a@example.com"
+        }
+    }
+}
+
+test "local commands never need a pat" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = xs_temp("local")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let ctx = Context.new(xs_options(config.clone(), config.clone(), true))?
+                let outcome: str = try { run_log(20, ctx)?; "" } catch { std.sys.IoError { .. } => "io failure" }
+                Context.close(move ctx)
+                assert outcome == ""
+            }
+        }
+    }
+}
+
+test "the login of a service asks for what the service needs" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = xs_temp("login")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let base = xs_options(config.clone(), config.clone(), false)
+                let jira = Context.new(Options { org: .Some("jira:example.atlassian.net/KEY"), ..base.clone() })?
+                let jira_text: str = try { run_auth(AuthCmd.Login { projects: [], pat_stdin: true, expires: .None }, jira)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure" }
+                Context.close(move jira)
+                assert jira_text.contains("pass --account with the email")
+                let github = Context.new(Options { org: .Some("github:octo/web"), ..base.clone() })?
+                let projects_text: str = try { run_auth(AuthCmd.Login { projects: ["api"], pat_stdin: true, expires: .None }, github)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure" }
+                Context.close(move github)
+                assert projects_text.contains("auth add-project")
+            }
+        }
+    }
+}
+
+test "commands for azure devops say so" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = xs_temp("azure")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let base = xs_options(config.clone(), config.clone(), false)
+                let ctx = Context.new(Options { org: .Some("github:octo/web"), ..base })?
+                let message: str = try { Context.azure_org(ctx)?; "" } catch { core.Problem { text } => text }
+                Context.close(move ctx)
+                assert message == "this command works with Azure DevOps only, and octo/web is on GitHub"
+            }
+        }
+    }
+}
+
+test "gui says that the app is not running when no channel answers" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Empty } {
+            let config = xs_temp("gui")?
+            let ctx = Context.new(xs_options(config.clone(), config.clone(), false))?
+            let args: GuiArgs = GuiArgs { focus: false, launch: false, no_wait: false, demo: false, command: GuiCmd.State }
+            let message: str = try { run_gui(args, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure", std.json.Bad { .. } => "json failure" }
+            Context.close(move ctx)
+            assert message == "XTStack is not running. Start it, or add --launch."
+        }
+    }
+}
