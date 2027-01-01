@@ -1,0 +1,598 @@
+namespace gitlab
+
+// Home for GitLab: what waits for you, with the facts that notifications compare. Ported from gitlab_home.rs.
+
+/// One problem of a read: its line for the user, the wait that GitLab asks for, and whether it is quiet.
+pub struct GlNote {
+    pub text: str
+    pub retry: Option<u32>
+    pub quiet: bool
+}
+
+/// A problem of an error, as a note.
+pub fn gl_note_of(error: core.AdoError, quiet: bool) -> GlNote {
+    let retry: Option<u32> = match error.retry_after {
+        .Some(s) => Option.Some(s.to_u32()),
+        .None => Option.None,
+    }
+    GlNote { text: core.AdoError.text(error), retry: retry, quiet: quiet }
+}
+
+/// The longer of two waits, where none is the shortest.
+pub fn gl_max_retry(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Option.None, other) => other,
+        (mine, Option.None) => mine,
+        (Option.Some(x), Option.Some(y)) => if x > y { Option.Some(x) } else { Option.Some(y) },
+    }
+}
+
+/// The identity of a desk for the home screen: its account, its id and the mails you gave.
+pub fn gl_identity(d: Desk, ask: core.HomeAsk) -> core.Me {
+    let emails: Vec<str> = []
+    for e in ask.emails.clone() {
+        if core.same_text(e.0.clone(), d.me.username.clone()) {
+            let mail = e.1.trim().lower()
+            if !mail.is_empty() { emails.push(mail.clone()) }
+        }
+    }
+    core.Me { org: d.org(), account: d.me.username.clone(), id: "${d.me.id}", emails: emails }
+}
+
+/// One line for each project. With more accounts, the best answer counts.
+pub fn gl_sources(desks: Vec<Desk>, refused: Vec<(core.Connection, core.AdoError)>, states: Vec<core.SourceState>) -> Vec<core.Source> {
+    let out: Vec<core.Source> = []
+    let n: u64 = 0
+    for d in move desks.clone() {
+        let state = states[n].clone()
+        n += 1
+        out = gl_add_source(move out, d.org(), d.me.username.clone(), state)
+    }
+    for r in move refused.clone() {
+        out = gl_add_source(move out, r.0.org.clone(), r.0.account.clone() ?? "", core.SourceState.Failed(core.AdoError.text(r.1)))
+    }
+    out
+}
+
+/// Adds an account to the source of its organization, or opens one.
+pub fn gl_add_source(move out: Vec<core.Source>, move org: str, move account: str, move state: core.SourceState) -> Vec<core.Source> {
+    let found = false
+    let result: Vec<core.Source> = []
+    for s in move out {
+        if !found && core.same_text(s.org.clone(), org.clone()) {
+            found = true
+            let accounts = s.accounts.clone()
+            accounts.push(account.clone())
+            let next = s.state.clone()
+            if s.state != core.SourceState.Ok && state == core.SourceState.Ok { next = core.SourceState.Ok }
+            result.push(core.Source { org: s.org.clone(), accounts: accounts, state: next })
+        } else {
+            result.push(s.clone())
+        }
+    }
+    if !found { result.push(core.Source { org: org, accounts: [account].to_vec(), state: state }) }
+    result
+}
+
+/// The current sprints of the chosen projects: from the last look unless a deep read is asked.
+pub fn gl_home_sprints(work: Vec<Desk>, ask: core.HomeAsk) -> (Vec<core.CurrentSprint>, Vec<GlNote>) needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let out: Vec<core.CurrentSprint> = []
+    let notes: Vec<GlNote> = []
+    match ask.before.clone() {
+        .Some(before) => {
+            if !ask.deep {
+                for s in before.sprints.clone() {
+                    let known = false
+                    for d in move work.clone() { if core.same_text(d.org(), s.place.org.clone()) { known = true } }
+                    if known { out.push(s.clone()) }
+                }
+                return (out, notes)
+            }
+        }
+        .None => {}
+    }
+    let reads = std.tasks.for_n_bounded(work.len(), core.WIDTH) { i => try gl_current_sprints(work[i].clone()) }
+    for i in 0..work.len() {
+        match reads[i].clone() {
+            .Ok(sprints) => {
+                for s in move sprints { out.push(core.CurrentSprint { place: work[i].place(), sprint: s }) }
+            }
+            .Err(e) => {
+                let expected = core.is_expected(e.clone())
+                notes.push(gl_note_of(e, expected))
+            }
+        }
+    }
+    (out, notes)
+}
+
+/// Your open issues, and those that were closed today, each as a watch.
+pub fn gl_home_issues(d: Desk, ask: core.HomeAsk) -> (Vec<core.ItemWatch>, Vec<GlNote>) needs { core.Web, std.tasks.Tasks } {
+    let reads = std.tasks.for_n_bounded(2, core.WIDTH) { i => gl_issue_list_read(d.clone(), ask.clone(), i) }
+    let notes: Vec<GlNote> = []
+    let values: Vec<std.json.Value> = []
+    match reads[0].clone() {
+        .Ok(v) => values = v,
+        .Err(e) => notes.push(gl_note_of(e, false)),
+    }
+    let done: Vec<std.json.Value> = []
+    match reads[1].clone() {
+        .Ok(v) => done = v,
+        .Err(e) => notes.push(gl_note_of(e, false)),
+    }
+    let since = core.millis(ask.since.clone()) ?? 0
+    for v in move done {
+        match core.millis(core.text_at(v.clone(), "/closed_at")) {
+            .Some(at) => if at >= since { values.push(v.clone()) },
+            .None => {}
+        }
+    }
+    let watches = std.tasks.for_n_bounded(values.len(), core.WIDTH) { i => gl_item_watch(d.clone(), values[i].clone(), ask.clone()) }
+    let out: Vec<core.ItemWatch> = []
+    for w in move watches {
+        match w.0.clone() {
+            .Some(watch) => out.push(watch.clone()),
+            .None => {}
+        }
+        for n in w.1.clone() { notes.push(n.clone()) }
+    }
+    (out, notes)
+}
+
+/// One read of the issues of the home: the open ones (0), or the ones closed since the last look (1).
+pub fn gl_issue_list_read(d: Desk, ask: core.HomeAsk, which: u64) -> Result<Vec<std.json.Value>, core.AdoError> needs { core.Web, std.tasks.Tasks } {
+    if which == 0 { return try gl_my_issues(d) }
+    if ask.since.is_empty() { return .Ok([]) }
+    try d.list("/issues?scope=all&state=closed&assignee_id=${d.me.id}&updated_after=${core.segment(ask.since)}&order_by=updated_at", "list closed issues")
+}
+
+/// A watch of one issue: its comments, its merge requests and who last changed it, as far as the last look knows them.
+pub fn gl_item_watch(d: Desk, value: std.json.Value, ask: core.HomeAsk) -> (Option<core.ItemWatch>, Vec<GlNote>) needs { core.Web, std.tasks.Tasks } {
+    let notes: Vec<GlNote> = []
+    let item = match gl_work_item(d.clone(), value.clone()) {
+        .Some(w) => w,
+        .None => return (Option.None, notes),
+    }
+    let old: Option<core.ItemWatch> = .None
+    match ask.before.clone() {
+        .Some(b) => {
+            let cand_items = b.items.clone()
+            for w in move cand_items {
+                if old is .None && w.item.id == item.id && core.same_text(w.item.org.clone(), item.org.clone()) { old = Option.Some(w) }
+            }
+        }
+        .None => {}
+    }
+    let comments = core.number_at(value.clone(), "/user_notes_count") ?? 0
+    let known = ask.marks.knows(item.org.clone())
+    let moved = match old.clone() {
+        .Some(o) => o.item.rev != item.rev,
+        .None => true,
+    }
+    // The comments are read only when their number grew since you saw them.
+    let grew = match ask.marks.comment_count(item.org.clone(), item.id) {
+        .Some(seen) => comments > seen,
+        .None => known && comments > 0,
+    }
+    let others: Option<Vec<core.Said>> = .None
+    let old_has_none = match old.clone() {
+        .Some(o) => o.others.is_none(),
+        .None => false,
+    }
+    if grew && (moved || old_has_none) {
+        match try gl_raw_notes(d.clone(), item.id) {
+            .Ok(all) => {
+                let said: Vec<core.Said> = []
+                for n in move all {
+                    if !gl_is_system(n.clone()) && !d.is_me(gl_sub(n.clone(), "author")) {
+                        said.push(core.Said { when: core.text_at(n.clone(), "/created_at"), mentions_me: gl_names(core.text_at(n.clone(), "/body"), d.me.username.clone()), by: core.text_at(n, "/author/name") })
+                    }
+                }
+                others = Option.Some(said)
+            }
+            .Err(e) => notes.push(gl_note_of(e, false)),
+        }
+    } else {
+        others = match old.clone() {
+            .Some(o) => if grew { o.others } else { Option.None },
+            .None => Option.None,
+        }
+    }
+    let prs: Option<Vec<core.LinkedPr>> = .None
+    if core.number_at(value.clone(), "/merge_requests_count") == Option.Some(0) {
+        prs = Option.Some(Vec.new<core.LinkedPr>())
+    } else if ask.deep || moved {
+        match try gl_linked(d.clone(), item.id) {
+            .Ok(p) => prs = Option.Some(p),
+            .Err(e) => notes.push(gl_note_of(e, false)),
+        }
+    } else {
+        prs = match old.clone() {
+            .Some(o) => o.prs,
+            .None => Option.None,
+        }
+    }
+    let changed_by: Option<str> = .None
+    if known && moved {
+        match gl_last_actor(d.clone(), item.id) {
+            .Some(pair) => {
+                if pair.0.id != "${d.me.id}" { changed_by = Option.Some(pair.0.name.clone()) }
+            }
+            .None => {}
+        }
+    } else {
+        changed_by = match old.clone() {
+            .Some(o) => o.changed_by,
+            .None => Option.None,
+        }
+    }
+    let closed = core.text_at(value, "/closed_at")
+    let category = gl_category(item.state.clone())
+    let done: Option<str> = if category == "Completed" { Option.Some(closed) } else { Option.None }
+    (Option.Some(core.ItemWatch { category: category, comments: comments, others: others, prs: prs, screenshot: Option.None, done: done, changed_by: changed_by, item: item }), notes)
+}
+
+/// The merge requests that are linked to an issue, as short rows.
+pub fn gl_linked(d: Desk, id: u32) -> Vec<core.LinkedPr> needs { core.Web } fails { core.AdoError } {
+    let found = d.list("/issues/${id}/related_merge_requests", "read the merge requests")?
+    let out: Vec<core.LinkedPr> = []
+    for m in move found {
+        let row = core.LinkedPr { org: gl_org_of(d.clone(), m.clone()), id: core.number_at(m.clone(), "/iid") ?? 0, status: Option.Some(gl_status(m.clone())), closed: gl_closed(m) }
+        if row.id > 0 { out.push(row.clone()) }
+    }
+    out
+}
+
+/// The time a merge request was closed or merged, when it was.
+pub fn gl_closed(value: std.json.Value) -> Option<str> {
+    for p in ["/merged_at", "/closed_at"] {
+        let when = core.text_at(value.clone(), p)
+        if !when.is_empty() { return Option.Some(when) }
+    }
+    Option.None
+}
+
+/// The mentions of the last days, as pairs of item and comment. A failure is a note.
+pub fn gl_home_mentions(d: Desk, since: i64) -> (Vec<(core.WorkItem, core.ItemComment)>, Vec<GlNote>) needs { core.Web, std.tasks.Tasks } {
+    match try gl_mentions(d, since) {
+        .Ok(v) => (v, []),
+        .Err(e) => ([], [gl_note_of(e, false)]),
+    }
+}
+
+/// The merge requests of the home: the open ones, and those merged since the last look.
+pub fn gl_home_pulls(d: Desk, found: core.Import, ask: core.HomeAsk) -> (Vec<core.PrWatch>, core.SourceState, Vec<GlNote>) needs { core.Web, std.tasks.Tasks } {
+    let notes: Vec<GlNote> = []
+    let routed = gl_is_routed(found.clone(), d.clone(), true)
+    let open = try gl_my_merge_requests(d.clone(), if ask.include_closed { "state=all" } else { "state=opened" })
+    let values: Vec<std.json.Value> = []
+    match open {
+        .Ok(v) => values = v,
+        .Err(e) => {
+            // Merge requests can be off in the project.
+            let expected = core.is_expected(e.clone())
+            let text = core.AdoError.text(e.clone())
+            notes.push(gl_note_of(e, expected))
+            let state = if expected { core.SourceState.NoCode } else { core.SourceState.Failed(text) }
+            return (Vec.new<core.PrWatch>(), state, notes)
+        }
+    }
+    if !ask.include_closed && !ask.since.is_empty() && routed {
+        let path = "/merge_requests?scope=all&state=merged&author_id=${d.me.id}&updated_after=${core.segment(ask.since)}&order_by=updated_at"
+        match try d.list(path, "list merged merge requests") {
+            .Ok(extra) => {
+                for v in move extra { values.push(v.clone()) }
+            }
+            .Err(e) => notes.push(gl_note_of(e, false)),
+        }
+    }
+    let seen: Vec<u32> = []
+    let kept: Vec<std.json.Value> = []
+    for v in move values {
+        let id = gl_iid(v.clone())
+        if !seen.contains(id) {
+            seen.push(id.clone())
+            kept.push(v.clone())
+        }
+    }
+    // One that was open at the last look and is not in the lists any more was merged, closed or given away.
+    let gone: Vec<u32> = []
+    for t in ask.marks.tracked() {
+        if core.same_text(t.0.clone(), d.org()) && !seen.contains(t.1) { gone.push(t.1) }
+    }
+    if routed {
+        let reads = std.tasks.for_n_bounded(gone.len(), core.WIDTH) { i => try gl_raw_merge_request(d.clone(), gone[i]) }
+        for r in move reads {
+            match r {
+                .Ok(v) => kept.push(v.clone()),
+                .Err(e) => notes.push(gl_note_of(e, false)),
+            }
+        }
+    }
+    let watched = std.tasks.for_n_bounded(kept.len(), core.WIDTH) { i => gl_watch(d.clone(), kept[i].clone(), ask.clone()) }
+    let out: Vec<core.PrWatch> = []
+    for w in move watched {
+        match w.0.clone() {
+            .Some(p) => out.push(p.clone()),
+            .None => {}
+        }
+        for n in w.1.clone() { notes.push(n.clone()) }
+    }
+    (out, core.SourceState.Ok, notes)
+}
+
+/// The reviewers of a listed merge request: the votes of the last look stay until they are read.
+pub fn gl_listed_reviewers(d: Desk, value: std.json.Value, old: Option<core.PrWatch>) -> Vec<core.Reviewer> {
+    let out: Vec<core.Reviewer> = []
+    for user in core.list_at(value, "reviewers") {
+        let person = gl_person(user.clone())
+        let vote = core.Vote.NoVote
+        match old.clone() {
+            .Some(o) => {
+                for r in o.reviewers {
+                    if r.person.id == person.id { vote = r.vote.clone() }
+                }
+            }
+            .None => {}
+        }
+        out.push(core.Reviewer { person: person, vote: vote, required: false, declined: false, me: d.is_me(.Some(user.clone())) })
+    }
+    out
+}
+
+/// One part of the watch of a merge request that is read at the same time: the votes, the whole merge request, or the threads.
+pub enum GlWatchPart {
+    Votes((Vec<core.Reviewer>, std.json.Value, Vec<core.AdoError>)),
+    Whole(Result<std.json.Value, core.AdoError>),
+    Talk(Result<Vec<core.PrThread>, core.AdoError>),
+}
+
+/// Reads one part of the watch.
+pub fn gl_watch_part(d: Desk, value: std.json.Value, id: u32, which: u64) -> GlWatchPart needs { core.Web, std.tasks.Tasks } {
+    if which == 0 { return GlWatchPart.Votes(gl_votes(d, value)) }
+    if which == 1 { return GlWatchPart.Whole(try gl_raw_merge_request(d, id)) }
+    GlWatchPart.Talk(try threads(d, id))
+}
+
+/// The watch of one merge request, as the home shows it. The reads of a merge request that is active and yours or reviewed are done again.
+pub fn gl_watch(d: Desk, value: std.json.Value, ask: core.HomeAsk) -> (Option<core.PrWatch>, Vec<GlNote>) needs { core.Web, std.tasks.Tasks } {
+    let notes: Vec<GlNote> = []
+    let pr = match pull_request(d.clone(), value.clone(), gl_unread_vote(d.clone(), value.clone())) {
+        .Some(p) => p,
+        .None => return (Option.None, notes),
+    }
+    let old: Option<core.PrWatch> = .None
+    match ask.before.clone() {
+        .Some(b) => {
+            let cand_prs = b.prs.clone()
+            for w in move cand_prs {
+                if old is .None && w.pr.id == pr.id && core.same_text(w.pr.org.clone(), pr.org.clone()) { old = Option.Some(w) }
+            }
+        }
+        .None => {}
+    }
+    let head = core.text_at(value.clone(), "/sha")
+    let kept_contributors: Option<core.PrWatch> = match old.clone() {
+        .Some(o) => if o.head == head && !head.is_empty() && o.pr.contributors_loaded { Option.Some(o) } else { Option.None },
+        .None => Option.None,
+    }
+    match kept_contributors {
+        .Some(o) => {
+            pr.main_contributor = o.pr.main_contributor.clone()
+            pr.main_contributor_commits = o.pr.main_contributor_commits
+            pr.contributors_loaded = true
+        }
+        .None => {
+            match try commits(d.clone(), pr.id) {
+                .Ok(all) => {
+                    let (name, count) = match core.main_contributor(all) {
+                        .Some(c) => (c.name.clone(), c.commits),
+                        .None => ("", 0u32),
+                    }
+                    pr.main_contributor = name
+                    pr.main_contributor_commits = count
+                    pr.contributors_loaded = true
+                }
+                .Err(e) => notes.push(gl_note_of(e, false)),
+            }
+        }
+    }
+    let mine = gl_is_mine(d.clone(), value.clone())
+    let project = match core.u64_at(value.clone(), "/project_id") {
+        .Some(p) => "${p}",
+        .None => "",
+    }
+    let creator = match gl_sub(value.clone(), "author") {
+        .Some(a) => gl_person(a).id,
+        .None => "",
+    }
+    let watch = core.PrWatch {
+        pr: pr.clone(),
+        status: pr.status.clone(),
+        creator: creator,
+        repo_id: project.clone(),
+        project_id: project,
+        head: head,
+        mine: mine,
+        auto_complete: pr.auto_complete,
+        reviewers: gl_listed_reviewers(d.clone(), value.clone(), old.clone()),
+        checks: match old.clone() { .Some(o) => o.checks, .None => Option.None },
+        threads: match old.clone() { .Some(o) => o.threads, .None => Option.None },
+        my_last: match old.clone() { .Some(o) => o.my_last, .None => Option.None },
+        pushed: match old.clone() { .Some(o) => o.pushed, .None => Option.None },
+        closed: gl_closed(value.clone()),
+    }
+    let reviewing = !mine && watch.reviewers.clone().any { r => r.me }
+    let id = watch.pr.id
+    let changed = false
+    for c in ask.changed.clone() {
+        if c.1 == id && core.same_text(c.0.clone(), watch.pr.org.clone()) { changed = true }
+    }
+    let read = ask.deep || changed || match old.clone() {
+        .Some(o) => o.pr.updated != watch.pr.updated && o.threads.is_none(),
+        .None => true,
+    }
+    if watch.status == core.PrStatus.Active && read && (mine || reviewing) {
+        let parts = std.tasks.for_n_bounded(3, core.WIDTH) { i => gl_watch_part(d.clone(), value.clone(), id, i) }
+        match parts[0].clone() {
+            .Votes(v) => {
+                for e in v.2.clone() { notes.push(gl_note_of(e, false)) }
+                watch.reviewers = v.0.clone()
+            }
+            _ => {}
+        }
+        match parts[2].clone() {
+            .Talk(r) => match r {
+                .Ok(talk) => {
+                    watch.pr.open_threads = open_count(talk.clone())
+                    watch.pr.threads_loaded = true
+                    watch.pr.updated = core.keep_later(watch.pr.updated.clone(), last_said(talk.clone()))
+                    watch.my_last = my_last(talk.clone())
+                    watch.threads = Option.Some(talk)
+                }
+                .Err(e) => notes.push(gl_note_of(e, false)),
+            },
+            _ => {}
+        }
+        match parts[1].clone() {
+            .Whole(r) => match r {
+                .Ok(whole) => {
+                    let settings = match try d.settings() {
+                        .Ok(s) => s,
+                        .Err(_) => std.json.Value.Null,
+                    }
+                    let approved = match parts[0].clone() {
+                        .Votes(v) => v.1,
+                        _ => std.json.Value.Null,
+                    }
+                    watch.checks = Option.Some(checks(whole, settings, approved))
+                }
+                .Err(e) => notes.push(gl_note_of(e, false)),
+            },
+            _ => {}
+        }
+        if reviewing && watch.my_last.is_some() {
+            match try versions(d.clone(), id) {
+                .Ok(turns) => {
+                    watch.pushed = if turns.len() > 1 { Option.Some(turns[turns.len() - 1].when.clone()) } else { Option.None }
+                }
+                .Err(e) => notes.push(gl_note_of(e, false)),
+            }
+        }
+    } else {
+        match old.clone() {
+            .Some(o) => {
+                watch.pr.open_threads = o.pr.open_threads
+                watch.pr.threads_loaded = o.pr.threads_loaded
+            }
+            .None => {}
+        }
+    }
+    let me_vote: Option<core.Vote> = .None
+    for r in watch.reviewers.clone() {
+        if me_vote is .None && r.me { me_vote = Option.Some(r.vote.clone()) }
+    }
+    watch.pr.my_vote = match me_vote {
+        .Some(v) => Option.Some(v),
+        .None => watch.pr.my_vote.clone(),
+    }
+    (Option.Some(watch), notes)
+}
+
+/// The home of GitLab: what waits for you, with the notes of the reads that failed.
+pub fn gl_home(found: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let lines: Vec<str> = []
+    for p in found.problems.clone() { lines.push(p.clone()) }
+    let notes: Vec<GlNote> = []
+    let connections: Vec<core.Connection> = []
+    for c in found.connections.clone() { connections.push(c.clone()) }
+    let (desks, refused) = gl_sorted(found.clone(), connections, true)
+    for r in move refused.clone() { notes.push(gl_note_of(r.1, false)) }
+    let me: Vec<core.Me> = []
+    for d in move desks.clone() { me.push(gl_identity(d.clone(), ask.clone())) }
+    let work: Vec<Desk> = []
+    for d in move desks.clone() {
+        if !ask.prs_only && gl_is_routed(found.clone(), d.clone(), false) { work.push(d.clone()) }
+    }
+    // The sprints, the issues, the mentions and the merge requests, each read for all projects at once.
+    let sprints_read = gl_home_sprints(work.clone(), ask.clone())
+    let listed = std.tasks.for_n_bounded(work.len(), core.WIDTH) { i => gl_home_issues(work[i].clone(), ask.clone()) }
+    let since = core.now_ms() - 7 * 86400000
+    let others = std.tasks.for_n_bounded(work.len(), core.WIDTH) { i => gl_home_mentions(work[i].clone(), since) }
+    let pulls = std.tasks.for_n_bounded(desks.len(), core.WIDTH) { i => gl_home_pulls(desks[i].clone(), found.clone(), ask.clone()) }
+    for n in sprints_read.1.clone() { notes.push(n.clone()) }
+    let data = core.HomeData { sprints: sprints_read.0, ..core.HomeData {} }
+    // Merge requests: one row for each, in the order of the reads.
+    let seen: Vec<str> = []
+    for pl in move pulls.clone() {
+        for w in pl.0.clone() {
+            let key = "${w.pr.org.lower()}/${w.pr.id}"
+            if !seen.contains(key.clone()) {
+                seen.push(key.clone())
+                data.prs.push(w.clone())
+            }
+        }
+    }
+    // Issues: one row for each, in the order of the reads.
+    let seen_items: Vec<str> = []
+    for l in move listed.clone() {
+        for w in l.0.clone() {
+            let key = "${w.item.org.lower()}/${w.item.id}"
+            if !seen_items.contains(key.clone()) {
+                seen_items.push(key.clone())
+                data.items.push(w.clone())
+            }
+        }
+    }
+    for l in move others.clone() {
+        for pair in l.0.clone() {
+            let item = pair.0.clone()
+            let said = core.Said { when: pair.1.when.clone(), mentions_me: true, by: pair.1.author.name.clone() }
+            let done = false
+            for w in data.mentions.clone() {
+                if !done && w.item.id == item.id && core.same_text(w.item.org.clone(), item.org.clone()) {
+                    done = true
+                }
+            }
+            // Several mentions in one issue are one row.
+            let placed = false
+            let rows: Vec<core.ItemWatch> = []
+            for w in data.mentions.clone() {
+                if !placed && w.item.id == item.id && w.item.org == item.org {
+                    let all = match w.others.clone() {
+                        .Some(a) => a,
+                        .None => [],
+                    }
+                    let row = w.clone()
+                    if !all.contains(said.clone()) { all.push(said.clone()) }
+                    row.others = Option.Some(all)
+                    rows.push(row.clone())
+                    placed = true
+                } else {
+                    rows.push(w.clone())
+                }
+            }
+            if placed {
+                data.mentions = rows
+            } else if !seen_items.contains("${item.org.lower()}/${item.id}") {
+                data.mentions.push(core.ItemWatch { category: gl_category(item.state.clone()), comments: 0, others: Option.Some([said].to_vec()), prs: Option.None, screenshot: Option.None, done: Option.None, changed_by: Option.None, item: item.clone() })
+            }
+        }
+    }
+    let states: Vec<core.SourceState> = []
+    for pl in move pulls.clone() { states.push(pl.1.clone()) }
+    for pl in move pulls.clone() { for n in pl.2.clone() { notes.push(n.clone()) } }
+    for l in move listed { for n in l.1 { notes.push(n.clone()) } }
+    for l in move others { for n in l.1 { notes.push(n.clone()) } }
+    data.sources = gl_sources(desks, refused, states)
+    for one in move me {
+        if !data.me.contains(one.clone()) { data.me.push(one.clone()) }
+    }
+    let retry: Option<u32> = Option.None
+    for n in move notes.clone() {
+        retry = gl_max_retry(retry, n.retry.clone())
+        if !n.quiet && !lines.contains(n.text.clone()) { lines.push(n.text.clone()) }
+    }
+    data.problems = lines
+    core.HomeLoad { data: data, retry_after: retry }
+}

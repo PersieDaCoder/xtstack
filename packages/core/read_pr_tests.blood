@@ -1,0 +1,302 @@
+namespace core
+
+priv fn pr_client() -> Client { Client.new(Secret.new("tok-code"), "contoso", "code@example.com") }
+
+priv fn pr_session() -> Session {
+    Session {
+        connection: Connection { key: "main", org: "contoso", project: "Web App", token: Secret.new("tok-code"), account: .None },
+        identity: Identity { id: "id-code", sign_in_name: "code@example.com", display_name: "Code" },
+        client: pr_client(),
+    }
+}
+
+priv fn pr_fixture() -> PullRequest {
+    PullRequest {
+        org: "contoso", project: "Web App", repo: "Web App", account: "code@example.com", id: 7, title: "Fix", author: "Work",
+        source_branch: "feat", target_branch: "main", created: "2026-02-01T08:00:00Z", updated: "2026-02-02T08:00:00Z",
+        status: .Active, draft: false, auto_complete: false, my_vote: .None, required: false, conflicts: false,
+        open_threads: 0, threads_loaded: false, main_contributor: "", main_contributor_commits: 0, contributors_loaded: false,
+    }
+}
+
+priv const PR_ROOT: str = "https://dev.azure.com/contoso/_apis/git/repositories/repo-guid/pullRequests/7"
+
+test "conflict files are sorted, unique and named with their kind" {
+    let body = "{\"count\":6,\"value\":[{\"conflictPath\":\"/src/z.ts\",\"conflictType\":\"edit\"},{\"conflictPath\":\"/src/a.ts\",\"conflictType\":\"edit\"},{\"conflictPath\":\"src/a.ts\",\"conflictType\":\"edit\"},{\"conflictPath\":\"/\",\"originalPath\":\"/docs/readme.md\",\"conflictType\":\"delete\"},{\"originalPath\":\"/lib/fallback.rs\",\"conflictType\":\"add\"},{\"conflictType\":\"edit\"}]}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let got = conflicts_of(pr_client(), "$PR_ROOT/conflicts?api-version=7.1")?
+        assert got.total == 6
+        assert got.files.len() == 4
+        assert got.files[0] == PrConflict { path: "docs/readme.md", kind: "delete" }
+        assert got.files[1] == PrConflict { path: "lib/fallback.rs", kind: "add" }
+        assert got.files[2] == PrConflict { path: "src/a.ts", kind: "edit" }
+        assert got.files[3] == PrConflict { path: "src/z.ts", kind: "edit" }
+        assert FakeWeb.asked()[0].url == "$PR_ROOT/conflicts?api-version=7.1"
+    }
+}
+
+test "conflict files stop at 500 and the total stays" {
+    let parts: Vec<str> = []
+    for i in 0..600 {
+        let n = if i < 10 { "000$i" } else if i < 100 { "00$i" } else if i < 1000 { "0$i" } else { "$i" }
+        parts.push("{\"conflictPath\":\"/f/$n.txt\",\"conflictType\":\"edit\"}")
+    }
+    let body = "{\"count\":600,\"value\":[${std.text.join(parts, ",")}]}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let got = conflicts_of(pr_client(), "$PR_ROOT/conflicts?api-version=7.1")?
+        assert got.files.len() == 500
+        assert got.total == 600
+        assert got.files[0].path == "f/0000.txt"
+        assert got.files[499].path == "f/0499.txt"
+    }
+}
+
+test "a change keeps the object ids that are full hexadecimal" {
+    let edit = std.json.Value.parse("{\"changeType\":\"edit\",\"item\":{\"path\":\"/src/a.ts\",\"originalObjectId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"objectId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}")?
+    let got = change(edit) ?? Change { path: "", old: .None, new: .None }
+    assert got.path == "src/a.ts"
+    assert got.old == .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert got.new == .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    let folder = std.json.Value.parse("{\"changeType\":\"add\",\"item\":{\"path\":\"/dir\",\"isFolder\":true}}")?
+    assert change(folder) is .None
+    let renamed = std.json.Value.parse("{\"changeType\":\"rename\",\"item\":{\"path\":\"/new.ts\",\"objectId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}")?
+    assert (change(renamed) ?? Change { path: "", old: .None, new: .None }) == Change { path: "new.ts", old: .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), new: .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") }
+}
+
+test "the detail of a pull request reads its files and threads" {
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "/iterations?", reply: FakeReply { body: "{\"value\":[{\"id\":1},{\"id\":2}]}" } })
+    routes.push(FakeRoute { part: "/iterations/2/changes", reply: FakeReply { body: "{\"changeEntries\":[{\"changeType\":\"edit\",\"item\":{\"path\":\"/src/a.ts\",\"originalObjectId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"objectId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}},{\"changeType\":\"add\",\"item\":{\"path\":\"/src/new.ts\",\"objectId\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}]}" } })
+    routes.push(FakeRoute { part: "blobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", reply: FakeReply { body: "one\n" } })
+    routes.push(FakeRoute { part: "blobs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", reply: FakeReply { body: "two\n" } })
+    routes.push(FakeRoute { part: "/threads?", reply: FakeReply { body: "{\"value\":[{\"id\":1,\"status\":\"active\",\"lastUpdatedDate\":\"2026-02-09T12:00:00Z\",\"threadContext\":{\"filePath\":\"/src/a.ts\",\"rightFileStart\":{\"line\":3}},\"comments\":[{\"id\":1,\"content\":\"Why?\",\"publishedDate\":\"2026-02-09T12:00:00Z\",\"author\":{\"id\":\"id-work\",\"displayName\":\"Work\"}}]},{\"id\":2,\"status\":\"fixed\",\"threadContext\":{\"filePath\":\"/src/a.ts\",\"leftFileStart\":{\"line\":9}},\"comments\":[{\"id\":1,\"content\":\"Done\",\"publishedDate\":\"2026-02-08T12:00:00Z\"}]}]}" } })
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let detail = pr_detail_of(pr_session(), pr_fixture(), .None, Limits {})?
+        assert detail.files.len() == 2
+        assert detail.files[0] == ChangedFile { path: "src/a.ts", old_text: "one\n", new_text: "two\n" }
+        assert detail.files[1] == ChangedFile { path: "src/new.ts", old_text: "", new_text: "two\n" }
+        assert detail.from == 0 && detail.seen == 2
+        assert detail.threads.len() == 2
+        assert detail.threads[0].line == .Some(3)
+        assert detail.threads[1].side == .Old
+        assert detail.pr.open_threads == 1
+        assert detail.pr.threads_loaded
+        assert detail.pr.updated == "2026-02-09T12:00:00Z"
+        assert detail.errors.is_empty()
+    }
+}
+
+test "the later of two times is kept and a blank one never wins" {
+    assert keep_later("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z") == "2026-01-02T00:00:00Z"
+    assert keep_later("2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z") == "2026-01-02T00:00:00Z"
+    assert keep_later("2026-01-02T00:00:00Z", "") == "2026-01-02T00:00:00Z"
+    assert keep_later("", "2026-01-02T00:00:00Z") == "2026-01-02T00:00:00Z"
+    assert keep_later("", "") == ""
+}
+
+test "vote numbers and thread states have their names" {
+    assert vote(10) == .Approved
+    assert vote(5) == .ApprovedWithSuggestions
+    assert vote(-5) == .Waiting
+    assert vote(-10) == .Rejected
+    assert vote(0) == .NoVote
+    assert status("fixed") == .Fixed
+    assert status("something new") == .Closed
+}
+
+priv fn pr_value_text() -> str {
+    "{\"pullRequestId\":7,\"repository\":{\"id\":\"repo-guid\",\"name\":\"Web App\",\"project\":{\"id\":\"p\",\"name\":\"Web App\"}},\"title\":\"Fix\",\"createdBy\":{\"id\":\"id-work\",\"displayName\":\"Work\"},\"sourceRefName\":\"refs/heads/feat\",\"targetRefName\":\"refs/heads/main\",\"creationDate\":\"2026-02-01T08:00:00Z\",\"status\":\"active\",\"mergeStatus\":\"conflicts\",\"reviewers\":[{\"id\":\"id-code\",\"vote\":10,\"isRequired\":true}]}"
+}
+
+test "a pull request of a reply is read for the session that reviews it" {
+    let value = std.json.Value.parse(pr_value_text())?
+    let pr = pull_request(value, [pr_session()], pr_session()) ?? pr_fixture()
+    assert pr.id == 7
+    assert pr.account == "code@example.com"
+    assert pr.project == "Web App"
+    assert pr.source_branch == "feat"
+    assert pr.target_branch == "main"
+    assert pr.my_vote == .Some(.Approved)
+    assert pr.required
+    assert pr.conflicts
+    assert pr.updated == "2026-02-01T08:00:00Z"
+}
+
+test "statuses keep the newest of each context, sorted by name" {
+    let body = "{\"value\":[{\"id\":1,\"context\":{\"genre\":\"ci\",\"name\":\"build\"},\"state\":\"failed\",\"targetUrl\":\"https://x/1\"},{\"id\":3,\"context\":{\"genre\":\"ci\",\"name\":\"build\"},\"state\":\"succeeded\",\"targetUrl\":\"https://x/3\"},{\"id\":2,\"context\":{\"genre\":\"qa\",\"name\":\"tests\"},\"state\":\"pending\"}]}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let got = statuses(pr_session(), PR_ROOT)?
+        assert got.len() == 2
+        assert got[0].id == "status:ci/build"
+        assert got[0].state == .Approved
+        assert got[0].url == .Some("https://x/3")
+        assert got[1].id == "status:qa/tests"
+        assert got[1].state == .Queued
+        assert got[1].url is .None
+    }
+}
+
+test "the merge strategies follow the policy of the target branch" {
+    let value = std.json.Value.parse("{\"repository\":{\"id\":\"r\",\"project\":{\"id\":\"p\"}},\"targetRefName\":\"refs/heads/main\"}")?
+    let body = "{\"value\":[{\"type\":{\"id\":\"fa4e907d-c16b-4a4c-9dfa-4916e5d171ab\"},\"isEnabled\":true,\"isBlocking\":true,\"isDeleted\":false,\"settings\":{\"useSquashMerge\":true}}]}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        assert strategies(pr_session(), value)? == [MergeStrategy.Squash]
+    }
+}
+
+test "work items linked to a pull request are read as numbers" {
+    let body = "{\"value\":[{\"id\":\"12\"},{\"id\":13}]}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        assert work_item_ids(pr_session(), PR_ROOT)? == [12, 13]
+    }
+}
+
+test "threads with activity give the latest time of a live comment" {
+    let body = "{\"value\":[{\"id\":1,\"lastUpdatedDate\":\"2026-03-01T00:00:00Z\",\"comments\":[{\"id\":1,\"content\":\"x\",\"publishedDate\":\"2026-03-02T00:00:00Z\",\"commentType\":\"text\"}]},{\"id\":2,\"isDeleted\":true,\"lastUpdatedDate\":\"2027-01-01T00:00:00Z\"}]}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let (threads, latest) = threads_with_activity(pr_client(), "$PR_ROOT/threads?api-version=7.1")?
+        assert threads.len() == 1
+        assert threads[0].id == 1
+        assert latest == "2026-03-02T00:00:00Z"
+    }
+}
+
+test "a list of pull requests asks by identity and by project" {
+    let body = "{\"value\":[{\"pullRequestId\":1},{\"pullRequestId\":2}]}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let found = pull_requests_in_status(pr_session(), .Some("Web App"), "id-code", "reviewerId", "active")?
+        assert found.len() == 2
+        assert FakeWeb.asked()[0].url == "https://dev.azure.com/contoso/Web%20App/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.reviewerId=id-code&$$top=200&$$skip=0&api-version=7.1"
+    }
+}
+
+priv fn pr_import() -> Import {
+    Import { connections: [Connection { key: "main", org: "contoso", project: "Web App", token: Secret.new("tok-code"), account: .None }] }
+}
+
+test "repositories of a project are read by name, without the disabled ones" {
+    let repos = "{\"value\":[{\"id\":\"r2\",\"name\":\"zeta\",\"project\":{\"id\":\"p\"},\"defaultBranch\":\"refs/heads/main\"},{\"id\":\"r1\",\"name\":\"Alpha\",\"project\":{\"id\":\"p\"},\"defaultBranch\":\"refs/heads/dev\"},{\"id\":\"r3\",\"name\":\"old\",\"isDisabled\":true}]}"
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"authenticatedUser\":{\"id\":\"id-code\",\"providerDisplayName\":\"Code\",\"properties\":{\"Account\":{\"$$value\":\"code@example.com\"}}}}" } })
+    routes.push(FakeRoute { part: "/_apis/git/repositories", reply: FakeReply { body: repos } })
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let got = load_repos(pr_import(), Project { org: "contoso", project: "Web App", account: "" })?
+        assert got.len() == 2
+        assert got[0] == Repo { id: "r1", name: "Alpha", project_id: "p", default_branch: "dev" }
+        assert got[1].name == "zeta"
+    }
+}
+
+test "branches are filtered by the words that were typed" {
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"authenticatedUser\":{\"id\":\"id-code\",\"providerDisplayName\":\"Code\",\"properties\":{\"Account\":{\"$$value\":\"code@example.com\"}}}}" } })
+    routes.push(FakeRoute { part: "/refs?", reply: FakeReply { body: "{\"value\":[{\"name\":\"refs/heads/feat/x\",\"objectId\":\"c1\"}]}" } })
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let got = load_branches(pr_import(), Project { org: "contoso", project: "Web App", account: "" }, "Web App", " feat ")?
+        assert got == [Branch { name: "feat/x", commit: "c1" }]
+        assert FakeWeb.asked()[1].url == "https://dev.azure.com/contoso/Web%20App/_apis/git/repositories/Web%20App/refs?filter=heads/&filterContains=feat&$$top=1000&api-version=7.1"
+    }
+}
+
+test "builds of a pull request are read with their page" {
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"authenticatedUser\":{\"id\":\"id-code\",\"providerDisplayName\":\"Code\",\"properties\":{\"Account\":{\"$$value\":\"code@example.com\"}}}}" } })
+    routes.push(FakeRoute { part: "/_apis/build/builds", reply: FakeReply { body: "{\"value\":[{\"id\":5,\"buildNumber\":\"20261231.1\",\"status\":\"completed\",\"result\":\"succeeded\",\"definition\":{\"name\":\"CI\"}}]}" } })
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let key = PrKey { place: Project { org: "contoso", project: "Web App", account: "" }, repo: "Web App", id: 7 }
+        let got = load_builds(pr_import(), key)?
+        assert got.len() == 1
+        assert got[0].url == "https://dev.azure.com/contoso/Web%20App/_build/results?buildId=5"
+        assert got[0].name == "CI"
+        assert FakeWeb.asked()[1].url == "https://dev.azure.com/contoso/Web%20App/_apis/build/builds?branchName=refs/pull/7/merge&$$top=20&api-version=7.1"
+    }
+}
+
+test "the main contributor of each pull request is read on its own" {
+    let commits = "{\"value\":[{\"commitId\":\"1\",\"author\":{\"name\":\"Ana\",\"email\":\"ANA@x.com\",\"date\":\"2026-01-01T00:00:00Z\"}},{\"commitId\":\"2\",\"author\":{\"name\":\"Ana\",\"email\":\"ana@x.com\",\"date\":\"2026-01-02T00:00:00Z\"}}]}"
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"authenticatedUser\":{\"id\":\"id-code\",\"providerDisplayName\":\"Code\",\"properties\":{\"Account\":{\"$$value\":\"code@example.com\"}}}}" } })
+    routes.push(FakeRoute { part: "/pullRequests/7/commits", reply: FakeReply { body: commits } })
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let key = PrKey { place: Project { org: "contoso", project: "Web App", account: "" }, repo: "Web App", id: 7 }
+        let got = load_contributors(pr_import(), [key.clone()])
+        assert got.len() == 1
+        assert got[0].who == .Ok(.Some(Contributor { name: "Ana", commits: 2 }))
+    }
+}
+
+test "the overview of a pull request reads its conflicts and its commits" {
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"authenticatedUser\":{\"id\":\"id-code\",\"providerDisplayName\":\"Code\",\"properties\":{\"Account\":{\"$$value\":\"code@example.com\"}}}}" } })
+    routes.push(FakeRoute { part: "pullrequests/7?", reply: FakeReply { body: pr_value_text() } })
+    routes.push(FakeRoute { part: "policy/evaluations", reply: FakeReply { body: "{\"value\":[]}" } })
+    routes.push(FakeRoute { part: "/statuses?", reply: FakeReply { body: "{\"value\":[]}" } })
+    routes.push(FakeRoute { part: "/commits?", reply: FakeReply { body: "{\"value\":[{\"commitId\":\"1\",\"author\":{\"name\":\"Ana\",\"email\":\"a@x.com\",\"date\":\"2026-01-01T00:00:00Z\"}}]}" } })
+    routes.push(FakeRoute { part: "/iterations?", reply: FakeReply { body: "{\"value\":[{\"id\":1,\"createdDate\":\"2026-02-01T08:00:00Z\",\"author\":{\"id\":\"id-work\",\"displayName\":\"Work\"},\"sourceRefCommit\":{\"commitId\":\"c1\"}}]}" } })
+    routes.push(FakeRoute { part: "/workitems?", reply: FakeReply { body: "{\"value\":[]}" } })
+    routes.push(FakeRoute { part: "policy/configurations", reply: FakeReply { body: "{\"value\":[]}" } })
+    routes.push(FakeRoute { part: "/threads?", reply: FakeReply { body: "{\"value\":[]}" } })
+    routes.push(FakeRoute { part: "/conflicts?", reply: FakeReply { body: "{\"count\":1,\"value\":[{\"conflictPath\":\"/src/a.ts\",\"conflictType\":\"edit\"}]}" } })
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let key = PrKey { place: Project { org: "contoso", project: "Web App", account: "code@example.com" }, repo: "Web App", id: 7 }
+        let o = load_overview(pr_import(), key)?
+        assert o.pr.id == 7
+        assert o.merge == "conflicts"
+        assert o.conflicts.total == 1
+        assert o.conflicts.files[0] == PrConflict { path: "src/a.ts", kind: "edit" }
+        assert o.pr.main_contributor == "Ana"
+        assert o.pr.contributors_loaded
+        assert o.iterations.len() == 1
+        assert o.strategies.len() == 4
+        assert o.reviewers.len() == 1
+        assert o.reviewers[0].me
+        assert o.url == "https://dev.azure.com/contoso/Web%20App/_git/Web%20App/pullrequest/7"
+        assert o.notes.is_empty()
+    }
+}
+
+test "a compare needs an older iteration on the left" {
+    provide { std.tasks.PoolTasks, Web.Fake([], []) } {
+        let r = try load_compare(pr_import(), pr_fixture(), 3, 2, Limits {})
+        assert r == .Err(problem("Choose an older iteration on the left."))
+    }
+}
+
+test "boards keep the states of each column" {
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"authenticatedUser\":{\"id\":\"id-code\",\"providerDisplayName\":\"Code\",\"properties\":{\"Account\":{\"$$value\":\"code@example.com\"}}}}" } })
+    routes.push(FakeRoute { part: "/boards/", reply: FakeReply { body: "{\"id\":\"b1\",\"name\":\"Stories\",\"columns\":[{\"name\":\"Doing\",\"itemLimit\":3,\"stateMappings\":{\"Task\":\"Active\",\"Bug\":\"In Progress\"}}]}" } })
+    routes.push(FakeRoute { part: "_apis/work/boards?", reply: FakeReply { body: "{\"value\":[{\"id\":\"b1\",\"name\":\"Stories\"}]}" } })
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let boards = load_boards(pr_import(), Project { org: "contoso", project: "Web App", account: "" }, .None)?
+        assert boards.len() == 1
+        assert boards[0].name == "Stories"
+        assert boards[0].columns[0].limit == 3
+        assert boards[0].columns[0].states.len() == 2
+    }
+}
+
+test "a pull request with the same branch twice is refused before anything is sent" {
+    provide { std.tasks.PoolTasks, Web.Fake([], []) } {
+        let new = NewPr { place: Project { org: "contoso", project: "Web App", account: "" }, repo: "Web App", source: "main", target: "refs/heads/main", title: "t", description: "", draft: false, reviewers: [], items: [] }
+        let r = try create_pr(wp_session(), new)
+        assert r == .Err(WriteError.Plan(PlanError.BadValue("the branch")))
+        assert FakeWeb.asked().is_empty()
+    }
+}
+
+test "a reactivation is refused for a pull request that is not abandoned" {
+    let body = "{\"pullRequestId\":7,\"status\":\"active\",\"repository\":{\"id\":\"repo-guid\",\"name\":\"Web App\",\"project\":{\"name\":\"Web App\"}}}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let r = try finish_pr(wp_session(), wp_key(), .Reactivate)
+        assert r == .Err(WriteError.Plan(PlanError.PrClosed))
+    }
+}
+
+test "an edit with nothing to change is refused" {
+    let body = "{\"pullRequestId\":7,\"status\":\"active\",\"title\":\"Fix\",\"repository\":{\"id\":\"repo-guid\",\"name\":\"Web App\",\"project\":{\"name\":\"Web App\"}}}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let r = try edit_pr(wp_session(), wp_key(), PrEdit {})
+        assert r == .Err(WriteError.Plan(PlanError.NoChanges))
+    }
+}

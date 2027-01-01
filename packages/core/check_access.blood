@@ -1,0 +1,219 @@
+/// Ported from `accounts/check_access.rs`.
+namespace core
+
+priv const TEAMS: str = "Project and Team (read)"
+priv const BUILD: str = "Build (read)"
+
+/// What one PAT reaches: who it is, the projects, and each test. Only reads happen for a verdict.
+@derive(Eq)
+pub struct Verdict {
+    pub id: str = ""
+    pub org: str = ""
+    pub account: str = ""
+    pub display_name: str = ""
+    pub listing: Finding = Finding {}
+    pub projects: Vec<str> = []
+    pub access: Vec<Access> = []
+}
+
+/// How many of the tests of a verdict passed.
+pub fn Verdict.score(v: Verdict) -> u64 {
+    let n: u64 = 0
+    for a in v.access {
+        for f in [a.work.clone(), a.code.clone(), a.build.clone()] {
+            if Finding.ok(f) { n += 1 }
+        }
+    }
+    if Finding.ok(v.listing.clone()) { n += 1 }
+    n
+}
+
+/// Who a PAT is, what projects it lists, and what it reaches on the organization and on each project. Only reads.
+pub fn verify_with(org: str, token: Secret, projects: [str]) -> Verdict needs { Web, std.tasks.Tasks } fails { Trouble } {
+    let connection = Connection { key: org.clone(), org: org.clone(), project: "", token: token.clone(), account: .None }
+    let attempt: Result<Session, AdoError> = try sign_in(connection)
+    let session = match attempt {
+        .Ok(s) => s,
+        .Err(error) => fail no_identity(error, org),
+    }
+    let listed: Result<Vec<str>, AdoError> = try project_names(session.clone())
+    let listing = match listed.clone() {
+        .Ok(_) => Finding.reads(),
+        .Err(error) => finding_of_error(error, TEAMS),
+    }
+    let found_names: Vec<str> = match listed {
+        .Ok(found) => found.clone(),
+        .Err(_) => [],
+    }
+    let names = sorted_by_lower(found_names.clone())
+    let access_list: Vec<Access> = []
+    if projects.is_empty() {
+        access_list.push(access_at(session.clone(), .None, first_name(names.clone())))
+    } else {
+        for project in projects {
+            access_list.push(access_at(session.clone(), .Some(project.clone()), .Some(project.clone())))
+        }
+    }
+    Verdict {
+        id: session.identity.id.clone(),
+        org: org.clone(),
+        account: session.identity.sign_in_name.clone(),
+        display_name: session.identity.display_name.clone(),
+        listing,
+        projects: names,
+        access: access_list,
+    }
+}
+
+/// The first name of a list, or nothing.
+priv fn first_name(names: [str]) -> Option<str> {
+    if names.is_empty() { .None } else { .Some(names[0].clone()) }
+}
+
+/// The names of the projects, sorted without regard to case. Each name is kept once as it came.
+priv fn sorted_by_lower(move names: Vec<str>) -> Vec<str> {
+    let out = names
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j - 1].lower() > out[j].lower() {
+            let tmp = out[j - 1].clone()
+            out[j - 1] = out[j].clone()
+            out[j] = tmp
+            j -= 1
+        }
+    }
+    out
+}
+
+/// Which projects of the organization a PAT lists, for the read of the listing.
+priv fn project_names(session: Session) -> Vec<str> needs { Web } fails { AdoError } {
+    let url = "$BASE/${session.connection.org}/_apis/projects?$$top=$PAGE&api-version=7.1"
+    let reply = session.client.get_json(url, "list projects", "Project and Team (read)")?
+    let names: Vec<str> = []
+    for p in list_at(reply, "value") {
+        let name = text_at(p, "/name")
+        if !name.is_empty() { names.push(name) }
+    }
+    names
+}
+
+/// The projects on which a PAT has a pull request as reviewer or creator, among the given names.
+pub fn projects_with_pull_requests(org: str, token: Secret, names: [str], ids: [str]) -> Vec<str> needs { Web, std.tasks.Tasks } {
+    let connection = Connection { key: org.clone(), org: org.clone(), project: "", token: token.clone(), account: .None }
+    let attempt: Result<Session, AdoError> = try sign_in(connection)
+    let .Ok(session) = attempt else { return [] }
+    let out: Vec<str> = []
+    for name in names {
+        let busy = false
+        for id in ids {
+            for role in ["reviewerId", "creatorId"] {
+                if has_pulls(session.clone(), name, id, role) { busy = true }
+            }
+        }
+        if busy { out.push(name.clone()) }
+    }
+    out
+}
+
+/// True when the pull requests of this project, for this id and role, are not empty.
+priv fn has_pulls(session: Session, project: str, id: str, role: str) -> bool needs { Web } {
+    let attempt: Result<Vec<std.json.Value>, AdoError> = try pulls_in(session, .Some(project.clone()), id, role)
+    match attempt {
+        .Ok(found) => !found.is_empty(),
+        .Err(_) => false,
+    }
+}
+
+/// The active pull requests of a project for one id and role, read page by page.
+priv fn pulls_in(session: Session, project: Option<str>, id: str, role: str) -> Vec<std.json.Value> needs { Web } fails { AdoError } {
+    let scope = match project {
+        .Some(p) => "/${segment(p)}",
+        .None => "",
+    }
+    let found: Vec<std.json.Value> = []
+    for page in 0..PAGES {
+        let url = "$BASE/${session.connection.org}$scope/_apis/git/pullrequests?searchCriteria.status=active&searchCriteria.$role=${segment(id)}&$$top=$PAGE&$$skip=${page * PAGE}&api-version=7.1"
+        let reply = session.client.get_json(url, "list pull requests", CODE)?
+        let values = list_at(reply, "value")
+        let more = values.len() >= PAGE
+        for v in values { found.push(v.clone()) }
+        if !more { break }
+    }
+    found
+}
+
+/// The tests of one project: work items, code, and the build when a project is named.
+priv fn access_at(session: Session, project: Option<str>, build: Option<str>) -> Access needs { Web } {
+    let base = "$BASE/${session.connection.org}"
+    let scope = match project.clone() {
+        .Some(p) => "/${segment(p)}",
+        .None => "",
+    }
+    let client = session.client.clone()
+    let query = std.json.object()
+    query.push("query", .Str { value: "SELECT [System.Id] FROM WorkItems WHERE [System.Id] = 1" })
+    let body = query.finish()
+    let work: Result<std.json.Value, AdoError> = try client.post_read("$base$scope/_apis/wit/wiql?$$top=1&api-version=7.1", body, "test work items", WORK)
+    let code: Result<std.json.Value, AdoError> = try client.get_json("$base$scope/_apis/git/pullrequests?searchCriteria.status=active&$$top=1&api-version=7.1", "test code", CODE)
+    let build_finding = match build {
+        .Some(name) => {
+            let url = "$base/${segment(name)}/_apis/build/definitions?$$top=1&api-version=7.1"
+            let result: Result<std.json.Value, AdoError> = try client.get_json(url, "test build", BUILD)
+            finding_of(result, BUILD)
+        },
+        .None => Finding.untested("Build needs a project. The app tests it after you choose one."),
+    }
+    Access { project: project.clone() ?? "", work: finding_of(work, WORK), code: finding_of(code, CODE), build: build_finding }
+}
+
+/// The finding of one read: reads when it worked, otherwise the reach and the note for the user.
+priv fn finding_of(result: Result<std.json.Value, AdoError>, scope: str) -> Finding {
+    match result {
+        .Ok(_) => Finding.reads(),
+        .Err(error) => finding_of_error(error, scope),
+    }
+}
+
+priv fn finding_of_error(error: AdoError, scope: str) -> Finding {
+    if error.status is .Some(401) {
+        return Finding { reach: .NoAccess, note: "HTTP 401. The PAT signs in, so it probably has no scope $scope. Edit the PAT on the token page, add the scope, then check again." }
+    }
+    if error.status is .Some(403) {
+        return Finding { reach: .NoAccess, note: "HTTP 403. The account has no permission, or the PAT has no scope $scope. Ask a project administrator for access." }
+    }
+    if error.status is .Some(404) {
+        return Finding { reach: .NotFound, note: "HTTP 404. The project does not exist, or it is hidden from this account. Check the name, or ask for access." }
+    }
+    if error.kind == .NotSignedIn {
+        return Finding { reach: .Failed, note: "Azure DevOps sent a sign-in page. Replace the PAT." }
+    }
+    Finding { reach: .Failed, note: "${capital(error.hint)}. Check again later." }
+}
+
+/// The text with its first letter in capitals.
+priv fn capital(text: str) -> str {
+    if text.is_empty() { return "" }
+    "${text[0..1].upper()}${text[1..]}"
+}
+
+/// Why a PAT gave no identity, with the fix for the user.
+priv fn no_identity(error: AdoError, org: str) -> Trouble {
+    let create = "Copy the PAT again, or create a new one for $org on the token page."
+    if error.status is .Some(401) || error.status is .Some(403) {
+        let status = error.status ?? 0
+        return Trouble.new(
+            "HTTP $status. Azure DevOps refused the PAT for $org. It is wrong, expired, revoked, or made for another organization.",
+            create,
+        )
+    }
+    if error.status is .Some(404) {
+        return Trouble.new("HTTP 404. The organization $org does not exist, or it is hidden from this account.", "Check the organization name.")
+    }
+    if error.kind == .NotSignedIn {
+        return Trouble.new("Azure DevOps did not accept the PAT for $org and sent a sign-in page.", create)
+    }
+    if error.kind == .Network {
+        return Trouble.new("${capital(error.hint)}.", "Check the network connection, then verify again.")
+    }
+    Trouble.new("${capital(error.hint)}.", "Try again later.")
+}

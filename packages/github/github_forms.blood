@@ -1,0 +1,473 @@
+// What the forms and the pickers need: one issue with its fields, issue types, milestones, labels,
+// people, branches and workflow runs. Ported from `github_forms.rs`.
+namespace github
+
+priv const GH_PICKS_KEPT: i64 = 600000
+
+/// A milestone: the number, whether it is open, and the sprint that the app shows.
+pub struct GhMilestone {
+    pub number: u32
+    pub open: bool
+    pub sprint: core.Sprint
+}
+
+pub fn gh_parent_rel() -> str { "System.LinkTypes.Hierarchy-Reverse" }
+
+/// Adds a line to the notes, unless it is there already.
+pub fn gh_noted(move notes: Vec<str>, move line: str) -> Vec<str> {
+    let out = notes
+    if !out.contains(line.clone()) { out.push(line.clone()) }
+    out
+}
+
+pub fn gh_relation(move rel: str, issue: std.json.Value) -> core.Relation {
+    core.Relation {
+        rel: rel,
+        url: core.text_at(issue.clone(), "/html_url"),
+        name: core.text_at(issue.clone(), "/title"),
+        comment: "",
+        item: core.number_at(issue, "/number"),
+    }
+}
+
+/// The issue with its fields for the form. `None`: the issue is a pull request.
+priv fn gh_form_now(hub: Hub, id: u32) -> Option<core.ItemForm> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let issue = gh_raw_issue(hub.clone(), id)?
+    let .Some(item) = gh_work_item(hub.clone(), issue.clone()) else { return .None }
+    let notes: Vec<str> = []
+    let count: u32 = core.number_at(issue.clone(), "/comments") ?? 0
+    let has_children = match core.value_at(issue.clone(), "/sub_issues_summary/total") {
+        .Some(total) => total.as_u64() != .Some(0),
+        .None => true,
+    }
+    let (comments, parent, children) = scope {
+        let comments_task = fork { gh_item_comments(hub.clone(), id, count)? }
+        let parent_task = fork { gh_parent_of(hub.clone(), id)? }
+        let children_task = fork { if has_children { gh_children_of(hub.clone(), id)? } else { gh_no_values() } }
+        let comments = std.tasks.Task.join(move comments_task)
+        let parent = std.tasks.Task.join(move parent_task)
+        let children = std.tasks.Task.join(move children_task)
+        (comments, parent, children)
+    }
+    let comment_rows: Vec<core.ItemComment> = match comments {
+        .Ok(rows) => rows,
+        .Err(error) => {
+            notes = gh_noted(notes, core.AdoError.text(error))
+            []
+        }
+    }
+    let parent_rows: Vec<std.json.Value> = match parent {
+        .Ok(found) => match found {
+            .Some(p) => [p],
+            .None => [],
+        },
+        .Err(error) => {
+            notes = gh_noted(notes, core.AdoError.text(error))
+            []
+        }
+    }
+    let child_rows: Vec<std.json.Value> = match children {
+        .Ok(rows) => rows,
+        .Err(error) => {
+            notes = gh_noted(notes, core.AdoError.text(error))
+            []
+        }
+    }
+    let relations: Vec<core.Relation> = []
+    for p in parent_rows { relations.push(gh_relation(gh_parent_rel(), p)) }
+    for c in child_rows { relations.push(gh_relation(core.ItemRel.name(core.ItemRel.Child), c)) }
+    let others: Vec<str> = []
+    for a in gh_assignees(issue.clone()) {
+        if a != item.assigned_to { others.push(a.clone()) }
+    }
+    if !others.is_empty() {
+        notes.push("Also assigned to ${std.text.join(others, ", ")}. A new assignee takes the place of ${item.assigned_to} only.")
+    }
+    let markdown: Vec<str> = []
+    if editable(core.text_at(issue.clone(), "/body")).is_none() { markdown.push("System.Description".clone()) }
+    let pairs: Vec<(str, str)> = [
+        ("System.WorkItemType", item.kind.clone()),
+        ("System.Title", item.title.clone()),
+        ("System.State", item.state.clone()),
+        ("System.AssignedTo", item.assigned_to.clone()),
+        ("System.IterationPath", item.iteration.clone()),
+        ("System.Tags", item.tags.clone()),
+        ("System.Description", item.description_html.clone()),
+    ]
+    let fields: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for pair in pairs {
+        if !pair.1.is_empty() { fields.insert(pair.0.clone(), pair.1.clone()) }
+    }
+    .Some(core.ItemForm {
+        item: item,
+        assignee: gh_shown_assignee(hub.clone(), issue).map({ move login => gh_person(login) }),
+        fields: fields,
+        markdown: markdown,
+        relations: relations,
+        files: [],
+        comments: comment_rows,
+        notes: notes,
+    })
+}
+
+/// The form of an issue, read with the first reader that answers. Ported from `load_form`.
+pub fn gh_load_form(found: core.Import, wanted: core.ItemRef) -> core.ItemForm needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let place = core.Project { org: wanted.org.clone(), project: wanted.project.clone(), account: wanted.account.clone() }
+    let hubs = gh_readers(found, place)?
+    let (form, hub) = gh_first_form(hubs, wanted.id)?
+    let .Some(made) = form else { fail core.problem("${wanted.id} is a pull request, not an issue.") }
+    let notes = made.notes.clone()
+    let with_note = if !hub.is_me(wanted.account.clone()) && !wanted.account.is_empty() {
+        gh_noted(notes, "read with ${hub.login}; ${wanted.account} could not read it")
+    } else {
+        notes
+    }
+    core.ItemForm { notes: with_note, ..made }
+}
+
+priv fn gh_first_form(hubs: [Hub], id: u32) -> (Option<core.ItemForm>, Hub) needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Option<core.ItemForm>, core.AdoError> = try gh_form_now(hub.clone(), id)
+        match got {
+            .Ok(form) => return (form, hub.clone()),
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+/// Joins the texts with "; ", and a text that repeats the one before it is written once (as `dedup`).
+priv fn gh_join_unique(texts: Vec<str>) -> str {
+    let unique: Vec<str> = []
+    for w in texts {
+        if unique.is_empty() || unique[unique.len() - 1] != w { unique.push(w.clone()) }
+    }
+    std.text.join(unique, "; ")
+}
+
+/// The issue types of the organization. A repository of a person has none, and a token may not read
+/// them, so there every issue is an "Issue". Ported from `issue_types`.
+pub fn gh_issue_types(hub: Hub) -> Vec<str> needs { core.Web } {
+    let got: Result<Vec<str>, core.AdoError> = try core.RestClient.remembered(hub.client.clone(), "github issue types", "", GH_PICKS_KEPT, { => gh_issue_types_now(hub.clone())? })
+    match got {
+        .Ok(names) => names,
+        .Err(_) => [],
+    }
+}
+
+priv fn gh_issue_types_now(hub: Hub) -> Vec<str> needs { core.Web } fails { core.AdoError } {
+    let (owner, _) = Hub.names(hub.clone())
+    let got: Result<std.json.Value, core.AdoError> = try core.RestClient.get(hub.client.clone(), "/orgs/${core.segment(owner)}/issue-types", "read issue types")
+    match got {
+        .Ok(types) => {
+            let names: Vec<str> = []
+            for t in core.list_at(types, "") {
+                let enabled = match core.value_at(t.clone(), "/is_enabled") {
+                    .Some(v) => v.as_bool() != .Some(false),
+                    .None => true,
+                }
+                let name = core.text_at(t, "/name")
+                if enabled && !name.is_empty() { names.push(name.clone()) }
+            }
+            names
+        }
+        .Err(error) => {
+            if error.status == .Some(403) || error.status == .Some(404) { [] } else { fail error }
+        }
+    }
+}
+
+pub fn gh_kinds(hub: Hub) -> Vec<core.KindInfo> needs { core.Web } {
+    let names = gh_issue_types(hub)
+    let has_issue = names.any({ n => core.same_text(n, gh_issue()) })
+    let all: Vec<str> = []
+    if !has_issue { all.push(gh_issue()) }
+    for n in names { all.push(n.clone()) }
+    let out: Vec<core.KindInfo> = []
+    for n in all { out.push(gh_kind_info(n)) }
+    out
+}
+
+/// A milestone has no start. The day it was made is used, so that the app can find the current one.
+pub fn gh_milestones(hub: Hub) -> Vec<GhMilestone> needs { core.Web } fails { core.AdoError } {
+    let listed: Result<Vec<std.json.Value>, core.AdoError> = try core.RestClient.list(hub.client.clone(), Hub.at(hub.clone(), "/milestones?state=all&sort=due_on&direction=desc"), "list milestones")
+    let rows: Vec<std.json.Value> = match listed {
+        .Ok(rows) => rows,
+        .Err(error) => {
+            if error.status == .Some(410) { [] } else { fail error }
+        }
+    }
+    let out: Vec<GhMilestone> = []
+    for row in rows {
+        let .Some(number) = core.number_at(row.clone(), "/number") else { continue }
+        let due = gh_opt_text(row.clone(), "/due_on")
+        let closed = gh_opt_text(row.clone(), "/closed_at")
+        let title = core.text_at(row.clone(), "/title")
+        // A milestone that was closed early ended on that day.
+        let finish = match (due, closed) {
+            (.Some(d), .Some(c)) => Option.Some(gh_min_text(d.clone(), c.clone())),
+            (d, c) => if d.is_some() { d } else { c },
+        }
+        out.push(GhMilestone {
+            number: number,
+            open: core.text_at(row.clone(), "/state") != "closed",
+            sprint: core.Sprint {
+                id: "${number}",
+                name: title.clone(),
+                path: title,
+                start: gh_opt_text(row, "/created_at"),
+                finish: finish,
+            },
+        })
+    }
+    out
+}
+
+priv fn gh_opt_text(row: std.json.Value, path: str) -> Option<str> {
+    match core.value_at(row, path) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn gh_min_text(move a: str, move b: str) -> str { if a <= b { a } else { b } }
+
+/// The open milestones that have a due date and are not over.
+pub fn gh_current(all: [GhMilestone], today: core.Day) -> Vec<core.Sprint> {
+    let out: Vec<core.Sprint> = []
+    for m in all {
+        if !m.open { continue }
+        let starts_ok = match m.sprint.start.clone() {
+            .Some(s) => match core.Day.from_iso(s) {
+                .Some(d) => d.days <= today.days,
+                .None => true,
+            },
+            .None => true,
+        }
+        let ends_ok = match m.sprint.finish.clone() {
+            .Some(f) => match core.Day.from_iso(f) {
+                .Some(d) => today.days <= d.days,
+                .None => false,
+            },
+            .None => false,
+        }
+        if starts_ok && ends_ok { out.push(m.sprint.clone()) }
+    }
+    out
+}
+
+priv fn gh_first_plan(hubs: [Hub]) -> (Vec<GhMilestone>, Hub) needs { core.Web } fails { core.Problem } {
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Vec<GhMilestone>, core.AdoError> = try gh_milestones(hub.clone())
+        match got {
+            .Ok(all) => return (all, hub.clone()),
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+/// The sprints and the kinds of a place. Ported from `load_plan`.
+pub fn gh_load_plan(found: core.Import, place: core.Project) -> core.Reply needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let (all, hub) = gh_first_plan(hubs)?
+    let notes: Vec<str> = []
+    if all.is_empty() {
+        notes.push("This repository has no milestones. Make one on GitHub to plan with it.".clone())
+    }
+    let sprints: Vec<core.Sprint> = []
+    for m in all { sprints.push(m.sprint.clone()) }
+    let kinds: Vec<core.KindStates> = []
+    for k in gh_kinds(hub.clone()) { kinds.push(gh_kind_states(k.name.clone())) }
+    core.Reply.Sprints(core.SprintPlan {
+        team: .None,
+        teams: [],
+        sprints: sprints,
+        kinds: kinds,
+        reader: hub.login.clone(),
+        notes: notes,
+    })
+}
+
+/// Items with their parents, as the tables show them.
+pub fn gh_item_set(hub: Hub, issues: [std.json.Value], move notes: Vec<str>) -> core.ItemSet {
+    let items: Vec<core.WorkItem> = []
+    let rows: Vec<(u32, Option<u32>)> = []
+    for issue in issues {
+        if gh_work_item(hub.clone(), issue.clone()) is .Some(item) {
+            rows.push((item.id, gh_parent_id(hub.clone(), issue.clone())))
+            items.push(item.clone())
+        }
+    }
+    core.ItemSet { items: items, rows: rows, reader: hub.login.clone(), notes: notes }
+}
+
+priv fn gh_first_issues(hubs: [Hub], number: u32) -> (Vec<std.json.Value>, Hub) needs { core.Web } fails { core.Problem } {
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Vec<std.json.Value>, core.AdoError> = try gh_issues(hub.clone(), "state=all&milestone=${number}", "list issues of the milestone")
+        match got {
+            .Ok(issues) => return (issues, hub.clone()),
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+/// The items of a sprint, read with the first reader that answers. Ported from `load_sprint_items`.
+pub fn gh_load_sprint_items(found: core.Import, place: core.Project, sprint: core.Sprint) -> core.Reply needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let parsed: Option<u64> = try std.text.parse_u64(sprint.id.clone())
+    let number = match parsed {
+        .Some(n) => {
+            if n > 4294967295 { fail core.problem("${sprint.name} is not a milestone of GitHub.") }
+            n.to_u32()
+        }
+        .None => fail core.problem("${sprint.name} is not a milestone of GitHub."),
+    }
+    let (issues, hub) = gh_first_issues(hubs, number)?
+    core.Reply.Items(gh_item_set(hub, issues, []))
+}
+
+/// The milestones as a tree with one level. The repository itself stands for "no milestone".
+pub fn gh_iteration_tree(hub: Hub) -> core.TreeNode needs { core.Web } fails { core.AdoError } {
+    let kids: Vec<core.TreeNode> = []
+    for m in gh_milestones(hub.clone())? {
+        if m.open {
+            kids.push(core.TreeNode { id: m.sprint.id.clone(), name: m.sprint.name.clone(), path: m.sprint.path.clone(), start: m.sprint.start.clone(), finish: m.sprint.finish.clone(), children: [] })
+        }
+    }
+    let project = hub.connection.project.clone()
+    core.TreeNode { name: project.clone(), path: project, children: kids }
+}
+
+pub fn gh_tags(hub: Hub) -> Vec<str> needs { core.Web } fails { core.AdoError } {
+    let rows = core.RestClient.list(hub.client.clone(), Hub.at(hub, "/labels"), "list labels")?
+    let out: Vec<str> = []
+    for l in rows {
+        let name = core.text_at(l, "/name")
+        if !name.is_empty() { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The people who can get an issue or a review in this repository.
+pub fn gh_people(hub: Hub, wanted: str) -> Vec<core.Person> needs { core.Web } fails { core.AdoError } {
+    let logins: Vec<str> = core.RestClient.remembered(hub.client.clone(), "github people", "", GH_PICKS_KEPT, { => gh_people_now(hub.clone())? })?
+    let needle = gh_strip_at(wanted.trim()).lower()
+    let out: Vec<core.Person> = []
+    for login in logins {
+        let p = gh_person(login)
+        if p.unique.lower().contains(needle.clone()) { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn gh_people_now(hub: Hub) -> Vec<str> needs { core.Web } fails { core.AdoError } {
+    let rows = core.RestClient.list(hub.client.clone(), Hub.at(hub, "/assignees"), "list people")?
+    let out: Vec<str> = []
+    for row in rows { out.push(gh_login_of(row)) }
+    out
+}
+
+pub fn gh_repos(hub: Hub) -> Vec<core.Repo> needs { core.Web } fails { core.AdoError } {
+    let repo = core.RestClient.get(hub.client.clone(), Hub.at(hub.clone(), ""), "read repository")?
+    let id = match gh_whole(repo.clone(), "/id") {
+        .Some(n) => "${n}",
+        .None => "",
+    }
+    let name = core.text_at(repo.clone(), "/name")
+    // The names of the app come from the address of the connection, which can have other capitals.
+    let shown_name = if core.same_text(name.clone(), hub.connection.project.clone()) { hub.connection.project.clone() } else { name }
+    [core.Repo { project_id: id.clone(), id: id, name: shown_name, default_branch: core.text_at(repo, "/default_branch") }].to_vec()
+}
+
+pub fn gh_branches(hub: Hub, wanted: str) -> Vec<core.Branch> needs { core.Web } fails { core.AdoError } {
+    let needle = wanted.trim()
+    let rows = core.RestClient.list(hub.client.clone(), Hub.at(hub.clone(), "/branches"), "list branches")?
+    let out: Vec<core.Branch> = []
+    for b in rows {
+        out.push(core.Branch { name: core.text_at(b.clone(), "/name"), commit: core.text_at(b, "/commit/sha") })
+    }
+    out.retain({ b => b.name.lower().contains(needle.lower()) })
+    if out.is_empty() && !needle.is_empty() {
+        // The list stops after some pages. This finds every branch that starts with the words.
+        let path = Hub.at(hub.clone(), "/git/matching-refs/heads/${gh_branch_path(needle)}")
+        let found = core.RestClient.get(hub.client.clone(), path, "find branches")?
+        let rows2 = core.list_at(found, "")
+        let fresh: Vec<core.Branch> = []
+        for r in rows2 {
+            fresh.push(core.Branch { name: gh_ref_name(core.text_at(r.clone(), "/ref")), commit: core.text_at(r, "/object/sha") })
+        }
+        return fresh
+    }
+    out
+}
+
+/// The name of a reference without its `refs/heads/` prefixes, as `trim_start_matches` takes them.
+priv fn gh_ref_name(reference: str) -> str {
+    let name = reference.clone()
+    while name.starts_with("refs/heads/") { name = name[11..name.len()].clone() }
+    name
+}
+
+/// A branch or a file in an address. Its slashes stay.
+pub fn gh_branch_path(name: str) -> str {
+    let parts: Vec<str> = []
+    for p in std.text.split(name, "/") { parts.push(core.segment(p)) }
+    std.text.join(parts, "/")
+}
+
+/// The workflow runs of the last commit of a pull request.
+pub fn gh_builds(hub: Hub, key: core.PrKey) -> Vec<core.BuildInfo> needs { core.Web } fails { core.AdoError } {
+    let pull = core.RestClient.get(hub.client.clone(), Hub.at(hub.clone(), "/pulls/${key.id}"), "read pull request")?
+    let path = Hub.at(hub.clone(), "/actions/runs?head_sha=${core.segment(core.text_at(pull, "/head/sha"))}&per_page=20")
+    let reply = core.RestClient.get(hub.client.clone(), path, "read workflow runs")?
+    let out: Vec<core.BuildInfo> = []
+    for run in core.list_at(reply, "/workflow_runs") {
+        let status_text = core.text_at(run.clone(), "/status")
+        let conclusion = core.text_at(run.clone(), "/conclusion")
+        let status = if status_text == "completed" { "completed" } else if status_text == "in_progress" { "inProgress" } else { "notStarted" }
+        let result = if conclusion == "success" || conclusion == "neutral" || conclusion == "skipped" {
+            "succeeded"
+        } else if conclusion == "cancelled" {
+            "canceled"
+        } else if conclusion.is_empty() {
+            ""
+        } else {
+            "failed"
+        }
+        let number = match gh_whole(run.clone(), "/run_number") {
+            .Some(n) => "${n}",
+            .None => "",
+        }
+        out.push(core.BuildInfo {
+            id: gh_fold(gh_whole(run.clone(), "/id") ?? 0),
+            name: core.text_at(run.clone(), "/name"),
+            number: number,
+            status: status,
+            result: result,
+            finished: if status_text == "completed" { core.text_at(run.clone(), "/updated_at") } else { "" },
+            url: core.text_at(run, "/html_url"),
+        })
+    }
+    out
+}
+
+/// The kind of an issue that the app writes. A type that is not known becomes an issue.
+pub fn gh_kind(hub: Hub, wanted: str) -> core.KindInfo needs { core.Web } {
+    let known = gh_kinds(hub)
+    for k in known {
+        if core.same_text(k.name.clone(), wanted.clone()) { return k.clone() }
+    }
+    core.KindInfo { name: wanted.clone(), ..gh_kind_info(gh_issue()) }
+}
+
+/// The text without the `@` signs at its start.
+priv fn gh_strip_at(s: str) -> str {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == '@' { n += 1 }
+    s[n..s.len()].clone()
+}

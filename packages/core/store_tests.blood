@@ -1,0 +1,193 @@
+/// The store half of the read-and-store tests: the files of the app, in the shape the Rust app wrote them.
+namespace core
+
+priv fn test_fixture_place() -> Project {
+    Project { org: "contoso", project: "Alpha", account: "a@x.com" }
+}
+
+priv fn test_fixture_pr() -> PrKey {
+    PrKey { place: test_fixture_place(), repo: "web", id: 7 }
+}
+
+priv fn test_fixture_review(text: str) -> Draft {
+    Draft.Review { pr: test_fixture_pr(), seen: 2, compared_from: .None, notes: [Note { target: NoteTarget.Pr, text: text.clone() }], vote: .Some(Vote.Approved) }
+}
+
+test "drafts, settings and the cache live in the given folder" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shelf = Shelf.new(dir.path())
+        assert Shelf.drafts(shelf)?.is_empty()
+        assert Shelf.snapshot(shelf)? is .None
+        assert Shelf.marks(shelf)?.looked.is_none()
+        Shelf.keep_draft(shelf, test_fixture_review("one"))?
+        Shelf.keep_draft(shelf, test_fixture_review("two"))?
+        let drafts = Shelf.drafts(shelf)?
+        assert drafts.len() == 1
+        assert drafts[0] == test_fixture_review("two")
+        Shelf.drop_draft(shelf, Draft.key(test_fixture_review("two")))?
+        assert Shelf.drafts(shelf)?.is_empty()
+
+        let fresh = Settings {}
+        assert fresh.sidebar_open && fresh.dark.is_none() && fresh.scale.is_none()
+        assert fresh.tables.density == .Comfortable
+        assert fresh.theme == .NightAscent
+        assert fresh.fonts == FontPrefs {}
+        let old: Settings = std.json.decode<Settings>("{}")?
+        assert old.sidebar_open && old.dark.is_none()
+        assert old.tables == TableSettings {}
+        assert old.tabs == TabSettings {}
+        assert old.theme == .NightAscent && old.fonts == FontPrefs {}
+        let host: Settings = std.json.decode<Settings>("{\"font\":\"host\"}")?
+        assert host.fonts == FontPrefs {}
+        let inter: Settings = std.json.decode<Settings>("{\"font\":\"inter\"}")?
+        assert inter.fonts == FontPrefs.new("Inter", "JetBrains Mono")
+        let ibm: Settings = std.json.decode<Settings>("{\"font\":\"ibm-plex\"}")?
+        assert ibm.fonts == FontPrefs.new("IBM Plex Sans", "IBM Plex Mono")
+        let system: Settings = std.json.decode<Settings>("{\"font\":\"system\"}")?
+        assert system.fonts == FontPrefs.new(FONT_SYSTEM_TEXT, FONT_SYSTEM_DATA)
+
+        let settings = Settings {}
+        settings.emails = [("a@x.com", "dev@mail.com")]
+        Shelf.save_settings(shelf, settings)?
+        assert Shelf.settings(shelf)? == settings
+
+        let tables = TableSettings {}
+        tables.density = .Compact
+        tables.work = TablePrefs { hidden: ["type"], order: ["title", "id"], widths: std.BTreeMap.new() }
+        tables.work.widths.insert("id", 88.0)
+        let tuned = Settings {}
+        tuned.emails = settings.emails.clone()
+        tuned.tables = tables.clone()
+        tuned.theme = .Kanagawa
+        tuned.fonts = FontPrefs.new("Avenir Next", "Menlo")
+        tuned.tabs = TabSettings { open: ["github:o/r/r", "contoso/Alpha"], active: .Some("contoso/Alpha") }
+        Shelf.save_settings(shelf, tuned)?
+        let kept = Shelf.settings(shelf)?
+        assert kept.tables == tables
+        assert kept.tabs == tuned.tabs
+        assert kept.theme == .Kanagawa && kept.fonts == FontPrefs.new("Avenir Next", "Menlo")
+
+        let snapshot = Snapshot {}
+        snapshot.projects = [test_fixture_place(), Project { org: "fabrikam", project: "Alpha", account: "a@x.com" }]
+        Shelf.save_snapshot(shelf, snapshot, "2026-01-02")?
+        Shelf.forget(shelf, "CONTOSO", "A@x.com")?
+        let cached = Shelf.snapshot(shelf)?
+        assert cached is .Some(_)
+        if cached is .Some(kept_cache) {
+            assert kept_cache.at == "2026-01-02"
+            assert kept_cache.snapshot.projects.len() == 1
+        }
+    }
+}
+
+priv fn test_fixture_dir_file(dir: std.r#test.TempDir, name: str) -> str fails { std.sys.IoError } {
+    dir.join(name)?
+}
+
+test "settings.json in the shape of the app reads, and writes the same shape" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-settings")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = test_fixture_dir_file(dir, "settings.json")?
+        let text = "{\"emails\":[[\"a@x.com\",\"dev@mail.com\"]],\"switches\":{\"comments\":true,\"checks\":true,\"merged\":true,\"review\":true,\"answered\":true,\"votes\":true,\"mentions\":true,\"assigned\":true,\"items\":false},\"widths\":{\"id\":88.0},\"tables\":{\"density\":\"compact\",\"work\":{\"hidden\":[\"type\"],\"order\":[\"title\",\"id\"],\"widths\":{\"id\":88.0}},\"sprint\":{\"hidden\":[],\"order\":[],\"widths\":{}},\"query\":{\"hidden\":[],\"order\":[],\"widths\":{}},\"prs\":{\"hidden\":[\"contributor\",\"target\",\"vote\"],\"order\":[],\"widths\":{}}},\"theme\":\"kanagawa\",\"fonts\":{\"text\":\"Avenir Next\",\"data\":null},\"scale\":125,\"sidebar_open\":false,\"dark\":true,\"agents\":true,\"runs\":{\"multiplexer\":\"hc\",\"agent\":\"codex\",\"folder\":\"~/work\",\"folders\":{\"contoso/alpha\":\"~/alpha\"}},\"tabs\":{\"open\":[\"contoso/Alpha\"],\"active\":\"contoso/Alpha\"}}"
+        std.sys.write_text(path, text)?
+        let shelf = Shelf.new(dir.path())
+        let s = Shelf.settings(shelf)?
+        assert s.scale == .Some(125)
+        assert !s.sidebar_open && s.dark == .Some(true) && s.agents
+        assert s.theme == .Kanagawa
+        assert s.fonts == FontPrefs { text: .Some("Avenir Next"), data: .None }
+        assert s.runs.multiplexer == .Hc && s.runs.agent == .Codex
+        assert s.runs.folder_of("contoso", "Alpha") == "~/alpha"
+        assert s.tabs.active == .Some("contoso/Alpha")
+        assert s.tables.work.order == ["title", "id"]
+        Shelf.save_settings(shelf, s.clone())?
+        let written = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        assert value_at(written.clone(), "fonts/text") is .Some(_)
+        assert text_at(written.clone(), "fonts/text") == "Avenir Next"
+        if value_at(written.clone(), "fonts/data") is .Some(d) {
+            assert d.is_null()
+        }
+        assert text_at(written.clone(), "runs/multiplexer") == "hc"
+        assert text_at(written.clone(), "tables/prs/hidden/0") == "contributor"
+        assert Shelf.settings(shelf)? == s
+    }
+}
+
+test "drafts.json in the shape of the app" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-drafts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = test_fixture_dir_file(dir, "drafts.json")?
+        let text = "[{\"Review\":{\"pr\":{\"place\":{\"org\":\"contoso\",\"project\":\"Alpha\",\"account\":\"a@x.com\"},\"repo\":\"web\",\"id\":7},\"seen\":2,\"compared_from\":null,\"notes\":[{\"target\":\"Pr\",\"text\":\"one\"}],\"vote\":\"Approved\"}}]"
+        std.sys.write_text(path, text)?
+        let shelf = Shelf.new(dir.path())
+        let all = Shelf.drafts(shelf)?
+        assert all.len() == 1
+        assert all[0] == test_fixture_review("one")
+        Shelf.keep_draft(shelf, test_fixture_review("two"))?
+        let written = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+        // A draft of the same subject replaces the one before it: the list keeps one review.
+        assert value_at(written.clone(), "0/Review/seen") is .Some(_)
+        assert text_at(written.clone(), "0/Review/notes/0/text") == "two"
+        assert Shelf.drafts(shelf)?.len() == 1
+    }
+}
+
+test "marks.json, notifications.json and task-runs.json in the shape of the app" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-marks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shelf = Shelf.new(dir.path())
+        std.sys.write_text(test_fixture_dir_file(dir, "marks.json")?, "{\"looked\":1700000000000,\"orgs\":[\"contoso\"],\"prs\":{},\"items\":{},\"visited\":null}")?
+        let marks = Shelf.marks(shelf)?
+        assert marks.looked == .Some(1700000000000)
+        assert marks.orgs == ["contoso"]
+        assert marks.visited.is_none()
+
+        let told_text = "[{\"event\":{\"kind\":\"Comments\",\"text\":\"2 new comments\",\"detail\":\"\",\"title\":\"Fix login\",\"target\":{\"Pr\":{\"place\":{\"org\":\"contoso\",\"project\":\"Alpha\",\"account\":\"a@x.com\"},\"repo\":\"web\",\"id\":7}},\"thread\":3},\"at\":1700000000000,\"read\":false}]"
+        std.sys.write_text(test_fixture_dir_file(dir, "notifications.json")?, told_text)?
+        let told = Shelf.told(shelf)?
+        assert told.len() == 1
+        assert told[0].event.kind == .Comments
+        assert told[0].event.thread == .Some(3)
+        assert told[0].at == 1700000000000 && !told[0].read
+
+        let run_text = "[{\"kind\":\"fix-bug\",\"agent\":\"codex\",\"holder\":\"hc\",\"subjects\":[{\"org\":\"contoso\",\"project\":\"Alpha\",\"repo\":null,\"id\":7,\"kind\":\"Bug\",\"title\":\"Login\"}],\"session\":\"s\",\"block\":\"b\",\"label\":\"fix-bug-7\",\"started\":1700000000000,\"state\":{\"NeedsYou\":\"Permission\"},\"step\":\"03\",\"seen\":true}]"
+        std.sys.write_text(test_fixture_dir_file(dir, "task-runs.json")?, run_text)?
+        let runs = Shelf.runs(shelf)?
+        assert runs.len() == 1
+        assert runs[0].holder == .Hc && runs[0].agent == .Codex
+        assert runs[0].state == .NeedsYou(.Permission)
+        assert runs[0].step_line() == .Some("Step 3 of 5: Implement")
+        Shelf.save_runs(shelf, runs)?
+        assert Shelf.runs(shelf)? == runs
+    }
+}
+
+test "cache.json and home.json in the shape of the app" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shelf = Shelf.new(dir.path())
+        std.sys.write_text(test_fixture_dir_file(dir, "cache.json")?, "{\"at\":\"2026-01-02\",\"snapshot\":{\"accounts\":[],\"projects\":[{\"org\":\"contoso\",\"project\":\"Alpha\",\"account\":\"a@x.com\"}],\"work_items\":[],\"pull_requests\":[],\"errors\":[],\"faults\":[]}}")?
+        let cached = Shelf.snapshot(shelf)?
+        assert cached is .Some(_)
+        if cached is .Some(c) {
+            assert c.at == "2026-01-02" && c.snapshot.projects.len() == 1
+        }
+        std.sys.write_text(test_fixture_dir_file(dir, "home.json")?, "{\"at\":\"2026-01-02\",\"data\":{\"me\":[],\"prs\":[],\"items\":[],\"mentions\":[],\"sprints\":[],\"sources\":[],\"problems\":[]}}")?
+        let home = Shelf.home(shelf)?
+        assert home is .Some(_)
+        Shelf.save_home(shelf, HomeData {}, "2026-01-03")?
+        let written = std.json.Value.parse(std.sys.Fs.read_text(test_fixture_dir_file(dir, "home.json")?)?)?
+        assert text_at(written.clone(), "at") == "2026-01-03"
+        assert value_at(written, "data/problems") is .Some(_)
+        assert !(std.sys.Fs.exists(test_fixture_dir_file(dir, "home.part")?)?)
+        assert swap_extension("settings.json", "part") == "settings.part"
+        assert swap_extension("dir.v2/name", "part") == "dir.v2/name.part"
+        assert swap_extension("audit.jsonl", "old.jsonl") == "audit.old.jsonl"
+    }
+}

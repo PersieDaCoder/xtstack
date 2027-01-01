@@ -1,0 +1,272 @@
+/// A multi-line text with a selection and undo. The state is plain data on byte offsets; every edit
+/// snapshots the text first, so undo and redo take back whole edits. The view draws the lines and sends
+/// a press as the place where the caret goes.
+namespace gui
+
+/// What the text area tells its owner.
+@derive(Eq, Copy)
+pub enum TextAct {
+    /// A line was pressed: the caret goes to this byte offset. `extend` is true with Shift.
+    Place { at: u64, extend: bool },
+}
+
+/// The steps that undo can take back before the oldest one is dropped.
+pub const TEXT_UNDO_LIMIT: u64 = 200
+
+/// A text area with the caret at its end and nothing selected.
+pub fn text_area_new(text: str) -> TextAreaState {
+    let n = text.len()
+    TextAreaState { text: text.clone(), caret: n, anchor: n, undo: [], redo: [] }
+}
+
+/// The byte offset where each line starts. The first line starts at 0.
+pub fn ta_line_starts(text: str) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == 10u8 {
+            out.push(i + 1)
+        }
+        i += 1
+    }
+    out
+}
+
+/// The start of the line that holds byte `at`.
+pub fn ta_line_start(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    while i > 0 && text.byte(i - 1) != 10u8 {
+        i -= 1
+    }
+    i
+}
+
+/// The end of the line that holds byte `at`: its line break, or the end of the text.
+pub fn ta_line_end(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    let n = text.len()
+    while i < n && text.byte(i) != 10u8 {
+        i += 1
+    }
+    i
+}
+
+/// The character boundary before `at`, or 0.
+fn ta_prev(text: str, at: u64) -> u64 {
+    if at == 0 { 0 } else { text.floor_char_boundary(at - 1) }
+}
+
+/// The character boundary after `at`, or the end of the text.
+fn ta_next(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let i = std.num.min(at + 1, n)
+    while i < n && !text.is_char_boundary(i) {
+        i += 1
+    }
+    i
+}
+
+/// The smaller and the larger end of the selection. Both are the caret when nothing is selected.
+pub fn ta_span(s: TextAreaState) -> (u64, u64) {
+    if s.caret < s.anchor { (s.caret, s.anchor) } else { (s.anchor, s.caret) }
+}
+
+/// The selected text, or nothing.
+pub fn ta_selected(s: TextAreaState) -> str {
+    let (lo, hi) = ta_span(s)
+    if lo == hi {
+        return ""
+    }
+    s.text[lo..hi].clone()
+}
+
+/// Whether there is a selection.
+pub fn ta_has_selection(s: TextAreaState) -> bool {
+    s.caret != s.anchor
+}
+
+/// The line (from 0) and the column in bytes of the caret.
+pub fn ta_line_col(s: TextAreaState) -> (u64, u64) {
+    let starts = ta_line_starts(s.text.clone())
+    let line: u64 = 0
+    let i: u64 = 0
+    while i < starts.len() {
+        if starts[i] <= s.caret {
+            line = i
+        }
+        i += 1
+    }
+    (line, s.caret - ta_line_start(s.text.clone(), s.caret))
+}
+
+/// Replaces the bytes `lo..hi` with `with`. The caret goes after the new text, and the step can be undone.
+pub fn ta_replace(move s: TextAreaState, lo: u64, hi: u64, with: str) -> TextAreaState {
+    s.undo.push((s.text.clone(), s.caret, s.anchor))
+    if s.undo.len() > TEXT_UNDO_LIMIT {
+        let n = s.undo.len()
+        s.undo = s.undo.slice(1, n)
+    }
+    s.redo = []
+    let before = s.text[0..lo].clone()
+    let after = s.text[hi..s.text.len()].clone()
+    s.text = "${before}${with}${after}"
+    let at = lo + with.len()
+    s.caret = at
+    s.anchor = at
+    s
+}
+
+/// Types `text` in place of the selection.
+pub fn ta_insert(move s: TextAreaState, text: str) -> TextAreaState {
+    let (lo, hi) = ta_span(s.clone())
+    ta_replace(s, lo, hi, text)
+}
+
+/// Backspace: deletes the selection, or the character before the caret.
+pub fn ta_backspace(move s: TextAreaState) -> TextAreaState {
+    let (lo, hi) = ta_span(s.clone())
+    if lo != hi {
+        return ta_replace(s, lo, hi, "")
+    }
+    if s.caret == 0 {
+        return s
+    }
+    let c = s.caret
+    let from = ta_prev(s.text.clone(), c)
+    ta_replace(s, from, c, "")
+}
+
+/// Delete: removes the selection, or the character after the caret.
+pub fn ta_delete(move s: TextAreaState) -> TextAreaState {
+    let (lo, hi) = ta_span(s.clone())
+    if lo != hi {
+        return ta_replace(s, lo, hi, "")
+    }
+    if s.caret >= s.text.len() {
+        return s
+    }
+    let c = s.caret
+    let to = ta_next(s.text.clone(), c)
+    ta_replace(s, c, to, "")
+}
+
+/// Moves the caret to `to`. With `extend` the selection grows from the anchor; otherwise it is dropped.
+pub fn ta_move(move s: TextAreaState, to: u64, extend: bool) -> TextAreaState {
+    s.caret = std.num.min(to, s.text.len())
+    if !extend {
+        s.anchor = s.caret
+    }
+    s
+}
+
+/// The caret one character left. A selection collapses to its start.
+pub fn ta_left(move s: TextAreaState, extend: bool) -> TextAreaState {
+    let (lo, hi) = ta_span(s.clone())
+    if !extend && lo != hi {
+        return ta_move(s, lo, false)
+    }
+    let to = ta_prev(s.text.clone(), s.caret)
+    ta_move(s, to, extend)
+}
+
+/// The caret one character right. A selection collapses to its end.
+pub fn ta_right(move s: TextAreaState, extend: bool) -> TextAreaState {
+    let (lo, hi) = ta_span(s.clone())
+    if !extend && lo != hi {
+        return ta_move(s, hi, false)
+    }
+    let to = ta_next(s.text.clone(), s.caret)
+    ta_move(s, to, extend)
+}
+
+/// The caret to the start of its line.
+pub fn ta_home(move s: TextAreaState, extend: bool) -> TextAreaState {
+    let to = ta_line_start(s.text.clone(), s.caret)
+    ta_move(s, to, extend)
+}
+
+/// The caret to the end of its line.
+pub fn ta_end(move s: TextAreaState, extend: bool) -> TextAreaState {
+    let to = ta_line_end(s.text.clone(), s.caret)
+    ta_move(s, to, extend)
+}
+
+/// The caret one line up, in the same column where the line is long enough.
+pub fn ta_up(move s: TextAreaState, extend: bool) -> TextAreaState {
+    let ls = ta_line_start(s.text.clone(), s.caret)
+    if ls == 0 {
+        return ta_move(s, 0, extend)
+    }
+    let col = s.caret - ls
+    let pe = ls - 1
+    let ps = ta_line_start(s.text.clone(), pe)
+    let to = s.text.floor_char_boundary(std.num.min(ps + col, pe))
+    ta_move(s, to, extend)
+}
+
+/// The caret one line down, in the same column where the line is long enough.
+pub fn ta_down(move s: TextAreaState, extend: bool) -> TextAreaState {
+    let le = ta_line_end(s.text.clone(), s.caret)
+    if le >= s.text.len() {
+        let n = s.text.len()
+        return ta_move(s, n, extend)
+    }
+    let col = s.caret - ta_line_start(s.text.clone(), s.caret)
+    let ns = le + 1
+    let ne = ta_line_end(s.text.clone(), ns)
+    let to = s.text.floor_char_boundary(std.num.min(ns + col, ne))
+    ta_move(s, to, extend)
+}
+
+/// Selects the whole text.
+pub fn ta_select_all(move s: TextAreaState) -> TextAreaState {
+    s.anchor = 0
+    s.caret = s.text.len()
+    s
+}
+
+/// Takes back the last edit. The edit is kept for redo.
+pub fn ta_undo(move s: TextAreaState) -> TextAreaState {
+    if s.undo.len() == 0 {
+        return s
+    }
+    let (text, caret, anchor) = s.undo.pop() ?? (s.text.clone(), s.caret, s.anchor)
+    s.redo.push((s.text.clone(), s.caret, s.anchor))
+    s.text = text
+    s.caret = caret
+    s.anchor = anchor
+    s
+}
+
+/// Does the last undone edit again.
+pub fn ta_redo(move s: TextAreaState) -> TextAreaState {
+    if s.redo.len() == 0 {
+        return s
+    }
+    let (text, caret, anchor) = s.redo.pop() ?? (s.text.clone(), s.caret, s.anchor)
+    s.undo.push((s.text.clone(), s.caret, s.anchor))
+    s.text = text
+    s.caret = caret
+    s.anchor = anchor
+    s
+}
+
+/// The text area: one row for each line, the line with the caret marked. A press on a line sends `Place`.
+pub fn text_area<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: TextAreaState, row_h: f32, height: f32, theme: kit.Theme, send: |TextAct| -> Msg) {
+    let t = theme.tone
+    let starts = ta_line_starts(s.text.clone())
+    let lines = s.text.lines()
+    let (line_at, _) = ta_line_col(s.clone())
+    v.scroll(key, ui.Box { w: .Fill, h: .Fixed { pt: height } }, |mut v| {
+        let i: u64 = 0
+        while i < lines.len() {
+            let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(if i == line_at { t.ink } else { t.second }) })
+            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, align: .Center }, |mut v| {
+                v.text("${key}-line-${i}", lines[i].clone(), ink)
+                v.on_click(send(TextAct.Place { at: starts[i], extend: false }))
+            })
+            i += 1
+        }
+    })
+}

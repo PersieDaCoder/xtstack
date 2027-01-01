@@ -1,0 +1,290 @@
+namespace gitlab
+
+// The lists of GitLab: your issues and your merge requests, in every project that is connected. Ported from gitlab_lists.rs.
+
+/// The desks of the connections, the chosen accounts first, so their rows win. Also the connections that failed.
+pub fn gl_sorted(found: core.Import, connections: [core.Connection], code: bool) -> (Vec<Desk>, Vec<(core.Connection, core.AdoError)>) needs { core.Web, std.tasks.Tasks } {
+    let (desks, failed) = gl_desks(connections)
+    let routed: Vec<Desk> = []
+    let others: Vec<Desk> = []
+    for d in desks {
+        if gl_is_routed(found.clone(), d.clone(), code) { routed.push(d.clone()) } else { others.push(d.clone()) }
+    }
+    let out: Vec<Desk> = []
+    for d in routed { out.push(d.clone()) }
+    for d in others { out.push(d.clone()) }
+    (out, failed)
+}
+
+/// Merged a short time ago, with you as the author or a reviewer.
+pub fn gl_merged(d: Desk) -> Vec<std.json.Value> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let roles = ["author_id", "reviewer_id"]
+    let read = std.tasks.for_n_bounded(2, core.WIDTH) { i => try d.get("/merge_requests?scope=all&state=merged&order_by=updated_at&${roles[i]}=${d.me.id}&per_page=50", "list merged merge requests") }
+    let out: Vec<std.json.Value> = []
+    for part in move read {
+        let rows = match part {
+            .Ok(v) => core.list_at(v, ""),
+            .Err(e) => fail e,
+        }
+        for r in move rows { out.push(r.clone()) }
+    }
+    out
+}
+
+/// A refusal is no news when another account is chosen for this part of the project.
+pub fn gl_is_quiet(found: core.Import, d: Desk, code: bool, error: core.AdoError) -> bool {
+    core.is_expected(error.clone()) && !gl_is_routed(found, d, code)
+}
+
+/// A failure of one connection, for the list of faults.
+pub fn gl_fault(connection: core.Connection, area: core.Area, error: core.AdoError) -> core.Fault {
+    let account = match connection.account.clone() {
+        .Some(a) => a,
+        .None => error.account.clone(),
+    }
+    core.Fault { org: connection.org.clone(), account: account, area: area, refused: core.is_refused(error.clone()), text: core.AdoError.text(error) }
+}
+
+/// One read of the snapshot that is done at the same time as the others.
+pub enum GlSnapshotJob {
+    Work(Result<Vec<std.json.Value>, core.AdoError>),
+    Done(Result<Vec<std.json.Value>, core.AdoError>),
+    Open(Result<Vec<std.json.Value>, core.AdoError>),
+}
+
+/// The result of a job, whatever its kind.
+pub fn gl_job_value(move job: GlSnapshotJob) -> Result<Vec<std.json.Value>, core.AdoError> {
+    match job {
+        .Work(r) => r,
+        .Done(r) => r,
+        .Open(r) => r,
+    }
+}
+
+/// The read `which` of a desk: 0 your issues, 1 the merged merge requests, 2 the open ones.
+pub fn gl_snapshot_job(d: Desk, which: u64) -> GlSnapshotJob needs { core.Web, std.tasks.Tasks } {
+    if which == 0 {
+        return GlSnapshotJob.Work(try gl_my_issues(d))
+    }
+    if which == 1 { return GlSnapshotJob.Done(try gl_merged(d)) }
+    GlSnapshotJob.Open(try gl_my_merge_requests(d, "state=opened"))
+}
+
+/// A merge request that was listed, with the index of the desk that listed it.
+pub struct GlPending {
+    pub pr: core.PullRequest
+    pub value: std.json.Value
+    pub desk: u64
+}
+
+/// The vote and the threads of a listed merge request. Threads are read only for an open one.
+pub fn gl_pending_read(d: Desk, pr: core.PullRequest, value: std.json.Value) -> (Option<core.Vote>, Result<(u32, str), core.AdoError>) needs { core.Web, std.tasks.Tasks } {
+    let vote = my_vote(d.clone(), value)
+    if pr.status != core.PrStatus.Active { return (vote, .Ok((0, ""))) }
+    let talk: Result<Vec<core.PrThread>, core.AdoError> = try threads(d, pr.id)
+    match talk {
+        .Ok(t) => (vote, .Ok((open_count(t.clone()), last_said(t)))),
+        .Err(e) => (vote, .Err(e)),
+    }
+}
+
+/// Puts the pull requests in the snapshot, sorts the rows and collects the faults in the errors.
+pub fn gl_finish(move out: core.Snapshot, move prs: Vec<core.PullRequest>, move faults: Vec<core.Fault>) -> core.Snapshot {
+    let result = out
+    result.pull_requests = prs
+    result.work_items.sort_by { a, b => std.text.cmp(b.changed.clone(), a.changed.clone()) }
+    result.pull_requests.sort_by { a, b => std.text.cmp(b.created.clone(), a.created.clone()) }
+    // One token that is refused fails for all its projects with the same words.
+    for f in faults.clone() {
+        if !result.errors.contains(f.text.clone()) { result.errors.push(f.text.clone()) }
+    }
+    result.faults = faults
+    result
+}
+
+/// The snapshot of every connected project: your accounts and projects, your issues, and the merge requests.
+/// `early` gets the lists before the threads are read, when no connection failed.
+pub fn gl_snapshot(found: core.Import, early: Option<fn(core.Snapshot)>) -> core.Snapshot needs { core.Web, std.tasks.Tasks } {
+    let connections: Vec<core.Connection> = []
+    for c in found.connections { connections.push(c.clone()) }
+    let (desks, failed) = gl_sorted(found.clone(), connections, true)
+    let out = core.Snapshot { errors: found.problems.clone() }
+    let faults: Vec<core.Fault> = []
+    for f in failed { faults.push(gl_fault(f.0.clone(), core.Area.SignIn, f.1.clone())) }
+    for d in desks.clone() {
+        let known = false
+        for a in out.accounts.clone() {
+            if core.same_text(a.sign_in_name.clone(), d.me.username.clone()) { known = true }
+        }
+        if !known { out.accounts.push(core.Account { sign_in_name: d.me.username.clone(), display_name: d.me.name.clone() }) }
+        let listed = false
+        for p in out.projects.clone() {
+            if p.org == d.org() && p.project == d.project() && p.account == d.me.username { listed = true }
+        }
+        if !listed { out.projects.push(d.place()) }
+    }
+    let n = desks.len()
+    let reads = std.tasks.for_n_bounded(n * 3, core.WIDTH) { j => gl_snapshot_job(desks[j / 3].clone(), j % 3) }
+    // The issues: the desks of the chosen accounts first, each item once.
+    let order: Vec<u64> = []
+    for i in 0..n { if gl_is_routed(found.clone(), desks[i].clone(), false) { order.push(i.clone()) } }
+    for i in 0..n { if !gl_is_routed(found.clone(), desks[i].clone(), false) { order.push(i.clone()) } }
+    let work_seen: Vec<str> = []
+    for i in order {
+        let d = desks[i].clone()
+        match gl_job_value(reads[i * 3].clone()) {
+            .Ok(values) => {
+                for item in gl_work_items(d.clone(), values) {
+                    let key = "${item.org.lower()}/${item.id}"
+                    if !work_seen.contains(key.clone()) {
+                        work_seen.push(key.clone())
+                        out.work_items.push(item.clone())
+                    }
+                }
+            }
+            .Err(error) => {
+                if !gl_is_quiet(found.clone(), d.clone(), false, error.clone()) {
+                    faults.push(gl_fault(d.connection.clone(), core.Area.Items, error))
+                }
+            }
+        }
+    }
+    // The merge requests: the open ones, then the merged ones. A connection tells its first failure only.
+    let pending: Vec<GlPending> = []
+    let listed: Vec<str> = []
+    for i in 0..n {
+        let d = desks[i].clone()
+        let told = false
+        for which in [2u64, 1u64] {
+            match gl_job_value(reads[i * 3 + which].clone()) {
+                .Ok(values) => {
+                    for value in move values {
+                        match pull_request(d.clone(), value.clone(), Option.None) {
+                            .Some(pr) => {
+                                let key = "${pr.org.lower()}/${pr.id}"
+                                if !listed.contains(key.clone()) {
+                                    listed.push(key.clone())
+                                    pending.push(GlPending { pr: pr, value: value, desk: i })
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .Err(error) => {
+                    if !(told || gl_is_quiet(found.clone(), d.clone(), true, error.clone())) {
+                        told = true
+                        faults.push(gl_fault(d.connection.clone(), core.Area.Code, error))
+                    }
+                }
+            }
+        }
+    }
+    // The first look is given early, with the merge requests as listed, when nothing failed.
+    match early {
+        .Some(f) => {
+            if faults.is_empty() {
+                let shown: Vec<core.PullRequest> = []
+                for p in pending.clone() {
+                    let pr = p.pr.clone()
+                    pr.threads_loaded = pr.status != core.PrStatus.Active
+                    shown.push(pr.clone())
+                }
+                f(gl_finish(out.clone(), shown, []))
+            }
+        }
+        .None => {}
+    }
+    let reads2 = std.tasks.for_n_bounded(pending.len(), core.WIDTH) { k => gl_pending_read(desks[pending[k].desk].clone(), pending[k].pr.clone(), pending[k].value.clone()) }
+    let prs: Vec<core.PullRequest> = []
+    for k in 0..pending.len() {
+        let pr = pending[k].pr.clone()
+        let d = desks[pending[k].desk].clone()
+        let vote_talk = reads2[k].clone()
+        pr.my_vote = vote_talk.0.clone()
+        match vote_talk.1.clone() {
+            .Ok(t) => {
+                pr.open_threads = t.0
+                pr.threads_loaded = true
+                pr.updated = core.keep_later(pr.updated.clone(), t.1.clone())
+            }
+            .Err(error) => {
+                let shown_error = core.AdoError { target: "merge request ${pr.id}", ..error }
+                faults.push(gl_fault(d.connection.clone(), core.Area.Code, shown_error))
+            }
+        }
+        prs.push(pr.clone())
+    }
+    gl_finish(out, prs, faults)
+}
+
+/// The issues of the connections that are not held by the pulse skip, as the list of the screen.
+pub fn gl_items(found: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks } {
+    let held: Vec<core.Connection> = []
+    let rest: Vec<core.Connection> = []
+    for c in found.connections {
+        if gl_str_in(skip, core.reader(c.org.clone(), c.key.clone())) { held.push(c.clone()) } else { rest.push(c.clone()) }
+    }
+    let (desks, failed) = gl_sorted(found.clone(), rest, false)
+    let again = false
+    for f in failed.clone() {
+        if !core.is_refused(f.1.clone()) { again = true }
+    }
+    let missing: Vec<(str, str)> = []
+    for c in held { missing.push((c.org.clone(), c.project.clone())) }
+    for f in failed { missing.push((f.0.org.clone(), f.0.project.clone())) }
+    let values = std.tasks.for_n_bounded(desks.len(), core.WIDTH) { i => try gl_my_issues(desks[i].clone()) }
+    let items: Vec<core.WorkItem> = []
+    let seen: Vec<str> = []
+    for i in 0..desks.len() {
+        let d = desks[i].clone()
+        match values[i].clone() {
+            .Ok(vs) => {
+                for item in gl_work_items(d.clone(), vs) {
+                    let key = "${item.org.lower()}/${item.id}"
+                    if !seen.contains(key.clone()) {
+                        seen.push(key.clone())
+                        items.push(item.clone())
+                    }
+                }
+            }
+            .Err(error) => {
+                if !gl_is_quiet(found.clone(), d.clone(), false, error.clone()) {
+                    missing.push((d.connection.org.clone(), d.connection.project.clone()))
+                    again = again || !core.is_refused(error)
+                }
+            }
+        }
+    }
+    items.sort_by { a, b => std.text.cmp(b.changed.clone(), a.changed.clone()) }
+    core.ItemLists { items: items, missing: missing, again: again }
+}
+
+/// The vote that a list shows before the reviewers are read: yours, when you are one of them.
+pub fn gl_unread_vote(d: Desk, value: std.json.Value) -> Option<core.Vote> {
+    let reviewers: Vec<std.json.Value> = []
+    match gl_sub(value, "reviewers") {
+        .Some(r) => {
+            if !r.is_array() { return Option.None }
+            reviewers = core.list_at(r, "")
+        }
+        .None => return Option.None,
+    }
+    for r in move reviewers {
+        if d.is_me(.Some(r)) { return Option.Some(core.Vote.NoVote) }
+    }
+    Option.None
+}
+
+/// The number of a merge request or an issue, or 0.
+pub fn gl_iid(value: std.json.Value) -> u32 {
+    core.number_at(value, "/iid") ?? 0
+}
+
+/// Whether the text is one of the list.
+pub fn gl_str_in(list: [str], name: str) -> bool {
+    for s in list {
+        if s == name { return true }
+    }
+    false
+}

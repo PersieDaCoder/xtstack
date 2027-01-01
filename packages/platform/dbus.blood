@@ -1,0 +1,426 @@
+/// A D-Bus client for the part that the Secret Service needs: little endian messages, method calls, and the
+/// values of the bus types. The wire format follows the D-Bus specification.
+namespace platform
+
+/// A D-Bus failure. `text` is a whole sentence for the user.
+@derive(Show)
+pub struct DbusError { pub text: str }
+
+/// One value of a D-Bus body: the types that the Secret Service uses.
+@derive(Eq)
+pub enum DVal {
+    Byte(u8),
+    Boolean(bool),
+    Uint32(u32),
+    Text(str),
+    Path(str),
+    Signature(str),
+    Variant(Box<DVal>),
+    Array(str, Vec<DVal>),
+    Struct(Vec<DVal>),
+    Entry(Box<DVal>, Box<DVal>),
+}
+
+/// The bytes of a message that is read, and the position of the next value.
+pub struct Reader {
+    pub data: Vec<u8>
+    pub at: u64
+}
+
+/// The signature of one value.
+pub fn dval_sig(v: DVal) -> str {
+    match v {
+        .Byte(_) => "y".clone(),
+        .Boolean(_) => "b".clone(),
+        .Uint32(_) => "u".clone(),
+        .Text(_) => "s".clone(),
+        .Path(_) => "o".clone(),
+        .Signature(_) => "g".clone(),
+        .Variant(_) => "v".clone(),
+        .Array(elem, _) => "a$elem",
+        .Struct(items) => "(${sig_of_all(items)})",
+        .Entry(k, val) => "{${dval_sig(k.get())}${dval_sig(val.get())}}",
+    }
+}
+
+/// The signature of a list of values, one after the other.
+pub fn sig_of_all(items: [DVal]) -> str {
+    let s = "".clone()
+    for item in items { s.push(dval_sig(item)) }
+    s
+}
+
+/// The end of the complete type that starts at `at` in `sig`.
+pub fn type_end(sig: str, at: u64) -> u64 fails { DbusError } {
+    if at >= sig.len() { fail DbusError { text: "the D-Bus signature is cut short" } }
+    let c = sig[at..at + 1].clone()
+    if c == "a" { return type_end(sig, at + 1)? }
+    if c == "(" || c == "{" {
+        let close = if c == "(" { ")" } else { "}" }
+        let i = at + 1
+        while i < sig.len() && sig[i..i + 1] != close { i = type_end(sig, i)? }
+        if i >= sig.len() { fail DbusError { text: "the D-Bus signature has no end" } }
+        return i + 1
+    }
+    if "ybnqiuxtdsogvh".contains(c) { at + 1 } else { fail DbusError { text: "unknown D-Bus type $c" } }
+}
+
+/// The complete types of a signature, one after the other.
+pub fn sig_parts(sig: str) -> Vec<str> fails { DbusError } {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at < sig.len() {
+        let end = type_end(sig, at)?
+        parts.push(sig[at..end].clone())
+        at = end
+    }
+    parts
+}
+
+/// The alignment of a value with this type.
+pub fn align_of_type(t: str) -> u64 {
+    let c = t[0..1].clone()
+    if c == "y" || c == "g" || c == "v" { 1 } else if c == "s" || c == "o" || c == "b" || c == "u" || c == "a" { 4 } else { 8 }
+}
+
+/// The padding that puts the next value at a multiple of `n`, counted from `origin` (the message is 8-aligned at its body).
+fn pad_needed(origin: u64, at: u64, n: u64) -> u64 {
+    (n - (origin + at) % n) % n
+}
+
+fn pad_out(mut buf: std.bytes.Bytes, origin: u64, n: u64) {
+    let pad = pad_needed(origin, buf.len(), n)
+    for _ in 0..pad { buf.push_byte(0) }
+}
+
+/// Writes `v` to `buf`. `origin` is where the buffer starts in the message, modulo 8.
+pub fn enc(mut buf: std.bytes.Bytes, origin: u64, v: DVal) {
+    match v {
+        .Byte(b) => buf.push_byte(b),
+        .Boolean(b) => {
+            pad_out(mut buf, origin, 4)
+            buf.push_u32_le(if b { 1 } else { 0 })
+        },
+        .Uint32(u) => {
+            pad_out(mut buf, origin, 4)
+            buf.push_u32_le(u)
+        },
+        .Text(s) => enc_text(mut buf, origin, s),
+        .Path(s) => enc_text(mut buf, origin, s),
+        .Signature(s) => {
+            buf.push_byte(s.len().to_u8())
+            buf.push_str(s)
+            buf.push_byte(0)
+        },
+        .Variant(inner) => {
+            let sig = dval_sig(inner.get())
+            enc(mut buf, origin, DVal.Signature(sig))
+            enc(mut buf, origin, inner.get())
+        },
+        .Array(elem, items) => enc_array(mut buf, origin, elem, items),
+        .Struct(items) => {
+            pad_out(mut buf, origin, 8)
+            for item in items { enc(mut buf, origin, item) }
+        },
+        .Entry(k, val) => {
+            pad_out(mut buf, origin, 8)
+            enc(mut buf, origin, k.get())
+            enc(mut buf, origin, val.get())
+        },
+    }
+}
+
+fn enc_text(mut buf: std.bytes.Bytes, origin: u64, s: str) {
+    pad_out(mut buf, origin, 4)
+    buf.push_u32_le(s.len().to_u32())
+    buf.push_str(s)
+    buf.push_byte(0)
+}
+
+/// An array: its length, the padding to its first element, and the elements. The length does not count the padding.
+fn enc_array(mut buf: std.bytes.Bytes, origin: u64, elem: str, items: Vec<DVal>) {
+    pad_out(mut buf, origin, 4)
+    let after_len = origin + buf.len() + 4
+    let pad = pad_needed(0, after_len, align_of_type(elem))
+    let body = std.bytes.Bytes.new()
+    let body_origin = (after_len + pad) % 8
+    for item in items { enc(mut body, body_origin, item) }
+    buf.push_u32_le(body.len().to_u32())
+    for _ in 0..pad { buf.push_byte(0) }
+    buf.push_bytes(body.view_of())
+}
+
+fn align_read(mut r: Reader, n: u64) {
+    r.at += pad_needed(0, r.at, n)
+}
+
+fn read_byte(mut r: Reader) -> u8 fails { DbusError } {
+    if r.at >= r.data.len() { fail DbusError { text: "the D-Bus message is cut short" } }
+    let b = r.data[r.at]
+    r.at += 1
+    b
+}
+
+fn read_u32(mut r: Reader) -> u32 fails { DbusError } {
+    align_read(mut r, 4)
+    if r.at + 4 > r.data.len() { fail DbusError { text: "the D-Bus message is cut short" } }
+    let a = r.at
+    let v = r.data[a].to_u32() + r.data[a + 1].to_u32() * 256 + r.data[a + 2].to_u32() * 65536 + r.data[a + 3].to_u32() * 16777216
+    r.at += 4
+    v
+}
+
+/// `n` bytes that must be UTF-8 text, then a NUL byte.
+fn read_text_body(mut r: Reader, n: u64) -> str fails { DbusError } {
+    if r.at + n + 1 > r.data.len() { fail DbusError { text: "the D-Bus message is cut short" } }
+    let bytes = r.data[r.at..r.at + n].to_vec()
+    r.at += n
+    if r.data[r.at] != 0 { fail DbusError { text: "a D-Bus text has no end" } }
+    r.at += 1
+    std.text.from_utf8(bytes) catch { _ => fail DbusError { text: "a D-Bus text is not UTF-8" } }
+}
+
+/// Reads one value of the complete type `t`.
+pub fn dec(mut r: Reader, t: str) -> DVal fails { DbusError } {
+    let c = t[0..1].clone()
+    if c == "y" { return DVal.Byte(read_byte(mut r)?) }
+    if c == "b" { return DVal.Boolean(read_u32(mut r)? != 0) }
+    if c == "u" { return DVal.Uint32(read_u32(mut r)?) }
+    if c == "s" { let n = read_u32(mut r)?; return DVal.Text(read_text_body(mut r, n.to_u64())?) }
+    if c == "o" { let n = read_u32(mut r)?; return DVal.Path(read_text_body(mut r, n.to_u64())?) }
+    if c == "g" { let n = read_byte(mut r)?; return DVal.Signature(read_text_body(mut r, n.to_u64())?) }
+    if c == "v" {
+        let n = read_byte(mut r)?
+        let sig = read_text_body(mut r, n.to_u64())?
+        let inner = sig_parts(sig)?
+        if inner.len() != 1 { fail DbusError { text: "a D-Bus variant has no single type" } }
+        return DVal.Variant(Box.new(dec(mut r, inner[0].clone())?))
+    }
+    if c == "a" {
+        let elem = t[1..t.len()].clone()
+        let len = read_u32(mut r)?
+        align_read(mut r, align_of_type(elem.clone()))
+        let end = r.at + len.to_u64()
+        let items: Vec<DVal> = []
+        while r.at < end { items.push(dec(mut r, elem.clone())?) }
+        return DVal.Array(elem, items)
+    }
+    if c == "(" {
+        align_read(mut r, 8)
+        let members = sig_parts(t[1..t.len() - 1].clone())?
+        let items: Vec<DVal> = []
+        for m in members { items.push(dec(mut r, m)?) }
+        return DVal.Struct(items)
+    }
+    if c == "{" {
+        align_read(mut r, 8)
+        let parts = sig_parts(t[1..t.len() - 1].clone())?
+        if parts.len() != 2 { fail DbusError { text: "a D-Bus dictionary entry has no key and value" } }
+        let key = dec(mut r, parts[0].clone())?
+        let val = dec(mut r, parts[1].clone())?
+        return DVal.Entry(Box.new(key), Box.new(val))
+    }
+    fail DbusError { text: "unknown D-Bus type $t" }
+}
+
+/// Reads the values of a signature, one after the other.
+pub fn dec_all(mut r: Reader, sig: str) -> Vec<DVal> fails { DbusError } {
+    let out: Vec<DVal> = []
+    for t in sig_parts(sig)? { out.push(dec(mut r, t)?) }
+    out
+}
+
+/// One message that came from the bus.
+pub struct Message {
+    pub kind: u8
+    pub serial: u32
+    pub reply_serial: u32
+    pub error_name: str
+    pub body: Vec<DVal>
+}
+
+fn u32_at(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() + data[at + 1].to_u64() * 256 + data[at + 2].to_u64() * 65536 + data[at + 3].to_u64() * 16777216
+}
+
+/// The code and the value of one header field.
+fn field_of(f: DVal) -> (u8, DVal) {
+    match f {
+        .Struct(parts) => {
+            let code = match parts[0].clone() { .Byte(c) => c, _ => 0 }
+            let value = match parts[1].clone() { .Variant(inner) => inner.get(), other => other }
+            (code, value)
+        },
+        _ => (0, .Byte(0)),
+    }
+}
+
+/// Reads one whole message from `data`: its header fields and its body.
+pub fn parse_message(move data: Vec<u8>) -> Message fails { DbusError } {
+    if data.len() < 16 { fail DbusError { text: "the D-Bus message is cut short" } }
+    if data[0] != 108 { fail DbusError { text: "the bus sent a message that is not little endian" } }
+    let kind = data[1]
+    let serial = u32_at(data.view_of(), 8).to_u32()
+    let body_len = u32_at(data.view_of(), 4)
+    let r = Reader { data: data.clone(), at: 12 }
+    let fields = dec(mut r, "a(yv)")?
+    let out = Message { kind: kind, serial: serial, reply_serial: 0, error_name: "".clone(), body: [] }
+    let signature = "".clone()
+    match fields {
+        .Array(_, items) => {
+            for f in items {
+                let (code, value) = field_of(f)
+                match value {
+                    .Text(s) => { if code == 4 { out.error_name = s } },
+                    .Uint32(u) => { if code == 5 { out.reply_serial = u } },
+                    .Signature(s) => { if code == 8 { signature = s } },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    align_read(mut r, 8)
+    if r.at + body_len > data.len() { fail DbusError { text: "the D-Bus message is cut short" } }
+    let body_reader = Reader { data: data, at: r.at }
+    out.body = dec_all(mut body_reader, signature)?
+    out
+}
+
+/// The bytes of one method call. `dest` may be empty, then no destination is sent.
+pub fn method_call_bytes(serial: u32, dest: str, path: str, iface: str, member: str, body: [DVal]) -> Vec<u8> {
+    let sig = sig_of_all(body)
+    let payload = std.bytes.Bytes.new()
+    for v in body { enc(mut payload, 0, v) }
+    let fields: Vec<DVal> = []
+    fields.push(DVal.Struct([DVal.Byte(1), DVal.Variant(Box.new(DVal.Path(path.clone())))]))
+    fields.push(DVal.Struct([DVal.Byte(2), DVal.Variant(Box.new(DVal.Text(iface.clone())))]))
+    fields.push(DVal.Struct([DVal.Byte(3), DVal.Variant(Box.new(DVal.Text(member.clone())))]))
+    if dest != "" { fields.push(DVal.Struct([DVal.Byte(6), DVal.Variant(Box.new(DVal.Text(dest.clone())))])) }
+    if sig != "" { fields.push(DVal.Struct([DVal.Byte(8), DVal.Variant(Box.new(DVal.Signature(sig.clone())))])) }
+    let head = std.bytes.Bytes.new()
+    head.push_byte(108)
+    head.push_byte(1)
+    head.push_byte(0)
+    head.push_byte(1)
+    head.push_u32_le(payload.len().to_u32())
+    head.push_u32_le(serial)
+    enc(mut head, 0, DVal.Array("(yv)".clone(), fields))
+    pad_out(mut head, 0, 8)
+    head.push_bytes(payload.view_of())
+    head.into_vec()
+}
+
+/// Reads exactly `n` bytes from the bus, and no more, so that the next message stays whole.
+fn read_exact(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Fs } fails { DbusError } {
+    let got = std.bytes.Bytes.with_capacity(n)
+    while got.len() < n {
+        let more = std.sys.Fs.read_some_max(fd, mut got, n - got.len()) catch { e => fail DbusError { text: "the session bus closed: $e" } }
+        if more == 0 { fail DbusError { text: "the session bus closed before it answered" } }
+    }
+    got.into_vec()
+}
+
+/// One line of the bus sign in, without its end.
+fn read_line(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { DbusError } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let one = read_exact(fd, 1)?
+        if one[0] == 10 { break }
+        line.push_byte(one[0])
+    }
+    line.to_str() catch { _ => fail DbusError { text: "the session bus sent a line that is not text" } }
+}
+
+/// The hex of the text, as the bus sign in wants the user number.
+pub fn hex_of(text: str) -> str { std.enc.hex_str(std.bytes.of_str(text)) }
+
+/// Connects to the session bus at `bus` and signs in as the user `uid` (the EXTERNAL method).
+pub fn bus_open(bus: str, uid: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { DbusError } {
+    if bus == "" || uid == "" { fail DbusError { text: "the session bus is not known on this computer" } }
+    let fd = std.os.unix_connect(bus) catch { e => fail DbusError { text: "the session bus is not running: $e" } }
+    let signed = try bus_sign_in(fd, uid)
+    match signed {
+        .Ok(_) => fd,
+        .Err(e) => {
+            let _ = try std.sys.Fs.close(move fd)
+            fail e
+        },
+    }
+}
+
+fn bus_sign_in(fd: std.os.Fd, uid: str) -> () needs { std.sys.Fs } fails { DbusError } {
+    let opening = std.bytes.Bytes.new()
+    opening.push_byte(0)
+    opening.push_str("AUTH EXTERNAL ${hex_of(uid)}\r\n")
+    std.sys.Fs.write_all(fd, opening.view_of()) catch { e => fail DbusError { text: "the session bus did not take the sign in: $e" } }
+    let answer = read_line(fd)?
+    if !answer.starts_with("OK") { fail DbusError { text: "the session bus did not accept this user" } }
+    let begin = std.bytes.of_str("BEGIN\r\n")
+    std.sys.Fs.write_all(fd, begin) catch { e => fail DbusError { text: "the session bus did not take the sign in: $e" } }
+    // The bus wants Hello before any other call: it answers with our unique name.
+    let serial: u32 = 0
+    let _ = bus_call(fd, mut serial, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", [])?
+}
+
+/// Sends one method call and waits for its reply. `serial` counts the calls of one connection.
+pub fn bus_call(fd: std.os.Fd, mut serial: u32, dest: str, path: str, iface: str, member: str, body: [DVal]) -> Vec<DVal> needs { std.sys.Fs } fails { DbusError } {
+    serial += 1
+    let bytes = method_call_bytes(serial, dest, path, iface, member, body)
+    std.sys.Fs.write_all(fd, bytes) catch { e => fail DbusError { text: "the session bus did not take the call: $e" } }
+    loop {
+        let head = read_exact(fd, 16)?
+        let fields_len = u32_at(head.view_of(), 12)
+        let pad = (8 - (16 + fields_len) % 8) % 8
+        let body_len = u32_at(head.view_of(), 4)
+        let rest = read_exact(fd, fields_len + pad + body_len)?
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(head.view_of())
+        data.push_bytes(rest.view_of())
+        let message = parse_message(data.into_vec())?
+        if message.kind == 3 && message.reply_serial == serial {
+            fail DbusError { text: error_text(message.error_name, message.body) }
+        }
+        if message.kind == 2 && message.reply_serial == serial { return message.body }
+    }
+}
+
+/// The text of an error reply: its name, and its message when it has one.
+fn error_text(name: str, body: Vec<DVal>) -> str {
+    match body[0].clone() {
+        .Text(s) => "$name: $s",
+        _ => name.clone(),
+    }
+}
+
+/// The decimal user number of this process, from `/proc/self/status`.
+pub fn user_number() -> str needs { std.sys.Fs } fails { DbusError } {
+    let status = std.sys.Fs.read_text("/proc/self/status") catch { _ => fail DbusError { text: "the user is not known" } }
+    for line in status.lines() {
+        if line.starts_with("Uid:") {
+            let fields = line[4..line.len()].trim().split("\t")
+            if fields.len() > 0 { return fields[0].clone() }
+        }
+    }
+    fail DbusError { text: "the user is not known" }
+}
+
+/// The socket path of the session bus: from `DBUS_SESSION_BUS_ADDRESS`, else the usual folder of the user.
+pub fn bus_path() -> str needs { std.sys.Env, std.sys.Fs } fails { DbusError } {
+    if std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") is .Some(address) {
+        for entry in address.split(";") {
+            if entry.starts_with("unix:path=") {
+                let rest = entry[10..entry.len()].clone()
+                return before_comma(rest)
+            }
+        }
+        if address.contains("abstract=") { fail DbusError { text: "the session bus uses an abstract socket, which XTStack cannot open" } }
+    }
+    let uid = user_number()?
+    "/run/user/$uid/bus"
+}
+
+fn before_comma(text: str) -> str {
+    let at = text.find(",") catch { NotFound { .. } => { return text.clone() } }
+    text[0..at].clone()
+}

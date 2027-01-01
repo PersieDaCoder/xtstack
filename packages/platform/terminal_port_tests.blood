@@ -1,0 +1,262 @@
+namespace platform
+
+/// The terminal of a test: the folder of the runs is the test folder itself.
+fn port_term(root: str, move opener: Opener) -> Terminal { Terminal { root: root.clone(), opener: opener } }
+
+/// A run record for a block that was started at `started`.
+fn port_run(block: str, started: i64) -> core.Run {
+    core.Run { kind: .FixBug, agent: .ClaudeCode, holder: .Terminal, subjects: Vec.new(), session: block.clone(), block: block.clone(), label: "fix-bug-1".clone(), started: started, state: .Starting, step: .None, seen: false }
+}
+
+/// The state of a run, or the text of why it could not be read.
+fn port_state(term: Terminal, run: core.Run) -> Result<core.RunState, DbusError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match terminal_state(term, run) {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err(DbusError { text: e }),
+    }
+}
+
+/// Looks until the run is `want`, for about ten seconds.
+fn port_wait(term: Terminal, run: core.Run, want: core.RunState) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let tries: u32 = 0
+    loop {
+        let now = port_state(term.clone(), run.clone())?
+        if now == want { return }
+        tries += 1
+        if tries > 300 { fail DbusError { text: "the run did not reach its state in time" } }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+/// The text that a run wrote into its output file beside the run folder.
+fn port_said(root: str, block: str) -> str needs { std.sys.Fs } fails { DbusError } {
+    std.sys.Fs.read_text(std.path.join(root.clone(), "$block.out")) catch { _ => fail DbusError { text: "no output was written for $block" } }
+}
+
+fn port_launch(label: str, folder: str, program: str, move args: Vec<str>, exits: bool) -> Launch {
+    Launch { label: label.clone(), folder: folder.clone(), program: program.clone(), args: args, exits: exits }
+}
+
+/// Runs one command through the terminal start and maps its failure.
+fn port_start(term: Terminal, launch: Launch) -> Result<(str, str), DbusError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match terminal_start(term, launch) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(DbusError { text: e }),
+    }
+}
+
+/// The prompt is one argument of the program, whatever it holds.
+fn prompt_case(root: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let hard = "Fix \"it\" and 'that'; echo $$HOME `id` $$(id) \\ !! %s\n- one\n\n* & | > x\ttab é"
+    let prompts: Vec<str> = [hard, "--version", "-n", "'", "''\\''", "$$(touch /tmp/no)\n`id`", "a\\", "\r\n!x"].to_vec()
+    for prompt in prompts {
+        let term = port_term(root.clone(), .Play)
+        let args: Vec<str> = ["<%s>".clone()].to_vec()
+        args.push(prompt.clone())
+        let (session, block) = port_start(term.clone(), port_launch("prompt-run", root.clone(), "/usr/bin/printf", args, true))?
+        let run = port_run(block.clone(), core.now_ms())
+        port_wait(term, run, .Finished)?
+        let said = port_said(root.clone(), block)?
+        assert said.contains("<$prompt>")
+    }
+}
+
+test "the prompt reaches the agent as one argument, whatever it holds" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "xp")?
+        let result = try prompt_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn jobs_case(root: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let term = port_term(root.clone(), .Play)
+    let prompts: Vec<str> = ["it's one".clone(), "$$two".clone(), "three\nlines".clone()].to_vec()
+    let runs: Vec<core.Run> = []
+    let count: u64 = 3
+    for id in 0..count {
+        let folder = std.path.join(root.clone(), "project $id")
+        std.sys.Fs.make_dir_all(folder.clone()) catch { e => fail DbusError { text: "$e" } }
+        let args: Vec<str> = ["-c".clone(), "pwd; echo \"<$$1>\"; exit $$2".clone(), "sh".clone()].to_vec()
+        args.push(prompts[id].clone())
+        args.push("$id".clone())
+        let (session, block) = port_start(term.clone(), port_launch("fix-bug-$id", folder, "/bin/sh", args, true))?
+        runs.push(port_run(block, core.now_ms()))
+    }
+    let want: Vec<core.RunState> = [core.RunState.Finished, core.RunState.Broken, core.RunState.Broken].to_vec()
+    for i in 0..count {
+        port_wait(term.clone(), runs[i].clone(), want[i])?
+        let said = port_said(root.clone(), runs[i].block.clone())?
+        assert said.contains("project $i\n")
+        assert said.contains("<${prompts[i]}>")
+    }
+}
+
+test "each job has its own folder, its prompt and its end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "xj")?
+        let result = try jobs_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+test "a start that names a character a terminal cannot take fails alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "xn")?
+        let term = port_term(dir.path(), .Hold)
+        let bad = port_launch("bad", dir.path(), "/bin/echo", ["a\0b".clone()].to_vec(), true)
+        let refused = terminal_start(term, bad)
+        assert refused is .Err(_)
+        std.r#test.TempDir.close(dir)?
+    }
+}
+
+fn script_case(root: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let term = port_term(root.clone(), .Hold)
+    let (session, block) = port_start(term.clone(), port_launch("private-run", root.clone(), "/bin/sh", ["-c".clone(), "exit 3".clone()].to_vec(), true))?
+    let files = std.path.join(root.clone(), block.clone())
+    let folder_mode = std.sys.Fs.stat(files.clone()) catch { e => fail DbusError { text: "$e" } }
+    assert folder_mode.mode & 0o777 == 0o700
+    let script = std.sys.Fs.stat(std.path.join(files.clone(), "start.command")) catch { e => fail DbusError { text: "$e" } }
+    assert script.mode & 0o777 == 0o700
+    let run = port_run(block.clone(), core.now_ms())
+    assert port_state(term.clone(), run.clone())? == .Starting
+    match play_script(std.path.join(files.clone(), "start.command")) {
+        .Ok(_) => {},
+        .Err(e) => fail DbusError { text: e },
+    }
+    port_wait(term.clone(), run.clone(), .Broken)?
+    assert !(std.sys.Fs.exists(std.path.join(files.clone(), "start.command")) catch { _ => true })
+    run.state = .Broken
+    let tries: u32 = 0
+    while std.sys.Fs.exists(files.clone()) catch { _ => false } {
+        let _ = port_state(term.clone(), run.clone())?
+        tries += 1
+        if tries > 300 { fail DbusError { text: "the notes of the run stay" } }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+}
+
+test "the script of a run is private, deletes itself, and its notes go after the end" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "xs")?
+        let result = try script_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn refused_case(root: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let term = port_term(root.clone(), .Refuse)
+    let refused: Result<(str, str), str> = terminal_start(term, port_launch("refused", root.clone(), "/bin/echo", ["x".clone()].to_vec(), true))
+    assert refused is .Err(_)
+    let entries = std.sys.Fs.list(root.clone()) catch { e => fail DbusError { text: "$e" } }
+    let dirs: u64 = 0
+    for entry in entries { if entry.kind is .Dir { dirs += 1 } }
+    assert dirs == 0u64
+}
+
+test "a start whose window does not open leaves no run folder behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "xr")?
+        let result = try refused_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn late_case(root: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let term = port_term(root.clone(), .Hold)
+    let (session, block) = port_start(term.clone(), port_launch("late", root.clone(), "/bin/echo", ["x".clone()].to_vec(), true))?
+    let run = port_run(block.clone(), core.now_ms() - TERMINAL_OPEN_TIME - 1)
+    assert port_state(term.clone(), run)? == .Closed
+    assert !(std.sys.Fs.exists(std.path.join(root.clone(), block)) catch { _ => true })
+}
+
+test "a window that never came does not start for ever" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "xl")?
+        let result = try late_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn restart_case(root: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let before = port_term(root.clone(), .Play)
+    let long = port_run(port_start(before.clone(), port_launch("long", root.clone(), "/bin/sleep", ["30".clone()].to_vec(), false))?.1, core.now_ms())
+    let closed = port_run(port_start(before.clone(), port_launch("closed", root.clone(), "/bin/sleep", ["31".clone()].to_vec(), false))?.1, core.now_ms())
+    let done = port_run(port_start(before.clone(), port_launch("done", root.clone(), "/bin/echo", ["x".clone()].to_vec(), true))?.1, core.now_ms())
+    let failed = port_run(port_start(before.clone(), port_launch("failed", root.clone(), "/bin/sh", ["-c".clone(), "exit 9".clone()].to_vec(), true))?.1, core.now_ms())
+    port_wait(before.clone(), long.clone(), .Running)?
+    port_wait(before.clone(), closed.clone(), .Running)?
+    port_wait(before.clone(), done.clone(), .Finished)?
+    port_wait(before.clone(), failed.clone(), .Broken)?
+    // The app is closed; its windows are not: the window of one run closes meanwhile.
+    let after = port_term(root.clone(), .Play)
+    hang_up(after.clone(), closed.clone())?
+    port_wait(after.clone(), closed, .Closed)?
+    assert port_state(after.clone(), done)? == .Finished
+    assert port_state(after.clone(), failed)? == .Broken
+    assert port_state(after.clone(), long.clone())? == .Running
+    hang_up(after.clone(), long.clone())?
+    port_wait(after.clone(), long, .Closed)?
+    assert !port_alive(std.sys.Process.pid().to_i64())?
+}
+
+/// Ends the script of a run as a closed window does.
+fn hang_up(term: Terminal, run: core.Run) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { DbusError } {
+    let pid = number_in(std.path.join(std.path.join(term.root.clone(), run.block.clone()), "pid")) ?? fail DbusError { text: "no process of the run" }
+    assert port_kill(pid)
+}
+
+fn port_alive(pid: i64) -> Result<bool, DbusError> needs { std.sys.Env, std.sys.Process } {
+    match is_alive(pid, "xtstack-run-0") {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(DbusError { text: e }),
+    }
+}
+
+fn port_kill(pid: i64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args = ["-HUP", "$pid"].to_vec()
+    match std.sys.Process.run_status(cmd) catch { _ => return false } {
+        out => out.status is .Code { code: 0 },
+    }
+}
+
+test "after a restart of the app each run keeps its own state" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "xa")?
+        let result = try restart_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+test "a name that is not a run touches no file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "xm")?
+        let result = try name_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn name_case(root: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let other = std.path.join(root.clone(), "other")
+    std.sys.Fs.make_dir_all(other.clone()) catch { e => fail DbusError { text: "$e" } }
+    std.sys.Fs.write(std.path.join(other.clone(), "exit"), std.bytes.of_str("0")) catch { e => fail DbusError { text: "$e" } }
+    let term = port_term(root.clone(), .Hold)
+    assert port_state(term.clone(), port_run("../other", core.now_ms()))? == .Closed
+    assert (std.sys.Fs.exists(std.path.join(other.clone(), "exit")) catch { _ => false })
+}
+
+test "a window is raised only for a terminal device" {
+    provide { std.sys.Host } {
+        assert !raise_device("/etc/hosts")
+        assert !raise_device("not a tty")
+    }
+}

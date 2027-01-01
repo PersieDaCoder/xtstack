@@ -1,0 +1,75 @@
+/// Tests of desktop_calls.blood and desktop_run.blood. The text is hostile on purpose: quotes, a command
+/// substitution, a backtick, a line end. It must reach a program as data only.
+namespace platform
+
+priv fn hostile_text(dir: str) -> str {
+    "Q\"'$$$(touch ${dir}/pwned) `touch ${dir}/pwned` ; rm -rf ${dir}\nsecond line"
+}
+
+test "a notification on macOS keeps the text out of the script" {
+    let text = "Q\"'$$$(touch /tmp/x) `y`\nz"
+    let call = notify_call(std.os.Os.MacOs, ["PATH=/usr/bin"], text.clone(), text.clone())
+    assert call.program == "/usr/bin/osascript"
+    assert call.args.len() == 2
+    assert call.args[0] == "-e"
+    assert call.args[1] == NOTIFY_MAC
+    assert !NOTIFY_MAC.contains("touch")
+    assert call.env.contains("XT_TITLE=${text}")
+    assert call.env.contains("XT_BODY=${text}")
+    assert call.env.contains("PATH=/usr/bin")
+}
+
+test "a notification on Linux passes the title and the body as two arguments" {
+    let text = "a \"b\" $$$(id) \n c"
+    let call = notify_call(std.os.Os.Linux, [], text.clone(), "body")
+    assert call.program == "notify-send"
+    assert call.args.len() == 4
+    assert call.args[2] == text
+    assert call.args[3] == "body"
+    assert call.env.is_empty()
+}
+
+test "an opener refuses an empty target, an option and a line end" {
+    assert check_target("").is_err()
+    assert check_target("-a").is_err()
+    assert check_target("https://example.com/a\nb").is_err()
+    assert check_target("https://example.com/pull/7").is_ok()
+}
+
+test "a dialog on Linux asks for many paths with a newline separator" {
+    let call = pick_call(std.os.Os.Linux, [], PickKind.Many, "Pick", "")
+    assert call.args.contains("--multiple")
+    assert call.args.contains("--separator=\n")
+    assert call.answers
+}
+
+test "hostile text is data: echo prints it and no command runs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-desk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let text = hostile_text(dir.path())
+        let ran: Result<Ran, str> = run_desktop(DesktopCall { program: "/bin/echo", args: [text.clone()].to_vec(), env: Vec.new<str>(), answers: true })
+        assert ran.is_ok()
+        if ran.ok() is .Some(r) {
+            assert r.code == 0
+            assert r.out == "${text}\n"
+        }
+        assert !std.sys.Fs.exists("${dir.path()}/pwned")?
+    }
+}
+
+test "hostile text in an environment value stays one value" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-desk-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let text = hostile_text(dir.path())
+        let env = with_values([], [("XT_BODY", text.clone())])
+        let ran: Result<Ran, str> = run_desktop(DesktopCall { program: "/usr/bin/env", args: Vec.new<str>(), env: env, answers: false })
+        assert ran.is_ok()
+        if ran.ok() is .Some(r) {
+            assert r.code == 0
+            assert r.out == "XT_BODY=${text}\n"
+        }
+        assert !std.sys.Fs.exists("${dir.path()}/pwned")?
+    }
+}

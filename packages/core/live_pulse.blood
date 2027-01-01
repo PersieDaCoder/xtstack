@@ -1,0 +1,474 @@
+/// What changed since the last look, for very few requests. Nothing here answers from kept replies.
+/// Azure DevOps cannot call a desktop app, so the app asks a small question often and reads only what moved.
+namespace core
+
+/// At most this many known ids go in one query.
+pub const PULSE_KNOWN_LIMIT: u64 = 400
+
+pub struct PulseAsk {
+    /// Changes from this moment on, in ISO time.
+    pub since: str = ""
+    /// The same for one reader, see [`reader`].
+    pub since_by: Map<str, str> = Map.new()
+    /// Readers to leave alone for now.
+    pub skip: Vec<str> = []
+    /// Readers that may not read work items.
+    pub skip_items: Vec<str> = []
+    /// Organization and id of the work items on the screens. The items assigned to you are always included.
+    pub items: Vec<(str, u32)> = []
+    /// Organization and iteration path of the open sprint.
+    pub sprint: Option<(str, str)> = .None
+    /// Also look at the active pull requests.
+    pub prs: bool = false
+    /// Pull requests whose threads to look at.
+    pub threads: Vec<PrKey> = []
+}
+
+pub struct Talked {
+    pub key: PrKey
+    pub open: u32
+    pub latest: str
+    /// Changes when a comment or a thread does.
+    pub mark: u64
+}
+
+pub struct Pulse {
+    pub items: Vec<WorkItem> = []
+    /// The active pull requests, each with a mark that changes when the pull request does.
+    pub prs: Option<Vec<(PullRequest, u64)>> = .None
+    /// Organizations, in lower case, whose list in `prs` is complete. In the others a missing one may still be there.
+    pub whole: Vec<str> = []
+    pub threads: Vec<Talked> = []
+    /// The readers that answered about work items, with the time of the newest change.
+    pub looked: Vec<(str, Option<i64>)> = []
+    pub trouble: Vec<PulseTrouble> = []
+    /// No reader answered.
+    pub failed: bool = false
+}
+
+@derive(Eq)
+pub struct PulseTrouble {
+    pub reader: str
+    /// The PAT is refused. To ask again soon does not help.
+    pub refused: bool
+    /// The PAT works, but not for work items.
+    pub items_only: bool
+    pub retry_after: Option<u32>
+}
+
+/// The name of one PAT on one organization.
+pub fn reader(org: str, key: str) -> str { "${org.lower()}/$key" }
+
+priv fn reader_of(c: Connection) -> str { reader(c.org, c.key) }
+
+/// A single-quoted text for a query, with each quote doubled.
+priv fn pulse_quoted(value: str) -> str { "'${value.replace("'", "''")}'" }
+
+/// A hash of a text, for marks that are only compared with each other.
+priv fn pulse_hash(text: str) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(std.bytes.of_str(text))
+    h.finish()
+}
+
+/// The text of a work-item query for the changes of one PAT. `ask.items` and the open sprint are read for
+/// the organization of the PAT only, and at most `KNOWN_LIMIT` ids.
+pub fn changed_wiql(c: Connection, projects: [str], ask: PulseAsk) -> str {
+    let names: Vec<str> = []
+    for p in projects { names.push(pulse_quoted(p)) }
+    let any: Vec<str> = []
+    any.push("[System.AssignedTo] = @Me")
+    any.push("[System.Id] IN (@RecentMentions)")
+    let ids: Vec<str> = []
+    for (org, id) in ask.items {
+        if ids.len() >= PULSE_KNOWN_LIMIT { break }
+        if org.eq_ignore_ascii_case(c.org) { ids.push("$id") }
+    }
+    if !ids.is_empty() { any.push("[System.Id] IN (${std.text.join(ids, ", ")})") }
+    if ask.sprint is .Some((org, path)) {
+        if org.eq_ignore_ascii_case(c.org) { any.push("[System.IterationPath] = ${pulse_quoted(path)}") }
+    }
+    let since = match ask.since_by.lookup(reader_of(c)) {
+        .Some(s) => s,
+        .None => ask.since.clone(),
+    }
+    "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] IN (${std.text.join(names, ", ")}) AND [System.ChangedDate] >= ${pulse_quoted(since)} AND (${std.text.join(any, " OR ")}) ORDER BY [System.ChangedDate] DESC"
+}
+
+/// The mark of a pull request: it changes when its status, title, merge state, target, head commit, auto-complete,
+/// draft flag or reviewers and votes change.
+pub fn pr_mark(value: std.json.Value) -> u64 {
+    let text = ""
+    for path in ["/status", "/title", "/mergeStatus", "/targetRefName", "/lastMergeSourceCommit/commitId", "/autoCompleteSetBy/id"] {
+        text.push(text_at(value, path))
+        text.push("|")
+    }
+    text.push(if bool_at(value, "/isDraft") { "draft" } else { "ready" })
+    for r in list_at(value, "reviewers") {
+        text.push("|${text_at(r, "/id")}")
+        text.push(match value_at(r, "/vote") { .Some(v) => "${v.as_i64() ?? 0}", .None => "" })
+        text.push(if bool_at(r, "/isRequired") { "required" } else { "" })
+    }
+    pulse_hash(text)
+}
+
+/// At most this many changed items come back in one look.
+pub const PULSE_CHANGED_LIMIT: u64 = 200
+
+/// The topic under which the projects that answered are kept.
+priv const PULSE_TOPIC: str = "pulse projects"
+
+/// Retry-After in seconds, as a `u32`.
+priv fn retry_u32(wait: Option<u64>) -> Option<u32> {
+    match wait {
+        .Some(w) => .Some(std.num.min(w, std.u32.MAX.to_u64()).to_u32()),
+        .None => .None,
+    }
+}
+
+/// What one error says to the pulse: the PAT, whether it is refused, and how long to wait.
+priv fn trouble_of(e: AdoError, items_only: bool) -> PulseTrouble {
+    PulseTrouble {
+        reader: reader(e.org.clone(), e.key.clone()),
+        refused: is_refused(e.clone()),
+        items_only,
+        retry_after: retry_u32(e.retry_after),
+    }
+}
+
+/// A client that asks the server every time and never waits.
+priv fn fresh_client(c: Connection) -> Client {
+    Client { fresh: true, ..client_of(c) }
+}
+
+/// Signs in with a client that asks the server (no kept identity) and never waits.
+priv fn fresh_sign_in(move c: Connection) -> Session needs { Web } fails { AdoError } {
+    sign_in_as(fresh_client(c.clone()), move c)?
+}
+
+/// One session for each PAT and organization, all asked at once. The PATs that fail are in the errors.
+priv fn fresh_sessions(connections: [Connection], move errors: Vec<AdoError>) -> (Vec<Session>, Vec<AdoError>) needs { Web, std.tasks.Tasks } {
+    let once: Vec<Connection> = []
+    for c in connections {
+        if !(once.any({ o => same_pat_of(o, c) })) { once.push(c.clone()) }
+    }
+    let attempts: Vec<Result<Session, AdoError>> = std.tasks.for_n_bounded(once.len(), WIDTH) { i => try fresh_sign_in(once[i].clone()) }
+    let known: Vec<Session> = []
+    for attempt in attempts.clone() {
+        match attempt {
+            .Ok(session) => known.push(session.clone()),
+            .Err(error) => errors.push(error.clone()),
+        }
+    }
+    let out: Vec<Session> = []
+    for c in connections {
+        for s in known {
+            if same_pat_of(s.connection, c) {
+                let signed = Client { account: s.identity.sign_in_name.clone(), ..fresh_client(c.clone()) }
+                out.push(Session { connection: c.clone(), identity: s.identity.clone(), client: signed })
+                break
+            }
+        }
+    }
+    (out, errors)
+}
+
+/// The ids of the work items that changed for one PAT, in one query. Timestamps are read with `timePrecision`.
+priv fn changed_ids(session: Session, projects: [str], ask: PulseAsk) -> Vec<u64> needs { Web } fails { AdoError } {
+    let url = "$BASE/${session.connection.org}/_apis/wit/wiql?timePrecision=true&$$top=$PULSE_CHANGED_LIMIT&api-version=7.1"
+    let body = std.json.object()
+    body.push("query", std.json.Value.Str { value: changed_wiql(session.connection.clone(), projects, ask) })
+    let reply = session.client.post_read(url, body.finish(), "look for changed work items", WORK)?
+    let ids: Vec<u64> = []
+    for w in list_at(reply, "/workItems") {
+        if u64_at(w, "/id") is .Some(id) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn narrowed(e: AdoError) -> bool {
+    match e.status {
+        .Some(code) => code == 400 || code == 403 || code == 404,
+        .None => false,
+    }
+}
+
+/// The work items of one PAT that changed since its time. A project that is refused is left out from now on.
+priv fn changed_items(sessions: [Session], session: Session, ask: PulseAsk) -> Vec<WorkItem> needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let names: Vec<str> = []
+    for s in same_pat(sessions, session.clone()) {
+        if !s.connection.project.is_empty() { names.push(s.connection.project.clone()) }
+    }
+    names.sort()
+    names.dedup()
+    let about = std.text.join(names, "|")
+    match Web.recall(PULSE_TOPIC, about.clone(), session.client.token.clone()) {
+        .Some(text) => {
+            if (try std.json.decode<Vec<str>>(text)) is .Ok(good) { names = good }
+        },
+        .None => {},
+    }
+    let none: Vec<WorkItem> = []
+    if names.is_empty() { return none }
+    let first = try changed_ids(session.clone(), names.clone(), ask.clone())
+    let ids: Vec<u64> = match first {
+        .Ok(found) => found,
+        .Err(error) => {
+            if names.len() <= 1 || !narrowed(error.clone()) { fail error }
+            let each = std.tasks.for_n_bounded(names.len(), WIDTH) { i => try changed_ids(session.clone(), [names[i].clone()], ask.clone()) }
+            let good: Vec<str> = []
+            let all: Vec<u64> = []
+            let other: Option<AdoError> = .None
+            for i in 0..each.len() {
+                match each[i].clone() {
+                    .Ok(found) => {
+                        good.push(names[i].clone())
+                        for id in found { all.push(id) }
+                    },
+                    .Err(e) => {
+                        if !narrowed(e.clone()) && other.is_none() { other = .Some(e) }
+                    },
+                }
+            }
+            if other is .Some(e) { fail e }
+            if good.is_empty() { fail error }
+            Web.remember(PULSE_TOPIC, about.clone(), session.client.token.clone(), KINDS_KEPT, std.json.encode(good))
+            all
+        },
+    }
+    let read = batch(session.clone(), ids, work_item_fields(), "read changed work items")?
+    let out: Vec<WorkItem> = []
+    for v in read {
+        if work_item(session.clone(), v) is .Some(item) { out.push(item) }
+    }
+    out
+}
+
+priv fn thread_status_name(s: ThreadStatus) -> str {
+    match s {
+        .Active => "Active",
+        .Fixed => "Fixed",
+        .WontFix => "WontFix",
+        .Closed => "Closed",
+        .ByDesign => "ByDesign",
+        .Pending => "Pending",
+    }
+}
+
+/// The threads of one pull request, read with one PAT of its organization (the account of the key first).
+priv fn talk_of(sessions: [Session], key: PrKey) -> Talked needs { Web } fails { AdoError } {
+    let readers: Vec<Session> = []
+    for s in sessions {
+        if s.connection.org.eq_ignore_ascii_case(key.place.org) { readers.push(s.clone()) }
+    }
+    readers.sort_by_key({ s => if s.identity.sign_in_name.eq_ignore_ascii_case(key.place.account) { 0u64 } else { 1u64 } })
+    let url = "${pr_url(key.place.org, key.place.project, key.repo)}/pullRequests/${key.id}/threads?api-version=7.1"
+    let tried: Vec<Secret> = []
+    let failed: Option<AdoError> = .None
+    for s in readers {
+        if tried.any({ t => Secret.same(t.clone(), s.connection.token.clone()) }) { continue }
+        tried.push(s.connection.token.clone())
+        match try threads_with_activity(s.client.clone(), url.clone()) {
+            .Ok(pair) => {
+                let (threads, latest) = pair
+                let said = ""
+                for t in threads {
+                    let bodies = ""
+                    for c in t.comments { bodies.push("\n"); bodies.push(c.body.clone()) }
+                    said.push("${t.id}|${thread_status_name(t.status)}|${t.comments.len()}|${bodies}#")
+                }
+                let text = "${said}@${latest}"
+                return Talked { key: key.clone(), open: open_threads(threads), mark: pulse_hash(text), latest }
+            },
+            .Err(e) => {
+                if failed.is_none() { failed = .Some(e) }
+            },
+        }
+    }
+    if failed is .Some(e) { fail e }
+    fail sessions[0].client.error(.NoAccount, "read pull request threads", "no reader")
+}
+
+/// One job of the look: the items of one PAT, the pull request lists, or the threads of one pull request.
+pub enum PulseJob {
+    Items(u64),
+    Prs,
+    Thread(u64),
+}
+
+/// What one job of the look read.
+pub enum PulseRead {
+    Items(Result<Vec<WorkItem>, AdoError>),
+    Prs(Vec<Session>, Vec<(Vec<std.json.Value>, Vec<AdoError>)>),
+    Thread(Result<Talked, AdoError>),
+}
+
+/// Runs one job of the look. The jobs do not need one another.
+priv fn pulse_run(job: PulseJob, workers: [Session], sessions: [Session], keys: [PrKey], found: Import, ask: PulseAsk) -> PulseRead needs { Web, std.tasks.Tasks } {
+    match job {
+        .Items(i) => {
+            let read = try changed_items(sessions, workers[i].clone(), ask)
+            PulseRead.Items(read)
+        },
+        .Prs => {
+            let (listers, lists) = pull_request_lists(sessions, found, [PrSearch.Active])
+            PulseRead.Prs(listers, lists)
+        },
+        .Thread(k) => {
+            let read = try talk_of(sessions, keys[k].clone())
+            PulseRead.Thread(read)
+        },
+    }
+}
+
+priv fn pulse_items_of(move read: PulseRead) -> Result<Vec<WorkItem>, AdoError> {
+    match read {
+        .Items(items) => items,
+        _ => .Ok(Vec.new<WorkItem>()),
+    }
+}
+
+priv fn pulse_lists_of(move read: PulseRead) -> (Vec<Session>, Vec<(Vec<std.json.Value>, Vec<AdoError>)>) {
+    match read {
+        .Prs(listers, lists) => (listers, lists),
+        _ => (Vec.new<Session>(), Vec.new<(Vec<std.json.Value>, Vec<AdoError>)>()),
+    }
+}
+
+priv fn pulse_talk_of(move read: PulseRead) -> Option<Result<Talked, AdoError>> {
+    match read {
+        .Thread(talk) => .Some(talk),
+        _ => .None,
+    }
+}
+
+/// The changes since the last look, for the PATs that are not left out. Nothing here is kept between looks.
+pub fn load_pulse_with(found: Import, ask: PulseAsk) -> Pulse needs { Web, std.tasks.Tasks } {
+    let skipped: Vec<Connection> = []
+    for c in found.connections {
+        if ask.skip.contains(reader_of(c.clone())) { skipped.push(c.clone()) }
+    }
+    let connections: Vec<Connection> = []
+    for c in found.connections {
+        if !(skipped.any({ s => same_pat_of(s.clone(), c.clone()) })) { connections.push(c.clone()) }
+    }
+    let no_errors: Vec<AdoError> = []
+    let (sessions, errors) = fresh_sessions(connections, move no_errors)
+    let failures = errors.clone()
+    let out = Pulse {}
+    let partial: Vec<str> = []
+    for s in skipped { partial.push(s.org.lower()) }
+    for e in failures {
+        partial.push(e.org.lower())
+        out.trouble.push(trouble_of(e.clone(), false))
+    }
+    if sessions.is_empty() {
+        out.failed = true
+        return out
+    }
+    let readers: Vec<Session> = []
+    for s in sessions {
+        let again = readers.any({ r => same_text(r.connection.org, s.connection.org) && Secret.same(r.connection.token.clone(), s.connection.token.clone()) })
+        if !again { readers.push(s.clone()) }
+    }
+    let workers: Vec<Session> = []
+    for s in readers { if !ask.skip_items.contains(reader_of(s.connection.clone())) { workers.push(s.clone()) } }
+
+    let keys: Vec<PrKey> = []
+    for k in ask.threads {
+        if sessions.any({ s => s.connection.org.eq_ignore_ascii_case(k.place.org) }) { keys.push(k.clone()) }
+    }
+    // The item lists, the pull request lists and the threads are read at the same time, as the threads of the Rust look did.
+    let jobs: Vec<PulseJob> = []
+    for i in 0..workers.len() { jobs.push(PulseJob.Items(i)) }
+    let extra: u64 = if ask.prs { 1 } else { 0 }
+    if ask.prs { jobs.push(PulseJob.Prs) }
+    for k in 0..keys.len() { jobs.push(PulseJob.Thread(k)) }
+    let reads = std.tasks.for_n_bounded(jobs.len(), WIDTH) { j => pulse_run(jobs[j].clone(), workers.clone(), sessions.clone(), keys.clone(), found.clone(), ask.clone()) }
+
+    let seen: Vec<str> = []
+    for i in 0..workers.len() {
+        match pulse_items_of(reads[i].clone()) {
+            .Ok(found_items) => {
+                let latest: Option<i64> = .None
+                for w in found_items {
+                    if millis(w.changed.clone()) is .Some(ms) {
+                        latest = match latest {
+                            .Some(l) => .Some(std.num.max(l, ms)),
+                            .None => .Some(ms),
+                        }
+                    }
+                }
+                out.looked.push((reader_of(workers[i].connection.clone()), latest))
+                for w in found_items {
+                    let key = mark_key(w.org.clone(), w.id)
+                    if !seen.contains(key.clone()) {
+                        seen.push(key)
+                        out.items.push(w.clone())
+                    }
+                }
+            },
+            .Err(e) => out.trouble.push(trouble_of(e.clone(), is_expected(e.clone()))),
+        }
+    }
+
+    if ask.prs {
+        let (listers, lists) = pulse_lists_of(reads[workers.len()].clone())
+        let active: Vec<(PullRequest, u64)> = []
+        let listed: Vec<str> = []
+        for i in 0..listers.len() {
+            let session = listers[i].clone()
+            let (values, failed) = lists[i].clone()
+            for e in failed.clone() {
+                if e.kind is .Unauthorized && reads_code(sessions.clone(), session.clone(), found.clone()) { partial.push(session.connection.org.lower()) }
+            }
+            for e in failed {
+                if !is_expected(e.clone()) {
+                    partial.push(session.connection.org.lower())
+                    // The items of this reader are fine, so only a request to wait slows it down.
+                    if e.retry_after.is_some() || e.kind is .Throttled { out.trouble.push(trouble_of(e.clone(), false)) }
+                }
+            }
+            let org: Vec<Session> = []
+            for s in sessions { if s.connection.org.eq_ignore_ascii_case(session.connection.org) { org.push(s.clone()) } }
+            for value in values {
+                if pull_request(value.clone(), org.clone(), session.clone()) is .Some(pr) {
+                    let key = mark_key(pr.org.clone(), pr.id)
+                    if !listed.contains(key.clone()) {
+                        listed.push(key)
+                        active.push((pr.clone(), pr_mark(value)))
+                    }
+                }
+            }
+        }
+        out.prs = .Some(active)
+        let whole: Vec<str> = []
+        for r in readers {
+            let o = r.connection.org.lower()
+            if !partial.contains(o.clone()) && !whole.contains(o.clone()) { whole.push(o) }
+        }
+        whole.sort()
+        out.whole = whole
+    }
+
+    let thread_base = workers.len() + extra
+    for k in 0..keys.len() {
+        if pulse_talk_of(reads[thread_base + k].clone()) is .Some(read) {
+            match read {
+                .Ok(talked) => out.threads.push(talked.clone()),
+                .Err(e) => {
+                    if e.retry_after.is_some() || e.kind is .Throttled { out.trouble.push(trouble_of(e.clone(), false)) }
+                },
+            }
+        }
+    }
+
+    // Azure DevOps can answer and still ask to slow down.
+    for s in sessions {
+        if retry_u32(Client.asked_to_wait(s.client.clone())) is .Some(wait) {
+            out.trouble.push(PulseTrouble { reader: reader_of(s.connection.clone()), refused: false, items_only: false, retry_after: .Some(wait) })
+        }
+    }
+    out.failed = out.looked.is_empty() && out.trouble.any({ t => !t.items_only })
+    out
+}

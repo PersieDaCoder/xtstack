@@ -1,0 +1,428 @@
+namespace gitlab
+
+// The versions of a merge request, the files that changed between two of them, and the place of a line. Ported from gitlab_changes.rs.
+
+/// One push. GitLab keeps a version of the diff for each. Its number in XTStack is its place in the list, from 1.
+@derive(Eq, Show)
+pub struct Version {
+    pub id: u64
+    pub head: str
+    pub base: str
+    pub start: str
+    pub when: str
+}
+
+/// A JSON text value.
+pub fn gl_jstr(s: str) -> std.json.Value {
+    std.json.Value.Str { value: s.clone() }
+}
+
+/// The versions of a merge request, the oldest first.
+pub fn versions(d: Desk, id: u32) -> Vec<Version> needs { core.Web } fails { core.AdoError } {
+    let replies = d.list("/merge_requests/${id}/versions", "read the versions")?
+    let all: Vec<Version> = []
+    for v in replies {
+        match core.u64_at(v.clone(), "/id") {
+            .Some(vid) => all.push(Version { id: vid, head: core.text_at(v.clone(), "/head_commit_sha"), base: core.text_at(v.clone(), "/base_commit_sha"), start: core.text_at(v.clone(), "/start_commit_sha"), when: core.text_at(v, "/created_at") }),
+            .None => {}
+        }
+    }
+    // Insertion sort by id: the ids are unique, so any stable order is the same order.
+    let sorted: Vec<Version> = []
+    for v in all {
+        sorted = gl_insert_version(move sorted, v)
+    }
+    sorted
+}
+
+/// Puts a version into a list sorted by id.
+pub fn gl_insert_version(move sorted: Vec<Version>, v: Version) -> Vec<Version> {
+    let out: Vec<Version> = []
+    let placed = false
+    for s in move sorted {
+        if !placed && s.id > v.id {
+            out.push(v.clone())
+            placed = true
+        }
+        out.push(s.clone())
+    }
+    if !placed { out.push(v.clone()) }
+    out
+}
+
+/// The versions as the iterations of the screens.
+pub fn iterations(all: [Version], author: core.Person) -> Vec<core.Iteration> {
+    let out: Vec<core.Iteration> = []
+    let at: u64 = 0
+    for v in all {
+        out.push(core.Iteration { id: (at + 1).to_u32(), author: author.clone(), when: v.when.clone(), commit: v.head.clone() })
+        at += 1
+    }
+    out
+}
+
+/// The versions, when `seen` is still the last one. Otherwise the pushes that came after `seen`.
+pub fn same_push(d: Desk, id: u32, seen: u32) -> Vec<Version> needs { core.Web } fails { core.WriteError } {
+    let read: Result<Vec<Version>, core.AdoError> = try versions(d, id)
+    let all = match read {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+    let latest = all.len().to_u32()
+    if latest == seen && latest > 0 { return all }
+    let pushed: Vec<core.Iteration> = []
+    for i in iterations(all, core.Person {}) {
+        if i.id > seen { pushed.push(i.clone()) }
+    }
+    fail core.WriteError.NewPush(core.NewPush { seen: seen, latest: latest, pushed: pushed })
+}
+
+/// The files that changed, and between which commits.
+pub struct Diff {
+    pub files: Vec<std.json.Value>
+    pub base: str
+    pub start: str
+    pub head: str
+    pub cut: bool
+}
+
+/// The version with this number, from 1, or nothing.
+pub fn gl_version_at(all: [Version], number: u32) -> Option<Version> {
+    if number == 0 || number.to_u64() > all.len() { return .None }
+    .Some(all[number.to_u64() - 1].clone())
+}
+
+/// The files that changed between two versions. `from` 0: everything in the merge request.
+pub fn diff(d: Desk, id: u32, all: [Version], from: u32, to: u32) -> Diff needs { core.Web } fails { core.AdoError } {
+    let to_v = match gl_version_at(all, to) {
+        .Some(v) => v,
+        .None => fail d.rest.error(core.ErrorKind.NotFound, "read changed files", "the merge request has no such version. Read it again"),
+    }
+    if from == 0 {
+        let reply = d.get("/merge_requests/${id}/versions/${to_v.id}", "read changed files")?
+        return Diff {
+            files: core.list_at(reply.clone(), "/diffs"),
+            base: to_v.base.clone(),
+            start: to_v.start.clone(),
+            head: to_v.head.clone(),
+            cut: core.text_at(reply, "/state").starts_with("overflow"),
+        }
+    }
+    let from_v = match gl_version_at(all, from) {
+        .Some(v) => v,
+        .None => fail d.rest.error(core.ErrorKind.NotFound, "read changed files", "the merge request has no such version. Read it again"),
+    }
+    let path = "/repository/compare?from=${core.segment(from_v.head.clone())}&to=${core.segment(to_v.head.clone())}&straight=true"
+    let reply = d.get(path, "compare two versions")?
+    Diff {
+        files: core.list_at(reply.clone(), "/diffs"),
+        base: from_v.head.clone(),
+        start: from_v.head.clone(),
+        head: to_v.head.clone(),
+        cut: core.bool_at(reply, "/compare_timeout"),
+    }
+}
+
+/// The path of a changed file: the old one when it was deleted.
+pub fn gl_path_of(file: std.json.Value) -> str {
+    if core.bool_at(file.clone(), "deleted_file") { core.text_at(file, "/old_path") } else { core.text_at(file, "/new_path") }
+}
+
+/// What was read of one file of a diff: its text, or why it is not shown.
+pub enum Blob {
+    Text(str),
+    No(str),
+}
+
+/// The key of the old side of a file: its path and its commit. Nothing for a new file.
+pub fn gl_old_key(file: std.json.Value, diff: Diff) -> Option<(str, str)> {
+    if core.bool_at(file.clone(), "new_file") { .None } else { .Some((core.text_at(file.clone(), "/old_path"), diff.base.clone())) }
+}
+
+/// The key of the new side of a file: its path and its commit. Nothing for a deleted file.
+pub fn gl_new_key(file: std.json.Value, diff: Diff) -> Option<(str, str)> {
+    if core.bool_at(file.clone(), "deleted_file") { .None } else { .Some((core.text_at(file, "/new_path"), diff.head.clone())) }
+}
+
+/// Reads one file of a diff at one commit. The total of the bytes read is kept in `total`, and the limit stops the reads.
+pub fn gl_read_blob(d: Desk, path: str, commit: str, limits: core.Limits, total: std.sync.Atomic<u64>) -> Blob needs { core.Web } {
+    if total.load(std.sync.Ordering.Relaxed) >= limits.max_total_bytes {
+        return Blob.No("total size limit reached, not loaded")
+    }
+    let address = d.at("/repository/files/${core.segment(path)}/raw?ref=${core.segment(commit)}")
+    let read: Result<Option<Vec<u8>>, core.AdoError> = try d.rest.bytes(address, limits.max_file_bytes, "read a file")
+    match read {
+        .Ok(None) => Blob.No("larger than ${limits.max_file_bytes / 1024} KB, not shown"),
+        .Ok(Some(bytes)) => {
+            total.fetch_add(bytes.len(), std.sync.Ordering.Relaxed)
+            if bytes.contains(0) { return Blob.No("binary file, not shown") }
+            match try std.text.from_utf8(bytes) {
+                .Ok(s) => Blob.Text(s),
+                .Err(_) => Blob.No("binary file, not shown"),
+            }
+        }
+        .Err(e) => Blob.No(core.AdoError.text(e)),
+    }
+}
+
+/// The text of the changed files, read in parallel. Notes tell of the files that are not shown.
+pub fn contents(d: Desk, diff: Diff, files: [std.json.Value], limits: core.Limits, mut notes: Vec<str>) -> Vec<core.ChangedFile> needs { core.Web, std.tasks.Tasks } {
+    let wanted: Vec<(str, str)> = []
+    for f in files {
+        match gl_old_key(f.clone(), diff.clone()) {
+            .Some(k) => wanted.push(k.clone()),
+            .None => {}
+        }
+        match gl_new_key(f.clone(), diff.clone()) {
+            .Some(k) => wanted.push(k.clone()),
+            .None => {}
+        }
+    }
+    wanted.sort()
+    let unique: Vec<(str, str)> = []
+    for w in wanted {
+        if unique.is_empty() || unique[unique.len() - 1] != w { unique.push(w.clone()) }
+    }
+    let total: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let read: Vec<Blob> = std.tasks.for_n_bounded(unique.len(), core.WIDTH) { i => gl_read_blob(d.clone(), unique[i].0.clone(), unique[i].1.clone(), limits, total) }
+    let out: Vec<core.ChangedFile> = []
+    for f in files {
+        let old_blob = gl_blob_of(unique.clone(), read.clone(), gl_old_key(f.clone(), diff.clone()))
+        let new_blob = gl_blob_of(unique.clone(), read.clone(), gl_new_key(f.clone(), diff.clone()))
+        let problem: Option<str> = .None
+        let old_text = ""
+        let new_text = ""
+        match old_blob {
+            .Text(t) => old_text = t,
+            .No(why) => problem = Option.Some(why),
+        }
+        match new_blob {
+            .Text(t) => new_text = t,
+            .No(why) => problem = Option.Some(why),
+        }
+        let path = gl_path_of(f)
+        if problem is .Some(why) {
+            notes.push("${path}: ${why}")
+            old_text = ""
+            new_text = ""
+        }
+        out.push(core.ChangedFile { path: path, old_text: old_text, new_text: new_text })
+    }
+    out
+}
+
+/// The blob of a key, or an empty text when the key is not read.
+pub fn gl_blob_of(keys: [(str, str)], blobs: [Blob], key: Option<(str, str)>) -> Blob {
+    match key {
+        .None => Blob.Text(""),
+        .Some(k) => {
+            for i in 0..keys.len() {
+                if keys[i] == k { return blobs[i].clone() }
+            }
+            Blob.Text("")
+        }
+    }
+}
+
+/// One part of the detail of a merge request that is read at the same time: the threads, or the files.
+pub enum GlDetailPart {
+    Talk(Result<Vec<core.PrThread>, core.AdoError>),
+    Read(Result<(Vec<core.ChangedFile>, Vec<str>), core.AdoError>),
+}
+
+/// The files of a detail, with the notes that tell what is not shown.
+pub fn gl_detail_files(d: Desk, id: u32, all: [Version], from: u32, to: u32, limits: core.Limits) -> (Vec<core.ChangedFile>, Vec<str>) needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let part = diff(d.clone(), id, all, from, to)?
+    let notes: Vec<str> = []
+    let shown_count = if part.files.len() < limits.max_files { part.files.len() } else { limits.max_files }
+    let shown: Vec<std.json.Value> = []
+    for i in 0..shown_count { shown.push(part.files[i].clone()) }
+    if shown.len() < part.files.len() || part.cut {
+        notes.push("showing the first ${shown.len()} changed files; this merge request has more")
+    }
+    let files = contents(d, part, shown, limits, mut notes)
+    (files, notes)
+}
+
+/// One part of a detail: the threads, or the files with their notes. A failure is kept for the caller.
+pub fn gl_detail_part(d: Desk, id: u32, all: [Version], from: u32, to: u32, limits: core.Limits, which: u64) -> GlDetailPart needs { core.Web, std.tasks.Tasks } {
+    if which == 0 { return GlDetailPart.Talk(try threads(d, id)) }
+    GlDetailPart.Read(try gl_detail_files(d, id, all, from, to, limits))
+}
+
+/// The detail of a merge request: its files between two versions and its threads. `range` compares two versions.
+pub fn gl_changes_detail(d: Desk, pr: core.PullRequest, range: Option<(u32, u32)>, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let all = versions(d.clone(), pr.id)?
+    let last = all.len().to_u32()
+    if last == 0 {
+        fail d.rest.error(core.ErrorKind.Unexpected, "read the versions", "GitLab still prepares the changes. Try again soon")
+    }
+    let (from, to) = match range {
+        .Some(r) => (r.0, if r.1 < last { r.1 } else { last }),
+        .None => (0u32, last),
+    }
+    let parts = std.tasks.for_n_bounded(2, core.WIDTH) { i => gl_detail_part(d.clone(), pr.id, all.clone(), from, to, limits, i) }
+    let read: Result<(Vec<core.ChangedFile>, Vec<str>), core.AdoError> = match parts[1].clone() {
+        .Read(r) => r,
+        _ => .Ok(([], [])),
+    }
+    let talk: Result<Vec<core.PrThread>, core.AdoError> = match parts[0].clone() {
+        .Talk(t) => t,
+        _ => .Ok([]),
+    }
+    let (files, notes) = match read {
+        .Ok(pair) => pair,
+        .Err(e) => fail e,
+    }
+    let errors: Vec<str> = notes
+    let out = pr.clone()
+    let threads_found: Vec<core.PrThread> = []
+    match talk {
+        .Ok(t) => {
+            out.threads_loaded = true
+            threads_found = t
+        }
+        .Err(e) => errors.push(core.AdoError.text(e)),
+    }
+    out.open_threads = open_count(threads_found.clone())
+    out.updated = core.keep_later(out.updated.clone(), last_said(threads_found.clone()))
+    let shown: Vec<core.Thread> = []
+    for t in threads_found { shown.push(plain_thread(t)) }
+    core.PrDetail { pr: out, files: files, threads: shown, errors: errors, from: from, seen: to }
+}
+
+/// The numbers of one line in the old and in the new file. An added or removed line has only one.
+pub fn gl_span(text: str) -> Option<(u64, u64)> {
+    let comma: Option<u64> = try text.find(",")
+    let from_text = if comma is .Some(i) { text[0..i].clone() } else { text.clone() }
+    let count_text = if comma is .Some(i) { text[i + 1..].clone() } else { "1" }
+    let fo: Option<u64> = try std.text.parse_u64(from_text)
+    let co: Option<u64> = try std.text.parse_u64(count_text)
+    match (fo, co) {
+        (Option.Some(a), Option.Some(b)) => Option.Some((a, b)),
+        _ => Option.None,
+    }
+}
+
+/// The line numbers of one line of the diff, on the side asked, with the other side's number when the line is shared.
+pub fn line_pair(diff: str, side: core.Side, line: u32) -> Option<(Option<u32>, Option<u32>)> {
+    let line64 = line.to_u64()
+    let old: u64 = 1
+    let new: u64 = 1
+    for text in diff.lines() {
+        if text.starts_with("@@ -") {
+            let head = text["@@ -".len()..].clone()
+            let parts = head.split(" ")
+            if parts.len() < 2 { return .None }
+            let (from_old, count_old) = gl_span(parts[0].clone())?
+            if !parts[1].starts_with("+") { return .None }
+            let (from_new, count_new) = gl_span(parts[1]["+".len()..].clone())?
+            let adj_old = from_old + (if count_old == 0 { 1 } else { 0 })
+            let adj_new = from_new + (if count_new == 0 { 1 } else { 0 })
+            let here_at = if side == core.Side.Old { adj_old } else { adj_new }
+            if line64 < here_at { break }
+            old = adj_old
+            new = adj_new
+            continue
+        }
+        let of = if side == core.Side.Old { old } else { new }
+        let here = line64 == of
+        let first = if text.is_empty() { 0 } else { text.byte(0) }
+        if first == '+' {
+            if here && side == core.Side.New { return .Some((.None, Option.Some(new.to_u32()))) }
+            new += 1
+        } else if first == '-' {
+            if here && side == core.Side.Old { return .Some((Option.Some(old.to_u32()), .None)) }
+            old += 1
+        } else if first == '\\' {
+        } else {
+            if here { return .Some((Option.Some(old.to_u32()), Option.Some(new.to_u32()))) }
+            old += 1
+            new += 1
+        }
+    }
+    let base = if side == core.Side.Old { old } else { new }
+    if line64 < base { return .None }
+    let past = line64 - base
+    .Some((Option.Some((old + past).to_u32()), Option.Some((new + past).to_u32())))
+}
+
+/// The file of a diff by its path, without the leading slash.
+pub fn diff_file(diff: Diff, path: str) -> std.json.Value fails { core.WriteError } {
+    let wanted = path.clone()
+    while wanted.starts_with("/") { wanted = wanted[1..].clone() }
+    let files = diff.files.clone()
+    for f in move files {
+        if core.text_at(f.clone(), "/new_path") == wanted || core.text_at(f.clone(), "/old_path") == wanted { return f }
+    }
+    fail core.WriteError.Plan(core.PlanError.NoFile(wanted))
+}
+
+/// The position of a comment on a file, in the form of GitLab.
+pub fn diff_position(diff: Diff, file: std.json.Value, kind: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("position_type", gl_jstr(kind))
+    b.push("base_sha", gl_jstr(diff.base.clone()))
+    b.push("start_sha", gl_jstr(diff.start.clone()))
+    b.push("head_sha", gl_jstr(diff.head.clone()))
+    b.push("old_path", gl_jstr(core.text_at(file.clone(), "/old_path")))
+    b.push("new_path", gl_jstr(core.text_at(file, "/new_path")))
+    b.finish()
+}
+
+/// A comment on a whole file.
+pub fn diff_on_file(diff: Diff, path: str) -> std.json.Value fails { core.WriteError } {
+    let file = diff_file(diff.clone(), path)?
+    diff_position(diff, file, "file")
+}
+
+/// A number, or null.
+pub fn gl_num_or_null(n: Option<u32>) -> std.json.Value {
+    match n {
+        .Some(v) => std.json.Value.from_u64(v.to_u64()),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// One end of a range of lines: both numbers, and the type when one side is missing.
+pub fn gl_point(pair: (Option<u32>, Option<u32>)) -> std.json.Value {
+    let b = std.json.object()
+    b.push("old_line", gl_num_or_null(pair.0))
+    b.push("new_line", gl_num_or_null(pair.1))
+    if pair.0 is .None { b.push("type", gl_jstr("new")) } else if pair.1 is .None { b.push("type", gl_jstr("old")) }
+    b.finish()
+}
+
+/// A comment on lines of a file. A range has a start and an end.
+pub fn diff_on_lines(diff: Diff, path: str, side: core.Side, first: u32, last: u32) -> std.json.Value fails { core.WriteError } {
+    let file = diff_file(diff.clone(), path)?
+    let text_diff = core.text_at(file.clone(), "/diff")
+    if text_diff.is_empty() {
+        let shown = gl_path_of(file)
+        fail core.WriteError.Setup("GitLab does not give the changed lines of ${shown}, so a comment cannot name a line. Comment on the file.")
+    }
+    let start = match line_pair(text_diff.clone(), side, first) {
+        .Some(p) => p,
+        .None => fail core.WriteError.Plan(core.PlanError.BadValue("the line")),
+    }
+    let end = match line_pair(text_diff.clone(), side, last) {
+        .Some(p) => p,
+        .None => fail core.WriteError.Plan(core.PlanError.BadValue("the line")),
+    }
+    let b = std.json.object()
+    b.push("position_type", gl_jstr("text"))
+    b.push("base_sha", gl_jstr(diff.base.clone()))
+    b.push("start_sha", gl_jstr(diff.start.clone()))
+    b.push("head_sha", gl_jstr(diff.head.clone()))
+    b.push("old_path", gl_jstr(core.text_at(file.clone(), "/old_path")))
+    b.push("new_path", gl_jstr(core.text_at(file, "/new_path")))
+    if end.0 is .Some(old) { b.push("old_line", std.json.Value.from_u64(old.to_u64())) }
+    if end.1 is .Some(new) { b.push("new_line", std.json.Value.from_u64(new.to_u64())) }
+    if first != last {
+        let range = std.json.object()
+        range.push("start", gl_point(start))
+        range.push("end", gl_point(end))
+        b.push("line_range", range.finish())
+    }
+    b.finish()
+}

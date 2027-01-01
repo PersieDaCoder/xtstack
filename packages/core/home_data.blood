@@ -1,0 +1,537 @@
+/// Ported from `home/home_data.rs`.
+namespace core
+
+@derive(std.Json, Eq)
+pub struct Me {
+    pub org: str
+    pub account: str
+    pub id: str
+    pub emails: Vec<str>
+}
+
+@derive(std.Json, Eq)
+pub struct PrWatch {
+    pub pr: PullRequest
+    pub status: PrStatus
+    pub creator: str
+    pub repo_id: str
+    pub project_id: str
+    pub head: str
+    pub mine: bool
+    pub auto_complete: bool
+    pub reviewers: Vec<Reviewer>
+    pub checks: Option<Vec<Check>>
+    pub threads: Option<Vec<PrThread>>
+    pub my_last: Option<str>
+    pub pushed: Option<str>
+    pub closed: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct Said {
+    pub when: str
+    pub mentions_me: bool
+    pub by: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct LinkedPr {
+    pub org: str
+    pub id: u32
+    pub status: Option<PrStatus>
+    pub closed: Option<str>
+}
+
+@derive(std.Json, Eq)
+pub struct ItemWatch {
+    pub item: WorkItem
+    pub category: str
+    pub comments: u32
+    pub others: Option<Vec<Said>>
+    pub prs: Option<Vec<LinkedPr>>
+    pub screenshot: Option<bool>
+    pub done: Option<str>
+    /// Who made the last change. `None` when it was you, or when it is not known.
+    pub changed_by: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct CurrentSprint {
+    pub place: Project
+    pub sprint: Sprint
+}
+
+@derive(Eq)
+pub enum SourceState {
+    Ok,
+    NoCode,
+    Failed(str),
+}
+
+@derive(std.Json, Eq)
+pub struct Source {
+    pub org: str
+    pub accounts: Vec<str>
+    pub state: SourceState
+}
+
+@derive(std.Json, Eq)
+pub struct HomeData {
+    pub me: Vec<Me> = []
+    pub prs: Vec<PrWatch> = []
+    pub items: Vec<ItemWatch> = []
+    /// Items of other people where somebody mentioned you. Only for notifications.
+    pub mentions: Vec<ItemWatch> = []
+    pub sprints: Vec<CurrentSprint> = []
+    pub sources: Vec<Source> = []
+    pub problems: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct PrFacts {
+    pub comments_at: i64 = 0
+    pub shut: Vec<u32> = []
+    pub failed: Vec<str> = []
+    pub conflict: bool = false
+    pub merged: bool = false
+    pub asked: bool = false
+    pub answered: i64 = 0
+    /// The votes of other people. `None` in marks from before votes were kept.
+    pub votes: Option<Vec<(str, Vote)>> = .None
+}
+
+@derive(std.Json, Eq, Copy)
+pub struct Switches {
+    pub comments: bool = true
+    pub checks: bool = true
+    pub merged: bool = true
+    pub review: bool = true
+    pub answered: bool = true
+    pub votes: bool = true
+    pub mentions: bool = true
+    pub assigned: bool = true
+    pub items: bool = true
+}
+
+/// The millisecond time of a text in ISO form, or 0 when there is none.
+priv fn home_millis(text: str) -> i64 {
+    millis(text) ?? 0
+}
+
+/// The time of an optional text, or 0 when there is none.
+pub fn home_at(when: Option<str>) -> i64 {
+    match when {
+        .Some(text) => home_millis(text),
+        .None => 0,
+    }
+}
+
+/// True for a state that is being tested or deployed.
+priv fn home_is_testing(state: str) -> bool {
+    let lower = state.lower()
+    lower.contains("test") || lower.contains("deploy")
+}
+
+/// True for a category that is done: completed, resolved or removed.
+priv fn home_is_closed(category: str) -> bool {
+    let lower = category.lower()
+    lower == "completed" || lower == "resolved" || lower == "removed"
+}
+
+/// The newer of two optional times: a time beats none, and the later of two times wins.
+priv fn home_key_at_least(key: Option<i64>, best: Option<i64>) -> bool {
+    match (key, best) {
+        (_, .None) => true,
+        (.None, .Some(_)) => false,
+        (.Some(a), .Some(b)) => a >= b,
+    }
+}
+
+/// The threads of a pull request, or none.
+priv fn home_threads(p: PrWatch) -> Vec<PrThread> {
+    p.threads.clone().unwrap_or([])
+}
+
+pub fn PrWatch.key(p: PrWatch) -> str {
+    mark_key(p.pr.org.clone(), p.pr.id)
+}
+
+pub fn PrWatch.name(p: PrWatch) -> str {
+    "${p.pr.repo} ${p.pr.id}"
+}
+
+pub fn PrWatch.url(p: PrWatch) -> str {
+    pull_page(p.pr.org.clone(), p.pr.project.clone(), p.pr.repo.clone(), p.pr.id)
+}
+
+/// The checks that block the pull request and have failed.
+pub fn PrWatch.failed(p: PrWatch) -> Vec<Check> {
+    let out: Vec<Check> = []
+    for c in p.checks.clone().unwrap_or([]) {
+        if c.blocking && Check.failed(c.clone()) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Whether the reviewer that is asked has not voted yet: `Some(true)` when the ask is required.
+pub fn PrWatch.asks_me(p: PrWatch) -> Option<bool> {
+    let mine: Vec<Reviewer> = p.reviewers.filter { r => r.me && !r.declined }
+    let open = p.status is .Active && !p.mine && !p.pr.draft && !mine.is_empty() && (mine.all { r => r.vote is .NoVote })
+    if !open {
+        return .None
+    }
+    .Some(mine.any { r => r.required })
+}
+
+/// The comments that are new since the last look, and the thread of the first one.
+pub fn PrWatch.news(p: PrWatch, since: PrFacts) -> (u64, Option<u32>) {
+    let count: u64 = 0
+    let first: Option<u32> = .None
+    for thread in home_threads(p) {
+        let new: u64 = 0
+        for c in thread.comments.clone() {
+            if !c.mine && home_millis(c.when) > since.comments_at {
+                new += 1
+            }
+        }
+        let n = thread.comments.len()
+        let mine_last = n > 0 && thread.comments[n - 1].mine && home_millis(thread.comments[n - 1].when.clone()) > since.comments_at
+        let again: u64 = if new == 0 && !mine_last && PrThread.is_open(thread.clone()) && since.shut.contains(thread.id) { 1 } else { 0 }
+        if new + again > 0 {
+            count += new + again
+            if first is .None {
+                first = .Some(thread.id)
+            }
+        }
+    }
+    (count, first)
+}
+
+/// The newest time that the author of the pull request wrote or answered, and the thread of it.
+pub fn PrWatch.answer(p: PrWatch, acted: i64) -> (i64, Option<u32>) {
+    let last = std.num.max(home_at(p.my_last.clone()), acted)
+    if last == 0 || p.mine || p.status != .Active {
+        return (0, .None)
+    }
+    let best_at: i64 = home_at(p.pushed.clone())
+    let best_id: Option<u32> = .None
+    for thread in home_threads(p.clone()) {
+        let said: i64 = 0
+        for c in thread.comments.clone() {
+            if !c.mine && same_text(c.author.id.clone(), p.creator.clone()) {
+                said = std.num.max(said, home_millis(c.when.clone()))
+            }
+        }
+        let first_mine = match thread.comments.get_view(0) {
+            .Some(first) => first.mine,
+            .None => false,
+        }
+        let moved: i64 = if first_mine && !PrThread.is_open(thread.clone()) { home_millis(thread.updated.clone()) } else { 0 }
+        let latest = std.num.max(said, moved)
+        if latest > last && latest >= best_at {
+            best_at = latest
+            best_id = .Some(thread.id)
+        }
+    }
+    if best_at > last {
+        (best_at, best_id)
+    } else {
+        (0, .None)
+    }
+}
+
+/// The check that holds the pull request, if any.
+pub fn PrWatch.check_state(p: PrWatch) -> Option<str> {
+    if !PrWatch.failed(p.clone()).is_empty() {
+        return .Some("Checks failed")
+    }
+    let checks = p.checks.clone().unwrap_or([])
+    for c in checks.clone() {
+        if c.blocking && c.build.is_some() && c.state is .Running {
+            return .Some("Checks running")
+        }
+    }
+    for c in checks {
+        if c.blocking && c.build.is_some() && c.state is .Queued {
+            return .Some("Checks queued")
+        }
+    }
+    .None
+}
+
+/// What the user does next on a pull request that the author has answered.
+pub fn PrWatch.follow_up(p: PrWatch) -> Option<str> {
+    let (n, thread) = PrWatch.answer(p, 0)
+    if n == 0 {
+        .None
+    } else if thread.is_some() {
+        .Some("Reply")
+    } else {
+        .Some("New push")
+    }
+}
+
+/// The facts of a pull request after a look: what the next look compares with.
+pub fn PrWatch.facts(p: PrWatch, old: PrFacts, acted: i64) -> PrFacts {
+    let last: Option<i64> = .None
+    for thread in home_threads(p.clone()) {
+        for c in thread.comments.clone() {
+            if !c.mine {
+                let when = millis(c.when.clone())
+                if when is .Some(w) && home_key_at_least(when, last) {
+                    last = when
+                }
+            }
+        }
+    }
+    let shut: Vec<u32> = if p.threads.is_some() {
+        home_threads(p.clone()).filter { t => !PrThread.is_open(t.clone()) }.map { t => t.id }
+    } else {
+        old.shut.clone()
+    }
+    let failed: Vec<str> = if p.checks.is_some() {
+        PrWatch.failed(p.clone()).map { c => c.id.clone() }
+    } else {
+        old.failed.clone()
+    }
+    let answered = std.num.max(PrWatch.answer(p.clone(), acted).0, old.answered)
+    let votes: Vec<(str, Vote)> = p.reviewers.filter { r => !r.me }.map { r => (r.person.id.clone(), r.vote) }
+    PrFacts {
+        comments_at: std.num.max(last ?? 0, old.comments_at),
+        shut,
+        failed,
+        conflict: p.pr.conflicts,
+        merged: p.status is .Completed,
+        asked: PrWatch.asks_me(p.clone()) == .Some(true),
+        answered,
+        votes: .Some(votes),
+    }
+}
+
+/// The reasons why a pull request needs the user, with the time of each.
+pub fn PrWatch.reasons(p: PrWatch, mark: Option<PrMark>) -> Vec<(Reason, Option<str>)> {
+    let out: Vec<(Reason, Option<str>)> = []
+    if p.status != .Active {
+        return out
+    }
+    if p.mine {
+        if mark is .Some(m) {
+            let (count, thread) = PrWatch.news(p.clone(), m.seen.clone())
+            if count > 0 {
+                let last: Option<str> = .None
+                let last_key: Option<i64> = .None
+                for thread_item in home_threads(p.clone()) {
+                    for c in thread_item.comments.clone() {
+                        if !c.mine {
+                            let key = millis(c.when.clone())
+                            if home_key_at_least(key, last_key) {
+                                last_key = key
+                                last = .Some(c.when.clone())
+                            }
+                        }
+                    }
+                }
+                out.push((.Comments { count, thread }, last))
+            }
+        }
+        for c in PrWatch.failed(p.clone()) {
+            out.push((.CheckFailed { name: c.name.clone(), url: c.url.clone() }, .None))
+        }
+        if p.pr.conflicts {
+            out.push((.Conflict, .None))
+        }
+        let passes = match p.checks.clone() {
+            .Some(all) => all.filter { c => c.blocking }.all { c => Check.passes(c) },
+            .None => false,
+        }
+        if passes && !p.pr.conflicts && !p.pr.draft && !p.auto_complete {
+            out.push((.Ready, .None))
+        }
+        return out
+    }
+    let acted = match mark {
+        .Some(m) => m.acted,
+        .None => 0,
+    }
+    let (answered, thread) = PrWatch.answer(p.clone(), acted)
+    if answered > 0 {
+        out.push((.AuthorAnswered { thread }, .Some(iso_at(answered))))
+    }
+    if PrWatch.asks_me(p.clone()) is .Some(required) {
+        let reason = if required { Reason.Required } else { Reason.Optional }
+        out.push((reason, .Some(p.pr.created.clone())))
+    }
+    out
+}
+
+/// The text that tells the notifications apart from the last time.
+pub fn PrWatch.stamp(p: PrWatch, reasons: Vec<(Reason, Option<str>)>) -> str {
+    let parts: Vec<str> = []
+    for pair in reasons {
+        let when = pair.1.clone() ?? ""
+        let part = match pair.0.clone() {
+            .Comments { .. } => "comments:$when",
+            .AuthorAnswered { .. } => "answered:$when",
+            .CheckFailed { .. } => {
+                let ids: Vec<str> = []
+                for c in PrWatch.failed(p.clone()) {
+                    ids.push(c.id.clone())
+                }
+                "failed:${std.text.join(ids, ",")}"
+            }
+            .Conflict => "conflict",
+            .Ready => "ready",
+            .Required => "required",
+            _ => "optional",
+        }
+        if parts.is_empty() || parts[parts.len() - 1] != part {
+            parts.push(part)
+        }
+    }
+    std.text.join(parts, ";")
+}
+
+pub fn ItemWatch.key(w: ItemWatch) -> str {
+    mark_key(w.item.org.clone(), w.item.id)
+}
+
+/// The number of merged pull requests, when all of them are merged.
+pub fn ItemWatch.merged(w: ItemWatch) -> Option<u64> {
+    let prs = w.prs.clone().unwrap_or([])
+    if prs.is_empty() {
+        return .None
+    }
+    if (prs.all { p => p.status == .Some(PrStatus.Completed) }) {
+        return .Some(prs.len())
+    }
+    .None
+}
+
+/// The comments of other people since the mark: their number, whether one mentions you, and the newest.
+pub fn ItemWatch.news(w: ItemWatch, mark: ItemMark) -> (u64, bool, Option<str>) {
+    let fresh: Vec<Said> = w.others.clone().unwrap_or([]).filter { s => home_millis(s.when.clone()) > mark.comments_at }
+    let mentions = fresh.any { s => s.mentions_me }
+    let last: Option<str> = .None
+    let last_key: Option<i64> = .None
+    for s in fresh.clone() {
+        let key = millis(s.when.clone())
+        if home_key_at_least(key, last_key) {
+            last_key = key
+            last = .Some(s.when.clone())
+        }
+    }
+    (fresh.len(), mentions, last)
+}
+
+/// The reasons why a work item needs the user, with the group and the time of each.
+pub fn ItemWatch.reasons(w: ItemWatch, mark: Option<ItemMark>, sprints: Vec<CurrentSprint>) -> Vec<(GroupKind, Reason, Option<str>)> {
+    let out: Vec<(GroupKind, Reason, Option<str>)> = []
+    if w.done is .Some(when) {
+        out.push((.DoneToday, .Done(w.item.state.clone()), .Some(when.clone())))
+        return out
+    }
+    let open = !home_is_closed(w.category.clone())
+    if open && !home_is_testing(w.item.state.clone()) {
+        if ItemWatch.merged(w.clone()) is .Some(merged) {
+            let last: Option<str> = .None
+            let last_key: Option<i64> = .None
+            for p in w.prs.clone().unwrap_or([]) {
+                if p.closed is .Some(closed) {
+                    let key = millis(closed.clone())
+                    if home_key_at_least(key, last_key) {
+                        last_key = key
+                        last = .Some(closed.clone())
+                    }
+                }
+            }
+            let no_screenshot = w.screenshot == .Some(false)
+            out.push((.StillOpen, .StillOpen { merged, no_screenshot }, last))
+        }
+    }
+    let gaps = ItemWatch.gaps(w.clone())
+    if open && !gaps.is_empty() && home_item_is_now(w.clone(), sprints.clone()) {
+        out.push((.PlanGaps, .Gaps(gaps), .None))
+    }
+    if mark is .Some(m) {
+        let (count, mentions_me, last) = ItemWatch.news(w.clone(), m.clone())
+        if count > 0 {
+            out.push((.News, .ItemComments { count, mentions_me }, last))
+        }
+        if m.reopened {
+            out.push((.News, .Reopened, .Some(w.item.changed.clone())))
+        }
+        if m.fresh {
+            out.push((.News, .NewToMe, .Some(w.item.changed.clone())))
+        }
+    }
+    out
+}
+
+/// The plan of a work item that has no hours or dates, where the service has a plan.
+pub fn ItemWatch.gaps(w: ItemWatch) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    if !Provider.abilities(Provider.of(w.item.org.clone())).plan {
+        return out
+    }
+    if w.item.remaining_work.is_none() {
+        out.push(.Remaining)
+    }
+    if w.item.original_estimate.is_none() {
+        out.push(.Estimate)
+    }
+    if w.item.start_date.is_none() {
+        out.push(.Start)
+    }
+    if w.item.finish_date.is_none() {
+        out.push(.Finish)
+    }
+    out
+}
+
+/// True when the work item is in a sprint that is running now, or, with no sprint of its project,
+/// when it is in progress.
+priv fn home_item_is_now(w: ItemWatch, sprints: Vec<CurrentSprint>) -> bool {
+    let here = sprints.filter { s => same_text(s.place.org.clone(), w.item.org.clone()) && same_text(s.place.project.clone(), w.item.project.clone()) }
+    if here.is_empty() {
+        return same_text(w.category.clone(), "InProgress")
+    }
+    here.any { s => same_text(s.sprint.path.clone(), w.item.iteration.clone()) }
+}
+
+/// The text that tells the notifications of a work item apart.
+pub fn ItemWatch.stamp(w: ItemWatch, reasons: Vec<(GroupKind, Reason, Option<str>)>) -> str {
+    let parts: Vec<str> = []
+    for triple in reasons {
+        let when = triple.2.clone() ?? ""
+        let part = match triple.1.clone() {
+            .StillOpen { merged, .. } => "merged:$merged:${w.item.state}",
+            .Gaps(gaps) => "gaps:${home_gap_list(gaps)}",
+            .ItemComments { .. } => "comments:$when",
+            .Reopened => "reopened",
+            .NewToMe => "new",
+            _ => "done:${w.item.state}",
+        }
+        parts.push(part)
+    }
+    std.text.join(parts, ";")
+}
+
+/// The gaps as the list that the stamp has always held, such as `[Remaining, Start]`.
+priv fn home_gap_list(gaps: Vec<Gap>) -> str {
+    let names: Vec<str> = []
+    for g in gaps {
+        names.push(match g {
+            .Remaining => "Remaining",
+            .Estimate => "Estimate",
+            .Start => "Start",
+            .Finish => "Finish",
+        })
+    }
+    "[${std.text.join(names, ", ")}]"
+}
+
+pub fn ItemWatch.url(w: ItemWatch) -> str {
+    item_page(w.item.org.clone(), w.item.project.clone(), w.item.id)
+}

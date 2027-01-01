@@ -1,0 +1,263 @@
+namespace gitlab
+
+// What changed in GitLab since the last look. The app asks every two seconds, and GitLab counts requests for each account, so each project has a pace of its own here. Ported from gitlab_pulse.rs.
+
+/// The shortest time between two looks at one project, in milliseconds.
+pub const GL_ITEMS_MS: i64 = 8000
+pub const GL_PULLS_MS: i64 = 20000
+pub const GL_THREADS_MS: i64 = 20000
+/// After a refusal of one part, such as merge requests that are off.
+pub const GL_REFUSED_MS: i64 = 600000
+pub const GL_SLOW_MS: i64 = 60000
+/// With more projects than this, all of them slow down together.
+pub const GL_PROJECTS: u64 = 10
+
+/// A hash of a text, for the marks of the looks. It is the same in one run, which is all a mark needs.
+pub fn gl_mark(text: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..text.len() {
+        h = h ^ text.byte(i).to_u64()
+        h = h.wrapping_mul(1099511628211)
+    }
+    h
+}
+
+/// True once in each pace. A client that keeps nothing always says yes.
+pub fn gl_is_due(d: Desk, topic: str, about: str, pace_ms: i64) -> bool needs { core.Web } {
+    let due = d.rest.recall(topic, about).is_none()
+    if due { d.rest.remember(topic, about, pace_ms, "null") }
+    due
+}
+
+/// Leaves a part alone for as long as GitLab asks, or for some time after a refusal.
+pub fn gl_back_off(d: Desk, topic: str, about: str, error: core.AdoError) needs { core.Web } {
+    let asked = (error.retry_after ?? 0).to_i64() * 1000
+    let wait = if core.is_refused(error.clone()) { GL_REFUSED_MS } else { GL_SLOW_MS }
+    let keep = if wait > asked { wait } else { asked }
+    d.rest.remember(topic, about, keep, "null")
+}
+
+/// What one look of a project found: the changed issues, the merge requests, the threads and a trouble.
+pub struct GlLook {
+    pub items: Vec<core.WorkItem> = []
+    pub looked: Option<Option<i64>> = .None
+    pub prs: Option<Vec<(core.PullRequest, u64)>> = .None
+    pub threads: Vec<core.Talked> = []
+    pub trouble: Option<(core.AdoError, bool)> = .None
+}
+
+/// The issues that changed, and are yours, on the screen or in the open sprint.
+pub fn gl_changed_items(d: Desk, ask: core.PulseAsk) -> (Vec<core.WorkItem>, Option<i64>) needs { core.Web } fails { core.AdoError } {
+    let name = core.reader(d.org(), d.connection.key.clone())
+    let since = match ask.since_by.lookup(name.clone()) {
+        .Some(s) => s,
+        .None => ask.since.clone(),
+    }
+    let reply = d.get("/issues?scope=all&state=all&order_by=updated_at&sort=desc&per_page=100&updated_after=${core.segment(since)}", "look for changed issues")?
+    let all = core.list_at(reply, "")
+    let newest: Option<i64> = Option.None
+    for v in all.clone() {
+        match core.millis(core.text_at(v, "/updated_at")) {
+            .Some(m) => {
+                newest = match newest {
+                    .Some(best) => if m > best { Option.Some(m) } else { Option.Some(best) },
+                    .None => Option.Some(m),
+                }
+            }
+            .None => {}
+        }
+    }
+    let sprint_title: Option<str> = match ask.sprint.clone() {
+        .Some(s) => if gl_here(s.0.clone(), d.clone()) && !s.1.is_empty() { Option.Some(s.1.clone()) } else { Option.None },
+        .None => Option.None,
+    }
+    let mine: Vec<std.json.Value> = []
+    for v in all {
+        let id = core.number_at(v.clone(), "/iid") ?? 0
+        let assigned = false
+        for a in core.list_at(v.clone(), "assignees") { if d.is_me(.Some(a.clone())) { assigned = true } }
+        let known = false
+        for it in ask.items.clone() {
+            if it.1 == id && gl_here(it.0.clone(), d.clone()) { known = true }
+        }
+        let in_sprint = match sprint_title.clone() {
+            .Some(t) => core.text_at(v.clone(), "/milestone/title") == t,
+            .None => false,
+        }
+        if assigned || known || in_sprint { mine.push(v.clone()) }
+    }
+    (gl_work_items(d, mine), newest)
+}
+
+/// The open merge requests with their marks: a hash of what the screen shows, so a change is seen.
+pub fn gl_pulls(d: Desk) -> Vec<(core.PullRequest, u64)> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let rows = gl_my_merge_requests(d.clone(), "state=opened")?
+    let out: Vec<(core.PullRequest, u64)> = []
+    for v in rows {
+        match pull_request(d.clone(), v.clone(), my_vote(d.clone(), v.clone())) {
+            .Some(pr) => {
+                let vote = gl_vote_name(pr.my_vote.clone())
+                let at = "${core.text_at(v.clone(), "/updated_at")}|${core.text_at(v.clone(), "/sha")}|${pr.conflicts}|${pr.auto_complete}|${vote}"
+                out.push((pr, gl_mark(at)))
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The name of a vote, for the marks.
+pub fn gl_vote_name(v: Option<core.Vote>) -> str {
+    match v {
+        .None => "None",
+        .Some(core.Vote.Approved) => "Approved",
+        .Some(core.Vote.ApprovedWithSuggestions) => "ApprovedWithSuggestions",
+        .Some(core.Vote.NoVote) => "NoVote",
+        .Some(core.Vote.Waiting) => "Waiting",
+        .Some(core.Vote.Rejected) => "Rejected",
+    }
+}
+
+/// The threads of one merge request, with the mark of what they show.
+pub fn gl_talked(d: Desk, key: core.PrKey) -> core.Talked needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let all = threads(d, key.id)?
+    let parts = ""
+    for t in all.clone() {
+        parts.push("${t.id}|${t.is_open()}|${t.updated}|${t.comments.len()}|")
+    }
+    core.Talked { key: key.clone(), open: open_count(all.clone()), latest: last_said(all), mark: gl_mark(parts) }
+}
+
+/// One look at one project: the issues when they are due, then the merge requests, then the threads.
+pub fn gl_look(d: Desk, found: core.Import, ask: core.PulseAsk, slower: u64) -> GlLook needs { core.Web, std.tasks.Tasks } {
+    let out = GlLook {}
+    let name = core.reader(d.org(), d.connection.key.clone())
+    if !gl_str_in(ask.skip_items.clone(), name) && gl_is_due(d.clone(), "gitlab look items", "", GL_ITEMS_MS * slower.to_i64()) {
+        let changed: Result<(Vec<core.WorkItem>, Option<i64>), core.AdoError> = try gl_changed_items(d.clone(), ask.clone())
+        match changed {
+            .Ok(pair) => {
+                out.items = pair.0
+                out.looked = Option.Some(pair.1)
+            }
+            .Err(error) => {
+                gl_back_off(d.clone(), "gitlab look items", "", error.clone())
+                let quiet = core.is_refused(error.clone()) && !gl_is_routed(found.clone(), d.clone(), false)
+                if !quiet {
+                    // The token itself is refused with 401. Any other refusal is about the issues only.
+                    let only = core.is_refused(error.clone()) && error.status != Option.Some(401)
+                    out.trouble = Option.Some((error, only))
+                }
+            }
+        }
+    }
+    let stop = match out.trouble.clone() {
+        .Some(t) => !t.1,
+        .None => false,
+    }
+    if stop { return out }
+    if ask.prs && gl_is_routed(found.clone(), d.clone(), true) && gl_is_due(d.clone(), "gitlab look pulls", "", GL_PULLS_MS * slower.to_i64()) {
+        let pulled: Result<Vec<(core.PullRequest, u64)>, core.AdoError> = try gl_pulls(d.clone())
+        match pulled {
+            .Ok(prs) => out.prs = Option.Some(prs),
+            .Err(error) => {
+                gl_back_off(d.clone(), "gitlab look pulls", "", error.clone())
+                if !core.is_refused(error.clone()) {
+                    out.trouble = Option.Some((error, false))
+                    return out
+                }
+            }
+        }
+    }
+    let keys: Vec<core.PrKey> = []
+    for key in ask.threads.clone() {
+        if core.same_text(key.place.org.clone(), d.org()) && gl_is_routed(found.clone(), d.clone(), true) && gl_is_due(d.clone(), "gitlab look threads", "${key.id}", GL_THREADS_MS * slower.to_i64()) {
+            keys.push(key.clone())
+        }
+    }
+    let talks = std.tasks.for_n_bounded(keys.len(), core.WIDTH) { i => try gl_talked(d.clone(), keys[i].clone()) }
+    for i in 0..keys.len() {
+        match talks[i].clone() {
+            .Ok(t) => out.threads.push(t.clone()),
+            .Err(error) => {
+                gl_back_off(d.clone(), "gitlab look threads", "${keys[i].id}", error.clone())
+                if !core.is_refused(error.clone()) { out.trouble = Option.Some((error, false)) }
+            }
+        }
+    }
+    out
+}
+
+/// What changed in GitLab since the last look, for every connected project.
+pub fn pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse needs { core.Web, std.tasks.Tasks } {
+    let connections: Vec<core.Connection> = []
+    for c in found.connections.clone() {
+        if !gl_str_in(ask.skip.clone(), core.reader(c.org.clone(), c.key.clone())) { connections.push(c.clone()) }
+    }
+    let (desks, refused) = gl_quick_desks(connections.clone())
+    let n = desks.len()
+    let slower_raw = (n + GL_PROJECTS - 1) / GL_PROJECTS
+    let slower: u64 = if slower_raw < 1 { 1 } else { slower_raw }
+    let looks = std.tasks.for_n_bounded(n, core.WIDTH) { i => gl_look(desks[i].clone(), found.clone(), ask.clone(), slower) }
+    let out = core.Pulse {}
+    for r in refused.clone() {
+        out.trouble.push(gl_trouble(r.0.clone(), r.1.clone(), false))
+    }
+    let lost: u64 = refused.len()
+    for i in 0..n {
+        let d = desks[i].clone()
+        let look = looks[i].clone()
+        for it in look.items.clone() { out.items.push(it.clone()) }
+        match look.looked.clone() {
+            .Some(newest) => out.looked.push((core.reader(d.org(), d.connection.key.clone()), newest)),
+            .None => {}
+        }
+        match look.prs.clone() {
+            .Some(prs) => {
+                // A merge request that is already known from another desk of the same project is not shown twice.
+                let fresh: Vec<(core.PullRequest, u64)> = []
+                for p in prs {
+                    let dup = false
+                    match out.prs.clone() {
+                        .Some(existing) => {
+                            for e in existing { if e.0.id == p.0.id && core.same_text(e.0.org.clone(), p.0.org.clone()) { dup = true } }
+                        }
+                        .None => {}
+                    }
+                    if !dup { fresh.push(p.clone()) }
+                }
+                let merged: Vec<(core.PullRequest, u64)> = match out.prs.clone() {
+                    .Some(existing) => existing,
+                    .None => [],
+                }
+                for f in fresh { merged.push(f.clone()) }
+                out.prs = Option.Some(merged)
+                out.whole.push(d.org().lower())
+            }
+            .None => {}
+        }
+        for t in look.threads.clone() { out.threads.push(t.clone()) }
+        match look.trouble.clone() {
+            .Some(t) => {
+                if !t.1 { lost = lost + 1 }
+                out.trouble.push(gl_trouble(d.connection.clone(), t.0, t.1))
+            }
+            .None => {}
+        }
+    }
+    out.failed = !connections.is_empty() && lost == connections.len()
+    out
+}
+
+/// The trouble of one connection, as the pulse shows it.
+pub fn gl_trouble(c: core.Connection, error: core.AdoError, items_only: bool) -> core.PulseTrouble {
+    let retry: Option<u32> = match error.retry_after {
+        .Some(s) => Option.Some(s.to_u32()),
+        .None => Option.None,
+    }
+    core.PulseTrouble { reader: core.reader(c.org.clone(), c.key.clone()), refused: core.is_refused(error.clone()), items_only: items_only, retry_after: retry }
+}
+
+/// Whether an organization is the one of the desk.
+pub fn gl_here(org: str, d: Desk) -> bool {
+    core.same_text(org, d.org())
+}

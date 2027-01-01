@@ -1,0 +1,94 @@
+namespace core
+
+test "field values keep their Azure DevOps JSON shape" {
+    assert (try FieldEdit.json(FieldEdit.text(FIELD_TITLE, "New"))) == .Ok(.Some(std.json.Value.Str { value: "New" }))
+    assert (try FieldEdit.json(FieldEdit.text(FIELD_TITLE, ""))) == .Ok(.None)
+    assert (try FieldEdit.json(FieldEdit.hours(FIELD_REMAINING, Hours.parse("1,5")))) == .Ok(.Some(std.json.Value.from_f64(1.5)))
+    assert (try FieldEdit.json(FieldEdit.hours(FIELD_REMAINING, Hours.parse("2")))) == .Ok(.Some(std.json.Value.from_i64(2)))
+    let .Some(day) = Day.new(2026, 1, 9) else { assert false; return }
+    assert (try FieldEdit.json(FieldEdit.day(FIELD_FINISH, .Some(day)))) == .Ok(.Some(std.json.Value.Str { value: "2026-01-09T00:00:00Z" }))
+    assert (try FieldEdit.json(FieldEdit.tags(["one", "two"]))) == .Ok(.Some(std.json.Value.Str { value: "one; two" }))
+}
+
+test "a tag with a separator or a blank person is refused" {
+    assert (try FieldEdit.json(FieldEdit.tags(["a;b"]))) == .Err(PlanError.BadValue(FIELD_TAGS))
+    let person = Person { id: "id-a", name: "Ann", unique: "" }
+    assert (try FieldEdit.json(FieldEdit.assignee(.Some(person)))) == .Err(PlanError.UnknownPerson("Ann"))
+}
+
+test "a title must have text and at most 255 characters" {
+    assert (try check_title("  ")) == .Err(PlanError.EmptyTitle)
+    let long = ""
+    for i in 0..256 { long.push("x") }
+    assert (try check_title(long)) == .Err(PlanError.LongTitle)
+    assert (try check_title(long[0..255])) == .Ok(())
+}
+
+test "the link types and the link checks" {
+    assert ItemRel.name(.Child) == "System.LinkTypes.Hierarchy-Forward"
+    assert (try check_link(LinkEdit.Web { url: "ftp://example.com/x", comment: "" })) == .Err(PlanError.BadLink("ftp://example.com/x"))
+    assert (try check_link(LinkEdit.Web { url: "https://example.com/x", comment: "" })) == .Ok(())
+    assert (try check_link(LinkEdit.File { url: "https://example.com/a.png", name: "a.png" })) == .Err(PlanError.BadLink("https://example.com/a.png"))
+}
+
+test "a bug keeps its body in the repro steps unless it has its own" {
+    let task = NewItem { kind: "Task", title: "T", description: "d", edits: [], parent: .None, links: [] }
+    assert NewItem.body_field(task) == FIELD_DESCRIPTION
+    let bug = NewItem { kind: "Bug", title: "B", description: "d", edits: [], parent: .None, links: [] }
+    assert NewItem.body_field(bug) == FIELD_REPRO
+}
+
+priv fn edit_item() -> WorkItem {
+    WorkItem { org: "contoso", project: "Alpha", account: "a@x.com", id: 5, rev: 3, kind: "Task", title: "Old", state: "Active", assigned_to: "", iteration: "", area: "", tags: "", priority: .None, created: "", changed: "", description_html: "", acceptance_html: "", remaining_work: .None, original_estimate: .None, start_date: .None, finish_date: .None }
+}
+
+priv fn edit_form(description: str, notes: str, repro: str) -> ItemForm {
+    let fields = std.BTreeMap.new()
+    fields.insert(FIELD_DESCRIPTION.clone(), description.clone())
+    fields.insert("Custom.Notes".clone(), notes.clone())
+    fields.insert(FIELD_REPRO.clone(), repro.clone())
+    ItemForm { item: edit_item(), assignee: .None, fields, markdown: [FIELD_REPRO], relations: [], files: [], comments: [], notes: [] }
+}
+
+priv fn edit_table() -> str { "<table><tr><td>x</td></tr></table>" }
+
+test "text that would lose content is refused by the server copy" {
+    let form = edit_form("<p>a</p>${edit_table()}", "<b>x</b>", "# x")
+    let item = edit_item()
+    assert (try ItemPatch.check(ItemPatch.with(ItemPatch.new(item, "a@x.com"), FieldEdit.html(FIELD_DESCRIPTION, "<p>b</p>")), form)) == .Err(PlanError.Lossy(FIELD_DESCRIPTION))
+    assert (try ItemPatch.check(ItemPatch.with(ItemPatch.new(item, "a@x.com"), FieldEdit.html(FIELD_REPRO, "<p>b</p>")), form)) == .Err(PlanError.Markdown(FIELD_REPRO))
+    let rows = try ItemPatch.check(ItemPatch.with(ItemPatch.new(item, "a@x.com"), FieldEdit.text("Custom.Notes", "b")), form)
+    assert rows == .Ok([ReviewRow { name: "Custom.Notes", old: "<b>x</b>", new: "b" }])
+    let kept = try ItemPatch.check(ItemPatch.with(ItemPatch.new(item, "a@x.com"), FieldEdit.html(FIELD_DESCRIPTION, "<p>new</p>${edit_table()}")), form)
+    let .Ok(kept_rows) = kept else { assert false; return }
+    assert kept_rows.len() == 1
+}
+
+test "the edits of a patch are checked before anything is sent" {
+    let item = edit_item()
+    let form = edit_form("<p>a</p>", "", "")
+    assert (try ItemPatch.check(ItemPatch.new(item, "a@x.com"), form)) == .Err(PlanError.NoChanges)
+    assert (try ItemPatch.check(ItemPatch.with(ItemPatch.new(item, "a@x.com"), FieldEdit.text("System.Id", "5")), form)) == .Err(PlanError.BadField("System.Id"))
+    assert (try ItemPatch.check(ItemPatch.with(ItemPatch.new(item, "a@x.com"), FieldEdit.text(FIELD_TITLE, "  ")), form)) == .Err(PlanError.EmptyTitle)
+    assert (try ItemPatch.check(ItemPatch.state(item, "a@x.com", ""), form)) == .Err(PlanError.EmptyTitle)
+}
+
+priv fn bare_task(kind: str, title: str, description: str) -> NewItem {
+    NewItem { kind: kind.clone(), title: title.clone(), description: description.clone(), edits: [], parent: .None, links: [] }
+}
+
+test "a new item needs a title, a description and a type, and a comment needs text" {
+    assert (try NewItem.check(bare_task("Task", "T", "<p>why</p>"))) == .Ok(())
+    assert (try NewItem.check(bare_task("Task", " ", "<p>why</p>"))) == .Err(PlanError.EmptyTitle)
+    assert (try NewItem.check(bare_task("Task", "T", "<p> </p>"))) == .Err(PlanError.EmptyDescription)
+    assert (try NewItem.check(bare_task(" ", "T", "<p>why</p>"))) == .Err(PlanError.BadField("System.WorkItemType"))
+    assert (try check_text("<p> </p>")) == .Err(PlanError.EmptyText)
+    assert (try check_text("<p>hi</p>")) == .Ok(())
+}
+
+test "the review shows each value as text" {
+    assert FieldEdit.shown(FieldEdit.hours(FIELD_REMAINING, Hours.parse("1,5"))) == "1.5"
+    assert FieldEdit.shown(FieldEdit.hours(FIELD_REMAINING, Hours.parse("2"))) == "2"
+    assert FieldEdit.shown(FieldEdit.tags(["one", "two"])) == "one; two"
+    assert FieldEdit.shown(FieldEdit.html(FIELD_DESCRIPTION, "<p>a <b>b</b></p>")) == "a b"
+}

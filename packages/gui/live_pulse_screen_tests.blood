@@ -1,0 +1,364 @@
+/// What others change in Azure DevOps shows without a sync. Ported from `tests/live_pulse_screen_tests.rs`.
+namespace gui
+
+/// The app with a host that answers nothing, and all that it asked for.
+priv struct LiveWatch { app: App, tx: Tx }
+
+priv fn live_item(org: str, project: str, id: u32, title: str, state: str, changed: str) -> core.WorkItem {
+    core.WorkItem {
+        org: org.clone(), project: project.clone(), account: "dana@example.com", id, rev: 3, kind: "Task", title: title.clone()
+        state: state.clone(), assigned_to: "Dana Reed", iteration: "$project\\Sprint 1", area: project.clone(), tags: "", priority: .None
+        created: "2026-12-01T08:00:00Z", changed: changed.clone(), description_html: "", acceptance_html: "", remaining_work: .None
+        original_estimate: .None, start_date: .None, finish_date: .None
+    }
+}
+
+priv fn live_pr(id: u32, title: str, status: core.PrStatus) -> core.PullRequest {
+    core.PullRequest {
+        org: "Contoso", project: "Shop", repo: "shop-web", account: "dana@example.com", id, title: title.clone(), author: "Sam Cole"
+        source_branch: "feature/$id", target_branch: "main", created: "2026-12-20T08:00:00Z", updated: "2026-12-21T08:00:00Z"
+        status, draft: false, my_vote: .None, required: true, conflicts: false, open_threads: 2, threads_loaded: true
+    }
+}
+
+priv fn live_snapshot() -> core.Snapshot {
+    core.Snapshot {
+        accounts: [core.Account { display_name: "Dana Reed", sign_in_name: "dana@example.com" }]
+        work_items: [
+            live_item("Contoso", "Shop", 101, "Pay with a card", "Active", "2026-12-23T08:00:00Z"),
+            live_item("Contoso", "Shop", 102, "Show the basket", "New", "2026-12-22T08:00:00Z"),
+            live_item("Fabrikam", "Portal", 201, "Sign in", "Active", "2026-12-21T08:00:00Z"),
+        ]
+        pull_requests: [live_pr(11, "Add the card form", .Active), live_pr(12, "Old basket", .Completed)]
+    }
+}
+
+priv fn live_watch() -> LiveWatch {
+    let w = LiveWatch { app: App.empty(.Demo, core.Day { days: 20_833 }), tx: Tx { now: 1_800_000_000_000 } }
+    w.app.receive(live_snapshot(), mut w.tx)
+    w.app.keyring.book.holders = [core.Holder { org: "Contoso", account: "dana@example.com", enabled: true }]
+    w.app.keyring.loaded = true
+    w.app.dash.clock = .Some(w.tx.now)
+    w.app.live.loader = true
+    w.app.dash.loader = true
+    w.app.refresher = true
+    w.tx.effects = []
+    w
+}
+
+priv fn LiveWatch.later(mut w: LiveWatch, millis: i64) {
+    w.tx.now = w.tx.now + millis
+    w.app.dash.clock = .Some(w.tx.now)
+    let _ = w.app.tick(0.0, mut w.tx)
+}
+
+priv fn LiveWatch.pulse(mut w: LiveWatch, pulse: core.Pulse) { w.app.receive_pulse(.Ok(pulse.clone()), mut w.tx) }
+
+priv fn LiveWatch.item_pulse(mut w: LiveWatch, item: core.WorkItem) { w.pulse(core.Pulse { items: [item.clone()] }) }
+
+priv fn LiveWatch.pulses(w: LiveWatch) -> Vec<core.PulseAsk> {
+    let out: Vec<core.PulseAsk> = []
+    for e in w.tx.effects { if e is .Pulse(ask) { out.push(ask.clone()) } }
+    out
+}
+
+priv fn LiveWatch.last_pulse(w: LiveWatch) -> core.PulseAsk {
+    let all = w.pulses()
+    all[all.len() - 1].clone()
+}
+
+priv fn LiveWatch.homes(w: LiveWatch) -> Vec<core.HomeAsk> {
+    let out: Vec<core.HomeAsk> = []
+    for e in w.tx.effects { if e is .Home(ask) { out.push(ask.clone()) } }
+    out
+}
+
+/// The readers that each read of the work item lists leaves alone.
+priv fn LiveWatch.light(w: LiveWatch) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for e in w.tx.effects { if e is .Lists(skip) { out.push(skip.clone()) } }
+    out
+}
+
+/// The full list reads.
+priv fn LiveWatch.lists(w: LiveWatch) -> u64 {
+    let n: u64 = 0
+    for e in w.tx.effects { if e is .Refresh { n += 1 } }
+    n
+}
+
+priv fn LiveWatch.clears(w: LiveWatch) -> u64 {
+    let n: u64 = 0
+    for e in w.tx.effects { if e is .Forget { n += 1 } }
+    n
+}
+
+priv fn LiveWatch.overviews(w: LiveWatch) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in w.tx.effects {
+        if e is .Read { ticket, read } { if read is .Overview(_) { out.push(ticket) } }
+    }
+    out
+}
+
+priv fn LiveWatch.active_pr(w: LiveWatch) -> u64 { (w.app.prs.find_index { p => p.status is .Active }) ?? w.app.prs.len() }
+
+priv fn LiveWatch.pr(w: LiveWatch, like: core.PullRequest) -> core.PullRequest {
+    let at = (w.app.prs.find_index { p => p.id == like.id && p.org == like.org }) ?? w.app.prs.len()
+    w.app.prs[at].clone()
+}
+
+priv fn LiveWatch.renamed(w: LiveWatch) -> core.WorkItem {
+    let item = w.app.items[0].clone()
+    item.rev += 1
+    item.title = "Renamed in the browser"
+    item
+}
+
+priv fn live_trouble(reader: str, refused: bool, wait: Option<u32>) -> core.PulseTrouble {
+    core.PulseTrouble { reader: reader.clone(), refused, items_only: false, retry_after: wait }
+}
+
+test "it looks every few seconds and at once when you come back" {
+    let w = live_watch()
+    w.later(0)
+    assert w.pulses().len() == 1
+    w.later(60_000)
+    // One at a time.
+    assert w.pulses().len() == 1
+    w.pulse(core.Pulse {})
+    w.later(1_000)
+    assert w.pulses().len() == 1
+    w.later(1_000)
+    assert w.pulses().len() == 2
+    w.app.look_live(false, mut w.tx)
+    w.pulse(core.Pulse {})
+    w.later(4_000)
+    // Slower beside another window.
+    assert w.pulses().len() == 2
+    w.later(1_000)
+    assert w.pulses().len() == 3
+    w.later(10 * 60_000)
+    w.pulse(core.Pulse {})
+    w.later(20_000)
+    // Slow when you do not come back.
+    assert w.pulses().len() == 3
+    w.app.look_live(true, mut w.tx)
+    w.later(0)
+    assert w.pulses().len() == 4
+    w.app.receive_pulse(.Err("offline"), mut w.tx)
+    w.later(9_000)
+    // It waits after an error.
+    assert w.pulses().len() == 4
+}
+
+test "a refresh that started before the change does not undo it" {
+    let w = live_watch()
+    let item = w.renamed()
+    w.item_pulse(item)
+    w.app.receive_early(live_snapshot(), mut w.tx)
+    w.app.receive(live_snapshot(), mut w.tx)
+    let at = (w.app.items.find_index { i => i.id == item.id && i.org == item.org }) ?? w.app.items.len()
+    assert w.app.items[at].rev == item.rev
+    assert w.app.items[at].title == "Renamed in the browser"
+}
+
+test "an old reply for one item is not shown" {
+    let w = live_watch()
+    let item = w.renamed()
+    let old = w.app.items[0].clone()
+    let _ = w.app.adopt(item.clone(), mut w.tx)
+    let _ = w.app.adopt(old, mut w.tx)
+    assert w.app.items[0].rev == item.rev
+}
+
+test "a vote in the browser is not a vote to send" {
+    let w = live_watch()
+    let key = w.app.pr_key(w.active_pr())
+    w.app.open_pr_key(key, mut w.tx)
+    let .Some(pr) = w.app.open_pr.clone() else {
+        assert false
+        return
+    }
+    let vote: core.Vote = if w.app.vote is .Approved { .Rejected } else { .Approved }
+    w.pulse(core.Pulse { prs: .Some([(core.PullRequest { my_vote: .Some(live_sent_vote(w.app)), ..pr.clone() }, 1)]) })
+    w.pulse(core.Pulse { prs: .Some([(core.PullRequest { my_vote: .Some(vote), ..pr.clone() }, 2)]) })
+    assert w.app.vote == vote
+    assert live_sent_vote(w.app) == vote
+    w.app.vote = .Waiting
+    w.pulse(core.Pulse { prs: .Some([(core.PullRequest { my_vote: .Some(.NoVote), ..pr.clone() }, 3)]) })
+    // Your own choice stays.
+    assert w.app.vote is .Waiting
+    assert live_sent_vote(w.app) is .NoVote
+}
+
+test "a comment during an overview read is read after it" {
+    let w = live_watch()
+    let key = w.app.pr_key(w.active_pr())
+    w.app.open_pr_key(key, mut w.tx)
+    w.app.show(.PrReview, mut w.tx)
+    w.app.library.reader = true
+    w.tx.effects = []
+    w.app.need_overview(mut w.tx)
+    let .Some(pr) = w.app.open_pr.clone() else {
+        assert false
+        return
+    }
+    w.pulse(core.Pulse { threads: [core.Talked { key: pr.key(), open: 1, latest: "", mark: 1 }] })
+    w.pulse(core.Pulse { threads: [core.Talked { key: pr.key(), open: 1, latest: "", mark: 2 }] })
+    // One at a time.
+    assert w.overviews().len() == 1
+    w.app.receive_read(w.overviews()[0], .Err("late"), mut w.tx)
+    w.later(0)
+    assert w.overviews().len() == 2
+}
+
+test "a reader in trouble waits alone and focus does not end the wait" {
+    let w = live_watch()
+    w.later(0)
+    w.pulse(core.Pulse { looked: [("b/two", .Some(1_800_000_000_000))], trouble: [live_trouble("a/one", false, .Some(300))] })
+    w.app.look_live(false, mut w.tx)
+    w.app.look_live(true, mut w.tx)
+    w.later(0)
+    // The other reader goes on.
+    assert w.pulses().len() == 2
+    let ask = w.last_pulse()
+    assert ask.skip == ["a/one"]
+    assert ask.since_by.keys() == ["b/two"]
+    w.pulse(core.Pulse {})
+    w.later(301_000)
+    assert w.last_pulse().skip.is_empty()
+}
+
+test "edits of an item outside the lists read only the items and only once" {
+    let w = live_watch()
+    w.app.live.lister = true
+    let item = w.app.items[0].clone()
+    item.id = 987_654
+    let prs = w.app.prs.len()
+    for rev in 1..=5 {
+        item.rev = rev.to_u32()
+        w.item_pulse(item)
+        if rev == 1 { w.app.receive_items(.Ok(core.ItemLists { items: live_snapshot().work_items }), mut w.tx) }
+    }
+    assert w.light().len() == 1
+    assert w.lists() == 0
+    // The pull requests stay.
+    assert w.app.prs.len() == prs
+}
+
+test "a reader that does not answer keeps its items and starts no large read" {
+    let w = live_watch()
+    w.app.dash.loader = false
+    w.app.live.lister = true
+    let (org, project) = (w.app.items[0].org.clone(), w.app.items[0].project.clone())
+    let old = w.app.listed
+    let items = live_snapshot().work_items.filter { i => i.org != org || i.project != project }
+    assert !items.is_empty()
+    assert items.len() < old
+    w.app.receive_items(.Ok(core.ItemLists { items, missing: [(org, project)], again: true }), mut w.tx)
+    assert w.app.listed == old
+    w.app.receive_items(.Err("offline"), mut w.tx)
+    assert w.app.listed == old
+    w.later(0)
+    // Not at once.
+    assert w.light().is_empty()
+    w.later(30_000)
+    assert w.light().len() == 1
+    assert w.lists() == 0
+}
+
+test "new item lists leave the filter alone" {
+    let w = live_watch()
+    w.app.work_filter.people_open = true
+    w.app.work_filter.people_query = "ann"
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let _ = keys.insert(core.mark_key(w.app.items[0].org, w.app.items[0].id))
+    w.app.work_filter.keys = .Some(keys)
+    w.app.receive_items(.Ok(core.ItemLists { items: live_snapshot().work_items }), mut w.tx)
+    assert w.app.work_filter.people_open
+    assert w.app.work_filter.people_query == "ann"
+    let count = match w.app.work_filter.keys {
+        .Some(left) => left.len(),
+        .None => 0,
+    }
+    assert count == 1
+}
+
+test "a return to the window ends the wait after a network error" {
+    let w = live_watch()
+    w.later(0)
+    w.pulse(core.Pulse { trouble: [live_trouble("a/one", false, .None), live_trouble("b/two", true, .None)], failed: true })
+    w.app.look_live(true, mut w.tx)
+    w.later(0)
+    assert w.last_pulse().skip == ["b/two"]
+}
+
+/// The item lists that came, without those of the organization `a` when it did not answer.
+priv fn LiveWatch.answer(mut w: LiveWatch, without_a: bool) {
+    let items = w.app.items.slice(0, w.app.listed)
+    let missing: Vec<(str, str)> = []
+    if without_a { missing.push(("a", "")) }
+    w.app.receive_items(.Ok(core.ItemLists { items, missing }), mut w.tx)
+}
+
+priv fn lists_of_a_reader_that_waits(refused: bool) -> Vec<Vec<str>> {
+    let w = live_watch()
+    w.app.dash.loader = false
+    w.later(0)
+    w.app.live.lister = true
+    let item = w.app.items[0].clone()
+    item.id = 987_654
+    item.rev = 1
+    let wait: Option<u32> = if refused { .None } else { .Some(60) }
+    w.pulse(core.Pulse { items: [item.clone()], trouble: [live_trouble("a/one", refused, wait)] })
+    w.answer(true)
+    w.later(59_000)
+    // Not before the end.
+    assert w.light() == [["a/one"]]
+    item.id += 1
+    w.item_pulse(item)
+    // A change elsewhere does not wait.
+    assert w.light().len() == 2
+    w.answer(true)
+    for _ in 0..60 {
+        w.later(4_000)
+        w.answer(false)
+    }
+    w.light()
+}
+
+test "a new item of a reader that waits is listed when the wait ends" {
+    let asked = lists_of_a_reader_that_waits(false)
+    assert asked.len() == 3
+    // Now it is asked too.
+    assert asked[2].is_empty()
+    // A refused reader is not asked again and again.
+    assert lists_of_a_reader_that_waits(true).len() == 2
+}
+
+test "the next look gets one timer, not one for each tick" {
+    let w = live_watch()
+    w.app.tick_live(mut w.tx)
+    w.pulse(core.Pulse {})
+    w.tx.window = []
+    for _ in 0..5 { w.app.tick_live(mut w.tx) }
+    let waits: Vec<u64> = []
+    for act in w.tx.window { if act is .After { ms, .. } { waits.push(ms) } }
+    assert waits == [2_000]
+}
+
+test "a look starts ten seconds before the newest change that the reader saw" {
+    let w = live_watch()
+    w.app.tick_live(mut w.tx)
+    assert w.last_pulse().since == core.iso_at(w.tx.now - 300_000)
+    let start = w.tx.now
+    w.pulse(core.Pulse { looked: [("a/one", .Some(start)), ("b/two", .None)] })
+    w.pulse(core.Pulse { looked: [("a/one", .Some(start - 60_000)), ("b/two", .None)] })
+    w.tx.now += 5_000
+    w.app.tick_live(mut w.tx)
+    let by = w.last_pulse().since_by
+    assert by.lookup("a/one") == .Some(core.iso_at(start - 10_000))
+    // No change was seen: the start stays five minutes before the first look.
+    assert by.lookup("b/two") == .Some(core.iso_at(start - 300_000))
+}

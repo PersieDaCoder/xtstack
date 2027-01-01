@@ -1,0 +1,191 @@
+/// Rich text of a work item or a comment, held as HTML. The HTML is cut into pieces: the text that
+/// can be edited as plain text, and the tables that stay as they are. A mention is a link in the
+/// HTML of the service and a picture in the editor (`mention:ID`), so both ways are kept here.
+namespace kit
+
+/// One piece of a rich text. An editable piece has its plain text in `edit`; `clean` is the plain
+/// text it came with, so a piece is changed when the two differ.
+@derive(Eq, Show)
+pub struct RichPiece {
+    pub html: str
+    pub editable: bool
+    pub clean: str
+    pub edit: str
+}
+
+/// A rich text: the source HTML and its pieces, in order.
+@derive(Eq, Show)
+pub struct Rich {
+    pub source: str
+    pub pieces: Vec<kit.RichPiece>
+}
+
+/// The mention link of a person: the service's own HTML for `@name` with the id of the person.
+pub fn rich_mention(id: str, name: str) -> str {
+    let e_id = kit.html_escape(id).replace("\"", "&quot;")
+    let e_name = kit.html_escape(name).replace("\"", "&quot;")
+    "<a href=\"#\" data-vss-mention=\"version:2.0,$e_id\">@$e_name</a>"
+}
+
+/// The HTML with every mention link turned into a picture, `<img src="mention:ID" alt="NAME">`.
+pub fn rich_mentions_in(html: str) -> str {
+    let out: str = ""
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let at = (try_find(html, "<a ", i)) ?? n
+        if at >= n {
+            out.push(html[i..n])
+            break
+        }
+        let gt = std.text.find_byte_from(html, at, |c: u8| -> bool { c == 62u8 }) ?? n
+        let close_at: Option<u64> = try html.find_from("</a>", gt)
+        if gt >= n || close_at is .None {
+            out.push(html[i..at + 3])
+            i = at + 3
+            continue
+        }
+        let close = close_at ?? n
+        let tag = html[at + 1..gt]
+        let mention = kit.html_attribute(tag, "data-vss-mention") ?? ""
+        let parts = mention.split(",")
+        let id = if parts.len() > 0 { parts[parts.len() - 1].trim() } else { "" }
+        if id.len() > 0 {
+            let alt = kit.html_unescape(html[gt + 1..close])
+            out.push(html[i..at])
+            out.push("<img src=\"mention:$id\" alt=\"$alt\">")
+            i = close + 4
+        } else {
+            out.push(html[i..gt + 1])
+            i = gt + 1
+        }
+    }
+    out
+}
+
+/// The position of `needle` at or after `from`, or `.None`.
+fn try_find(html: str, needle: str, from: u64) -> Option<u64> {
+    let hit: Option<u64> = try html.find_from(needle, from)
+    hit
+}
+
+/// The HTML with every picture of a mention turned back into its mention link.
+pub fn rich_mentions_out(html: str) -> str {
+    let out: str = ""
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let at = (try_find(html, "<img ", i)) ?? n
+        if at >= n {
+            out.push(html[i..n])
+            break
+        }
+        let gt = std.text.find_byte_from(html, at, |c: u8| -> bool { c == 62u8 }) ?? n
+        if gt >= n {
+            out.push(html[i..n])
+            break
+        }
+        let tag = html[at + 1..gt]
+        out.push(html[i..at])
+        let src = kit.html_attribute(tag, "src") ?? ""
+        if src.starts_with("mention:") {
+            let id = src[8..src.len()]
+            let alt = kit.html_attribute(tag, "alt") ?? ""
+            let name = if alt.starts_with("@") { alt[1..alt.len()].clone() } else { alt.clone() }
+            out.push(kit.rich_mention(id, name))
+        } else {
+            out.push(html[at..gt + 1])
+        }
+        i = gt + 1
+    }
+    out
+}
+
+/// The span of the first `<table` at or after `from` up to the end of its `</table>`, as
+/// (start, end), or `.None`.
+fn table_span(html: str, from: u64) -> Option<(u64, u64)> {
+    let low = html.lower()
+    let start: Option<u64> = try low.find_from("<table", from)
+    if start is .None { return .None }
+    let s = start ?? 0
+    let end: Option<u64> = try low.find_from("</table>", s)
+    if end is .None { return .None }
+    .Some((s, (end ?? 0) + 8))
+}
+
+/// A rich text from HTML. Tables are locked pieces; the text around them is editable.
+pub fn rich_new(html: str) -> kit.Rich {
+    let pieces: Vec<kit.RichPiece> = Vec.new()
+    let n = html.len()
+    let from: u64 = 0
+    while from < n {
+        match table_span(html, from) {
+            .Some((s, e)) => {
+                if s > from { rich_push_text(mut pieces, html[from..s].clone()) }
+                pieces.push(kit.RichPiece { html: html[s..e].clone(), editable: false, clean: "", edit: "" })
+                from = e
+            }
+            .None => {
+                rich_push_text(mut pieces, html[from..n].clone())
+                from = n
+            }
+        }
+    }
+    if pieces.len() == 0 { rich_push_text(mut pieces, "") }
+    kit.Rich { source: html.clone(), pieces }
+}
+
+/// Adds the text `part` as one editable piece.
+fn rich_push_text(mut pieces: Vec<kit.RichPiece>, part: str) {
+    let plain = kit.html_to_plain(part)
+    pieces.push(kit.RichPiece { html: part.clone(), editable: true, clean: plain.clone(), edit: plain })
+}
+
+/// Whether any piece was edited.
+pub fn Rich.changed(r: kit.Rich) -> bool {
+    for p in r.pieces {
+        if p.editable && p.edit != p.clean { return true }
+    }
+    false
+}
+
+/// The HTML of the rich text: edited pieces as their plain text, others as they were.
+pub fn Rich.html(r: kit.Rich) -> str {
+    let out: str = ""
+    for p in r.pieces {
+        if p.editable && p.edit != p.clean {
+            out.push(kit.rich_mentions_out(kit.html_from_plain(p.edit)))
+        } else {
+            out.push(p.html)
+        }
+    }
+    out
+}
+
+/// The plain text of the rich text.
+pub fn Rich.text(r: kit.Rich) -> str {
+    kit.html_to_plain(kit.Rich.html(r))
+}
+
+/// Whether a piece is locked: a non-editable piece that has text in it.
+pub fn Rich.is_locked(r: kit.Rich) -> bool {
+    for p in r.pieces {
+        if !p.editable && kit.html_to_plain(p.html).len() > 0 { return true }
+    }
+    false
+}
+
+/// Puts `text` as the plain text of the first editable piece.
+pub fn Rich.set_first(move r: kit.Rich, text: str) -> kit.Rich {
+    let done = false
+    let pieces: Vec<kit.RichPiece> = Vec.new()
+    for p in move std.mem.take(mut r.pieces) {
+        if p.editable && !done {
+            pieces.push(kit.RichPiece { html: p.html, editable: true, clean: p.clean, edit: text.clone() })
+            done = true
+        } else {
+            pieces.push(move p)
+        }
+    }
+    kit.Rich { source: r.source, pieces }
+}

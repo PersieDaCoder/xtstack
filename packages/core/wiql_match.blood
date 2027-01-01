@@ -1,0 +1,257 @@
+/// Matches a work item with a query, for the lists that are already on this computer.
+namespace core
+
+/// The value of a work item in a field, as the query text compares it.
+pub fn wiql_value(item: WorkItem, reference: str) -> str {
+    match reference {
+        "System.Id" => "${item.id}",
+        "System.WorkItemType" => item.kind.clone(),
+        "System.Title" => item.title.clone(),
+        "System.State" => item.state.clone(),
+        "System.AssignedTo" => item.assigned_to.clone(),
+        "System.TeamProject" => item.project.clone(),
+        "System.IterationPath" => item.iteration.clone(),
+        "System.AreaPath" => item.area.clone(),
+        "System.Tags" => item.tags.clone(),
+        "Microsoft.VSTS.Common.Priority" => match item.priority {
+            .Some(p) => "${p}",
+            .None => "",
+        },
+        "Microsoft.VSTS.Scheduling.RemainingWork" => wiql_hours(item.remaining_work),
+        "Microsoft.VSTS.Scheduling.OriginalEstimate" => wiql_hours(item.original_estimate),
+        "Microsoft.VSTS.Scheduling.StartDate" => wiql_day_text(item.start_date),
+        "Microsoft.VSTS.Scheduling.FinishDate" => wiql_day_text(item.finish_date),
+        "System.ChangedDate" => item.changed.clone(),
+        "System.CreatedDate" => item.created.clone(),
+        _ => "",
+    }
+}
+
+priv fn wiql_hours(h: Option<Hours>) -> str {
+    match h {
+        .Some(v) => v.show(),
+        .None => "",
+    }
+}
+
+/// The day part (the first ten characters) of a date text.
+priv fn wiql_day_text(d: Option<str>) -> str {
+    match d {
+        .Some(text) => if text.len() >= 10 && text.is_char_boundary(10) { text[..10].clone() } else { text.clone() },
+        .None => "",
+    }
+}
+
+/// A number from text, or the fallback when the text is not one.
+priv fn wiql_number_or(text: str, fallback: f64) -> f64 {
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    parsed ?? fallback
+}
+
+/// Orders two work items by a field: numbers as numbers (a missing one is -1), other text without case.
+pub fn wiql_compare(a: WorkItem, b: WorkItem, reference: str) -> Ordering {
+    let x = wiql_value(a, reference.clone())
+    let y = wiql_value(b, reference.clone())
+    let is_number = match wiql_field(reference) {
+        .Some(f) => f.kind is .Number,
+        .None => false,
+    }
+    if is_number {
+        let p = wiql_number_or(x, -1.0)
+        let q = wiql_number_or(y, -1.0)
+        return if p < q { .Less } else if p > q { .Greater } else { .Equal }
+    }
+    std.text.cmp(x.lower(), y.lower())
+}
+
+/// The sign of the order of two texts: -1, 0 or 1.
+priv fn wiql_sign_of(a: str, b: str) -> i64 {
+    match std.text.cmp(a, b) {
+        .Less => -1,
+        .Equal => 0,
+        .Greater => 1,
+    }
+}
+
+/// The first 10 characters of a text (or the text when it is shorter).
+priv fn wiql_prefix10(text: str) -> str {
+    if text.len() >= 10 && text.is_char_boundary(10) { text[..10].clone() } else { text }
+}
+
+/// The index of the first space, plus or minus in the text.
+priv fn wiql_first_split(text: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '+' || b == '-' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The shift text without white space and without its leading plus signs.
+priv fn wiql_compact_shift(text: str) -> str {
+    let s = ""
+    for c in text.chars() {
+        if !wiql_is_space(c) { s.push_scalar(c) }
+    }
+    let from: u64 = 0
+    while from < s.len() && s.byte(from) == '+' { from += 1 }
+    s[from..].clone()
+}
+
+/// A wanted value: the text itself, or a macro (@project, @today with a shift, @currentiteration).
+priv fn wiql_wanted(text: str, about: WiqlContext) -> str fails { Problem } {
+    let lower = text.trim().lower()
+    if !lower.starts_with("@") { return lower }
+    let cut = wiql_first_split(lower.clone())
+    let name = match cut {
+        .Some(i) => lower[..i].clone(),
+        .None => lower.clone(),
+    }
+    let shift: i64 = 0
+    if cut is .Some(i) {
+        let compact = wiql_compact_shift(lower[name.len()..].clone())
+        let parsed: Option<i64> = try std.num.parse_i64(compact)
+        shift = match parsed {
+            .Some(v) => v,
+            .None => fail Problem { text: "The value ${text} is not known." },
+        }
+    }
+    if name == "@project" { return about.project.lower() }
+    if name == "@today" { return Day.iso(about.today.plus(shift)) }
+    if name == "@currentiteration" && shift == 0 { return about.iteration.lower() }
+    fail Problem { text: "The demo does not know ${text}." }
+}
+
+priv fn wiql_mine(have: str, about: WiqlContext) -> bool {
+    about.me.any { m => same_text(m, have.clone()) }
+}
+
+/// Whether the value is equal to the wanted one (the dates compare by day, the numbers by value).
+priv fn wiql_equal(text: str, have: str, kind: FieldKind, about: WiqlContext) -> bool fails { Problem } {
+    if same_text(text.trim(), "@me") { return wiql_mine(have, about) }
+    let want = wiql_wanted(text, about)?
+    if kind is .Date { return wiql_prefix10(have) == want }
+    if kind is .Number {
+        let a: Option<f64> = try std.num.parse_f64(have)
+        let b: Option<f64> = try std.num.parse_f64(want.clone())
+        match (a, b) {
+            (.Some(x), .Some(y)) => return x == y,
+            _ => {}
+        }
+    }
+    have == want
+}
+
+/// Whether the value is ordered as the op says against the wanted one (an empty value is never ordered).
+priv fn wiql_ordered(op: Op, value: str, have: str, kind: FieldKind, about: WiqlContext) -> bool fails { Problem } {
+    let want = wiql_wanted(value, about)?
+    if have.is_empty() { return false }
+    let order: i64 = 0
+    if kind is .Number {
+        let a = wiql_number_or(have, 0.0)
+        let parsed: Option<f64> = try std.num.parse_f64(want.clone())
+        let b = match parsed {
+            .Some(v) => v,
+            .None => fail Problem { text: "${value} is not a number." },
+        }
+        order = if a < b { -1 } else if a > b { 1 } else { 0 }
+    } else if kind is .Date {
+        order = wiql_sign_of(wiql_prefix10(have), want)
+    } else {
+        order = wiql_sign_of(have, want)
+    }
+    match op {
+        .Greater => order > 0,
+        .AtLeast => order >= 0,
+        .Less => order < 0,
+        .AtMost => order <= 0,
+        _ => false,
+    }
+}
+
+/// Whether the value is the wanted path or is under it (a path that goes on with a backslash).
+priv fn wiql_under(value: str, have: str, about: WiqlContext) -> bool fails { Problem } {
+    let want = wiql_wanted(value, about)?
+    if have == want { return true }
+    have.len() > want.len() && have.starts_with(want.clone()) && have.byte(want.len()) == '\\'
+}
+
+/// Whether the value is one of the comma-separated wanted values.
+priv fn wiql_any(value: str, have: str, kind: FieldKind, about: WiqlContext) -> bool fails { Problem } {
+    let found = false
+    for one in value.split(",") {
+        if !found { found = wiql_equal(one, have, kind, about)? }
+    }
+    found
+}
+
+/// Whether one condition holds for the work item.
+priv fn wiql_holds(clause: Clause, item: WorkItem, about: WiqlContext) -> bool fails { Problem } {
+    let kind = match wiql_field(clause.field) {
+        .Some(f) => f.kind,
+        .None => fail Problem { text: "The demo has no field ${clause.field}." },
+    }
+    let have = wiql_value(item, clause.field).lower()
+    match clause.op {
+        .Is => wiql_equal(clause.value, have.clone(), kind, about)?,
+        .IsNot => !wiql_equal(clause.value, have.clone(), kind, about)?,
+        .Contains => {
+            let want = wiql_wanted(clause.value, about)?
+            have.contains(want)
+        }
+        .NotContains => {
+            let want = wiql_wanted(clause.value, about)?
+            !have.contains(want)
+        }
+        .Under => wiql_under(clause.value, have.clone(), about)?,
+        .NotUnder => !wiql_under(clause.value, have.clone(), about)?,
+        .In => wiql_any(clause.value, have.clone(), kind, about)?,
+        .NotIn => !wiql_any(clause.value, have.clone(), kind, about)?,
+        .Greater => wiql_ordered(.Greater, clause.value, have.clone(), kind, about)?,
+        .AtLeast => wiql_ordered(.AtLeast, clause.value, have.clone(), kind, about)?,
+        .Less => wiql_ordered(.Less, clause.value, have.clone(), kind, about)?,
+        .AtMost => wiql_ordered(.AtMost, clause.value, have.clone(), kind, about)?,
+        .Empty => have.is_empty(),
+        .NotEmpty => !have.is_empty(),
+    }
+}
+
+/// The joined conditions: an OR starts a new run, and the whole holds when one run holds.
+priv fn wiql_joined(parts: Vec<(bool, bool)>) -> bool {
+    let all = false
+    let run = true
+    let i: u64 = 0
+    while i < parts.len() {
+        let pair = parts.get_cloned(i) ?? (false, false)
+        if i > 0 && pair.0 {
+            all = all || run
+            run = true
+        }
+        run = run && pair.1
+        i += 1
+    }
+    all || run
+}
+
+/// Whether the work item matches the query (the conditions of the query, with their AND and OR and groups).
+pub fn wiql_matches(query: WiqlQuery, item: WorkItem, about: WiqlContext) -> bool fails { Problem } {
+    let outer: Vec<(bool, bool)> = []
+    let group: Vec<(bool, bool)> = []
+    let lead = false
+    let i: u64 = 0
+    while i < query.clauses.len() {
+        let clause = query.clauses.get_cloned(i) ?? wiql_blank_clause()
+        i += 1
+        let found = wiql_holds(clause, item, about)?
+        if !clause.grouped && group.len() > 0 {
+            outer.push((lead, wiql_joined(group)))
+            group = []
+        }
+        if group.len() == 0 { lead = clause.or }
+        group.push((clause.or, found))
+    }
+    if group.len() > 0 { outer.push((lead, wiql_joined(group))) }
+    wiql_joined(outer)
+}

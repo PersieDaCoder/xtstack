@@ -1,0 +1,135 @@
+namespace xtcli
+
+// The entry point of `xtstack`: parse the command line, run the command, and report how it went.
+// The services a command uses (the desk of the accounts, the network, the connectors, the vault) are provided here.
+// The network, the connectors and the credential store are not wired to the Blood layers yet, so each is a plain
+// layer that says so: a command that reads or writes a service then fails with the reason, and the local commands work.
+
+/// The program entry. A usage error prints its help or usage and exits 2; a failed command exits 1; a
+/// finished command exits 0.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, core.Web.Unwired, core.Connector.Unwired, core.Vault.Unwired } {
+        try {
+            let parsed: Cli = cli.parse<Cli>(std.os.args())?
+            run_cli(parsed)
+        } catch {
+            u => cli.report(u),
+        }
+    }
+}
+
+/// The network of this build: no request is sent yet, so every read of a service fails with this reason.
+pub layer core.Web.Unwired: core.Web {
+    fn send(request: core.HttpRequest) -> core.HttpResponse fails { core.SendError } {
+        fail core.SendError { reason: "XTStack cannot reach the services from this build yet." }
+    }
+    fn pause(seconds: u64) {}
+}
+
+/// The connectors of this build: no service answers yet, so every call fails with the reason.
+pub layer core.Connector.Unwired: core.Connector {
+    fn verify(asked: core.Asked) -> core.Verdict fails { core.Trouble } {
+        fail core.Trouble.new("XTStack cannot check a token from this build yet.", "Use the Rust xtstack for this command.")
+    }
+    fn read(found: core.Import, read: core.Read) -> core.Data fails { core.Problem } {
+        fail core.Problem { text: "XTStack cannot read the service from this build yet. Use the Rust xtstack for this command." }
+    }
+    fn write(found: core.Import, write: core.Write, reviewed: i64) -> core.Receipt fails { core.WriteError } {
+        fail core.WriteError.Setup("XTStack cannot write to the service from this build yet. Use the Rust xtstack for this command.")
+    }
+}
+
+/// The credential store of this build: no token is read or saved yet, so each call fails with the reason.
+pub layer core.Vault.Unwired: core.Vault {
+    fn read_secret(name: str) -> Option<core.Secret> fails { core.VaultError } {
+        fail core.VaultError { reason: "the credential store is not connected to XTStack in this build yet" }
+    }
+    fn write_secret(name: str, secret: core.Secret) fails { core.VaultError } {
+        fail core.VaultError { reason: "the credential store is not connected to XTStack in this build yet" }
+    }
+    fn delete_secret(name: str) fails { core.VaultError } {
+        fail core.VaultError { reason: "the credential store is not connected to XTStack in this build yet" }
+    }
+}
+
+/// The failure of a command, as the Rust program prints it: an error envelope with --json, else a line
+/// that starts with "xtstack: ". The exit code is 1.
+priv fn report_failure(json: bool, text: str) -> u8 needs { std.sys.Stdio } {
+    if json {
+        error_json(text, "error")
+    } else {
+        std.sys.Stdio.eprintln("xtstack: ${text}")
+    }
+    1
+}
+
+/// Runs the parsed command and returns its exit code. The context is made first; its failure prints like a command's.
+/// The context is ended on every path, because it holds a linear cache of the environment PAT.
+priv fn run_cli(parsed: Cli) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, core.Web, core.Connector, core.Vault, std.tasks.Tasks } {
+    let json: bool = parsed.json
+    let made: Result<Context, core.Problem> = try Context.new(options_of(parsed))
+    match made {
+        .Ok(ctx) => run_in(json, ctx, parsed.command),
+        .Err(p) => report_failure(json, p.text),
+    }
+}
+
+/// Runs one command with its context: the book of the accounts is provided from the folders. Every failure is
+/// printed here, so the context is ended on every path.
+priv fn run_in(json: bool, move ctx: Context, command: Command) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, core.Web, core.Connector, core.Vault, std.tasks.Tasks } {
+    let folder: str = ctx.folders.config.clone()
+    let old: str = ctx.folders.old_pats.clone()
+    let code: u8 = try {
+        provide { core.Desk.Live(folder, .Some(old)) } {
+            run_command(command, ctx)?
+        }
+        0
+    } catch {
+        core.Problem { text } => report_failure(json, text),
+        std.sys.IoError { .. } => 1,
+        std.json.Bad { .. } => report_failure(json, "the saved settings are not valid JSON"),
+    }
+    Context.close(move ctx)
+    code
+}
+
+/// The shell of a completions argument, in the terms of the cli package.
+priv fn shell_of(shell: ShellArg) -> cli.Shell {
+    match shell {
+        ShellArg.Bash => cli.Shell.Bash,
+        ShellArg.Zsh => cli.Shell.Zsh,
+        ShellArg.Fish => cli.Shell.Fish,
+    }
+}
+
+/// Each command group's handler.
+priv fn run_command(command: Command, ctx: Context) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, core.Desk, core.Web, core.Connector, core.Vault, std.tasks.Tasks } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    match command {
+        Command.Auth(sub) => run_auth(sub, ctx)?,
+        Command.Item(sub) => run_items(sub, ctx)?,
+        Command.Query(sub) => run_queries(sub, ctx)?,
+        Command.Sprint(sub) => run_sprint(sub, ctx)?,
+        Command.Board(sub) => run_board(sub, ctx)?,
+        Command.Backlog(sub) => run_backlog(sub, ctx)?,
+        Command.Meta(sub) => run_meta(sub, ctx)?,
+        Command.Pr(sub) => run_prs(sub, ctx)?,
+        Command.Gui(args) => run_gui(args, ctx)?,
+        Command.Home { deep } => run_home(deep, ctx)?,
+        Command.Log { count } => run_log(count, ctx)?,
+        Command.Paths => run_paths(ctx)?,
+        Command.Config(sub) => run_config(sub, ctx)?,
+        Command.Project(sub) => run_project(sub, ctx)?,
+        Command.Team(sub) => run_team(sub, ctx)?,
+        Command.User(sub) => run_user(sub, ctx)?,
+        Command.Permission(sub) => run_permission(sub, ctx)?,
+        Command.Repo(sub) => run_repo(sub, ctx)?,
+        Command.Pipeline(sub) => run_pipeline(sub, ctx)?,
+        Command.Release(sub) => run_release(sub, ctx)?,
+        Command.Test(sub) => run_test(sub, ctx)?,
+        Command.Wiki(sub) => run_wiki(sub, ctx)?,
+        Command.Hook(sub) => run_hook(sub, ctx)?,
+        Command.Search(sub) => run_search(sub, ctx)?,
+        Command.Api(sub) => run_api(sub, ctx)?,
+        Command.Completions { shell } => std.sys.Stdio.write_out(cli.complete(cli.describe<Cli>("xtstack"), shell_of(shell)))?,
+    }
+}

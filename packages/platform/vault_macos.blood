@@ -1,0 +1,100 @@
+/// The macOS store: one 0600 file for each PAT in the config folder. Ported from the macOS part of `vault.rs`.
+namespace platform
+
+/// The name of a saved item in a file name: its bytes as lowercase hex.
+pub fn hex_name(text: str) -> str { std.enc.hex_str(std.bytes.of_str(text)) }
+
+/// The file of one PAT: `secrets/<hex of service>-<hex of name>` in the config folder.
+pub fn mac_secret_path(config: str, service: str, name: str) -> str {
+    std.path.join(std.path.join(config, "secrets"), "${hex_name(service)}-${hex_name(name)}")
+}
+
+/// Makes `path` and its missing parents. The folders of the secrets are private (0700).
+fn mac_private_dir(path: str) -> () needs { std.sys.Fs } fails { core.VaultError } {
+    let found = std.sys.Fs.exists(path) catch { e => fail core.VaultError { reason: "cannot create $path: $e" } }
+    if found { return }
+    let parent = std.path.parent(path) catch { NotFound { .. } => { return } }
+    if parent != path && parent != "" { mac_private_dir(parent)? }
+    std.sys.Fs.create_dir_mode(path, 448) catch { e => fail core.VaultError { reason: "cannot create $path: $e" } }
+}
+
+/// Removes a file and ignores that it is not there or cannot go.
+fn mac_remove_quiet(path: str) -> () needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// The PAT saved in `config`, or `.None` when its file is not there.
+pub fn mac_file_read(config: str, service: str, name: str) -> Option<core.Secret> needs { std.sys.Fs } fails { core.VaultError } {
+    let path = mac_secret_path(config, service, name)
+    let found = std.sys.Fs.exists(path) catch { e => fail core.VaultError { reason: "cannot read the saved PAT: $e" } }
+    if !found { return .None }
+    let bytes = std.sys.Fs.read(path) catch { e => fail core.VaultError { reason: "cannot read the saved PAT: $e" } }
+    .Some(secret_text(bytes)?)
+}
+
+/// Writes the text to an open file, flushes it to the disk and closes it, also when the write fails.
+fn mac_write_and_close(move fd: std.os.Fd, text: str) -> () needs { std.sys.Fs } fails { core.VaultError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text)) catch { e => fail core.VaultError { reason: "cannot write the PAT: $e" } }
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch { e => fail core.VaultError { reason: "cannot save the PAT: $e" } }
+}
+
+/// Saves the PAT in `config`: a 0600 temp file, then an atomic rename over the old one.
+pub fn mac_file_write(config: str, service: str, name: str, secret: core.Secret) -> () needs { std.sys.Fs, std.sys.Process } fails { core.VaultError } {
+    let path = mac_secret_path(config, service, name)
+    let dir = std.path.parent(path) catch { NotFound { .. } => { fail core.VaultError { reason: "cannot find the PAT folder" } } }
+    mac_private_dir(dir.clone())?
+    let temp = std.path.join(dir.clone(), ".tmp-${std.sys.Process.pid()}-${hex_name(service)}-${hex_name(name)}")
+    mac_remove_quiet(temp.clone())
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp.clone()), std.sys.OpenHow.ReadWriteCreateNew, 384) catch { e => fail core.VaultError { reason: "cannot write $temp: $e" } }
+    mac_write_and_close(fd, secret.expose())?
+    std.sys.Fs.rename(temp.clone(), path) catch { e => {
+        mac_remove_quiet(temp.clone())
+        fail core.VaultError { reason: "cannot save the PAT: $e" }
+    } }
+}
+
+/// Removes the file of the PAT in `config`. A missing file is not an error.
+pub fn mac_file_delete(config: str, service: str, name: str) -> () needs { std.sys.Fs } fails { core.VaultError } {
+    let path = mac_secret_path(config, service, name)
+    let found = std.sys.Fs.exists(path.clone()) catch { e => fail core.VaultError { reason: "cannot remove the saved PAT: $e" } }
+    if found { std.sys.Fs.remove(path) catch { e => fail core.VaultError { reason: "cannot remove the saved PAT: $e" } } }
+}
+
+/// Strips the line ends that `security` adds after the secret.
+pub fn strip_line_ends(text: str) -> str {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == 10 || text.byte(end - 1) == 13) { end -= 1 }
+    text[0..end].clone()
+}
+
+/// The login keychain of older installs, read with `security`. `.None` when it has no such item.
+pub fn mac_legacy_read(service: str, name: str) -> Option<core.Secret> needs { std.sys.Process } fails { core.VaultError } {
+    let cmd = std.sys.command("/usr/bin/security")
+    cmd.args = ["find-generic-password", "-s", service.clone(), "-a", name.clone(), "-w"].to_vec()
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
+    match out.status {
+        .Code { code } if code == 0 => .Some(secret_text(std.bytes.of_str(strip_line_ends(out.stdout.clone())))?),
+        _ => .None,
+    }
+}
+
+/// The PAT of this user on macOS: the file first; an old keychain item is moved into a file once.
+pub fn mac_read_entry(place: VaultPlace, service: str, name: str) -> Option<core.Secret> needs { std.sys.Fs, std.sys.Process } fails { core.VaultError } {
+    if place.config == "" { fail core.VaultError { reason: "the home folder is not known" } }
+    if mac_file_read(place.config.clone(), service, name)? is .Some(secret) { return .Some(secret) }
+    let .Some(secret) = mac_legacy_read(service, name)? else { return .None }
+    let copy = core.Secret.new(secret.expose())
+    let _ = try mac_file_write(place.config.clone(), service, name, copy)
+    .Some(secret)
+}
+
+pub fn mac_write_entry(place: VaultPlace, service: str, name: str, secret: core.Secret) -> () needs { std.sys.Fs, std.sys.Process } fails { core.VaultError } {
+    if place.config == "" { fail core.VaultError { reason: "the home folder is not known" } }
+    mac_file_write(place.config.clone(), service, name, secret)?
+}
+
+pub fn mac_delete_entry(place: VaultPlace, service: str, name: str) -> () needs { std.sys.Fs } fails { core.VaultError } {
+    if place.config == "" { fail core.VaultError { reason: "the home folder is not known" } }
+    mac_file_delete(place.config.clone(), service, name)?
+}

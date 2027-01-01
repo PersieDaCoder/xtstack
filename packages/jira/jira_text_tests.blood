@@ -1,0 +1,102 @@
+namespace jira
+
+// Fixtures of the text conversion. JSON is written with single quotes and changed to double ones.
+priv fn jt_json(text: str) -> std.json.Value {
+    std.json.Value.parse(text.replace("'", "\"")) catch { _ => std.json.Value.Null }
+}
+
+priv fn jt_doc(content: str) -> std.json.Value {
+    jt_json("{'type':'doc','version':1,'content':${content}}")
+}
+
+priv fn jt_said(text: str) -> std.json.Value {
+    jt_doc("[{'type':'paragraph','content':[{'type':'text','text':'${text}'}]}]")
+}
+
+priv fn jt_rich() -> std.json.Value {
+    jt_doc("[{'type':'heading','attrs':{'level':2},'content':[{'type':'text','text':'Goal'}]},{'type':'paragraph','content':[{'type':'text','text':'Pay '},{'type':'text','text':'fast','marks':[{'type':'strong'}]},{'type':'text','text':' & '},{'type':'text','text':'here','marks':[{'type':'link','attrs':{'href':'https://example.com/a?b=1&c=2'}}]},{'type':'hardBreak'},{'type':'text','text':'x < y','marks':[{'type':'code'}]},{'type':'mention','attrs':{'id':'712020:bob','text':'@Bob'}}]},{'type':'bulletList','content':[{'type':'listItem','content':[{'type':'paragraph','content':[{'type':'text','text':'one'}]},{'type':'orderedList','content':[{'type':'listItem','content':[{'type':'paragraph','content':[{'type':'text','text':'deep'}]}]}]}]}]},{'type':'codeBlock','content':[{'type':'text','text':'let a = 1;\\nlet b = 2;'}]},{'type':'blockquote','content':[{'type':'paragraph','content':[{'type':'text','text':'said'}]}]},{'type':'rule'}]")
+}
+
+/// The refusal of a save of this HTML over the text Old text. Empty when it is saved.
+priv fn jt_refusal(html: str) -> str {
+    let r = try text_from_html(html, .Some(jt_said("Old text")))
+    match r {
+        .Ok(_) => "",
+        .Err(p) => p.text,
+    }
+}
+
+test "a document shows as html with its formatting" {
+    let html = text_to_html(jt_rich())
+    for part in [
+        "<h2>Goal</h2>",
+        "<strong>fast</strong> &amp; ",
+        "<br><code>x &lt; y</code>",
+        "<li>one<ol><li>deep</li></ol></li>",
+        "<pre><code>let a = 1;\nlet b = 2;</code></pre>",
+        "<blockquote><p>said</p></blockquote><hr>",
+    ] {
+        assert html.contains(part)
+    }
+    assert !html.contains("data-adf")
+}
+
+test "the html of a document reads back as the same document" {
+    let html = text_to_html(jt_rich())
+    let back = text_from_html(html, .Some(jt_rich()))?
+    assert text_same(back, jt_rich())
+}
+
+test "an edited heading keeps the rest of the document" {
+    let html = text_to_html(jt_rich())
+    let new = text_from_html(html.replace("Goal", "Aim"), .Some(jt_rich()))?
+    let items = core.list_at(new, "content")
+    assert items.len() == 6
+    assert text_same(items[0].clone(), jt_json("{'type':'heading','attrs':{'level':2},'content':[{'type':'text','text':'Aim'}]}"))
+    assert text_same(items[1].clone(), core.list_at(jt_rich(), "content")[1].clone())
+}
+
+test "a block that html cannot hold comes back as it was" {
+    let panel = jt_json("{'type':'panel','attrs':{'panelType':'warning'},'content':[{'type':'paragraph','content':[{'type':'text','text':'Careful'}]}]}")
+    let picture = jt_json("{'type':'mediaSingle','attrs':{'layout':'center'},'content':[{'type':'media','attrs':{'type':'file','id':'abc','collection':'','alt':'shot.png'}}]}")
+    let before = jt_doc("[{'type':'paragraph','content':[{'type':'text','text':'Top'}]},{'type':'panel','attrs':{'panelType':'warning'},'content':[{'type':'paragraph','content':[{'type':'text','text':'Careful'}]}]},{'type':'mediaSingle','attrs':{'layout':'center'},'content':[{'type':'media','attrs':{'type':'file','id':'abc','collection':'','alt':'shot.png'}}]}]")
+    let html = text_to_html(before.clone())
+    assert html.contains("data-adf=\"1\"") && html.contains("data-adf=\"2\"")
+    assert html.contains("Careful") && html.contains("shot.png")
+    let new = text_from_html(html.replace("Top", "New top"), .Some(before))?
+    let items = core.list_at(new, "content")
+    assert items.len() == 3
+    assert text_same(items[0].clone(), jt_json("{'type':'paragraph','content':[{'type':'text','text':'New top'}]}"))
+    assert items[1] == panel
+    assert items[2] == picture
+}
+
+test "what jira cannot save is refused with a reason" {
+    assert jt_refusal("<p><img src=\"https://example.com/a.png\"></p>").contains("picture")
+    assert jt_refusal("<p><b><code>x</code></b></p>").contains("code")
+    assert jt_refusal("<p data-adf=\"9\">x</p>").contains("another issue")
+}
+
+test "an empty text can be written and reads back as a paragraph" {
+    assert text_to_html(std.json.Value.Null) == ""
+    let back = text_from_html("<p>Hello</p>", .None)?
+    assert text_same(back, jt_said("Hello"))
+}
+
+test "a card stays a card when the text around it changes" {
+    let before = jt_doc("[{'type':'paragraph','content':[{'type':'text','text':'See '},{'type':'inlineCard','attrs':{'url':'https://example.com/a?b=1&c=2'}}]}]")
+    let html = text_to_html(before.clone())
+    let new = text_from_html(html.replace("See", "Read"), .Some(before))?
+    let expected = jt_json("{'type':'paragraph','content':[{'type':'text','text':'Read '},{'type':'inlineCard','attrs':{'url':'https://example.com/a?b=1&c=2'}}]}")
+    assert text_same(core.list_at(new, "content")[0].clone(), expected)
+}
+
+test "a mention names the person in the document" {
+    assert text_mentions(jt_rich(), "712020:bob")
+    assert !text_mentions(jt_rich(), "712020:ann")
+}
+
+test "the editor can change only the mentions of a block" {
+    assert text_editable("<p>Hello <a href=\"#\" data-vss-mention=\"version:2.0,712020:bob\">@Bob</a></p>")
+    assert !text_editable("<table><tr><td>x</td></tr></table>")
+}

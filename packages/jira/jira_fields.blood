@@ -1,0 +1,269 @@
+/// The fields of an issue, and what they are called in the common types.
+/// Ported from connectors/jira_fields.rs.
+namespace jira
+
+/// The field of the type of an issue, with the name of Azure DevOps.
+pub const JIRA_KIND: str = "System.WorkItemType"
+
+/// The fields that every read asks for.
+priv const JIRA_FIELDS: str = "summary status issuetype assignee priority labels components created updated description duedate timeoriginalestimate timeestimate parent statuscategorychangedate"
+
+/// The fields of a list of issues: the common ones, the sprint and the start date of the site, and more.
+pub fn jira_shape_fields(shape: Shape, more: [str]) -> Vec<str> {
+    let out: Vec<str> = JIRA_FIELDS.split(" ")
+    if shape.sprint is .Some(id) { out.push(id.clone()) }
+    if shape.start is .Some(id) { out.push(id.clone()) }
+    for m in more { out.push(m.clone()) }
+    out
+}
+
+/// The place of a priority in the list of the site. 1 is the most important, as in Azure DevOps.
+pub fn jira_rank(shape: Shape, id: str) -> Option<u32> {
+    for i in 0..shape.priorities.len() {
+        if shape.priorities[i].id == id { return .Some((i + 1).to_u32()) }
+    }
+    .None
+}
+
+/// A person of a reply: the account id is the name that is theirs alone when the email is hidden.
+pub fn jira_person(value: std.json.Value) -> core.Person {
+    let id = core.text_at(value.clone(), "accountId")
+    let email = core.text_at(value.clone(), "emailAddress")
+    let unique = if email.is_empty() { id.clone() } else { email }
+    core.Person { id: id.clone(), name: core.text_at(value, "displayName"), unique }
+}
+
+/// The hours at a path of the fields: seconds in Jira, hours in the app.
+priv fn jira_hours_at(fields: std.json.Value, name: str) -> Option<core.Hours> {
+    match core.value_at(fields, name) {
+        .Some(v) => match v.as_f64() {
+            .Some(seconds) => core.Hours.new(seconds / 3600.0),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn jira_sprint_in_state(all: Vec<std.json.Value>, state: str) -> Option<std.json.Value> {
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if core.text_at(all[i].clone(), "state").eq_ignore_ascii_case(state) { return .Some(all[i].clone()) }
+    }
+    .None
+}
+
+/// The sprint with the latest end. The last one wins a tie, as in the app.
+priv fn jira_sprint_latest(all: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let best: Option<std.json.Value> = .None
+    let best_end = ""
+    for s in all {
+        let end = core.text_at(s.clone(), "endDate")
+        let takes = match best {
+            .Some(_) => end >= best_end,
+            .None => true,
+        }
+        if takes {
+            best = .Some(s.clone())
+            best_end = end
+        }
+    }
+    best
+}
+
+/// The sprint that an issue is in. The field also holds the sprints that are over.
+pub fn jira_sprint_of(shape: Shape, fields: std.json.Value) -> Option<std.json.Value> {
+    let .Some(id) = shape.sprint else { return .None }
+    let all = core.list_at(fields, id)
+    match jira_sprint_in_state(all.clone(), "active") {
+        .Some(s) => .Some(s),
+        .None => match jira_sprint_in_state(all.clone(), "future") {
+            .Some(s) => .Some(s),
+            .None => jira_sprint_latest(all),
+        },
+    }
+}
+
+/// KEY-12 as the organization, the project and the number. Another project is read at its own host.
+pub fn jira_split_key(s: Site, key: str) -> Option<(str, str, u32)> {
+    let at: Option<u64> = try std.text.rfind(key, "-")
+    let .Some(dash) = at else { return .None }
+    let project = key[0..dash].clone()
+    let number: Option<u64> = try std.text.parse_u64(key[dash + 1..key.len()])
+    let .Some(id) = number else { return .None }
+    if id > std.u32.MAX.to_u64() { return .None }
+    let own = project.eq_ignore_ascii_case(s.key.clone())
+    let org = if own { s.org.clone() } else { "jira:${s.host}/${project}" }
+    let name = if own { s.key.clone() } else { project }
+    .Some((org, name, id.to_u32()))
+}
+
+/// The names of a list of the fields: a text as it is, or the name of an object.
+priv fn jira_names(fields: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in core.list_at(fields, key) {
+        match v.as_str() {
+            .Some(t) => out.push(t.clone()),
+            .None => out.push(core.text_at(v, "name")),
+        }
+    }
+    out
+}
+
+/// The text of a field when it is there.
+priv fn jira_str_at(fields: std.json.Value, name: str) -> Option<str> {
+    core.str_at_opt(fields, name)
+}
+
+/// One issue with all its fields, as a work item of the app.
+pub fn jira_work_item(s: Site, shape: Shape, issue: std.json.Value) -> Option<core.WorkItem> {
+    let (org, project, id) = jira_split_key(s.clone(), core.text_at(issue.clone(), "key")) ?? ("", "", 0)
+    if org.is_empty() { return .None }
+    let fields = match core.value_at(issue, "fields") {
+        .Some(f) => f.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let updated = core.text_at(fields.clone(), "updated")
+    let start: Option<str> = match shape.start.clone() {
+        .Some(id_text) => jira_str_at(fields.clone(), id_text),
+        .None => .None,
+    }
+    let description = match core.value_at(fields.clone(), "description") {
+        .Some(d) => text_to_html(d.to_owned()),
+        .None => "",
+    }
+    let iteration = match jira_sprint_of(shape.clone(), fields.clone()) {
+        .Some(sp) => core.text_at(sp, "name"),
+        .None => "",
+    }
+    .Some(core.WorkItem {
+        org,
+        project,
+        account: s.account.clone(),
+        id,
+        rev: jira_revision(updated.clone()),
+        kind: core.text_at(fields.clone(), "issuetype/name"),
+        title: core.text_at(fields.clone(), "summary"),
+        state: core.text_at(fields.clone(), "status/name"),
+        assigned_to: core.text_at(fields.clone(), "assignee/displayName"),
+        iteration,
+        area: std.text.join(jira_names(fields.clone(), "components"), ", "),
+        tags: std.text.join(jira_names(fields.clone(), "labels"), "; "),
+        priority: jira_rank(shape, core.text_at(fields.clone(), "priority/id")),
+        created: jira_moment(core.text_at(fields.clone(), "created")),
+        changed: jira_moment(updated),
+        description_html: description,
+        acceptance_html: "",
+        remaining_work: jira_hours_at(fields.clone(), "timeestimate"),
+        original_estimate: jira_hours_at(fields.clone(), "timeoriginalestimate"),
+        start_date: start,
+        finish_date: jira_str_at(fields, "duedate"),
+    })
+}
+
+/// An issue that is only named: a parent, a child or the other end of a link.
+pub fn jira_item_ref(s: Site, issue: std.json.Value) -> Option<core.ItemRef> {
+    let (org, project, id) = jira_split_key(s.clone(), core.text_at(issue.clone(), "key")) ?? ("", "", 0)
+    if org.is_empty() { return .None }
+    let fields = match core.value_at(issue, "fields") {
+        .Some(f) => f.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    .Some(core.ItemRef {
+        org,
+        project,
+        account: s.account.clone(),
+        id,
+        kind: core.text_at(fields.clone(), "issuetype/name"),
+        title: core.text_at(fields.clone(), "summary"),
+        state: core.text_at(fields.clone(), "status/name"),
+        assigned_to: core.text_at(fields.clone(), "assignee/displayName"),
+        remaining: jira_hours_at(fields, "timeestimate"),
+    })
+}
+
+/// The number of the parent, when it is in the same project.
+pub fn jira_parent_of(s: Site, issue: std.json.Value) -> Option<u32> {
+    let key = core.text_at(issue, "fields/parent/key")
+    let at: Option<u64> = try std.text.rfind(key, "-")
+    let .Some(dash) = at else { return .None }
+    let project = key[0..dash].clone()
+    let number: Option<u64> = try std.text.parse_u64(key[dash + 1..key.len()])
+    let .Some(id) = number else { return .None }
+    if project.eq_ignore_ascii_case(s.key.clone()) && id <= std.u32.MAX.to_u64() { .Some(id.to_u32()) } else { .None }
+}
+
+/// A value of a custom field as words. Rich text is HTML.
+pub fn jira_plain(value: std.json.Value) -> str {
+    match value.clone() {
+        std.json.Value.Str { value: said } => said,
+        std.json.Value.Number { value: count } => match value.as_f64() {
+            .Some(n) => core.plain_number(n),
+            .None => value.encode(),
+        },
+        std.json.Value.Bool { value: flag } => if flag { "true" } else { "false" },
+        std.json.Value.List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let words = jira_plain(items[i].clone())
+                if !words.is_empty() { parts.push(words) }
+            }
+            std.text.join(parts, "; ")
+        },
+        std.json.Value.Object { keys, values } => {
+            if core.text_at(value.clone(), "type") == "doc" { return text_to_html(value) }
+            for path in ["displayName", "value", "name"] {
+                let found = core.text_at(value.clone(), path)
+                if !found.is_empty() { return found }
+            }
+            ""
+        },
+        std.json.Value.Null => "",
+    }
+}
+
+/// The fields of an issue with the names of Azure DevOps, sorted by name. A custom field keeps its id.
+pub fn jira_named_fields(shape: Shape, item: core.WorkItem, issue: std.json.Value) -> Vec<(str, str)> {
+    let known: Vec<(str, str)> = [
+        (JIRA_KIND, item.kind.clone()),
+        (core.FIELD_TITLE, item.title.clone()),
+        (core.FIELD_STATE, item.state.clone()),
+        (core.FIELD_ASSIGNEE, item.assigned_to.clone()),
+        (core.FIELD_AREA, item.area.clone()),
+        (core.FIELD_ITERATION, item.iteration.clone()),
+        (core.FIELD_TAGS, item.tags.clone()),
+        (core.FIELD_PRIORITY, match item.priority { .Some(p) => "${p}", .None => "" }),
+        (core.FIELD_DESCRIPTION, item.description_html.clone()),
+        (core.FIELD_ESTIMATE, jira_hours_text(item.original_estimate.clone())),
+        (core.FIELD_REMAINING, jira_hours_text(item.remaining_work.clone())),
+        (core.FIELD_START, item.start_date.clone() ?? ""),
+        (core.FIELD_FINISH, item.finish_date.clone() ?? ""),
+    ].to_vec()
+    let fields_value = match core.value_at(issue.clone(), "fields") {
+        .Some(f) => f.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    for c in shape.customs {
+        if core.value_at(fields_value.clone(), c.id.clone()) is .Some(v) {
+            known.push((c.id.clone(), jira_plain(v.to_owned())))
+        }
+    }
+    let out: Vec<(str, str)> = []
+    for pair in known {
+        if !pair.1.is_empty() { out.push(pair.clone()) }
+    }
+    out
+}
+
+/// The number of comments, when the list read the field comment.
+pub fn jira_comment_count(issue: std.json.Value) -> u32 {
+    core.number_at(issue, "fields/comment/total") ?? 0
+}
+
+/// Hours as the app shows them, or nothing.
+priv fn jira_hours_text(value: Option<core.Hours>) -> str {
+    match value {
+        .Some(h) => core.Hours.show(h),
+        .None => "",
+    }
+}

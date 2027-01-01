@@ -1,0 +1,170 @@
+/// Ported from `shell/write_plan_view.rs`: the dialog that shows what is written, and who writes it.
+namespace gui
+
+/// The key of the send shortcut, as the button shows it on the Mac.
+priv fn send_key_text() -> str { "⌘⏎" }
+
+/// Who writes to a place. Until the book of the accounts is ported, a place with an account writes as ready.
+priv fn pen_of(s: App, org: str, project: str, code: bool) -> Pen {
+    match s.writes_as(org, project, code) {
+        .Some(account) => .Ready(account),
+        .None => .Missing,
+    }
+}
+
+/// The accounts that write, and the places they write to, and what is missing.
+pub fn who_view(s: App, cx: Cx, places: Vec<(str, str)>, code: bool, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let lines: Vec<(str, str)> = []
+    for i in 0..places.len() {
+        let (org, project) = places[i].clone()
+        if pen_of(s.clone(), org.clone(), project.clone(), code) is .Missing { continue }
+        let account = match pen_of(s.clone(), org.clone(), project.clone(), code) {
+            .Ready(account) => account,
+            .Confirm(account) => account,
+            .Missing => "",
+        }
+        if !lines.contains((account.clone(), org.clone())) {
+            lines.push((account, org))
+        }
+    }
+    let what: str = if code { "pull requests" } else { "work items" }
+    v.col("who", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+        if lines.len() > 0 {
+            let line = ""
+            for i in 0..lines.len() {
+                line = if i == 0 { "${lines[i].0} to ${lines[i].1}" } else { "$line, ${lines[i].0} to ${lines[i].1}" }
+            }
+            v.row("writing-as", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                for i in 0..lines.len() {
+                    kit.avatar(mut v, "writing-as-${i}", lines[i].0.clone(), 22.0, cx.theme)
+                }
+                sync_plan_text(mut v, "Writing as $line", kit.body_long_font(), t.ink)
+            })
+        }
+        for i in 0..places.len() {
+            let (org, project) = places[i].clone()
+            match pen_of(s.clone(), org.clone(), project.clone(), code) {
+                .Ready(_) => {},
+                .Confirm(account) => {
+                    let text = "The app suggested $account for $what in ${places[i].1}. Confirm it before the first write."
+                    v.col("pen-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                        sync_plan_text(mut v, text, kit.body_font(), t.danger)
+                        kit.pill_if(mut v, "confirm-pen-${i}", "Confirm this account", .Outline, !s.keyring.waiting.is_some(), cx.theme, Msg.Shell(.ConfirmPen(org.clone(), project.clone())))
+                    })
+                },
+                .Missing => {
+                    let text = "No account writes $what in $org / $project. Choose one in Accounts. Your text is kept."
+                    v.col("pen-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                        sync_plan_text(mut v, text, kit.body_font(), t.danger)
+                        kit.pill(mut v, "choose-pen-${i}", "Open accounts", .Quiet, cx.theme, Msg.Shell(.Accounts))
+                    })
+                },
+            }
+        }
+        if s.keyring.trouble is .Some(trouble) {
+            sync_plan_text(mut v, "${trouble.cause} ${trouble.fix}", kit.body_font(), t.danger)
+        }
+    })
+}
+
+/// A line of text with a font and an ink.
+priv fn sync_plan_text(mut v: ui.View<Msg>, text: str, font: ui.Font, ink: ui.Color) {
+    let style = v.style(ui.Style { font, color: .Some(ink) })
+    v.label_styled(text, style)
+}
+
+/// The failure of the last send, when there is one.
+pub fn snag_view(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    if s.out.snag is .Some(snag) {
+        let more: str = if snag.unsure { " The service did not answer, so the app does not know if this is saved. Send checks that first and never writes it twice." } else { "" }
+        let t = cx.theme.tone
+        v.row("send-error", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, pad: ui.Insets.xy(kit.SPACE_MD, kit.SPACE_SM) }, |mut v| {
+            sync_plan_text(mut v, "${snag.text}$more", kit.body_font(), t.danger)
+        })
+    }
+}
+
+/// The mark of the send: sending, sends to the service, or sends nothing.
+pub fn mark_view(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    if s.is_sending() {
+        v.row("sending", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+            kit.dot(mut v, "sending-dot", t.marker)
+            sync_plan_text(mut v, "Sending", kit.body_font(), t.ink)
+        })
+        return
+    }
+    let (text, ink): (str, ui.Color) = if s.sends() {
+        ("Sends to ${s.service()}", t.active_dot)
+    } else if s.mode == .Demo {
+        ("Demo: sends nothing", t.second)
+    } else {
+        ("Read-only: sends nothing", t.second)
+    }
+    v.row("send-mode", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+        kit.dot(mut v, "send-mode-dot", ink)
+        sync_plan_text(mut v, text, kit.body_font(), t.second)
+    })
+}
+
+/// The dialog of the write plan: who writes, what changes, the names, the texts, and the buttons.
+pub fn plan_dialog(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let plan: Plan = match s.plan.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let places: Vec<(str, str)> = []
+    for place in plan.write.places() {
+        let at = (place.org.clone(), place.project.clone())
+        if !places.contains(at.clone()) { places.push(at) }
+    }
+    let expired = s.plan_expired()
+    let ready = s.plan_ready()
+    kit.dialog(mut v, "plan", plan.title.clone(), 640.0, cx.theme, Msg.Shell(.ClosePlan), |mut v| {
+        kit.dialog_body(mut v, "plan-body", |mut v| {
+            who_view(s.clone(), cx, places.clone(), plan.code, mut v)
+            sync_plan_text(mut v, plan.about.clone(), kit.body_font(), t.second)
+            if plan.warn is .Some(warn) {
+                sync_plan_text(mut v, warn, kit.body_font(), t.danger)
+            }
+            if expired {
+                sync_plan_text(mut v, "This review is older than 15 minutes. Check it again before you send it.", kit.body_font(), t.danger)
+            }
+            snag_view(s.clone(), cx, mut v)
+            for i in 0..plan.rows.len() {
+                let (name, old, new) = plan.rows[i].clone()
+                let shown_new: str = if new == "" { "Empty" } else { new.clone() }
+                let shown_old: str = if old == "" { "Empty" } else { old.clone() }
+                let line: str = if old == new || old == "" { shown_new } else { "$shown_old → $shown_new" }
+                v.row("plan-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, pad: ui.Insets.xy(0.0, kit.SPACE_SM) }, |mut v| {
+                    sync_plan_text(mut v, name.clone(), kit.body_font(), t.second)
+                    sync_plan_text(mut v, line.clone(), kit.body_font(), t.ink)
+                })
+            }
+            for i in 0..plan.names.len() {
+                v.row("plan-name-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, pad: ui.Insets.xy(0.0, kit.SPACE_SM) }, |mut v| {
+                    sync_plan_text(mut v, plan.names[i].clone(), kit.body_font(), t.ink)
+                })
+            }
+            for i in 0..plan.texts.len() {
+                let (name, text) = plan.texts[i].clone()
+                v.col("plan-text-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                    sync_plan_text(mut v, name.clone(), kit.body_font(), t.second)
+                    sync_plan_text(mut v, text.clone(), kit.body_long_font(), t.ink)
+                })
+            }
+        })
+        kit.dialog_foot(mut v, "plan-foot", |mut v| {
+            mark_view(s.clone(), cx, mut v)
+            kit.pill_if(mut v, "plan-cancel", "Cancel", .Quiet, !s.is_sending(), cx.theme, Msg.Shell(.ClosePlan))
+            if expired {
+                kit.pill(mut v, "plan-renew", "Check again", .Primary, cx.theme, Msg.Shell(.RenewPlan))
+            } else {
+                let look: kit.Look = if plan.danger { .Danger } else if ready { .Primary } else { .Outline }
+                kit.pill_if(mut v, "plan-confirm", "${plan.button}  ${send_key_text()}", look, ready, cx.theme, Msg.Shell(.ConfirmPlan))
+            }
+        })
+    })
+}

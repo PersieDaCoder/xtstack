@@ -1,0 +1,214 @@
+namespace gitlab
+
+// The connector of GitLab: the functions that the dispatching layer calls. The parts are in the gitlab_*.blood files. Ported from gitlab.rs.
+
+/// The service of this package.
+pub fn provider() -> core.Provider {
+    core.Provider.GitLab
+}
+
+/// Your signed-in accounts, projects and issues and merge requests, as one snapshot. `early` gets the lists first.
+pub fn snapshot(found: core.Import, early: Option<fn(core.Snapshot)>) -> core.Snapshot needs { core.Web, std.tasks.Tasks } {
+    gl_snapshot(found, early)
+}
+
+/// The issues of the lists, without the connections in `skip`.
+pub fn items(found: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks } {
+    gl_items(found, skip)
+}
+
+/// What waits for you: the home of GitLab.
+pub fn home(found: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    gl_home(found, ask)
+}
+
+/// A note that tells the user who read the answer when another account had to.
+pub fn reader_note(d: Desk, account: str) -> Option<str> {
+    let name = d.me.username.clone()
+    if core.same_text(name.clone(), account.clone()) { .None } else { Option.Some("read with ${name}; ${account} could not read it") }
+}
+
+/// The merge request in detail, with its files between two versions. `range` compares two versions.
+pub fn gl_detail(found: core.Import, pr: core.PullRequest, range: Option<(u32, u32)>, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let place = core.Project { org: pr.org.clone(), project: pr.project.clone(), account: pr.account.clone() }
+    let (detail, desk) = gl_first(found, place, true, { d => try gl_changes_detail(d, pr.clone(), range, limits) })?
+    let out = detail
+    match reader_note(desk, pr.account.clone()) {
+        .Some(note) => out.errors.push(note),
+        .None => {}
+    }
+    out
+}
+
+/// The detail of one merge request.
+pub fn pr_detail(found: core.Import, pr: core.PullRequest, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    gl_detail(found, pr, Option.None, limits)?
+}
+
+/// One issue in detail: its comments, history, links and merge requests.
+pub fn item_detail(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let place = core.Project { org: wanted.org.clone(), project: wanted.project.clone(), account: wanted.account.clone() }
+    let (detail, desk) = gl_first(found, place, false, { d => try gl_item_detail(d, wanted.id) })?
+    let out = detail
+    match reader_note(desk, wanted.account.clone()) {
+        .Some(note) => out.errors.push(note),
+        .None => {}
+    }
+    out
+}
+
+/// One answer to a request of a panel: the sprints, the items of a sprint, or the filtered tasks.
+pub fn answer(found: core.Import, request: core.Request) -> core.Reply needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    match request {
+        core.Request.Sprints { place, .. } => {
+            let (plan, _) = gl_first(found, place, false, { d => try gl_sprint_plan(d) })?
+            core.Reply.Sprints(plan)
+        }
+        core.Request.SprintItems { place, sprint, .. } => {
+            let (set, _) = gl_first(found, place, false, { d => try gl_sprint_items(d, sprint.clone()) })?
+            core.Reply.Items(set)
+        }
+        core.Request.FilterTasks { places, filter } => core.Reply.Items(gl_filter_tasks(found, places, filter)?),
+        _ => fail core.problem("GitLab has no queries in XTStack."),
+    }
+}
+
+/// The place of an item, as a project.
+pub fn gl_place_of(item: core.ItemRef) -> core.Project {
+    core.Project { org: item.org.clone(), project: item.project.clone(), account: item.account.clone() }
+}
+
+/// One read for the screens: the forms, the pickers, the search, the overview, the comparison and the branches.
+pub fn read(found: core.Import, move read: core.Read) -> core.Data needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match read {
+        core.Read.Any(link) => core.Data.Any(gl_any(found, link)),
+        core.Read.Form(item) => {
+            let (form, desk) = gl_first(found.clone(), gl_place_of(item.clone()), false, { d => try gl_item_form(d, item.clone()) })?
+            let out = form
+            match reader_note(desk, item.account.clone()) {
+                .Some(note) => out.notes.push(note),
+                .None => {}
+            }
+            core.Data.Form(out)
+        }
+        core.Read.Kinds(_) => core.Data.Kinds(gl_kind_infos()),
+        core.Read.Kind { kind, .. } => {
+            let found_kind: Option<core.KindInfo> = .None
+            for k in gl_kind_infos() {
+                if found_kind is .None && k.name.lower() == kind.lower() { found_kind = Option.Some(k.clone()) }
+            }
+            match found_kind {
+                .Some(k) => core.Data.Kind(k),
+                .None => fail core.problem("GitLab has no issue type ${kind} in XTStack."),
+            }
+        }
+        core.Read.Areas(_) => fail core.problem("GitLab has no areas in XTStack."),
+        core.Read.Boards { .. } => fail core.problem("GitLab has no boards in XTStack."),
+        core.Read.Iterations(place) => {
+            let (tree, _) = gl_first(found, place, false, { d => try gl_milestone_tree(d) })?
+            core.Data.Tree(tree)
+        }
+        core.Read.Tags(place) => {
+            let (names, _) = gl_first(found, place, false, { d => try gl_labels(d) })?
+            core.Data.Tags(names)
+        }
+        core.Read.People { place, wanted } => {
+            let (people, _) = gl_first(found, place, false, { d => try gl_people(d, wanted.clone()) })?
+            core.Data.People(people)
+        }
+        core.Read.Avatar { org, wanted } => {
+            let place = core.Project { org: org.clone(), project: "", account: "" }
+            let (bytes, _) = gl_first(found, place, false, { d => try gl_avatar(d, wanted.clone()) })?
+            core.Data.File(bytes)
+        }
+        core.Read.File { place, url, max_bytes } => {
+            let (bytes, _) = gl_first(found, place, false, { d => try gl_file(d, url.clone(), max_bytes) })?
+            core.Data.File(bytes)
+        }
+        core.Read.Search { place, words } => {
+            if words.trim().is_empty() { fail core.problem("Enter a word to search for.") }
+            let (set, _) = gl_first(found, place, false, { d => try gl_search(d, words.clone()) })?
+            core.Data.Items(set)
+        }
+        core.Read.Changed { place, since, known } => {
+            let (set, _) = gl_first(found, place, false, { d => try gl_changed(d, since.clone(), known.clone()) })?
+            core.Data.Items(set)
+        }
+        core.Read.Mentions { place, days } => {
+            let (found_mentions, _) = gl_first(found, place, false, { d => try gl_mentions_of_days(d, days) })?
+            core.Data.Mentions(found_mentions)
+        }
+        core.Read.Overview(key) => {
+            let (overview, desk) = gl_first(found, key.place.clone(), true, { d => try overview(d, key.clone()) })?
+            let out = overview
+            match reader_note(desk, key.place.account.clone()) {
+                .Some(note) => out.notes.push(note),
+                .None => {}
+            }
+            core.Data.Overview(out)
+        }
+        core.Read.Compare { pr, from, to } => {
+            if from >= to { fail core.problem("Choose an older iteration on the left.") }
+            core.Data.Compare(gl_detail(found, pr, Option.Some((from, to)), core.Limits {})?)
+        }
+        core.Read.Repos(place) => {
+            let (repo_row, _) = gl_first(found, place, true, { d => try repo(d) })?
+            core.Data.Repos([repo_row].to_vec())
+        }
+        core.Read.Branches { place, wanted, .. } => {
+            let (rows, _) = gl_first(found, place, true, { d => try branches(d, wanted.clone()) })?
+            core.Data.Branches(rows)
+        }
+        core.Read.Builds(key) => {
+            let (rows, _) = gl_first(found, key.place.clone(), true, { d => try builds(d, key.id) })?
+            core.Data.Builds(rows)
+        }
+        core.Read.Contributors(keys) => {
+            let results = std.tasks.for_n_bounded(keys.len(), core.WIDTH) { i => gl_contributor_reply(found.clone(), keys[i].clone()) }
+            let rows: Vec<core.ContributorReply> = []
+            for i in 0..keys.len() {
+                rows.push(core.ContributorReply { pr: keys[i].clone(), who: results[i].clone() })
+            }
+            core.Data.Contributors(rows)
+        }
+    }
+}
+
+/// The contributor of one merge request, read for its project. A failure is a text.
+pub fn gl_contributor_reply(found: core.Import, key: core.PrKey) -> Result<Option<core.Contributor>, str> needs { core.Web, std.tasks.Tasks } {
+    let read: Result<(Option<(str, u32)>, Desk), core.Problem> = try gl_first(found, key.place.clone(), true, { d => try contributor(d, key.id) })
+    match read {
+        .Ok(pair) => match pair.0 {
+            .Some(c) => .Ok(Option.Some(core.Contributor { name: c.0.clone(), commits: c.1 })),
+            .None => .Ok(Option.None),
+        },
+        .Err(e) => .Err(e.text),
+    }
+}
+
+/// A change: the services of this package write through the desk of the place that the change names.
+pub fn write(found: core.Import, move write: core.Write, reviewed: i64) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    if core.now_ms() - reviewed > core.REVIEW_LIFETIME_MS { fail core.WriteError.Expired }
+    match write {
+        core.Write.Update(patch) => gl_update(gl_pen(found.clone(), patch.place.clone(), false)?, patch)?,
+        core.Write.UpdateMany { patches, before } => gl_update_many(found, patches, before)?,
+        core.Write.Create { place, items, before } => gl_create(gl_pen(found.clone(), place.clone(), false)?, items, before)?,
+        core.Write.Delete { .. } => fail core.WriteError.Setup("GitLab has no recycle bin in XTStack. A deleted issue cannot come back, so delete it only on the page of GitLab."),
+        core.Write.Restore(_) => fail core.WriteError.Setup("GitLab has no recycle bin in XTStack. A deleted issue cannot come back, so delete it only on the page of GitLab."),
+        core.Write.Comment { spot, html } => gl_comment(gl_pen(found.clone(), spot.place.clone(), false)?, spot, html)?,
+        core.Write.EditComment { spot, comment, version, html } => gl_edit_comment(gl_pen(found.clone(), spot.place.clone(), false)?, spot, comment, version, html)?,
+        core.Write.DeleteComment { spot, comment } => gl_delete_comment(gl_pen(found.clone(), spot.place.clone(), false)?, spot, comment)?,
+        core.Write.UploadFile { place, file } => core.Receipt.File(gl_upload(gl_pen(found.clone(), place.clone(), false)?, file)?),
+        core.Write.AttachFiles { spot, rev, files } => gl_attach(gl_pen(found.clone(), spot.place.clone(), false)?, spot, rev, files)?,
+        core.Write.Review(review) => gl_review(gl_pen(found.clone(), review.pr.place.clone(), true)?, review)?,
+        core.Write.Vote { pr, seen, vote } => gl_vote(gl_pen(found.clone(), pr.place.clone(), true)?, pr.clone(), seen, vote)?,
+        core.Write.Thread { pr, thread, status } => gl_thread(gl_pen(found.clone(), pr.place.clone(), true)?, pr.clone(), thread, status)?,
+        core.Write.UploadPrFile { pr, file } => core.Receipt.File(gl_upload(gl_pen(found.clone(), pr.place.clone(), true)?, file)?),
+        core.Write.LinkItems { pr, add, remove, before } => gl_link_items(gl_pen(found.clone(), pr.place.clone(), true)?, pr.clone(), add, remove, before)?,
+        core.Write.CreatePr(new) => gl_create_pr(gl_pen(found.clone(), new.place.clone(), true)?, new)?,
+        core.Write.EditPr { pr, edit } => gl_edit_pr(gl_pen(found.clone(), pr.place.clone(), true)?, pr.clone(), edit)?,
+        core.Write.AddReviewer { pr, person, required } => gl_add_reviewer(gl_pen(found.clone(), pr.place.clone(), true)?, pr.clone(), person, required)?,
+        core.Write.RemoveReviewer { pr, person } => gl_remove_reviewer(gl_pen(found.clone(), pr.place.clone(), true)?, pr.clone(), person)?,
+        core.Write.Finish { pr, how } => gl_finish_merge(gl_pen(found.clone(), pr.place.clone(), true)?, pr.clone(), how)?,
+    }
+}

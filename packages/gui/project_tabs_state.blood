@@ -1,0 +1,607 @@
+/// Ported from `shell/project_tabs_state.rs`.
+/// The open project tabs. Each tab keeps its own screen, filters, searches, selection and open item
+/// or pull request. Text that is not sent is not part of a tab: it stays in the app when a tab closes.
+namespace gui
+
+pub const TABS_KEY: str = "project-tabs"
+pub const TABS_SCROLL: str = "project-tabs-scroll"
+
+/// The place of the add-account row in the picker.
+pub const ADD_PLACE: str = "add-place"
+
+/// The key of the tab at this place in the strip. All projects is at 0.
+pub fn tab_key(at: u64) -> str { "${TABS_KEY}-tab-${at}" }
+
+/// The pull request that was open in a tab.
+pub struct OpenReview {
+    pub key: str = ""
+    pub page: PrPage = .Overview
+    pub queue: Vec<str> = []
+}
+
+/// What a tab shows while another tab is in front.
+pub struct TabView {
+    pub screen: Screen = .Home
+    pub home: Screen = .Home
+    pub base: Screen = .Home
+    pub from_home: bool = false
+    pub table: TableState = TableState {}
+    pub sort: Option<(str, bool)> = .None
+    pub search: ui.TextField = ui.TextField {}
+    pub filters: std.BTreeMap<Facet, std.BTreeSet<str>> = std.BTreeMap.new()
+    pub missing_plan: bool = false
+    pub only_edited: bool = false
+    pub work_filter: WorkFilter = WorkFilter {}
+    pub selected: Option<str> = .None
+    pub origin: Option<(str, u64)> = .None
+    pub trail: Vec<str> = []
+    pub item_open: bool = false
+    pub marked: std.BTreeSet<str> = std.BTreeSet.new()
+    pub board: Board = Board {}
+    pub queries: Queries = Queries {}
+    pub tab: Tab = .Mine
+    pub pr_repos: std.BTreeSet<str> = std.BTreeSet.new()
+    pub pr_creators: std.BTreeSet<str> = std.BTreeSet.new()
+    pub pr_contributors: std.BTreeSet<str> = std.BTreeSet.new()
+    pub pr_statuses: std.BTreeSet<str> = std.BTreeSet.new()
+    pub pr_table: TableState = TableState {}
+    pub pr_sort: Option<(str, bool)> = .None
+    pub pr_search: ui.TextField = ui.TextField {}
+    pub pr_marked: std.BTreeSet<str> = std.BTreeSet.new()
+    pub chosen: Option<str> = .None
+    pub opened: std.BTreeSet<u8> = std.BTreeSet.new()
+    pub zoom: ZoomPan = ZoomPan {}
+    pub review: Option<OpenReview> = .None
+}
+
+/// A fresh view of a tab that opens on this screen.
+pub fn TabView.new(screen: Screen) -> TabView {
+    let home: Screen = if screen == Screen.Sprint || screen == Screen.Query { screen } else { Screen.Work }
+    let base: Screen = if screen == Screen.Board { Screen.Board } else { Screen.Home }
+    TabView { screen, home, base }
+}
+
+pub struct ProjectTabs {
+    /// The project tabs in the order of the strip. All projects is always before them and is not here.
+    pub open: Vec<str> = []
+    pub active: str = ALL_PROJECTS
+    pub views: Map<str, TabView> = Map.new()
+    pub drag: TabDragState = TabDragState {}
+    /// The active tab must come into view.
+    pub reveal: bool = false
+    pub width: f32 = 0.0
+}
+
+/// The tabs of the strip with All projects first.
+pub fn ProjectTabs.strip(t: ProjectTabs) -> Vec<str> {
+    let out: Vec<str> = [ALL_PROJECTS.clone()]
+    for i in 0..t.open.len() {
+        out.push(t.open[i].clone())
+    }
+    out
+}
+
+/// The place of the active tab in the strip. Unknown tabs count as All projects.
+pub fn ProjectTabs.active_at(t: ProjectTabs) -> u64 {
+    let strip = t.strip()
+    for i in 0..strip.len() {
+        if strip[i] == t.active { return i }
+    }
+    0
+}
+
+/// Takes the tabs that were saved. Only the projects that are named as `org/project` stay.
+pub fn ProjectTabs.load(mut t: ProjectTabs, saved: core.TabSettings) {
+    t.open = []
+    for i in 0..saved.open.len() {
+        let id = saved.open[i].clone()
+        let dup = false
+        for j in 0..t.open.len() {
+            if t.open[j].lower() == id.lower() { dup = true }
+        }
+        if split_id(id.clone()).is_some() && !dup {
+            t.open.push(id.clone())
+        }
+    }
+    let active: str = ALL_PROJECTS.clone()
+    if saved.active is .Some(want) {
+        for j in 0..t.open.len() {
+            if t.open[j].lower() == want.lower() && active == ALL_PROJECTS {
+                active = t.open[j].clone()
+            }
+        }
+    }
+    t.active = active
+    t.reveal = true
+}
+
+/// A new list of work items replaces the results of a filter, also in the tabs behind.
+pub fn ProjectTabs.drop_results(mut t: ProjectTabs) {
+    let ids = t.views.keys_view().to_vec()
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        if t.views.remove(id.clone()) is .Some(view) {
+            // Not ported yet: the filter of the view must forget its results (WorkFilter.reset_results).
+            t.views.insert(move id, move view)
+        }
+    }
+}
+
+/// The name of a tab, and the short name for a tab with little room.
+pub fn tab_names(id: str) -> (str, str) {
+    match split_id(id) {
+        .Some((org, project)) => (core.place_name(org, project.clone()), project),
+        .None => ("All projects", "All projects"),
+    }
+}
+
+/// What a screen needs from the service of a project. `None` when the service has it.
+pub fn screen_gap(able: core.Abilities, screen: Screen) -> Option<str> {
+    match screen {
+        .Sprint if !able.sprints => .Some("sprints"),
+        .Query if !able.queries => .Some("saved queries that XTStack can run"),
+        .PrList | .PrReview | .Repos | .Board if !able.code => .Some("pull requests or repositories"),
+        _ => .None,
+    }
+}
+
+/// The tab that takes the place of a closed tab, as an index of the strip without it:
+/// the tab after it, or the one before it when it was last.
+priv fn tab_after_close(len: u64, closed: u64) -> Option<u64> {
+    if len <= 1 { return .None }
+    if closed + 1 < len { .Some(closed) } else { .Some(closed - 1) }
+}
+
+/// The list without the item at `at`.
+priv fn list_without(list: [str], at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if i != at { out.push(list[i].clone()) }
+    }
+    out
+}
+
+/// The list with the item at `from` moved to `to`. None when a place is out of the list or nothing moves.
+priv fn tab_reorder(list: [str], from: u64, to: u64) -> Option<Vec<str>> {
+    if from >= list.len() || to >= list.len() || from == to { return .None }
+    let rest = list_without(list, from)
+    let out: Vec<str> = []
+    let j: u64 = 0
+    for i in 0..list.len() {
+        if i == to {
+            out.push(list[from].clone())
+        } else {
+            out.push(rest[j].clone())
+            j += 1
+        }
+    }
+    .Some(out)
+}
+
+/// The organization and the project of the active tab, also when the project is not loaded yet.
+pub fn App.scope(s: App) -> Option<(str, str)> {
+    match s.current_project() {
+        .Some(choice) => .Some((choice.org.clone(), choice.project.clone())),
+        .None => split_id(s.tabs.active.clone()),
+    }
+}
+
+/// The active tab is a project that no loaded list has.
+pub fn App.waits_for_project(s: App) -> bool {
+    s.project.is_none() && s.tabs.active != ALL_PROJECTS
+}
+
+/// The service of the active tab. All projects can hold several.
+pub fn App.provider(s: App) -> Option<core.Provider> {
+    match s.scope() {
+        .Some((org, _)) => .Some(core.Provider.of(org)),
+        .None => .None,
+    }
+}
+
+/// The service that answers the lists of this tab, for a sentence.
+pub fn App.service(s: App) -> str {
+    let first: Option<core.Provider> = .None
+    let same = true
+    for i in 0..s.projects.len() {
+        let p = core.Provider.of(s.projects[i].org.clone())
+        if first is .Some(q) {
+            if q != p { same = false }
+        } else {
+            first = .Some(p)
+        }
+    }
+    let only: Option<core.Provider> = if same { first } else { .None }
+    let provider: Option<core.Provider> = s.provider()
+    if provider is .Some(p) {
+        core.Provider.name(p)
+    } else if only is .Some(p) {
+        core.Provider.name(p)
+    } else {
+        "the service"
+    }
+}
+
+/// All the projects of this tab are on Azure DevOps.
+pub fn App.only_azure(s: App) -> bool {
+    match s.scope() {
+        .Some((org, _)) => core.Provider.of(org) == core.Provider.AzureDevOps,
+        .None => {
+            let all = true
+            for i in 0..s.projects.len() {
+                if core.Provider.of(s.projects[i].org.clone()) != core.Provider.AzureDevOps { all = false }
+            }
+            all
+        },
+    }
+}
+
+/// The items of this tab can have hours and dates.
+pub fn App.has_plan(s: App) -> bool {
+    match s.provider() {
+        .Some(p) => core.Provider.abilities(p).plan,
+        .None => true,
+    }
+}
+
+/// The room of a Jira key of this project: its length, and 0 for the other services.
+priv fn jira_key_chars(org: str, project: str) -> u64 {
+    if core.Provider.of(org) == core.Provider.Jira { std.text.char_count(project) } else { 0 }
+}
+
+/// The room for the longest Jira key of this tab, with four digits.
+pub fn App.id_width(s: App) -> f32 {
+    let longest: u64 = 0
+    if s.scope() is .Some((org, project)) {
+        longest = jira_key_chars(org, project)
+    } else {
+        for i in 0..s.projects.len() {
+            let k = jira_key_chars(s.projects[i].org.clone(), s.projects[i].project.clone())
+            if k > longest { longest = k }
+        }
+    }
+    if longest == 0 { return 0.0 }
+    let w: f32 = ((longest + 5).to_f32() * 7.4 + 18.0)
+    if w < 128.0 { w } else { 128.0 }
+}
+
+pub fn App.gap_on(s: App, screen: Screen) -> Option<str> {
+    match s.provider() {
+        .Some(p) => screen_gap(core.Provider.abilities(p), screen),
+        .None => .None,
+    }
+}
+
+/// The projects on a service that has what this screen needs.
+pub fn App.projects_for(s: App, screen: Screen) -> Vec<ProjectChoice> {
+    let out: Vec<ProjectChoice> = []
+    for i in 0..s.projects.len() {
+        let p = s.projects[i].clone()
+        if screen_gap(core.Provider.abilities(core.Provider.of(p.org.clone())), screen).is_none() {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Goes to the tab of a project, or opens one. The view of the old tab stays as it is.
+pub fn App.choose_project(mut s: App, id: str, mut tx: Tx) {
+    s.switcher.open = false
+    s.switcher.query = ui.TextField {}
+    s.open_menu = .None
+    let found: Option<str> = .None
+    for i in 0..s.tabs.open.len() {
+        if found.is_none() && s.tabs.open[i].lower() == id.lower() { found = .Some(s.tabs.open[i].clone()) }
+    }
+    let target: str = ALL_PROJECTS.clone()
+    if found is .Some(t) {
+        target = t.clone()
+    } else if s.project_at(id.clone()) is .Some(at) {
+        target = ProjectChoice.id(s.projects[at].clone())
+    }
+    if target != ALL_PROJECTS {
+        let kept: Vec<str> = [target.clone()]
+        for i in 0..s.recent.len() {
+            if s.recent[i] != target { kept.push(s.recent[i].clone()) }
+        }
+        s.recent = kept
+    }
+    s.tabs.reveal = true
+    if target == s.tabs.active { return }
+    if target != ALL_PROJECTS && !s.tabs.open.contains(target.clone()) {
+        s.tabs.open.push(target.clone())
+    }
+    s.enter_tab(target, mut tx)
+    s.keep_tabs(mut tx)
+}
+
+pub fn App.keep_tabs(mut s: App, mut tx: Tx) {
+    let active: Option<str> = .None
+    if s.tabs.active != ALL_PROJECTS { active = .Some(s.tabs.active.clone()) }
+    s.dash.settings.tabs = core.TabSettings { open: s.tabs.open.clone(), active }
+    s.keep_settings(mut tx)
+}
+
+/// The screen of a new tab: the one in front, or Work when the service does not have it.
+pub fn App.first_screen(s: App, id: str) -> Screen {
+    let screen: Screen = match s.screen {
+        .Item | .PrReview if s.from_home => s.base,
+        .Item => s.home,
+        .PrReview => Screen.PrList,
+        .Accounts => Screen.Home,
+        other => other,
+    }
+    match split_id(id) {
+        .Some((org, _)) => if screen_gap(core.Provider.abilities(core.Provider.of(org)), screen).is_some() { Screen.Work } else { screen },
+        .None => screen,
+    }
+}
+
+/// A view for a tab that opens now. Its board keeps the task board setting of the app.
+priv fn fresh_view(screen: Screen, taskboard: bool) -> TabView {
+    let view = TabView.new(screen)
+    view.board.taskboard = taskboard
+    view
+}
+
+pub fn App.enter_tab(mut s: App, id: str, mut tx: Tx) {
+    let next: TabView = match s.tabs.views.remove(id.clone()) {
+        .Some(v) => v,
+        .None => fresh_view(s.first_screen(id.clone()), s.board.taskboard),
+    }
+    if s.screen == Screen.Home && next.screen != Screen.Home {
+        s.leave_home(mut tx)
+    }
+    s.park(mut tx)
+    s.draft = .None
+    s.linking = .None
+    s.linker = .None
+    let review = s.shut_review(mut tx)
+    s.trade(mut next)
+    let back = std.mem.replace(mut next.review, review)
+    let old = std.mem.replace(mut s.tabs.active, id.clone())
+    s.tabs.views.insert(move old, move next)
+    s.project = s.project_at(s.tabs.active.clone())
+    s.wake_view(back, mut tx)
+}
+
+/// Puts a view on the screen and takes the present one. Row numbers are not part of a view,
+/// because the lists can change while it waits.
+priv fn App.trade(mut s: App, mut view: TabView) {
+    std.mem.swap(mut s.screen, mut view.screen)
+    std.mem.swap(mut s.home, mut view.home)
+    std.mem.swap(mut s.base, mut view.base)
+    std.mem.swap(mut s.from_home, mut view.from_home)
+    std.mem.swap(mut s.table, mut view.table)
+    std.mem.swap(mut s.sort, mut view.sort)
+    std.mem.swap(mut s.search, mut view.search)
+    std.mem.swap(mut s.filters, mut view.filters)
+    std.mem.swap(mut s.missing_plan, mut view.missing_plan)
+    std.mem.swap(mut s.only_edited, mut view.only_edited)
+    std.mem.swap(mut s.work_filter, mut view.work_filter)
+    std.mem.swap(mut s.selected, mut view.selected)
+    std.mem.swap(mut s.origin, mut view.origin)
+    std.mem.swap(mut s.trail, mut view.trail)
+    std.mem.swap(mut s.item_open, mut view.item_open)
+    std.mem.swap(mut s.marked, mut view.marked)
+    std.mem.swap(mut s.board, mut view.board)
+    std.mem.swap(mut s.queries, mut view.queries)
+    // The queries on this computer belong to the app, not to a tab.
+    std.mem.swap(mut s.queries.locals, mut view.queries.locals)
+    std.mem.swap(mut s.queries.saver, mut view.queries.saver)
+    std.mem.swap(mut s.tab, mut view.tab)
+    std.mem.swap(mut s.pr_repos, mut view.pr_repos)
+    std.mem.swap(mut s.pr_creators, mut view.pr_creators)
+    std.mem.swap(mut s.pr_contributors, mut view.pr_contributors)
+    std.mem.swap(mut s.pr_statuses, mut view.pr_statuses)
+    std.mem.swap(mut s.pr_table, mut view.pr_table)
+    std.mem.swap(mut s.pr_sort, mut view.pr_sort)
+    std.mem.swap(mut s.pr_search, mut view.pr_search)
+    std.mem.swap(mut s.pr_marked, mut view.pr_marked)
+    std.mem.swap(mut s.dash.chosen, mut view.chosen)
+    std.mem.swap(mut s.dash.opened, mut view.opened)
+    std.mem.swap(mut s.zoom, mut view.zoom)
+}
+
+/// Closes the open pull request. Its comments, vote and text that are not sent stay in `reviews`.
+priv fn App.shut_review(mut s: App, mut tx: Tx) -> Option<OpenReview> {
+    let .Some(key) = s.open_key() else { return .None }
+    let shown = s.screen == Screen.PrReview
+    let review = OpenReview { key, page: s.pulls.page, queue: std.mem.take(mut s.queue) }
+    s.forget_review(mut tx)
+    if shown { .Some(review) } else { .None }
+}
+
+/// Builds what the view of this tab needs from the lists as they are now.
+priv fn App.wake_view(mut s: App, review: Option<OpenReview>, mut tx: Tx) {
+    s.pr_repo_pick.open = false
+    s.pr_creator_pick.open = false
+    s.pr_contributor_pick.open = false
+    s.visible = []
+    s.pr_visible = []
+    s.apply_all_table_prefs(mut tx)
+    match s.selected_index() {
+        .Some(index) => {
+            let key = s.item_key(index)
+            // Not ported yet: when nothing is parked, the draft is Draft::new(&items[index]). Needs the item draft constructor.
+            if s.screen == Screen.Item && !s.details.contains(key.clone()) {
+                s.load_item(index, mut tx)
+            }
+        },
+        .None => {
+            if s.selected.is_some() { s.deselect(mut tx) }
+        },
+    }
+    s.refilter(mut tx)
+    s.keep_pr_filters(mut tx)
+    s.refilter_prs(mut tx)
+    s.rebuild_board(mut tx)
+    // Not ported yet: s.queries.fill_tree() (Rust query tree), needs the query tree in query_state.
+    s.rebuild_results(mut tx)
+    s.resume_board(mut tx)
+    s.resume_queries(mut tx)
+    if s.work_filter.running {
+        s.apply_work_filter(mut tx)
+    }
+    s.enter_project(mut tx)
+    if review is .Some(r) {
+        s.screen = Screen.PrList
+        let from_home = s.from_home
+        s.open_pr_key(r.key.clone(), mut tx)
+        if s.screen == Screen.PrReview {
+            s.from_home = from_home
+            s.queue = r.queue.clone()
+            s.show_page(r.page, mut tx)
+        }
+    }
+    if s.screen == Screen.Home || s.screen == Screen.Board || s.screen == Screen.Repos {
+        s.visit_home(mut tx)
+    } else {
+        s.relook(mut tx)
+    }
+    s.need_avatars(mut tx)
+}
+
+/// Reads the sprint or the queries when this tab shows them and has none.
+pub fn App.enter_project(mut s: App, mut tx: Tx) {
+    match s.home {
+        Screen.Sprint => s.open_board(mut tx),
+        Screen.Query => s.open_queries(mut tx),
+        _ => {},
+    }
+}
+
+/// Closes a tab. The active tab gives its place to the next one, or to the one before it.
+pub fn App.close_tab(mut s: App, id: str, mut tx: Tx) {
+    let strip = s.tabs.strip()
+    let len = strip.len()
+    let at: u64 = 0
+    let found = false
+    for i in 0..len {
+        if !found && strip[i] == id {
+            at = i
+            found = true
+        }
+    }
+    if !found || at == 0 { return }
+    if s.tabs.active == id {
+        // The next tab has the number of the closed one after it is gone.
+        let next = tab_after_close(len, at).unwrap_or(0)
+        let target = if next >= at { strip[next + 1].clone() } else { strip[next].clone() }
+        s.enter_tab(target, mut tx)
+    }
+    s.tabs.open = list_without(s.tabs.open.view_of(), at - 1)
+    s.tabs.views.remove(id.clone())
+    s.tabs.reveal = true
+    s.keep_tabs(mut tx)
+}
+
+pub fn App.close_active_tab(mut s: App, mut tx: Tx) {
+    let id = s.tabs.active.clone()
+    s.close_tab(id, mut tx)
+}
+
+/// The next or the previous tab of the strip. After the last one comes the first.
+pub fn App.step_tab(mut s: App, forward: bool, mut tx: Tx) {
+    let strip = s.tabs.strip()
+    let n = strip.len()
+    let step: u64 = if forward { 1 } else { n - 1 }
+    let next = strip[(s.tabs.active_at() + step) % n].clone()
+    s.choose_project(next, mut tx)
+}
+
+/// Moves a project tab. Both numbers are places in the strip, where All projects is 0.
+pub fn App.move_tab(mut s: App, from: u64, to: u64, mut tx: Tx) {
+    if from == 0 || to == 0 { return }
+    if tab_reorder(s.tabs.open.view_of(), from - 1, to - 1) is .Some(moved) {
+        s.tabs.open = moved
+        s.tabs.reveal = true
+        s.keep_tabs(mut tx)
+    }
+}
+
+/// Moves the active tab one place.
+pub fn App.nudge_tab(mut s: App, right: bool, mut tx: Tx) {
+    let at = s.tabs.active_at()
+    let to: u64 = if right { at + 1 } else if at > 0 { at - 1 } else { 0 }
+    s.move_tab(at, to, mut tx)
+}
+
+/// Shows a screen for all projects.
+pub fn App.show_everywhere(mut s: App, screen: Screen, mut tx: Tx) {
+    s.choose_project(ALL_PROJECTS.clone(), mut tx)
+    if s.screen == screen { s.focus_screen(mut tx) } else { s.show(screen, mut tx) }
+}
+
+/// Looks for the words of this tab in all projects.
+pub fn App.search_everywhere(mut s: App, mut tx: Tx) {
+    let words = s.search.value.clone()
+    let filters = s.filters.clone()
+    let missing = s.missing_plan
+    s.choose_project(ALL_PROJECTS.clone(), mut tx)
+    s.go(Screen.Work, mut tx)
+    s.item_open = false
+    s.screen = Screen.Work
+    s.clear_filters(mut tx)
+    s.search = field_of(words)
+    s.filters = filters
+    s.missing_plan = missing
+    s.refilter(mut tx)
+}
+
+pub fn App.tick_tabs(mut s: App, mut tx: Tx) {
+    let resized = s.tabs.width != s.window
+    s.tabs.width = s.window
+    let reveal = s.tabs.reveal
+    s.tabs.reveal = false
+    if reveal || resized {
+        tx.reveal(tab_key(s.tabs.active_at()))
+    }
+}
+
+/// What the project tabs, their picker and the command palette send to the state.
+pub enum TabsMsg {
+    /// Goes to the tab of a project.
+    Go(str),
+    /// Closes a project tab.
+    Close(str),
+    /// Moves a project tab from one place of the strip to another.
+    Move { from: u64, to: u64 },
+    /// Opens the list of projects.
+    Picker,
+    /// Chooses a project from the list, or adds an account.
+    Pick(str),
+    /// The text of the command palette changed.
+    PaletteTyped,
+    /// Closes the command palette.
+    PaletteClose,
+    /// Runs the row of the command palette at this place.
+    PaletteRun(u64),
+}
+
+/// The only way from a message of the tabs to the state.
+pub fn on_tabs(mut s: App, move msg: TabsMsg, mut tx: Tx) {
+    match msg {
+        TabsMsg.Go(id) => {
+            s.choose_project(id, mut tx)
+            s.focus_screen(mut tx)
+        },
+        TabsMsg.Close(id) => {
+            let front = s.tabs.active == id
+            s.close_tab(id, mut tx)
+            if front { s.focus_screen(mut tx) }
+        },
+        TabsMsg.Move { from, to } => s.move_tab(from, to, mut tx),
+        TabsMsg.Picker => s.open_switcher(mut tx),
+        TabsMsg.Pick(id) => {
+            if id == ADD_PLACE {
+                s.add_account(mut tx)
+            } else {
+                s.choose_project(id, mut tx)
+            }
+        },
+        TabsMsg.PaletteTyped => s.palette_typed(mut tx),
+        TabsMsg.PaletteClose => s.close_palette(mut tx),
+        TabsMsg.PaletteRun(at) => s.run_hit(at, mut tx),
+    }
+}

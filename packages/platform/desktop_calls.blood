@@ -1,0 +1,135 @@
+/// New with the Blood port: the desktop calls of the app (notifications, opening a URL or a file, file dialogs).
+/// Ported from the rune crates of the Rust app (rune-notify, and the native file dialog of rune).
+///
+/// Text from a work item or a pull request never becomes script code. It reaches the program as an argument,
+/// or as an environment value (`XT_...`) that the constant script reads with `system attribute` or `$env:`.
+/// The scripts below are constants; nothing is joined into them.
+namespace platform
+
+/// One call of a program: the program, its argument list and, when it is set, the whole environment as
+/// `KEY=VALUE` entries (`env` empty means the environment of the app).
+pub struct DesktopCall {
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<str>
+    /// A dialog prints its answer (the paths) on the standard output.
+    pub answers: bool
+}
+
+/// What a file dialog asks for.
+pub enum PickKind {
+    One,
+    Many,
+    Folder,
+    Save,
+}
+
+/// The script of a notification on macOS. The title and the body are environment values.
+pub const NOTIFY_MAC: str = "display notification (system attribute \"XT_BODY\") with title (system attribute \"XT_TITLE\")"
+
+/// The script of a notification on Windows. The title and the body are environment values.
+pub const NOTIFY_WIN: str = "Add-Type -AssemblyName System.Windows.Forms; $$n = New-Object System.Windows.Forms.NotifyIcon; $$n.Icon = [System.Drawing.SystemIcons]::Information; $$n.Visible = $$true; $$n.ShowBalloonTip(5000, $$env:XT_TITLE, $$env:XT_BODY, [System.Windows.Forms.ToolTipIcon]::None); Start-Sleep -Seconds 6; $$n.Dispose()"
+
+/// The script that opens a URL or a file on Windows. The target is the environment value `XT_TARGET`.
+pub const OPEN_WIN: str = "Start-Process -FilePath $$env:XT_TARGET"
+
+/// The script of a file dialog on Windows. `$true` or `$false` makes the dialog take many files.
+priv fn pick_win_script(kind: PickKind) -> str {
+    match kind {
+        PickKind.One => "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.OpenFileDialog; $$d.Title = $$env:XT_TITLE; $$d.Multiselect = $$false; if ($$d.ShowDialog() -eq 'OK') { [Console]::Out.Write($$d.FileName) }",
+        PickKind.Many => "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.OpenFileDialog; $$d.Title = $$env:XT_TITLE; $$d.Multiselect = $$true; if ($$d.ShowDialog() -eq 'OK') { [Console]::Out.Write(($$d.FileNames -join [Environment]::NewLine)) }",
+        PickKind.Folder => "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.FolderBrowserDialog; $$d.Description = $$env:XT_TITLE; if ($$d.ShowDialog() -eq 'OK') { [Console]::Out.Write($$d.SelectedPath) }",
+        PickKind.Save => "Add-Type -AssemblyName System.Windows.Forms; $$d = New-Object System.Windows.Forms.SaveFileDialog; $$d.Title = $$env:XT_TITLE; $$d.FileName = $$env:XT_NAME; if ($$d.ShowDialog() -eq 'OK') { [Console]::Out.Write($$d.FileName) }",
+    }
+}
+
+/// The script of a file dialog on macOS, one AppleScript line each (passed with `-e`).
+priv fn pick_mac_lines(kind: PickKind) -> Vec<str> {
+    match kind {
+        PickKind.One => ["set f to choose file with prompt (system attribute \"XT_TITLE\")", "return POSIX path of f"].to_vec(),
+        PickKind.Many => ["set fs to choose file with prompt (system attribute \"XT_TITLE\") with multiple selections allowed", "set out to \"\"", "repeat with f in fs", "set out to out & POSIX path of f & linefeed", "end repeat", "return out"].to_vec(),
+        PickKind.Folder => ["set f to choose folder with prompt (system attribute \"XT_TITLE\")", "return POSIX path of f"].to_vec(),
+        PickKind.Save => ["set f to choose file name with prompt (system attribute \"XT_TITLE\") default name (system attribute \"XT_NAME\")", "return POSIX path of f"].to_vec(),
+    }
+}
+
+/// The environment of a call that carries text: the inherited entries (`base`) and the values.
+pub fn with_values(base: [str], values: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = base.to_vec()
+    for (key, value) in values {
+        out.push("${key}=${value}")
+    }
+    out
+}
+
+/// Does a target (a URL or a file) look safe to give to the opener? It must not be empty, must not start with
+/// `-` (an option for the program), and must not have a line end.
+pub fn check_target(target: str) -> Result<(), str> {
+    if target.is_empty() {
+        return .Err("Nothing to open.")
+    }
+    if target.starts_with("-") {
+        return .Err("This target looks like an option, and is not opened: ${target}")
+    }
+    if target.contains("\n") {
+        return .Err("This target has a line end, and is not opened.")
+    }
+    .Ok(())
+}
+
+/// The call that shows a notification. `base` is the environment of the app, used on macOS and Windows.
+pub fn notify_call(os: std.os.Os, base: [str], move title: str, move body: str) -> DesktopCall {
+    match os {
+        std.os.Os.MacOs => DesktopCall { program: "/usr/bin/osascript", args: ["-e", NOTIFY_MAC].to_vec(), env: with_values(base, [("XT_TITLE", title), ("XT_BODY", body)]), answers: false },
+        std.os.Os.Linux => DesktopCall { program: "notify-send", args: ["--app-name=XTStack", "--", title, body].to_vec(), env: Vec.new<str>(), answers: false },
+        _ => DesktopCall { program: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", NOTIFY_WIN].to_vec(), env: with_values(base, [("XT_TITLE", title), ("XT_BODY", body)]), answers: false },
+    }
+}
+
+/// The call that opens a URL or a file in the program of the system. The target is checked first (see `check_target`).
+pub fn open_call(os: std.os.Os, base: [str], move target: str) -> DesktopCall {
+    match os {
+        std.os.Os.MacOs => DesktopCall { program: "/usr/bin/open", args: [target].to_vec(), env: Vec.new<str>(), answers: false },
+        std.os.Os.Linux => DesktopCall { program: "xdg-open", args: [target].to_vec(), env: Vec.new<str>(), answers: false },
+        _ => DesktopCall { program: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", OPEN_WIN].to_vec(), env: with_values(base, [("XT_TARGET", target)]), answers: false },
+    }
+}
+
+/// The call of a file dialog. `name` is the file name of a save, and empty otherwise.
+pub fn pick_call(os: std.os.Os, base: [str], kind: PickKind, move title: str, move name: str) -> DesktopCall {
+    match os {
+        std.os.Os.MacOs => {
+            let args: Vec<str> = Vec.new<str>()
+            for line in pick_mac_lines(kind) {
+                args.push("-e")
+                args.push(line.clone())
+            }
+            DesktopCall { program: "/usr/bin/osascript", args: args, env: with_values(base, [("XT_TITLE", title), ("XT_NAME", name)]), answers: true }
+        }
+        std.os.Os.Linux => {
+            let args: Vec<str> = ["--title=${title}"].to_vec()
+            match kind {
+                PickKind.One => args.push("--file-selection"),
+                PickKind.Many => {
+                    args.push("--file-selection")
+                    args.push("--multiple")
+                    args.push("--separator=\n")
+                }
+                PickKind.Folder => args.push("--directory"),
+                PickKind.Save => {
+                    args.push("--save")
+                    args.push("--confirm-overwrite")
+                    args.push("--filename=${name}")
+                }
+            }
+            DesktopCall { program: "zenity", args: args, env: Vec.new<str>(), answers: true }
+        }
+        _ => {
+            let many = match kind {
+                PickKind.Many => "1",
+                _ => "0",
+            }
+            DesktopCall { program: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", pick_win_script(kind)].to_vec(), env: with_values(base, [("XT_TITLE", title), ("XT_NAME", name), ("XT_MANY", many)]), answers: true }
+        }
+    }
+}

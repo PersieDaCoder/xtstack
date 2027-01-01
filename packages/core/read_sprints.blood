@@ -1,0 +1,380 @@
+/// Ported from `sprint/read_sprints.rs`. The parts that read items and the loaders that open the sessions wait for
+/// `work_items` and `accounts/session`.
+namespace core
+
+/// What a read of the teams says when it fails.
+pub const TEAMS_READ: str = "Project and Team (read)"
+
+/// The name that marks a sprint of the project, not of a team.
+priv const PROJECT_SPRINT: str = "project:"
+
+/// Most items that one WIQL returns for a sprint.
+pub const RESULT_LIMIT: u64 = 1000
+
+pub struct Readers {
+    pub sessions: Vec<Session>
+    pub failures: Vec<AdoError>
+}
+
+/// The lines of some errors, each one once.
+pub fn notes(errors: [AdoError]) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in errors {
+        let line = e.text()
+        if !out.contains(line) { out.push(line) }
+    }
+    out
+}
+
+/// The address of the work of a project, with its team when there is one.
+pub fn base(place: Project, team: Option<str>) -> str {
+    let part = match team {
+        .Some(t) => "/${segment(t)}",
+        .None => "",
+    }
+    "${BASE}/${place.org}/${segment(place.project)}$part"
+}
+
+/// The teams of a project, or only the teams of the signed-in account when `mine`.
+pub fn read_teams(session: Session, place: Project, mine: bool) -> Vec<Team> needs { Web } fails { AdoError } {
+    let only = if mine { "&$$mine=true" } else { "" }
+    let url = "${BASE}/${place.org}/_apis/projects/${segment(place.project)}/teams?$$top=${PAGE}$only&api-version=7.1"
+    let reply = session.client.get_json(url, "list teams", TEAMS_READ)?
+    let out: Vec<Team> = []
+    for t in list_at(reply, "value") {
+        let name = text_at(t, "name")
+        if !name.is_empty() { out.push(Team { id: text_at(t, "id"), name }) }
+    }
+    out
+}
+
+/// A day of a sprint, when the field is a text.
+priv fn sprint_day(v: std.json.Value, path: str) -> Option<str> {
+    match value_at(v, path) {
+        .Some(found) => found.as_str(),
+        .None => .None,
+    }
+}
+
+/// The sprints of a team.
+pub fn read_sprints(session: Session, place: Project, team: Option<str>) -> Vec<Sprint> needs { Web } fails { AdoError } {
+    let url = "${base(place, team)}/_apis/work/teamsettings/iterations?api-version=7.1"
+    let reply = session.client.get_json(url, "list team sprints", WORK)?
+    let out: Vec<Sprint> = []
+    for s in list_at(reply, "value") {
+        out.push(Sprint {
+            id: text_at(s, "id"),
+            name: text_at(s, "name"),
+            path: text_at(s, "path"),
+            start: sprint_day(s, "attributes/startDate"),
+            finish: sprint_day(s, "attributes/finishDate"),
+        })
+    }
+    out
+}
+
+/// Walks the tree of iteration nodes. A node is a sprint when it has dates or has no children.
+priv fn sprint_walk(node: std.json.Value, path: str, mut out: Vec<Sprint>) {
+    for child in list_at(node, "children") {
+        let name = text_at(child, "name")
+        let here = "$path\\$name"
+        let start = sprint_day(child, "attributes/startDate")
+        let finish = sprint_day(child, "attributes/finishDate")
+        if start is .Some(_) || list_at(child, "children").is_empty() {
+            out.push(Sprint { id: text_at(child, "identifier"), name, path: here.clone(), start, finish })
+        }
+        sprint_walk(child, here, mut out)
+    }
+}
+
+/// The sprints of the project, from its tree of iterations.
+pub fn read_sprint_nodes(session: Session, place: Project) -> Vec<Sprint> needs { Web } fails { AdoError } {
+    let url = "${base(place, .None)}/_apis/wit/classificationnodes/Iterations?$$depth=6&api-version=7.1"
+    let reply = session.client.get_json(url, "list project sprints", WORK)?
+    let out: Vec<Sprint> = []
+    sprint_walk(reply, text_at(reply, "name"), mut out)
+    out
+}
+
+/// The work item types with the states of each, as the project reads them.
+priv fn read_kinds_now(client: Client, place: Project) -> Vec<KindStates> needs { Web } fails { AdoError } {
+    let url = "${base(place, .None)}/_apis/wit/workitemtypes?api-version=7.1"
+    let reply = client.get_json(url, "read work item types", WORK)?
+    let out: Vec<KindStates> = []
+    for kind in list_at(reply, "value") {
+        let states: Vec<(str, str)> = []
+        for s in list_at(kind, "states") { states.push((text_at(s, "name"), text_at(s, "category"))) }
+        out.push(KindStates { kind: text_at(kind, "name"), states })
+    }
+    out
+}
+
+/// The work item types with the states of each. The reply is large and rarely changes, so only the names are kept for a while.
+pub fn read_kinds(session: Session, place: Project) -> Vec<KindStates> needs { Web } fails { AdoError } {
+    let client = session.client.clone()
+    remembered(client.clone(), "kinds", place.project.clone(), KINDS_KEPT, { => read_kinds_now(client.clone(), place.clone())? })?
+}
+
+/// The pairs of a work item and its parent in the links of a reply. Each pair is kept once.
+pub fn links(reply: std.json.Value) -> Vec<(u32, Option<u32>)> {
+    let rows: Vec<(u32, Option<u32>)> = []
+    for link in list_at(reply, "workItemRelations") {
+        let .Some(id) = number_at(link, "target/id") else { continue }
+        let row = (id, number_at(link, "source/id"))
+        if !rows.contains(row) { rows.push(row) }
+    }
+    rows
+}
+
+/// The items of a sprint, as the team lists them.
+pub fn read_team_items(session: Session, place: Project, team: Option<str>, sprint: Sprint) -> Vec<(u32, Option<u32>)> needs { Web } fails { AdoError } {
+    let url = "${base(place, team)}/_apis/work/teamsettings/iterations/${segment(sprint.id)}/workitems?api-version=7.1"
+    links(session.client.get_json(url, "read sprint items", WORK)?)
+}
+
+/// The body of a WIQL query.
+priv fn sprint_query_body(query: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("query", std.json.Value.Str { value: query.clone() })
+    b.finish()
+}
+
+/// The items of a sprint by its path, when the team does not list them. The parent is not known.
+pub fn read_path_items(session: Session, place: Project, sprint: Sprint) -> Vec<(u32, Option<u32>)> needs { Web } fails { AdoError } {
+    let escaped = sprint.path.replace("'", "''")
+    let query = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.IterationPath] = '$escaped' ORDER BY [System.Id]"
+    let url = "${base(place, .None)}/_apis/wit/wiql?$$top=${RESULT_LIMIT}&api-version=7.1"
+    let reply = session.client.post_read(url, sprint_query_body(query), "query sprint items", WORK)?
+    let out: Vec<(u32, Option<u32>)> = []
+    for w in list_at(reply, "workItems") {
+        if number_at(w, "id") is .Some(id) { out.push((id, .None)) }
+    }
+    out
+}
+
+/// The reads of the first session that can make them. A bad request stops at once.
+pub fn Readers.first<T: std.Portable + std.Clone>(r: Readers, read: (Session) -> Result<T, AdoError> from {}) -> Result<(T, Session), Vec<AdoError>> {
+    let failures: Vec<AdoError> = []
+    for i in 0..r.sessions.len() {
+        let s = r.sessions[i].clone()
+        let attempt: Result<T, AdoError> = read(s.clone())
+        match move attempt {
+            .Ok(value) => {
+                let got: T = value.clone()
+                return .Ok((got, s.clone()))
+            },
+            .Err(error) if error.status == .Some(400) => return .Err([error]),
+            .Err(error) => failures.push(error),
+        }
+    }
+    .Err(failures)
+}
+
+/// Sessions with the account of the project first, then the PAT that reads the project.
+priv fn readers_rank(s: Session, place: Project) -> u64 {
+    let account = if same_text(s.identity.sign_in_name, place.account) { 0 } else { 2 }
+    let project = if same_text(s.connection.project, place.project) { 0 } else { 1 }
+    account + project
+}
+
+/// The sessions of the PATs that have the organization of the place, one per PAT.
+pub fn Readers.open(found: Import, place: Project) -> Readers needs { Web, std.tasks.Tasks } fails { Problem } {
+    let connections: Vec<Connection> = []
+    for c in found.connections {
+        if same_text(c.org, place.org) { connections.push(c.clone()) }
+    }
+    if connections.is_empty() { fail problem("no PAT for organization ${place.org}") }
+    let failures: Vec<AdoError> = []
+    let all = sessions(connections, mut failures)
+    all.sort_by_key { s => readers_rank(s, place) }
+    let kept = one_per_pat(all)
+    if kept.is_empty() {
+        let texts: Vec<str> = []
+        for e in failures { texts.push(e.text()) }
+        fail problem(std.text.join(texts, "; "))
+    }
+    Readers { sessions: kept, failures }
+}
+
+/// The text of the failures of a read, each one once, joined for the user.
+pub fn notes_text(errors: [AdoError]) -> str { std.text.join(notes(errors), "; ") }
+
+/// The team of a sprint read: the signed-in teams, then the team named after the project, then the first one.
+priv fn sprint_team_pick(mine: [Team], teams: [Team], project: str) -> Option<str> {
+    if mine.len() > 0 { return .Some(mine[0].name.clone()) }
+    let default = "${project} Team"
+    for t in teams { if same_text(t.name, default) { return .Some(t.name.clone()) } }
+    if teams.len() > 0 { return .Some(teams[0].name.clone()) }
+    .None
+}
+
+/// The teams of a project and the signed-in teams of it, from one session.
+priv fn teams_pair(s: Session, place: Project) -> (Vec<Team>, Vec<Team>) needs { Web } fails { AdoError } {
+    let teams = read_teams(s.clone(), place.clone(), false)?
+    let mine: Vec<Team> = match try read_teams(s, place, true) {
+        .Ok(m) => m,
+        .Err(_) => [],
+    }
+    (teams, mine)
+}
+
+/// The sprints of a team of the project, and the work item types with their states.
+pub fn load_sprints(found: Import, place: Project, team: Option<str>) -> SprintPlan needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, place.clone())?
+    let errors: Vec<AdoError> = readers.failures.clone()
+    let plan = SprintPlan {}
+    let chosen: Option<str> = match team {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    match readers.first({ s => try teams_pair(s, place.clone()) }) {
+        .Ok(((teams, mine), _)) => {
+            if chosen is .None { chosen = sprint_team_pick(mine, teams, place.project) }
+            plan.teams = teams
+        },
+        .Err(failed) => errors.append_move(failed),
+    }
+    match readers.first({ s => try read_sprints(s, place.clone(), chosen.clone()) }) {
+        .Ok((sprints, session)) => {
+            plan.sprints = sprints
+            plan.reader = session.identity.sign_in_name.clone()
+            if plan.sprints.is_empty() {
+                match readers.first({ s => try read_sprint_nodes(s, place.clone()) }) {
+                    .Ok((nodes, _)) => if !nodes.is_empty() {
+                        for n in mut nodes { n.id = "$PROJECT_SPRINT${n.id}" }
+                        plan.sprints = nodes
+                        let team = chosen ?? "The team"
+                        plan.notes.push("${team} has no sprints, so these are the sprints of the project.")
+                    },
+                    .Err(_) => {},
+                }
+            }
+        },
+        .Err(failed) => {
+            errors.append_move(failed)
+            match readers.first({ s => try read_sprint_nodes(s, place.clone()) }) {
+                .Ok((sprints, session)) => {
+                    plan.sprints = sprints
+                    plan.reader = session.identity.sign_in_name.clone()
+                },
+                .Err(failed2) => {
+                    errors.append_move(failed2)
+                    fail problem(notes_text(errors))
+                },
+            }
+        },
+    }
+    match readers.first({ s => try read_kinds(s, place.clone()) }) {
+        .Ok((kinds, _)) => plan.kinds = kinds,
+        .Err(failed) => errors.append_move(failed),
+    }
+    plan.team = chosen
+    plan.notes.append_move(notes(errors))
+    plan
+}
+
+/// The items with their parents: a pair of the item and its parent, when it has one.
+priv fn sprint_parents_of(values: [std.json.Value]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for v in values {
+        if number_at(v, "id") is .Some(id) {
+            if value_at(v, "fields/System.Parent") is .Some(p) {
+                if p.as_u64() is .Some(n) {
+                    if n <= std.u32.MAX.to_u64() { out.push((id, n.to_u32())) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The work items with the given ids, and the parent of each one that has a parent.
+pub fn read_items(session: Session, ids: [u32]) -> (Vec<WorkItem>, Vec<(u32, u32)>) needs { Web } fails { AdoError } {
+    let wanted: Vec<u64> = []
+    for id in ids { wanted.push(id.to_u64()) }
+    wanted.sort()
+    wanted.dedup()
+    let fields = work_item_fields()
+    fields.push("System.Parent")
+    let values = batch(session.clone(), wanted, fields, "read work items")?
+    let parents = sprint_parents_of(values)
+    let items: Vec<WorkItem> = []
+    for v in values {
+        if work_item(session.clone(), v) is .Some(item) { items.push(item) }
+    }
+    (items, parents)
+}
+
+/// The items of a sprint, with the parents that are not among them read too.
+priv fn sprint_items_deep(s: Session, ids: [u32]) -> (Vec<WorkItem>, Vec<(u32, u32)>) needs { Web } fails { AdoError } {
+    let (items, parents) = read_items(s.clone(), ids)?
+    let above: Vec<u32> = []
+    for p in parents {
+        let have = items.any { i => i.id == p.1 }
+        if !have && !above.contains(p.1) { above.push(p.1) }
+    }
+    if above.is_empty() { return (items, parents) }
+    let (more, up) = read_items(s, above)?
+    items.append_move(more)
+    parents.append_move(up)
+    (items, parents)
+}
+
+/// The items of a sprint, as the team lists them, or by its path. Each item shows its parent when the parent is in the sprint.
+pub fn load_sprint_items(found: Import, place: Project, team: Option<str>, sprint: Sprint) -> ItemSet needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, place.clone())?
+    let errors: Vec<AdoError> = readers.failures.clone()
+    let by_team: Option<Vec<(u32, Option<u32>)>> = if sprint.id.starts_with(PROJECT_SPRINT) {
+        .None
+    } else {
+        match readers.first({ s => try read_team_items(s, place.clone(), team.clone(), sprint.clone()) }) {
+            .Ok((rows, _)) => .Some(rows),
+            .Err(failed) => {
+                errors.append_move(failed)
+                .None
+            },
+        }
+    }
+    let rows: Vec<(u32, Option<u32>)> = []
+    match by_team {
+        .Some(r) => rows = r,
+        .None => match readers.first({ s => try read_path_items(s, place.clone(), sprint.clone()) }) {
+            .Ok((r, _)) => rows = r,
+            .Err(failed) => {
+                errors.append_move(failed)
+                fail problem(notes_text(errors))
+            },
+        },
+    }
+    let ids: Vec<u32> = []
+    for r in rows { ids.push(r.0) }
+    let read = readers.first({ s => try sprint_items_deep(s, ids.clone()) })
+    let ((items, parents), session) = match read {
+        .Ok(got) => got,
+        .Err(failed) => {
+            errors.append_move(failed)
+            fail problem(notes_text(errors))
+        },
+    }
+    let known: Vec<u32> = []
+    for i in items { known.push(i.id) }
+    let out_rows: Vec<(u32, Option<u32>)> = []
+    for item in items {
+        let parent: Option<u32> = .None
+        for p in parents {
+            if p.0 == item.id && known.contains(p.1) { parent = .Some(p.1) }
+        }
+        out_rows.push((item.id, parent))
+    }
+    ItemSet { items, rows: out_rows, reader: session.identity.sign_in_name.clone(), notes: notes(errors) }
+}
+
+/// The sprints of a team of the project, as the sprint screen reads them. Same as `load_sprints`, named for the dispatch.
+pub fn load_sprints_with(found: Import, place: Project, team: Option<str>) -> SprintPlan needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_sprints(found, place, team)?
+}
+
+/// The items of one sprint of a team. Same as `load_sprint_items`, named for the dispatch.
+pub fn load_sprint_items_with(found: Import, place: Project, team: Option<str>, sprint: Sprint) -> ItemSet needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_sprint_items(found, place, team, sprint)?
+}

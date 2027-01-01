@@ -1,0 +1,304 @@
+/// Opens and watches the sessions of the runs in the programs that can hold them. Ported from
+/// `runs/multiplexers.rs`.
+///
+/// A run starts with its task as the first prompt, such as `claude "<prompt>"`. Nothing here sends a second text or
+/// answers an agent. Each holder has its own file: terminal_sessions, rex_sessions and hc_sessions.
+namespace platform
+
+/// Milliseconds after which an agent has started, or waits for the user.
+const START_TIME: i64 = 20000
+
+/// The program of a new session.
+pub struct Launch {
+    pub label: str
+    pub folder: str
+    /// A whole path, because the shell of a session can have a shorter `PATH` than XTStack.
+    pub program: str
+    /// Each one goes to the program as it is.
+    pub args: Vec<str>
+    /// The program exits after its task, and the user reads its answer then.
+    pub exits: bool
+}
+
+/// The home folder, from the environment.
+fn home_dir() -> Option<str> needs { std.sys.Env } {
+    let key = if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }
+    match std.sys.Env.var(key) {
+        .Some(h) => if h == "" { .None } else { .Some(h) },
+        .None => .None,
+    }
+}
+
+/// The name of a program with the suffix of executables on this system.
+fn program_file(name: str) -> str {
+    if std.os.target() is .Windows { "${name}.exe" } else { name.clone() }
+}
+
+/// Finds a program: on the `PATH` and in the usual folders, because an app that starts from the Finder has a short `PATH`.
+/// A link to a file that is gone does not count.
+pub fn find_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let file = program_file(name)
+    let separator = if std.os.target() is .Windows { ";" } else { ":" }
+    let folders: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path) {
+        for part in path.split(separator) { if part != "" { folders.push(part.clone()) } }
+    }
+    if home_dir() is .Some(home) {
+        folders.push(std.path.join(home.clone(), "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"))
+        folders.push(std.path.join(home.clone(), ".local/bin"))
+        folders.push(std.path.join(home, ".volta/bin"))
+    }
+    folders.push("/opt/homebrew/bin".clone())
+    folders.push("/usr/local/bin".clone())
+    first_program_in(folders, file)
+}
+
+/// The first of `folders` that holds `file` as a file. A link counts when it leads to a file; a link to a file that is gone does not.
+pub fn first_program_in(folders: Vec<str>, file: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in folders {
+        let candidate = std.path.join(folder, file.clone())
+        // A link counts only when it leads to a file: resolve follows it, and a link to a file that is gone fails.
+        match try std.sys.Fs.resolve(candidate.clone()) {
+            .Ok(target) => match try std.sys.Fs.stat(target) {
+                .Ok(st) => if st.kind is .File { return .Some(candidate) },
+                .Err(_) => {},
+            },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
+
+/// The text that says a program is missing.
+pub fn not_found(name: str, command: str) -> str { "$name is not installed, or its command `$command` was not found." }
+
+/// Runs a command to its end, with its variables minus `removed`. `Err`: what it wrote about its error.
+pub fn run_without(program: str, move args: Vec<str>, removed: Vec<str>, name: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    let env: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if !removed.contains(key.clone()) { env.push("$key=$value") }
+    }
+    cmd.env = .Some(env)
+    let out = std.sys.Process.run_status(cmd) catch { e => return .Err("$name did not start: $e") }
+    let text = out.stdout.clone()
+    if out.status is .Code { code: 0 } { .Ok(text) } else { .Err(out.stderr.clone()) }
+}
+
+/// Runs a command without output, and tells if it ended well.
+pub fn run_quiet(program: str, move args: Vec<str>) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    match std.sys.Process.run_status(cmd) catch { _ => return false } {
+        out => match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        },
+    }
+}
+
+/// Starts a program in the background and does not wait for it: a shell backgrounds it and returns at once.
+pub fn run_quiet_background(move program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "\"$$1\" >/dev/null 2>&1 </dev/null &", "sh", program].to_vec()
+    for a in args { cmd.args.push(a.clone()) }
+    match std.sys.Process.run_status(cmd) catch { _ => return false } {
+        out => match out.status {
+            .Code { code } => code == 0,
+            _ => false,
+        },
+    }
+}
+
+/// The launch of a job in a folder, with its program.
+pub fn launch_of(job: core.Job, move folder: str, move program: str) -> Launch {
+    Launch { label: core.Job.label(job.clone()), folder: folder, program: program, args: core.RunAgent.arguments(job.agent, job.prompt.clone()), exits: !core.RunAgent.stays_open(job.agent) }
+}
+
+/// The time since a run started is more than a start takes.
+pub fn is_late(run: core.Run) -> bool needs { std.sys.Clock } { core.now_ms() - run.started > START_TIME }
+
+/// The terminal holder of this data folder.
+fn terminal_at(data: str) -> Terminal { Terminal { root: std.path.join(data.clone(), "terminal-runs"), opener: .Window } }
+
+/// Checks that a holder can be used on this computer.
+fn holder_check(holder: core.Multiplexer, data: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match holder {
+        .Terminal => terminal_check(),
+        .Rex => rex_check(),
+        .Hc => hc_check(),
+    }
+}
+
+/// The terminal app can be used here: not on Windows yet, and a window needs the app of the system or a Linux terminal.
+pub fn terminal_check() -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows { return .Err("XTStack cannot open an agent in a terminal on Windows yet.") }
+    if std.os.target() is .MacOs { return .Ok(()) }
+    match linux_terminal() {
+        .Some(_) => .Ok(()),
+        .None => .Err(TERMINAL_NO_TERMINAL),
+    }
+}
+
+fn holder_start(holder: core.Multiplexer, launch: Launch, data: str) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match holder {
+        .Terminal => terminal_start(terminal_at(data), launch),
+        .Rex => rex_start(launch),
+        .Hc => hc_start(launch),
+    }
+}
+
+fn holder_look(holder: core.Multiplexer, runs: Vec<core.Run>, data: str) -> Result<Vec<core.RunState>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match holder {
+        .Terminal => terminal_look(terminal_at(data), runs),
+        .Rex => rex_look(runs),
+        .Hc => hc_look(runs),
+    }
+}
+
+fn holder_show(holder: core.Multiplexer, run: core.Run, data: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match holder {
+        .Terminal => terminal_show(terminal_at(data), run),
+        .Rex => rex_show(run),
+        .Hc => hc_show(run),
+    }
+}
+
+/// The holder, when it can be used. Otherwise why, with the way out.
+fn usable(holder: core.Multiplexer, data: str) -> Result<core.Multiplexer, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match holder_check(holder, data) {
+        .Ok(_) => .Ok(holder),
+        .Err(why) => .Err(core.Multiplexer.refusal(holder, why)),
+    }
+}
+
+/// The path of the agent program, or why it cannot start.
+fn find_agent(agent: core.RunAgent) -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    match find_program(core.RunAgent.command(agent)) {
+        .Some(path) => .Ok(path),
+        .None => .Err(not_found(core.RunAgent.name(agent), core.RunAgent.command(agent))),
+    }
+}
+
+/// Answers a check: the holder, the agent, and the folder of each project.
+pub fn run_check(multiplexer: core.Multiplexer, agent: core.RunAgent, places: Vec<core.RunPlace>, data: str) -> core.Ready needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let folders: Result<Vec<Result<str, str>>, str> = match find_agent(agent) {
+        .Ok(_) => folders_for(places, multiplexer, agent, data),
+        .Err(e) => .Err(e),
+    }
+    let missing: Vec<(core.Multiplexer, str)> = []
+    for holder in core.Multiplexer.all() {
+        match holder_check(holder, data) {
+            .Ok(_) => {},
+            .Err(why) => missing.push((holder, why)),
+        }
+    }
+    core.Ready { holder: usable(multiplexer, data), folders: folders, missing: missing }
+}
+
+fn folders_for(places: Vec<core.RunPlace>, multiplexer: core.Multiplexer, agent: core.RunAgent, data: str) -> Result<Vec<Result<str, str>>, str> needs { std.sys.Env, std.sys.Fs } {
+    let home = match home_dir() {
+        .Some(h) => h,
+        .None => return .Err("The home folder is not known."),
+    }
+    let found = clones(home.clone())
+    let out: Vec<Result<str, str>> = []
+    for place in places { out.push(folder_for(place, home.clone(), found.clone())) }
+    .Ok(out)
+}
+
+/// One job: its folder, its agent and its holder, and the session that opens it.
+pub fn start(move job: core.Job, home: str, found: Vec<GitClone>, data: str) -> Result<core.Run, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let folder = folder_for(core.Job.place(job.clone()), home, found)?
+    let launch = launch_of(job.clone(), folder, find_agent(job.agent)?)
+    let holder = usable(job.multiplexer, data)?
+    let (session, block) = holder_start(holder, launch, data)?
+    .Ok(core.Job.started(job, holder, session, block, core.now_ms()))
+}
+
+/// Each job gets its own session. In Terminal, one that fails does not stop the others.
+pub fn start_each(jobs: Vec<core.Job>, starter: (core.Job) -> Result<core.Run, str>) -> core.RunReply {
+    let runs: Vec<core.Run> = []
+    let errors: Vec<str> = []
+    for job in jobs {
+        let label = core.Job.label(job.clone())
+        let holder = job.multiplexer
+        match starter(job) {
+            .Ok(run) => runs.push(run),
+            .Err(error) => {
+                errors.push("$label: $error")
+                if holder != .Terminal { break }
+            },
+        }
+    }
+    let error: Option<str> = if errors.len() > 0 { .Some(std.text.join(errors, "\n")) } else { .None }
+    core.RunReply.Started(runs, error)
+}
+
+fn start_all(jobs: Vec<core.Job>, data: str) -> core.RunReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let home = match home_dir() {
+        .Some(h) => h,
+        .None => {
+            let none: Vec<core.Run> = []
+            return core.RunReply.Started(none, .Some("The home folder is not known.".clone()))
+        },
+    }
+    let found = clones(home.clone())
+    start_each(jobs, { job => start(job.clone(), home.clone(), found.clone(), data.clone()) })
+}
+
+/// The newest step that xt-build wrote for the item, in the marks folder of the temp folder.
+fn step_of_item(id: u32, since: i64) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let temp = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp".clone()
+    let folder = std.path.join(temp, "xt-rules-marks")
+    let entries = std.sys.Fs.list(folder.clone()) catch { _ => return .None }
+    let best: Option<(i64, str)> = .None
+    for entry in entries {
+        if !core.is_step_file(entry.name.clone(), id) { continue }
+        let path = std.path.join(folder.clone(), entry.name.clone())
+        let st = std.sys.Fs.stat(path.clone()) catch { _ => continue }
+        let newer = match best.clone() { .Some((at, _)) => st.modified.ns > at, .None => true }
+        if newer { best = .Some((st.modified.ns, path)) }
+    }
+    let (_, path) = best ?? return .None
+    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
+    let marks = std.json.Value.parse(text) catch { _ => return .None }
+    core.step_of(marks, since)
+}
+
+/// The states and the steps of the runs of one holder.
+fn holder_sights(holder: core.Multiplexer, runs: Vec<core.Run>, data: str) -> Result<Vec<core.Sight>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let states = holder_look(holder, runs.clone(), data)?
+    let out: Vec<core.Sight> = []
+    for i in 0..runs.len() {
+        let run = runs[i].clone()
+        let step: Option<str> = if run.subjects.len() == 1 && run.subjects[0].repo.is_none() { step_of_item(run.subjects[0].id, run.started) } else { .None }
+        out.push(core.Sight { block: run.block.clone(), state: states[i], step: step })
+    }
+    .Ok(out)
+}
+
+/// One look at all holders that have runs. The trouble of one holder does not hide the others.
+fn look_all(runs: Vec<core.Run>, data: str) -> Vec<core.Looked> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<core.Looked> = []
+    for holder in core.Multiplexer.all() {
+        let mine: Vec<core.Run> = []
+        for run in runs.clone() { if run.holder == holder { mine.push(run.clone()) } }
+        if mine.len() == 0 { continue }
+        out.push(core.Looked { holder: holder.clone(), sights: holder_sights(holder.clone(), mine, data.clone()) })
+    }
+    out
+}
+
+/// Answers one question of the screen. `data` is the data folder of XTStack.
+pub fn answer(ask: core.RunAsk, data: str) -> core.RunReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match ask {
+        .Check { ticket, multiplexer, agent, places } => core.RunReply.Checked(ticket, run_check(multiplexer, agent, places, data)),
+        .Start(jobs) => start_all(jobs, data),
+        .Look(runs) => core.RunReply.Looked(look_all(runs, data)),
+        .Show(run) => core.RunReply.Shown(holder_show(run.holder, run, data)),
+    }
+}

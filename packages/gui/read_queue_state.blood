@@ -1,0 +1,449 @@
+/// Ported from `data/read_queue_state.rs`.
+namespace gui
+
+@derive(Eq, Hash)
+pub enum Want {
+    Kinds((str, str)),
+    Rules((str, str), str),
+    Form(str),
+    Areas((str, str)),
+    Sprints((str, str)),
+    Tags((str, str)),
+    People((str, str), str),
+    Avatar { org: str, query: str, name: str },
+    Overview(str),
+    Compare(str, u32, u32),
+    Builds(str),
+    Contributors(Vec<str>),
+    Repos((str, str)),
+    Branches((str, str), str, str),
+    Open(str),
+    Agent(str),
+    Queue(str),
+    Search(str),
+    File(str),
+    Save(str, str),
+}
+
+pub struct Library {
+    /// A host does this work. Off in the demo.
+    pub reader: bool = false
+    pub asked: Map<u32, Want> = Map.new()
+    pub failed: Map<Want, str> = Map.new()
+    pub kinds: Map<(str, str), Vec<core.KindInfo>> = Map.new()
+    pub rules: Map<((str, str), str), core.KindInfo> = Map.new()
+    pub areas: Map<(str, str), Vec<str>> = Map.new()
+    pub sprints: Map<(str, str), Vec<str>> = Map.new()
+    pub tags: Map<(str, str), Vec<str>> = Map.new()
+    pub people: std.BTreeMap<str, core.Person> = std.BTreeMap.new()
+    pub found: Map<((str, str), str), Vec<core.Person>> = Map.new()
+    pub repos: Map<(str, str), Vec<core.Repo>> = Map.new()
+    pub branches: Map<((str, str), str, str), Vec<core.Branch>> = Map.new()
+}
+
+/// The key of an organization and a project, without case.
+pub fn at(org: str, project: str) -> (str, str) { (org.lower(), project.lower()) }
+
+pub fn Library.is_reading(l: Library, want: Want) -> bool { l.asked.values_view().any { w => w == want } }
+
+priv fn Library.holds(l: Library, want: Want) -> bool {
+    match want {
+        .Kinds(place) => l.kinds.contains(place),
+        .Rules(place, kind) => l.rules.contains((place.clone(), kind.clone())),
+        .Areas(place) => l.areas.contains(place),
+        .Sprints(place) => l.sprints.contains(place),
+        .Tags(place) => l.tags.contains(place),
+        .People(place, words) => l.found.contains((place.clone(), words.clone())),
+        .Repos(place) => l.repos.contains(place),
+        .Branches(place, repo, words) => l.branches.contains((place.clone(), repo.clone(), words.clone())),
+        .File(_) | .Save(_, _) | .Open(_) | .Agent(_) | .Queue(_) | .Search(_) | .Form(_) | .Overview(_) | .Compare(_, _, _) | .Builds(_) | .Contributors(_) | .Avatar { .. } => false,
+    }
+}
+
+/// Keeps the people with a name and a sign-in name. The first one that came stays.
+pub fn Library.learn(mut l: Library, people: [core.Person]) {
+    for person in people {
+        if person.unique.is_empty() || person.name.is_empty() { continue }
+        let key = person.unique.lower()
+        if !l.people.contains(key) { l.people.insert(key, person.clone()) }
+    }
+}
+
+/// Asks for data that is not here and not on its way.
+pub fn App.want(mut s: App, move want: Want, move read: core.Read, mut tx: Tx) {
+    if s.library.holds(want) || s.library.is_reading(want) { return }
+    let _ = s.library.failed.remove(want)
+    if s.library.reader {
+        s.ticket += 1
+        s.library.asked.insert(s.ticket, want)
+        tx.run(.Read { ticket: s.ticket, read })
+    } else if s.mode == .Demo {
+        let data = read_queue_demo_answer(s, read)
+        s.take_data(want, data, mut tx)
+    } else {
+        s.take_data(want, .Err("No loader for this data."), mut tx)
+    }
+}
+
+/// What the demo answers to a read. This is the place of `demo_reads::read`, which is not here yet.
+priv fn read_queue_demo_answer(_s: App, _read: core.Read) -> Result<core.Data, str> { .Err("No loader for this data.") }
+
+pub fn App.receive_read(mut s: App, ticket: u32, move result: Result<core.Data, str>, mut tx: Tx) {
+    if s.library.asked.remove(ticket) is .Some(want) {
+        s.take_data(want, result, mut tx)
+        s.settle_palette(mut tx)
+        s.refocus(mut tx)
+    }
+}
+
+pub fn App.refocus(mut s: App, mut tx: Tx) {
+    if s.focus_due {
+        s.focus_due = false
+        s.focus_screen(mut tx)
+    }
+}
+
+priv fn App.take_data(mut s: App, move want: Want, move result: Result<core.Data, str>, mut tx: Tx) {
+    match move result {
+        .Ok(data) => s.take_good_data(want, data, mut tx),
+        .Err(error) => s.take_read_error(want, error, mut tx),
+    }
+}
+
+priv fn App.take_read_error(mut s: App, move want: Want, move error: str, mut tx: Tx) {
+    match want {
+        .Overview(key) => s.take_overview(key, .Err(error), mut tx),
+        .Compare(key, _, _) => s.receive_detail(key, .Err(error), mut tx),
+        .Open(typed) | .Search(typed) => s.found_any(typed, .Err(error), mut tx),
+        .Agent(typed) => s.agent_found(typed, .Err(error), mut tx),
+        .Contributors(keys) => {
+            for key in keys { let _ = s.contributors_failed.insert(key.clone()) }
+        },
+        .Save(_, _) => s.notice = .Some("The file was not read: $error"),
+        _ => s.library.failed.insert(want.clone(), error),
+    }
+}
+
+priv fn App.take_good_data(mut s: App, move want: Want, move data: core.Data, mut tx: Tx) {
+    match (move want, move data) {
+        (.Kinds(place), .Kinds(kinds)) => s.library.kinds.insert(place, kinds),
+        (.Rules(place, kind), .Kind(info)) => s.library.rules.insert((place, kind), info),
+        (.Areas(place), .Tree(tree)) => s.library.areas.insert(place, tree.paths()),
+        (.Sprints(place), .Tree(tree)) => s.library.sprints.insert(place, tree.paths()),
+        (.Tags(place), .Tags(tags)) => s.library.tags.insert(place, tags),
+        (.People(place, words), .People(people)) => {
+            s.library.learn(people)
+            s.library.found.insert((place, words), people)
+        },
+        (.Form(key), .Form(form)) => s.take_item_form(key, form, mut tx),
+        (.Overview(key), .Overview(overview)) => s.take_overview(key, .Ok(overview), mut tx),
+        (.Compare(key, _, _), .Compare(detail)) => s.receive_detail(key, .Ok(detail), mut tx),
+        (.Builds(key), .Builds(builds)) => {
+            if s.open_key() == .Some(key) { s.pulls.builds = builds }
+        },
+        (.Contributors(_), .Contributors(results)) => s.take_contributors(results, mut tx),
+        (.Save(_, path), .File(bytes)) => s.write_file(path, bytes, mut tx),
+        (.File(url), .File(bytes)) => s.keep_picture(url, bytes, mut tx),
+        (.Avatar { name, .. }, .File(bytes)) => s.keep_avatar(name, bytes, mut tx),
+        (.Open(typed), .Any(found)) => s.found_any(typed, .Ok(found), mut tx),
+        (.Agent(typed), .Any(found)) => s.agent_found(typed, .Ok(found), mut tx),
+        (.Queue(name), .Any(found)) => s.take_queued(name, found, mut tx),
+        (.Search(typed), .Items(set)) => s.found_words(typed, .Ok(set), mut tx),
+        (.Repos(place), .Repos(repos)) => s.library.repos.insert(place, repos),
+        (.Branches(place, repo, words), .Branches(branches)) => s.library.branches.insert((place, repo, words), branches),
+        _ => {},
+    }
+}
+
+priv fn App.take_item_form(mut s: App, key: str, move form: core.ItemForm, mut tx: Tx) {
+    let people: Vec<core.Person> = []
+    if form.assignee is .Some(person) { people.push(person.clone()) }
+    for c in form.comments { people.push(c.author.clone()) }
+    s.library.learn(people)
+    let _ = s.adopt(form.item.clone(), mut tx)
+    if s.selected == .Some(key.clone()) { s.give_form_to_draft(form) }
+    s.forms.insert(key.clone(), form)
+    s.need_pictures(key, mut tx)
+    s.need_avatars(mut tx)
+}
+
+/// `Draft::take_form`: the steps to reproduce of the form, unless the user edited them.
+priv fn App.give_form_to_draft(mut s: App, form: core.ItemForm) {
+    let html = form.value(core.FIELD_REPRO)
+    if form.item.kind != "Bug" && html.is_empty() { return }
+    match move s.draft {
+        .Some(draft) => {
+            let edited = if draft.repro is .Some(rich) { rich.changed() } else { false }
+            if !edited { draft.repro = .Some(kit.rich_new(html)) }
+            s.draft = .Some(draft)
+        },
+        .None => s.draft = .None,
+    }
+}
+
+pub fn App.need_kinds(mut s: App, org: str, project: str, account: str, mut tx: Tx) {
+    let place = core.Project { org: org.clone(), project: project.clone(), account: account.clone() }
+    s.want(.Kinds(at(org, project)), .Kinds(place), mut tx)
+}
+
+pub fn App.need_item_choices(mut s: App, index: u64, mut tx: Tx) {
+    let item = s.items[index].clone()
+    let place = core.Project { org: item.org, project: item.project, account: item.account }
+    s.want(.Kinds(at(place.org, place.project)), .Kinds(place.clone()), mut tx)
+    if !item.kind.is_empty() { s.need_rules(place, item.kind, mut tx) }
+}
+
+pub fn App.need_rules(mut s: App, move place: core.Project, move kind: str, mut tx: Tx) {
+    s.want(.Rules(at(place.org, place.project), kind.clone()), .Kind { place, kind }, mut tx)
+}
+
+pub fn App.need_queued(mut s: App, move name: str, move link: core.Link, mut tx: Tx) {
+    let want = Want.Queue(name)
+    if !s.library.failed.contains(want) { s.want(want, .Any(link), mut tx) }
+}
+
+pub fn App.is_reading_queue(s: App) -> bool { s.library.asked.values_view().any { w => w is .Queue(_) } }
+
+priv fn App.take_queued(mut s: App, move name: str, move found: core.Matches, mut tx: Tx) {
+    if found.prs.is_empty() {
+        let why = found.notes.get_cloned(0) ?? "It was not found."
+        s.library.failed.insert(.Queue(name), why)
+    }
+    for pr in found.prs { let _ = s.adopt_pr(pr.clone(), mut tx) }
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.need_form(mut s: App, index: u64, mut tx: Tx) {
+    let key = s.item_key(index)
+    if !s.forms.contains(key) {
+        let wanted = s.items[index].reference()
+        s.want(.Form(key), .Form(wanted), mut tx)
+    }
+}
+
+pub fn App.need_areas(mut s: App, place: core.Project, mut tx: Tx) {
+    s.want(.Areas(at(place.org, place.project)), .Areas(place.clone()), mut tx)
+}
+
+pub fn App.need_sprints(mut s: App, place: core.Project, mut tx: Tx) {
+    s.want(.Sprints(at(place.org, place.project)), .Iterations(place.clone()), mut tx)
+}
+
+pub fn App.need_tags(mut s: App, place: core.Project, mut tx: Tx) {
+    s.want(.Tags(at(place.org, place.project)), .Tags(place.clone()), mut tx)
+}
+
+pub fn App.need_people(mut s: App, place: core.Project, words: str, mut tx: Tx) {
+    let wanted = words.trim().lower()
+    s.want(.People(at(place.org, place.project), wanted.clone()), .People { place: place.clone(), wanted }, mut tx)
+}
+
+/// Asks for the picture of a person, one time in a session.
+pub fn App.need_avatar(mut s: App, org: str, name: str, query: str, mut tx: Tx) {
+    if s.mode != .Live || !s.library.reader { return }
+    let who = name.trim()
+    let wanted = query.trim()
+    if org.trim().is_empty() || who.is_empty() || wanted.is_empty() { return }
+    let key = s.avatar_key(who)
+    if s.avatar_asked(key) || s.avatar(who) is .Some(_) { return }
+    s.mark_avatar_asked(key, mut tx)
+    s.want(.Avatar { org: org.lower(), query: wanted.lower(), name: who }, .Avatar { org: org.clone(), wanted }, mut tx)
+}
+
+/// A person to draw: the organization, the name, and the words that find the picture.
+priv fn add_face(mut faces: Vec<(str, str, str)>, org: str, name: str, query: str) {
+    let who = name.trim()
+    let wanted = query.trim()
+    let lower = who.lower()
+    if org.trim().is_empty() || who.is_empty() || lower == "nobody" || lower == "unassigned" { return }
+    if (faces.any { f => core.same_text(f.0, org) && core.same_text(f.1, who) }) { return }
+    let words = if wanted.is_empty() { who.clone() } else { wanted }
+    faces.push((org.clone(), who, words))
+}
+
+priv fn add_face_of(mut faces: Vec<(str, str, str)>, org: str, person: core.Person) {
+    add_face(mut faces, org, person.name, if person.unique.is_empty() { person.name.clone() } else { person.unique.clone() })
+}
+
+priv fn add_pr_faces(mut faces: Vec<(str, str, str)>, pr: core.PullRequest) {
+    add_face(mut faces, pr.org, pr.author, pr.author)
+    if pr.contributors_loaded { add_face(mut faces, pr.org, pr.main_contributor, pr.main_contributor) }
+}
+
+/// The organization in the key of an item.
+priv fn org_of_key(key: str) -> str {
+    let cut = std.text.rfind(key, "/") catch { NotFound {} => return "" }
+    key[0..cut].clone()
+}
+
+priv fn add_home_faces(mut faces: Vec<(str, str, str)>, data: core.HomeData, items: [core.WorkItem]) {
+    for me in data.me { add_face(mut faces, me.org, me.account, me.account) }
+    for watch in data.prs {
+        add_face(mut faces, watch.pr.org, watch.pr.author, watch.pr.author)
+        for reviewer in watch.reviewers { add_face_of(mut faces, watch.pr.org, reviewer.person) }
+        if watch.threads is .Some(threads) {
+            for thread in threads {
+                for comment in thread.comments { add_face_of(mut faces, watch.pr.org, comment.author) }
+            }
+        }
+    }
+    for watch in data.items { add_face(mut faces, watch.item.org, watch.item.assigned_to, watch.item.assigned_to) }
+    for sprint in data.sprints {
+        for item in items {
+            if core.same_text(item.org, sprint.place.org) && core.same_text(item.project, sprint.place.project) {
+                add_face(mut faces, item.org, item.assigned_to, item.assigned_to)
+            }
+        }
+    }
+}
+
+/// Asks for the picture of everybody that the app has a name of.
+pub fn App.need_avatars(mut s: App, mut tx: Tx) {
+    if s.mode != .Live || !s.library.reader { return }
+    let faces: Vec<(str, str, str)> = []
+    for i in 0..std.num.min(s.listed, s.items.len()) {
+        add_face(mut faces, s.items[i].org, s.items[i].assigned_to, s.items[i].assigned_to)
+    }
+    s.details.for_each { key, detail =>
+        let org = org_of_key(key)
+        add_face(mut faces, org, detail.item.assigned_to, detail.item.assigned_to)
+        for comment in detail.comments { add_face(mut faces, org, comment.author, comment.author) }
+        for entry in detail.history { add_face(mut faces, org, entry.author, entry.author) }
+    }
+    s.forms.for_each { key, form =>
+        let org = org_of_key(key)
+        if form.assignee is .Some(person) { add_face_of(mut faces, org, person) }
+        for comment in form.comments { add_face_of(mut faces, org, comment.author) }
+    }
+    if s.dash.data is .Some(data) { add_home_faces(mut faces, data, s.items) }
+    if s.screen == .PrList || s.screen == .PrReview {
+        for pr in s.prs { add_pr_faces(mut faces, pr) }
+    }
+    if s.open_pr is .Some(pr) { add_pr_faces(mut faces, pr) }
+    if s.pulls.overview is .Some(overview) {
+        add_face_of(mut faces, overview.pr.org, overview.creator)
+        for reviewer in overview.reviewers { add_face_of(mut faces, overview.pr.org, reviewer.person) }
+        for push in overview.iterations { add_face_of(mut faces, overview.pr.org, push.author) }
+        for commit in overview.commits { add_face(mut faces, overview.pr.org, commit.author, commit.email) }
+    }
+    if s.open_pr is .Some(pr) {
+        for thread in s.threads {
+            for comment in thread.comments { add_face(mut faces, pr.org, comment.author, comment.author) }
+        }
+    }
+    for holder in s.keyring.book.holders { add_face(mut faces, holder.org, holder.account, holder.account) }
+    for (org, name, query) in faces { s.need_avatar(org, name, query, mut tx) }
+}
+
+pub fn App.kind_info(s: App, org: str, project: str, kind: str) -> Option<core.KindInfo> {
+    if s.library.kinds.get_view(at(org, project)) is .Some(kinds) {
+        for k in kinds { if core.same_text(k.name, kind) { return .Some(k.clone()) } }
+    }
+    .None
+}
+
+pub fn App.kind_rules(s: App, org: str, project: str, kind: str) -> Option<core.KindInfo> {
+    s.library.rules.get_cloned((at(org, project), kind.clone()))
+}
+
+/// `demo::next_states`: the states of the demo.
+priv fn read_queue_demo_states(kind: str, state: str) -> Vec<str> {
+    match state {
+        "New" => ["New", "Active", "Removed"],
+        "Active" => if kind == "Task" { ["Active", "New", "Closed", "Removed"] } else { ["Active", "New", "Resolved", "Removed"] },
+        "Resolved" => ["Resolved", "Active", "Closed"],
+        "Closed" => ["Closed", "Active"],
+        _ => ["Removed", "New"],
+    }
+}
+
+/// The state of the item, then those it may go to.
+pub fn App.next_states(s: App, index: u64) -> Vec<str> {
+    let item = s.items[index].clone()
+    let more: Vec<str> = []
+    if s.kind_info(item.org, item.project, item.kind) is .Some(info) {
+        more = info.next_states(item.state)
+    } else if s.mode == .Demo {
+        more = read_queue_demo_states(item.kind, item.state)
+    }
+    let out = [item.state.clone()]
+    for state in more { if state != item.state { out.push(state.clone()) } }
+    out
+}
+
+pub fn App.knows_states(s: App, index: u64) -> bool {
+    s.mode == .Demo || s.kind_info(s.items[index].org, s.items[index].project, s.items[index].kind) is .Some(_)
+}
+
+pub fn App.states_problem(s: App, index: u64) -> Option<str> {
+    s.library.failed.get_cloned(.Kinds(at(s.items[index].org, s.items[index].project)))
+}
+
+/// The people that the app has seen, by name.
+pub fn App.known_people(s: App) -> Vec<core.Person> {
+    let out: Vec<core.Person> = []
+    let names: Set<str> = Set.new()
+    s.library.people.for_each { _key, person =>
+        out.push(person.clone())
+        let _ = names.insert(person.name.lower())
+    }
+    for item in s.items {
+        if !item.assigned_to.is_empty() && names.insert(item.assigned_to.lower()) {
+            out.push(core.Person { id: "", name: item.assigned_to.clone(), unique: "" })
+        }
+    }
+    out.sort_by_key { p => p.name.lower() }
+    out
+}
+
+pub fn App.seek_people(mut s: App, place: core.Project, words: str, mut tx: Tx) {
+    let count: u64 = 0
+    for _ in words.trim().chars() { count += 1 }
+    if count >= 2 { s.need_people(place, words, mut tx) }
+}
+
+/// What the service found for these words, then the people that the app has seen.
+pub fn App.match_people(s: App, place: core.Project, words: str) -> Vec<core.Person> {
+    let wanted = words.trim().lower()
+    let all: Vec<core.Person> = s.library.found.get_cloned((at(place.org, place.project), wanted.clone())) ?? []
+    s.library.people.for_each { _key, p =>
+        if wanted.is_empty() || p.name.lower().contains(wanted) || p.unique.lower().contains(wanted) { all.push(p.clone()) }
+    }
+    let out: Vec<core.Person> = []
+    for person in all {
+        if !(out.any { p => core.same_text(p.unique, person.unique) }) { out.push(person.clone()) }
+    }
+    out
+}
+
+pub fn App.people_note(s: App, place: core.Project, words: str) -> str {
+    let want = Want.People(at(place.org, place.project), words.trim().lower())
+    if s.library.is_reading(want) {
+        "Looking for people."
+    } else if s.library.failed.contains(want) {
+        "The people search is not allowed for this account. Type a full sign-in name, or choose a person that the app has seen."
+    } else {
+        "Nobody matches."
+    }
+}
+
+/// `item_open_state::stub`: an item that is known only by a reference to it.
+priv fn item_from_reference(target: core.ItemRef) -> core.WorkItem {
+    core.WorkItem {
+        org: target.org.clone(), project: target.project.clone(), account: target.account.clone(), id: target.id, rev: 0
+        kind: target.kind.clone(), title: target.title.clone(), state: target.state.clone(), assigned_to: target.assigned_to.clone()
+        iteration: "", area: "", tags: "", priority: .None, created: "", changed: "", description_html: "", acceptance_html: ""
+        remaining_work: target.remaining, original_estimate: .None, start_date: .None, finish_date: .None
+    }
+}
+
+pub fn App.open_reference(mut s: App, target: core.ItemRef, mut tx: Tx) {
+    let key = core.mark_key(target.org, target.id)
+    if s.index_of(key) is .None { let _ = s.adopt(item_from_reference(target), mut tx) }
+    s.open_item_key(key, mut tx)
+    s.focus_screen(mut tx)
+}
+
+pub fn App.form_of(s: App, index: u64) -> Option<core.ItemForm> {
+    s.forms.get_cloned(core.mark_key(s.items[index].org, s.items[index].id))
+}

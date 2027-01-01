@@ -1,0 +1,514 @@
+// Issues of GitHub as work items: the lists, one issue, and its history.
+// The issue lists of GitHub hold the pull requests too. `work_item` leaves them out. Ported from `github_items.rs`.
+namespace github
+
+pub fn gh_open() -> str { "Open" }
+pub fn gh_closed() -> str { "Closed" }
+pub fn gh_not_planned() -> str { "Closed as not planned" }
+pub fn gh_duplicate() -> str { "Closed as duplicate" }
+pub fn gh_issue() -> str { "Issue" }
+
+/// core.Comment pages read for a long conversation: only the last five.
+priv const GH_COMMENT_PAGES: u64 = 5
+
+pub fn gh_state_of(issue: std.json.Value) -> str {
+    let state = core.text_at(issue.clone(), "/state")
+    let reason = core.text_at(issue, "/state_reason")
+    if state == "closed" && reason == "not_planned" { return gh_not_planned() }
+    if state == "closed" && reason == "duplicate" { return gh_duplicate() }
+    if state == "closed" { return gh_closed() }
+    gh_open()
+}
+
+pub fn gh_category(state: str) -> str {
+    if state == "Open" { "InProgress" } else if state == "Closed" { "Completed" } else { "Removed" }
+}
+
+/// The states a kind moves to from `from`: every state but the one it is in. Closing as a duplicate needs the other issue, so the app does not offer it.
+priv fn gh_moves_from(from: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in ["Open", "Closed", "Closed as not planned"] {
+        if s != from { out.push(s.clone()) }
+    }
+    out
+}
+
+/// The kind of an issue: its states with their categories, and where each state can move.
+pub fn gh_kind_info(name: str) -> core.KindInfo {
+    // Sorted by name, as the Rust BTreeMap keeps them.
+    let all: Vec<str> = ["", "Closed", "Closed as duplicate", "Closed as not planned", "Open"]
+    let states: Vec<(str, str)> = []
+    let moves: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for s in all {
+        let name = s.clone()
+        if name.is_empty() {
+            let open_only: Vec<str> = []
+            open_only.push("Open")
+            moves.insert("", open_only)
+        } else {
+            moves.insert(name.clone(), gh_moves_from(name))
+        }
+    }
+    for s in ["Closed", "Closed as duplicate", "Closed as not planned", "Open"] {
+        let name = s.clone()
+        states.push((name.clone(), gh_category(name)))
+    }
+    core.KindInfo { name: name.clone(), states, moves, fields: [] }
+}
+
+pub fn gh_kind_states(name: str) -> core.KindStates {
+    let info = gh_kind_info(name)
+    core.KindStates { kind: name.clone(), states: info.states.clone() }
+}
+
+pub fn gh_is_pull(issue: std.json.Value) -> bool {
+    match core.value_at(issue, "/pull_request") {
+        .Some(p) => !p.is_null(),
+        .None => false,
+    }
+}
+
+/// The HTML of a Markdown text. What the editor cannot keep shows as GitHub shows it.
+pub fn gh_html_of(value: std.json.Value) -> str {
+    let markdown = core.text_at(value.clone(), "/body")
+    match editable(markdown.clone()) {
+        .Some(html) => html,
+        .None => {
+            let made = core.text_at(value, "/body_html")
+            let source = if made.is_empty() { shown(markdown) } else { made }
+            core.html_sanitize(source)
+        }
+    }
+}
+
+pub fn gh_assignees(issue: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in core.list_at(issue, "/assignees") {
+        let login = core.text_at(a, "/login")
+        if !login.is_empty() { out.push(login.clone()) }
+    }
+    out
+}
+
+/// An issue can have ten people. The app shows one: you, or else the first.
+pub fn gh_shown_assignee(hub: Hub, issue: std.json.Value) -> Option<str> {
+    let all = gh_assignees(issue)
+    let k: u64 = 0
+    while k < all.len() {
+        if hub.is_me(all[k].clone()) { return .Some(all[k].clone()) }
+        k += 1
+    }
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+pub fn gh_labels(issue: std.json.Value) -> Vec<str> {
+    // A label of a list is an object, and in old replies only a name.
+    let out: Vec<str> = []
+    for l in core.list_at(issue, "/labels") {
+        let name = if l.is_str() { l.as_str() ?? "" } else { core.text_at(l, "/name") }
+        if !name.is_empty() { out.push(name.clone()) }
+    }
+    out
+}
+
+pub fn gh_work_item(hub: Hub, issue: std.json.Value) -> Option<core.WorkItem> {
+    if gh_is_pull(issue.clone()) { return .None }
+    let kind = core.text_at(issue.clone(), "/type/name")
+    let changed = core.text_at(issue.clone(), "/updated_at")
+    let .Some(id) = core.number_at(issue.clone(), "/number") else { return .None }
+    .Some(core.WorkItem {
+        org: hub.connection.org.clone(),
+        project: hub.connection.project.clone(),
+        account: hub.login.clone(),
+        id: id,
+        rev: gh_revision(changed.clone()),
+        kind: if kind.is_empty() { gh_issue() } else { kind },
+        title: core.text_at(issue.clone(), "/title"),
+        state: gh_state_of(issue.clone()),
+        assigned_to: gh_shown_assignee(hub.clone(), issue.clone()) ?? "",
+        iteration: core.text_at(issue.clone(), "/milestone/title"),
+        area: "",
+        tags: std.text.join(gh_labels(issue.clone()), "; "),
+        priority: .None,
+        created: core.text_at(issue.clone(), "/created_at"),
+        changed: changed,
+        description_html: gh_html_of(issue),
+        acceptance_html: "",
+        remaining_work: .None,
+        original_estimate: .None,
+        start_date: .None,
+        finish_date: .None,
+    })
+}
+
+/// A list of issues without the pull requests. `filter` is the query of the address.
+pub fn gh_issues(hub: Hub, filter: str, operation: str) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let path = Hub.at(hub.clone(), "/issues?${filter}&sort=updated&direction=desc")
+    let listed: Result<Vec<std.json.Value>, core.AdoError> = try core.RestClient.list(hub.client.clone(), path, operation)
+    let all: Vec<std.json.Value> = match listed {
+        .Ok(rows) => rows,
+        .Err(error) => {
+            if gh_is_off(error.clone()) { [] } else { fail error }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    for issue in all {
+        if !gh_is_pull(issue.clone()) { out.push(issue.clone()) }
+    }
+    out
+}
+
+pub fn gh_my_open_issues(hub: Hub) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    gh_issues(hub.clone(), "state=open&assignee=${core.segment(hub.login.clone())}", "list your issues")?
+}
+
+pub fn gh_my_items(hub: Hub) -> Vec<core.WorkItem> needs { core.Web } fails { core.AdoError } {
+    let issues = gh_my_open_issues(hub.clone())?
+    let out: Vec<core.WorkItem> = []
+    for issue in issues {
+        if gh_work_item(hub.clone(), issue) is .Some(item) { out.push(item.clone()) }
+    }
+    out
+}
+
+pub fn gh_raw_issue(hub: Hub, id: u32) -> std.json.Value needs { core.Web } fails { core.AdoError } {
+    core.RestClient.get(Hub.full(hub.clone()), Hub.at(hub, "/issues/${id}"), "read issue")?
+}
+
+/// The work item lists of the readers that answer. Ported from `load_items`.
+pub fn gh_load_items(found: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks } {
+    let out = core.ItemLists {}
+    let wanted: Vec<core.Connection> = []
+    for connection in found.connections {
+        let held = skip.any({ s => s == core.reader(connection.org.clone(), connection.key.clone()) })
+        if held {
+            out.missing.push(gh_place_of(connection))
+        } else {
+            wanted.push(connection.clone())
+        }
+    }
+    let (hubs, failed) = gh_sign_in_all(wanted)
+    for pair in failed {
+        out.missing.push(gh_place_of(pair.0.clone()))
+        if !core.is_refused(pair.1.clone()) { out.again = true }
+    }
+    let seen: Vec<(str, u32)> = []
+    let results: Vec<Result<Vec<core.WorkItem>, core.AdoError>> = std.tasks.for_n_bounded(hubs.len(), core.WIDTH) { i => try gh_my_items(hubs[i].clone()) }
+    let k: u64 = 0
+    while k < hubs.len() {
+        let hub = hubs[k].clone()
+        match results[k].clone() {
+            .Ok(items) => {
+                for i in items {
+                    let key = (i.org.lower(), i.id)
+                    if !seen.contains(key) {
+                        seen.push(key.clone())
+                        out.items.push(i.clone())
+                    }
+                }
+            }
+            .Err(error) => {
+                let quiet = core.is_expected(error.clone()) && !gh_is_chosen(found.clone(), hub.clone(), false)
+                if !quiet {
+                    out.missing.push(gh_place_of_hub(hub))
+                    if !core.is_refused(error) { out.again = true }
+                }
+            }
+        }
+        k += 1
+    }
+    out.items.sort_by({ a, b => std.text.cmp(b.changed.clone(), a.changed.clone()) })
+    out
+}
+
+priv fn gh_place_of(c: core.Connection) -> (str, str) { (c.org.clone(), c.project.clone()) }
+
+priv fn gh_place_of_hub(h: Hub) -> (str, str) { (h.connection.org.clone(), h.connection.project.clone()) }
+
+pub fn gh_item_comment(hub: Hub, value: std.json.Value) -> core.ItemComment {
+    let markdown = core.text_at(value.clone(), "/body")
+    let author = gh_login_of(gh_part(value.clone(), "/user"))
+    core.ItemComment {
+        id: gh_fold(gh_whole(value.clone(), "/id") ?? 0),
+        version: gh_revision(core.text_at(value.clone(), "/updated_at")),
+        mine: hub.is_me(author.clone()),
+        author: gh_person(author.clone()),
+        html: gh_html_of(value.clone()),
+        source: editable(markdown),
+        when: core.text_at(value, "/created_at"),
+    }
+}
+
+/// The part of a reply at `path`, or null.
+pub fn gh_part(value: std.json.Value, path: str) -> std.json.Value {
+    match core.value_at(value, path) {
+        .Some(found) => found.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// The number of the parent issue, when it is in the same repository.
+pub fn gh_parent_id(hub: Hub, issue: std.json.Value) -> Option<u32> {
+    let url = core.text_at(issue, "/parent_issue_url").lower()
+    let found: Option<u64> = try url.rfind("/issues/")
+    let .Some(at) = found else { return .None }
+    let place = url[0..at].clone()
+    let id_text = url[at + 8..url.len()].clone()
+    if !place.ends_with(Hub.at(hub, "").lower()) { return .None }
+    let parsed: Option<u64> = try std.text.parse_u64(id_text)
+    if parsed is .Some(n) && n <= 4294967295 { .Some(n.to_u32()) } else { .None }
+}
+
+/// An issue that another reply names. It can be in another repository.
+pub fn gh_reference(hub: Hub, issue: std.json.Value) -> Option<core.ItemRef> {
+    let url = core.text_at(issue.clone(), "/repository_url")
+    let parts = std.text.split(url, "/repos/")
+    let place: Option<str> = if parts.len() > 1 && !parts[1].is_empty() { .Some(parts[1].clone()) } else { .None }
+    let org = match place.clone() {
+        .Some(p) => "github:${p}",
+        .None => hub.connection.org.clone(),
+    }
+    let project = match place {
+        .Some(p) => {
+            let segments = std.text.split(p, "/")
+            if segments.len() > 1 { segments[1].clone() } else { hub.connection.project.clone() }
+        }
+        .None => hub.connection.project.clone(),
+    }
+    let same = core.same_text(org.clone(), hub.connection.org.clone())
+    let .Some(item) = gh_work_item(hub.clone(), issue) else { return .None }
+    .Some(core.ItemRef {
+        org: if same { hub.connection.org.clone() } else { org },
+        project: if same { hub.connection.project.clone() } else { project },
+        ..core.WorkItem.reference(item)
+    })
+}
+
+/// The parent of an issue, or nothing when there is none (404 or 410).
+pub fn gh_parent_of(hub: Hub, id: u32) -> Option<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let got: Result<std.json.Value, core.AdoError> = try core.RestClient.get(hub.client.clone(), Hub.at(hub, "/issues/${id}/parent"), "read parent issue")
+    match got {
+        .Ok(parent) => {
+            if parent.is_object() { .Some(parent) } else { .None }
+        }
+        .Err(error) => {
+            if gh_gone(error.clone()) { .None } else { fail error }
+        }
+    }
+}
+
+priv fn gh_gone(error: core.AdoError) -> bool { error.status == .Some(404) || error.status == .Some(410) }
+
+pub fn gh_children_of(hub: Hub, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let got: Result<Vec<std.json.Value>, core.AdoError> = try core.RestClient.list(hub.client.clone(), Hub.at(hub, "/issues/${id}/sub_issues"), "read sub-issues")
+    match got {
+        .Ok(rows) => rows,
+        .Err(error) => {
+            if gh_gone(error.clone()) { [] } else { fail error }
+        }
+    }
+}
+
+priv fn gh_row(move field: str, move old: str, move new: str) -> Option<core.FieldChange> {
+    .Some(core.FieldChange { field: field, old: old, new: new })
+}
+
+/// One change of the history of an issue, or nothing for an event that the app does not show.
+priv fn gh_change(event: std.json.Value) -> Option<core.FieldChange> {
+    let kind = core.text_at(event.clone(), "/event")
+    if kind == "closed" {
+        let reason = core.text_at(event.clone(), "/state_reason")
+        let state = if reason == "not_planned" { gh_not_planned() } else if reason == "duplicate" { gh_duplicate() } else { gh_closed() }
+        return gh_row("State", gh_open(), state)
+    }
+    if kind == "reopened" { return gh_row("State", gh_closed(), gh_open()) }
+    if kind == "renamed" { return gh_row("Title", core.text_at(event.clone(), "/rename/from"), core.text_at(event, "/rename/to")) }
+    if kind == "labeled" { return gh_row("Tags", "", core.text_at(event, "/label/name")) }
+    if kind == "unlabeled" { return gh_row("Tags", core.text_at(event, "/label/name"), "") }
+    if kind == "assigned" { return gh_row("Assignee", "", core.text_at(event, "/assignee/login")) }
+    if kind == "unassigned" { return gh_row("Assignee", core.text_at(event, "/assignee/login"), "") }
+    if kind == "milestoned" { return gh_row("Sprint", "", core.text_at(event, "/milestone/title")) }
+    if kind == "demilestoned" { return gh_row("Sprint", core.text_at(event, "/milestone/title"), "") }
+    .None
+}
+
+/// What happened to the issue, the newest first, and the issues and pull requests that name it.
+pub fn gh_timeline(hub: Hub, id: u32) -> (Vec<core.HistoryEntry>, Vec<core.ItemLink>) needs { core.Web } fails { core.AdoError } {
+    let events = core.RestClient.list(hub.client.clone(), Hub.at(hub.clone(), "/issues/${id}/timeline"), "read the history")?
+    let history: Vec<core.HistoryEntry> = []
+    let links: Vec<core.ItemLink> = []
+    for event in events {
+        if gh_change(event.clone()) is .Some(change) {
+            let author = gh_login_of(gh_part(event.clone(), "/actor"))
+            let when = core.text_at(event.clone(), "/created_at")
+            let same = history.len() > 0 && history[history.len() - 1].author == author && history[history.len() - 1].when == when
+            if same {
+                let top: Option<core.HistoryEntry> = try history.pop()
+                if top is .Some(entry) {
+                    entry.changes.push(change.clone())
+                    history.push(entry.clone())
+                }
+            } else {
+                let changes: Vec<core.FieldChange> = []
+                changes.push(change.clone())
+                history.push(core.HistoryEntry { author: author, when: when, changes: changes })
+            }
+        }
+        if core.text_at(event.clone(), "/event") == "cross-referenced" {
+            if core.value_at(event.clone(), "/source/issue") is .Some(found) {
+                let source = found.to_owned()
+                let target: Option<core.LinkTarget> = if gh_is_pull(source.clone()) {
+                    let repo = core.text_at(source.clone(), "/repository/name")
+                    let name = if repo.is_empty() { hub.connection.project.clone() } else { repo }
+                    match core.number_at(source, "/number") {
+                        .Some(n) => .Some(core.LinkTarget.PullRequest { project: name.clone(), repo: name, id: n }),
+                        .None => .None,
+                    }
+                } else {
+                    match gh_reference(hub.clone(), source) {
+                        .Some(r) => .Some(core.LinkTarget.Item(r)),
+                        .None => .None,
+                    }
+                }
+                if target is .Some(t) {
+                    let link = core.ItemLink { relation: "Mentioned in", target: t }
+                    if !links.contains(link.clone()) { links.push(link.clone()) }
+                }
+            }
+        }
+    }
+    history.reverse()
+    (history, links)
+}
+
+/// The issue of the first reader that can read it. Its errors are joined, with no line twice in a row.
+priv fn gh_first_issue(hubs: [Hub], id: u32) -> (std.json.Value, Hub) needs { core.Web } fails { core.Problem } {
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<std.json.Value, core.AdoError> = try gh_raw_issue(hub.clone(), id)
+        match got {
+            .Ok(value) => return (value, hub.clone()),
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    let unique: Vec<str> = []
+    for w in why {
+        if unique.is_empty() || unique[unique.len() - 1] != w { unique.push(w.clone()) }
+    }
+    fail core.problem(std.text.join(unique, "; "))
+}
+
+/// The comments of an issue, the oldest first, with their whole numbers. `count` is how many there are:
+/// of a long conversation only the end is read.
+pub fn gh_raw_comments(hub: Hub, id: u32, count: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let per: u64 = core.PER_PAGE
+    let last: u64 = (count.to_u64() + per - 1) / per
+    let last = if last < 1 { 1 } else { last }
+    let page: u64 = if last > 4 { last - 4 } else { 1 }
+    let out: Vec<std.json.Value> = []
+    loop {
+        let path = Hub.at(hub.clone(), "/issues/${id}/comments?per_page=${per}&page=${page}")
+        let reply = core.RestClient.get(Hub.full(hub.clone()), path, "read comments")?
+        let rows = core.list_at(reply, "")
+        let n = rows.len()
+        for r in rows { out.push(r.clone()) }
+        // Somebody can have written since the count was read.
+        if n < per || page > last { return out }
+        page += 1
+    }
+}
+
+/// The newest first, as the app shows them.
+pub fn gh_item_comments(hub: Hub, id: u32, count: u32) -> Vec<core.ItemComment> needs { core.Web } fails { core.AdoError } {
+    let raw = gh_raw_comments(hub.clone(), id, count)?
+    let out: Vec<core.ItemComment> = []
+    let k = raw.len()
+    while k > 0 {
+        k -= 1
+        out.push(gh_item_comment(hub.clone(), raw[k].clone()))
+    }
+    out
+}
+
+priv fn gh_no_values() -> Vec<std.json.Value> { [] }
+
+priv fn gh_empty_history() -> Vec<core.HistoryEntry> { [] }
+
+priv fn gh_empty_links() -> Vec<core.ItemLink> { [] }
+
+/// One issue with its parent, children, links, comments and history. The three reads that the Rust code runs
+/// in parallel run with `fork`; the history is read on this task.
+pub fn gh_load_detail(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let place = core.Project { org: wanted.org.clone(), project: wanted.project.clone(), account: wanted.account.clone() }
+    let hubs = gh_readers(found, place)?
+    let (issue, hub) = gh_first_issue(hubs, wanted.id)?
+    let item = match gh_work_item(hub.clone(), issue.clone()) {
+        .Some(found_item) => found_item,
+        .None => fail core.problem("${wanted.id} is a pull request, not an issue."),
+    }
+    let count: u32 = core.number_at(issue.clone(), "/comments") ?? 0
+    let has_children = match core.value_at(issue.clone(), "/sub_issues_summary/total") {
+        .Some(total) => total.as_u64() != .Some(0),
+        .None => true,
+    }
+    let id = item.id
+    let (comments, parent, children, past) = scope {
+        let comments_task = fork { gh_item_comments(hub.clone(), id, count)? }
+        let parent_task = fork { gh_parent_of(hub.clone(), id)? }
+        let children_task = fork { if has_children { gh_children_of(hub.clone(), id)? } else { gh_no_values() } }
+        let past: Result<(Vec<core.HistoryEntry>, Vec<core.ItemLink>), core.AdoError> = try gh_timeline(hub.clone(), id)
+        let comments = std.tasks.Task.join(move comments_task)
+        let parent = std.tasks.Task.join(move parent_task)
+        let children = std.tasks.Task.join(move children_task)
+        (comments, parent, children, past)
+    }
+    let errors: Vec<str> = []
+    if !hub.is_me(wanted.account.clone()) && !wanted.account.is_empty() {
+        errors.push("read with ${hub.login}; ${wanted.account} could not read it")
+    }
+    let (history, links) = match past {
+        .Ok(pair) => pair,
+        .Err(error) => {
+            let line = core.AdoError.text(error)
+            if !errors.contains(line.clone()) { errors.push(line.clone()) }
+            (gh_empty_history(), gh_empty_links())
+        }
+    }
+    let comment_rows: Vec<core.ItemComment> = match comments {
+        .Ok(rows) => rows,
+        .Err(error) => {
+            let line = core.AdoError.text(error)
+            if !errors.contains(line.clone()) { errors.push(line.clone()) }
+            []
+        }
+    }
+    let parent_found: Option<std.json.Value> = match parent {
+        .Ok(p) => p,
+        .Err(error) => {
+            let line = core.AdoError.text(error)
+            if !errors.contains(line.clone()) { errors.push(line.clone()) }
+            .None
+        }
+    }
+    let child_rows: Vec<std.json.Value> = match children {
+        .Ok(rows) => rows,
+        .Err(error) => {
+            let line = core.AdoError.text(error)
+            if !errors.contains(line.clone()) { errors.push(line.clone()) }
+            []
+        }
+    }
+    let parent_ref: Option<core.ItemRef> = match parent_found {
+        .Some(p) => gh_reference(hub.clone(), p),
+        .None => .None,
+    }
+    let children_refs: Vec<core.ItemRef> = []
+    for c in child_rows {
+        if gh_reference(hub.clone(), c) is .Some(r) { children_refs.push(r.clone()) }
+    }
+    let comments_out: Vec<core.Comment> = []
+    for c in comment_rows {
+        comments_out.push(core.Comment { author: c.author.name.clone(), body: c.html.clone(), when: c.when.clone() })
+    }
+    core.ItemDetail { item: item, parent: parent_ref, children: children_refs, links: links, comments: comments_out, history: history, errors: errors }
+}

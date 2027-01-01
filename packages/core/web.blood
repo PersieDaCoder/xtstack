@@ -1,0 +1,201 @@
+/// One door to the network. Everything that reads or writes a service goes through `Web`.
+///
+/// `Web.Live` sends. The layers above it keep replies: `Web.Cached`, `Web.Reuse` and `Web.Shared`.
+/// A test gives its own layer and sends nothing.
+namespace core
+
+@derive(Eq, Hash, Copy, Show)
+pub enum Method { Get, Post, Patch, Put, Delete }
+
+/// The `User-Agent` of requests to other services than Azure DevOps.
+pub const AGENT: str = "XTStack"
+
+@derive(Eq)
+pub struct Header { pub name: str, pub value: str }
+
+pub struct HttpRequest {
+    pub method: Method
+    pub url: str
+    pub headers: Vec<Header>
+    pub body: Option<Vec<u8>> = .None
+    pub max_bytes: u64
+}
+
+/// The value of the first header with this name.
+pub fn HttpRequest.header(r: HttpRequest, name: str) -> Option<str> {
+    for h in r.headers { if same_text(h.name, name) { return .Some(h.value.clone()) } }
+    .None
+}
+
+/// A request to another service. What is kept for Azure DevOps says nothing about it.
+pub fn HttpRequest.is_foreign(r: HttpRequest) -> bool { (r.header("User-Agent") ?? "") == AGENT }
+
+/// The address without its query.
+pub fn HttpRequest.path(r: HttpRequest) -> str { before(r.url, "?") }
+
+pub struct HttpResponse {
+    pub status: u16
+    pub content_type: str = ""
+    pub retry_after: Option<u64> = .None
+    pub body: Vec<u8> = []
+    pub too_large: bool = false
+}
+
+/// No reply came. `reason` is for the user.
+pub struct SendError { pub reason: str }
+
+/// The part of `text` before the first `mark`, or all of it.
+pub fn before(text: str, mark: str) -> str {
+    let at = text.find(mark) catch { NotFound { .. } => { return text.clone() } }
+    text[0..at].clone()
+}
+
+/// The part of `text` after the first `mark`. `.None` without the mark.
+pub fn after(text: str, mark: str) -> Option<str> {
+    let at = text.find(mark) catch { NotFound { .. } => { return .None } }
+    .Some(text[at + mark.len()..].clone())
+}
+
+/// A reply that was read before, as JSON, with what is kept of the work item sync.
+pub struct KeptItem { pub id: u64, pub value: std.json.Value }
+
+pub shareable service Web {
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError }
+    fn pause(seconds: u64)
+
+    /// What this process already read and may use again for a short time. Only the same token gets it.
+    fn recall(_topic: str, _about: str, _token: Secret) -> Option<str> { .None }
+    fn remember(_topic: str, _about: str, _token: Secret, _keep_ms: i64, _json: str) {}
+    fn disown(_token: Secret) {}
+
+    /// Seconds that a service asked a client to wait that does not sleep by itself.
+    fn note_wait(_who: str, _seconds: u64) {}
+    fn take_wait(_who: str) -> Option<u64> { .None }
+
+    /// Drops everything kept, because an account or a token changed.
+    fn forget() {}
+    /// Drops the data that was read, so that the next read asks the server. Who is signed in stays.
+    fn stale() {}
+
+    /// The incremental work item sync. Off unless `Web.Cached` syncs.
+    fn syncs() -> bool { false }
+    fn sync_off(_key: str) -> bool { true }
+    fn sync_mark(_key: str) -> Option<str> { .None }
+    fn sync_advance(_key: str, _org: str, _token: str, _changed: Vec<u64>) -> u64 { 0 }
+    fn sync_lose(_key: str, _org: str, _off: bool) {}
+    fn sync_list(_key: str, _version: u64) -> Option<Vec<u64>> { .None }
+    fn sync_keep_list(_key: str, _version: u64, _ids: Vec<u64>) {}
+    fn sync_epoch() -> u64 { 0 }
+    fn sync_items(_key: str, _ids: Vec<u64>) -> Vec<KeptItem> { [] }
+    fn sync_keep_items(_key: str, _epoch: u64, _values: Vec<std.json.Value>) {}
+    fn sync_save() {}
+}
+
+/// One read of `T` that stays for `keep_ms`.
+pub fn remembered<T: std.Json + std.Clone>(client: Client, topic: str, about: str, keep_ms: i64, read: () -> T fails E) -> T needs { Web } fails E {
+    let key = "${client.org}/$about".lower()
+    if Web.recall(topic, key, client.token) is .Some(text) {
+        if (try std.json.decode<T>(text)) is .Ok(value) { return value.clone() }
+    }
+    let value = read()?
+    Web.remember(topic, key, client.token, keep_ms, std.json.encode(value))
+    value
+}
+
+priv struct Memo { topic: str, about: str, token: Secret, until: i64, json: str }
+
+priv struct AskedWait { who: str, seconds: u64 }
+
+priv struct LiveState { memos: Vec<Memo> = [], waits: Vec<AskedWait> = [] }
+
+/// A body that grows by 64 KiB each second is the slowest one that is still good.
+priv const SLOWEST_UPLOAD: u64 = 65536
+
+priv fn reason_of(e: http.ClientError) -> str { e.describe() }
+
+priv fn to_http(m: Method) -> http.Method {
+    match m { .Get => .Get, .Post => .Post, .Patch => .Patch, .Put => .Put, .Delete => .Delete }
+}
+
+/// Up to one chunk more than `max_bytes`, so the caller sees that there was more.
+priv fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> Vec<u8> needs { http.Client } fails { http.ClientError } {
+    let body: Vec<u8> = []
+    let done = false
+    while !done && body.len() <= max_bytes {
+        let chunk = http.Client.read_body(mut handle, 65536)?
+        done = chunk.done
+        body.append_copy(chunk.data)
+    }
+    body
+}
+
+priv fn send_live(request: HttpRequest) -> HttpResponse needs { http.Client } fails { SendError } {
+    try {
+        let size = if request.body is .Some(b) { b.len() } else { 0 }
+        let total = (60 + size / SLOWEST_UPLOAD) * 1000
+        let r = http.ClientRequest.new(to_http(request.method), request.url)
+            .with_timeout(http.ClientTimeout { total_ms: total, headers_ms: total })
+            .with_max_response_bytes(request.max_bytes + 1)
+        for h in request.headers { r = (move r).with_header(h.name, h.value)? }
+        if request.body is .Some(b) { r = (move r).with_bytes_body(b.clone()) }
+        let opened = http.Client.open(r)?
+        let (status, headers, handle) = (move opened).into_parts()
+        let content_type = headers.get("content-type") ?? ""
+        let retry_after = (headers.get("retry-after") ?? "").trim()
+        let wait: Option<u64> = try std.num.parse_u64(retry_after)
+        let got = try read_body(mut handle, request.max_bytes)
+        (move handle).close_quiet()
+        let body = (move got)?
+        let too_large = body.len() > request.max_bytes
+        if too_large { body.truncate(request.max_bytes) }
+        HttpResponse { status, content_type, retry_after: wait, body, too_large }
+    } catch {
+        http.ClientError.Request { method, url, kind } => fail SendError { reason: reason_of(.Request { method, url, kind }) },
+        http.ClientError.Response { method, url, status, headers, body, kind } => fail SendError { reason: reason_of(.Response { method, url, status, headers, body, kind }) },
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail SendError { reason: "a header of the request is not valid" },
+    }
+}
+
+priv fn live_state() -> std.sync.Mutex<LiveState> { std.sync.Mutex.new(LiveState {}) }
+
+pub layer Web.Live: Web needs { http.Client, std.sys.Clock } {
+    let state: std.sync.Mutex<LiveState> = live_state()
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } { send_live(request)? }
+
+    fn pause(seconds: u64) { std.time.sleep(std.time.seconds(seconds.to_i64())) }
+
+    fn recall(topic: str, about: str, token: Secret) -> Option<str> {
+        let now = now_ms()
+        state.with { mut s =>
+            for m in s.memos { if m.topic == topic && m.about == about && m.until > now && m.token.same(token) { return .Some(m.json.clone()) } }
+            .None
+        }
+    }
+
+    fn remember(topic: str, about: str, token: Secret, keep_ms: i64, json: str) {
+        let now = now_ms()
+        state.with { mut s =>
+            s.memos.retain { m => m.until > now && !(m.topic == topic && m.about == about && m.token.same(token)) }
+            s.memos.push(Memo { topic: topic.clone(), about: about.clone(), token: token.clone(), until: now + keep_ms, json: json.clone() })
+        }
+    }
+
+    fn disown(token: Secret) { state.with { mut s => s.memos.retain { m => !m.token.same(token) } } }
+
+    fn note_wait(who: str, seconds: u64) {
+        state.with { mut s =>
+            for w in mut s.waits { if w.who == who { w.seconds = std.num.max(w.seconds, seconds); return } }
+            s.waits.push(AskedWait { who: who.clone(), seconds })
+        }
+    }
+
+    fn take_wait(who: str) -> Option<u64> {
+        state.with { mut s =>
+            match s.waits.find_index({ w => w.who == who }) {
+                .Some(i) => { let n = s.waits[i].seconds; s.waits.retain { w => w.who != who }; .Some(n) },
+                .None => .None,
+            }
+        }
+    }
+}

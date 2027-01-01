@@ -1,0 +1,130 @@
+namespace gui
+
+test "local pictures are found and dropped" {
+    let html = r#"<p>local:9 is text</p><img src="local:3" alt="a.png"><img src="https://x/1.png"><p>b</p>"#
+    assert shot_local_ids(html) == ["local:3"]
+    assert shot_local_ids("![a.png](local:12) and local:4") == ["local:12"]
+    assert drop_local(html) == (r#"<p>local:9 is text</p><img src="https://x/1.png"><p>b</p>"#, 1)
+    assert drop_local_marks("see ![a](local:2) and ![b](https://x/b.png)") == ("see  and ![b](https://x/b.png)", 1)
+}
+
+/// The first bytes of a PNG file of 3 by 2 points.
+priv fn shot_test_png() -> Vec<u8> {
+    [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 2u8].to_vec()
+}
+
+priv fn shot_test_app() -> App { App.empty(.Demo, core.Day { days: 20000 }) }
+
+test "only bytes that name a size are a picture that can be shown" {
+    let s = shot_test_app()
+    let tx = Tx {}
+    let good = s.add_shot("a.PNG", shot_test_png(), mut tx)
+    let bad = s.add_shot("b.png", std.bytes.of_str("no picture"), mut tx)
+    let other = s.add_shot("notes.txt", std.bytes.of_str("text"), mut tx)
+    assert good == "local:1" && bad == "local:2" && other == "local:3"
+    assert s.picture(good).is_some()
+    let .Some(found) = s.picture(good) else { return }
+    assert found.w == 3u32 && found.h == 2u32
+    assert s.picture(bad).is_none() && s.picture(other).is_none()
+    s.keep_avatar(" Kim Example ", shot_test_png(), mut tx)
+    assert s.avatar("kim example").is_some()
+    assert s.pictures().len() == 2
+    for i in 0..100 { s.keep_picture("https://x/$i.png", shot_test_png(), mut tx) }
+    assert s.picture(good).is_some()
+    assert s.avatar("kim example").is_none()
+    assert s.pictures().len() < 97
+}
+
+test "a write waits for each pasted picture and then holds its address" {
+    let s = shot_test_app()
+    let tx = Tx {}
+    let id = s.add_shot("a.png", shot_test_png(), mut tx)
+    let place = core.Project { org: "acme", project: "P", account: "me" }
+    let spot = core.Spot { place, id: 7 }
+    let write = core.Write.Comment { spot: spot.clone(), html: "<p>see ![a.png]($id)</p>" }
+    let sent = s.first_upload(mut write)?
+    assert sent.is_some()
+    let .Some((waits, upload)) = sent else { return }
+    assert waits == id
+    assert upload is .UploadFile { .. }
+    assert write == core.Write.Comment { spot: spot.clone(), html: "<p>see <img src=\"$id\" alt=\"a.png\"></p>" }
+    s.sent_shot(id, "https://x/_apis/a.png", mut tx)
+    assert s.first_upload(mut write)?.is_none()
+    assert write == core.Write.Comment { spot, html: "<p>see <img src=\"https://x/_apis/a.png\" alt=\"a.png\"></p>" }
+    assert s.picture("https://x/_apis/a.png").is_some()
+}
+
+test "a picture that is gone stops the write" {
+    let s = shot_test_app()
+    let place = core.Project { org: "acme", project: "P", account: "me" }
+    let write = core.Write.Comment { spot: core.Spot { place, id: 7 }, html: "<img src=\"local:9\">" }
+    let text = match try s.first_upload(mut write) {
+        .Ok(_) => "",
+        .Err(e) => e.text.clone(),
+    }
+    assert text == "A pasted picture is not in memory any more. Delete it from the text and paste it again."
+}
+
+test "a pasted picture stands in the text of a new item" {
+    let s = shot_test_app()
+    let tx = Tx {}
+    s.create = .Some(NewItem {})
+    assert !s.paste_into(.NewDescription, Pasted { text: "words", image: .Some(shot_test_png()) }, mut tx)
+    assert s.paste_into(.NewDescription, Pasted { image: .Some(shot_test_png()) }, mut tx)
+    assert s.create.is_some()
+    let .Some(form) = s.create else { return }
+    assert form.description.value.starts_with("![screenshot-")
+    assert form.description.value.ends_with(".png](local:1)")
+}
+
+test "the host reads the files that a paste names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shots")?
+        std.sys.Fs.write("/shots/a.png", shot_test_png())?
+        std.sys.Fs.write("/shots/n.txt", std.bytes.of_str("n"))?
+        let s = shot_test_app()
+        let tx = Tx {}
+        s.create = .Some(NewItem {})
+        assert s.paste_into(.NewCriteria, Pasted { files: ["/shots/a.png", "/shots/n.txt"] }, mut tx)
+        s.read_file_orders(mut tx)
+        assert s.notice == .Some("Only pictures go into the text. Use Attach files for the other files.")
+        assert s.create.is_some()
+    let .Some(form) = s.create else { return }
+        assert form.criteria.value == "![a.png](local:1)"
+        let gone = read_picked("/no/such.png")
+        assert gone.name == "such.png"
+        assert gone.got.err() == .Some("No such file or directory (os error 2)")
+        assert read_picked("/shots").got.err() == .Some("this is not a file.")
+    }
+}
+
+test "a mention shows the name of the person" {
+    let s = shot_test_app()
+    let id = "0a1b2c3d-0000-1111-2222-333344445555"
+    s.library.people.insert("kim", core.Person { id: id.clone(), name: "Kim Example", unique: "kim" })
+    assert s.name_mentions("hi @<$id>, @<short> @<FFFFFFFF-0000-1111-2222-333344445555>!") == "hi @Kim Example, @<short> @someone!"
+}
+
+test "a service without files says so" {
+    let s = shot_test_app()
+    let tx = Tx {}
+    assert s.takes_files(.Some("acme"), mut tx)
+    assert !s.takes_files(.Some("github:acme"), mut tx)
+    assert s.notice == .Some("XTStack cannot send files or pictures to GitHub. Add them in GitHub.")
+}
+
+test "only the HTML values of the edits are changed" {
+    let edits: Vec<core.FieldEdit> = [
+        core.FieldEdit { field: "a", value: .Some(.Text("x")) },
+        core.FieldEdit { field: "b", value: .Some(.Html("<p>y</p><img src=\"local:1\">")) },
+    ]
+    let gone: u64 = 0
+    html_of(mut edits, { text =>
+        let (html, count) = drop_local(text)
+        gone += count
+        text = html
+    })
+    assert gone == 1
+    assert edits[0].value == .Some(.Text("x"))
+    assert edits[1].value == .Some(.Html("<p>y</p>"))
+}

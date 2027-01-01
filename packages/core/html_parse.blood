@@ -1,0 +1,435 @@
+/// Ported from `html.rs`: the tokenizer (what html5ever's tokenizer gave the Rust code:
+/// character references, raw text elements, comments and bogus markup) and the allow-list
+/// sanitizer that ammonia did, with a small tree repair (a stack of open elements and implied
+/// end tags). Security: everything that is not on the allow-list is dropped, script and style
+/// content is dropped, and links and images must use an allowed scheme.
+namespace core
+
+pub struct HtmlTagScan { pub name: str, pub attrs: Vec<(str, str)>, pub end: u64 }
+
+pub const HTML_SANITIZE_TAGS: str = "a abbr acronym area article aside b bdi bdo blockquote br center cite code col colgroup data dd del details dfn div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hgroup hr i img ins kbd li map mark nav ol p pre q rp rt rtc ruby s samp small span strike strong sub summary sup table tbody td th thead time tr tt u ul var wbr"
+pub const HTML_SANITIZE_SCHEMES: str = "http https mailto"
+pub const HTML_SANITIZE_GENERIC: str = "lang title"
+
+/// WHATWG ASCII whitespace: space, tab, LF, FF, CR.
+pub fn html_is_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 12 || b == 13 }
+
+pub fn html_is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+pub fn html_lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether the space-separated `list` has `name` as one word.
+pub fn html_in_list(list: str, name: str) -> bool { list.split(" ").contains(name) }
+
+/// Whether `src` has `name` at `at`, in any ASCII case. `name` must be lower case.
+priv fn html_name_at(src: str, at: u64, name: str) -> bool {
+    if at + name.len() > src.len() { return false }
+    let k: u64 = 0
+    while k < name.len() {
+        if html_lower_byte(src.byte(at + k)) != name.byte(k) { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn html_find_byte(src: str, from: u64, b: u8) -> Option<u64> {
+    let i = from
+    while i < src.len() {
+        if src.byte(i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The index just after the first `b` at or after `from`, or the end of `src`.
+priv fn html_past_byte(src: str, from: u64, b: u8) -> u64 {
+    match html_find_byte(src, from, b) {
+        .Some(p) => p + 1,
+        .None => src.len(),
+    }
+}
+
+/// The index of the first `-->` at or after `from`, or none.
+priv fn html_find_comment_end(src: str, from: u64) -> Option<u64> {
+    let i = from
+    while i + 3 <= src.len() {
+        if std.text.matches_at(src, i, "-->") { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Raw text elements keep their text as it is (0 is not raw; 1 is raw; 2 decodes references).
+pub fn html_text_mode(name: str) -> u8 {
+    if name == "script" || name == "style" || name == "xmp" || name == "iframe" || name == "noembed" || name == "noframes" {
+        1
+    } else if name == "title" || name == "textarea" {
+        2
+    } else {
+        0
+    }
+}
+
+priv fn html_has_attr(attrs: Vec<(str, str)>, name: str) -> bool {
+    let i: u64 = 0
+    while i < attrs.len() {
+        if attrs.get_view(i) is .Some(a) && a.0 == name { return true }
+        i += 1
+    }
+    false
+}
+
+/// The start tag at `at` (which is `<` and a letter), or none when the input ends inside it.
+/// The name and the attribute names are lower case. A repeated attribute keeps its first value.
+priv fn html_scan_start(src: str, at: u64) -> Option<HtmlTagScan> {
+    let n = src.len()
+    let i = at + 1
+    let name_from = i
+    while i < n && !html_is_space(src.byte(i)) && src.byte(i) != '/' && src.byte(i) != '>' { i += 1 }
+    let name = src[name_from..i].lower()
+    let attrs: Vec<(str, str)> = []
+    loop {
+        while i < n && (html_is_space(src.byte(i)) || src.byte(i) == '/') { i += 1 }
+        if i >= n { return .None }
+        if src.byte(i) == '>' { return .Some(HtmlTagScan { name, attrs, end: i + 1 }) }
+        let attr_from = i
+        i += 1
+        while i < n && !html_is_space(src.byte(i)) && src.byte(i) != '/' && src.byte(i) != '>' && src.byte(i) != '=' { i += 1 }
+        let attr_name = src[attr_from..i].lower()
+        let j = i
+        while j < n && html_is_space(src.byte(j)) { j += 1 }
+        let value = ""
+        if j < n && src.byte(j) == '=' {
+            j += 1
+            while j < n && html_is_space(src.byte(j)) { j += 1 }
+            if j >= n { return .None }
+            let q = src.byte(j)
+            if q == '"' || q == '\'' {
+                let value_from = j + 1
+                let k = value_from
+                while k < n && src.byte(k) != q { k += 1 }
+                if k >= n { return .None }
+                value = src[value_from..k].clone()
+                i = k + 1
+            } else {
+                let k = j
+                while k < n && !html_is_space(src.byte(k)) && src.byte(k) != '>' { k += 1 }
+                if k >= n { return .None }
+                value = src[j..k].clone()
+                i = k
+            }
+            value = html.decode_entities_in(value.clone(), html.DecodeContext.Attribute)
+        }
+        if !html_has_attr(attrs, attr_name) { attrs.push((attr_name, value)) }
+    }
+}
+
+/// The index of the `</name` that ends a raw text element, or none.
+priv fn html_find_end_tag(src: str, from: u64, name: str) -> Option<u64> {
+    let i = from
+    while i < src.len() {
+        let p = match html_find_byte(src, i, '<') {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        if p + 1 < src.len() && src.byte(p + 1) == '/' && html_name_at(src, p + 2, name) {
+            let after = p + 2 + name.len()
+            if after < src.len() && (html_is_space(src.byte(after)) || src.byte(after) == '/' || src.byte(after) == '>') {
+                return .Some(p)
+            }
+        }
+        i = p + 1
+    }
+    .None
+}
+
+/// Splits markup into tokens the way html5ever's tokenizer reports them: lower-case names,
+/// decoded text and attribute values, and no comments, doctypes or processing instructions.
+pub fn html_tokens(input: str) -> Vec<HtmlToken> {
+    let src = input.replace("\r\n", "\n").replace("\r", "\n")
+    let n = src.len()
+    let out: Vec<HtmlToken> = []
+    let text_from: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        if src.byte(at) != '<' {
+            at += 1
+            continue
+        }
+        let c1: u8 = if at + 1 < n { src.byte(at + 1) } else { 0 }
+        if html_is_letter(c1) {
+            if at > text_from { out.push(HtmlToken.Text(html.decode_entities_in(src[text_from..at].clone(), html.DecodeContext.Data))) }
+            let .Some(tag) = html_scan_start(src, at) else {
+                text_from = n
+                break
+            }
+            let mode = html_text_mode(tag.name)
+            let name = tag.name.clone()
+            out.push(HtmlToken.Start(name.clone(), tag.attrs))
+            at = tag.end
+            text_from = at
+            if mode != 0 {
+                let stop = match html_find_end_tag(src, at, name) {
+                    .Some(p) => p,
+                    .None => n,
+                }
+                if stop > at {
+                    let raw = src[at..stop].clone()
+                    if mode == 2 {
+                        out.push(HtmlToken.Text(html.decode_entities_in(raw, html.DecodeContext.Data)))
+                    } else {
+                        out.push(HtmlToken.Text(raw.clone()))
+                    }
+                }
+                at = stop
+                text_from = at
+            }
+        } else if c1 == '/' && at + 2 < n && html_is_letter(src.byte(at + 2)) {
+            if at > text_from { out.push(HtmlToken.Text(html.decode_entities_in(src[text_from..at].clone(), html.DecodeContext.Data))) }
+            let name_from = at + 2
+            let j = name_from
+            while j < n && !html_is_space(src.byte(j)) && src.byte(j) != '/' && src.byte(j) != '>' { j += 1 }
+            let name = src[name_from..j].lower()
+            let .Some(gt) = html_find_byte(src, j, '>') else {
+                text_from = n
+                break
+            }
+            out.push(HtmlToken.End(name))
+            at = gt + 1
+            text_from = at
+        } else if c1 == '/' && at + 2 < n && src.byte(at + 2) == '>' {
+            if at > text_from { out.push(HtmlToken.Text(html.decode_entities_in(src[text_from..at].clone(), html.DecodeContext.Data))) }
+            at += 3
+            text_from = at
+        } else if c1 == '/' && at + 2 < n {
+            if at > text_from { out.push(HtmlToken.Text(html.decode_entities_in(src[text_from..at].clone(), html.DecodeContext.Data))) }
+            at = html_past_byte(src, at + 2, '>')
+            text_from = at
+        } else if c1 == '!' {
+            if at > text_from { out.push(HtmlToken.Text(html.decode_entities_in(src[text_from..at].clone(), html.DecodeContext.Data))) }
+            if std.text.matches_at(src, at, "<!--") {
+                if at + 4 < n && src.byte(at + 4) == '>' {
+                    at += 5
+                } else if at + 5 < n && src.byte(at + 4) == '-' && src.byte(at + 5) == '>' {
+                    at += 6
+                } else {
+                    at = match html_find_comment_end(src, at + 4) {
+                        .Some(p) => p + 3,
+                        .None => n,
+                    }
+                }
+            } else {
+                at = html_past_byte(src, at + 2, '>')
+            }
+            text_from = at
+        } else if c1 == '?' {
+            if at > text_from { out.push(HtmlToken.Text(html.decode_entities_in(src[text_from..at].clone(), html.DecodeContext.Data))) }
+            at = html_past_byte(src, at + 1, '>')
+            text_from = at
+        } else {
+            at += 1
+        }
+    }
+    if text_from < n {
+        out.push(HtmlToken.Text(html.decode_entities_in(src[text_from..n].clone(), html.DecodeContext.Data)))
+    }
+    out
+}
+
+pub struct HtmlSanitizer { pub out: str, pub stack: Vec<str>, pub skipping: str }
+
+/// The nearest open element called `name` (counted from the top of the stack), or none.
+priv fn html_stack_last(stack: Vec<str>, name: str) -> Option<u64> {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The nearest open element whose name is one of the space-separated `names`.
+priv fn html_stack_last_in(stack: Vec<str>, names: str) -> Option<u64> {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if html_in_list(names, stack[i]) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a list (ul or ol) is open above `from`.
+priv fn html_stack_list_above(stack: Vec<str>, from: u64) -> bool {
+    let i = from + 1
+    while i < stack.len() {
+        if stack[i] == "ul" || stack[i] == "ol" { return true }
+        i += 1
+    }
+    false
+}
+
+/// Closes the open elements from `index` up, writing their end tags.
+priv fn html_sanitize_cut(mut s: HtmlSanitizer, index: u64) {
+    while s.stack.len() > index {
+        let top: Option<str> = try s.stack.pop()
+        match top {
+            .Some(t) => s.out.push("</${t}>"),
+            .None => break,
+        }
+    }
+}
+
+/// Tree repair: the start tag `name` ends the open elements it may not sit inside.
+priv fn html_sanitize_implied(mut s: HtmlSanitizer, name: str) {
+    if html_in_list("address article aside blockquote center div dl fieldset figure footer h1 h2 h3 h4 h5 h6 header hgroup hr main nav ol p pre section table ul details summary", name) {
+        if html_stack_last(s.stack, "p") is .Some(p) { html_sanitize_cut(mut s, p) }
+    }
+    if name == "li" {
+        if html_stack_last(s.stack, "li") is .Some(li) {
+            if !html_stack_list_above(s.stack, li) { html_sanitize_cut(mut s, li) }
+        }
+    }
+    if name == "td" || name == "th" {
+        if html_stack_last_in(s.stack, "td th") is .Some(cell) { html_sanitize_cut(mut s, cell) }
+    }
+    if name == "tr" {
+        if html_stack_last(s.stack, "tr") is .Some(row) { html_sanitize_cut(mut s, row) }
+    }
+}
+
+/// The attributes ammonia keeps on a tag, besides the generic ones.
+priv fn html_sanitize_attrs_of(tag: str) -> str {
+    match tag {
+        "a" => "href hreflang",
+        "bdo" => "dir",
+        "blockquote" => "cite",
+        "col" => "align char charoff span",
+        "colgroup" => "align char charoff span",
+        "del" => "cite datetime",
+        "hr" => "align size width",
+        "img" => "align alt height src width",
+        "ins" => "cite datetime",
+        "ol" => "start",
+        "q" => "cite",
+        "table" => "align char charoff summary",
+        "tbody" => "align char charoff",
+        "td" => "align char charoff colspan headers rowspan",
+        "tfoot" => "align char charoff",
+        "th" => "align char charoff colspan headers rowspan scope",
+        "thead" => "align char charoff",
+        "tr" => "align char charoff",
+        _ => "",
+    }
+}
+
+/// Attributes whose value is a link and must pass the scheme check.
+priv fn html_sanitize_is_link(tag: str, attr: str) -> bool {
+    match tag {
+        "a" => attr == "href",
+        "img" => attr == "src",
+        "blockquote" | "del" | "ins" | "q" => attr == "cite",
+        _ => false,
+    }
+}
+
+priv fn html_sanitize_attrs(mut s: HtmlSanitizer, tag: str, attrs: Vec<(str, str)>) {
+    let i: u64 = 0
+    while i < attrs.len() {
+        let pair = attrs.get_cloned(i) ?? ("", "")
+        i += 1
+        let attr = pair.0
+        let value = pair.1
+        if !html_in_list(html_sanitize_attrs_of(tag), attr) && !html_in_list(HTML_SANITIZE_GENERIC, attr) { continue }
+        if html_sanitize_is_link(tag, attr) {
+            let ok = match html_scheme(value) {
+                .Some(scheme) => html_in_list(HTML_SANITIZE_SCHEMES, scheme),
+                .None => false,
+            }
+            if !ok { continue }
+        }
+        if tag == "img" && attr == "src" && !html_is_ado_image(value) { continue }
+        s.out.push(" ${attr}=\"${html_escape_attr(value)}\"")
+    }
+}
+
+/// The text with the characters that are special in text, as html5ever writes it.
+pub fn html_escape_text(value: str) -> str {
+    value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\u{00A0}", "&nbsp;")
+}
+
+/// The value with the characters that are special in an attribute, as html5ever writes it.
+pub fn html_escape_attr(value: str) -> str {
+    value.replace("&", "&amp;").replace("\"", "&quot;").replace("\u{00A0}", "&nbsp;")
+}
+
+/// A URL without the tab and line breaks, and without the control characters at either end.
+priv fn html_url_clean(src: str) -> str {
+    let s = ""
+    for c in src.chars() {
+        if c != 9 && c != 10 && c != 13 { s.push_scalar(c) }
+    }
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && s.byte(from) <= 32 { from += 1 }
+    while to > from && s.byte(to - 1) <= 32 { to -= 1 }
+    s[from..to].clone()
+}
+
+/// Whether the image is on Azure DevOps over https (dev.azure.com or a visualstudio.com host).
+pub fn html_is_ado_image(src: str) -> bool {
+    let lower = html_url_clean(src).lower()
+    if !lower.starts_with("https://") { return false }
+    let rest = lower[8..].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '\\' && rest.byte(end) != '?' && rest.byte(end) != '#' { end += 1 }
+    let authority = rest[..end].clone()
+    let host_port = authority.clone()
+    let at = authority.len()
+    while at > 0 && authority.byte(at - 1) != '@' { at -= 1 }
+    if at > 0 { host_port = authority[at..].clone() }
+    if host_port.starts_with("[") { return false }
+    let host = host_port.clone()
+    if html_find_byte(host_port.clone(), 0, ':') is .Some(colon) {
+        let port = host_port[colon + 1..].clone()
+        if html_number(port, 65535).is_none() { return false }
+        host = host_port[..colon].clone()
+    }
+    host == "dev.azure.com" || (host.ends_with(".visualstudio.com") && host.len() > 17)
+}
+
+/// Sanitizes HTML for display: keeps the allow-listed elements and attributes, drops the rest (keeping the
+/// text of dropped elements) and the content of script and style, closes what is open, and escapes the text.
+pub fn html_sanitize(src: str) -> str {
+    let s = HtmlSanitizer { out: "", stack: [], skipping: "" }
+    for token in html_tokens(src) {
+        match token {
+            .Start(name, attrs) => {
+                if s.skipping.len() > 0 { continue }
+                if name == "script" || name == "style" {
+                    s.skipping = name.clone()
+                    continue
+                }
+                if !html_in_list(HTML_SANITIZE_TAGS, name) { continue }
+                html_sanitize_implied(mut s, name)
+                s.out.push("<${name}")
+                html_sanitize_attrs(mut s, name, attrs)
+                if name == "a" { s.out.push(" rel=\"noopener noreferrer\"") }
+                s.out.push(">")
+                if !html_in_list(HTML_VOID, name) { s.stack.push(name.clone()) }
+            }
+            .End(name) => {
+                if s.skipping.len() > 0 {
+                    if name == s.skipping { s.skipping = "" }
+                    continue
+                }
+                if !html_in_list(HTML_SANITIZE_TAGS, name) || html_in_list(HTML_VOID, name) { continue }
+                if html_stack_last(s.stack.clone(), name) is .Some(index) { html_sanitize_cut(mut s, index) }
+            }
+            .Text(value) => {
+                if s.skipping.len() == 0 { s.out.push(html_escape_text(value)) }
+            }
+        }
+    }
+    html_sanitize_cut(mut s, 0)
+    s.out
+}

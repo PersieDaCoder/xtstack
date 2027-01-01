@@ -1,0 +1,178 @@
+/// What a service must do to work in XTStack. One service per provider; the app chooses one by the `Provider` of an `org`.
+///
+/// `found` holds only the connections of that service. An answer uses the types of `model.blood`, so no
+/// screen knows which service it shows. What a service does not have answers with a plain reason.
+///
+/// The trait of the Rust app becomes enum dispatch, not a service per provider: a service layer is chosen
+/// once per `provide`, but one run may read Azure DevOps, GitHub and Jira together. So each provider package
+/// has these plain functions, with the same names, and the dispatching layer (`Connector.Route`, written in the
+/// app package that depends on all of them) matches on `Provider.of(org)` and calls one of them.
+///
+/// The functions that the package `github` (and `gitlab`, `jira`) must have, with these exact signatures:
+///
+/// ```
+/// pub fn provider() -> Provider
+/// pub fn verify(asked: Asked) -> Verdict fails { Trouble } needs { Web }
+/// pub fn snapshot(found: Import, early: Option<fn(Snapshot)>) -> Snapshot needs { Web, std.tasks.Tasks }
+/// pub fn items(found: Import, skip: [str]) -> ItemLists needs { Web, std.tasks.Tasks }
+/// pub fn home(found: Import, ask: HomeAsk) -> HomeLoad needs { Web, std.tasks.Tasks }
+/// pub fn pulse(found: Import, ask: PulseAsk) -> Pulse needs { Web }
+/// pub fn pr_detail(found: Import, pr: PullRequest, limits: Limits) -> PrDetail fails { Problem } needs { Web }
+/// pub fn item_detail(found: Import, wanted: ItemRef) -> ItemDetail fails { Problem } needs { Web }
+/// pub fn answer(found: Import, request: Request) -> Reply fails { Problem } needs { Web }
+/// pub fn read(found: Import, read: Read) -> Data fails { Problem } needs { Web }
+/// pub fn write(found: Import, write: Write, reviewed: i64) -> Receipt fails { WriteError } needs { Web }
+/// ```
+///
+/// `provider()` names the service. A service without pull requests returns `has_no(provider(), "pull requests")`
+/// from `pr_detail`; `has_no` below gives the plain sentence. `early` gets the lists before the slow
+/// part of a snapshot is read. `reviewed` is the time (in milliseconds) that the user saw the item, for a conflict check.
+///
+/// The Desk of `account_desk.blood` needs the three operations of `Connector` below, which the dispatching layer provides.
+namespace core
+
+/// What the user typed or what is saved to sign in: the organization, the token, the account and the projects.
+pub struct Asked {
+    pub org: str
+    pub token: Secret
+    /// The account that the user typed or that is saved. Jira cannot sign in without it.
+    pub account: Option<str>
+    pub projects: Vec<str>
+}
+
+/// The sentence for a service that does not have what was asked, for example pull requests.
+/// The answer of a service for one `org`: `who` the token is, and what it reaches.
+pub fn has_no(p: Provider, what: str) -> str { "${p.name()} has no $what in XTStack." }
+
+/// The operations of one service, as the dispatching layer gives them. Each op chooses the service by the `org`.
+pub shareable service Connector {
+    fn verify(asked: Asked) -> Verdict fails { Trouble }
+    fn read(found: Import, read: Read) -> Data fails { Problem }
+    fn write(found: Import, write: Write, reviewed: i64) -> Receipt fails { WriteError }
+}
+
+/// The part of an import that one service reads: its connections and its routes, and no problems (the first service keeps them).
+priv fn only(found: Import, p: Provider) -> Import {
+    let connections: Vec<Connection> = []
+    for c in found.connections { if Provider.of(c.org.clone()) == p { connections.push(c.clone()) } }
+    let routes: Vec<Place> = []
+    for r in found.routes { if Provider.of(r.org.clone()) == p { routes.push(r.clone()) } }
+    Import { connections, problems: [], routes }
+}
+
+/// The services with a connection other than Azure DevOps. Each one answers with `has_no` until its functions are wired below.
+priv fn other_services(found: Import) -> Vec<Provider> {
+    let out: Vec<Provider> = []
+    for c in found.connections {
+        let p = Provider.of(c.org.clone())
+        if p != .AzureDevOps && !out.contains(p) { out.push(p) }
+    }
+    out
+}
+
+/// The sentence of a service that is not wired yet, for `what`. Each route below calls this for its service
+/// (GitHub, GitLab, Jira). When the functions of a service land in this package, its arm calls them instead.
+priv fn not_wired(p: Provider, what: str) -> Problem { problem(has_no(p, what)) }
+
+/// The org of a read. `.None` for a read that names no org: a bare link, or the contributors of many pull requests.
+priv fn read_org(read: Read) -> Option<str> {
+    match read {
+        .Any(link) => match link {
+            .Item { org, .. } => .Some(org.clone()),
+            .Pr { org, .. } => .Some(org.clone()),
+            _ => .None,
+        },
+        .Form(item) => .Some(item.org.clone()),
+        .Kinds(place) | .Areas(place) | .Iterations(place) | .Tags(place) | .Repos(place) => .Some(place.org.clone()),
+        .Kind { place, .. } | .People { place, .. } | .File { place, .. } | .Search { place, .. } => .Some(place.org.clone()),
+        .Changed { place, .. } | .Mentions { place, .. } | .Boards { place, .. } => .Some(place.org.clone()),
+        .Branches { place, .. } => .Some(place.org.clone()),
+        .Avatar { org, .. } => .Some(org.clone()),
+        .Overview(key) | .Builds(key) => .Some(key.place.org.clone()),
+        .Compare { pr, .. } => .Some(pr.org.clone()),
+        .Contributors(_) => .None,
+    }
+}
+
+/// Who the token belongs to, and what it reaches. Azure DevOps checks it now; the other services say so.
+pub fn verify_route(asked: Asked) -> Verdict needs { Web, std.tasks.Tasks } fails { Trouble } {
+    match Provider.of(asked.org.clone()) {
+        .AzureDevOps => verify_with(asked.org.clone(), asked.token.clone(), asked.projects.clone())?,
+        p => fail Trouble.new(has_no(p, "sign-in check"), ""),
+    }
+}
+
+/// Everything on the lists of the signed-in accounts. Azure DevOps reads them; each other service is named as not wired.
+pub fn snapshot_route(found: Import, early: |Snapshot| -> ()) -> Snapshot needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let others = other_services(found.clone())
+    let (snapshot, _) = load_snapshot_early(only(found.clone(), .AzureDevOps), early)
+    for p in others { snapshot.errors.push(has_no(p, "lists")) }
+    snapshot
+}
+
+/// The work items of the lists. A service that is not wired yet is listed as missing.
+pub fn items_route(found: Import, skip: [str]) -> ItemLists needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let lists = load_items_with(only(found.clone(), .AzureDevOps), skip)
+    for c in found.connections {
+        if Provider.of(c.org.clone()) != .AzureDevOps { lists.missing.push((c.org.clone(), c.project.clone())) }
+    }
+    lists
+}
+
+/// What changed since the last pulse. Only Azure DevOps has a pulse for now.
+pub fn pulse_route(found: Import, ask: PulseAsk) -> Pulse needs { Web, std.tasks.Tasks } {
+    load_pulse_with(only(found, .AzureDevOps), ask)
+}
+
+/// The detail of one pull request. A service without pull requests in XTStack says so.
+pub fn pr_detail_route(found: Import, pr: PullRequest, limits: Limits) -> PrDetail needs { Web, std.tasks.Tasks } fails { Problem } {
+    match Provider.of(pr.org.clone()) {
+        .AzureDevOps => load_pr_detail_with(only(found, .AzureDevOps), pr.clone(), limits)?,
+        p => fail not_wired(p, "pull requests"),
+    }
+}
+
+/// One work item in detail.
+pub fn item_detail_route(found: Import, wanted: ItemRef) -> ItemDetail needs { Web, std.tasks.Tasks } fails { Problem } {
+    match Provider.of(wanted.org.clone()) {
+        .AzureDevOps => load_item_detail_with(only(found, .AzureDevOps), wanted.clone())?,
+        p => fail not_wired(p, "work items"),
+    }
+}
+
+/// One read, sent to the service of its org. A read that names no org goes to Azure DevOps.
+pub fn read_route(found: Import, read: Read) -> Data needs { Web, std.tasks.Tasks } fails { Problem } {
+    let p = match read_org(read.clone()) { .Some(org) => Provider.of(org), .None => Provider.AzureDevOps }
+    if p != .AzureDevOps { fail not_wired(p, "this read") }
+    read_with(only(found, .AzureDevOps), read.clone())?
+}
+
+/// One answer to a request of a panel. The places of another service are left out.
+pub fn answer_route(found: Import, request: Request) -> Reply needs { Web, std.tasks.Tasks } fails { Problem } {
+    let p = match request {
+        .Sprints { place, .. } => Provider.of(place.org.clone()),
+        .SprintItems { place, .. } => Provider.of(place.org.clone()),
+        .Queries { place } => Provider.of(place.org.clone()),
+        .Run { place, .. } => Provider.of(place.org.clone()),
+        .FilterTasks { places, .. } => if places.is_empty() { Provider.AzureDevOps } else { Provider.of(places[0].org.clone()) },
+    }
+    if p != .AzureDevOps { fail not_wired(p, "this list") }
+    answer_with(only(found, .AzureDevOps), request.clone())?
+}
+
+/// One change, sent to the service of its places. A change about more than one service is refused, with the reason.
+pub fn write_route(found: Import, write: Write, reviewed: i64) -> Receipt needs { Web, std.tasks.Tasks, std.sys.Clock } fails { WriteError } {
+    let services: Vec<Provider> = []
+    for place in Write.places(write.clone()) {
+        let p = Provider.of(place.org.clone())
+        if !services.contains(p) { services.push(p) }
+    }
+    match services.len() {
+        0 => fail WriteError.Plan(PlanError.NoChanges),
+        1 => {
+            if services[0] != .AzureDevOps { fail WriteError.Setup(has_no(services[0], "writes")) }
+            write_with(only(found, .AzureDevOps), write.clone(), reviewed)?
+        },
+        _ => fail WriteError.Setup("this change is about more than one service. Do it for each service."),
+    }
+}

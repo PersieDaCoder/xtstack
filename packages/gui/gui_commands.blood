@@ -1,0 +1,815 @@
+/// Ported from `shell/gui_commands.rs`. The acts of `xtstack gui`: each one takes the same path as the click or key it stands for.
+namespace gui
+
+const OFF: str = "Agents cannot move this window. The user can turn this on in XTStack: Settings, Agents."
+const NO_PROJECT: str = "This screen needs one project: xtstack gui project <org>/<project>."
+const ROWS: u64 = 50
+
+/// What an act still waits for.
+pub enum Due {
+    Find { typed: str, item: bool },
+    Open(core.Matches),
+    /// `frames` lets the Files page draw before it scrolls.
+    File { path: str, line: Option<u32>, frames: u8 },
+    Thread(u32),
+}
+
+pub struct Agent {
+    pub due: Option<Due> = .None
+    pub trouble: Option<str> = .None
+}
+
+/// Two words are the same when they are equal without the spaces at the ends and without regard to case.
+priv fn same(one: str, other: str) -> bool {
+    one.trim().lower() == other.trim().lower()
+}
+
+/// The known spelling of a value, or an error that lists the values.
+priv fn known(what: str, typed: str, choices: [str]) -> Result<str, str> {
+    for i in 0..choices.len() {
+        if same(choices[i].clone(), typed.clone()) { return .Ok(choices[i].clone()) }
+    }
+    .Err(unknown_text(what, typed, choices))
+}
+
+/// The error of `known` when nothing matches: the first 20 choices, and how many more there are.
+priv fn unknown_text(what: str, typed: str, choices: [str]) -> str {
+    let shown = 20
+    let parts: Vec<str> = []
+    for i in 0..choices.len() {
+        if i < shown { parts.push(choices[i].clone()) }
+    }
+    let list = std.text.join(parts, ", ")
+    if choices.len() > shown {
+        list = "${list} and ${choices.len() - shown} more"
+    }
+    if list.is_empty() {
+        "There is no ${what} to choose here."
+    } else {
+        "There is no ${what} \u{201C}${typed}\u{201D}. Choose from: ${list}."
+    }
+}
+
+/// The name of a facet in the messages of the acts.
+priv fn facet_name(facet: Facet) -> str {
+    match facet {
+        Facet.Account => "account",
+        Facet.Org => "org",
+        Facet.Kind => "type",
+        Facet.State => "state",
+        Facet.Sprint => "iteration",
+        Facet.Person => "assignee",
+        Facet.Tag => "tag",
+    }
+}
+
+/// Every facet, in the order of the screen.
+priv fn act_facets() -> Vec<Facet> {
+    [Facet.Account, Facet.Org, Facet.Kind, Facet.State, Facet.Sprint, Facet.Person, Facet.Tag]
+}
+
+/// The facet that a name of a filter means.
+priv fn facet_of(name: str) -> Option<Facet> {
+    let slug = kit.column_slug(name)
+    if slug == "kind" { return .Some(Facet.Kind) }
+    if slug == "sprint" { return .Some(Facet.Sprint) }
+    if slug == "person" || slug == "assigned-to" { return .Some(Facet.Person) }
+    if slug == "tags" { return .Some(Facet.Tag) }
+    for f in act_facets() {
+        if facet_name(f) == slug { return .Some(f) }
+    }
+    .None
+}
+
+priv fn screen_name(screen: Screen) -> str {
+    match screen {
+        Screen.Home => "home",
+        Screen.Work => "work",
+        Screen.Item => "item",
+        Screen.Sprint => "sprint",
+        Screen.Query => "query",
+        Screen.PrList => "prs",
+        Screen.PrReview => "pr",
+        Screen.Accounts => "accounts",
+        Screen.Board => "board",
+        Screen.Repos => "repos",
+        Screen.Runs => "runs",
+        Screen.Components => "components",
+    }
+}
+
+/// The status of a pull request in the words that the phase of a pull request reads.
+priv fn pr_status_word(status: core.PrStatus) -> str {
+    match status {
+        core.PrStatus.Active => "active",
+        core.PrStatus.Completed => "completed",
+        core.PrStatus.Abandoned => "abandoned",
+    }
+}
+
+priv fn is_active(pr: core.PullRequest) -> bool {
+    pr.status == core.PrStatus.Active
+}
+
+/// The text of a place that an act names, as the screen shows it without its name.
+priv fn missing_text(open: str, id: u32) -> str {
+    "${id} is not in this list. Open it: xtstack gui open ${open} ${id}."
+}
+
+/// False while the first load runs and the act needs what it brings.
+pub fn App.agent_ready(s: App, act: core.GuiAct) -> bool {
+    if !s.loading || !s.dash.settings.agents { return true }
+    match act {
+        core.GuiAct.State | core.GuiAct.Show(_) | core.GuiAct.Tab(_) | core.GuiAct.Back | core.GuiAct.OpenItem(_) | core.GuiAct.OpenPr(_) => true,
+        _ => false,
+    }
+}
+
+/// Does the act: the same path as the click or key that it stands for. Refuses when agents are off.
+pub fn App.obey(mut s: App, act: core.GuiAct, mut tx: Tx) -> Result<(), str> {
+    if !s.dash.settings.agents { return .Err(OFF) }
+    if act is core.GuiAct.State { return .Ok(()) }
+    s.make_way(mut tx)?
+    s.agent = Agent {}
+    match act {
+        core.GuiAct.State => {},
+        core.GuiAct.Show(place) => s.agent_show(place, mut tx),
+        core.GuiAct.Tab(tab) => {
+            if s.screen != Screen.PrList { s.show(Screen.PrList, mut tx) }
+            let pr_tab: Tab = match tab {
+                core.PrTab.Mine => Tab.Mine,
+                core.PrTab.Active => Tab.Active,
+                core.PrTab.Completed => Tab.Completed,
+            }
+            s.set_tab(pr_tab, mut tx)
+            s.focus_screen(mut tx)
+        },
+        core.GuiAct.OpenItem(typed) => s.agent_open(typed, true, mut tx)?,
+        core.GuiAct.OpenPr(typed) => s.agent_open(typed, false, mut tx)?,
+        core.GuiAct.Select(id) => s.agent_select(id, mut tx)?,
+        core.GuiAct.Sort { column, down } => {
+            let home = s.agent_list(mut tx)?
+            // Not ported yet: the column of the sort comes from the table column specs (column_of in Rust).
+            return .Err("Sorting by a column is not ported yet.")
+        },
+        core.GuiAct.Filter(pairs) => s.agent_filter(pairs, mut tx)?,
+        core.GuiAct.ClearFilters => {
+            match s.agent_list(mut tx)? {
+                Screen.Work => s.clear_filters(mut tx),
+                Screen.PrList => s.clear_pr_filters(mut tx),
+                _ => return .Err("Only Work and Pull requests have filters."),
+            }
+        },
+        core.GuiAct.Search(text) => {
+            match s.agent_list(mut tx)? {
+                Screen.Work => {
+                    s.search.set(text.clone())
+                    s.refilter(mut tx)
+                },
+                Screen.PrList => {
+                    s.pr_search.set(text.clone())
+                    s.seek_prs(mut tx)
+                },
+                Screen.Query => {
+                    // Not ported yet: queries.filter_tree (the query tree of the Query screen).
+                    s.queries.search.set(text.clone())
+                },
+                _ => return .Err("The Sprint screen has no search. Use Work."),
+            }
+        },
+        core.GuiAct.Project(name) => {
+            let id = s.agent_project(name)?
+            s.choose_project(id, mut tx)
+            s.focus_screen(mut tx)
+        },
+        core.GuiAct.Back => {
+            if s.screen == Screen.Item && !s.trail.is_empty() {
+                s.follow_back(mut tx)
+            } else if s.screen == Screen.Item || s.screen == Screen.PrReview || s.screen == Screen.Accounts {
+                s.go_back(mut tx)
+            }
+        },
+        core.GuiAct.Page(page) => {
+            s.agent_review(mut tx)?
+            let shown: PrPage = match page {
+                core.GuiPage.Overview => PrPage.Overview,
+                core.GuiPage.Files => PrPage.Files,
+                core.GuiPage.Activity => PrPage.Activity,
+            }
+            s.show_page(shown, mut tx)
+            s.focus_screen(mut tx)
+        },
+        core.GuiAct.File { path, line } => {
+            s.agent_review(mut tx)?
+            s.show_page(PrPage.Files, mut tx)
+            s.focus_screen(mut tx)
+            s.agent.due = .Some(Due.File { path: path.clone(), line, frames: 0 })
+        },
+        core.GuiAct.Thread(id) => {
+            s.agent_review(mut tx)?
+            s.agent.due = .Some(Due.Thread(id))
+        },
+    }
+    s.tick_agent(mut tx)
+    .Ok(())
+}
+
+/// Closes what is open over the screen, as Esc does. Refuses when that would lose text.
+priv fn App.make_way(mut s: App, mut tx: Tx) -> Result<(), str> {
+    if s.is_sending() {
+        return .Err("XTStack sends a change now. Try again when it is done.")
+    }
+    if s.many is .Some(many) && !many.items.is_empty() {
+        return .Err("A dialog has changes for the selected items that are not sent. The user must finish or close it.")
+    }
+    if s.pulls.merge is .Some(merge) && !merge.message.value.trim().is_empty() {
+        return .Err("A dialog has a merge message that is not sent. The user must finish or close it.")
+    }
+    if s.runs.start is .Some(form) && (form.busy || !form.extra.value.trim().is_empty()) {
+        return .Err("A dialog has instructions for a task that did not start. The user must finish or close it.")
+    }
+    s.runs.start = .None
+    s.close_plan(mut tx)
+    s.close_review(mut tx)
+    s.close_delete(mut tx)
+    s.close_submit(mut tx)
+    if s.create is .Some(form) && form.review.is_some() {
+        s.back_to_create(mut tx)
+    }
+    s.close_create(mut tx)
+    s.close_split(mut tx)
+    s.many = .None
+    s.pulls.merge = .None
+    s.hide_pull(mut tx)
+    s.palette = .None
+    s.settings = .None
+    s.keyring.removing = .None
+    s.show_errors = false
+    s.show_keys = false
+    s.leaving = false
+    s.switcher.open = false
+    for k in s.choosers.keys_cloned() {
+        if s.choosers.remove(k.clone()) is .Some(c) {
+            s.choosers.insert(move k, move combo_closed(c))
+        }
+    }
+    s.pr_repo_pick.open = false
+    s.pr_creator_pick.open = false
+    s.pr_contributor_pick.open = false
+    if s.work_filter.open {
+        s.close_work_filter(mut tx)
+    }
+    .Ok(())
+}
+
+/// The settings form with the warning about agents set or cleared.
+priv fn form_ask_set(move form: SettingsForm, ask: bool) -> SettingsForm {
+    SettingsForm { emails: form.emails, log: form.log, table: form.table, ask_agents: ask, run_folder: form.run_folder, project_folders: form.project_folders }
+}
+
+/// A combo box that is shut.
+priv fn combo_closed(move c: ComboboxState) -> ComboboxState {
+    ComboboxState { open: false, query: c.query, at: c.at }
+}
+
+priv fn App.agent_show(mut s: App, place: core.GuiPlace, mut tx: Tx) {
+    let screen = match place {
+        core.GuiPlace.Home => Screen.Home,
+        core.GuiPlace.Work => Screen.Work,
+        core.GuiPlace.Sprint => Screen.Sprint,
+        core.GuiPlace.Query => Screen.Query,
+        core.GuiPlace.Prs => Screen.PrList,
+        core.GuiPlace.Board => Screen.Board,
+        core.GuiPlace.Repos => Screen.Repos,
+        core.GuiPlace.Runs => Screen.Runs,
+    }
+    s.show(screen, mut tx)
+    // A list opens on its last open item. A second click on the rail shows the list.
+    if s.screen == Screen.Item {
+        s.show(screen, mut tx)
+    }
+}
+
+/// Goes from an open item or pull request back to its list, and names the list.
+priv fn App.agent_list(mut s: App, mut tx: Tx) -> Result<Screen, str> {
+    match s.screen {
+        Screen.Item => {
+            let home = s.home
+            s.show(home, mut tx)
+        },
+        Screen.PrReview => s.show(Screen.PrList, mut tx),
+        Screen.Home | Screen.Accounts | Screen.Board | Screen.Repos | Screen.Runs | Screen.Components => {
+            return .Err("This screen has no table. Show one first: xtstack gui show work, sprint, query or prs.")
+        },
+        _ => {},
+    }
+    if (s.screen == Screen.Sprint || s.screen == Screen.Query) && s.project.is_none() {
+        return .Err(NO_PROJECT)
+    }
+    .Ok(s.screen)
+}
+
+priv fn App.agent_review(mut s: App, mut tx: Tx) -> Result<(), str> {
+    if s.open_pr.is_none() {
+        return .Err("No pull request is open. Open one first: xtstack gui open pr <id>.")
+    }
+    if s.screen != Screen.PrReview {
+        s.show(Screen.PrReview, mut tx)
+    }
+    .Ok(())
+}
+
+/// The ID of the project that a name of an act means.
+priv fn App.agent_project(s: App, name: str) -> Result<str, str> {
+    if same(name.clone(), ALL_PROJECTS) {
+        return .Ok(ALL_PROJECTS)
+    }
+    let ids: Vec<str> = []
+    for i in 0..s.projects.len() {
+        ids.push(ProjectChoice.id(s.projects[i].clone()))
+    }
+    // A place as it shows, such as `owner/repo`.
+    let shown_as = name.replace(" ", "")
+    let shown: Vec<str> = []
+    for i in 0..s.projects.len() {
+        let place = core.place_name(s.projects[i].org.clone(), s.projects[i].project.clone()).replace(" ", "")
+        if same(place, shown_as.clone()) { shown.push(ProjectChoice.id(s.projects[i].clone())) }
+    }
+    if shown.len() == 1 && name.contains("/") {
+        return .Ok(shown[0].clone())
+    }
+    if !name.contains("/") {
+        let named: Vec<str> = []
+        for i in 0..s.projects.len() {
+            if same(s.projects[i].project.clone(), name.clone()) { named.push(ProjectChoice.id(s.projects[i].clone())) }
+        }
+        if named.len() == 1 { return .Ok(named[0].clone()) }
+        if named.len() > 1 {
+            return .Err("${name} is in more than one organization. Use <org>/${name}.")
+        }
+    }
+    known("project", name, ids)
+}
+
+priv fn App.agent_select(mut s: App, id: u32, mut tx: Tx) -> Result<(), str> {
+    if s.screen == Screen.Home {
+        // Not ported yet: the rows of the Home groups (row_id and the groups of dash.view).
+        return .Err(missing_text("item", id))
+    }
+    let home = s.agent_list(mut tx)?
+    if home == Screen.PrList {
+        let found: Option<u64> = .None
+        for i in 0..s.pr_visible.len() {
+            let at = s.pr_visible[i]
+            if found.is_none() && s.prs[at].id == id { found = .Some(i) }
+        }
+        match found {
+            .Some(row) => s.pr_table.cursor = .Some(row),
+            .None => return .Err(missing_text("pr", id)),
+        }
+    } else {
+        let found: Option<u64> = .None
+        for at in 0..s.rows_in(home) {
+            let i = s.row_in(home, at)
+            if found.is_none() && s.items[i].id == id { found = .Some(i) }
+        }
+        match found {
+            .Some(i) => s.select_item(i, mut tx),
+            .None => return .Err(missing_text("item", id)),
+        }
+    }
+    s.focus_screen(mut tx)
+    .Ok(())
+}
+
+priv fn App.agent_filter(mut s: App, pairs: [(str, str)], mut tx: Tx) -> Result<(), str> {
+    let home = s.agent_list(mut tx)?
+    // Check every pair before the first change, so a mistake changes nothing.
+    if home == Screen.Work {
+        let next: std.BTreeMap<Facet, std.BTreeSet<str>> = std.BTreeMap.new()
+        for i in 0..pairs.len() {
+            let (name, value) = (pairs[i].0.clone(), pairs[i].1.clone())
+            let facet = match facet_of(name.clone()) {
+                .Some(f) => f,
+                .None => {
+                    let names: Vec<str> = []
+                    for f in act_facets() { names.push(facet_name(f).clone()) }
+                    return .Err(unknown_text("filter", name, names))
+                },
+            }
+            let values = next.remove(facet.clone()) ?? std.BTreeSet.new()
+            if !value.trim().is_empty() {
+                values.insert(known(facet_name(facet.clone()), value.clone(), s.choices(facet.clone()))?)
+            }
+            next.insert(facet, values)
+        }
+        for facet in act_facets() {
+            if next.remove(facet.clone()) is .Some(values) {
+                if values.is_empty() {
+                    s.filters.remove(facet)
+                } else {
+                    s.filters.insert(facet, values)
+                }
+            }
+        }
+        s.open_menu = .None
+        s.refilter(mut tx)
+        return .Ok(())
+    }
+    if home == Screen.PrList {
+        let next: std.BTreeMap<str, std.BTreeSet<str>> = std.BTreeMap.new()
+        for i in 0..pairs.len() {
+            let (name, value) = (pairs[i].0.clone(), pairs[i].1.clone())
+            let slug = kit.column_slug(name.clone())
+            let slot: str = ""
+            let choices: Vec<str> = []
+            if slug == "repo" || slug == "repository" {
+                slot = "repo"
+                choices = s.pr_repo_choices()
+            } else if (slug == "creator" || slug == "author") && s.tab == Tab.Mine {
+                return .Err("The Mine tab has only your pull requests. Use the Active or Completed tab to filter by creator.")
+            } else if slug == "creator" || slug == "author" {
+                slot = "creator"
+                choices = s.pr_creator_choices()
+            } else if slug == "contributor" || slug == "main-contributor" {
+                slot = "contributor"
+                choices = s.pr_contributor_choices()
+            } else if slug == "status" {
+                slot = "status"
+                choices = s.pr_status_choices()
+            } else {
+                return .Err(unknown_text("filter", name, ["repo", "creator", "contributor", "status"]))
+            }
+            let values = next.remove(slot.clone()) ?? std.BTreeSet.new()
+            if !value.trim().is_empty() {
+                values.insert(known(slot.clone(), value.clone(), choices)?)
+            }
+            next.insert(slot, values)
+        }
+        for slot in ["repo", "creator", "contributor", "status"] {
+            if next.remove(slot.clone()) is .Some(values) {
+                if slot == "repo" {
+                    s.pr_repos = values
+                } else if slot == "creator" {
+                    s.pr_creators = values
+                } else if slot == "contributor" {
+                    s.pr_contributors = values
+                } else {
+                    s.pr_statuses = values
+                }
+            }
+        }
+        s.open_menu = .None
+        s.refilter_prs(mut tx)
+        return .Ok(())
+    }
+    .Err("Only Work and Pull requests have filters.")
+}
+
+priv fn App.agent_open(mut s: App, typed: str, item: bool, mut tx: Tx) -> Result<(), str> {
+    let link = match core.parse_link(typed.clone()) {
+        .Some(l) => l,
+        .None => return .Err("${typed} is not an ID or the URL of an item or a pull request."),
+    }
+    let (org, id): (Option<str>, u32) = match link.clone() {
+        core.Link.Item { org: o, id: i } if item => (.Some(o), i),
+        core.Link.Pr { org: o, id: i } if !item => (.Some(o), i),
+        core.Link.Bare(i) => (.None, i),
+        core.Link.Pr { .. } => return .Err("This is the URL of a pull request. Use: xtstack gui open pr."),
+        core.Link.Item { .. } => return .Err("This is the URL of a work item. Use: xtstack gui open item."),
+    }
+    let hits: Vec<u64> = []
+    if item {
+        for i in 0..s.items.len() {
+            let ok_org = match org.clone() { .Some(o) => o.lower() == s.items[i].org.lower(), .None => true }
+            if s.items[i].id == id && ok_org && !s.deleted.contains(s.item_key(i)) { hits.push(i) }
+        }
+    } else {
+        for i in 0..s.prs.len() {
+            let ok_org = match org.clone() { .Some(o) => o.lower() == s.prs[i].org.lower(), .None => true }
+            if s.prs[i].id == id && ok_org { hits.push(i) }
+        }
+    }
+    if hits.len() > 1 {
+        let kept: Vec<u64> = []
+        for i in 0..hits.len() {
+            let at = hits[i]
+            let inside = if item { s.in_project(s.items[at].org.clone(), s.items[at].project.clone()) } else { s.in_project(s.prs[at].org.clone(), s.prs[at].project.clone()) }
+            if inside { kept.push(at) }
+        }
+        hits = kept
+    }
+    if hits.len() == 1 {
+        return s.agent_enter(hits[0], item, mut tx)
+    }
+    if hits.len() == 0 {
+        let wanted = typed.trim().clone()
+        s.agent.due = .Some(Due.Find { typed: wanted.clone(), item })
+        s.want(Want.Agent(wanted), core.Read.Any(link), mut tx)
+        return .Ok(())
+    }
+    .Err("${id} is in more than one place. Use its URL.")
+}
+
+priv fn App.agent_enter(mut s: App, index: u64, item: bool, mut tx: Tx) -> Result<(), str> {
+    if item {
+        if s.screen == Screen.Home {
+            // Not ported yet: the Home rows (items[index].reference() and open_home_item).
+            return .Ok(())
+        }
+        s.open_item(index, mut tx)
+        s.focus_screen(mut tx)
+        return .Ok(())
+    }
+    let key = s.pr_key(index)
+    if s.pulls.words.is_some() && s.open_key() != .Some(key.clone()) {
+        return .Err("The open pull request has a title or description that is not sent. The user must finish it.")
+    }
+    if s.screen == Screen.Home {
+        // Not ported yet: the Home rows (prs[index].key() and open_home_pr).
+        return .Ok(())
+    }
+    s.open_pr_key(key, mut tx)
+    s.focus_screen(mut tx)
+    .Ok(())
+}
+
+/// The answer to a search for what an act waits for. It counts only when the act still waits for this text.
+pub fn App.agent_found(mut s: App, typed: str, move result: Result<core.Matches, str>, mut tx: Tx) {
+    let wanted_item: Option<bool> = .None
+    if s.agent.due is .Some(Due.Find { typed: w, item }) && w == typed {
+        wanted_item = .Some(item)
+    }
+    let .Some(item) = wanted_item else { return }
+    s.agent.due = .None
+    let found: core.Matches = match result {
+        .Ok(f) => f,
+        .Err(error) => {
+            s.agent.trouble = .Some(error)
+            return
+        },
+    }
+    if item {
+        found.prs.clear()
+    } else {
+        found.items.clear()
+    }
+    let total = found.items.len() + found.prs.len()
+    if total == 0 {
+        s.agent.trouble = .Some(if found.notes.len() > 0 { found.notes[0].clone() } else { "${typed} was not found." })
+    } else if total == 1 {
+        s.agent.due = .Some(Due.Open(found))
+    } else {
+        s.agent.trouble = .Some("${typed} is in more than one place. Use its URL.")
+    }
+}
+
+/// Finishes an act when its data is there.
+pub fn App.tick_agent(mut s: App, mut tx: Tx) {
+    if s.agent.due is .None { return }
+    let due = s.agent.due.take()
+    let read = s.detail.is_some() && !s.pr_loading
+    let done: Result<(), str> = .Ok(())
+    if due is .Some(d) {
+        done = s.agent_due_step(move d, read, mut tx)
+    }
+    if done is .Err(error) {
+        s.agent.trouble = .Some(error)
+    }
+}
+
+/// One step of what an act waits for: either it finishes, or it waits for another tick.
+priv fn App.agent_due_step(mut s: App, move due: Due, read: bool, mut tx: Tx) -> Result<(), str> {
+    match move due {
+        Due.Find { typed, item } => {
+            s.agent.due = .Some(Due.Find { typed, item })
+            .Ok(())
+        },
+        Due.Open(found) => {
+            s.make_way(mut tx)?
+            let items = found.items
+            let prs = found.prs
+            if items.len() > 0 {
+                let key = s.adopt(items[0].clone(), mut tx)
+                return match s.index_of(key) {
+                    .Some(index) => s.agent_enter(index, true, mut tx),
+                    .None => .Ok(()),
+                }
+            }
+            if prs.len() > 0 {
+                let index = s.adopt_pr(prs[0].clone(), mut tx)
+                return s.agent_enter(index, false, mut tx)
+            }
+            .Ok(())
+        },
+        // The user left the pull request, or its read failed: `agent_view` tells why.
+        Due.File { .. } if s.screen != Screen.PrReview || s.pr_error.is_some() => .Ok(()),
+        Due.Thread(_) if s.screen != Screen.PrReview || s.pr_error.is_some() => .Ok(()),
+        Due.File { path, line, frames } if !read => {
+            s.agent.due = .Some(Due.File { path, line, frames })
+            .Ok(())
+        },
+        Due.Thread(id) if !read => {
+            s.agent.due = .Some(Due.Thread(id))
+            .Ok(())
+        },
+        Due.File { path, line, frames } if frames < 2 => {
+            s.agent.due = .Some(Due.File { path, line, frames: frames + 1 })
+            tx.after(16, Msg.Tick)
+            .Ok(())
+        },
+        Due.File { path, line, .. } => s.agent_file(path, line, mut tx),
+        Due.Thread(id) => {
+            if thread_exists(s.threads.clone(), id) {
+                s.show_thread(id, mut tx)
+                return .Ok(())
+            }
+            if s.agent_reads_overview() {
+                s.agent.due = .Some(Due.Thread(id))
+                return .Ok(())
+            }
+            .Err("This pull request has no thread ${id}.")
+        },
+    }
+}
+
+/// Opens the file and line of a changed file in the pull request.
+priv fn App.agent_file(mut s: App, path: str, line: Option<u32>, mut tx: Tx) -> Result<(), str> {
+    // Not ported yet: the diff view (DiffState.collapsed, row_of_line, scroll_to_line, set_collapsed, scroll_to_file).
+    .Ok(())
+}
+
+priv fn App.agent_reads_overview(s: App) -> bool {
+    match s.open_key() {
+        .Some(key) => s.library.is_reading(Want.Overview(key)),
+        .None => false,
+    }
+}
+
+priv fn App.agent_loading(s: App) -> bool {
+    if s.loading || s.agent.due.is_some() { return true }
+    match s.screen {
+        Screen.Home | Screen.Board | Screen.Repos => s.is_reading_home() && s.dash.data.is_none(),
+        Screen.Work => s.work_filter.running,
+        Screen.Item => match s.selected.clone() {
+            .Some(key) => s.item_loading.contains(key),
+            .None => false,
+        },
+        Screen.Sprint => s.board.loading,
+        Screen.Query => s.queries.loading || s.queries.running,
+        Screen.PrList => s.is_reading_queue(),
+        Screen.PrReview => s.pr_loading || s.agent_reads_overview(),
+        Screen.Accounts | Screen.Runs | Screen.Components => false,
+    }
+}
+
+/// The view after an act, or why the act did not finish.
+pub fn App.agent_reply(s: App) -> Result<core.GuiView, str> {
+    match s.agent.trouble.clone() {
+        .Some(trouble) if !s.agent_loading() => .Err(trouble),
+        _ => .Ok(s.agent_view()),
+    }
+}
+
+priv fn App.agent_line(s: App, index: u64, depth: u32) -> core.GuiLine {
+    let item = s.items[index].clone()
+    core.GuiLine { org: item.org.clone(), id: item.id, title: item.title.clone(), state: item.state.clone(), depth }
+}
+
+/// What a client of `xtstack gui` sees of the window now.
+pub fn App.agent_view(s: App) -> core.GuiView {
+    let view = core.GuiView {
+        screen: screen_name(s.screen).clone(),
+        project: match s.current_project() {
+            .Some(c) => .Some(ProjectChoice.id(c)),
+            .None => .None,
+        },
+        loading: s.agent_loading(),
+        message: s.agent.trouble.clone(),
+        dialog: s.has_dialog(),
+    }
+    let trouble: Option<str> = .None
+    match s.screen {
+        Screen.Home => {
+            // Not ported yet: the Home rows, the selected row and the error of the Home groups.
+            view.count = s.home_rows().len()
+        },
+        Screen.Work | Screen.Sprint | Screen.Query => {
+            let home = s.screen
+            view.count = s.rows_in(home)
+            let n = if view.count < ROWS { view.count } else { ROWS }
+            for at in 0..n {
+                let index = s.row_in(home, at)
+                view.rows.push(s.agent_line(index, 0))
+            }
+            view.selected = match s.selected_index() {
+                .Some(i) => .Some(s.items[i].id),
+                .None => .None,
+            }
+            if home == Screen.Work {
+                view.search = s.search.value.clone()
+                for (facet, values) in s.filters.entries_cloned() {
+                    view.filters.insert(facet_name(facet).clone(), values.to_vec_cloned())
+                }
+                if s.work_filter.active is .Some(active) {
+                    view.filters.insert("azure-devops".clone(), [active.clone()])
+                }
+                trouble = s.work_filter.error.clone()
+            } else if s.project.is_none() {
+                trouble = .Some(NO_PROJECT)
+            } else if home == Screen.Sprint {
+                trouble = s.board.error.clone()
+            } else {
+                view.search = s.queries.search.value.clone()
+                trouble = match s.queries.error.clone() {
+                    .Some(e) => .Some(e),
+                    .None => s.queries.run_error.clone(),
+                }
+            }
+        },
+        Screen.Item => {
+            view.item = match s.selected_index() {
+                .Some(i) => .Some(s.agent_line(i, 0)),
+                .None => .None,
+            }
+            trouble = match s.selected.clone() {
+                .Some(key) => s.item_errors.get_cloned(key),
+                .None => .None,
+            }
+        },
+        Screen.PrList => {
+            view.count = s.pr_visible.len()
+            let listed: u64 = s.pr_visible.len()
+            let shown_rows: u64 = if listed < ROWS { listed } else { ROWS }
+            for at in 0..shown_rows {
+                let i = s.pr_visible[at]
+                let pr = s.prs[i].clone()
+                let phase = kit.PrPhase.label(kit.PrPhase.of(pr_status_word(pr.status.clone()), pr.draft, pr.auto_complete))
+                let state = if pr.conflicts && is_active(pr.clone()) { "${phase}, Merge conflicts" } else { phase }
+                view.rows.push(core.GuiLine { org: pr.org.clone(), id: pr.id, title: pr.title.clone(), state, depth: 0 })
+            }
+            view.search = s.pr_search.value.clone()
+            let filters: Vec<(str, std.BTreeSet<str>)> = [("repo", s.pr_repos.clone()), ("creator", s.pr_creators.clone()), ("contributor", s.pr_contributors.clone()), ("status", s.pr_statuses.clone())]
+            for (name, values) in filters {
+                if !values.is_empty() { view.filters.insert(name.clone(), values.to_vec_cloned()) }
+            }
+            trouble = s.pulls.error.clone()
+        },
+        Screen.PrReview => {
+            trouble = match s.pr_error.clone() {
+                .Some(e) => .Some(e),
+                .None => s.pulls.error.clone(),
+            }
+        },
+        Screen.Accounts | Screen.Board | Screen.Repos | Screen.Runs | Screen.Components => {},
+    }
+    if s.screen == Screen.PrList || s.screen == Screen.PrReview {
+        view.tab = .Some(match s.tab {
+            Tab.Mine => "mine",
+            Tab.Active => "active",
+            Tab.Completed => "completed",
+        }.clone())
+    }
+    if view.message.is_none() { view.message = trouble }
+    view
+}
+
+/// The Agents switch in Settings. On asks first; off is at once.
+pub fn App.flip_agents(mut s: App, mut tx: Tx) {
+    if s.dash.settings.agents {
+        s.dash.settings.agents = false
+        s.keep_settings(mut tx)
+    } else if s.settings.is_some() {
+        match move s.settings.take() {
+            .Some(form) => s.settings = .Some(form_ask_set(form, true)),
+            .None => {},
+        }
+    }
+}
+
+/// True when the pull request has a thread with this ID.
+priv fn thread_exists(threads: [core.Thread], id: u32) -> bool {
+    for i in 0..threads.len() {
+        if threads[i].id == id { return true }
+    }
+    false
+}
+
+/// The answer to the warning about agents: yes switches them on, no leaves them off.
+pub fn App.answer_agents(mut s: App, on: bool, mut tx: Tx) {
+    if !(s.settings is .Some(_)) { return }
+    let asked = match s.settings {
+        .Some(form) => form.ask_agents,
+        .None => false,
+    }
+    match move s.settings.take() {
+        .Some(form) => s.settings = .Some(form_ask_set(form, false)),
+        .None => {},
+    }
+    if !asked { return }
+    if on {
+        s.dash.settings.agents = true
+        s.keep_settings(mut tx)
+    }
+    tx.focus("agents-switch")
+}

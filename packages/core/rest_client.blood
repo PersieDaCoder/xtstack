@@ -1,0 +1,336 @@
+/// Sends requests to one host with one token. The connectors of GitHub, GitLab and Jira use it.
+///
+/// A path is always put behind the root of the connector, so a token never goes to another host.
+/// A read is sent again after a short failure. A write is sent once, and says when its result is not known.
+namespace core
+
+priv const REST_ATTEMPTS: u64 = 3
+priv const REST_LONGEST_PAUSE: u64 = 30
+priv const REST_JSON_LIMIT: u64 = 33554432
+/// How many items a page of a list holds.
+pub const PER_PAGE: u64 = 100
+/// How many pages of a list are read, at most.
+priv const REST_PAGES: u64 = 5
+priv const REST_EDGE: str = "xtstack-3f9b1c7ad05e4826"
+
+/// How the token goes with a request.
+@derive(Eq)
+pub enum Sign {
+    Bearer,
+    /// The user name and the token.
+    Basic(str),
+}
+
+pub struct RestClient {
+    pub token: Secret
+    pub sign: Sign
+    /// \`https://api.github.com\`, without a slash at the end.
+    pub root: str
+    pub org: str
+    pub account: str
+    pub headers: Vec<(str, str)>
+    /// Nothing waits or is sent again: the caller asks again soon.
+    pub once: bool
+}
+
+/// A client for one connection, at the root of its service.
+pub fn RestClient.new(move connection: Connection, move root: str, move sign: Sign) -> RestClient {
+    RestClient {
+        token: connection.token.clone(),
+        sign,
+        root,
+        org: connection.org.clone(),
+        account: connection.account.clone() ?? "",
+        headers: [("Accept", "application/json"), ("User-Agent", AGENT)].to_vec(),
+        once: false,
+    }
+}
+
+/// The header of this name is replaced by the value, or added.
+pub fn RestClient.with_header(c: RestClient, name: str, value: str) -> RestClient {
+    let headers: Vec<(str, str)> = []
+    for h in c.headers.clone() { if !same_text(h.0, name) { headers.push((h.0.clone(), h.1.clone())) } }
+    headers.push((name.clone(), value.clone()))
+    RestClient { headers, ..c.clone() }
+}
+
+/// Nothing waits or is sent again: the caller asks again soon.
+pub fn RestClient.once(c: RestClient) -> RestClient {
+    RestClient { once: true, ..c.clone() }
+}
+
+/// The name of the service of this client.
+pub fn RestClient.service(c: RestClient) -> str { Provider.of(c.org).name() }
+
+/// An error of this client, for this operation, with the words for the user.
+pub fn RestClient.error(c: RestClient, kind: ErrorKind, operation: str, hint: str) -> AdoError {
+    AdoError {
+        kind,
+        status: .None,
+        account: c.account.clone(),
+        org: org_name(c.org),
+        key: "",
+        operation: operation.clone(),
+        target: "",
+        hint: hint.clone(),
+        retry_after: .None,
+        unsure: false,
+    }
+}
+
+/// The key of a kept reply: the organization and the part that names the reply.
+priv fn rest_about(c: RestClient, about: str) -> str { "${c.org}|$about".lower() }
+
+/// The reply that was kept for this topic, if it is still there and its JSON reads back.
+pub fn RestClient.recall(c: RestClient, topic: str, about: str) -> Option<str> needs { Web } {
+    Web.recall(topic, rest_about(c.clone(), about), c.token.clone())
+}
+
+/// Keeps a reply for a short time, for this token only.
+pub fn RestClient.remember(c: RestClient, topic: str, about: str, keep_ms: i64, json: str) needs { Web } {
+    Web.remember(topic, rest_about(c.clone(), about), c.token.clone(), keep_ms, json)
+}
+
+/// Something read a short time ago with this token, or else a new read.
+pub fn RestClient.remembered<T: std.Json + std.Clone>(c: RestClient, topic: str, about: str, keep_ms: i64, read: () -> T fails E) -> T needs { Web } fails E {
+    if c.recall(topic, about) is .Some(text) {
+        if (try std.json.decode<T>(text)) is .Ok(value) { return value.clone() }
+    }
+    let value = read()?
+    c.remember(topic, about, keep_ms, std.json.encode(value.clone()))
+    value
+}
+
+/// Reads one item: the JSON of a GET, with the scope of the operation.
+pub fn RestClient.get(c: RestClient, path: str, operation: str) -> std.json.Value needs { Web } fails { AdoError } {
+    let reply = rest_read(c.clone(), .Get, path, .None, REST_JSON_LIMIT, operation)?
+    rest_json(c, reply, operation)?
+}
+
+/// All pages of a list that answers with an array. Stops after a few pages.
+pub fn RestClient.list(c: RestClient, path: str, operation: str) -> Vec<std.json.Value> needs { Web } fails { AdoError } {
+    let out: Vec<std.json.Value> = []
+    let joint = if path.contains("?") { "&" } else { "?" }
+    for page in 1..=REST_PAGES {
+        let reply = c.get("$path${joint}per_page=$PER_PAGE&page=$page", operation)?
+        if !reply.is_array() { fail c.error(.Unexpected, operation, "the reply is not a list") }
+        let rows = list_at(reply, "")
+        let last = rows.len() < PER_PAGE
+        for r in rows { out.push(r.clone()) }
+        if last { break }
+    }
+    out
+}
+
+/// A question that needs a body, such as GraphQL. It changes nothing on the server.
+pub fn RestClient.ask(c: RestClient, path: str, move body: std.json.Value, operation: str) -> std.json.Value needs { Web } fails { AdoError } {
+    let reply = rest_read(c.clone(), .Post, path, .Some(body), REST_JSON_LIMIT, operation)?
+    rest_json(c, reply, operation)?
+}
+
+/// The content of a file. .None: it is larger than the limit.
+pub fn RestClient.bytes(c: RestClient, path: str, max_bytes: u64, operation: str) -> Option<Vec<u8>> needs { Web } fails { AdoError } {
+    let reply = rest_read(c.clone(), .Get, path, .None, max_bytes, operation)?
+    if reply.too_large { .None } else { .Some(reply.body) }
+}
+
+/// Changes something. It is sent once.
+pub fn RestClient.write(c: RestClient, method: Method, path: str, body: Option<std.json.Value>, operation: str) -> std.json.Value needs { Web } fails { AdoError } {
+    let request = rest_request(c.clone(), method, path, body, REST_JSON_LIMIT, operation)?
+    rest_sent(c, request, operation)?
+}
+
+/// Sends a file as a form with one field. It is sent once.
+pub fn RestClient.upload(c: RestClient, path: str, name: str, bytes: [u8], operation: str) -> std.json.Value needs { Web } fails { AdoError } {
+    let clean = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        clean.push(if b < 32 || b == '"' || b == '\\' { "_" } else { name[i..i + 1] })
+    }
+    let head = "--$REST_EDGE\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$clean\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    let request = rest_request(c.clone(), .Post, path, .None, REST_JSON_LIMIT, operation)?
+    let body: Vec<u8> = []
+    for b in std.bytes.of_str(head) { body.push(b) }
+    for b in bytes { body.push(b) }
+    for b in std.bytes.of_str("\r\n--$REST_EDGE--\r\n") { body.push(b) }
+    request.headers.push(Header { name: "Content-Type", value: "multipart/form-data; boundary=$REST_EDGE" })
+    request.body = .Some(body)
+    rest_sent(c, request, operation)?
+}
+
+/// Sends a change once. A reply that is not good says whether the change may have been saved.
+priv fn rest_sent(c: RestClient, request: HttpRequest, operation: str) -> std.json.Value needs { Web } fails { AdoError } {
+    let attempt: Result<HttpResponse, SendError> = try Web.send(request)
+    let reply = match attempt {
+        .Ok(r) => r,
+        .Err(e) => fail rest_unsure(c, .Network, .None, "the connection broke (${e.reason})", operation),
+    }
+    if reply.status >= 500 {
+        fail rest_unsure(c, .Http, .Some(reply.status), "HTTP ${reply.status}", operation)
+    }
+    if reply.status < 200 || reply.status >= 300 {
+        let error = rest_refused(c, reply, operation)
+        fail AdoError { hint: "${error.hint}. Nothing was written", ..error }
+    }
+    if rest_is_blank(reply.body.clone()) { return std.json.Value.Null }
+    let status = reply.status
+    let value: Result<std.json.Value, AdoError> = try rest_json(c.clone(), reply, operation)
+    match value {
+        .Ok(v) => v,
+        .Err(error) => fail rest_unsure(c, error.kind, .Some(status), "the reply could not be read", operation),
+    }
+}
+
+/// A change whose result is not known: the service may have saved it.
+priv fn rest_unsure(c: RestClient, kind: ErrorKind, status: Option<u16>, why: str, operation: str) -> AdoError {
+    let hint = "$why. ${c.service()} may have saved this change. Read it again before you send it again"
+    AdoError { status, unsure: true, ..c.error(kind, operation, hint) }
+}
+
+priv fn rest_is_blank(body: Vec<u8>) -> bool {
+    for b in body { if b != ' ' && b != '\n' && b != '\r' && b != '\t' { return false } }
+    true
+}
+
+/// The request with the token and the headers of the client. A path starts with one slash, never with two.
+priv fn rest_request(c: RestClient, method: Method, path: str, body: Option<std.json.Value>, max_bytes: u64, operation: str) -> HttpRequest fails { AdoError } {
+    if !path.starts_with("/") || path.starts_with("//") {
+        fail c.error(.Blocked, operation, "refused: this is not an address of the service")
+    }
+    let token = c.token.expose()
+    let signed = match c.sign.clone() {
+        .Bearer => "Bearer $token",
+        .Basic(user) => "Basic ${std.enc.base64_str(std.bytes.of_str("$user:$token"), .Standard)}",
+    }
+    let headers: Vec<Header> = [Header { name: "Authorization", value: signed }].to_vec()
+    for h in c.headers.clone() { headers.push(Header { name: h.0.clone(), value: h.1.clone() }) }
+    let bytes: Option<Vec<u8>> = match body {
+        .Some(b) => {
+            headers.push(Header { name: "Content-Type", value: "application/json" })
+            .Some(std.bytes.of_str(std.json.encode(b)))
+        },
+        .None => .None,
+    }
+    HttpRequest { method, url: "${c.root}$path", headers, body: bytes, max_bytes }
+}
+
+/// Sends a read. It is sent again after a short failure or a throttle, unless the client is once.
+priv fn rest_read(c: RestClient, method: Method, path: str, body: Option<std.json.Value>, max_bytes: u64, operation: str) -> HttpResponse needs { Web } fails { AdoError } {
+    let request = rest_request(c.clone(), method, path, body, max_bytes, operation)?
+    rest_attempt(c, request, 1, operation)?
+}
+
+priv fn rest_attempt(c: RestClient, request: HttpRequest, attempt: u64, operation: str) -> HttpResponse needs { Web } fails { AdoError } {
+    let again = !c.once && attempt < REST_ATTEMPTS
+    let sent: Result<HttpResponse, SendError> = try Web.send(request.clone())
+    let reply = match sent {
+        .Ok(r) => r,
+        .Err(e) => {
+            if again {
+                Web.pause(1 << attempt)
+                return rest_attempt(c, request, attempt + 1, operation)?
+            }
+            fail c.error(.Network, operation, "network error: ${e.reason}")
+        },
+    }
+    let busy = reply.status == 429 || reply.status == 502 || reply.status == 503 || reply.status == 504
+    let wait = reply.retry_after ?? (1 << attempt)
+    if busy && again && wait <= REST_LONGEST_PAUSE {
+        Web.pause(wait)
+        return rest_attempt(c, request, attempt + 1, operation)?
+    }
+    if reply.status >= 200 && reply.status < 300 { return reply }
+    fail rest_refused(c, reply, operation)
+}
+
+/// The JSON of a reply. A reply that is too large or is not JSON is an error.
+priv fn rest_json(c: RestClient, reply: HttpResponse, operation: str) -> std.json.Value fails { AdoError } {
+    if reply.too_large { fail c.error(.Unexpected, operation, "the reply is too large") }
+    let attempt: Result<std.json.Value, std.json.Bad> = try std.json.decode_bytes<std.json.Value>(reply.body)
+    match attempt {
+        .Ok(v) => v,
+        .Err(_) => fail c.error(.Unexpected, operation, "the reply is not JSON"),
+    }
+}
+
+/// The error of a reply that is not good: what the service said, and what to do.
+priv fn rest_refused(c: RestClient, reply: HttpResponse, operation: str) -> AdoError {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode_bytes<std.json.Value>(reply.body.clone())
+    let said = match parsed {
+        .Ok(v) => rest_reason(v) ?? "",
+        .Err(_) => "",
+    }
+    let limited = reply.status == 429 || (reply.status == 403 && (reply.retry_after is .Some(_) || said.lower().contains("rate limit")))
+    let service = c.service()
+    let (kind, hint): (ErrorKind, str) = if limited {
+        (.Throttled, "too many requests; the app asks again later")
+    } else if reply.status >= 300 && reply.status <= 399 {
+        (.NotFound, "HTTP ${reply.status}: it moved. Check the address in Accounts")
+    } else if reply.status == 401 {
+        (.Unauthorized, "HTTP 401: the token is wrong or expired. Replace it in Accounts")
+    } else if reply.status == 403 {
+        (.Forbidden, "HTTP 403: the token or the account has no permission for this")
+    } else if reply.status == 404 {
+        (.NotFound, "HTTP 404: it does not exist, or the token may not see it")
+    } else if reply.status == 409 || reply.status == 412 {
+        (.Conflict, "HTTP ${reply.status}: it changed on the server, or conflicts with something there")
+    } else if reply.status == 400 || reply.status == 405 || reply.status == 406 || reply.status == 422 {
+        (.Rejected, "HTTP ${reply.status}: $service did not accept this")
+    } else {
+        (.Http, "HTTP ${reply.status}")
+    }
+    let token = c.token.expose()
+    let clean = ""
+    for ch in said.chars() {
+        let code: u32 = ch
+        if code < 32 || (code >= 127 && code < 160) { clean.push(" ") } else { clean.push_char(ch) }
+    }
+    let clean = clean.clone()
+    let shown = reply.status != 401 && !clean.trim().is_empty() && (token.is_empty() || !said.contains(token))
+    let full = if shown { "$hint. $service says: ${strip_dots(clean.trim())}" } else { hint.clone() }
+    AdoError { status: .Some(reply.status), retry_after: reply.retry_after, ..c.error(kind, operation, full) }
+}
+
+/// The words of the service: `message` and `errors` of GitHub, `message` or `error` of GitLab,
+/// `errorMessages` and `errors` of Jira.
+priv fn rest_reason(v: std.json.Value) -> Option<str> {
+    let out: Vec<str> = []
+    for name in ["message", "error", "errorMessages", "errors"] {
+        if value_field(v.clone(), name) is .Some(part) {
+            for s in rest_reason_parts(part) { out.push(s.clone()) }
+        }
+    }
+    let lines: Vec<str> = []
+    for line in out { if !line.trim().is_empty() { lines.push(line.clone()) } }
+    if lines.is_empty() { .None } else { .Some(std.text.join(lines, ". ")) }
+}
+
+priv fn value_field(v: std.json.Value, name: str) -> Option<std.json.Value> {
+    let found = v.get(name) catch { NotFound { .. } => return .None }
+    .Some(found)
+}
+
+/// The texts of one part of a reply: a text, each text of a list, or the lines of an object.
+priv fn rest_reason_parts(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v.clone() {
+        .Str { value } => out.push(value.clone()),
+        .List { items } => {
+            for i in 0..items.len() {
+                for s in rest_reason_parts(items[i].clone()) { out.push(s.clone()) }
+            }
+        },
+        .Object { keys, values } => {
+            if value_field(v.clone(), "message") is .Some(m) {
+                return rest_reason_parts(m)
+            }
+            for i in 0..keys.len() {
+                if values[i].is_number() { continue }
+                let part = rest_reason_parts(values[i].clone())
+                if !part.is_empty() { out.push("${keys[i]}: ${std.text.join(part, ", ")}") }
+            }
+        },
+        _ => {},
+    }
+    out
+}

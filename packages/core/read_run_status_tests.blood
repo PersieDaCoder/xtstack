@@ -1,0 +1,170 @@
+namespace core
+
+priv fn test_json(text: str) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse(text)?
+}
+
+/// A report of Claude Code: its first record says `state`, and a task record follows it.
+priv fn test_claude_report(state: str, kind: Option<str>) -> str {
+    let kind_text = match kind {
+        .Some(k) => "\"$k\"",
+        .None => "null",
+    }
+    "{\"records\": [{\"state\": \"$state\", \"kind\": $kind_text, \"app\": \"claude-code\"}, {\"id\": \"task\", \"state\": \"working\", \"app\": \"claude-code\"}]}"
+}
+
+test "the report of the agent gives the state" {
+    let process = test_json("{\"foreground\": {\"argv0\": \"claude\"}}")?
+    assert state_of(.ClaudeCode, test_json(test_claude_report("working", .None))?, process.clone(), true, true) == .Working
+    assert state_of(.ClaudeCode, test_json(test_claude_report("blocked", .Some("permission")))?, process.clone(), true, true) == .NeedsYou(.Permission)
+    assert state_of(.ClaudeCode, test_json(test_claude_report("blocked", .Some("question")))?, process.clone(), true, true) == .NeedsYou(.Question)
+    assert state_of(.ClaudeCode, test_json(test_claude_report("blocked", .Some("auth")))?, process.clone(), true, true) == .NeedsYou(.SignIn)
+    assert state_of(.ClaudeCode, test_json(test_claude_report("blocked", .None))?, process.clone(), true, true) == .NeedsYou(.Other)
+    assert state_of(.ClaudeCode, test_json(test_claude_report("idle", .None))?, process.clone(), true, true) == .YourTurn
+    assert state_of(.ClaudeCode, test_json(test_claude_report("done", .None))?, process.clone(), true, true) == .YourTurn
+    assert state_of(.ClaudeCode, test_json(test_claude_report("a new word", .None))?, process.clone(), true, true) == .YourTurn
+    assert state_of(.ClaudeCode, test_json(test_claude_report("error", .None))?, process, true, true) == .Failed
+}
+
+test "an agent starts until it works or takes too long" {
+    let none = test_json("{\"records\": []}")?
+    let shell = test_json("{\"foreground\": {\"argv0\": \"-bash\"}}")?
+    let claude = test_json("{\"foreground\": {\"argv0\": \"/x/claude\"}}")?
+    let idle = test_json(test_claude_report("idle", .None))?
+    assert state_of(.ClaudeCode, none.clone(), claude.clone(), false, false) == .Starting
+    assert state_of(.ClaudeCode, idle.clone(), claude.clone(), false, false) == .Starting
+    // It asks something first, such as if it may trust the folder.
+    assert state_of(.ClaudeCode, none.clone(), claude.clone(), false, true) == .NeedsYou(.Other)
+    // It was done between two looks.
+    assert state_of(.ClaudeCode, idle.clone(), claude.clone(), false, true) == .YourTurn
+    assert state_of(.ClaudeCode, idle.clone(), claude.clone(), true, false) == .YourTurn
+    // The login shell comes first.
+    assert state_of(.ClaudeCode, none.clone(), shell.clone(), false, false) == .Starting
+    assert state_of(.ClaudeCode, none.clone(), shell.clone(), false, true) == .Ended
+    assert state_of(.ClaudeCode, none.clone(), shell.clone(), true, false) == .Ended
+    let other = test_json("{\"records\": [{\"state\": \"working\", \"app\": \"cargo\"}]}")?
+    assert state_of(.ClaudeCode, other, shell, true, true) == .Ended
+}
+
+test "codex and dsh report nothing, so only their process counts" {
+    let none = test_json("{\"records\": []}")?
+    let codex = test_json("{\"foreground\": {\"argv0\": \"node\", \"script\": \"/v/node_modules/@openai/codex/bin/codex.js\"}}")?
+    let dsh = test_json("{\"foreground\": {\"argv0\": \"node\", \"script\": \"/v/lib/node_modules/@deepseek-ai/dsh/lib/bin.js\"}}")?
+    let shell = test_json("{\"foreground\": {\"argv0\": \"-zsh\"}, \"ancestors\": [{\"argv0\": \"login\"}]}")?
+    // The agent runs a command of its own.
+    let tool = test_json("{\"foreground\": {\"argv0\": \"cargo\"}, \"ancestors\": [{\"argv0\": \"/x/codex\"}, {\"argv0\": \"-zsh\"}]}")?
+    for (agent, process) in [(RunAgent.Codex, codex.clone()), (RunAgent.Codex, tool.clone()), (RunAgent.Dsh, dsh.clone())] {
+        assert state_of(agent, none.clone(), process.clone(), false, false) == .Running
+        // It does not claim that it needs you.
+        assert state_of(agent, none.clone(), process, false, true) == .Running
+    }
+    assert state_of(.Codex, none.clone(), dsh, false, false) == .Starting
+    assert state_of(.Codex, none.clone(), shell.clone(), false, false) == .Starting
+    assert state_of(.Codex, none, shell, false, true) == .Ended
+}
+
+test "an agent that exits after its task is finished, and not lost" {
+    let none = test_json("{\"records\": []}")?
+    let exit0 = test_json("{\"foreground\": null, \"last_exit\": {\"exit_code\": 0}}")?
+    let exit1 = test_json("{\"foreground\": null, \"last_exit\": {\"exit_code\": 1}}")?
+    assert state_of(.Dsh, none.clone(), exit0.clone(), false, false) == .Finished
+    assert state_of(.Dsh, none.clone(), exit1, false, true) == .Broken
+    assert state_of(.Codex, none, exit0, false, false) == .Ended
+    assert !RunState.is_open(.Finished) && RunState.waits_for_user(.Finished)
+}
+
+test "agy uses its report when it sends one" {
+    let process = test_json("{\"foreground\": {\"argv0\": \"agy\"}}")?
+    let by_owner = test_json("{\"records\": [{\"state\": \"blocked\", \"kind\": \"permission\", \"owner\": {\"pid\": 1, \"name\": \"agy\"}}]}")?
+    let other = test_json("{\"records\": [{\"state\": \"error\", \"app\": \"cargo\", \"owner\": {\"pid\": 2, \"name\": \"cargo\"}}]}")?
+    assert state_of(.Agy, by_owner, process.clone(), true, true) == .NeedsYou(.Permission)
+    assert state_of(.Agy, other, process, true, true) == .Running
+}
+
+test "each agent gets the prompt as one argument, and no way around its permissions" {
+    for agent in RunAgent.all() {
+        let args = RunAgent.arguments(agent, "Fix it\n- one")
+        assert args[args.len() - 1] == "Fix it\n- one"
+        for arg in args {
+            for word in ["skip", "bypass", "yolo", "full-access"] {
+                assert !arg.contains(word)
+            }
+        }
+        let option = RunAgent.arguments(agent, "--version")
+        assert !option[option.len() - 1].starts_with("-")
+    }
+    let agy = RunAgent.arguments(.Agy, "x")
+    assert agy.len() == 2 && agy[0] == "--prompt-interactive" && agy[1] == "x"
+    let dsh = RunAgent.arguments(.Dsh, "x")
+    assert dsh.len() == 2 && dsh[0] == "headless" && dsh[1] == "x"
+}
+
+test "a run and the settings from before the other agents and multiplexers still load" {
+    let run: Run = std.json.decode<Run>("{\"kind\": \"fix-bug\", \"subjects\": [], \"session\": \"s\", \"block\": \"b\", \"label\": \"fix-bug-1\", \"started\": 5}")?
+    assert run.agent == .ClaudeCode && run.holder == .Rex
+    let settings: RunSettings = std.json.decode<RunSettings>("{\"multiplexer\": \"rex\", \"agent\": \"claude-code\", \"folder\": \"~/coding/SXP\"}")?
+    assert settings.multiplexer == .Rex && RunSettings {}.multiplexer == .Terminal
+    assert RunSettings.folder_of(settings.clone(), "contoso", "Alpha") == ""
+    let moved = settings.clone()
+    RunSettings.set_folder(mut moved, "contoso/Alpha", " ~/alpha ")
+    RunSettings.set_folder(mut moved, "contoso/Beta", "  ")
+    assert RunSettings.folder_of(moved.clone(), "Contoso", "alpha") == "~/alpha"
+    assert RunSettings.folder_of(moved.clone(), "contoso", "Beta") == ""
+    let cleared = moved.clone()
+    RunSettings.set_folder(mut cleared, "contoso/alpha", "")
+    assert cleared.folders.len() == 0
+}
+
+test "the newest step of this run counts" {
+    let marks = test_json("{\"steps\": {\"04\": {\"events\": [{\"kind\": \"start\", \"at\": 100.0}, {\"kind\": \"resume\", \"at\": 400.5}]}, \"05\": {\"events\": [{\"kind\": \"start\", \"at\": 300.0}]}}}")?
+    assert step_of(marks.clone(), 0) == .Some("04")
+    // An older run of the same item.
+    assert step_of(marks, 401000).is_none()
+    assert step_of(test_json("{}")?, 0).is_none()
+}
+
+test "a step file belongs to one item" {
+    assert is_step_file("25114-final-signoff.json", 25114)
+    assert !is_step_file("25114-final-signoff.json", 2511)
+    assert !is_step_file("25114-final-signoff.tmp", 25114)
+}
+
+test "the terminal is the usual one, and a missing multiplexer is refused" {
+    assert Multiplexer.all()[0] == .Terminal && RunSettings {}.multiplexer == .Terminal
+    let empty: RunSettings = std.json.decode<RunSettings>("{\"folder\": \"~/a\"}")?
+    assert empty.multiplexer == .Terminal
+    for one in Multiplexer.all() {
+        let saved = std.json.encode(one)
+        assert std.json.decode<Multiplexer>(saved)? == one
+    }
+    assert Multiplexer.refusal(.Hc, "Herdr is missing.") == "Herdr is missing. Choose Terminal in Settings, Tasks."
+    assert Multiplexer.refusal(.Terminal, "No terminal.") == "No terminal."
+}
+
+/// The fields are those of `Terminal` in `schema/hc.openrpc.json` of herdr-core 0.1.23.
+priv fn test_live_terminal(status: str) -> std.json.Value fails { std.json.Bad } {
+    test_json("{\"address\": \"t7\", \"state\": \"live\", \"exit_code\": null, \"reason\": null, \"status\": $status}")?
+}
+
+priv fn test_ended_terminal(reason: str, code: str) -> std.json.Value fails { std.json.Bad } {
+    test_json("{\"state\": \"finished\", \"reason\": \"$reason\", \"exit_code\": $code, \"status\": null}")?
+}
+
+test "a terminal of hc gives the state" {
+    assert state_in_hc(.ClaudeCode, test_live_terminal("{\"state\": \"working\", \"app\": \"claude-code\"}")?, true, true) == .Working
+    assert state_in_hc(.ClaudeCode, test_live_terminal("{\"state\": \"blocked\", \"kind\": \"permission\"}")?, true, true) == .NeedsYou(.Permission)
+    assert state_in_hc(.ClaudeCode, test_live_terminal("{\"state\": \"blocked\", \"kind\": null}")?, true, true) == .NeedsYou(.Other)
+    assert state_in_hc(.ClaudeCode, test_live_terminal("{\"state\": \"done\"}")?, true, true) == .YourTurn
+    assert state_in_hc(.ClaudeCode, test_live_terminal("{\"state\": \"error\", \"msg\": \"x\"}")?, true, true) == .Failed
+    let silent = test_live_terminal("null")?
+    assert state_in_hc(.ClaudeCode, silent.clone(), false, false) == .Starting
+    // It does not claim that the agent needs you.
+    assert state_in_hc(.ClaudeCode, silent.clone(), false, true) == .Running
+    assert state_in_hc(.Codex, silent, false, false) == .Running
+    assert state_in_hc(.Dsh, test_ended_terminal("exited", "0")?, true, true) == .Finished
+    assert state_in_hc(.Dsh, test_ended_terminal("exited", "2")?, true, true) == .Broken
+    assert state_in_hc(.Dsh, test_ended_terminal("holder_lost", "null")?, true, true) == .Broken
+    assert state_in_hc(.Codex, test_ended_terminal("exited", "0")?, true, true) == .Ended
+    assert state_in_hc(.Codex, test_ended_terminal("server_stop", "null")?, true, true) == .Ended
+    assert state_in_hc(.Codex, test_ended_terminal("killed", "1")?, true, true) == .Closed
+}

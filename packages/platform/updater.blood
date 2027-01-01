@@ -1,0 +1,117 @@
+/// The in-app update of the running copy: where the copy is, the verified download, and the helper that applies it after
+/// the app quits. Ported from `updater.rs` and the release download of `settings/release_check.rs`.
+namespace platform
+
+/// The Windows target of an executable: an installed copy has an uninstaller next to it; a portable copy cannot update.
+pub fn windows_target_for(exe: str, installed: bool) -> Target fails { UpdateError } {
+    let dir = std.path.parent(exe.clone()) catch { _ => ".".clone() }
+    if !installed { fail UpdateError { text: "This copy of XTStack is a portable copy and cannot update itself. Download the update from the release page and replace this folder yourself." } }
+    Target.WindowsInstaller(dir, exe.clone())
+}
+
+
+
+
+/// How this copy was installed, and so how it updates.
+pub enum Target {
+    /// A macOS app bundle, e.g. `/Applications/XTStack.app`.
+    MacApp(str),
+    /// A Windows installation made by the setup program: its folder and its executable.
+    WindowsInstaller(str, str),
+    /// A Linux AppImage.
+    LinuxAppImage(str),
+}
+
+/// The release package that updates this copy.
+pub fn Target.package(t: Target) -> core.Package needs { std.sys.Env } {
+    match t {
+        .MacApp(_) => .MacApp,
+        .WindowsInstaller(_, _) => .WindowsInstaller,
+        .LinuxAppImage(_) => .LinuxAppImage(host_arch_name()),
+    }
+}
+
+/// The processor name of AppImage assets on this computer.
+pub fn host_arch_name() -> str needs { std.sys.Env } {
+    match std.os.uname_arch() {
+        .Some(.Aarch64) => "aarch64".clone(),
+        _ => "x86_64".clone(),
+    }
+}
+
+/// The text that says this copy cannot update itself.
+fn cannot_update() -> str { "This copy of XTStack cannot update itself. Download the update from the release page." }
+
+/// The `.app` bundle around `exe`, which must be under `<bundle>/Contents/MacOS/`. The innermost bundle counts.
+pub fn mac_bundle_from_exe(exe: str) -> Option<str> {
+    let parts = exe.split("/")
+    let at = parts.len()
+    while at > 0 {
+        at -= 1
+        if !parts[at].ends_with(".app") { continue }
+        if at + 3 < parts.len() && parts[at + 1] == "Contents" && parts[at + 2] == "MacOS" {
+            let bundle = "".clone()
+            for i in 0..at + 1 {
+                if parts[i] == "" { continue }
+                bundle = "$bundle/${parts[i]}"
+            }
+            if !exe.starts_with("/") { bundle = bundle[1..bundle.len()].clone() }
+            return .Some(bundle)
+        }
+    }
+    .None
+}
+
+/// The update target of this copy: the bundle on macOS, the uninstaller's folder on Windows, the AppImage on Linux.
+pub fn Target.detect() -> Target needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { UpdateError } {
+    let exe = std.sys.Process.self_path() catch { _ => fail UpdateError { text: cannot_update() } }
+    let resolved = std.sys.Fs.resolve(exe.clone()) catch { _ => exe.clone() }
+    if std.os.target() is .MacOs {
+        return match mac_bundle_from_exe(resolved) {
+            .Some(bundle) => Target.MacApp(bundle),
+            .None => fail UpdateError { text: cannot_update() },
+        }
+    }
+    if std.os.target() is .Windows {
+        let uninstaller = std.path.join(std.path.parent(resolved.clone()) catch { _ => ".".clone() }, "Uninstall.exe")
+        let installed = std.sys.Fs.exists(uninstaller) catch { _ => false }
+        return windows_target_for(resolved, installed)?
+    }
+    let appimage = std.sys.Env.var("APPIMAGE") ?? "".clone()
+    if appimage == "" || !(std.sys.Fs.exists(appimage.clone()) catch { _ => false }) {
+        fail UpdateError { text: "This copy of XTStack was installed as a package. Update it with your package manager or the release page." }
+    }
+    let _ = linux_arch(host_arch_name())?
+    Target.LinuxAppImage(appimage)
+}
+
+/// Where a verified download for `target` is kept until `restart` applies it.
+pub fn staging_destination(target: Target, data_dir: str, version: str, name: str) -> str {
+    match target {
+        .MacApp(_) => std.path.join(std.path.join(data_dir, "updates"), name),
+        .WindowsInstaller(_, _) => std.path.join(std.path.join(data_dir, "updates"), name),
+        .LinuxAppImage(appimage) => {
+            let folder = std.path.parent(appimage) catch { _ => ".".clone() }
+            std.path.join(folder, staging_name(version, name))
+        },
+    }
+}
+
+/// Downloads the release package for the running copy and checks it against `SHA256SUMS` (both through `core`). Returns
+/// where the verified package is kept.
+pub fn stage_download(data_dir: str, version: str, assets: [core.Asset]) -> str needs { core.Web, std.sys.Process, std.sys.Fs, std.sys.Env } fails { UpdateError } {
+    let target = Target.detect()?
+    if !core.is_newer(version.clone(), core.CURRENT_VERSION) { fail UpdateError { text: "XTStack $version is not newer than this copy." } }
+    let name = core.Package.asset_name(Target.package(target.clone()), version.clone())
+    let asset = core.find_asset(assets.clone(), name.clone()) ?? fail UpdateError { text: "The release has no package for this computer ($name)." }
+    let sums_asset = core.find_asset(assets, core.CHECKSUMS_ASSET) ?? fail UpdateError { text: "The release does not include a ${core.CHECKSUMS_ASSET} file." }
+    let sums = core.fetch_checksums(sums_asset) catch { p => fail UpdateError { text: p.text.clone() } }
+    let digest = core.checksum_for(sums, name.clone()) ?? fail UpdateError { text: "The release checksums do not list $name." }
+    if asset.size > core.MAX_DOWNLOAD_BYTES { fail UpdateError { text: "The update package $name is too large to download." } }
+    let dest = staging_destination(target, data_dir.clone(), version.clone(), name.clone())
+    if std.sys.Fs.exists(dest.clone()) catch { _ => false } {
+        std.sys.Fs.remove(dest.clone()) catch { e => fail UpdateError { text: "could not replace the previous update download ($e)" } }
+    }
+    core.download_asset(asset.url.clone(), digest, dest.clone(), core.MAX_DOWNLOAD_BYTES) catch { p => fail UpdateError { text: p.text.clone() } }
+    dest
+}

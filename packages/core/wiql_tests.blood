@@ -1,0 +1,64 @@
+namespace core
+
+/// The problem the query text gives, or a word when it reads.
+priv fn wiql_problem(text: str) -> str {
+    let _ = WiqlQuery.parse(text) catch { Problem { text: m } => return m }
+    "reads"
+}
+
+priv fn wiql_parses(text: str) -> bool {
+    let _ = WiqlQuery.parse(text) catch { Problem { .. } => return false }
+    true
+}
+
+test "query rows and text say the same" {
+    let query = WiqlQuery { tree: false, columns: ["System.Id", "System.Title"], clauses: [Clause.new("System.TeamProject", .Is, "@Project")], order: [("System.ChangedDate", true)] }
+    query.clauses.push(Clause.new("System.State", .In, "New, Active"))
+    query.clauses.push(Clause { or: true, grouped: true, field: "System.Title", op: .Contains, value: "it's" })
+    query.clauses.push(Clause.new("System.ChangedDate", .AtLeast, "@Today - 7"))
+    query.clauses.push(Clause.new("Microsoft.VSTS.Scheduling.RemainingWork", .Greater, "1.5"))
+    let text = WiqlQuery.to_text(query.clone())
+    assert text.contains("([System.State] IN ('New', 'Active')\n    OR [System.Title] CONTAINS 'it''s')")
+    assert text.contains("[System.ChangedDate] >= @Today - 7") && text.contains("[Microsoft.VSTS.Scheduling.RemainingWork] > 1.5")
+    assert WiqlQuery.parse(text)? == query
+    query.tree = true
+    assert WiqlQuery.parse(WiqlQuery.to_text(query.clone()))? == query
+    query.clauses.clear()
+    assert WiqlQuery.parse(WiqlQuery.to_text(query.clone()))? == query
+}
+
+test "text that rows cannot show is named" {
+    assert wiql_problem("select [System.Id] from WorkItems where [System.State] EVER 'New'").contains("EVER")
+    assert wiql_problem("select [System.Id] from WorkItems where ([a] = 1 and ([b] = 2 or ([c] = 3 and [d] = 4)))").contains("group")
+    assert wiql_problem("select [System.Id] from WorkItems where [System.Title] = 'x").contains("quote")
+    assert !wiql_parses("select [System.Id] from WorkItemLinks where [Source].[System.Id] > 1 mode (MustContain)")
+    let saved = "select [System.Id], [System.Title] from WorkItemLinks where ([Source].[System.TeamProject] = @project and [Source].[System.AssignedTo] = @me) and ([System.Links.LinkType] = 'System.LinkTypes.Hierarchy-Forward') and ([Target].[System.WorkItemType] <> '') order by [System.Id] mode (Recursive)"
+    let query = WiqlQuery.parse(saved)?
+    assert query.tree && query.clauses.len() == 2 && query.clauses[1].value == "@me"
+}
+
+test "query text that is not a row is refused with its reason" {
+    assert wiql_problem("select [System.Id] from workitems where [System.Title] contains words 'x'").contains("CONTAINS WORDS")
+    assert wiql_problem("select [System.Id] from workitems where [System.Title] = 'x' order by").contains("field name")
+    assert wiql_problem("").contains("SELECT")
+}
+
+priv fn wiql_item(id: u32, state: str, title: str) -> WorkItem {
+    WorkItem {
+        org: "contoso", project: "Alpha", account: "a-work", id, rev: 1, kind: "Task", title: title.clone(), state: state.clone(),
+        assigned_to: "Huy Ly", iteration: "Alpha\\Sprint 4", area: "Alpha", tags: "graph", priority: .Some(2),
+        created: "2026-12-01T00:00:00Z", changed: "2026-12-20T09:00:00Z", description_html: "", acceptance_html: "",
+        remaining_work: Hours.new(1.5), original_estimate: .None, start_date: .None, finish_date: .None,
+    }
+}
+
+test "the demo matches work items against the query rows" {
+    let about = WiqlContext { me: ["Huy Ly"], project: "Alpha", iteration: "Alpha\\Sprint 4", today: Day.new(2026, 12, 26) ?? Day { days: 0 } }
+    let query = WiqlQuery.parse("select [System.Id] from workitems where [System.State] in ('New', 'Active') and [System.AssignedTo] = @me and [Microsoft.VSTS.Scheduling.RemainingWork] > 1")?
+    assert wiql_matches(query.clone(), wiql_item(7, "Active", "Graph"), about.clone())?
+    assert !wiql_matches(query.clone(), wiql_item(8, "Closed", "Graph"), about.clone())?
+    let by_title = WiqlQuery.parse("select [System.Id] from workitems where ([System.Title] contains 'graph' or [System.Title] contains 'zzz') and [System.Tags] under 'graph'")?
+    assert wiql_matches(by_title.clone(), wiql_item(9, "New", "A Graph task"), about.clone())?
+    assert wiql_compare(wiql_item(1, "A", "b"), wiql_item(2, "A", "b"), "System.Id") == .Less
+    assert wiql_compare(wiql_item(10, "A", "b"), wiql_item(9, "A", "b"), "System.Id") == .Greater
+}

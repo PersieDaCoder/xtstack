@@ -1,0 +1,157 @@
+/// Ported from `shell/project_scope_state.rs`.
+namespace gui
+
+/// The tab of all projects. It is always the first tab of the strip.
+pub const ALL_PROJECTS: str = "all"
+/// The key of the project picker.
+pub const PROJECT_KEY: str = "project"
+
+@derive(Eq)
+pub struct ProjectChoice {
+    pub org: str = ""
+    pub project: str = ""
+    pub accounts: Vec<str> = []
+}
+
+/// The ID of a project: `org/project`.
+pub fn ProjectChoice.id(p: ProjectChoice) -> str { "${p.org}/${p.project}" }
+
+/// True when the choice is this organization and this project, without regard to case.
+pub fn ProjectChoice.holds(p: ProjectChoice, org: str, project: str) -> bool {
+    p.org.lower() == org.lower() && p.project.lower() == project.lower()
+}
+
+/// The organization and the project of an ID. Only the last part is the project: `github:owner/repo/repo`.
+pub fn split_id(id: str) -> Option<(str, str)> {
+    let at = id.rfind("/") catch { NotFound { .. } => return .None }
+    let org = id[0..at]
+    let project = id[at + 1..id.len()]
+    if org.is_empty() || project.is_empty() { return .None }
+    .Some((org.clone(), project.clone()))
+}
+
+/// The projects of the lists, each once, in the order of their lower-case names.
+pub fn project_choices(known: [core.Project], items: [core.WorkItem], prs: [core.PullRequest]) -> Vec<ProjectChoice> {
+    let found: std.BTreeMap<(str, str), ProjectChoice> = std.BTreeMap.new()
+    for p in known {
+        found = choice_add(found, p.org.clone(), p.project.clone(), p.account.clone())
+    }
+    for i in items {
+        found = choice_add(found, i.org.clone(), i.project.clone(), i.account.clone())
+    }
+    for p in prs {
+        found = choice_add(found, p.org.clone(), p.project.clone(), p.account.clone())
+    }
+    std.BTreeMap.into_values(found)
+}
+
+/// Adds one place and one account to the choices. The first spelling of a place is the one that shows.
+priv fn choice_add(move found: std.BTreeMap<(str, str), ProjectChoice>, move org: str, move project: str, move account: str) -> std.BTreeMap<(str, str), ProjectChoice> {
+    if project.is_empty() { return found }
+    let key = (org.lower(), project.lower())
+    let choice = match found.remove(key.clone()) {
+        .Some(c) => c,
+        .None => ProjectChoice { org: org.clone(), project: project.clone(), accounts: [] },
+    }
+    if !choice.accounts.contains(account.clone()) {
+        choice.accounts.push(account.clone())
+    }
+    found.insert(key, choice)
+    found
+}
+
+/// The project at a place of the tab list, with the account that its items use.
+pub fn App.place(s: App) -> Option<core.Project> {
+    match s.project {
+        .Some(at) => s.place_at(at),
+        .None => .None,
+    }
+}
+
+pub fn App.place_at(s: App, at: u64) -> Option<core.Project> {
+    if at >= s.projects.len() { return .None }
+    let choice = s.projects[at].clone()
+    let routed: Option<str> = match s.keyring.book.place(choice.org.clone(), choice.project.clone()) {
+        .Some(p) => p.work.clone(),
+        .None => .None,
+    }
+    let counts: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..s.listed {
+        if ProjectChoice.holds(choice.clone(), s.items[i].org.clone(), s.items[i].project.clone()) {
+            let account = s.items[i].account.clone()
+            let n = counts.remove(account.clone()) ?? 0
+            counts.insert(account, n + 1)
+        }
+    }
+    // The busiest account; on a tie the last one in order wins, as `max_by_key` does.
+    let busiest: Option<str> = .None
+    let best: u64 = 0
+    for (account, n) in counts.entries_cloned() {
+        if n >= best {
+            best = n
+            busiest = .Some(account.clone())
+        }
+    }
+    let fallback: str = if choice.accounts.len() > 0 { choice.accounts[0].clone() } else { "" }
+    let account: str = match routed {
+        .Some(a) => a,
+        .None => match busiest {
+            .Some(b) => b,
+            .None => fallback,
+        },
+    }
+    .Some(core.Project { org: choice.org.clone(), project: choice.project.clone(), account })
+}
+
+/// The project that the active tab shows, when the list has it.
+pub fn App.current_project(s: App) -> Option<ProjectChoice> {
+    match s.project {
+        .Some(at) => if at < s.projects.len() { .Some(s.projects[at].clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn App.in_project(s: App, org: str, project: str) -> bool {
+    match s.scope() {
+        .None => true,
+        .Some((o, p)) => o.lower() == org.lower() && p.lower() == project.lower(),
+    }
+}
+
+pub fn App.item_in_scope(s: App, index: u64) -> bool {
+    (s.deleted.is_empty() || !s.deleted.contains(s.item_key(index)))
+        && s.in_project(s.items[index].org.clone(), s.items[index].project.clone())
+}
+
+/// For each project, the work items in the lists and the pull requests that wait for a vote of the user.
+pub fn App.project_counts(s: App) -> Vec<(u64, u64)> {
+    let at: std.BTreeMap<(str, str), u64> = std.BTreeMap.new()
+    for i in 0..s.projects.len() {
+        at.insert((s.projects[i].org.lower(), s.projects[i].project.lower()), i)
+    }
+    let counts: Vec<(u64, u64)> = Vec.filled(s.projects.len(), (0, 0))
+    for i in 0..s.listed {
+        if at.remove((s.items[i].org.lower(), s.items[i].project.lower())) is .Some(n) {
+            counts[n] = (counts[n].0 + 1, counts[n].1)
+            at.insert((s.items[i].org.lower(), s.items[i].project.lower()), n)
+        }
+    }
+    for i in 0..s.prs.len() {
+        let pr = s.prs[i].clone()
+        if !s.holds_mine(pr.clone()) && pr.my_vote == .Some(core.Vote.NoVote) {
+            if at.remove((pr.org.lower(), pr.project.lower())) is .Some(n) {
+                counts[n] = (counts[n].0, counts[n].1 + 1)
+                at.insert((pr.org.lower(), pr.project.lower()), n)
+            }
+        }
+    }
+    counts
+}
+
+/// The place of a project ID in the list of projects, without regard to case.
+pub fn App.project_at(s: App, id: str) -> Option<u64> {
+    for i in 0..s.projects.len() {
+        if ProjectChoice.id(s.projects[i].clone()).lower() == id.lower() { return .Some(i) }
+    }
+    .None
+}

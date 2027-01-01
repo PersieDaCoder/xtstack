@@ -1,0 +1,112 @@
+namespace core
+
+priv fn sp_place() -> Project {
+    Project { org: "contoso", project: "Web App", account: "code@example.com" }
+}
+
+priv fn sp_session() -> Session {
+    Session {
+        connection: Connection { key: "main", org: "contoso", project: "Web App", token: Secret.new("tok-code"), account: .None },
+        identity: Identity { id: "id-code", sign_in_name: "code@example.com", display_name: "Code" },
+        client: Client.new(Secret.new("tok-code"), "contoso", "code@example.com"),
+    }
+}
+
+test "links keep each pair once, with the parent when there is one" {
+    let reply = std.json.Value.parse("{\"workItemRelations\":[{\"source\":null,\"target\":{\"id\":5}},{\"source\":{\"id\":9},\"target\":{\"id\":5}},{\"source\":{\"id\":9},\"target\":{\"id\":5}},{\"target\":{\"id\":6}}]}")?
+    assert links(reply) == [(5, .None), (5, .Some(9)), (6, .None)]
+}
+
+test "a base address names the team only when there is one" {
+    assert base(sp_place(), .Some("Team 1")) == "https://dev.azure.com/contoso/Web%20App/Team%201"
+    assert base(sp_place(), .None) == "https://dev.azure.com/contoso/Web%20App"
+}
+
+test "the same error text is shown once" {
+    let e = AdoError { kind: .Http, operation: "read", hint: "HTTP 500" }
+    let lines = notes([e.clone(), e.clone()])
+    assert lines.len() == 1
+    assert lines[0] == e.text()
+}
+
+test "teams are read, and only the signed-in teams when asked" {
+    let body = "{\"value\":[{\"id\":\"t1\",\"name\":\"Web App Team\"},{\"id\":\"t2\",\"name\":\"\"}]}"
+    provide { Web.Fake([FakeReply { body: body.clone() }, FakeReply { body: body.clone() }], []) } {
+        let all = read_teams(sp_session(), sp_place(), false)?
+        assert all.len() == 1
+        assert all[0] == Team { id: "t1", name: "Web App Team" }
+        assert FakeWeb.asked()[0].url == "https://dev.azure.com/contoso/_apis/projects/Web%20App/teams?$$top=200&api-version=7.1"
+        let mine = read_teams(sp_session(), sp_place(), true)?
+        assert mine.len() == 1
+        assert FakeWeb.asked()[1].url == "https://dev.azure.com/contoso/_apis/projects/Web%20App/teams?$$top=200&$$mine=true&api-version=7.1"
+    }
+}
+
+test "sprints of a team keep their dates" {
+    let body = "{\"value\":[{\"id\":\"s1\",\"name\":\"Sprint 1\",\"path\":\"Web App\\\\Sprint 1\",\"attributes\":{\"startDate\":\"2026-01-05T00:00:00Z\",\"finishDate\":\"2026-01-18T00:00:00Z\"}},{\"id\":\"s2\",\"name\":\"Sprint 2\",\"path\":\"Web App\\\\Sprint 2\",\"attributes\":{}}]}"
+    provide { Web.Fake([FakeReply { body }], []) } {
+        let sprints = read_sprints(sp_session(), sp_place(), .Some("Web App Team"))?
+        assert sprints.len() == 2
+        assert sprints[0].id == "s1"
+        assert sprints[0].start == .Some("2026-01-05T00:00:00Z")
+        assert sprints[1].start is .None
+        assert sprints[1].finish is .None
+    }
+}
+
+test "the sprints of the project come from its tree, with dates or as leaves" {
+    let body = "{\"name\":\"Web App\",\"children\":[{\"name\":\"Sprint 1\",\"identifier\":\"n1\",\"attributes\":{\"startDate\":\"2026-01-05T00:00:00Z\"}},{\"name\":\"Backlog\",\"identifier\":\"n2\"},{\"name\":\"Group\",\"identifier\":\"n3\",\"children\":[{\"name\":\"Sprint 2\",\"identifier\":\"n4\"}]}]}"
+    provide { Web.Fake([FakeReply { body }], []) } {
+        let sprints = read_sprint_nodes(sp_session(), sp_place())?
+        assert sprints.len() == 3
+        assert sprints[0].name == "Sprint 1"
+        assert sprints[0].path == "Web App\\Sprint 1"
+        assert sprints[1].name == "Backlog"
+        assert sprints[2].name == "Sprint 2"
+        assert sprints[2].path == "Web App\\Group\\Sprint 2"
+    }
+}
+
+test "sprint items by path escape the quotes of the path" {
+    let body = "{\"workItems\":[{\"id\":4},{\"id\":5}]}"
+    let sprint = Sprint { id: "", name: "Jo", path: "Web App\\Jo's", start: .None, finish: .None }
+    provide { Web.Fake([FakeReply { body }], []) } {
+        let rows = read_path_items(sp_session(), sp_place(), sprint)?
+        assert rows == [(4, .None), (5, .None)]
+        assert FakeWeb.asked()[0].url == "https://dev.azure.com/contoso/Web%20App/_apis/wit/wiql?$$top=1000&api-version=7.1"
+    }
+}
+
+test "work item types keep the states of each" {
+    let body = "{\"value\":[{\"name\":\"Task\",\"states\":[{\"name\":\"To Do\",\"category\":\"Proposed\"},{\"name\":\"Done\",\"category\":\"Completed\"}]}]}"
+    provide { Web.Fake([FakeReply { body }], []) } {
+        let kinds = read_kinds(sp_session(), sp_place())?
+        assert kinds.len() == 1
+        assert kinds[0].kind == "Task"
+        assert kinds[0].states == [("To Do", "Proposed"), ("Done", "Completed")]
+    }
+}
+
+priv fn sp_import() -> Import {
+    Import { connections: [Connection { key: "main", org: "contoso", project: "Web App", token: Secret.new("tok-code"), account: .None }] }
+}
+
+test "the sprints of a chosen team come with the kinds of the project" {
+    let teams = "{\"value\":[{\"id\":\"t1\",\"name\":\"Web App Team\"}]}"
+    let iterations = "{\"value\":[{\"id\":\"s1\",\"name\":\"Sprint 1\",\"path\":\"Web App\\\\Sprint 1\",\"attributes\":{\"startDate\":\"2026-01-05T00:00:00Z\"}}]}"
+    let kinds = "{\"value\":[{\"name\":\"Task\",\"states\":[{\"name\":\"To Do\",\"category\":\"Proposed\"}]}]}"
+    let routes: Vec<FakeRoute> = []
+    routes.push(FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"authenticatedUser\":{\"id\":\"id-code\",\"providerDisplayName\":\"Code\",\"properties\":{\"Account\":{\"$$value\":\"code@example.com\"}}}}" } })
+    routes.push(FakeRoute { part: "teams?", reply: FakeReply { body: teams } })
+    routes.push(FakeRoute { part: "teamsettings/iterations", reply: FakeReply { body: iterations } })
+    routes.push(FakeRoute { part: "workitemtypes", reply: FakeReply { body: kinds } })
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let plan = load_sprints(sp_import(), Project { org: "contoso", project: "Web App", account: "" }, .Some("Web App Team"))?
+        assert plan.team == .Some("Web App Team")
+        assert plan.reader == "code@example.com"
+        assert plan.sprints.len() == 1
+        assert plan.sprints[0].name == "Sprint 1"
+        assert plan.kinds.len() == 1
+        assert plan.notes.is_empty()
+    }
+}

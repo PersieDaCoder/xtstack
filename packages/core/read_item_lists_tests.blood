@@ -1,0 +1,81 @@
+namespace core
+
+priv fn items_test_session() -> Session {
+    let token = Secret.new("tok-work")
+    Session {
+        connection: Connection { key: "a-work", org: "contoso", project: "Alpha", token: Secret.new("tok-work"), account: .Some("work@example.com") },
+        identity: Identity { id: "id-work", sign_in_name: "work@example.com", display_name: "Work" },
+        client: Client.new(token, "contoso", "work@example.com"),
+    }
+}
+
+priv fn items_json(text: str) -> str { text.replace("'", "\"") }
+
+priv fn items_item(text: str) -> WorkItem {
+    let v = std.json.Value.parse(items_json(text)) catch { _ => std.json.Value.Null }
+    work_item(items_test_session(), v) ?? WorkItem { org: "", project: "", account: "", id: 0, rev: 0, kind: "", title: "", state: "", assigned_to: "", iteration: "", area: "", tags: "", priority: .None, created: "", changed: "", description_html: "", acceptance_html: "", remaining_work: .None, original_estimate: .None, start_date: .None, finish_date: .None }
+}
+
+test "an empty filter is empty and matches every item" {
+    let item = items_item("{'id': 1, 'rev': 2, 'fields': {'System.Title': 'Login', 'System.State': 'New'}}")
+    assert TaskFilter.is_empty(TaskFilter {})
+    assert TaskFilter.matches(TaskFilter {}, item)
+}
+
+test "values in one category are ORed and the categories are ANDed" {
+    let item = WorkItem { org: "contoso", project: "Alpha", account: "a", id: 7, rev: 1, kind: "Task", title: "Login page", state: "Active", assigned_to: "Ana Lee", iteration: "", area: "", tags: "Web; Urgent", priority: .None, created: "", changed: "", description_html: "", acceptance_html: "", remaining_work: .None, original_estimate: .None, start_date: .None, finish_date: .None }
+    assert TaskFilter.matches(TaskFilter { assignees: ["bo", "ana"], states: ["active"] }, item)
+    assert !TaskFilter.matches(TaskFilter { assignees: ["bo", "cy"] }, item)
+    assert !TaskFilter.matches(TaskFilter { states: ["closed"], kinds: ["Task"] }, item)
+    assert TaskFilter.matches(TaskFilter { tags: ["urgent"], text: "LOGIN" }, item)
+    assert !TaskFilter.matches(TaskFilter { text: "checkout" }, item)
+    assert TaskFilter.matches(TaskFilter { assignees: ["  "] }, item)
+}
+
+test "the ids of a query are asked with the top and read in order" {
+    provide { Web.Fake([FakeReply { body: items_json("{'workItems': [{'id': 7}, {'id': 9}]}") }], []) } {
+        let ids = wiql(items_test_session(), MINE_QUERY, 5)?
+        assert ids == [7, 9]
+        let asked = FakeWeb.asked()
+        assert asked[0].url.contains("/contoso/Alpha/_apis/wit/wiql?$$top=5&api-version=7.1")
+    }
+}
+
+test "a batch drops the nulls and keeps the order of the replies" {
+    provide { Web.Fake([FakeReply { body: items_json("{'value': [{'id': 2}, null, {'id': 1}]}") }], []) } {
+        let values = batch(items_test_session(), [2, 3, 1], ["System.Rev"], "read work items")?
+        assert values.len() == 2
+        assert FakeWeb.asked()[0].url.contains("workitemsbatch?api-version=7.1")
+    }
+}
+
+test "a work item takes its fields and the display name of its assignee" {
+    let item = items_item("{'id': 7, 'rev': 4, 'fields': {'System.WorkItemType': 'Task', 'System.Title': 'seven', 'System.State': 'Active', 'System.TeamProject': '', 'System.AssignedTo': {'displayName': 'Dev Person'}, 'Microsoft.VSTS.Common.Priority': 2, 'Microsoft.VSTS.Scheduling.RemainingWork': 2.5, 'Microsoft.VSTS.Scheduling.StartDate': '2026-02-01T00:00:00Z'}}")
+    assert item.id == 7
+    assert item.rev == 4
+    assert item.project == "Alpha"
+    assert item.account == "work@example.com"
+    assert item.assigned_to == "Dev Person"
+    assert item.priority == .Some(2)
+    assert item.start_date == .Some("2026-02-01T00:00:00Z")
+    assert item.remaining_work.is_some()
+}
+
+test "my work items read the ids, then the fields of each" {
+    provide { std.sys.Clock.Fixed } {
+        provide { Web.Fake([FakeReply { body: items_json("{'workItems': [{'id': 7}]}") }, FakeReply { body: items_json("{'value': [{'id': 7, 'rev': 2, 'fields': {'System.Title': 'seven', 'System.State': 'New'}}]}") }], []) } {
+            let (items, errors) = my_work_items(items_test_session())
+            assert errors.is_empty()
+            assert items.len() == 1
+            assert items[0].title == "seven"
+            assert FakeWeb.asked().len() == 2
+        }
+    }
+}
+
+test "the projects of an organization are listed by name" {
+    provide { Web.Fake([FakeReply { body: items_json("{'value': [{'name': 'Alpha'}, {'name': ''}, {'name': 'Beta'}]}") }], []) } {
+        let names = projects(items_test_session())
+        assert names == ["Alpha", "Beta"]
+    }
+}

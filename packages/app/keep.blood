@@ -1,0 +1,84 @@
+/// Ported from `hub.rs` (`keep_house`, `Chore`) and `home/home_state.rs` (`keep`).
+/// One writer for the shelf: every save runs in this one task, one at a time.
+namespace app
+
+/// Work for the writer of the shelf.
+pub enum Chore {
+    /// Saves one part of the shelf.
+    Keep(gui.Keep),
+    /// Removes what the shelf keeps for one account of one organization.
+    Forget { org: str, account: str },
+    /// Answers with its ticket when all before it is on the disk.
+    Flush(u64),
+}
+
+/// What one chore leaves behind: whether the user was told about a failed save, the text that the user sees
+/// now (if any), and the ticket of a flush that is done (if any).
+pub struct KeepStep {
+    pub told: bool
+    pub trouble: Option<str>
+    pub flushed: Option<u64>
+}
+
+/// The text that the user reads once when a save fails.
+pub fn keep_failed_text(reason: str) -> str {
+    "Drafts and settings are not saved: ${reason}"
+}
+
+/// Saves one part of the shelf. The same mapping as `keep` of the Rust app.
+pub fn keep_one(shelf: core.Shelf, move what: gui.Keep) -> () needs { std.sys.Fs } fails { core.Problem } {
+    match what {
+        gui.Keep.Marks(marks) => shelf.save_marks(marks)?,
+        gui.Keep.Told(told) => shelf.save_told(told)?,
+        gui.Keep.Settings(settings) => shelf.save_settings(settings)?,
+        gui.Keep.Draft(draft) => shelf.keep_draft(draft)?,
+        gui.Keep.Drop(key) => shelf.drop_draft(key)?,
+        gui.Keep.Home(data, at) => shelf.save_home(data, at)?,
+        gui.Keep.Snapshot(snapshot, at) => shelf.save_snapshot(snapshot, at)?,
+        gui.Keep.Runs(runs) => shelf.save_runs(runs)?,
+    }
+}
+
+/// Does one chore. A flush has nothing to save: its ticket is answered by the caller.
+pub fn do_chore(shelf: core.Shelf, move chore: Chore) -> () needs { std.sys.Fs } fails { core.Problem } {
+    match chore {
+        Chore.Keep(what) => keep_one(shelf, move what)?,
+        Chore.Forget { org, account } => shelf.forget(org, account)?,
+        Chore.Flush(_) => {},
+    }
+}
+
+/// Does one chore and says what the user must see. The user is told once about a failed save, and the
+/// writer keeps going after it, as the Rust app does.
+pub fn keep_step(shelf: core.Shelf, told: bool, move chore: Chore) -> KeepStep needs { std.sys.Fs } {
+    let flushed: Option<u64> = match chore {
+        Chore.Flush(ticket) => Option.Some(ticket),
+        _ => Option.None,
+    }
+    if flushed is .Some(ticket) {
+        return KeepStep { told: told, trouble: Option.None, flushed: Option.Some(ticket) }
+    }
+    let result: Result<(), core.Problem> = try do_chore(shelf, move chore)
+    let fault: Option<core.Problem> = result.err()
+    if !told && fault is .Some(problem) {
+        return KeepStep { told: true, trouble: Option.Some(keep_failed_text(problem.text)), flushed: Option.None }
+    }
+    KeepStep { told: told, trouble: Option.None, flushed: Option.None }
+}
+
+/// The writer of the shelf. It runs until its chores are closed. `post` gets the text for the window when a save
+/// fails, and `acks` gets the ticket of each flush after the chores before it.
+pub fn keep_house(shelf: core.Shelf, post: std.sync.Sink<gui.Msg>, chores: std.sync.Receiver<Chore>, acks: std.sync.Sink<u64>) -> () needs { std.sys.Fs } {
+    loop (told: bool = false) {
+        let got: Result<Chore, std.sync.ChannelClosed> = try chores.recv()
+        let .Ok(chore) = got else { break }
+        let step: KeepStep = keep_step(shelf.clone(), told, move chore)
+        if step.trouble is .Some(text) {
+            let _ = post.send(gui.Msg.Host(gui.HostReply.Trouble(text)))
+        }
+        if step.flushed is .Some(ticket) {
+            let _ = acks.send(ticket)
+        }
+        continue(step.told)
+    }
+}

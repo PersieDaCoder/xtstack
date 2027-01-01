@@ -1,0 +1,159 @@
+/// Ported from `data/write_errors.rs`.
+namespace core
+
+@derive(Eq)
+pub enum PlanError {
+    NoChanges,
+    EmptyTitle,
+    LongTitle,
+    EmptyDescription,
+    EmptyText,
+    LongText(u64),
+    UnknownPerson(str),
+    BadField(str),
+    BadValue(str),
+    BadLink(str),
+    Lossy(str),
+    Markdown(str),
+    WrongId,
+    NotYours,
+    WrongAccount { project: str, account: str },
+    TooLarge(str),
+    NoFile(str),
+    PrClosed,
+    PrDraft,
+    PrConflict,
+    Changed(str),
+    Strategy(MergeStrategy),
+    Rows,
+}
+
+@derive(Eq)
+pub struct ServerChange {
+    pub field: str
+    pub before: Option<str>
+    pub now: str
+    pub mine: Option<str>
+}
+
+@derive(Eq)
+pub struct Stale {
+    pub server: WorkItem
+    pub assignee: Option<Person>
+    pub by: Person
+    pub when: str
+    pub changes: Vec<ServerChange>
+}
+
+@derive(Eq)
+pub struct NewPush {
+    pub seen: u32
+    pub latest: u32
+    pub pushed: Vec<Iteration>
+}
+
+@derive(Eq)
+pub enum WriteError {
+    Plan(PlanError),
+    Expired,
+    Setup(str),
+    Stale(Stale),
+    NewPush(NewPush),
+    Policy(Vec<Check>),
+    NotAttached { files: Vec<Upload>, cause: WriteError },
+    Ado(AdoError),
+}
+
+/// What a merge strategy is called in the message.
+priv fn strategy_name(s: MergeStrategy) -> str {
+    match s {
+        .NoFastForward => "NoFastForward",
+        .Squash => "Squash",
+        .Rebase => "Rebase",
+        .RebaseMerge => "RebaseMerge",
+    }
+}
+
+/// The message of a refused plan, word for word.
+pub fn PlanError.text(e: PlanError) -> str {
+    match e {
+        .NoChanges => "nothing changed",
+        .EmptyTitle => "the title or state is empty",
+        .LongTitle => "the title has more than $TITLE_LIMIT characters",
+        .EmptyDescription => "the description is empty",
+        .EmptyText => "the comment is empty",
+        .LongText(limit) => "the text has more than $limit characters",
+        .UnknownPerson(name) => "$name has no sign-in name; choose the person from the list",
+        .BadField(name) => "$name cannot be changed here",
+        .BadValue(name) => "the value of $name is not valid",
+        .BadLink(link) => "this link is not valid: $link",
+        .Lossy(name) => "$name holds formatting that this change would lose; open it in Azure DevOps",
+        .Markdown(name) => "$name is stored as Markdown; open it in Azure DevOps",
+        .WrongId => "the typed ID is not the ID of this item",
+        .NotYours => "this comment was written by another person",
+        .WrongAccount { project, account } => "$project writes as $account. Change the account in Accounts first",
+        .TooLarge(name) => "$name is larger than ${FILE_LIMIT / 1024 / 1024} MB",
+        .NoFile(path) => "$path is not in the changes that you compared",
+        .PrClosed => "the pull request is not in the right state for this; read it again",
+        .PrDraft => "the pull request is a draft; publish it first",
+        .PrConflict => "the pull request has merge conflicts",
+        .Changed(what) => "the $what changed after you opened it; read it again",
+        .Strategy(strategy) => "the branch policy does not allow the merge type ${strategy_name(strategy)}",
+        .Rows => "the earlier result does not belong to this batch",
+    }
+}
+
+impl Show for PlanError {
+    fn show(e: PlanError, mut out: str) { out.push(PlanError.text(e)) }
+}
+
+/// A plan error as a write error.
+pub fn WriteError.from_plan(move e: PlanError) -> WriteError { WriteError.Plan(e) }
+
+/// An Azure DevOps error as a write error.
+pub fn WriteError.from_ado(move e: AdoError) -> WriteError { WriteError.Ado(e) }
+
+/// The write may have happened although no good reply came.
+pub fn WriteError.unsure(e: WriteError) -> bool {
+    match e {
+        .Ado(error) => error.unsure,
+        .NotAttached { files, cause } => WriteError.unsure(cause),
+        _ => false,
+    }
+}
+
+/// The errors that stop a run of writes: a refused sign-in, a throttle, a lost network, or an unsure write.
+pub fn WriteError.stops(e: WriteError) -> bool {
+    match e {
+        .Ado(error) => {
+            if error.unsure { return true }
+            match error.kind {
+                .NotSignedIn | .Unauthorized | .Forbidden | .Throttled | .Network | .NoAccount | .Blocked => true,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// The message of a write error, word for word.
+pub fn WriteError.text(e: WriteError) -> str {
+    match e {
+        .Plan(error) => "Nothing was written: ${PlanError.text(error)}.",
+        .Expired => "Nothing was written: the review is older than 15 minutes. Review the change again.",
+        .Setup(error) => "Nothing was written: $error",
+        .Stale(stale) => "Nothing was written: ${stale.by.name} saved revision ${stale.server.rev} of ${stale.server.id} after you opened it.",
+        .NewPush(push) => "Nothing was sent: the author pushed after you read the changes (${push.seen} to ${push.latest}). Your draft is kept.",
+        .Policy(checks) => {
+            let names: Vec<str> = []
+            for c in checks { names.push(c.name.clone()) }
+            "Nothing was written: the branch policy is not satisfied (${std.text.join(names, ", ")})."
+        },
+        .NotAttached { files, cause } => "The files were not all attached. ${WriteError.text(cause)}",
+        .Ado(error) => "${AdoError.text(error)}.",
+    }
+}
+
+impl Show for WriteError {
+    fn show(e: WriteError, mut out: str) { out.push(WriteError.text(e)) }
+}

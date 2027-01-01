@@ -1,0 +1,298 @@
+namespace core
+
+priv fn conn(org: str, project: str, key: str) -> Connection {
+    Connection { key: key.clone(), org: org.clone(), project: project.clone(), token: Secret.new("tok-$org"), account: .Some("me@example.com") }
+}
+
+/// Two connections of one organization, two projects and one PAT.
+priv fn one_org() -> Import {
+    let found = Import {}
+    found.connections.push(conn("contoso", "Alpha", "contoso"))
+    found.connections.push(conn("contoso", "Bob's", "contoso"))
+    found
+}
+
+/// One connection for each organization.
+priv fn two_orgs() -> Import {
+    let found = Import {}
+    found.connections.push(conn("contoso", "Alpha", "main"))
+    found.connections.push(conn("fabrikam", "Alpha", "main"))
+    found
+}
+
+priv fn ask_base() -> PulseAsk {
+    let ask = PulseAsk {}
+    ask.since = "2026-02-01T10:00:00.000Z"
+    ask.items.push(("contoso", 7))
+    ask.items.push(("other", 8))
+    ask
+}
+
+priv fn route(part: str, move reply: FakeReply) -> FakeRoute { FakeRoute { part: part.clone(), reply } }
+
+priv fn body(text: str) -> FakeReply { FakeReply { body: text.clone() } }
+
+/// The wiql texts that were asked, in order.
+priv fn queries() -> Vec<str> needs { core.FakeWeb } {
+    let out: Vec<str> = []
+    for r in FakeWeb.asked() {
+        if r.url.contains("/wiql") {
+            if r.body is .Some(bytes) {
+                if (try std.json.Value.parse_bytes(bytes)) is .Ok(v) { out.push(text_at(v, "/query")) }
+            }
+        }
+    }
+    out
+}
+
+/// The routes for one look at the pull request list and the thread, for one vote and one comment.
+priv fn mark_routes(vote: i64, comment: str) -> Vec<FakeRoute> {
+    let pr_list = "{\"value\": [{\"pullRequestId\":5,\"status\":\"active\",\"title\":\"T\",\"repository\":{\"id\":\"r\",\"name\":\"Web\",\"project\":{\"name\":\"Alpha\"}},\"reviewers\":[{\"id\":\"id-me\",\"vote\":$vote}]}]}"
+    let thread = "{\"value\":[{\"id\":1,\"status\":\"active\",\"comments\":[{\"content\":\"$comment\",\"publishedDate\":\"2026-02-01T10:00:00Z\"}]}]}"
+    [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[]}")), route("/threads", body(thread)), route("_apis/git/pullrequests", body(pr_list))]
+}
+
+/// One look at the two organizations, with the pull request list and the thread of pull request 5 of fabrikam.
+priv fn mark_look() -> (u64, u64) needs { Web, std.tasks.Tasks } {
+    let key = PrKey { place: Project { org: "fabrikam", project: "Alpha", account: "me@example.com" }, repo: "Web", id: 5 }
+    let ask = ask_base()
+    ask.prs = true
+    ask.threads.push(key)
+    let pulse = load_pulse_with(two_orgs(), ask)
+    assert pulse.threads.len() == 1
+    assert pulse.threads[0].open == 1
+    let pr_mark_value: u64 = 0
+    if pulse.prs is .Some(list) {
+        for (pr, m) in list { if pr.org == "fabrikam" { pr_mark_value = m } }
+    }
+    (pr_mark_value, pulse.threads[0].mark)
+}
+
+test "one query for each PAT finds what changed and no kept reply is used" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[{\"id\":7}]}")), route("_apis/wit/workitemsbatch", body("{\"value\":[{\"id\":7,\"rev\":4,\"fields\":{\"System.Title\":\"New\",\"System.TeamProject\":\"Alpha\"}}]}"))]) } {
+        for i in 0..2 {
+            let pulse = load_pulse_with(one_org(), ask_base())
+            assert !pulse.failed && pulse.prs.is_none()
+            assert pulse.items.len() == 1
+            assert pulse.items[0].id == 7 && pulse.items[0].rev == 4
+        }
+        let asked = queries()
+        assert asked.len() == 2
+        assert asked[0].contains("IN ('Alpha', 'Bob''s')")
+        assert asked[0].contains("[System.Id] IN (7)")
+        assert asked[0].contains(">= '2026-02-01T10:00:00.000Z'")
+    }
+}
+
+test "a quiet look reads no items" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[]}"))]) } {
+        let pulse = load_pulse_with(one_org(), ask_base())
+        assert pulse.items.is_empty()
+        assert !(FakeWeb.asked().any({ r => r.url.contains("workitemsbatch") }))
+    }
+}
+
+test "a refused look says so" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", FakeReply { status: 500, body: "{}" })]) } {
+        assert load_pulse_with(one_org(), ask_base()).failed
+    }
+}
+
+test "one organization that fails does not hide the other" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[]}")), route("contoso/_apis/git/pullrequests", FakeReply { status: 500, body: "{}" }), route("contoso/Alpha/_apis/git/pullrequests", FakeReply { status: 500, body: "{}" }), route("contoso/_apis/projects", body("{\"value\":[]}")), route("fabrikam/_apis/git/pullrequests", body("{\"value\": [{\"pullRequestId\":5,\"status\":\"active\",\"title\":\"T\",\"repository\":{\"id\":\"r\",\"name\":\"Web\",\"project\":{\"name\":\"Alpha\"}},\"reviewers\":[{\"id\":\"id-me\",\"vote\":10}]}]}"))]) } {
+        let ask = ask_base()
+        ask.prs = true
+        let pulse = load_pulse_with(two_orgs(), ask)
+        assert !pulse.failed
+        assert pulse.whole.len() == 1 && pulse.whole[0] == "fabrikam"
+        if pulse.prs is .Some(list) {
+            assert list.len() == 1 && list[0].0.id == 5
+        } else {
+            assert false
+        }
+        assert pulse.looked.len() == 2
+    }
+}
+
+test "a refused PAT is named and can be left alone" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Web.Fake([], [route("contoso/_apis/connectionData", FakeReply { status: 401, body: "{}" }), route("fabrikam/_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[]}"))]) } {
+        let pulse = load_pulse_with(two_orgs(), ask_base())
+        assert !pulse.failed && pulse.trouble.len() == 1 && pulse.trouble[0].refused
+        assert pulse.trouble[0].reader == "contoso/main"
+        let before = FakeWeb.asked().len()
+        let ask = ask_base()
+        ask.skip.push("contoso/main")
+        assert load_pulse_with(two_orgs(), ask).trouble.is_empty()
+        let all = FakeWeb.asked()
+        for i in before..all.len() { assert !all[i].url.contains("contoso") }
+    }
+}
+
+test "a request to slow down is passed on and nothing sleeps" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", FakeReply { body: "{\"workItems\":[]}", retry_after: .Some(120) })]) } {
+        let pulse = load_pulse_with(one_org(), ask_base())
+        assert !pulse.failed
+        assert pulse.trouble.len() == 1 && pulse.trouble[0].retry_after == .Some(120)
+        assert FakeWeb.pauses().is_empty()
+    }
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", FakeReply { status: 429, body: "{}", retry_after: .Some(20) })]) } {
+        let pulse = load_pulse_with(one_org(), ask_base())
+        assert pulse.failed && pulse.trouble[0].retry_after == .Some(20)
+        assert queries().len() == 1
+        assert FakeWeb.pauses().is_empty()
+    }
+}
+
+test "each reader asks from its own time" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[]}"))]) } {
+        let ask = ask_base()
+        ask.since_by.insert("fabrikam/main", "2026-02-02T08:00:00.000Z")
+        let _ = load_pulse_with(two_orgs(), ask)
+        let asked = queries()
+        let early: u64 = 0
+        let late: u64 = 0
+        for q in asked {
+            if q.contains("2026-02-02T08") { early += 1 }
+            if q.contains("2026-02-01T10") { late += 1 }
+        }
+        assert (early, late) == (1, 1)
+    }
+}
+
+test "a short error does not hide a project" {
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { status: 400, body: "{}" }, body("{\"workItems\":[]}"), FakeReply { status: 500, body: "{}" }], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}"))]) } {
+        let pulse = load_pulse_with(one_org(), ask_base())
+        assert pulse.failed && !pulse.trouble[0].refused
+    }
+}
+
+test "a vote and a comment change the marks" {
+    provide { std.tasks.PoolTasks, Web.Fake([], mark_routes(0, "a")) } {
+        let quiet = mark_look()
+        provide { Web.Fake([], mark_routes(10, "a")) } {
+            let voted = mark_look()
+            provide { Web.Fake([], mark_routes(0, "b")) } {
+                let talked = mark_look()
+                provide { Web.Fake([], mark_routes(0, "a")) } {
+                    assert quiet == mark_look()
+                }
+                assert quiet.0 != voted.0 && quiet.1 == voted.1 && quiet.1 != talked.1
+            }
+        }
+    }
+}
+
+test "the sign in of a look does not sleep" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", FakeReply { status: 503, body: "{}", retry_after: .Some(45) })]) } {
+        let pulse = load_pulse_with(one_org(), ask_base())
+        assert pulse.failed && pulse.trouble[0].retry_after == .Some(45)
+        assert FakeWeb.asked().len() == 1
+        assert FakeWeb.pauses().is_empty()
+    }
+}
+
+test "a PAT that expires does not make its pull requests disappear" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[]}")), route("contoso/_apis/git/pullrequests", FakeReply { status: 401, body: "{}" }), route("contoso/Alpha/_apis/git/pullrequests", FakeReply { status: 401, body: "{}" }), route("contoso/_apis/projects", body("{\"value\":[]}")), route("fabrikam/_apis/git/pullrequests", body("{\"value\": [{\"pullRequestId\":5,\"status\":\"active\",\"title\":\"T\",\"repository\":{\"id\":\"r\",\"name\":\"Web\",\"project\":{\"name\":\"Alpha\"}},\"reviewers\":[{\"id\":\"id-me\",\"vote\":10}]}]}"))]) } {
+        let ask = ask_base()
+        ask.prs = true
+        let pulse = load_pulse_with(two_orgs(), ask)
+        assert pulse.whole.len() == 1 && pulse.whole[0] == "fabrikam"
+    }
+}
+
+test "the item lists come from the readers that answer" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Web.Fake([], [route("contoso/_apis/connectionData", FakeReply { status: 401, body: "{}" }), route("fabrikam/_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[{\"id\":7}]}")), route("_apis/wit/workitemsbatch", body("{\"value\":[{\"id\":7,\"rev\":4,\"fields\":{\"System.Title\":\"New\",\"System.TeamProject\":\"Alpha\"}}]}"))]) } {
+        let lists = load_items_with(two_orgs(), [])
+        assert lists.items.len() == 1
+        assert !lists.again
+        assert lists.missing.len() == 1
+        assert lists.missing[0] == ("contoso", "Alpha")
+    }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Web.Fake([], [route("contoso/_apis/connectionData", FakeReply { status: 500, body: "{}" }), route("fabrikam/_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[{\"id\":7}]}")), route("_apis/wit/workitemsbatch", body("{\"value\":[{\"id\":7,\"rev\":4,\"fields\":{\"System.Title\":\"New\",\"System.TeamProject\":\"Alpha\"}}]}"))]) } {
+        assert load_items_with(two_orgs(), []).again
+    }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, Web.Fake([], [route("contoso/_apis/connectionData", FakeReply { status: 500, body: "{}" }), route("fabrikam/_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[{\"id\":7}]}")), route("_apis/wit/workitemsbatch", body("{\"value\":[{\"id\":7,\"rev\":4,\"fields\":{\"System.Title\":\"New\",\"System.TeamProject\":\"Alpha\"}}]}"))]) } {
+        let lists = load_items_with(two_orgs(), ["contoso/main"])
+        assert lists.missing.len() == 1
+        assert !lists.again
+        for r in FakeWeb.asked() { assert !r.url.contains("contoso") }
+    }
+}
+
+/// What the overlap test reads: the most requests in flight at one time, and whether an item request and a pull request
+/// list were in flight together.
+pub shareable service SpreadWeb {
+    fn peak() -> u64
+    fn overlapped() -> bool
+}
+
+priv struct SpreadState {
+    routes: Vec<FakeRoute>
+    in_flight: u64 = 0
+    peak: u64 = 0
+    items_busy: u64 = 0
+    lists_busy: u64 = 0
+    overlapped: bool = false
+}
+
+priv fn spread_state(move routes: Vec<FakeRoute>) -> std.sync.Mutex<SpreadState> {
+    std.sync.Mutex.new(SpreadState { routes: move routes })
+}
+
+/// 1 for a work item request, 2 for a pull request list, 0 for anything else.
+priv fn spread_kind(url: str) -> u64 {
+    if url.contains("/wiql") || url.contains("workitemsbatch") { return 1 }
+    if url.contains("pullrequests") { return 2 }
+    0
+}
+
+/// A `Web` that keeps each request open for a while, so that requests that start together are seen together.
+pub layer Web.Spread(move routes: Vec<FakeRoute>): Web, SpreadWeb needs { std.sys.Clock } {
+    let state: std.sync.Mutex<SpreadState> = spread_state(move routes)
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        let kind = spread_kind(request.url.clone())
+        let reply = state.with { mut s =>
+            s.in_flight += 1
+            if s.in_flight > s.peak { s.peak = s.in_flight }
+            if kind == 1 && s.lists_busy > 0 { s.overlapped = true }
+            if kind == 2 && s.items_busy > 0 { s.overlapped = true }
+            if kind == 1 { s.items_busy += 1 }
+            if kind == 2 { s.lists_busy += 1 }
+            let found: Option<FakeReply> = .None
+            for r in s.routes { if found is .None && request.url.contains(r.part) { found = .Some(r.reply.clone()) } }
+            found ?? FakeReply { status: 404, body: "{}" }
+        }
+        std.time.sleep(std.time.millis(60))
+        state.with { mut s =>
+            s.in_flight -= 1
+            if kind == 1 { s.items_busy -= 1 }
+            if kind == 2 { s.lists_busy -= 1 }
+        }
+        if reply.broken { fail SendError { reason: "connection reset" } }
+        HttpResponse { status: reply.status, content_type: reply.content_type.clone(), retry_after: reply.retry_after, body: std.bytes.of_str(reply.body) }
+    }
+
+    fn pause(seconds: u64) {}
+
+    fn note_wait(_who: str, seconds: u64) {}
+
+    fn take_wait(_who: str) -> Option<u64> { .None }
+
+    fn peak() -> u64 { state.with { mut s => s.peak } }
+
+    fn overlapped() -> bool { state.with { mut s => s.overlapped } }
+}
+
+test "the pull request lists, the item lists and the threads are read at the same time" {
+    let ask = ask_base()
+    ask.prs = true
+    ask.threads.push(PrKey { place: Project { org: "fabrikam", project: "Alpha", account: "me@example.com" }, repo: "Web", id: 5 })
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, Web.Spread([route("_apis/connectionData", body("{\"authenticatedUser\":{\"id\":\"id-me\",\"providerDisplayName\":\"Me\",\"properties\":{\"Account\":{\"$$value\":\"me@example.com\"}}}}")), route("_apis/wit/wiql", body("{\"workItems\":[]}")), route("/threads", body("{\"value\":[{\"id\":1,\"status\":\"active\",\"comments\":[{\"content\":\"a\",\"publishedDate\":\"2026-02-01T10:00:00Z\"}]}]}")), route("_apis/git/pullrequests", body("{\"value\":[{\"pullRequestId\":5,\"status\":\"active\",\"title\":\"T\",\"repository\":{\"id\":\"r\",\"name\":\"Web\",\"project\":{\"name\":\"Alpha\"}},\"reviewers\":[{\"id\":\"id-me\",\"vote\":10}]}]}"))]) } {
+        let pulse = load_pulse_with(two_orgs(), ask)
+        assert !pulse.failed
+        assert pulse.threads.len() == 1
+        assert SpreadWeb.overlapped()
+        assert SpreadWeb.peak() >= 2
+    }
+}

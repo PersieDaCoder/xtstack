@@ -1,0 +1,495 @@
+/// The table of the app: column widths, order, sort, cursor, range selection and the visible rows.
+/// Port of `widgets/data_table.rs` and the table of rune that it draws. The logic is plain functions on
+/// `TableState`; the view takes its data, its state and a function that makes the message.
+namespace gui
+
+/// What the table tells its owner. The owner sends each one back as a message.
+pub enum TableAct {
+    /// A header drag ended: the column is this wide.
+    Resize { column: str, width: f32 },
+    /// A header was pressed: sort by it.
+    Sort { column: str },
+    /// A row was pressed. `extend` is true with Shift: the range from the anchor to this row.
+    Cursor { row: u64, extend: bool },
+    /// A row was opened (double press or Enter).
+    Open { row: u64 },
+    /// The list scrolled to this offset.
+    Scroll { top: f32 },
+}
+
+/// The width of a column: the width the user set, else the width the column has by default.
+pub fn table_width(s: TableState, col: kit.Col) -> f32 {
+    match s.widths.get_cloned(col.id.clone()) {
+        .Some(w) => if w > 0.0 { w } else { col.width },
+        .None => col.width,
+    }
+}
+
+/// The column is now `width` wide, and never narrower than `least`.
+pub fn table_resize(move s: TableState, column: str, width: f32, least: f32) -> TableState {
+    s.widths.insert(column.clone(), std.num.max(width, least))
+    s
+}
+
+/// Forgets the width the user set for the column, so it takes its default again.
+pub fn table_reset_width(move s: TableState, column: str) -> TableState {
+    let _ = s.widths.remove(column.clone())
+    s
+}
+
+/// Whether the list has this text.
+fn str_has(list: [str], x: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == x {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The column ids in the order the user set. Ids that the user did not order keep their usual order and follow.
+pub fn table_order(s: TableState, ids: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.order.len() {
+        let id = s.order[i].clone()
+        if str_has(ids, id.clone()) && !out.contains(id.clone()) {
+            out.push(id)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < ids.len() {
+        let id = ids[j].clone()
+        if !out.contains(id.clone()) {
+            out.push(id)
+        }
+        j += 1
+    }
+    out
+}
+
+/// Moves the column at `from` of the current order to `to`. The order the user set is kept from then on.
+pub fn table_move_column(move s: TableState, ids: [str], from: u64, to: u64) -> TableState {
+    let order = table_order(s.clone(), ids)
+    if from >= order.len() || to >= order.len() {
+        return s
+    }
+    let moved = order[from].clone()
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < order.len() {
+        if i != from {
+            rest.push(order[i].clone())
+        }
+        i += 1
+    }
+    let out: Vec<str> = []
+    let k: u64 = 0
+    while k < rest.len() {
+        if k == to {
+            out.push(moved.clone())
+        }
+        out.push(rest[k].clone())
+        k += 1
+    }
+    if to >= rest.len() {
+        out.push(moved)
+    }
+    s.order = out
+    s
+}
+
+/// A press on a header. A new column sorts up first; the same column turns over.
+pub fn table_sort_press(move s: TableState, column: str) -> TableState {
+    let next: (str, bool) = (column.clone(), false)
+    if s.sort.clone() is .Some((c, d)) {
+        if c == column {
+            next = (column.clone(), !d)
+        }
+    }
+    s.sort = .Some(next)
+    s
+}
+
+/// One comparison of the sort: the keys first, then the usual order, so that equal keys keep their order.
+fn table_cmp(a: (str, u64), b: (str, u64), down: bool) -> std.Ordering {
+    if a.0 == b.0 {
+        return if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+    }
+    let less = a.0 < b.0
+    if less == down { .Greater } else { .Less }
+}
+
+/// The rows in the order of their sort keys, as indexes. `keys[i]` is the key of row `i`.
+pub fn table_sort_rows(keys: [str], down: bool) -> Vec<u64> {
+    let pairs: Vec<(str, u64)> = []
+    let i: u64 = 0
+    while i < keys.len() {
+        pairs.push((keys[i].clone(), i))
+        i += 1
+    }
+    pairs.sort_by { a, b => table_cmp(a, b, down) }
+    let out: Vec<u64> = []
+    for p in pairs {
+        out.push(p.1)
+    }
+    out
+}
+
+/// The cursor moves by `delta` rows and stops at the ends. With no cursor it starts at the first row going down, or the last going up.
+pub fn table_step(move s: TableState, rows: u64, delta: i64) -> TableState {
+    if rows == 0 {
+        s.cursor = .None
+        return s
+    }
+    let last = rows.to_i64() - 1
+    let at: i64 = match s.cursor {
+        .Some(c) => c.to_i64() + delta,
+        .None => if delta < 0 { last } else { 0 },
+    }
+    s.cursor = .Some(std.num.clamp(at, 0, last).to_u64())
+    s
+}
+
+/// Moves the cursor to `row`. With `extend` the anchor stays where the range started; otherwise the anchor moves to `row`.
+pub fn table_cursor(move s: TableState, row: u64, extend: bool) -> TableState {
+    if !extend || s.anchor.is_none() {
+        s.anchor = .Some(row)
+    }
+    s.cursor = .Some(row)
+    s
+}
+
+/// The rows of the range from the anchor to `to`, both ends included, in order.
+pub fn table_range(s: TableState, to: u64) -> Vec<u64> {
+    let from = s.anchor ?? to
+    let (lo, hi) = if from < to { (from, to) } else { (to, from) }
+    let out: Vec<u64> = []
+    for i in lo..=hi {
+        out.push(i)
+    }
+    out
+}
+
+/// The rows that a list of `count` rows needs in a viewport at offset `top`, with two rows kept
+/// above and three below so that a scroll does not show an empty gap. Returns `(first, end)`.
+pub fn table_window(top: f32, row_h: f32, viewport_h: f32, count: u64) -> (u64, u64) {
+    if count == 0 || row_h <= 0.0 {
+        return (0, 0)
+    }
+    let from = std.num.max(top, 0.0)
+    let raw_first = (from / row_h).to_u64()
+    let first: u64 = if raw_first > 2 { raw_first - 2 } else { 0 }
+    let end = std.num.min(((from + viewport_h) / row_h).to_u64() + 3, count)
+    if first > end {
+        return (end, end)
+    }
+    (first, end)
+}
+
+/// The offset that keeps `row` on the screen, moving as little as possible from `top`.
+pub fn table_scroll_for(row: u64, top: f32, row_h: f32, viewport_h: f32) -> f32 {
+    let at = row.to_f32() * row_h
+    if at < top {
+        return at
+    }
+    if at + row_h > top + viewport_h {
+        return at + row_h - viewport_h
+    }
+    top
+}
+
+/// The height of `count` rows.
+pub fn table_height(count: u64, row_h: f32) -> f32 {
+    count.to_f32() * row_h
+}
+
+/// A data table: a header of sortable columns, then the rows on screen. `cell` gives the text of a cell;
+/// a press sends `Cursor`, a double press `Open`, a header press `Sort`.
+pub fn data_table<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, cols: [kit.Col], rows: u64, row_h: f32, viewport_h: f32, cell: |u64, str| -> str, s: TableState, theme: kit.Theme, send: |TableAct| -> Msg) {
+    let t = theme.tone
+    let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+    let second = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+        v.row("${key}-head", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
+            for c in cols {
+                let w = table_width(s.clone(), c.clone())
+                let size: ui.Sizing = if w > 0.0 { .Fixed { pt: w } } else { .Fill }
+                v.button_box("${key}-col-${c.id}", c.title.clone(), size, .Fixed { pt: row_h }, second, send(TableAct.Sort { column: c.id.clone() }))
+            }
+        })
+        let (first, end) = table_window(s.scroll, row_h, viewport_h, rows)
+        let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - s.scroll, sticky: .None, count: rows }
+        v.list("${key}-rows", ui.Box { w: .Fill, h: .Fixed { pt: viewport_h } }, at, |mut v| {
+            let i = first
+            while i < end {
+                let picked = s.cursor == .Some(i)
+                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink), bg: if picked { .Some(t.chosen) } else { .None } })
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center }, |mut v| {
+                    for c in cols {
+                        let w = table_width(s.clone(), c.clone())
+                        let size: ui.Sizing = if w > 0.0 { .Fixed { pt: w } } else { .Fill }
+                        v.text_box("${key}-cell-${i}-${c.id}", cell(i, c.id.clone()), size, .Fixed { pt: row_h }, st)
+                    }
+                    v.on_click(send(TableAct.Cursor { row: i, extend: false }))
+                })
+                i += 1
+            }
+        })
+    })
+}
+
+/// Identity columns stay visible so every row remains recognisable in every table.
+pub fn work_identity() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("id")
+    out.push("title")
+    out
+}
+
+/// The identity columns of the sprint backlog and of query results.
+pub fn sprint_identity() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("System.Id")
+    out.push("System.Title")
+    out
+}
+
+/// The identity columns of the pull request list.
+pub fn pr_identity() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("id")
+    out.push("title")
+    out
+}
+
+/// The columns a new query shows, in their order.
+pub fn default_query_columns() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("System.Id")
+    out.push("System.WorkItemType")
+    out.push("System.Title")
+    out.push("System.State")
+    out.push("System.AssignedTo")
+    out.push("Microsoft.VSTS.Scheduling.RemainingWork")
+    out
+}
+
+/// The known columns of the work list, in their default order: (stable id, menu label, help).
+pub fn work_columns() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    out.push(("org", "Org", "Shown while viewing all projects. It stays hidden when one project is selected."))
+    out.push(("id", "ID", "Always shown: row identity."))
+    out.push(("type", "Type", "Work item type."))
+    out.push(("title", "Title", "Always shown: row identity."))
+    out.push(("assignee", "Assignee", "Person the item is assigned to."))
+    out.push(("state", "State", "Current work item state."))
+    out.push(("changed", "Changed", "Last update. Missing plan replaces it while the missing-plan filter is on."))
+    out.push(("missing", "Missing plan", "Plan gaps. Missing plan replaces Changed while the missing-plan filter is on."))
+    out
+}
+
+/// The known columns of the sprint backlog, in their default order.
+pub fn sprint_columns() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    out.push(("System.Id", "ID", "Always shown: row identity."))
+    out.push(("System.Title", "Title", "Always shown: row identity."))
+    out.push(("System.State", "State", "Current work item state."))
+    out.push(("System.AssignedTo", "Assigned to", "Person the item is assigned to."))
+    out.push(("Microsoft.VSTS.Scheduling.RemainingWork", "Remaining", "Hours still remaining."))
+    out.push(("Microsoft.VSTS.Scheduling.OriginalEstimate", "Estimate", "Original hour estimate."))
+    out.push(("Microsoft.VSTS.Scheduling.StartDate", "Start date", "Planned start date."))
+    out.push(("Microsoft.VSTS.Scheduling.FinishDate", "Finish date", "Planned finish date."))
+    out
+}
+
+/// The known columns of the pull request list, in their default order.
+pub fn pr_columns() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    out.push(("org", "Org", "Shown while viewing all projects. It stays hidden when one project is selected."))
+    out.push(("id", "ID", "Always shown: row identity."))
+    out.push(("title", "Title", "Always shown: row identity."))
+    out.push(("repo", "Repository", "Repository of the pull request."))
+    out.push(("author", "Author", "Person who opened the pull request."))
+    out.push(("contributor", "Main contributor", "Person with the most commits in the pull request."))
+    out.push(("target", "Target branch", "Branch the pull request merges into."))
+    out.push(("status", "Status", "Active, Draft, Auto-complete, Completed or Abandoned, and merge conflicts."))
+    out.push(("vote", "My vote", "Your vote on an active pull request."))
+    out.push(("threads", "Threads", "Unresolved comment threads."))
+    out.push(("updated", "Updated", "Last update."))
+    out
+}
+
+/// The columns that a table hides until the user shows them: the pull request list hides three.
+pub fn hidden_by_default(home: Screen) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    if home == .PrList {
+        let i: u64 = 0
+        while i < core.PR_COLUMNS_OFF.len() {
+            let _ = out.insert(core.PR_COLUMNS_OFF[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// The name of a table, for its label and its Columns menu.
+pub fn table_name(home: Screen) -> str {
+    match home {
+        .Sprint => "Sprint backlog",
+        .Query => "Query results",
+        .PrList => "Pull requests",
+        _ => "Work items",
+    }
+}
+
+/// Whether the column is one of the identity columns of the table, which the user cannot hide.
+pub fn is_identity(home: Screen, id: str) -> bool {
+    let list = match home {
+        .Work => work_identity(),
+        .Sprint => sprint_identity(),
+        .Query => sprint_identity(),
+        .PrList => pr_identity(),
+        _ => Vec.new(),
+    }
+    str_has(list, id)
+}
+
+/// All columns a table knows, in their canonical order: (stable id, label, help). A query's columns come from the field list.
+pub fn column_specs(home: Screen) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    match home {
+        .Work => return work_columns(),
+        .Sprint => return sprint_columns(),
+        .PrList => return pr_columns(),
+        .Query => {
+            for f in core.wiql_fields() {
+                out.push((f.reference.clone(), f.label.clone(), ""))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The position of a query field in the field list, or the largest number when the field is not known.
+fn wiql_position(reference: str) -> u64 {
+    let fields = core.wiql_fields()
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].reference.lower() == reference.lower() {
+            return i
+        }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+/// The query columns with ID and Title always there, in their canonical places when a saved query left one out.
+/// The order that the query kept stays. Columns that the field list does not know are dropped.
+pub fn effective_query_columns(columns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < columns.len() {
+        let column = columns[i].clone()
+        if core.wiql_field(column.clone()).is_some() && !str_has_ci(out.clone(), column.clone()) {
+            out.push(column)
+        }
+        i += 1
+    }
+    let ids = sprint_identity()
+    let j: u64 = 0
+    while j < ids.len() {
+        let identity = ids[j].clone()
+        if !str_has_ci(out.clone(), identity.clone()) {
+            let rank = wiql_position(identity.clone())
+            let at: u64 = out.len()
+            let k: u64 = 0
+            while k < out.len() {
+                if wiql_position(out[k].clone()) > rank {
+                    at = k
+                    break
+                }
+                k += 1
+            }
+            out = str_insert_at(out, at, identity)
+        }
+        j += 1
+    }
+    out
+}
+
+/// The list with `x` put in front of the item at `at`; at the end when `at` is not in the list.
+fn str_insert_at(list: Vec<str>, at: u64, move x: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let k: u64 = 0
+    while k < list.len() {
+        if k == at {
+            out.push(x.clone())
+        }
+        out.push(list[k].clone())
+        k += 1
+    }
+    if at >= list.len() {
+        out.push(x)
+    }
+    out
+}
+
+/// Whether the list has the text, ignoring ASCII case.
+fn str_has_ci(list: Vec<str>, x: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].lower() == x.lower() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The column of a query field: its header, its width and how soon it goes when the room is small.
+pub fn query_col(reference: str) -> Option<kit.Col> {
+    match core.wiql_field(reference.clone()) {
+        .None => .None,
+        .Some(field) => {
+            let (width, drop): (f32, u8) = match reference {
+                "System.Id" => (64.0, 0),
+                "System.Title" => (0.0, 0),
+                "System.State" => (104.0, 1),
+                "System.WorkItemType" => (124.0, 4),
+                "System.AssignedTo" => (148.0, 5),
+                "Microsoft.VSTS.Scheduling.RemainingWork" => (92.0, 2),
+                "Microsoft.VSTS.Scheduling.OriginalEstimate" => (92.0, 3),
+                "Microsoft.VSTS.Common.Priority" => (80.0, 6),
+                "System.TeamProject" => (104.0, 10),
+                "System.IterationPath" => (116.0, 7),
+                "System.ChangedDate" | "System.CreatedDate" => (112.0, 9),
+                _ => (100.0, 8),
+            }
+            .Some(kit.Col.new(reference, kit.header_case(field.label), width, drop))
+        }
+    }
+}
+
+/// Whether a column holds a number (and is not the ID), so that its cells align to the end.
+pub fn column_is_number(id: str) -> bool {
+    match core.wiql_field(id) {
+        .Some(f) => f.kind == core.FieldKind.Number && f.reference != "System.Id",
+        .None => false,
+    }
+}
+
+/// The last part of a path with backslashes: the name of the folder or the file.
+pub fn last_part(path: str) -> str {
+    let parts = path.split("\\")
+    parts[parts.len() - 1].clone()
+}
+
+/// Hours and dates, which only some services have: the columns of the plan.
+pub fn is_plan(column: str) -> bool {
+    column.starts_with("Microsoft.VSTS.Scheduling.")
+}

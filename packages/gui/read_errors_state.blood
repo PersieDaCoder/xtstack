@@ -1,0 +1,182 @@
+/// Ported from `shell/read_errors_state.rs`: what the reads of the services reported, by organization.
+namespace gui
+
+pub struct Known {
+    pub fresh: std.BTreeSet<(str, core.Area)> = std.BTreeSet.new()
+    pub worked: std.BTreeSet<(str, core.Area)> = std.BTreeSet.new()
+    pub signed: std.BTreeSet<str> = std.BTreeSet.new()
+    pub read: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// One organization with a trouble, or one error that has no organization.
+@derive(Eq)
+pub struct OrgTrouble {
+    pub org: str = ""
+    pub line: str = ""
+    pub details: Vec<str> = []
+    pub red: bool = false
+}
+
+/// The organizations and the areas that delivered data, as the snapshot says them (lower case).
+priv fn delivered(shot: core.Snapshot) -> std.BTreeSet<(str, core.Area)> {
+    let out: std.BTreeSet<(str, core.Area)> = std.BTreeSet.new()
+    for i in 0..shot.work_items.len() {
+        out.insert((shot.work_items[i].org.lower(), .Items))
+    }
+    for i in 0..shot.pull_requests.len() {
+        out.insert((shot.pull_requests[i].org.lower(), .Code))
+    }
+    out
+}
+
+/// Keeps what a snapshot says about the health of the services.
+pub fn App.learn_health(mut s: App, shot: core.Snapshot, mut tx: Tx) {
+    s.health.fresh = delivered(shot.clone())
+    let worked_now = s.health.fresh.to_vec_cloned()
+    for i in 0..worked_now.len() {
+        s.health.worked.insert(worked_now[i].clone())
+    }
+    let signed: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..shot.projects.len() {
+        signed.insert(shot.projects[i].org.lower())
+    }
+    s.health.signed = signed
+    s.faults = shot.faults.clone()
+    s.show_errors = s.show_errors && !shot.errors.is_empty()
+}
+
+/// The time of the last complete read, for each organization that the snapshot has no fault for.
+pub fn App.stamp_reads(mut s: App, shot: core.Snapshot, at: str, mut tx: Tx) {
+    let orgs: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..shot.projects.len() {
+        orgs.insert(shot.projects[i].org.lower())
+    }
+    let names = orgs.to_vec_cloned()
+    for i in 0..names.len() {
+        let org = names[i].clone()
+        let failed = false
+        for j in 0..shot.faults.len() {
+            if shot.faults[j].org.eq_ignore_ascii_case(org.clone()) { failed = true }
+        }
+        if !failed {
+            s.health.read.insert(org, at.clone())
+        }
+    }
+}
+
+/// When the organization was last read completely, if it was.
+pub fn App.last_read(s: App, org: str) -> Option<str> {
+    s.health.read.get_cloned(org.lower())
+}
+
+/// The line of an organization that was loaded: its name, and when.
+pub fn App.loaded_line(s: App, org: str) -> str {
+    let name = core.org_name(org)
+    match s.last_read(org) {
+        .Some(at) => if s.synced != .Some(at.clone()) { "$name loaded $at" } else { "$name loaded" },
+        .None => "$name loaded",
+    }
+}
+
+/// The areas that the screen shows: a screen that shows no items has no trouble with them.
+priv fn needed_here(s: App, area: core.Area) -> bool {
+    match s.screen {
+        .Home | .Board => true,
+        .Work | .Item | .Sprint | .Query => area != .Code,
+        .PrList | .PrReview | .Repos => area != .Items,
+        .Accounts | .Runs | .Components => false,
+    }
+}
+
+/// Whether every fault of the list was a refusal of the service.
+priv fn all_refused(faults: Vec<core.Fault>) -> bool {
+    for i in 0..faults.len() {
+        if !faults[i].refused { return false }
+    }
+    true
+}
+
+/// The word that says how an area of an organization is: ok, not complete, no access or failed.
+priv fn state_word(s: App, org: str, area: core.Area, faults: Vec<core.Fault>) -> str {
+    let signed = s.health.signed.contains(org.clone())
+    let own: Vec<core.Fault> = []
+    for i in 0..faults.len() {
+        let f = faults[i].clone()
+        if f.area == area || (f.area == .SignIn && !signed) {
+            own.push(f)
+        }
+    }
+    if own.is_empty() {
+        "ok"
+    } else if s.health.fresh.contains((org.clone(), area)) {
+        "not complete"
+    } else if all_refused(own) {
+        "no access"
+    } else {
+        "failed"
+    }
+}
+
+/// The troubles of the window: the errors without an organization, then one line for each organization with a fault.
+pub fn App.troubles(s: App) -> Vec<OrgTrouble> {
+    let out: Vec<OrgTrouble> = []
+    for i in 0..s.errors.len() {
+        let error = s.errors[i].clone()
+        let in_faults = false
+        for j in 0..s.faults.len() {
+            if s.faults[j].text == error { in_faults = true }
+        }
+        let listed = false
+        for j in 0..out.len() {
+            if out[j].line == error { listed = true }
+        }
+        if !in_faults && !listed {
+            out.push(OrgTrouble { org: "", line: error, details: [], red: true })
+        }
+    }
+    let orgs: Vec<str> = []
+    for i in 0..s.faults.len() {
+        let org = s.faults[i].org.lower()
+        if !orgs.contains(org.clone()) { orgs.push(org) }
+    }
+    for n in 0..orgs.len() {
+        let org = orgs[n].clone()
+        let faults: Vec<core.Fault> = []
+        for i in 0..s.faults.len() {
+            if s.faults[i].org.eq_ignore_ascii_case(org.clone()) { faults.push(s.faults[i].clone()) }
+        }
+        let line = "${core.org_name(faults[0].org.clone())}: items ${state_word(s.clone(), org.clone(), .Items, faults.clone())}, code ${state_word(s.clone(), org.clone(), .Code, faults.clone())}"
+        if s.health.signed.contains(org.clone()) {
+            let names: std.BTreeSet<str> = std.BTreeSet.new()
+            for i in 0..faults.len() {
+                if faults[i].area == .SignIn { names.insert(faults[i].account.clone()) }
+            }
+            let listed = names.to_vec_cloned()
+            for i in 0..listed.len() {
+                line = "$line, ${listed[i]} cannot sign in"
+            }
+        }
+        let details: Vec<str> = []
+        for i in 0..faults.len() {
+            if !details.contains(faults[i].text.clone()) { details.push(faults[i].text.clone()) }
+        }
+        let red = false
+        for i in 0..faults.len() {
+            let area = faults[i].area
+            let hit = if area == .SignIn { s.health.worked.contains((org.clone(), .Items)) || s.health.worked.contains((org.clone(), .Code)) } else { s.health.worked.contains((org.clone(), area)) }
+            if needed_here(s.clone(), area) || hit { red = true }
+        }
+        out.push(OrgTrouble { org: faults[0].org.clone(), line: line, details, red })
+    }
+    out
+}
+
+/// Opens the page of the tokens of an organization. The demo has no such page.
+pub fn App.browse_tokens(mut s: App, org: str, mut tx: Tx) {
+    let page = core.token_page(org)
+    if s.mode == .Demo {
+        s.notice = .Some("DEMO: this organization is invented, so no page opened.")
+    } else {
+        tx.run(.OpenUrl(page))
+    }
+}

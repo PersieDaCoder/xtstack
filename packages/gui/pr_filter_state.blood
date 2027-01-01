@@ -1,0 +1,665 @@
+/// Ported from `pull_requests/pr_filter_state.rs`.
+namespace gui
+
+@derive(Eq, Copy)
+pub enum Tab {
+    Mine,
+    Active,
+    Completed,
+}
+
+pub const PR_SEARCH_KEY: str = "pr-search"
+
+@derive(Eq)
+pub struct Wanted {
+    pub org: Option<str> = .None
+    pub repo: Option<str> = .None
+    pub id: u32 = 0
+}
+
+/// The status flags of the list, by tab.
+pub fn pr_status_choices_of(tab: Tab) -> Vec<str> {
+    let out: Vec<str> = []
+    if tab is .Completed {
+        out.push("Completed")
+    } else {
+        out.push("Draft")
+        out.push("Auto-complete")
+        out.push("Merge conflicts")
+    }
+    out
+}
+
+pub fn pr_status_allowed(tab: Tab, status: str) -> bool {
+    for s in pr_status_choices_of(tab) {
+        if s == status { return true }
+    }
+    false
+}
+
+/// A number written as text, or none.
+priv fn pr_number_of(text: str) -> Option<u32> {
+    let value: Option<u64> = try std.num.parse_u64(text)
+    match value {
+        .Some(v) => .Some(v.to_u32()),
+        .None => .None,
+    }
+}
+
+/// The text after a leading `!`.
+priv fn pr_drop_bang(text: str) -> str {
+    if text.starts_with("!") { text[1..text.len()].clone() } else { text.clone() }
+}
+
+/// The text before the first `?` or `#`.
+priv fn pr_before_query(text: str) -> str {
+    let head = text.split("?")[0].clone()
+    head.split("#")[0].clone()
+}
+
+/// The parts of a link that starts with https://, or nothing.
+priv fn pr_url_parts(word: str) -> Option<Vec<str>> {
+    if !word.starts_with("https://") { return .None }
+    let rest = pr_before_query(word[8..word.len()].clone())
+    .Some(rest.split("/"))
+}
+
+pub fn Wanted.parse(word: str) -> Option<Wanted> {
+    let text = pr_drop_bang(word.clone())
+    if pr_number_of(text.clone()) is .Some(id) {
+        return .Some(Wanted { org: .None, repo: .None, id })
+    }
+    if core.parse_page(word.clone()) is .Some((org, id, true)) {
+        return .Some(Wanted { org: .Some(org), repo: .None, id: id.to_u32() })
+    }
+    let parts = pr_url_parts(word.clone())?
+    let found_at: Option<u64> = .None
+    for i in 0..parts.len() {
+        if found_at.is_none() && parts[i].lower() == "pullrequest" { found_at = .Some(i) }
+    }
+    let at = found_at?
+    let id = pr_number_of(parts.get_view(at + 1)?.to_owned())?
+    let org: str = if parts[0].lower() == "dev.azure.com" {
+        parts.get_view(1)?.to_owned()
+    } else {
+        let pieces = parts[0].split(".")
+        pieces[0].clone()
+    }
+    let repo: Option<str> = if at >= 1 { .Some(parts[at - 1].clone()) } else { .None }
+    .Some(Wanted { org: .Some(org), repo, id })
+}
+
+pub fn Wanted.matches(w: Wanted, pr: core.PullRequest) -> bool {
+    let same_org = match w.org {
+        .Some(o) => o.lower() == pr.org.lower() || o.lower() == pr_encode_part(pr.org.clone()).lower(),
+        .None => true,
+    }
+    let same_repo = match w.repo {
+        .Some(r) => r.lower() == pr.repo.lower() || r.lower() == pr_encode_part(pr.repo.clone()).lower(),
+        .None => true,
+    }
+    pr.id == w.id && same_org && same_repo
+}
+
+pub fn Wanted.name(w: Wanted) -> str {
+    match (w.org, w.repo) {
+        (.Some(org), .Some(repo)) => "$org/$repo ${w.id}",
+        (.Some(org), .None) => "${core.org_name(org)} ${w.id}",
+        _ => "${w.id}",
+    }
+}
+
+/// The key of a pull request in the lists: org, repo and id.
+pub fn pr_key_text(pr: core.PullRequest) -> str { "${pr.org}/${pr.repo}/${pr.id}" }
+
+/// The text of a pull request status, as the filters name it.
+pub fn pr_status_text(status: core.PrStatus) -> str {
+    match status {
+        .Active => "active",
+        .Completed => "completed",
+        .Abandoned => "abandoned",
+    }
+}
+
+pub fn pr_has_status(pr: core.PullRequest, status: str) -> bool {
+    match status {
+        "Draft" => pr.status is .Active && pr.draft,
+        "Auto-complete" => pr.status is .Active && pr.auto_complete,
+        "Merge conflicts" => pr.status is .Active && pr.conflicts,
+        "Completed" => pr.status is .Completed,
+        "Abandoned" => pr.status is .Abandoned,
+        _ => false,
+    }
+}
+
+pub fn is_open(status: core.ThreadStatus) -> bool {
+    status is .Active || status is .Pending
+}
+
+/// Percent-encodes a name, as the links of the lists do (shell/urls.rs `encode`).
+priv fn pr_encode_part(part: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..part.len() {
+        let b: u64 = part.byte(i).to_u64()
+        let plain = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 || b == 46 || b == 126
+        if plain {
+            out.push_byte(part.byte(i))
+        } else {
+            out.push_str("%")
+            out.push_str(pr_hex_digit(b / 16))
+            out.push_str(pr_hex_digit(b % 16))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pr_hex_digit(n: u64) -> str {
+    let digits = "0123456789ABCDEF"
+    digits[n..n + 1].clone()
+}
+
+/// The text of a vote, as the app shows it (app.rs `vote_label`).
+pub fn pr_vote_label(vote: core.Vote) -> str {
+    match vote {
+        .Approved => "Approve",
+        .ApprovedWithSuggestions => "Approve with suggestions",
+        .NoVote => "No vote",
+        .Waiting => "Waiting for author",
+        .Rejected => "Reject",
+    }
+}
+
+/// Words of a search, split at spaces, commas, semicolons and line breaks.
+priv fn pr_words_of(text: str) -> Vec<str> {
+    let spaced = text.replace(",", " ").replace(";", " ").replace("\n", " ").replace("\t", " ")
+    let out: Vec<str> = []
+    for w in spaced.split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+/// True when the set is empty, or holds a text that is the same without case.
+priv fn pr_any_value(want: std.BTreeSet<str>, have: str) -> bool {
+    if want.len() == 0 { return true }
+    for value in want.to_vec_cloned() {
+        if value.lower() == have.lower() { return true }
+    }
+    false
+}
+
+/// True when the set holds the text, without case.
+priv fn pr_set_has(set: std.BTreeSet<str>, text: str) -> bool {
+    for value in set.to_vec_cloned() {
+        if value.lower() == text.lower() { return true }
+    }
+    false
+}
+
+/// The first text of each name, without case, in the order they were found. Sorted by the lower case name.
+priv fn pr_first_by_lower(found: Vec<str>) -> Vec<str> {
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    let out: Vec<str> = []
+    for name in found {
+        if seen.insert(name.lower()) { out.push(name.clone()) }
+    }
+    out.sort_by_key { n => n.lower() }
+    out
+}
+
+/// Puts the chosen text in the set, or takes it out when it is there. A choice of the list keeps the case of the list.
+priv fn pr_toggle_one(mut set: std.BTreeSet<str>, value: str, choices: [str]) {
+    let value = value.trim().clone()
+    if value.is_empty() { return }
+    for have in set.to_vec_cloned() {
+        if have.lower() == value.lower() {
+            let _ = set.remove(have.clone())
+            return
+        }
+    }
+    let picked = value.clone()
+    for c in choices {
+        if c.lower() == value.lower() { picked = c.clone() }
+    }
+    let _ = set.insert(picked)
+}
+
+/// Sets the set to the one text, or to nothing.
+priv fn pr_replace_one(mut set: std.BTreeSet<str>, value: Option<str>) {
+    set.clear()
+    if value is .Some(v) {
+        if !v.trim().is_empty() { let _ = set.insert(v.clone()) }
+    }
+}
+
+/// Drops the texts that are not in the choices, without case.
+priv fn pr_keep_in(mut set: std.BTreeSet<str>, choices: [str]) {
+    for want in set.to_vec_cloned() {
+        let found = false
+        for have in choices {
+            if have.lower() == want.lower() { found = true }
+        }
+        if !found { let _ = set.remove(want.clone()) }
+    }
+}
+
+/// Drops the status flags that the tab does not show.
+priv fn pr_keep_allowed(mut set: std.BTreeSet<str>, tab: Tab) {
+    for status in set.to_vec_cloned() {
+        if !pr_status_allowed(tab, status) { let _ = set.remove(status.clone()) }
+    }
+}
+
+/// Orders two numbers.
+priv fn pr_cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// Orders two texts.
+priv fn pr_cmp_text(a: str, b: str) -> Ordering {
+    std.text.cmp(a, b)
+}
+
+/// The first order, unless it is equal; then the second one.
+priv fn pr_then(first: Ordering, next: Ordering) -> Ordering {
+    if first == Ordering.Equal { next } else { first }
+}
+
+/// The opposite order.
+priv fn pr_reverse(order: Ordering) -> Ordering {
+    if order == Ordering.Less { Ordering.Greater } else if order == Ordering.Greater { Ordering.Less } else { Ordering.Equal }
+}
+
+/// Orders two flags: false before true.
+priv fn pr_cmp_bool(a: bool, b: bool) -> Ordering {
+    if a == b { Ordering.Equal } else if !a { Ordering.Less } else { Ordering.Greater }
+}
+
+/// Newest updated pull request first. Ties by id, then org and repo.
+priv fn pr_by_latest_update(prs: [core.PullRequest], a: u64, b: u64) -> Ordering {
+    let newest_a: i64 = core.millis(prs[a].last_updated()) ?? 0
+    let newest_b: i64 = core.millis(prs[b].last_updated()) ?? 0
+    let first = if newest_a < newest_b { Ordering.Greater } else if newest_a > newest_b { Ordering.Less } else { Ordering.Equal }
+    let by_id = pr_cmp_u64(prs[a].id.to_u64(), prs[b].id.to_u64())
+    let by_org = pr_cmp_text(prs[a].org.clone(), prs[b].org.clone())
+    let by_repo = pr_cmp_text(prs[a].repo.clone(), prs[b].repo.clone())
+    pr_then(first, pr_then(by_id, pr_then(by_org, by_repo)))
+}
+
+/// The main contributor, in lower case, or nothing while it is not read.
+priv fn pr_contributor_text(pr: core.PullRequest) -> str {
+    if pr.contributors_loaded { pr.main_contributor.lower() } else { "" }
+}
+
+/// The label of the status column, as the list shows it.
+priv fn pr_phase_label(pr: core.PullRequest) -> str {
+    kit.PrPhase.label(kit.PrPhase.of(pr_status_text(pr.status), pr.draft, pr.auto_complete))
+}
+
+/// The vote of the user, as the list shows it, or nothing.
+priv fn pr_vote_text(pr: core.PullRequest) -> str {
+    match pr.my_vote {
+        .Some(v) => if v is .NoVote { "" } else { pr_vote_label(v) },
+        .None => "",
+    }
+}
+
+/// The open threads. A pull request whose threads are not read counts as minus one.
+priv fn pr_threads_count(pr: core.PullRequest) -> i64 {
+    if pr.threads_loaded { pr.open_threads.to_i64() } else { -1 }
+}
+
+/// The order of a chosen column, with the latest update first for equal values.
+priv fn pr_by_column(prs: [core.PullRequest], a: u64, b: u64, column: str, down: bool) -> Ordering {
+    let x = prs[a].clone()
+    let y = prs[b].clone()
+    let order = match column {
+        "org" => pr_cmp_text(x.org.lower(), y.org.lower()),
+        "id" => pr_cmp_u64(x.id.to_u64(), y.id.to_u64()),
+        "title" => pr_cmp_text(x.title.lower(), y.title.lower()),
+        "repo" => pr_cmp_text(x.repo.lower(), y.repo.lower()),
+        "author" => pr_cmp_text(x.author.lower(), y.author.lower()),
+        "contributor" => pr_cmp_text(pr_contributor_text(x.clone()), pr_contributor_text(y.clone())),
+        "target" => pr_cmp_text(x.target_branch.lower(), y.target_branch.lower()),
+        "status" => pr_then(pr_cmp_text(pr_phase_label(x.clone()), pr_phase_label(y.clone())), pr_cmp_bool(x.conflicts, y.conflicts)),
+        "vote" => pr_cmp_text(pr_vote_text(x.clone()), pr_vote_text(y.clone())),
+        "threads" => {
+            let (tx_, ty_) = (pr_threads_count(x.clone()), pr_threads_count(y.clone()))
+            if tx_ < ty_ { Ordering.Less } else if tx_ > ty_ { Ordering.Greater } else { Ordering.Equal }
+        },
+        _ => pr_by_latest_update(prs, b, a),
+    }
+    let ordered = if down { pr_reverse(order) } else { order }
+    pr_then(ordered, pr_by_latest_update(prs, a, b))
+}
+
+/// Orders two pull requests of a list, by the chosen column or by the latest update.
+priv fn pr_compare(prs: [core.PullRequest], a: u64, b: u64, sort: Option<(str, bool)>) -> Ordering {
+    match sort {
+        .Some((column, down)) => pr_by_column(prs, a, b, column, down),
+        .None => pr_by_latest_update(prs, a, b),
+    }
+}
+
+pub fn App.is_mine(s: App, pr: core.PullRequest) -> bool {
+    for a in s.accounts {
+        if a.display_name == pr.author || a.sign_in_name == pr.author { return true }
+    }
+    false
+}
+
+pub fn App.holds_mine(s: App, pr: core.PullRequest) -> bool {
+    s.is_mine(pr.clone()) || s.dash.holds.contains(pr_key_text(pr.clone()))
+}
+
+pub fn App.in_tab(s: App, pr: core.PullRequest, tab: Tab) -> bool {
+    if !s.in_project(pr.org.clone(), pr.project.clone()) { return false }
+    for g in s.guests {
+        if g.id == pr.id && g.org.lower() == pr.org.lower() { return false }
+    }
+    match tab {
+        .Mine => pr.status is .Active && s.holds_mine(pr.clone()),
+        .Active => pr.status is .Active,
+        .Completed => pr.status is .Completed,
+    }
+}
+
+pub fn App.tab_count(s: App, tab: Tab) -> u64 {
+    let n: u64 = 0
+    for pr in s.prs {
+        if s.in_tab(pr.clone(), tab) { n += 1 }
+    }
+    n
+}
+
+/// What the list count is out of: the open tab, or every loaded pull request while searching.
+pub fn App.prs_searched(s: App) -> u64 {
+    if s.pr_search.value.trim().is_empty() { return s.tab_count(s.tab) }
+    let n: u64 = 0
+    for pr in s.prs {
+        if s.in_project(pr.org.clone(), pr.project.clone()) { n += 1 }
+    }
+    n
+}
+
+priv fn App.pr_matches_person_filters(s: App, pr: core.PullRequest) -> bool {
+    pr_any_value(s.pr_repos.clone(), pr.repo.clone()) && pr_any_value(s.pr_creators.clone(), pr.author.clone()) && pr_any_value(s.pr_contributors.clone(), pr.main_contributor.clone())
+}
+
+/// The person filters and the status flags, except the contributor.
+pub fn App.pr_matches_without_contributor(s: App, pr: core.PullRequest) -> bool {
+    if !pr_any_value(s.pr_repos.clone(), pr.repo.clone()) || !pr_any_value(s.pr_creators.clone(), pr.author.clone()) { return false }
+    if s.pr_statuses.len() == 0 { return true }
+    for status in s.pr_statuses.to_vec_cloned() {
+        if pr_has_status(pr.clone(), status) { return true }
+    }
+    false
+}
+
+priv fn App.pr_matches_filters(s: App, pr: core.PullRequest) -> bool {
+    if !s.pr_matches_person_filters(pr.clone()) { return false }
+    if s.pr_statuses.len() == 0 { return true }
+    for status in s.pr_statuses.to_vec_cloned() {
+        if pr_has_status(pr.clone(), status) { return true }
+    }
+    false
+}
+
+pub fn App.pr_status_choices(s: App) -> Vec<str> { pr_status_choices_of(s.tab) }
+
+pub fn App.pr_status_count(s: App, status: str) -> u64 {
+    let n: u64 = 0
+    for pr in s.prs {
+        if s.in_tab(pr.clone(), s.tab) && s.in_project(pr.org.clone(), pr.project.clone()) && s.pr_matches_person_filters(pr.clone()) && pr_has_status(pr.clone(), status) {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn App.pr_repo_choices(s: App) -> Vec<str> {
+    let found: Vec<str> = []
+    for pr in s.prs {
+        if s.in_project(pr.org.clone(), pr.project.clone()) && !pr.repo.trim().is_empty() { found.push(pr.repo.clone()) }
+    }
+    pr_first_by_lower(found)
+}
+
+pub fn App.pr_creator_choices(s: App) -> Vec<str> {
+    let found: Vec<str> = []
+    for pr in s.prs {
+        if s.in_project(pr.org.clone(), pr.project.clone()) && !pr.author.trim().is_empty() { found.push(pr.author.clone()) }
+    }
+    pr_first_by_lower(found)
+}
+
+pub fn App.pr_contributor_choices(s: App) -> Vec<str> {
+    let found: Vec<str> = []
+    for pr in s.prs {
+        if s.in_tab(pr.clone(), s.tab) && s.in_project(pr.org.clone(), pr.project.clone()) && pr.contributors_loaded && !pr.main_contributor.trim().is_empty() {
+            found.push(pr.main_contributor.clone())
+        }
+    }
+    pr_first_by_lower(found)
+}
+
+pub fn App.pr_filtered(s: App) -> bool {
+    s.pr_repos.len() > 0 || s.pr_creators.len() > 0 || s.pr_contributors.len() > 0 || s.pr_statuses.len() > 0
+}
+
+pub fn App.set_pr_repo(mut s: App, move repo: Option<str>, mut tx: Tx) {
+    pr_replace_one(mut s.pr_repos, repo)
+    s.open_menu = .None
+    s.pr_repo_pick.open = false
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.set_pr_creator(mut s: App, move creator: Option<str>, mut tx: Tx) {
+    pr_replace_one(mut s.pr_creators, creator)
+    s.open_menu = .None
+    s.pr_creator_pick.open = false
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.set_pr_contributor(mut s: App, move contributor: Option<str>, mut tx: Tx) {
+    pr_replace_one(mut s.pr_contributors, contributor)
+    s.open_menu = .None
+    s.pr_contributor_pick.open = false
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.toggle_pr_repo(mut s: App, repo: str, mut tx: Tx) {
+    let choices = s.pr_repo_choices()
+    pr_toggle_one(mut s.pr_repos, repo, choices)
+    s.open_menu = .None
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.toggle_pr_creator(mut s: App, creator: str, mut tx: Tx) {
+    let choices = s.pr_creator_choices()
+    pr_toggle_one(mut s.pr_creators, creator, choices)
+    s.open_menu = .None
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.toggle_pr_contributor(mut s: App, contributor: str, mut tx: Tx) {
+    let choices = s.pr_contributor_choices()
+    pr_toggle_one(mut s.pr_contributors, contributor, choices)
+    s.open_menu = .None
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.clear_pr_repos(mut s: App, mut tx: Tx) {
+    s.pr_repos.clear()
+    s.open_menu = .None
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.clear_pr_creators(mut s: App, mut tx: Tx) {
+    s.pr_creators.clear()
+    s.open_menu = .None
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.clear_pr_contributors(mut s: App, mut tx: Tx) {
+    s.pr_contributors.clear()
+    s.open_menu = .None
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.toggle_pr_status(mut s: App, status: str, mut tx: Tx) {
+    if !pr_status_allowed(s.tab, status) { return }
+    if s.pr_statuses.contains(status.clone()) {
+        let _ = s.pr_statuses.remove(status.clone())
+    } else {
+        let _ = s.pr_statuses.insert(status.clone())
+    }
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.set_pr_status(mut s: App, move status: Option<str>, mut tx: Tx) {
+    s.pr_statuses.clear()
+    if status is .Some(st) {
+        if pr_status_allowed(s.tab, st.clone()) { let _ = s.pr_statuses.insert(st.clone()) }
+    }
+    s.open_menu = .None
+    s.refilter_prs(mut tx)
+}
+
+pub fn App.clear_pr_filters(mut s: App, mut tx: Tx) {
+    s.pr_repos.clear()
+    s.pr_creators.clear()
+    s.pr_contributors.clear()
+    s.pr_statuses.clear()
+    s.open_menu = .None
+    s.pr_repo_pick.open = false
+    s.pr_creator_pick.open = false
+    s.pr_contributor_pick.open = false
+    s.refilter_prs(mut tx)
+}
+
+/// Drops the chosen filters that the lists no longer show. Called when contributors load.
+pub fn App.keep_pr_filters(mut s: App, mut tx: Tx) {
+    let repos = s.pr_repo_choices()
+    pr_keep_in(mut s.pr_repos, repos)
+    let creators = s.pr_creator_choices()
+    pr_keep_in(mut s.pr_creators, creators)
+    let contributors = s.pr_contributor_choices()
+    if contributors.len() > 0 {
+        pr_keep_in(mut s.pr_contributors, contributors)
+    }
+    pr_keep_allowed(mut s.pr_statuses, s.tab)
+}
+
+/// Rebuilds the visible list from the search text and the filters, and keeps the selection.
+pub fn App.refilter_prs(mut s: App, mut tx: Tx) {
+    let old: Vec<str> = []
+    for i in s.pr_visible.clone() {
+        if i < s.prs.len() { old.push(s.pr_key(i)) }
+    }
+    let picked = s.picked_pr()
+    let text = s.pr_search.value.trim().lower()
+    let words = pr_words_of(text.clone())
+    let wanted: Vec<Wanted> = []
+    let all_known = true
+    for w in words {
+        if Wanted.parse(w.clone()) is .Some(want) {
+            wanted.push(want.clone())
+        } else {
+            all_known = false
+        }
+    }
+    s.pr_missing.clear()
+    if all_known && wanted.len() > 0 {
+        s.pr_visible.clear()
+        for want in wanted {
+            let found: Vec<u64> = []
+            for i in 0..s.prs.len() {
+                if Wanted.matches(want.clone(), s.prs[i].clone()) { found.push(i) }
+            }
+            if found.len() == 0 { s.pr_missing.push(Wanted.name(want.clone())) }
+            for index in found {
+                if !s.pr_visible.contains(index) { s.pr_visible.push(index) }
+            }
+        }
+        s.order_prs()
+        s.pr_selection(old, picked, mut tx)
+        return
+    }
+    s.pr_visible.clear()
+    for i in 0..s.prs.len() {
+        let pr = s.prs[i].clone()
+        let hit = if text.is_empty() {
+            s.in_tab(pr.clone(), s.tab) && s.pr_matches_filters(pr.clone())
+        } else {
+            let all = "${pr.title} ${pr.repo} ${pr.author} ${pr.main_contributor} ${pr.id}".lower()
+            s.in_project(pr.org.clone(), pr.project.clone()) && s.pr_matches_filters(pr.clone()) && all.contains(text.clone())
+        }
+        if hit { s.pr_visible.push(i) }
+    }
+    s.order_prs()
+    s.pr_selection(old, picked, mut tx)
+}
+
+/// Sorts the visible pull requests by the chosen column, or by the latest update.
+pub fn App.order_prs(mut s: App) {
+    let sorted: Vec<u64> = []
+    for i in s.pr_visible.clone() {
+        let placed = false
+        let next: Vec<u64> = []
+        for j in sorted.clone() {
+            if !placed && pr_compare(s.prs.clone(), i, j, s.pr_sort.clone()) == Ordering.Less {
+                next.push(i)
+                placed = true
+            }
+            next.push(j)
+        }
+        if !placed { next.push(i) }
+        sorted = next
+    }
+    s.pr_visible = sorted
+}
+
+pub fn App.sort_prs(mut s: App, column: str, down: bool, mut tx: Tx) {
+    s.pr_sort = .Some((column.clone(), down))
+    s.order_prs()
+}
+
+pub fn App.set_tab(mut s: App, tab: Tab, mut tx: Tx) {
+    s.tab = tab
+    s.pr_search.set("")
+    if tab is .Mine {
+        s.pr_creators.clear()
+        s.pr_creator_pick.open = false
+    }
+    let contributors = s.pr_contributor_choices()
+    let before = s.pr_contributors.len()
+    pr_keep_in(mut s.pr_contributors, contributors)
+    if s.pr_contributors.len() != before { s.pr_contributor_pick.open = false }
+    pr_keep_allowed(mut s.pr_statuses, s.tab)
+    s.fresh_table(.PrList, mut tx)
+    s.refilter_prs(mut tx)
+}
+
+/// The keys of the search box. Returns true when the key is used.
+pub fn App.search_prs_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    match ev.key {
+        .Down if !ev.mods.cmd => {
+            s.focus_screen(mut tx)
+        },
+        .Enter if !ev.mods.cmd => {
+            if s.pr_visible.len() == 1 {
+                let key = s.pr_key(s.pr_visible[0])
+                s.open_pr_key(key, mut tx)
+            }
+            s.focus_screen(mut tx)
+        },
+        .Escape if s.pr_search.value.len() > 0 => {
+            s.pr_search.set("")
+            s.refilter_prs(mut tx)
+        },
+        .Escape => s.focus_screen(mut tx),
+        _ => return false,
+    }
+    true
+}

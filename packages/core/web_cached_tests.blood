@@ -1,0 +1,129 @@
+namespace core
+
+priv fn cached_t_get(url: str, auth: str) -> HttpRequest {
+    let headers: Vec<Header> = []
+    headers.push(Header { name: "Authorization", value: auth.clone() })
+    HttpRequest { method: .Get, url: url.clone(), headers, body: .None, max_bytes: 100000 }
+}
+
+priv fn cached_t_write(url: str, auth: str) -> HttpRequest {
+    let headers: Vec<Header> = []
+    headers.push(Header { name: "Authorization", value: auth.clone() })
+    HttpRequest { method: .Patch, url: url.clone(), headers, body: .None, max_bytes: 100000 }
+}
+
+priv fn cached_t_identity() -> str { "https://dev.azure.com/contoso/_apis/connectionData?api-version=7.1-preview" }
+
+priv fn cached_t_projects() -> str { "https://dev.azure.com/contoso/_apis/projects?api-version=7.1" }
+
+priv fn cached_t_close(move dir: std.test.TempDir) needs { std.sys.Fs } {
+    std.test.TempDir.close_quiet(move dir)
+}
+
+test "the identity is asked once per PAT, again after an hour and after a forget" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Fs.Empty, Web.Fake([], [FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"id\":\"1\"}" } }]), Web.Cached(.Memory) } {
+        let me = cached_t_get(cached_t_identity(), "Basic one")
+        Web.send(me)?
+        Web.send(me)?
+        assert FakeWeb.asked().len() == 1
+        std.sys.Clock.Test.advance(std.time.millis(61 * 60 * 1000))
+        Web.send(me)?
+        assert FakeWeb.asked().len() == 2
+        Web.forget()
+        Web.send(me)?
+        assert FakeWeb.asked().len() == 3
+    }
+}
+
+test "a refused address drops the identity once" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Fs.Empty, Web.Fake([], [FakeRoute { part: "refused", reply: FakeReply { status: 401 } }, FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"id\":\"1\"}" } }]), Web.Cached(.Memory) } {
+        let identity = cached_t_get(cached_t_identity(), "Basic one")
+        let refused = cached_t_get("https://dev.azure.com/contoso/_apis/refused", "Basic one")
+        for _i in 0..3 {
+            Web.send(identity)?
+            Web.send(refused)?
+        }
+        assert FakeWeb.asked().len() == 5
+    }
+}
+
+test "a write keeps the identity and forgets the projects" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Fs.Empty, Web.Fake([], [FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"id\":\"1\"}" } }, FakeRoute { part: "projects", reply: FakeReply { body: "{\"value\":[]}" } }, FakeRoute { part: "workitems/1", reply: FakeReply { body: "{}" } }]), Web.Cached(.Memory) } {
+        let identity = cached_t_get(cached_t_identity(), "Basic one")
+        let projects = cached_t_get(cached_t_projects(), "Basic one")
+        Web.send(identity)?
+        Web.send(identity)?
+        Web.send(projects)?
+        Web.send(projects)?
+        assert FakeWeb.asked().len() == 2
+        Web.send(cached_t_write("https://dev.azure.com/contoso/_apis/wit/workitems/1?api-version=7.1", "Basic one"))?
+        Web.send(identity)?
+        Web.send(projects)?
+        assert FakeWeb.asked().len() == 4
+    }
+}
+
+test "a manual sync asks the projects again and keeps the identity" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Fs.Empty, Web.Fake([], [FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"id\":\"1\"}" } }, FakeRoute { part: "projects", reply: FakeReply { body: "{\"value\":[]}" } }]), Web.Cached(.Memory) } {
+        let identity = cached_t_get(cached_t_identity(), "Basic one")
+        let projects = cached_t_get(cached_t_projects(), "Basic one")
+        Web.send(identity)?
+        Web.send(projects)?
+        Web.stale()
+        Web.send(identity)?
+        Web.send(projects)?
+        assert FakeWeb.asked().len() == 3
+    }
+}
+
+test "the sync watermarks, their lists and their items follow the rules" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Fs.Empty, Web.Fake([], []), Web.Cached(.Memory) } {
+        assert Web.syncs()
+        assert Web.sync_mark("contoso|Alpha").is_none()
+        assert Web.sync_advance("contoso|Alpha", "contoso", "wm-1", []) == 1
+        assert Web.sync_mark("contoso|Alpha") == .Some("wm-1")
+        // No change: the same list version. A change: the next one.
+        assert Web.sync_advance("contoso|Alpha", "contoso", "wm-2", []) == 1
+        assert Web.sync_advance("contoso|Alpha", "contoso", "wm-3", [7]) == 2
+        Web.sync_keep_list("contoso|Alpha", 2, [7, 8])
+        assert Web.sync_list("contoso|Alpha", 2) == .Some([7, 8])
+        assert Web.sync_list("contoso|Alpha", 3).is_none()
+        std.sys.Clock.Test.advance(std.time.millis(15 * 60 * 1000 + 1000))
+        assert Web.sync_list("contoso|Alpha", 2).is_none()
+        let epoch = Web.sync_epoch()
+        Web.sync_keep_items("contoso|Alpha", epoch, [std.json.decode<std.json.Value>("{\"id\":7,\"rev\":2}")?, std.json.decode<std.json.Value>("{\"id\":9,\"rev\":1}")?])
+        assert Web.sync_items("contoso|Alpha", [7, 10]).len() == 1
+        // A change of item 7 forgets it: only 9 is left.
+        Web.sync_advance("contoso|Alpha", "contoso", "wm-4", [7])
+        let left = Web.sync_items("contoso|Alpha", [7, 9])
+        assert left.len() == 1
+        assert left[0].id == 9
+        // An older epoch does not keep what was read before a change.
+        Web.sync_keep_items("contoso|Alpha", epoch, [std.json.decode<std.json.Value>("{\"id\":7,\"rev\":3}")?])
+        assert Web.sync_items("contoso|Alpha", [7]).len() == 0
+        Web.sync_lose("contoso|Alpha", "contoso", true)
+        assert Web.sync_off("contoso|Alpha")
+        assert Web.sync_mark("contoso|Alpha").is_none()
+    }
+}
+
+test "the watermark survives a restart, and a forget drops it" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("xtstack-sync")?
+        defer cached_t_close(move dir)
+        let file = std.test.TempDir.join(dir, "sync.json")?
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], []), Web.Cached(.File(file.clone())) } {
+            assert Web.sync_advance("contoso|Alpha", "contoso", "wm-9", []) == 1
+            Web.sync_save()
+            let saved = std.sys.Fs.read_text(file)?
+            assert !saved.contains("tok-work")
+            assert saved.contains("wm-9")
+        }
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], []), Web.Cached(.File(file.clone())) } {
+            assert Web.sync_mark("contoso|Alpha") == .Some("wm-9")
+            Web.forget()
+            assert Web.sync_mark("contoso|Alpha").is_none()
+            assert !std.sys.Fs.read_text(file)?.contains("wm-9")
+        }
+    }
+}

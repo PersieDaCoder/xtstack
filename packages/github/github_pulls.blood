@@ -1,0 +1,410 @@
+// The lists of pull requests, with votes, conflicts and open threads, for one GraphQL request.
+// Ported from `github_pulls.rs`.
+namespace github
+
+/// GraphQL gives at most 100, and each pull request has lists of its own.
+pub fn gh_page() -> u64 { 50 }
+
+/// The parts of a pull request that every list needs. A team has a name only for tokens with `read:org`,
+/// so only its type is asked for.
+priv fn gh_pull_part() -> str {
+    "number title isDraft state createdAt updatedAt closedAt headRefName baseRefName headRefOid mergeable author{login} autoMergeRequest{enabledBy{login}} reviewRequests(first:30){nodes{requestedReviewer{__typename ... on User{login} ... on Bot{login} ... on Mannequin{login}}}} latestOpinionatedReviews(first:30){nodes{author{login} state submittedAt}}"
+}
+
+priv fn gh_threads_part() -> str { " reviewThreads(first:100){nodes{isResolved}}" }
+
+pub fn gh_commits_part() -> str {
+    " commits(last:100){totalCount nodes{commit{oid message committedDate authoredDate author{name email user{login}}}}}"
+}
+
+/// What a list knows of a pull request beside the common fields.
+pub struct GhExtra {
+    pub head: str = ""
+    pub creator: str = ""
+    pub reviewers: Vec<core.Reviewer> = []
+    pub auto: Option<core.Person> = .None
+    pub closed: Option<str> = .None
+    pub commits: Option<Vec<core.CommitInfo>> = .None
+    /// You wrote a review, also when it was only a comment.
+    pub reviewed: bool = false
+    pub repo_id: str = ""
+}
+
+/// What to read with the lists.
+pub struct GhWith {
+    pub threads: bool = false
+    pub commits: bool = false
+}
+
+pub fn gh_fields(with: GhWith) -> str {
+    let threads = if with.threads { gh_threads_part() } else { "" }
+    let commits = if with.commits { gh_commits_part() } else { "" }
+    "${gh_pull_part()}${threads}${commits}"
+}
+
+pub fn gh_status(node: std.json.Value) -> core.PrStatus {
+    let state = core.text_at(node, "/state")
+    if state == "MERGED" { .Completed } else if state == "CLOSED" { .Abandoned } else { .Active }
+}
+
+pub fn gh_vote(state: str) -> core.Vote {
+    if state == "APPROVED" { .Approved } else if state == "CHANGES_REQUESTED" { .Waiting } else { .NoVote }
+}
+
+/// Who was asked for a review, and who gave one. Somebody who is asked again has no vote any more.
+priv fn gh_reviewers(hub: Hub, node: std.json.Value) -> Vec<core.Reviewer> {
+    let out: Vec<core.Reviewer> = []
+    for request in core.list_at(node.clone(), "/reviewRequests/nodes") {
+        let asked = match core.value_at(request, "/requestedReviewer") {
+            .Some(a) => if a.is_object() { a.to_owned() } else { continue },
+            .None => continue,
+        }
+        let login = core.text_at(asked.clone(), "/login")
+        let who = if login.is_empty() {
+            core.Person { id: "team", name: "A team", unique: "" }
+        } else {
+            gh_person(login)
+        }
+        out.push(core.Reviewer { me: hub.is_me(who.id.clone()), person: who, vote: .NoVote, required: true, declined: false })
+    }
+    for review in core.list_at(node, "/latestOpinionatedReviews/nodes") {
+        let login = gh_login_of(gh_part(review.clone(), "/author"))
+        let seen = false
+        for r in out.clone() {
+            if core.same_text(r.person.id.clone(), login.clone()) { seen = true }
+        }
+        if !seen {
+            let vote = gh_vote(core.text_at(review, "/state"))
+            out.push(core.Reviewer { me: hub.is_me(login.clone()), person: gh_person(login), vote: vote, required: false, declined: false })
+        }
+    }
+    out
+}
+
+/// The commits of a pull request, as the lists hold them.
+pub fn gh_commits(node: std.json.Value) -> Vec<core.CommitInfo> {
+    let out: Vec<core.CommitInfo> = []
+    for row in core.list_at(node, "/commits/nodes") {
+        let c = match core.value_at(row, "/commit") {
+            .Some(found) => found.to_owned(),
+            .None => continue,
+        }
+        let login = core.text_at(c.clone(), "/author/user/login")
+        let author = if login.is_empty() { core.text_at(c.clone(), "/author/name") } else { login }
+        out.push(core.CommitInfo {
+            sha: core.text_at(c.clone(), "/oid"),
+            author: author,
+            email: core.text_at(c.clone(), "/author/email").lower(),
+            message: core.text_at(c.clone(), "/message"),
+            when: core.text_at(c, "/committedDate"),
+        })
+    }
+    out
+}
+
+/// One pull request with what the lists need of it. `None`: the reply has no number.
+pub fn gh_pull(hub: Hub, node: std.json.Value) -> Option<(core.PullRequest, GhExtra)> {
+    let id = core.number_at(node.clone(), "/number")?
+    let reviewers = gh_reviewers(hub.clone(), node.clone())
+    let me_vote: Option<core.Vote> = .None
+    let me_required = false
+    let me_reviewed = false
+    for r in reviewers.clone() {
+        if r.me {
+            me_vote = .Some(r.vote)
+            me_required = r.required
+            me_reviewed = r.vote != .NoVote
+        }
+    }
+    let threads = core.value_at(node.clone(), "/reviewThreads/nodes")
+    let creator = gh_login_of(gh_part(node.clone(), "/author"))
+    let open_threads: u32 = 0
+    if threads.clone() is .Some(list) {
+        for t in core.list_at(list.to_owned(), "") {
+            if core.value_at(t, "/isResolved") is .Some(v) && v.as_bool() == .Some(false) { open_threads += 1 }
+        }
+    }
+    let auto_complete = match core.value_at(node.clone(), "/autoMergeRequest") {
+        .Some(v) => v.is_object(),
+        .None => false,
+    }
+    let pr = core.PullRequest {
+        org: hub.connection.org.clone(),
+        project: hub.connection.project.clone(),
+        repo: hub.connection.project.clone(),
+        account: hub.login.clone(),
+        id: id,
+        title: core.text_at(node.clone(), "/title"),
+        author: creator.clone(),
+        source_branch: core.text_at(node.clone(), "/headRefName"),
+        target_branch: core.text_at(node.clone(), "/baseRefName"),
+        created: core.text_at(node.clone(), "/createdAt"),
+        updated: core.text_at(node.clone(), "/updatedAt"),
+        status: gh_status(node.clone()),
+        draft: core.bool_at(node.clone(), "/isDraft"),
+        auto_complete: auto_complete,
+        my_vote: me_vote,
+        required: me_required,
+        conflicts: core.text_at(node.clone(), "/mergeable") == "CONFLICTING",
+        open_threads: open_threads,
+        threads_loaded: threads.is_some(),
+        main_contributor: "",
+        main_contributor_commits: 0,
+        contributors_loaded: false,
+    }
+    let commits: Option<Vec<core.CommitInfo>> = if gh_part(node.clone(), "/commits").is_object() { .Some(gh_commits(node.clone())) } else { .None }
+    if commits.clone() is .Some(list) {
+        pr = gh_contribute(pr, list)
+    }
+    let auto = if pr.auto_complete {
+        match core.value_at(node.clone(), "/autoMergeRequest/enabledBy") {
+            .Some(by) => Option.Some(gh_person(gh_login_of(by.to_owned()))),
+            .None => Option<core.Person>.None,
+        }
+    } else {
+        Option<core.Person>.None
+    }
+    let closed = match core.value_at(node.clone(), "/closedAt") {
+        .Some(c) => c.as_str(),
+        .None => Option<str>.None,
+    }
+    let extra = GhExtra {
+        head: core.text_at(node.clone(), "/headRefOid"),
+        reviewed: me_reviewed,
+        reviewers: reviewers,
+        auto: auto,
+        closed: closed,
+        commits: commits,
+        creator: creator,
+        repo_id: "",
+    }
+    Option.Some((pr, extra))
+}
+
+/// Sets the main contributor of a pull request from its commits.
+priv fn gh_contribute(move pr: core.PullRequest, move commits: Vec<core.CommitInfo>) -> core.PullRequest {
+    let out = pr
+    out.contributors_loaded = true
+    if core.main_contributor(commits) is .Some(c) {
+        out.main_contributor = c.name.clone()
+        out.main_contributor_commits = c.commits
+    }
+    out
+}
+
+/// One search among the pull requests of the repository.
+pub struct GhSearch {
+    pub words: str
+    /// All that it finds waits for your review, also when a team was asked.
+    pub asks_me: bool = false
+    pub reviewed: bool = false
+}
+
+/// Your open pull requests: you made them, they are assigned to you, or your review is asked for or given.
+pub fn gh_my_open(hub: Hub) -> Vec<GhSearch> {
+    let me = hub.login.clone()
+    [
+        GhSearch { words: "is:open review-requested:${me}", asks_me: true, reviewed: false },
+        GhSearch { words: "is:open author:${me}", asks_me: false, reviewed: false },
+        GhSearch { words: "is:open reviewed-by:${me}", asks_me: false, reviewed: true },
+        GhSearch { words: "is:open assignee:${me}", asks_me: false, reviewed: false },
+    ].to_vec()
+}
+
+/// What ended: merged only, or everything. `since` is a time in ISO, or empty.
+pub fn gh_my_done(hub: Hub, merged: bool, since: str) -> Vec<GhSearch> {
+    let state = if merged { "is:merged" } else { "is:closed" }
+    let closed_since = if since.len() >= 10 { " closed:>=${since[0..10]}" } else { "" }
+    let out: Vec<GhSearch> = []
+    for role in ["author", "reviewed-by"] {
+        out.push(GhSearch { words: "${state}${closed_since} ${role}:${hub.login}", asks_me: false, reviewed: role != "author" })
+    }
+    out
+}
+
+/// Each pull request once, in the order of the searches.
+pub fn gh_find(hub: Hub, searches: [GhSearch], with: GhWith, operation: str) -> Vec<(core.PullRequest, GhExtra)> needs { core.Web } fails { core.AdoError } {
+    let (owner, name) = Hub.names(hub.clone())
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let heads = ""
+    let parts = ""
+    let at: u64 = 0
+    while at < searches.len() {
+        keys.push("q${at}")
+        values.push(std.json.Value.Str { value: "repo:${owner}/${name} is:pr ${searches[at].words} sort:updated-desc" })
+        heads = "${heads},$$q${at}:String!"
+        parts = "${parts} s${at}:search(type:ISSUE,query:$$q${at},first:50){nodes{...Pull}}"
+        at += 1
+    }
+    let query = "query($$owner:String!,$$name:String!${heads}){repository(owner:$$owner,name:$$name){databaseId}${parts}} fragment Pull on core.PullRequest{${gh_fields(with)}}"
+    let (data, _) = Hub.graph(hub.clone(), query, keys, values, operation)?
+    let repo_id = match gh_whole(data.clone(), "/repository/databaseId") {
+        .Some(id) => "${id}",
+        .None => "",
+    }
+    let found: Vec<(core.PullRequest, GhExtra)> = []
+    let flags: Vec<bool> = []
+    let seen_ids: Vec<u32> = []
+    let k: u64 = 0
+    while k < searches.len() {
+        let nodes = core.list_at(data.clone(), "/s${k}/nodes")
+        for node in nodes {
+            if gh_pull(hub.clone(), node) is .Some((pr, extra0)) {
+                let search = searches[k].clone()
+                if seen_ids.contains(pr.id) {
+                    // Already found by an earlier search: it only gains the reviewed mark.
+                    let idx: u64 = 0
+                    while idx < found.len() {
+                        if found[idx].0.id == pr.id && search.reviewed { flags[idx] = true }
+                        idx += 1
+                    }
+                    continue
+                }
+                seen_ids.push(pr.id)
+                let pr2 = pr.clone()
+                let extra = extra0.clone()
+                if search.asks_me && !extra.reviewers.any({ r => r.me }) {
+                    // Only a team of yours was asked.
+                    let reviewers = extra.reviewers.clone()
+                    reviewers.push(core.Reviewer { person: gh_person(hub.login.clone()), vote: .NoVote, required: true, declined: false, me: true })
+                    let pr3 = core.PullRequest { my_vote: .Some(.NoVote), required: true, ..pr2 }
+                    found.push((pr3, GhExtra { reviewers: reviewers, repo_id: repo_id.clone(), ..extra }))
+                    flags.push(extra.reviewed || search.reviewed)
+                } else {
+                    found.push((pr2, GhExtra { repo_id: repo_id.clone(), ..extra }))
+                    flags.push(extra.reviewed || search.reviewed)
+                }
+            }
+        }
+        k += 1
+    }
+    let out: Vec<(core.PullRequest, GhExtra)> = []
+    let idx: u64 = 0
+    while idx < found.len() {
+        let pair = found[idx].clone()
+        out.push((pair.0, GhExtra { reviewed: flags[idx], ..pair.1 }))
+        idx += 1
+    }
+    out
+}
+
+/// The same fields of some pull requests, under the names `p1`, `p2` and so on. Returns the repository part.
+pub fn gh_numbered(hub: Hub, ids: [u32], fields: str, operation: str) -> (std.json.Value, Vec<str>) needs { core.Web } fails { core.AdoError } {
+    let parts = ""
+    for id in ids {
+        parts = "${parts} p${id}:pullRequest(number:${id}){${fields}}"
+    }
+    let query = "query($$owner:String!,$$name:String!){repository(owner:$$owner,name:$$name){databaseId${parts}}}"
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    let (data, said) = Hub.graph(hub, query, keys, values, operation)?
+    (gh_part(data, "/repository"), said)
+}
+
+/// Pull requests by their numbers. One that is not there is left out.
+pub fn gh_by_number(hub: Hub, ids: [u32]) -> Vec<(core.PullRequest, GhExtra)> needs { core.Web } fails { core.AdoError } {
+    let with = GhWith { threads: true, commits: true }
+    let (data, _) = gh_numbered(hub.clone(), ids, gh_fields(with), "read pull requests")?
+    let repo_id = match gh_whole(data.clone(), "/databaseId") {
+        .Some(id) => "${id}",
+        .None => "",
+    }
+    let out: Vec<(core.PullRequest, GhExtra)> = []
+    for id in ids {
+        if core.value_at(data.clone(), "/p${id}") is .Some(p) {
+            if gh_pull(hub.clone(), p.to_owned()) is .Some((pr, extra)) {
+                out.push((pr, GhExtra { repo_id: repo_id.clone(), ..extra }))
+            }
+        }
+    }
+    out
+}
+
+/// The commits of some pull requests, read in pages of 50.
+pub fn gh_commit_lists(hub: Hub, ids: [u32]) -> Vec<(u32, Vec<core.CommitInfo>)> needs { core.Web } fails { core.AdoError } {
+    let out: Vec<(u32, Vec<core.CommitInfo>)> = []
+    let start: u64 = 0
+    while start < ids.len() {
+        let end = if start + 50 < ids.len() { start + 50 } else { ids.len() }
+        let chunk: Vec<u32> = []
+        let k = start
+        while k < end {
+            chunk.push(ids[k])
+            k += 1
+        }
+        let (data, _) = gh_numbered(hub.clone(), chunk.clone(), gh_commits_part(), "read pull request commits")?
+        for id in chunk {
+            if core.value_at(data.clone(), "/p${id}") is .Some(n) {
+                if n.is_object() { out.push((id, gh_commits(n.to_owned()))) }
+            }
+        }
+        start = end
+    }
+    out
+}
+
+priv fn gh_first_commit_lists(hubs: [Hub], ids: [u32]) -> Vec<(u32, Vec<core.CommitInfo>)> needs { core.Web } fails { core.Problem } {
+    let why: Vec<str> = []
+    for hub in hubs {
+        let got: Result<Vec<(u32, Vec<core.CommitInfo>)>, core.AdoError> = try gh_commit_lists(hub.clone(), ids)
+        match got {
+            .Ok(all) => return all,
+            .Err(error) => why.push(core.AdoError.text(error)),
+        }
+    }
+    fail core.problem(gh_join_unique(why))
+}
+
+/// The main contributor of each pull request of one organization, read with the first reader that answers.
+priv fn gh_contributor_rows(found: core.Import, place: core.Project, ids: Vec<u32>) -> Vec<(u32, Option<core.Contributor>)> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let all = gh_first_commit_lists(hubs, ids)?
+    let out: Vec<(u32, Option<core.Contributor>)> = []
+    for row in all {
+        out.push((row.0, core.main_contributor(row.1)))
+    }
+    out
+}
+
+/// One request for all pull requests of a repository. Ported from `contributors`.
+pub fn gh_contributors(found: core.Import, keys: [core.PrKey]) -> Vec<core.ContributorReply> needs { core.Web, std.tasks.Tasks } {
+    let orgs: Vec<core.PrKey> = []
+    for key in keys {
+        if !orgs.any({ o => core.same_text(o.place.org.clone(), key.place.org.clone()) }) { orgs.push(key.clone()) }
+    }
+    let groups: Vec<Vec<u32>> = []
+    for o in orgs {
+        let ids: Vec<u32> = []
+        for k in keys {
+            if core.same_text(k.place.org.clone(), o.place.org.clone()) { ids.push(k.id) }
+        }
+        groups.push(ids)
+    }
+    let results: Vec<Result<Vec<(u32, Option<core.Contributor>)>, core.Problem>> = std.tasks.for_n_bounded(orgs.len(), core.WIDTH) { i => try gh_contributor_rows(found.clone(), orgs[i].place.clone(), groups[i].clone()) }
+    let out: Vec<core.ContributorReply> = []
+    for key in keys {
+        let at: u64 = 0
+        let k: u64 = 0
+        while k < orgs.len() {
+            if core.same_text(orgs[k].place.org.clone(), key.place.org.clone()) { at = k; break }
+            k += 1
+        }
+        let got = results[at].clone()
+        let who: Result<Option<core.Contributor>, str> = match got {
+            .Ok(all) => {
+                let found_row: Option<Option<core.Contributor>> = .None
+                for row in all {
+                    if row.0 == key.id { found_row = Option.Some(row.1.clone()) }
+                }
+                match found_row {
+                    .Some(c) => .Ok(c),
+                    .None => .Err("pull request ${key.id} was not found"),
+                }
+            }
+            .Err(error) => .Err(error.text),
+        }
+        out.push(core.ContributorReply { pr: key.clone(), who: who })
+    }
+    out
+}

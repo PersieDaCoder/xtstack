@@ -1,0 +1,195 @@
+/// The reuse layer: a read that was answered a short time ago, or is on its way, gets the same answer.
+///
+/// Identical reads that overlap share one send (`std.sync.SingleFlight`). A read of the app's data is kept for
+/// `SHARED_MS`, and the identity, the projects and the work item types for `SLOW_MS`. A file at a commit
+/// never changes, so it is kept until the memory limit. A write, `forget` or a refused credential drops the rest.
+/// A read whose request is `is_foreign` passes through. The credential is never kept: only a keyed hash of it.
+namespace core
+
+/// How long a reply also answers the same question from another part of the app.
+pub const SHARED_MS: i64 = 10000
+
+/// How long the identity, the projects, the work item types and the current sprint stay.
+pub const SLOW_MS: i64 = 600000
+
+priv const FILES_LIMIT: u64 = 33554432
+priv const REPLY_LIMIT: u64 = 4194304
+
+@derive(Copy)
+priv enum ReuseKind { Write, Other, Read(i64), File }
+
+priv struct ReuseReply { who: u64, until: i64, reply: HttpResponse }
+
+priv struct FileReply { seq: u64, reply: HttpResponse }
+
+priv struct ReuseState {
+    /// Goes up with every write, so that a reply from before it is never used after it.
+    age: u64 = 0
+    replies: Map<str, ReuseReply> = Map.new()
+    files: Map<str, FileReply> = Map.new()
+    order: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    next_seq: u64 = 0
+    file_bytes: u64 = 0
+}
+
+priv struct ReuseLook { age: u64, hit: Option<HttpResponse> }
+
+priv fn reuse_state() -> std.sync.Mutex<ReuseState> { std.sync.Mutex.new(ReuseState {}) }
+
+priv fn reuse_flight() -> std.sync.SingleFlight<str, HttpResponse, SendError> { std.sync.SingleFlight.new() }
+
+priv fn drop_reuse_flight(move f: std.sync.SingleFlight<str, HttpResponse, SendError>) { std.sync.SingleFlight.release(move f) }
+
+/// The key of the keyed hash of the credential. It lives as long as the layer.
+priv fn credential_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    std.crypto.SipKey.random() ?? std.crypto.SipKey.from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+}
+
+priv fn method_letter(m: Method) -> str {
+    match m { .Get => "GET", .Post => "POST", .Patch => "PATCH", .Put => "PUT", .Delete => "DELETE" }
+}
+
+/// The keyed hash of the Authorization header: the credential itself is not kept.
+priv fn credential_hash(r: HttpRequest, key: std.crypto.SipKey) -> u64 {
+    key.hash24(std.bytes.of_str(r.header("Authorization") ?? ""))
+}
+
+priv fn reuse_kind(r: HttpRequest) -> ReuseKind {
+    if r.is_foreign() { return .Other }
+    let path = before(r.url, "?")
+    let read = match r.method {
+        .Get => true,
+        .Post => path.ends_with("/_apis/wit/wiql") || path.ends_with("/_apis/wit/workitemsbatch") || path.contains("/_apis/search/"),
+        _ => false,
+    }
+    if !read { return .Write }
+    // The caller looks for changes, so a kept reply has no use.
+    for h in r.headers { if h.name == "Cache-Control" && h.value == "no-cache" { return .Other } }
+    let .Some(api) = after(path, "/_apis/") else { return .Other }
+    if api.starts_with("git/") && api.contains("/blobs/") { return .File }
+    let slow = api == "connectionData"
+        || api == "projects"
+        || api == "wit/workitemtypes"
+        || api.starts_with("wit/workitemtypes/")
+        || (api == "work/teamsettings/iterations" && r.url.contains("$$timeframe=current"))
+    .Read(if slow { SLOW_MS } else { SHARED_MS })
+}
+
+/// Method, URL, body, size limit, the keyed hash of the credential and the wanted type of reply.
+priv fn reuse_key(r: HttpRequest, who: u64) -> str {
+    let body = match r.body { .Some(b) => std.enc.hex_str(b), .None => "" }
+    let accept = r.header("Accept") ?? ""
+    "${method_letter(r.method)}\n${r.url}\n$body\n${r.max_bytes}\n$who\n$accept"
+}
+
+/// Under the lock: the age now, and the kept reply for this read if there is one.
+priv fn reuse_look(mut s: ReuseState, kind: ReuseKind, key: str, now: i64) -> ReuseLook {
+    let age = s.age
+    let hit: Option<HttpResponse> = match kind {
+        .File => match s.files.get_cloned(key) { .Some(f) => .Some(f.reply), .None => .None },
+        .Read(_) => match s.replies.get_cloned(key) { .Some(e) if e.until > now => .Some(e.reply), _ => .None },
+        _ => .None,
+    }
+    ReuseLook { age, hit }
+}
+
+priv fn reuse_forget(mut s: ReuseState) {
+    s.age += 1
+    s.replies.clear()
+}
+
+/// Under the lock: keeps a file, until the memory limit, oldest first out.
+priv fn reuse_keep_file(mut s: ReuseState, move key: str, move reply: HttpResponse) {
+    let size = reply.body.len()
+    if size > REPLY_LIMIT || s.files.contains(key) { return }
+    while s.file_bytes + size > FILES_LIMIT {
+        let .Some((_seq, old)) = s.order.pop_first() else { break }
+        if s.files.remove(old) is .Some(gone) { s.file_bytes -= gone.reply.body.len() }
+    }
+    s.file_bytes += size
+    let seq = s.next_seq
+    s.next_seq += 1
+    s.order.insert(seq, key.clone())
+    s.files.insert(key.clone(), FileReply { seq, reply })
+}
+
+/// A body that contains the text of an anonymous identity is not kept.
+priv fn reuse_anonymous(r: HttpRequest, reply: HttpResponse) -> bool {
+    if !r.url.contains("/_apis/connectionData") { return false }
+    let text = reply.body.clone().into_str_lossy()
+    text.contains("\"aaaaaaaa-aaaa") || text.contains("\"Anonymous\"")
+}
+
+/// Stores a good reply, or drops the replies of a credential that was refused.
+priv fn reuse_keep(state: view std.sync.Mutex<ReuseState>, request: HttpRequest, reply: HttpResponse, kind: ReuseKind, key: str, who: u64, age: u64) needs { std.sys.Clock } {
+    let status = reply.status
+    let signed_out = status == 203 || (status >= 300 && status <= 399) || status == 401
+        || reply.content_type.starts_with("text/html") || reuse_anonymous(request, reply)
+    let now = now_ms()
+    state.with { mut s =>
+        if signed_out {
+            s.replies.retain { _k, e => e.who != who }
+        } else if status == 200 && !reply.too_large && s.age == age {
+            // A wait that Azure DevOps asked for was for this send only.
+            let kept = HttpResponse { retry_after: .None, ..reply.clone() }
+            match kind {
+                .File => reuse_keep_file(mut s, key.clone(), kept),
+                .Read(life) => {
+                    if kept.body.len() <= REPLY_LIMIT {
+                        s.replies.retain { _k, e => e.until > now }
+                        s.replies.insert(key.clone(), ReuseReply { who, until: now + life, reply: kept })
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+/// One send of a read, and the keeping of its reply. Shared by the overlapping callers.
+priv fn reuse_fetch(request: HttpRequest, kind: ReuseKind, key: str, who: u64, age: u64, state: view std.sync.Mutex<ReuseState>) -> Result<HttpResponse, SendError> needs { Web, std.sys.Clock } {
+    let reply = try Web.send(request)
+    if reply is .Ok(r) { reuse_keep(state, request, r.clone(), kind, key, who, age) }
+    reply
+}
+
+pub layer Web.Reuse: Web needs { Web, std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Mutex<ReuseState> = reuse_state()
+    let flight: std.sync.SingleFlight<str, HttpResponse, SendError> = reuse_flight()
+    defer drop_reuse_flight(move flight)
+    let who_key: std.crypto.SipKey = credential_key()
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        let kind = reuse_kind(request)
+        if kind is .Other { return Web.send(request)? }
+        if kind is .Write {
+            state.with { mut s => reuse_forget(mut s) }
+            let reply = try Web.send(request)
+            // Reads that ran while the write ran can hold the old values.
+            state.with { mut s => reuse_forget(mut s) }
+            return reply?
+        }
+        let who = credential_hash(request, who_key)
+        let key = reuse_key(request, who)
+        let now = now_ms()
+        let look = state.with { mut s => reuse_look(mut s, kind, key, now) }
+        if look.hit is .Some(r) { return r }
+        let flying = "${look.age}\n$key"
+        let shared: Option<Result<HttpResponse, SendError>> = try std.sync.SingleFlight.run_cloned(flight, flying, { => reuse_fetch(request, kind, key, who, look.age, state) })
+        if shared is .Some(r) { return r? }
+        // The flight was cancelled before it answered: this caller asks on its own.
+        fail SendError { reason: "the read was interrupted" }
+    }
+
+    fn forget() {
+        state.with { mut s => reuse_forget(mut s) }
+        Web.forget()
+    }
+
+    fn stale() {
+        state.with { mut s => reuse_forget(mut s) }
+        Web.stale()
+    }
+
+    ..
+}

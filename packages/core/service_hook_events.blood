@@ -1,0 +1,204 @@
+/// Azure DevOps Service Hooks events as "read this again" hints, and the contract of a relay that holds them.
+/// See PUSH.md in this crate. A payload is untrusted: only the organization and one id are kept, and the data is read
+/// again with the user's own PAT. So duplicate and out-of-order deliveries do no harm.
+namespace core
+
+/// The Service Hooks payload limit.
+pub const BODY_LIMIT: u64 = 2097152
+
+@derive(std.Json, Eq, Ord, Copy)
+pub enum HintKind {
+    Item,
+    Pull,
+    Build,
+}
+
+@derive(std.Json, Eq, Ord)
+pub struct Hint {
+    pub org: str
+    pub kind: HintKind
+    pub id: u64
+}
+
+/// Where a reader is. `epoch` changes when the relay loses its memory.
+@derive(std.Json, Eq, Copy)
+pub struct HintCursor {
+    pub epoch: u64
+    pub seq: u64
+}
+
+@derive(std.Json, Eq)
+pub struct HintBatch {
+    pub hints: Vec<Hint>
+    pub cursor: HintCursor
+    /// Hints were lost, or the reader is new: read everything again.
+    pub reconcile: bool
+}
+
+/// The state of a relay, without the HTTP server around it.
+pub struct Relay {
+    pub authorization: Secret
+    pub epoch: u64
+    pub seq: u64
+    pub kept: Vec<(u64, Hint)>
+    pub room: u64
+}
+
+/// The number at a path of a JSON reply, when it is a whole number.
+priv fn hook_number(v: std.json.Value, path: str) -> Option<u64> {
+    let .Some(found) = value_at(v, path) else { return .None }
+    found.as_u64()
+}
+
+/// The first of two numbers that is there.
+priv fn hook_first_id(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) {
+        return .Some(x)
+    }
+    b
+}
+
+/// The digits that follow the first `marker` in the lowercased `url`.
+priv fn hook_after(url: str, marker: str) -> Option<u64> {
+    let lower = url.lower()
+    let at: Option<u64> = try lower.find(marker)
+    let .Some(start) = at else { return .None }
+    let rest = lower[start + marker.len()..].clone()
+    let digits: u64 = 0
+    while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' {
+        digits += 1
+    }
+    let n: Option<u64> = try std.num.parse_u64(rest[0..digits].clone())
+    n
+}
+
+/// The organization of an Azure DevOps address, in lower case. `.None` for any other address.
+priv fn hook_org(text: str) -> Option<str> {
+    let parsed: Option<std.url.Url> = try std.url.parse(text)
+    let .Some(u) = parsed else { return .None }
+    let host = u.host.clone()
+    let name: Option<str> = if host.ends_with(".visualstudio.com") {
+        .Some(host[0..host.len() - ".visualstudio.com".len()].clone())
+    } else if host == "dev.azure.com" {
+        let path = u.path.clone()
+        let inside = if path.starts_with("/") { path[1..].clone() } else { path }
+        .Some(run_seg_first(inside, "/"))
+    } else {
+        .None
+    }
+    let .Some(plain) = name else { return .None }
+    let ok = !plain.is_empty()
+    for i in 0..plain.len() {
+        let b = plain.byte(i)
+        if !(is_alnum(b) || b == '-' || b == '_' || b == '.') {
+            ok = false
+        }
+    }
+    if ok { .Some(plain.lower()) } else { .None }
+}
+
+/// The hint of a delivered event, or `.None` for an event XTStack does not use, or one without a readable
+/// organization and id.
+pub fn parse_hint(body: [u8]) -> Option<Hint> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse_bytes(body)
+    let .Some(event) = parsed else { return .None }
+    let .Some(kind) = run_text(event.clone(), "eventType") else { return .None }
+    let .Some(resource_ref) = value_at(event.clone(), "resource") else { return .None }
+    let resource = resource_ref.to_owned()
+    let url = run_text(resource.clone(), "url") ?? ""
+    let (hint_kind, id) = match kind {
+        "workitem.created" | "workitem.updated" | "workitem.commented" | "workitem.deleted" | "workitem.restored" => {
+            // In an update, `resource.id` is the number of the update, not of the work item.
+            let own: Option<u64> = if kind != "workitem.updated" { hook_number(resource.clone(), "id") } else { .None }
+            let work = hook_first_id(hook_number(resource.clone(), "workItemId"), hook_after(url.clone(), "/workitems/"))
+            (HintKind.Item, hook_first_id(work, hook_first_id(hook_after(url.clone(), "/recyclebin/"), own)))
+        }
+        "git.pullrequest.created" | "git.pullrequest.updated" | "git.pullrequest.merged" => {
+            (HintKind.Pull, hook_first_id(hook_number(resource.clone(), "pullRequestId"), hook_after(url.clone(), "/pullrequests/")))
+        }
+        "ms.vss-code.git-pullrequest-comment-event" => {
+            (HintKind.Pull, hook_first_id(hook_number(resource.clone(), "pullRequest/pullRequestId"), hook_after(url.clone(), "/pullrequests/")))
+        }
+        "build.complete" => (HintKind.Build, hook_number(resource.clone(), "id")),
+        _ => return .None,
+    }
+    let .Some(id) = id else { return .None }
+    let base: Option<str> = match run_text(event.clone(), "resourceContainers/account/baseUrl") {
+        .Some(text) => .Some(text),
+        .None => run_text(event.clone(), "resourceContainers/collection/baseUrl"),
+    }
+    let from_base: Option<str> = match base {
+        .Some(text) => hook_org(text),
+        .None => .None,
+    }
+    let org: Option<str> = match from_base {
+        .Some(name) => .Some(name),
+        .None => hook_org(url),
+    }
+    let .Some(org_name) = org else { return .None }
+    .Some(Hint { org: org_name, kind: hint_kind, id })
+}
+
+/// True when the two texts are the same, compared without stopping at the first difference.
+priv fn hook_same_secret_bytes(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u64 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i)).to_u64()
+    }
+    diff == 0
+}
+
+/// A relay for the signed user with this password. `epoch` is the memory of this relay; `room` is how
+/// many hints it keeps.
+pub fn Relay.new(user: str, password: Secret, epoch: u64, room: u64) -> Relay {
+    let pair = std.enc.base64_str(std.bytes.of_str("$user:${password.expose()}"), .Standard)
+    Relay { authorization: Secret.new("Basic $pair"), epoch: epoch, seq: 0, kept: [], room: room }
+}
+
+/// The HTTP status to answer a delivery with. Azure DevOps puts a subscription on probation, where it
+/// loses events, for most error codes. So a signed delivery that is of no use still gets 200.
+pub fn Relay.accept(mut r: Relay, authorization: Option<str>, body: [u8]) -> u16 {
+    let .Some(sent) = authorization else { return 401 }
+    if !hook_same_secret_bytes(sent, r.authorization.expose()) {
+        return 401
+    }
+    if body.len() > BODY_LIMIT {
+        return 413
+    }
+    if parse_hint(body) is .Some(hint) {
+        r.seq += 1
+        r.kept.push((r.seq, hint))
+        while r.kept.len() > r.room {
+            r.kept.try_remove(0)
+        }
+    }
+    200
+}
+
+/// Every hint after the cursor, each thing once. The caller must have signed the reader in.
+pub fn Relay.since(r: Relay, cursor: Option<HintCursor>) -> HintBatch {
+    let oldest = match r.kept.get_view(0) {
+        .Some(first) => first.0,
+        .None => r.seq + 1,
+    }
+    let known: Option<HintCursor> = match cursor {
+        .Some(c) if c.epoch == r.epoch && c.seq <= r.seq && c.seq + 1 >= oldest => .Some(c),
+        _ => .None,
+    }
+    let from = match known {
+        .Some(c) => c.seq,
+        .None => r.seq,
+    }
+    let hints: Vec<Hint> = []
+    for kept in r.kept {
+        if kept.0 > from {
+            hints.push(kept.1.clone())
+        }
+    }
+    hints.sort()
+    hints.dedup()
+    HintBatch { hints, cursor: HintCursor { epoch: r.epoch, seq: r.seq }, reconcile: known is .None }
+}

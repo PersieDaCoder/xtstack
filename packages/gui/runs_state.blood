@@ -1,0 +1,476 @@
+/// Ported from `runs/runs_state.rs`.
+namespace gui
+
+pub struct Runs {
+    /// The newest first.
+    pub list: Vec<core.Run> = []
+    /// A host does this work. Off in the demo.
+    pub sender: bool = false
+    pub start: Option<TaskForm> = .None
+    /// What holds a new session, and the folder of each place in `places`. `None`: not checked yet.
+    pub ready: Option<core.Ready> = .None
+    pub places: Vec<core.RunPlace> = []
+    pub agent: core.RunAgent = .ClaudeCode
+    pub multiplexer: core.Multiplexer = .Rex
+    pub ticket: u32 = 0
+    /// Why the last look at a holder failed.
+    pub trouble: Vec<(core.Multiplexer, str)> = []
+    pub looking: bool = false
+    pub next: i64 = 0
+}
+
+/// What the user can do on the runs screen and in the dialog of a new task.
+pub enum RunsMsg {
+    ChooseMultiplexer(core.Multiplexer),
+    ChooseAgent(core.RunAgent),
+    /// Shows the session of a run in the app of its holder.
+    Show(str),
+    /// Stops the tracking of a run. The session stays as it is.
+    Remove(str),
+    /// Opens the work item or the pull request of a run.
+    Open(core.Subject),
+    EditRunFolder,
+    EditProjectFolder(str),
+}
+
+pub fn on_runs(mut s: App, move msg: RunsMsg, mut tx: Tx) {
+    match msg {
+        .ChooseMultiplexer(m) => s.choose_multiplexer(m, mut tx),
+        .ChooseAgent(agent) => s.choose_run_agent(agent, mut tx),
+        .Show(block) => s.show_run(block, mut tx),
+        .Remove(block) => s.remove_run(block, mut tx),
+        .Open(subject) => s.open_subject(subject, mut tx),
+        .EditRunFolder => s.edit_run_folder(mut tx),
+        .EditProjectFolder(id) => s.edit_project_folder(id, mut tx),
+    }
+}
+
+/// The agent-side bot of a run: the queue of the board that it belongs to.
+pub fn bot_of_run(run: core.Run) -> kit.BotKind {
+    match run.kind {
+        .BuildFeature => kit.BotKind.Builder,
+        .FixBug => kit.BotKind.Fixer,
+        .Refactor => kit.BotKind.Planner,
+        .Resolve => kit.BotKind.Replier,
+    }
+}
+
+/// The most sessions that the app keeps a look at: the look every few seconds. Away: every 10 seconds.
+const RUNS_LOOK_EVERY: i64 = 3000
+const RUNS_LOOK_AWAY: i64 = 10000
+
+priv fn runs_place(settings: core.RunSettings, org: str, project: str) -> core.RunPlace {
+    core.RunPlace {
+        org: org.clone(),
+        project: project.clone(),
+        repo: .None,
+        folder: settings.folder_of(org, project),
+        other_folder: settings.folder.clone(),
+    }
+}
+
+/// Why a check of a run cannot be used, if it cannot.
+priv fn runs_problem_of(move ready: core.Ready) -> Option<str> {
+    if ready.holder is .Err(error) {
+        return .Some(error.clone())
+    }
+    if ready.folders is .Err(error) {
+        return .Some(error.clone())
+    }
+    if ready.folders is .Ok(folders) {
+        for folder in folders {
+            if folder is .Err(error) {
+                return .Some(error.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn runs_keep(s: App, mut tx: Tx) {
+    s.keep(.Runs(s.runs.list.clone()), mut tx)
+}
+
+/// A text field that shows this text.
+priv fn runs_field(text: str) -> ui.TextField {
+    let field = ui.TextField {}
+    ui.TextField.set(mut field, text)
+    field
+}
+
+/// The form after a start failed: the subjects that have no run stay, with the error.
+priv fn runs_form_after(s: App, move form: TaskForm, move error: str) -> TaskForm {
+    let kept: Vec<core.Subject> = []
+    for subject in form.subjects {
+        if !s.has_open_run(subject.clone()) {
+            kept.push(subject.clone())
+        }
+    }
+    let next = form
+    next.subjects = kept
+    next.busy = false
+    next.error = .Some(error)
+    next
+}
+
+pub fn App.open_runs(s: App) -> u64 {
+    let open: u64 = 0
+    for run in s.runs.list {
+        if core.RunState.is_open(run.state) {
+            open += 1
+        }
+    }
+    open
+}
+
+/// Runs that may still open.
+pub fn App.run_room(s: App) -> u64 {
+    let open = s.open_runs()
+    if core.MAX_OPEN > open { core.MAX_OPEN - open } else { 0 }
+}
+
+pub fn App.has_open_run(s: App, subject: core.Subject) -> bool {
+    for run in s.runs.list {
+        if core.RunState.is_open(run.state) {
+            for held in run.subjects {
+                if core.Subject.is(held, subject) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Asks the host to do a run job. `false` when no host is here: the demo does the work itself.
+pub fn App.ask_runs(s: App, move ask: core.RunAsk, mut tx: Tx) -> bool {
+    if !s.runs.sender {
+        return false
+    }
+    tx.run(.Runs(ask))
+    true
+}
+
+/// Asks if a run can start, and in which folders: those of the dialog, or those of all projects.
+pub fn App.check_runs(mut s: App, mut tx: Tx) {
+    let settings = s.dash.settings.runs.clone()
+    let multiplexer = settings.multiplexer
+    let agent = settings.agent
+    let raw: Vec<core.RunPlace> = []
+    if s.runs.start.clone() is .Some(form) {
+        agent = form.agent
+        for job in TaskForm.jobs(form, std.u64.MAX, settings.clone()) {
+            raw.push(core.Job.place(job))
+        }
+    } else {
+        for project in s.projects {
+            raw.push(runs_place(settings.clone(), project.org.clone(), project.project.clone()))
+        }
+    }
+    let places: Vec<core.RunPlace> = []
+    for place in raw {
+        if !places.contains(place.clone()) {
+            places.push(place.clone())
+        }
+    }
+    // While the user types a folder, the last answer stays until the next one.
+    let asked = s.runs.places.clone()
+    let same_list = asked.len() == places.len()
+    if same_list {
+        for i in 0..asked.len() {
+            if asked[i].org != places[i].org || asked[i].project != places[i].project || asked[i].repo != places[i].repo {
+                same_list = false
+            }
+        }
+    }
+    let chosen = s.runs.agent == agent && s.runs.multiplexer == multiplexer
+    if !chosen || !same_list {
+        s.runs.ready = .None
+    }
+    s.runs.ticket = s.runs.ticket + 1
+    s.runs.agent = agent
+    s.runs.multiplexer = multiplexer
+    s.runs.places = places.clone()
+    let count = places.len()
+    let ticket = s.runs.ticket
+    let sent = s.ask_runs(.Check { ticket, multiplexer, agent, places }, mut tx)
+    if !sent && s.mode == .Demo {
+        let folders: Vec<Result<str, str>> = []
+        for _ in 0..count {
+            folders.push(.Ok("~/coding/SXP"))
+        }
+        s.runs.ready = .Some(core.Ready { holder: .Ok(multiplexer), folders: .Ok(folders), missing: [] })
+    }
+}
+
+/// Why no run can start with these places. `None` also while the answer is not here.
+pub fn App.run_problem(s: App) -> Option<str> {
+    match s.runs.ready.clone() {
+        .Some(ready) => runs_problem_of(ready),
+        .None => .None,
+    }
+}
+
+/// What would hold a new session. `None` also while the answer is not here.
+pub fn App.run_holder(s: App) -> Option<core.Multiplexer> {
+    if s.runs.ready is .Some(ready) {
+        if ready.holder is .Ok(m) {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+/// The folder of each place in `places`.
+pub fn App.run_folders(s: App) -> Option<Vec<Result<str, str>>> {
+    if s.runs.ready is .Some(ready) {
+        if ready.folders is .Ok(folders) {
+            return .Some(folders.clone())
+        }
+    }
+    .None
+}
+
+/// Why this multiplexer cannot be chosen. `None` also while the answer is not here.
+pub fn App.missing(s: App, move multiplexer: core.Multiplexer) -> Option<str> {
+    if s.runs.ready is .Some(ready) {
+        for (one, why) in ready.missing.clone() {
+            if one == multiplexer {
+                return .Some(why.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn App.choose_multiplexer(mut s: App, move multiplexer: core.Multiplexer, mut tx: Tx) {
+    s.dash.settings.runs.multiplexer = multiplexer
+    s.keep_settings(mut tx)
+    s.check_runs(mut tx)
+}
+
+pub fn App.choose_run_agent(mut s: App, move agent: core.RunAgent, mut tx: Tx) {
+    s.dash.settings.runs.agent = agent
+    s.keep_settings(mut tx)
+    s.check_runs(mut tx)
+}
+
+pub fn App.receive_runs(mut s: App, move reply: core.RunReply, mut tx: Tx) {
+    match reply {
+        .Checked(ticket, ready) => {
+            if ticket == s.runs.ticket {
+                s.runs.ready = .Some(ready)
+            }
+        },
+        .Started(made, error) => s.runs_started(made, error, mut tx),
+        .Looked(looks) => s.runs_looked(looks, mut tx),
+        .Shown(.Ok(_)) => {},
+        .Shown(.Err(error)) => s.notice = .Some(error),
+    }
+}
+
+pub fn App.runs_looked(mut s: App, move looks: Vec<core.Looked>, mut tx: Tx) {
+    s.runs.looking = false
+    let now = s.now()
+    s.runs.next = now + if s.is_away() { RUNS_LOOK_AWAY } else { RUNS_LOOK_EVERY }
+    s.runs.trouble = []
+    let changed = false
+    for looked in looks {
+        let holder = looked.holder
+        match looked.sights.clone() {
+            .Err(error) => s.runs.trouble.push((holder.clone(), error.clone())),
+            .Ok(sights) => {
+                for sight in sights {
+                    // A run that was removed while the look ran has no place here.
+                    let at: Option<u64> = .None
+                    for i in 0..s.runs.list.len() {
+                        if s.runs.list[i].holder == holder && s.runs.list[i].block == sight.block && at.is_none() {
+                            at = .Some(i)
+                        }
+                    }
+                    if at is .Some(i) {
+                        let seen = s.runs.list[i].seen || sight.state == .Working
+                        let step: Option<str> = match sight.step.clone() {
+                            .Some(st) => .Some(st),
+                            .None => s.runs.list[i].step.clone(),
+                        }
+                        if s.runs.list[i].state != sight.state || s.runs.list[i].seen != seen || s.runs.list[i].step != step {
+                            changed = true
+                        }
+                        s.runs.list[i].state = sight.state
+                        s.runs.list[i].seen = seen
+                        s.runs.list[i].step = step
+                    }
+                }
+            },
+        }
+    }
+    // A session that is gone has nothing to show or to answer.
+    s.drop_closed_runs(mut tx)
+    if changed {
+        runs_keep(s, mut tx)
+    }
+}
+
+pub fn App.runs_started(mut s: App, move made: Vec<core.Run>, move error: Option<str>, mut tx: Tx) {
+    let next: Vec<core.Run> = []
+    for run in move made {
+        for subject in run.subjects.clone() {
+            s.unmark(subject, mut tx)
+        }
+        next.push(move run)
+    }
+    for run in move std.mem.take(mut s.runs.list) {
+        next.push(move run)
+    }
+    s.runs.list = next
+    s.runs.next = 0
+    runs_keep(s, mut tx)
+    if error is .Some(message) {
+        // What started leaves the form, so a second try does not open it again.
+        let form = s.runs.start.clone()
+        s.runs.start = .None
+        if form is .Some(f) {
+            let updated = runs_form_after(s, f, message.clone())
+            if !updated.subjects.is_empty() {
+                s.runs.start = .Some(updated)
+                return
+            }
+        }
+        s.notice = .Some(message)
+    }
+    s.runs.start = .None
+    s.show(.Runs, mut tx)
+}
+
+/// Shows the session in the app of its holder. The user answers the agent there.
+pub fn App.show_run(mut s: App, block: str, mut tx: Tx) {
+    let found: Option<core.Run> = .None
+    for run in s.runs.list {
+        if found.is_none() && run.block == block {
+            found = .Some(run.clone())
+        }
+    }
+    if found is .Some(run) {
+        if !s.ask_runs(.Show(run), mut tx) {
+            s.notice = .Some("DEMO: there is no session.")
+        }
+    }
+}
+
+/// Opens a work item or a pull request of a run.
+pub fn App.open_subject(mut s: App, subject: core.Subject, mut tx: Tx) {
+    let here = false
+    match subject.repo.clone() {
+        .Some(repo) => {
+            let key = "${subject.org}/${repo}/${subject.id}"
+            for i in 0..s.prs.len() {
+                if s.pr_key(i) == key {
+                    here = true
+                }
+            }
+            if here {
+                s.go(.PrList, mut tx)
+                s.open_pr_key(key, mut tx)
+            }
+        },
+        .None => {
+            let key = core.mark_key(subject.org.clone(), subject.id)
+            here = s.index_of(key.clone()).is_some()
+            if here {
+                s.go(.Work, mut tx)
+                s.open_item_key(key, mut tx)
+            }
+        },
+    }
+    if here {
+        s.focus_screen(mut tx)
+    } else {
+        s.notice = .Some("${subject.id} is not in your lists now. Use Search to open it.")
+    }
+}
+
+pub fn App.drop_closed_runs(mut s: App, mut tx: Tx) {
+    let kept: Vec<core.Run> = []
+    for run in std.mem.take(mut s.runs.list) {
+        if run.state != .Closed {
+            kept.push(run.clone())
+        }
+    }
+    s.runs.list = kept
+}
+
+/// Stops the tracking. The session stays as it is.
+pub fn App.remove_run(mut s: App, block: str, mut tx: Tx) {
+    let kept: Vec<core.Run> = []
+    for run in std.mem.take(mut s.runs.list) {
+        if run.block != block {
+            kept.push(run.clone())
+        }
+    }
+    s.runs.list = kept
+    runs_keep(s, mut tx)
+}
+
+pub fn App.edit_run_folder(mut s: App, mut tx: Tx) {
+    if s.settings is .Some(form) {
+        let folder = form.run_folder.value.trim().clone()
+        if folder != s.dash.settings.runs.folder {
+            s.dash.settings.runs.folder = folder
+            s.keep_settings(mut tx)
+            s.check_runs(mut tx)
+        }
+    }
+}
+
+/// Keeps the folder that the user types for a project.
+pub fn App.edit_project_folder(mut s: App, id: str, mut tx: Tx) {
+    let typed: Option<str> = .None
+    if s.settings is .Some(form) {
+        for (key, field) in form.project_folders {
+            if key == id {
+                typed = .Some(field.value.clone())
+            }
+        }
+    }
+    if typed is .Some(folder) {
+        core.RunSettings.set_folder(mut s.dash.settings.runs, id.clone(), folder)
+        s.keep_settings(mut tx)
+        s.check_runs(mut tx)
+    }
+}
+
+/// The folder of all projects, as the field of the settings shows it.
+pub fn App.run_folder_edit(s: App) -> ui.TextField {
+    runs_field(s.dash.settings.runs.folder.clone())
+}
+
+/// One field for each project. It is empty when the project has no folder of its own.
+pub fn App.project_folder_edits(s: App) -> Vec<(str, ui.TextField)> {
+    let out: Vec<(str, ui.TextField)> = []
+    for project in s.projects {
+        let id = "${project.org}/${project.project}"
+        let folder = ""
+        let saved = std.BTreeMap.entries_cloned(s.dash.settings.runs.folders.clone())
+        for (key, own) in move saved {
+            if key.lower() == id.lower() {
+                folder = own
+            }
+        }
+        out.push((id.clone(), runs_field(folder)))
+    }
+    out
+}
+
+/// Looks at the sessions when the look is due. The wait is checked on each tick of the app.
+pub fn App.tick_runs(mut s: App, mut tx: Tx) {
+    if !s.runs.sender || s.runs.looking || s.runs.list.is_empty() {
+        return
+    }
+    let now = s.now()
+    if s.runs.next - now > 0 {
+        return
+    }
+    let sent = s.ask_runs(.Look(s.runs.list.clone()), mut tx)
+    s.runs.looking = sent
+}

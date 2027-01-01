@@ -1,0 +1,151 @@
+namespace core
+
+priv const RELEASE_NEEDLE: str = "api.github.com/repos/PersieDaCoder/xtstack/releases/latest"
+
+/// A release as GitHub sends it for `tag`.
+priv fn test_release_text(tag: str) -> str {
+    let bare = if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() }
+    "{\"tag_name\": \"$tag\", \"name\": \"XTStack $bare\", \"html_url\": \"https://github.com/PersieDaCoder/xtstack/releases/tag/$tag\", \"body\": \"Notes\"}"
+}
+
+/// A reply of the fake GitHub for the latest release.
+priv fn test_latest_reply(body: str, status: u16) -> FakeRoute {
+    FakeRoute { part: RELEASE_NEEDLE, reply: FakeReply { status, body: body.clone() } }
+}
+
+priv fn test_header_of(request: HttpRequest, name: str) -> Option<str> {
+    HttpRequest.header(request, name)
+}
+
+test "checks the remote latest release without a token" {
+    provide { Web.Fake([], [test_latest_reply(test_release_text("v0.2.0"), 200)]) } {
+        let report = check()?
+        assert report.current == CURRENT_VERSION
+        assert report.latest.tag == "v0.2.0"
+        assert report.latest.version == "0.2.0"
+        assert report.latest.name == "XTStack 0.2.0"
+        assert report.latest.url == "https://github.com/PersieDaCoder/xtstack/releases/tag/v0.2.0"
+        assert report.newer
+        let seen = FakeWeb.asked()
+        assert seen[0].url == RELEASES_API
+        assert test_header_of(seen[0].clone(), "Authorization").is_none()
+        assert test_header_of(seen[0].clone(), "Accept") == .Some("application/vnd.github+json")
+        assert test_header_of(seen[0].clone(), "User-Agent") == .Some("xtstack/$CURRENT_VERSION")
+    }
+}
+
+test "compares versions in the release tag" {
+    for pair in [("0.2.0", "0.1.0"), ("v0.2.0", "v0.1.9"), ("v1.0.0", "0.99.99"), ("v0.2.0", "0.2.0-beta.1"), ("v0.2.0-beta.2", "0.2.0-beta.1"), ("v0.2.0-beta.1", "0.1.9"), ("v0.2", "0.1.0")] {
+        assert is_newer(pair.0, pair.1)
+    }
+    for pair in [("0.1.0", "0.1.0"), ("0.0.9", "0.1.0"), ("v0.2.0-beta.1", "0.2.0"), ("v0.2.0-beta.1", "0.2.0-beta.2"), ("v1.0.0", "1.0.0"), ("not-a-version", "0.1.0")] {
+        assert !is_newer(pair.0, pair.1)
+    }
+}
+
+test "the current and older releases are not newer" {
+    for tag in ["v0.1.0", "v0.0.9"] {
+        provide { Web.Fake([], [test_latest_reply(test_release_text(tag), 200)]) } {
+            assert !check()?.newer
+        }
+    }
+}
+
+test "a missing or broken release is an error" {
+    provide { Web.Fake([], [test_latest_reply("{}", 404)]) } {
+        let .Err(e) = try check() else { assert false; return }
+        assert e.text.contains("no release")
+    }
+    provide { Web.Fake([], [test_latest_reply("{}", 403)]) } {
+        let .Err(e) = try check() else { assert false; return }
+        assert e.text.contains("HTTP 403")
+    }
+    provide { Web.Fake([], [test_latest_reply("{}", 500)]) } {
+        let .Err(e) = try check() else { assert false; return }
+        assert e.text.contains("HTTP 500")
+    }
+    provide { Web.Fake([], [test_latest_reply("not json", 200)]) } {
+        let .Err(e) = try check() else { assert false; return }
+        assert e.text.contains("could not be read")
+    }
+    provide { Web.Fake([], [test_latest_reply("{\"name\": \"No tag\"}", 200)]) } {
+        let .Err(e) = try check() else { assert false; return }
+        assert e.text.contains("no tag")
+    }
+    provide { Web.Fake([], [test_latest_reply(test_release_text("nightly"), 200)]) } {
+        let .Err(e) = try check() else { assert false; return }
+        assert e.text.contains("nightly")
+    }
+}
+
+/// A Web whose reply is over the limit, as GitHub's is when a reply grows past it.
+layer Web.OversizeFake: Web {
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        HttpResponse { status: 200, content_type: "application/json", retry_after: .None, body: std.bytes.of_str(test_release_text("v0.2.0")), too_large: true }
+    }
+
+    fn pause(seconds: u64) {}
+}
+
+test "a reply that is too large is an error" {
+    provide { Web.OversizeFake } {
+        let .Err(e) = try check() else { assert false; return }
+        assert e.text.contains("the GitHub reply was too large")
+    }
+}
+
+test "a release link outside the project falls back to the releases page" {
+    let value = "{\"tag_name\": \"v0.2.0\", \"name\": \"XTStack 0.2.0\", \"html_url\": \"https://example.com/download\", \"body\": \"Notes\"}"
+    let report = parse_release(std.bytes.of_str(value), "0.1.0")?
+    assert report.latest.url == RELEASES_PAGE
+}
+
+test "a missing name uses the tag, and build metadata is ignored" {
+    let report = parse_release(std.bytes.of_str("{\"tag_name\": \"v0.2.0+build.7\"}"), "0.1.0")?
+    assert report.latest.version == "0.2.0"
+    assert report.latest.name == "v0.2.0+build.7"
+    assert report.newer
+    assert report.latest.url == RELEASES_PAGE
+}
+
+test "release assets are read only from this project's download links" {
+    let value = "{\"tag_name\": \"v0.2.0\", \"name\": \"XTStack 0.2.0\", \"html_url\": \"https://github.com/PersieDaCoder/xtstack/releases/tag/v0.2.0\", \"assets\": [{\"name\": \"xtstack-0.2.0-macos-universal.zip\", \"browser_download_url\": \"https://github.com/PersieDaCoder/xtstack/releases/download/v0.2.0/xtstack-0.2.0-macos-universal.zip\", \"size\": 100}, {\"name\": \"SHA256SUMS\", \"browser_download_url\": \"https://github.com/PersieDaCoder/xtstack/releases/download/v0.2.0/SHA256SUMS\", \"size\": 50}, {\"name\": \"evil.zip\", \"browser_download_url\": \"https://example.com/evil.zip\", \"size\": 1}, {\"name\": \"../escape\", \"browser_download_url\": \"https://github.com/PersieDaCoder/xtstack/releases/download/v0.2.0/escape\", \"size\": 1}]}"
+    let report = parse_release(std.bytes.of_str(value), "0.1.0")?
+    assert report.latest.assets.len() == 2
+    assert find_asset(report.latest.assets.clone(), "SHA256SUMS").is_some()
+    let .Some(sums) = find_asset(report.latest.assets.clone(), "SHA256SUMS") else { assert false; return }
+    assert sums.size == 50
+    assert find_asset(report.latest.assets.clone(), "evil.zip").is_none()
+}
+
+test "package names match the published assets" {
+    assert Package.asset_name(.MacApp, "0.2.0") == "xtstack-0.2.0-macos-universal.zip"
+    assert Package.asset_name(.WindowsInstaller, "0.2.0") == "xtstack-0.2.0-windows-x86_64-setup.exe"
+    assert Package.asset_name(.LinuxAppImage("x86_64"), "0.2.0") == "xtstack-0.2.0-linux-x86_64.AppImage"
+    assert Package.asset_name(.LinuxAppImage("aarch64"), "0.2.0") == "xtstack-0.2.0-linux-aarch64.AppImage"
+}
+
+test "checksums are read by exact file name" {
+    let sums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  xtstack-0.2.0-macos-universal.zip\nfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *xtstack-0.2.0-windows-x86_64-setup.exe\nnot-a-hash  xtstack-0.2.0-linux-x86_64.AppImage\n"
+    assert checksum_for(sums, "xtstack-0.2.0-macos-universal.zip") == .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert checksum_for(sums, "xtstack-0.2.0-windows-x86_64-setup.exe") == .Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+    assert checksum_for(sums, "other.zip").is_none()
+    assert checksum_for(sums, "xtstack-0.2.0-linux-x86_64.AppImage").is_none()
+}
+
+test "sha256 matches a known vector" {
+    assert sha256_hex(std.bytes.of_str("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "an update download must come from this project, with a valid checksum" {
+    provide { Web.Fake([], []), std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-update")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dest = dir.join("xtstack-never-written.zip")?
+        let .Err(e) = try download_asset("https://example.com/xtstack.zip", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", dest, 1024) else { assert false; return }
+        assert e.text.contains("not from this project")
+        let .Err(bad) = try download_asset("https://github.com/PersieDaCoder/xtstack/releases/download/v0.2.0/x.zip", "abc", dest, 1024) else { assert false; return }
+        assert bad.text.contains("checksum is not valid")
+        assert !(std.sys.Fs.exists(dest)?)
+    }
+}

@@ -1,0 +1,531 @@
+/// Ported from `work_items/read_item_form.rs`. Not ported yet, and listed in the report: `item_comment`,
+/// `item_comments`, `form`, `load_form_with`, `read_kind_infos`, `load_kinds_with`, `load_kind_with`, the tree,
+/// tag, people, file and avatar loaders (they need the accounts readers, `html::can_write` or `resolve_attachments`).
+namespace core
+
+/// Most teams whose members one read asks for.
+pub const TEAM_READS: u64 = 10
+
+/// A number as the app shows it: a whole number without a point, else the usual text.
+pub fn plain_number(x: f64) -> str {
+    let whole = x.to_i64()
+    if whole.to_f64() == x { return "${whole}" }
+    std.text.show(x)
+}
+
+pub fn person(v: std.json.Value) -> Person {
+    Person { id: text_at(v, "id"), name: text_at(v, "displayName"), unique: text_at(v, "uniqueName") }
+}
+
+/// The text of any value, as the fields show it. Empty for null and lists.
+pub fn plain(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.as_f64() is .Some(n) { return plain_number(n) }
+    if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    text_at(v, "displayName")
+}
+
+/// The entries of an object, in the order written. Empty for the rest.
+priv fn json_entries(move v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match move v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// The items of an array. Empty for the rest.
+priv fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) { out.push(x.to_owned()) }
+        }
+    }
+    out
+}
+
+/// The work item as Azure DevOps sends it (all fields), or an error when the reply has no work item.
+pub fn raw_item(session: Session, id: u32) -> std.json.Value needs { Web } fails { AdoError } {
+    let url = "${BASE}/${session.connection.org}/_apis/wit/workitems/${id}?$$expand=all&api-version=7.1"
+    let value = session.client.get_json(url, "read work item", WORK)?
+    if number_at(value, "id") != .Some(id) {
+        fail session.client.error(.Unexpected, "read work item", "the reply has no work item")
+    }
+    value
+}
+
+/// The fields that are stored as markdown.
+pub fn stored_as_markdown(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, f) in json_entries(part_of(value, "multilineFieldsFormat")) {
+        if f.as_str() is .Some(s) && same_text(s, "markdown") { out.push(k.clone()) }
+    }
+    out
+}
+
+pub fn relations_of(value: std.json.Value) -> Vec<Relation> {
+    let out: Vec<Relation> = []
+    for r in list_at(value, "relations") {
+        out.push(Relation {
+            rel: text_at(r, "rel"),
+            url: text_at(r, "url"),
+            name: text_at(r, "attributes/name"),
+            comment: text_at(r, "attributes/comment"),
+            item: linked_item(r),
+        })
+    }
+    out
+}
+
+pub fn files_of(value: std.json.Value) -> Vec<FileRef> {
+    let out: Vec<FileRef> = []
+    for r in list_at(value, "relations") {
+        if text_at(r, "rel") == "AttachedFile" {
+            out.push(FileRef { url: text_at(r, "url"), name: text_at(r, "attributes/name"), size: u64_at(r, "attributes/resourceSize") ?? 0 })
+        }
+    }
+    out
+}
+
+priv fn field_rule(f: std.json.Value) -> FieldRule {
+    let allowed: Vec<str> = []
+    for v in list_at(f, "allowedValues") {
+        let t = plain(v)
+        if !t.is_empty() { allowed.push(t) }
+    }
+    let dv = part_of(f, "defaultValue")
+    let shown = if dv is .Null { "" } else { plain(dv) }
+    FieldRule {
+        field: text_at(f, "referenceName"),
+        name: text_at(f, "name"),
+        required: bool_at(f, "alwaysRequired"),
+        allowed,
+        default: if shown.is_empty() { .None } else { .Some(shown) },
+        help: text_at(f, "helpText"),
+    }
+}
+
+/// The type of work item: its states, the moves between them and its fields. `rules` are the field rules
+/// of the type when they were read separately; else the fields of the type itself.
+pub fn kind_info(value: std.json.Value, rules: [std.json.Value]) -> KindInfo {
+    let states: Vec<(str, str)> = []
+    for s in list_at(value, "states") {
+        states.push((text_at(s, "name"), text_at(s, "category")))
+    }
+    let moves: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for (from, targets) in json_entries(part_of(value, "transitions")) {
+        let to: Vec<str> = []
+        for t in json_items(targets) {
+            let name = text_at(t, "to")
+            if name != from { to.push(name) }
+        }
+        moves.insert(from.clone(), to)
+    }
+    let source: Vec<std.json.Value> = if rules.is_empty() { list_at(value, "fieldInstances") } else { rules.to_vec() }
+    let fields: Vec<FieldRule> = []
+    for f in source { fields.push(field_rule(f)) }
+    KindInfo { name: text_at(value, "name"), states, moves, fields }
+}
+
+/// One node of the area or iteration tree. `above` is the path of the parent, empty at the top.
+pub fn item_tree_node(value: std.json.Value, above: str) -> TreeNode {
+    let name = text_at(value, "name")
+    let path = if above.is_empty() { name.clone() } else { "${above}\\${name}" }
+    let children: Vec<TreeNode> = []
+    for c in list_at(value, "children") {
+        children.push(item_tree_node(c, path.clone()))
+    }
+    TreeNode {
+        id: text_at(value, "identifier"),
+        start: str_at_opt(value, "attributes/startDate"),
+        finish: str_at_opt(value, "attributes/finishDate"),
+        children,
+        name,
+        path,
+    }
+}
+
+/// The people in the directory of the organization who match a text.
+pub fn directory(session: Session, wanted: str) -> Vec<Person> needs { Web } fails { AdoError } {
+    let url = "https://vssps.dev.azure.com/${session.connection.org}/_apis/identities?searchFilter=General&filterValue=${segment(wanted)}&queryMembership=None&api-version=7.1"
+    let reply = session.client.get_json(url, "find people", ANY)?
+    let out: Vec<Person> = []
+    for v in list_at(reply, "value") {
+        let group = bool_at(v, "isContainer") || text_at(v, "properties/SchemaClassName/$$value") == "Group"
+        if !group {
+            out.push(Person {
+                id: text_at(v, "id"),
+                name: text_at(v, "providerDisplayName"),
+                unique: text_at(v, "properties/Account/$$value"),
+            })
+        }
+    }
+    out
+}
+
+priv fn items_all_hex_guid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex && b != '-' { return false }
+    }
+    true
+}
+
+priv fn items_all_digits(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+/// The Azure DevOps address of an attachment of this organization, or `.None` for any other address.
+pub fn own_file(org: str, address: str) -> Option<str> {
+    let .Ok(u) = try std.url.parse(address) else { return .None }
+    if u.scheme != "https" || u.port is .Some(_) || !u.userinfo.is_empty() { return .None }
+    let host = u.host.lower()
+    let raw = if u.path.starts_with("/") { u.path[1..u.path.len()].clone() } else { u.path.clone() }
+    let path: Vec<str> = raw.split("/")
+    if host == "dev.azure.com" {
+        if path.is_empty() || !same_text(path[0], org) { return .None }
+        path = path.slice(1, path.len())
+    } else if host != "${org.lower()}.visualstudio.com" {
+        return .None
+    }
+    let found = path.find_index({ p => p == "_apis" })
+    let .Some(at) = found else { return .None }
+    let route: Vec<str> = path.slice(at + 1, path.len())
+    let low: Vec<str> = []
+    for p in route { low.push(p.lower()) }
+    if low.len() == 3 && low[0] == "wit" && low[1] == "attachments" && items_all_hex_guid(low[2]) {
+        return .Some("${BASE}/${org}/_apis/wit/attachments/${low[2]}?api-version=7.1")
+    }
+    if low.len() == 7 && low[0] == "git" && low[1] == "repositories" && items_all_hex_guid(low[2])
+        && low[3] == "pullrequests" && items_all_digits(low[4]) && low[5] == "attachments"
+        && !low[6].is_empty() && low[6] != "." && low[6] != ".." {
+        let file = route[6].clone()
+        return .Some("${BASE}/${org}/_apis/git/repositories/${low[2]}/pullRequests/${low[4]}/attachments/${file}?api-version=7.1")
+    }
+    .None
+}
+
+/// The work item types of the project that are not disabled, with their states and fields.
+pub fn read_kind_infos(session: Session, place: Project) -> Vec<KindInfo> needs { Web } fails { AdoError } {
+    let url = "${base(place, .None)}/_apis/wit/workitemtypes?api-version=7.1"
+    let reply = session.client.get_json(url, "read work item types", WORK)?
+    let none: Vec<std.json.Value> = []
+    let out: Vec<KindInfo> = []
+    for k in list_at(reply, "value") {
+        if !bool_at(k, "isDisabled") { out.push(kind_info(k, none)) }
+    }
+    out
+}
+
+/// The members of the first teams of the project (not the groups), in the order of the teams.
+priv fn team_members(session: Session, place: Project) -> Vec<Person> needs { Web } fails { AdoError } {
+    let teams = read_teams(session, place, false)?
+    let out: Vec<Person> = []
+    let n = std.num.min(teams.len(), TEAM_READS)
+    for i in 0..n {
+        let url = "${BASE}/${place.org}/_apis/projects/${segment(place.project)}/teams/${segment(teams[i].id)}/members?$$top=500&api-version=7.1"
+        let reply = session.client.get_json(url, "list team members", TEAMS_READ)?
+        for v in list_at(reply, "value") {
+            if bool_at(v, "identity/isContainer") { continue }
+            let ident = part_of(v, "identity")
+            if ident is .Null { continue }
+            out.push(person(ident))
+        }
+    }
+    out
+}
+
+/// Most comments that one form reads.
+pub const FORM_COMMENTS: u64 = 200
+
+/// How deep the area and iteration trees are read.
+pub const TREE_DEPTH: u64 = 10
+
+/// One comment of a work item as the form shows it.
+pub fn item_comment(value: std.json.Value, me: str, org: str, project: str) -> ItemComment {
+    let source = text_at(value, "text")
+    let rendered = text_at(value, "renderedText")
+    let markdown = same_text(text_at(value, "format"), "markdown")
+    let author = person(part_of(value, "createdBy"))
+    let html = if rendered.is_empty() { source.clone() } else { rendered }
+    let id = number_at(value, "id") ?? number_at(value, "commentId") ?? 0
+    let version = number_at(value, "version") ?? 0
+    let mine = same_text(author.id, me)
+    let kept: Option<str> = if !markdown && html_can_write(source.clone()) { .Some(source.clone()) } else { .None }
+    ItemComment {
+        id,
+        version,
+        mine,
+        author,
+        html: html_resolve_attachments(html, org, project),
+        source: kept,
+        when: text_at(value, "createdDate"),
+    }
+}
+
+/// The comments of a work item, newest first, without the deleted ones.
+pub fn item_comments(session: Session, project: str, id: u32) -> Vec<ItemComment> needs { Web } fails { AdoError } {
+    let url = "${BASE}/${session.connection.org}/${segment(project)}/_apis/wit/workItems/${id}/comments?$$top=${FORM_COMMENTS}&$$expand=renderedText&order=desc&api-version=7.1-preview.4"
+    let reply = session.client.get_json(url, "read comments", WORK)?
+    let out: Vec<ItemComment> = []
+    for c in list_at(reply, "comments") {
+        if bool_at(c, "isDeleted") { continue }
+        out.push(item_comment(c, session.identity.id.clone(), session.connection.org.clone(), project.clone()))
+    }
+    out
+}
+
+/// The form of a work item as one session reads it. Comments that fail are named in the notes.
+priv fn form_of(session: Session, id: u32) -> ItemForm needs { Web } fails { AdoError } {
+    let value = raw_item(session.clone(), id)?
+    let .Some(item) = work_item(session.clone(), value.clone()) else {
+        fail session.client.error(.Unexpected, "read work item", "the reply has no work item")
+    }
+    let problems: Vec<str> = []
+    let got: Result<Vec<ItemComment>, AdoError> = try item_comments(session.clone(), item.project.clone(), id)
+    let comments: Vec<ItemComment> = []
+    match got {
+        .Ok(list) => comments = list.clone(),
+        .Err(e) => problems.push(e.clone().text()),
+    }
+    let fields: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for (k, v) in json_entries(part_of(value.clone(), "fields")) {
+        fields.insert(k.clone(), plain(v))
+    }
+    let assignee_json = part_of(value.clone(), "fields/System.AssignedTo")
+    let assignee: Option<Person> = if assignee_json.is_object() { .Some(person(assignee_json)) } else { .None }
+    ItemForm {
+        assignee,
+        fields,
+        markdown: stored_as_markdown(value.clone()),
+        relations: relations_of(value.clone()),
+        files: files_of(value.clone()),
+        comments,
+        notes: problems,
+        item,
+    }
+}
+
+/// The form of a work item, read with the first PAT that can. The notes say what was not read.
+pub fn load_form_with(found: Import, wanted: ItemRef) -> ItemForm needs { Web, std.tasks.Tasks } fails { Problem } {
+    let place = Project { org: wanted.org.clone(), project: wanted.project.clone(), account: wanted.account.clone() }
+    let readers = Readers.open(found, place)?
+    let got = Readers.first(readers, { s => try form_of(s, wanted.id) })
+    match got {
+        .Ok((form, session)) => {
+            let out = form.clone()
+            if !same_text(session.identity.sign_in_name, wanted.account) {
+                out.notes.push("read with ${session.identity.sign_in_name}; ${wanted.account} could not read it")
+            }
+            out
+        },
+        .Err(failed) => fail problem(notes_text(failed)),
+    }
+}
+
+/// One read of a place that a reader can make, with every failure named when none can.
+priv fn work_read_all<T: std.Portable + std.Clone>(found: Import, place: Project, read: (Session) -> Result<T, AdoError> from {}) -> T needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, place)?
+    let all: Vec<AdoError> = readers.failures.clone()
+    let got = Readers.first(readers, read)
+    match got {
+        .Ok((value, _)) => value,
+        .Err(failed) => {
+            for e in failed { all.push(e.clone()) }
+            fail problem(notes_text(all))
+        },
+    }
+}
+
+/// The work item types of the project, each one with its states, moves and fields.
+pub fn load_kinds_with(found: Import, place: Project) -> Vec<KindInfo> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let here = place.clone()
+    work_read_all(found, place, { s => try read_kind_infos(s, here.clone()) })?
+}
+
+priv fn kind_of_type(session: Session, root: str) -> KindInfo needs { Web } fails { AdoError } {
+    let value = session.client.get_json("${root}?api-version=7.1", "read work item type", WORK)?
+    let rules = session.client.get_json("${root}/fields?$$expand=allowedValues&api-version=7.1", "read field rules", WORK)?
+    kind_info(value, list_at(rules, "value"))
+}
+
+/// One work item type with its states, moves and field rules.
+pub fn load_kind_with(found: Import, place: Project, kind: str) -> KindInfo needs { Web, std.tasks.Tasks } fails { Problem } {
+    let root = "${base(place.clone(), .None)}/_apis/wit/workitemtypes/${segment(kind)}"
+    work_read_all(found, place, { s => try kind_of_type(s, root.clone()) })?
+}
+
+priv fn tree_of(session: Session, url: str, operation: str) -> TreeNode needs { Web } fails { AdoError } {
+    let value = session.client.get_json(url, operation, WORK)?
+    item_tree_node(value, "")
+}
+
+/// A classification tree of the project (`Areas` or `Iterations`), to TREE_DEPTH levels.
+priv fn load_tree(found: Import, place: Project, group: str, operation: str) -> TreeNode needs { Web, std.tasks.Tasks } fails { Problem } {
+    let url = "${base(place.clone(), .None)}/_apis/wit/classificationnodes/${group}?$$depth=${TREE_DEPTH}&api-version=7.1"
+    work_read_all(found, place, { s => try tree_of(s, url.clone(), operation) })?
+}
+
+pub fn load_areas_with(found: Import, place: Project) -> TreeNode needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_tree(found, place, "Areas", "read areas")?
+}
+
+pub fn load_iterations_with(found: Import, place: Project) -> TreeNode needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_tree(found, place, "Iterations", "read iterations")?
+}
+
+priv fn tags_of(session: Session, url: str) -> Vec<str> needs { Web } fails { AdoError } {
+    let reply = session.client.get_json(url, "read tags", WORK)?
+    let out: Vec<str> = []
+    for t in list_at(reply, "value") {
+        let name = text_at(t, "name")
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+/// The tags of the project, sorted without case.
+pub fn load_tags_with(found: Import, place: Project) -> Vec<str> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let url = "${base(place.clone(), .None)}/_apis/wit/tags?api-version=7.1"
+    let tags: Vec<str> = work_read_all(found, place, { s => try tags_of(s, url.clone()) })?
+    tags.sort_by_key { t => t.lower() }
+    tags
+}
+
+/// The number of characters of a text (bytes that start a character).
+priv fn form_char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 || b >= 192 { n += 1 }
+    }
+    n
+}
+
+/// The words of a text, empty ones left out.
+priv fn form_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in text.split(" ") {
+        if !w.is_empty() { out.push(w.clone()) }
+    }
+    out
+}
+
+/// How well an identity answers a search text: 3 for the exact account, name or id, 2 for a part, 1 for the words, else 0.
+priv fn avatar_score(v: std.json.Value, low: str, wanted: str) -> u64 {
+    let account = text_at(v, "properties/Account/$$value").lower()
+    let name = text_at(v, "providerDisplayName").lower()
+    if account == low || name == low || same_text(text_at(v, "id"), wanted) { return 3 }
+    if name.contains(low) || account.contains(low) { return 2 }
+    let asked = form_words(low)
+    let all = true
+    for w in form_words(name) {
+        if !(asked.any { q => w.starts_with(q) }) { all = false }
+    }
+    if all { 1 } else { 0 }
+}
+
+/// The picture of a person, read from the graph of the organization. Empty for a generated picture.
+priv fn avatar_of(session: Session, org: str, wanted: str) -> Vec<u8> needs { Web } fails { AdoError } {
+    let low = wanted.lower()
+    let url = "https://vssps.dev.azure.com/${org}/_apis/identities?searchFilter=General&filterValue=${segment(wanted)}&queryMembership=None&api-version=7.1"
+    let reply = session.client.get_json(url, "find avatar identity", ANY)?
+    let best: u64 = 0
+    let pick: Option<std.json.Value> = .None
+    for v in list_at(reply, "value") {
+        let score = avatar_score(v.clone(), low.clone(), wanted.clone())
+        if score > 0 && score >= best {
+            best = score
+            pick = .Some(v.clone())
+        }
+    }
+    let .Some(identity) = pick else { return [] }
+    let descriptor = text_at(identity, "subjectDescriptor")
+    if descriptor.is_empty() { return [] }
+    let avatar_url = "https://vssps.dev.azure.com/${org}/_apis/graph/Subjects/${segment(descriptor)}/avatars?api-version=7.1-preview.1"
+    let got = session.client.get_json(avatar_url, "read avatar", ANY)?
+    if bool_at(got, "isAutoGenerated") { return [] }
+    let encoded = text_at(got, "value")
+    if encoded.is_empty() { return [] }
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard)
+    match decoded {
+        .Ok(bytes) => bytes,
+        .Err(_) => fail session.client.error(.Unexpected, "read avatar", "the avatar is not valid base64"),
+    }
+}
+
+/// The picture of the person whose account or name matches, as the bytes of a PNG or JPEG. Empty when there is none.
+pub fn load_avatar_with(found: Import, org: str, wanted: str) -> Vec<u8> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let text = wanted.trim().clone()
+    if text.is_empty() { return [] }
+    let place = Project { org: org.clone(), project: "", account: "" }
+    let readers = Readers.open(found, place)?
+    let got = Readers.first(readers, { s => try avatar_of(s, org.clone(), text.clone()) })
+    match got {
+        .Ok((bytes, _)) => bytes,
+        .Err(errors) => fail problem(notes_text(errors)),
+    }
+}
+
+/// The bytes of an attachment of this organization. Fails when it is larger than `max_bytes`.
+pub fn load_file_with(found: Import, place: Project, address: str, max_bytes: u64) -> Vec<u8> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let Some(url) = own_file(place.org.clone(), address) else {
+        fail problem("This is not an attachment of ${place.org} in Azure DevOps. The app did not open it.")
+    }
+    let scope = if url.contains("/_apis/git/") { CODE } else { WORK }
+    let bytes: Option<Vec<u8>> = work_read_all(found, place, { s => try file_bytes_of(s, url.clone(), scope, max_bytes) })?
+    match bytes {
+        .Some(b) => b,
+        .None => fail problem("The file is larger than ${max_bytes / 1024 / 1024} MB. Open it in Azure DevOps."),
+    }
+}
+
+priv fn file_bytes_of(session: Session, url: str, scope: str, max_bytes: u64) -> Option<Vec<u8>> needs { Web } fails { AdoError } {
+    session.client.get_bytes(url, "read attachment", scope, max_bytes)?
+}
+
+/// The people of the project (its teams, then the directory of the organization when the text finds none) that match a text.
+pub fn load_people_with(found: Import, place: Project, wanted: str) -> Vec<Person> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let text = wanted.trim().clone()
+    let low = text.lower()
+    let readers = Readers.open(found, place.clone())?
+    let failed: Vec<AdoError> = []
+    let people: Vec<Person> = []
+    if !place.project.trim().is_empty() {
+        let here = place.clone()
+        let got = Readers.first(readers, { s => try team_members(s, here.clone()) })
+        match got {
+            .Ok((m, _)) => people = m.clone(),
+            .Err(errs) => {
+                for e in errs { failed.push(e.clone()) }
+            },
+        }
+    }
+    people.retain { p => p.name.lower().contains(low) || p.unique.lower().contains(low) }
+    if people.is_empty() && form_char_count(text) >= 3 {
+        let got2 = Readers.first(readers, { s => try directory(s, text.clone()) })
+        match got2 {
+            .Ok((more, _)) => people = more.clone(),
+            .Err(errs) => {
+                for e in errs { failed.push(e.clone()) }
+            },
+        }
+    }
+    let seen: Set<str> = Set.new()
+    people.retain { p => !p.unique.is_empty() && seen.insert(p.unique.lower()) }
+    people.sort_by_key { p => p.name.lower() }
+    if people.is_empty() && !failed.is_empty() {
+        fail problem(notes_text(failed))
+    }
+    people
+}

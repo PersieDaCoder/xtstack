@@ -1,0 +1,130 @@
+/// Ported from `storage/write_log.rs`.
+///
+/// The audit file holds one JSON object per line. A line that cannot be read is skipped.
+namespace core
+
+/// A file over this size is moved aside before the next line is added.
+const AUDIT_LIMIT: u64 = 5242880
+
+@derive(Eq)
+pub struct WriteLog {
+    pub at: str = ""
+    pub who: str = ""
+    pub target: str = ""
+    pub what: str = ""
+    pub result: str = ""
+}
+
+/// Adds one line to the audit file `path`: the JSON of `value` and a line break.
+pub fn record_audit(path: str, value: std.json.Value) needs { std.sys.Fs } fails { Problem } {
+    add_line(path, value)?
+}
+
+pub fn add_line(path: str, value: std.json.Value) needs { std.sys.Fs } fails { Problem } {
+    let folder = std.path.parent(path) catch { NotFound { .. } => "" }
+    if !folder.is_empty() {
+        std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail store_cannot("write", path, kind) }
+    }
+    if log_over_limit(path) {
+        std.sys.Fs.rename(path, swap_extension(path, "old.jsonl")) catch { std.sys.IoError { kind, .. } => fail store_cannot("write", path, kind) }
+    }
+    let line = "${value.encode()}\n"
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch { std.sys.IoError { kind, .. } => fail store_cannot("write", path, kind) }
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+    std.sys.Fs.close_quiet(move fd)
+    if written is .Err(e) {
+        fail store_cannot("write", path, e.kind)
+    }
+}
+
+/// True when the file is bigger than the limit. A file that cannot be found is not.
+priv fn log_over_limit(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(found) {
+        return found.len > AUDIT_LIMIT
+    }
+    false
+}
+
+/// The newest `count` writes of the audit file, newest first. A missing file has none.
+pub fn last_writes(path: str, count: u64) -> Vec<WriteLog> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let all: Vec<WriteLog> = []
+    if text is .Some(body) {
+        for line in body.lines() {
+            if log_parse_write(line) is .Some(w) {
+                all.push(w)
+            }
+        }
+    }
+    let out: Vec<WriteLog> = []
+    let total = all.len()
+    for i in 0..total {
+        if i < count {
+            out.push(all[total - 1 - i].clone())
+        }
+    }
+    out
+}
+
+/// One line of the audit file. `.None` when the line is not JSON or has no `result`.
+priv fn log_parse_write(line: str) -> Option<WriteLog> {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(value) = parsed else { return .None }
+    let .Some(result) = value_at(value, "result") else { return .None }
+    let .Some(subjects) = value_at(value, "what") else { return .None }
+    if !subjects.is_array() {
+        return .None
+    }
+    let what: Vec<str> = []
+    for item in list_at(value, "what") {
+        if item.as_str() is .Some(s) {
+            what.push(s)
+        }
+    }
+    let who: Vec<str> = []
+    for place in list_at(value, "places") {
+        if audit_place_name(place) is .Some(name) {
+            who.push(name)
+        }
+    }
+    who.dedup()
+    .Some(WriteLog {
+        at: text_at(value, "at"),
+        who: std.text.join(who, ", "),
+        target: text_at(value, "target"),
+        what: std.text.join(what, ", "),
+        result: log_result_text(result.to_owned()),
+    })
+}
+
+/// The name of a place of the audit line, such as `work@example.com on contoso`.
+priv fn audit_place_name(place: std.json.Value) -> Option<str> {
+    let .Some(account) = store_text_field(place.clone(), "account") else { return .None }
+    let .Some(org) = store_text_field(place, "org") else { return .None }
+    .Some("$account on $org")
+}
+
+/// What the result of a write says: the text, or the failure, or the names of what was written.
+priv fn log_result_text(result: std.json.Value) -> str {
+    if result.as_str() is .Some(text) {
+        return text
+    }
+    if store_text_field(result.clone(), "failed") is .Some(cause) {
+        if bool_at(result.clone(), "unsure") {
+            return "not sure: $cause"
+        }
+        return "failed: $cause"
+    }
+    if result.is_array() {
+        let names: Vec<str> = []
+        for i in 0..result.len() {
+            if result.at_view(i) is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    names.push(s)
+                }
+            }
+        }
+        return std.text.join(names, ", ")
+    }
+    std.json.Value.encode(result)
+}

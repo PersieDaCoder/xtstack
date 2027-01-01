@@ -1,0 +1,280 @@
+/// Ported from `board/board_state.rs`.
+namespace gui
+
+/// My open pull requests by the result of their checks.
+@derive(Eq, Copy)
+pub struct Tally {
+    pub total: u64 = 0
+    pub pass: u64 = 0
+    pub fail: u64 = 0
+    pub answered: u64 = 0
+    pub clean: u64 = 0
+}
+
+/// One repository with open pull requests.
+@derive(Eq)
+pub struct RepoLine {
+    pub org: str = ""
+    pub repo: str = ""
+    /// The title of the pull request that changed last.
+    pub latest: str = ""
+    pub updated: str = ""
+    pub open: u64 = 0
+    pub mine: u64 = 0
+    pub to_review: u64 = 0
+    pub conflicts: u64 = 0
+}
+
+/// What the user can do on the board and on the decision cards.
+pub enum BoardMsg {
+    /// Shows the queue of a bot: its first row on Home, or the list of my pull requests.
+    OpenBot(kit.BotKind),
+    /// Opens a row of the decision cards or of a queue.
+    Look(str),
+    /// Opens the pull request of a decision to approve it. Nothing is sent before the confirmation.
+    Approve(str),
+    /// Shows the open pull requests of one repository.
+    OpenRepo(str),
+}
+
+pub fn on_board(mut s: App, move msg: BoardMsg, mut tx: Tx) {
+    match msg {
+        .OpenBot(bot) => s.open_bot(bot, mut tx),
+        .Look(id) => s.look_row(id, mut tx),
+        .Approve(id) => s.approve_row(id, mut tx),
+        .OpenRepo(repo) => s.open_repo(repo, mut tx),
+    }
+}
+
+/// The bot whose queue has this row. Merged and finished rows have none.
+pub fn bot_of(kind: core.GroupKind, reason: core.Reason) -> Option<kit.BotKind> {
+    match kind {
+        .DoneToday => .None,
+        .ToReview => .Some(kit.BotKind.Reviewer),
+        .StillOpen => .Some(kit.BotKind.Backlog),
+        .PlanGaps => .Some(kit.BotKind.Planner),
+        .News => .Some(kit.BotKind.Builder),
+        .MyPrs => match reason {
+            .CheckFailed { .. } | .Conflict => .Some(kit.BotKind.Fixer),
+            .Ready => .Some(kit.BotKind.Lander),
+            _ => .Some(kit.BotKind.Replier),
+        },
+    }
+}
+
+priv fn board_is_pr(target: core.Target) -> bool {
+    match target {
+        .Pr(_) => true,
+        .Item(_) => false,
+    }
+}
+
+/// The vote that the user has now, before this change.
+priv fn board_old_vote(s: App) -> core.Vote {
+    match s.open_pr {
+        .Some(pr) => pr.my_vote ?? .NoVote,
+        .None => .NoVote,
+    }
+}
+
+pub fn App.bot_rows(s: App, move bot: kit.BotKind) -> Vec<core.HomeRow> {
+    let out: Vec<core.HomeRow> = []
+    for group in s.dash.view.groups {
+        for row in group.rows {
+            if bot_of(group.kind, row.reason.clone()) == .Some(bot) {
+                out.push(row.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn App.bot_count(s: App, move bot: kit.BotKind) -> u64 {
+    if bot == kit.BotKind.Scout {
+        s.dash.view.waiting.len()
+    } else {
+        s.bot_rows(bot).len()
+    }
+}
+
+/// Shows the queue of a bot: its first row on Home, or the list of my pull requests.
+pub fn App.open_bot(mut s: App, move bot: kit.BotKind, mut tx: Tx) {
+    if bot == kit.BotKind.Scout {
+        s.set_tab(.Mine, mut tx)
+        s.show(.PrList, mut tx)
+        return
+    }
+    let rows = s.bot_rows(bot)
+    let first: Option<str> = .None
+    if rows.len() > 0 {
+        first = .Some(row_id(rows[0].clone()))
+    }
+    s.show(.Home, mut tx)
+    if first is .Some(id) {
+        s.jump_row(id, mut tx)
+    }
+}
+
+/// The rows that wait for a decision of the user, in the order of Home.
+pub fn App.decisions(s: App) -> Vec<(kit.BotKind, core.HomeRow)> {
+    let out: Vec<(kit.BotKind, core.HomeRow)> = []
+    for group in s.dash.view.groups {
+        for row in group.rows {
+            if row.reason.needs_me() {
+                if bot_of(group.kind, row.reason.clone()) is .Some(bot) {
+                    out.push((bot, row.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Opens a row from the board. Back goes to the board again.
+pub fn App.look_row(mut s: App, id: str, mut tx: Tx) {
+    let base = s.screen
+    s.open_group_of(id.clone(), mut tx)
+    s.open_row(id, mut tx)
+    if s.from_home && (base == .Home || base == .Board) {
+        s.base = base
+    }
+}
+
+/// Whether the decision can be a vote: a pull request of somebody else, and writes are on.
+pub fn App.may_approve(s: App, move bot: kit.BotKind, row: core.HomeRow) -> bool {
+    bot == kit.BotKind.Reviewer && board_is_pr(row.target) && s.can_write()
+}
+
+/// Opens the pull request, selects the vote and asks for the confirmation. Nothing is sent
+/// before the user confirms in the submit dialog.
+pub fn App.approve_row(mut s: App, id: str, mut tx: Tx) {
+    s.look_row(id, mut tx)
+    if s.screen == .PrReview {
+        s.approve_due = s.open_key()
+        s.settle_approve(mut tx)
+    }
+}
+
+/// Continues an approval when the changes of the pull request are here.
+pub fn App.settle_approve(mut s: App, mut tx: Tx) {
+    let .Some(due) = s.approve_due.clone() else {
+        return
+    }
+    s.approve_due = .None
+    if s.screen != .PrReview || s.open_key() != .Some(due.clone()) || s.has_dialog() {
+        return
+    }
+    if s.detail.is_none() {
+        s.approve_due = .Some(due)
+        return
+    }
+    if board_old_vote(s) == .Approved {
+        s.notice = .Some("You approved this pull request already.")
+        return
+    }
+    s.set_vote(.Approved, mut tx)
+    s.open_submit(mut tx)
+}
+
+pub fn App.tally(s: App) -> Tally {
+    let out = Tally {}
+    if s.dash.data is .Some(data) {
+        for watch in data.prs {
+            if watch.mine && watch.status == .Active && s.in_project(watch.pr.org.clone(), watch.pr.project.clone()) {
+                out.total += 1
+                if !watch.pr.conflicts {
+                    out.clean += 1
+                }
+                if watch.pr.open_threads == 0 {
+                    out.answered += 1
+                }
+                let checks: Vec<core.Check> = match watch.checks.clone() {
+                    .Some(list) => list,
+                    .None => [],
+                }
+                let failed = false
+                let all_done = !checks.is_empty()
+                for check in checks {
+                    if check.state == .Rejected || check.state == .Broken {
+                        failed = true
+                    }
+                    if !(check.state == .Approved || check.state == .NotApplicable) {
+                        all_done = false
+                    }
+                }
+                if failed {
+                    out.fail += 1
+                } else if all_done {
+                    out.pass += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The repositories with open pull requests, by project. Each project keeps its repositories in
+/// the order of their names in lower case.
+pub fn App.repo_groups(s: App) -> Vec<(str, Vec<RepoLine>)> {
+    let lines: std.BTreeMap<str, RepoLine> = std.BTreeMap.new()
+    for pr in s.prs {
+        if s.in_tab(pr.clone(), .Active) && !pr.repo.trim().is_empty() {
+            let key = "${core.place_name(pr.org.clone(), pr.project.clone())}\n${pr.repo.lower()}"
+            let mine = s.holds_mine(pr.clone())
+            let line = match std.BTreeMap.get_cloned(lines, key.clone()) {
+                .Some(found) => found,
+                .None => RepoLine {},
+            }
+            line.org = pr.org.clone()
+            line.repo = pr.repo.clone()
+            line.open += 1
+            if mine {
+                line.mine += 1
+            }
+            if !mine && pr.my_vote == .Some(.NoVote) {
+                line.to_review += 1
+            }
+            if pr.conflicts {
+                line.conflicts += 1
+            }
+            if line.latest.is_empty() || pr.last_updated() > line.updated {
+                line.latest = pr.title.clone()
+                line.updated = pr.last_updated()
+            }
+            std.BTreeMap.insert(mut lines, key, move line)
+        }
+    }
+    let out: Vec<(str, Vec<RepoLine>)> = []
+    let current: Option<str> = .None
+    let entries = std.BTreeMap.entries_cloned(lines)
+    for (key, line) in move entries {
+        let project = key.split("\n")[0].clone()
+        let same = match current.clone() {
+            .Some(name) => name == project,
+            .None => false,
+        }
+        if same {
+            let last = out.len() - 1
+            out[last].1.push(line.clone())
+        } else {
+            out.push((project.clone(), [line]))
+            current = .Some(project)
+        }
+    }
+    out
+}
+
+pub fn App.repo_total(s: App) -> u64 {
+    let total: u64 = 0
+    for (_, repos) in s.repo_groups() {
+        total += repos.len()
+    }
+    total
+}
+
+/// Shows the open pull requests of one repository.
+pub fn App.open_repo(mut s: App, repo: str, mut tx: Tx) {
+    s.set_tab(.Active, mut tx)
+    s.set_pr_repo(.Some(repo.clone()), mut tx)
+    s.show(.PrList, mut tx)
+}

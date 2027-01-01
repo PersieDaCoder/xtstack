@@ -1,0 +1,625 @@
+/// One issue in full: the form, the detail with comments and history, and what its fields accept.
+/// Ported from connectors/jira_form.rs.
+namespace jira
+
+/// The links of the hierarchy, in the names of Jira.
+pub const JIRA_PARENT: str = "System.LinkTypes.Hierarchy-Reverse"
+pub const JIRA_CHILD: str = "System.LinkTypes.Hierarchy-Forward"
+priv const JIRA_CHILDREN: u64 = 200
+priv const JIRA_HISTORY: u64 = 50
+priv const JIRA_PEOPLE: u64 = 50
+
+/// The name in the history of Jira, and the name in the app.
+priv fn jira_tracked(name: str) -> Option<str> {
+    match name.lower() {
+        "status" => .Some("State"),
+        "assignee" => .Some("Assignee"),
+        "summary" => .Some("Title"),
+        "sprint" => .Some("core.Sprint"),
+        "component" => .Some("core.Area"),
+        "labels" => .Some("Tags"),
+        "priority" => .Some("Priority"),
+        "timeestimate" => .Some("Remaining"),
+        "timeoriginalestimate" => .Some("Estimate"),
+        "start date" => .Some("Start date"),
+        "duedate" => .Some("core.Finish date"),
+        "description" => .Some("Description"),
+        "link" => .Some("Links"),
+        "remoteissuelink" => .Some("Links"),
+        _ => .None,
+    }
+}
+
+priv fn jira_not_an_issue(s: Site) -> core.AdoError {
+    s.client.error(core.ErrorKind.Unexpected, "read issue", "the reply has no issue")
+}
+
+/// A comment of Jira as the app shows it. Its source is kept when the app can change the text.
+pub fn jira_comment(s: Site, value: std.json.Value) -> core.ItemComment {
+    let html = text_to_html(core.value_at(value.clone(), "body") ?? std.json.Value.Null)
+    let author = match core.value_at(value.clone(), "author") {
+        .Some(a) => jira_person(a.to_owned()),
+        .None => core.Person {},
+    }
+    let id = core.number_at(value.clone(), "id") ?? 0
+    let source: Option<str> = if id > 0 && text_editable(html.clone()) { .Some(html.clone()) } else { .None }
+    core.ItemComment {
+        id,
+        version: jira_revision(core.text_at(value.clone(), "updated")),
+        mine: !author.id.is_empty() && author.id == s.me.id,
+        author,
+        source,
+        html,
+        when: jira_moment(core.text_at(value, "created")),
+    }
+}
+
+/// The newest comments first, as Jira sends them.
+pub fn jira_raw_comments(s: Site, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let path = "/rest/api/3/issue/${core.segment(site_issue_key(s.clone(), id))}/comment?orderBy=-created&maxResults=100"
+    core.list_at(s.client.get(path, "read comments")?, "comments")
+}
+
+/// The last changes, newest first. Jira counts from the oldest one, so a long history needs a second request.
+pub fn jira_raw_history(s: Site, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let path = "/rest/api/3/issue/${core.segment(site_issue_key(s.clone(), id))}/changelog?maxResults=100&startAt="
+    let reply = s.client.get("${path}0", "read history")?
+    let total = core.number_at(reply.clone(), "total") ?? 0
+    let page = if total > 100 { s.client.get("${path}${total - 100}", "read history")? } else { reply }
+    core.list_at(page, "values")
+}
+
+/// A history entry with the fields that the app tracks. An entry without one is left out.
+priv fn jira_history_entry(value: std.json.Value) -> Option<core.HistoryEntry> {
+    let changes: Vec<core.FieldChange> = []
+    for change in core.list_at(value.clone(), "items") {
+        let name = core.text_at(change.clone(), "field")
+        let label: Option<str> = jira_tracked(name)
+        if label is .Some(tracked) {
+            let old = core.text_at(change.clone(), "fromString")
+            let new = core.text_at(change.clone(), "toString")
+            let pair = if tracked == "Description" {
+                ("", "")
+            } else if tracked == "Remaining" || tracked == "Estimate" {
+                (jira_seconds_hours(core.text_at(change.clone(), "from")), jira_seconds_hours(core.text_at(change.clone(), "to")))
+            } else if tracked == "Start date" || tracked == "core.Finish date" {
+                (core.text_at(change.clone(), "from"), core.text_at(change.clone(), "to"))
+            } else {
+                (old, new)
+            }
+            changes.push(core.FieldChange { field: tracked, old: pair.0, new: pair.1 })
+        }
+    }
+    if changes.is_empty() { return Option.None }
+    Option.Some(core.HistoryEntry { author: core.text_at(value.clone(), "author/displayName"), when: jira_moment(core.text_at(value, "created")), changes })
+}
+
+/// Seconds as hours, as the app shows them. Text that is not a number is empty.
+priv fn jira_seconds_hours(seconds: str) -> str {
+    let parsed: Option<f64> = try std.num.parse_f64(seconds)
+    match parsed {
+        .Some(s) => core.plain_number(s / 3600.0),
+        .None => "",
+    }
+}
+
+/// The history of an issue, newest first, with at most the limit of entries.
+pub fn jira_history(s: Site, id: u32) -> Vec<core.HistoryEntry> needs { core.Web } fails { core.AdoError } {
+    let entries: Vec<core.HistoryEntry> = []
+    for v in jira_raw_history(s.clone(), id)? {
+        if jira_history_entry(v) is .Some(e) {
+            // A stable insert: an entry goes after the ones that are as new as it.
+            let at = entries.len()
+            while at > 0 && entries[at - 1].when < e.when { at -= 1 }
+            entries = jira_insert_entry(entries, at, e)
+        }
+    }
+    let shown: Vec<core.HistoryEntry> = []
+    for i in 0..entries.len() {
+        if i < JIRA_HISTORY { shown.push(entries[i].clone()) }
+    }
+    shown
+}
+
+priv fn jira_insert_entry(move items: Vec<core.HistoryEntry>, at: u64, move value: core.HistoryEntry) -> Vec<core.HistoryEntry> {
+    let out: Vec<core.HistoryEntry> = []
+    for i in 0..items.len() {
+        if i == at { out.push(value.clone()) }
+        out.push(items[i].clone())
+    }
+    if at >= items.len() { out.push(value) }
+    out
+}
+
+/// The children of an issue, as links of the app.
+pub fn jira_children(s: Site, id: u32) -> Vec<core.ItemRef> needs { core.Web } fails { core.AdoError } {
+    let jql = "parent = ${site_quoted_key(s.clone(), id)} ORDER BY key"
+    let fields: [str] = ["summary", "status", "issuetype", "assignee", "timeestimate"]
+    let found = site_search(s.clone(), jql, fields, JIRA_CHILDREN, "read child issues")?
+    let out: Vec<core.ItemRef> = []
+    for v in found.issues {
+        if jira_item_ref(s.clone(), v) is .Some(r) { out.push(r) }
+    }
+    out
+}
+
+priv fn site_quoted_key(s: Site, id: u32) -> str { jira_quoted(site_issue_key(s, id)) }
+
+/// The web links of an issue.
+pub fn jira_web_links(s: Site, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let path = "/rest/api/3/issue/${core.segment(site_issue_key(s.clone(), id))}/remotelink"
+    let reply = s.client.get(path, "read web links")?
+    core.list_at(reply, "")
+}
+
+/// The words of a link from this issue, the issue at the other end, and whether that end is the inward one.
+priv fn jira_other_end(link: std.json.Value) -> Option<(str, std.json.Value, bool)> {
+    if core.value_at(link.clone(), "inwardIssue") is .Some(issue) {
+        return .Some((core.text_at(link.clone(), "type/inward"), issue.to_owned(), true))
+    }
+    if core.value_at(link.clone(), "outwardIssue") is .Some(issue) {
+        return .Some((core.text_at(link.clone(), "type/outward"), issue.to_owned(), false))
+    }
+    .None
+}
+
+/// The first letter in capitals, for ASCII letters.
+priv fn jira_capital(words: str) -> str {
+    if words.is_empty() { return "" }
+    let first = words.byte(0)
+    let head = if first >= 'a' && first <= 'z' { std.text.from_scalar((first - 32).to_u32()) } else { words[0..1].clone() }
+    std.text.concat(head, words[1..words.len()].clone())
+}
+
+/// What the form needs from the rest of the issue: children, web links and comments. A failed part leaves a line, and the rest still shows.
+priv struct JiraAround {
+    pub children: Vec<core.ItemRef> = []
+    pub webs: Vec<std.json.Value> = []
+    pub comments: Vec<std.json.Value> = []
+    pub errors: Vec<str> = []
+}
+
+/// One read of an issue, as the parallel reads return it.
+priv enum JiraPart {
+    Kids(Result<Vec<core.ItemRef>, core.AdoError>),
+    Webs(Result<Vec<std.json.Value>, core.AdoError>),
+    Talk(Result<Vec<std.json.Value>, core.AdoError>),
+    Hist(Result<Vec<core.HistoryEntry>, core.AdoError>),
+}
+
+priv fn jira_around(s: Site, id: u32) -> JiraAround needs { core.Web, std.tasks.Tasks } {
+    let parts = std.tasks.for_n_bounded(3, 3) { i =>
+        if i == 0 {
+            JiraPart.Kids(try jira_children(s.clone(), id))
+        } else if i == 1 {
+            JiraPart.Webs(try jira_web_links(s.clone(), id))
+        } else {
+            JiraPart.Talk(try jira_raw_comments(s.clone(), id))
+        }
+    }
+    let around = JiraAround {}
+    for part in move parts {
+        match move part {
+            JiraPart.Kids(r) => match move r {
+                .Ok(v) => around.children = v,
+                .Err(e) => around.errors.push(e.text()),
+            },
+            JiraPart.Webs(r) => match move r {
+                .Ok(v) => around.webs = v,
+                .Err(e) => around.errors.push(e.text()),
+            },
+            JiraPart.Talk(r) => match move r {
+                .Ok(v) => around.comments = v,
+                .Err(e) => around.errors.push(e.text()),
+            },
+            JiraPart.Hist(_) => {},
+        }
+    }
+    around
+}
+
+/// One issue with its children, links, comments and history: the detail of the app.
+pub fn jira_detail(s: Site, id: u32) -> core.ItemDetail needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let shape = site_shape(s.clone())?
+    let issue = site_issue(s.clone(), id)?
+    let item = match jira_work_item(s.clone(), shape, issue.clone()) {
+        .Some(w) => w,
+        .None => fail jira_not_an_issue(s.clone()),
+    }
+    let parts = std.tasks.for_n_bounded(4, 4) { i =>
+        if i == 0 {
+            JiraPart.Kids(try jira_children(s.clone(), id))
+        } else if i == 1 {
+            JiraPart.Webs(try jira_web_links(s.clone(), id))
+        } else if i == 2 {
+            JiraPart.Talk(try jira_raw_comments(s.clone(), id))
+        } else {
+            JiraPart.Hist(try jira_history(s.clone(), id))
+        }
+    }
+    let children: Vec<core.ItemRef> = []
+    let webs: Vec<std.json.Value> = []
+    let talk: Vec<std.json.Value> = []
+    let history: Vec<core.HistoryEntry> = []
+    let errors: Vec<str> = []
+    for part in move parts {
+        match move part {
+            JiraPart.Kids(r) => match move r {
+                .Ok(v) => children = v,
+                .Err(e) => errors.push(e.text()),
+            },
+            JiraPart.Webs(r) => match move r {
+                .Ok(v) => webs = v,
+                .Err(e) => errors.push(e.text()),
+            },
+            JiraPart.Talk(r) => match move r {
+                .Ok(v) => talk = v,
+                .Err(e) => errors.push(e.text()),
+            },
+            JiraPart.Hist(r) => match move r {
+                .Ok(v) => history = v,
+                .Err(e) => errors.push(e.text()),
+            },
+        }
+    }
+    let fields = match core.value_at(issue.clone(), "fields") {
+        .Some(f) => f.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let links: Vec<core.ItemLink> = []
+    for link in core.list_at(fields.clone(), "issuelinks") {
+        if jira_other_end(link.clone()) is .Some((words, other, _)) {
+            if jira_item_ref(s.clone(), other) is .Some(r) {
+                links.push(core.ItemLink { relation: jira_capital(words), target: core.LinkTarget.Item(r) })
+            }
+        }
+    }
+    for web in webs.clone() {
+        let title = core.text_at(web.clone(), "object/title")
+        let relation = if title.is_empty() { "core.Web link" } else { title }
+        links.push(core.ItemLink { relation, target: core.LinkTarget.Address(core.text_at(web, "object/url")) })
+    }
+    let comments: Vec<core.Comment> = []
+    for c in talk {
+        comments.push(core.Comment { author: core.text_at(c.clone(), "author/displayName"), body: text_to_html(core.value_at(c.clone(), "body") ?? std.json.Value.Null), when: jira_moment(core.text_at(c, "created")) })
+    }
+    let parent: Option<core.ItemRef> = match core.value_at(fields.clone(), "parent") {
+        .Some(p) => jira_item_ref(s.clone(), p.to_owned()),
+        .None => .None,
+    }
+    core.ItemDetail { item, parent, children, links, comments, history, errors }
+}
+
+/// The name of a link in Azure DevOps, where it has one. inward: the words are those of the other issue.
+priv fn jira_relation_name(link: std.json.Value, words: str, inward: bool) -> str {
+    let kind = core.text_at(link, "type/name").lower()
+    let rel: Option<core.ItemRel> = if kind == "relates" {
+        .Some(core.ItemRel.Related)
+    } else if kind == "blocks" && inward {
+        .Some(core.ItemRel.Predecessor)
+    } else if kind == "blocks" {
+        .Some(core.ItemRel.Successor)
+    } else if kind == "duplicate" && inward {
+        .Some(core.ItemRel.Duplicate)
+    } else if kind == "duplicate" {
+        .Some(core.ItemRel.DuplicateOf)
+    } else {
+        .None
+    }
+    match rel {
+        .Some(r) => core.ItemRel.name(r),
+        .None => words,
+    }
+}
+
+/// The address of a link. The end names what to delete, see jira_write.
+pub fn jira_link_address(s: Site, link: std.json.Value) -> str {
+    "https://${s.host}/rest/api/3/issueLink/${core.text_at(link, "id")}"
+}
+
+/// A relation to a family member (parent or child) of the issue.
+priv fn jira_family(rel: str, name: str, r: core.ItemRef, item_org: str) -> core.Relation {
+    let here = r.org.eq_ignore_ascii_case(item_org)
+    core.Relation { rel: rel.clone(), url: core.item_page(r.org.clone(), r.project.clone(), r.id), name: name.clone(), comment: r.title.clone(), item: if here { .Some(r.id) } else { .None } }
+}
+
+priv fn jira_relations(s: Site, item: core.WorkItem, issue: std.json.Value, around: JiraAround) -> Vec<core.Relation> {
+    let out: Vec<core.Relation> = []
+    let fields = match core.value_at(issue, "fields") {
+        .Some(f) => f.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    match core.value_at(fields.clone(), "parent") {
+        .Some(p) => {
+            if jira_item_ref(s.clone(), p.to_owned()) is .Some(r) { out.push(jira_family(JIRA_PARENT, "Parent", r, item.org.clone())) }
+        },
+        .None => {},
+    }
+    for r in around.children.clone() {
+        out.push(jira_family(JIRA_CHILD, "Child", r, item.org.clone()))
+    }
+    for link in core.list_at(fields.clone(), "issuelinks") {
+        if jira_other_end(link.clone()) is .Some((words, other, inward)) {
+            if jira_split_key(s.clone(), core.text_at(other.clone(), "key")) is .Some((org, _, id)) {
+                let here = org.eq_ignore_ascii_case(item.org.clone())
+                let name = if here { jira_capital(words.clone()) } else { "${jira_capital(words.clone())} ${core.text_at(other.clone(), "key")}" }
+                out.push(core.Relation {
+                    rel: jira_relation_name(link.clone(), words, inward),
+                    url: jira_link_address(s.clone(), link),
+                    name,
+                    comment: core.text_at(other, "fields/summary"),
+                    item: if here { .Some(id) } else { .None },
+                })
+            }
+        }
+    }
+    for web in around.webs {
+        out.push(core.Relation { rel: "Hyperlink", url: core.text_at(web.clone(), "object/url"), name: "", comment: core.text_at(web, "object/title"), item: .None })
+    }
+    out
+}
+
+/// The form of an issue: its fields, relations, files, comments and what could not be read.
+pub fn jira_form(s: Site, id: u32) -> core.ItemForm needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let shape = site_shape(s.clone())?
+    let issue = site_issue(s.clone(), id)?
+    let item = match jira_work_item(s.clone(), shape.clone(), issue.clone()) {
+        .Some(w) => w,
+        .None => fail jira_not_an_issue(s.clone()),
+    }
+    let around = jira_around(s.clone(), id)
+    let fields = match core.value_at(issue.clone(), "fields") {
+        .Some(f) => f.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let assignee: Option<core.Person> = match core.value_at(fields.clone(), "assignee") {
+        .Some(a) => if a.is_object() { .Some(jira_person(a.to_owned())) } else { .None },
+        .None => .None,
+    }
+    let named: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for pair in jira_named_fields(shape.clone(), item.clone(), issue.clone()) {
+        named.insert(pair.0.clone(), pair.1.clone())
+    }
+    let files: Vec<core.FileRef> = []
+    for f in core.list_at(fields, "attachment") {
+        let file_id = core.text_at(f.clone(), "id")
+        files.push(core.FileRef { url: "https://${s.host}${jira_file_path(file_id)}", name: core.text_at(f.clone(), "filename"), size: core.u64_at(f.clone(), "size") ?? 0 })
+    }
+    let comments: Vec<core.ItemComment> = []
+    for c in around.comments.clone() {
+        comments.push(jira_comment(s.clone(), c))
+    }
+    core.ItemForm {
+        item,
+        assignee,
+        fields: named,
+        markdown: [],
+        relations: jira_relations(s.clone(), item.clone(), issue, around.clone()),
+        files,
+        comments,
+        notes: around.errors,
+    }
+}
+
+priv fn jira_file_path(id: str) -> str { "/rest/api/3/attachment/content/${id}" }
+
+/// The content of an attachment. Only an address that the form made for this site is opened.
+pub fn jira_file(s: Site, url: str, max_bytes: u64) -> Vec<u8> needs { core.Web } fails { core.AdoError } {
+    let prefix = "https://${s.host}${jira_file_path("")}"
+    let id = if url.starts_with(prefix.clone()) { url[prefix.len()..url.len()].clone() } else { "" }
+    if id.is_empty() || !core.is_number(id.clone()) {
+        fail s.client.error(core.ErrorKind.Blocked, "read attachment", "this is not an attachment of this Jira site")
+    }
+    // Without this Jira sends the reader to another host, and no token goes there.
+    let bytes = s.client.bytes("${jira_file_path(id)}?redirect=false", max_bytes, "read attachment")?
+    match bytes {
+        .Some(b) => b,
+        .None => fail s.client.error(core.ErrorKind.Unexpected, "read attachment", "the file is larger than ${max_bytes / 1024 / 1024} MB. Open it in Jira"),
+    }
+}
+
+/// The kind of an issue with the states that each state can move to.
+/// Jira tells the steps of a workflow only for one issue, so here each state can go to each other one.
+priv fn jira_kind_info(kind: Kind, fields: Vec<core.FieldRule>) -> core.KindInfo {
+    let states: Vec<str> = []
+    let states_pairs: Vec<(str, str)> = []
+    let start: Vec<str> = []
+    for st in kind.states.clone() {
+        states.push(st.name.clone())
+        states_pairs.push((st.name.clone(), st.category.clone()))
+        if st.category == "Proposed" { start.push(st.name.clone()) }
+    }
+    let moves: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for from in states.clone() {
+        let others: Vec<str> = []
+        for to in states.clone() {
+            if to != from { others.push(to.clone()) }
+        }
+        moves.insert(from.clone(), others.clone())
+    }
+    moves.insert("", start)
+    core.KindInfo { name: kind.name.clone(), states: states_pairs, moves, fields: fields.clone() }
+}
+
+/// The rules of an issue type, from the create screen of Jira.
+pub fn jira_kind(s: Site, name: str) -> core.KindInfo needs { core.Web } fails { core.AdoError } {
+    let shape = site_shape(s.clone())?
+    let kinds = site_kinds(s.clone())?
+    let found: Option<Kind> = kinds.clone().find_index({ k => k.name.eq_ignore_ascii_case(name) }).map({ move at => kinds[at].clone() })
+    let kind = match found {
+        .Some(k) => k,
+        .None => fail s.client.error(core.ErrorKind.NotFound, "read issue type", "this project has no issue type ${name}"),
+    }
+    let path = "/rest/api/3/issue/createmeta/${core.segment(s.key.clone())}/issuetypes/${core.segment(kind.id.clone())}"
+    let rows = site_rows(s.clone(), path, "fields", "read field rules")?
+    let fields: Vec<core.FieldRule> = []
+    for row in rows {
+        for r in jira_rules(shape.clone(), row) { fields.push(r.clone()) }
+    }
+    jira_kind_info(kind, fields)
+}
+
+priv fn jira_flag(row: std.json.Value, name: str) -> bool { core.bool_at(row, name) }
+
+priv fn jira_allowed(row: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in core.list_at(row, "allowedValues") {
+        let words = jira_plain(v)
+        if !words.is_empty() { out.push(words) }
+    }
+    out
+}
+
+priv fn jira_default_of(row: std.json.Value) -> Option<str> {
+    match core.value_at(row, "defaultValue") {
+        .Some(v) => {
+            let words = jira_plain(v.to_owned())
+            if words.is_empty() { .None } else { .Some(words) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn jira_rule(row: std.json.Value, field: str, allowed: Vec<str>, help: str, required: bool) -> core.FieldRule {
+    core.FieldRule { field: field.clone(), name: core.text_at(row.clone(), "name"), required, allowed: allowed.clone(), default: jira_default_of(row), help: help.clone() }
+}
+
+priv fn jira_no_words() -> Vec<str> {
+    let none: Vec<str> = []
+    none
+}
+
+/// The field rules of one field of the create screen, in the names of Azure DevOps.
+priv fn jira_rules(shape: Shape, row: std.json.Value) -> Vec<core.FieldRule> {
+    let id = core.text_at(row.clone(), "fieldId")
+    if id.is_empty() { id = core.text_at(row.clone(), "key") }
+    let required = jira_flag(row.clone(), "required") && !jira_flag(row.clone(), "hasDefaultValue")
+    if id == "summary" { return [jira_rule(row.clone(), core.FIELD_TITLE, jira_allowed(row), "", required)].to_vec() }
+    if id == "description" { return [jira_rule(row.clone(), core.FIELD_DESCRIPTION, jira_allowed(row), "", required)].to_vec() }
+    if id == "assignee" { return [jira_rule(row.clone(), core.FIELD_ASSIGNEE, jira_allowed(row), "", required)].to_vec() }
+    if id == "labels" { return [jira_rule(row.clone(), core.FIELD_TAGS, jira_allowed(row), "", required)].to_vec() }
+    if id == "components" { return [jira_rule(row.clone(), core.FIELD_AREA, jira_allowed(row), "", required)].to_vec() }
+    if id == "duedate" { return [jira_rule(row.clone(), core.FIELD_FINISH, jira_allowed(row), "", required)].to_vec() }
+    if id == "priority" {
+        let offered: Vec<str> = []
+        for v in core.list_at(row.clone(), "allowedValues") { offered.push(core.text_at(v, "id")) }
+        let numbers: Vec<str> = []
+        let names: Vec<str> = []
+        for i in 0..shape.priorities.len() {
+            let p = shape.priorities[i].clone()
+            if offered.is_empty() || offered.contains(p.id.clone()) {
+                numbers.push("${i + 1}")
+                names.push("${i + 1} = ${p.name}")
+            }
+        }
+        let own = core.text_at(row.clone(), "defaultValue/id")
+        let default: Option<str> = jira_rank_text(shape.clone(), own)
+        let rule = jira_rule(row.clone(), core.FIELD_PRIORITY, numbers, std.text.join(names, ", "), required)
+        return [core.FieldRule { default, ..rule }].to_vec()
+    }
+    if id == "timetracking" {
+        let estimate = jira_rule(row.clone(), core.FIELD_ESTIMATE, jira_no_words(), "core.Hours", required)
+        let remaining = jira_rule(row.clone(), core.FIELD_REMAINING, jira_no_words(), "core.Hours", required)
+        return [core.FieldRule { name: "Original estimate", ..estimate }, core.FieldRule { name: "Remaining estimate", ..remaining }].to_vec()
+    }
+    if id == "issuetype" || id == "project" || id == "parent" || id == "issuelinks" || id == "attachment" {
+        let none: Vec<core.FieldRule> = []
+        return none
+    }
+    if shape.sprint is .Some(sprint_id) && sprint_id == id {
+        return [jira_rule(row.clone(), core.FIELD_ITERATION, jira_allowed(row), "", required)].to_vec()
+    }
+    if shape.start is .Some(start_id) && start_id == id {
+        return [jira_rule(row.clone(), core.FIELD_START, jira_allowed(row), "", required)].to_vec()
+    }
+    // A field that the app cannot fill only matters when Jira insists on it.
+    let custom = shape.customs.any({ c => c.id == id })
+    let none: Vec<core.FieldRule> = []
+    if custom || required { return [jira_rule(row.clone(), id, jira_allowed(row), "", required)].to_vec() }
+    none
+}
+
+/// The place of a priority in the list of the site, as text, or none.
+priv fn jira_rank_text(shape: Shape, id: str) -> Option<str> {
+    for i in 0..shape.priorities.len() {
+        if shape.priorities[i].id == id { return .Some("${i + 1}") }
+    }
+    .None
+}
+
+/// The people that can get an issue of this project.
+pub fn jira_people(s: Site, wanted: str) -> Vec<core.Person> needs { core.Web } fails { core.AdoError } {
+    let path = "/rest/api/3/user/assignable/search?project=${core.segment(s.key.clone())}&query=${core.segment(jira_plain_words(wanted))}&maxResults=${JIRA_PEOPLE}"
+    let reply = s.client.get(path, "find people")?
+    let people: Vec<core.Person> = []
+    for p in core.list_at(reply, "") {
+        let active = match core.value_at(p.clone(), "active") {
+            .Some(a) => a.as_bool() ?? true,
+            .None => true,
+        }
+        let kind = core.text_at(p.clone(), "accountType")
+        if active && kind != "app" && kind != "customer" {
+            let person = jira_person(p)
+            if !person.unique.is_empty() { people.push(person) }
+        }
+    }
+    // A stable sort by name, without case.
+    let sorted: Vec<core.Person> = []
+    for person in people {
+        let at = sorted.len()
+        while at > 0 && sorted[at - 1].name.lower() > person.name.lower() { at -= 1 }
+        sorted = jira_insert_person(sorted, at, person.clone())
+    }
+    sorted
+}
+
+priv fn jira_insert_person(move items: Vec<core.Person>, at: u64, move value: core.Person) -> Vec<core.Person> {
+    let out: Vec<core.Person> = []
+    for i in 0..items.len() {
+        if i == at { out.push(value.clone()) }
+        out.push(items[i].clone())
+    }
+    if at >= items.len() { out.push(value) }
+    out
+}
+
+/// The labels of the site, kept for a few minutes.
+pub fn jira_labels(s: Site) -> Vec<str> needs { core.Web } fails { core.AdoError } {
+    s.client.remembered("jira labels", "", core.PROJECTS_KEPT, { => jira_read_labels(s.clone())? })?
+}
+
+priv fn jira_read_labels(s: Site) -> Vec<str> needs { core.Web } fails { core.AdoError } {
+    let rows = site_rows(s, "/rest/api/3/label", "values", "read labels")?
+    let out: Vec<str> = []
+    for r in rows {
+        if r.as_str() is .Some(t) { out.push(t.clone()) }
+    }
+    out
+}
+
+/// The components of the project as (id, name).
+pub fn jira_components(s: Site) -> Vec<(str, str)> needs { core.Web } fails { core.AdoError } {
+    let reply = s.client.get("/rest/api/3/project/${core.segment(s.key.clone())}/components", "read components")?
+    let out: Vec<(str, str)> = []
+    for c in core.list_at(reply, "") {
+        out.push((core.text_at(c.clone(), "id"), core.text_at(c, "name")))
+    }
+    out
+}
+
+/// The custom field of the site with this id, in any letter case.
+pub fn jira_custom(shape: Shape, field: str) -> Option<Custom> {
+    for c in shape.customs {
+        if c.id.eq_ignore_ascii_case(field) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+/// If a field holds rich text.
+pub fn jira_is_rich(shape: Shape, field: str) -> bool {
+    if field == core.FIELD_DESCRIPTION { return true }
+    match jira_custom(shape, field) {
+        .Some(c) => c.kind == CustomKind.Rich,
+        .None => false,
+    }
+}

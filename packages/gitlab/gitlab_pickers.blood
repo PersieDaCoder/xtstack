@@ -1,0 +1,585 @@
+namespace gitlab
+
+// What the forms, the pickers, the search and the sprints of GitLab offer. A sprint is a milestone. Ported from gitlab_pickers.rs.
+
+/// How long the milestones are kept, in milliseconds.
+pub const GL_MILESTONES_KEPT: i64 = 300000
+/// The largest number of rows that a list reads.
+pub const GL_CUT: u64 = 500
+/// One day in milliseconds.
+pub const GL_DAY: i64 = 86400000
+/// The severities of an incident, in order.
+pub fn gl_severities() -> Vec<str> {
+    ["unknown", "low", "medium", "high", "critical"].to_vec()
+}
+
+/// The state and its category, as the pickers show them.
+pub fn gl_states() -> Vec<(str, str)> {
+    [(GL_OPEN, gl_category(GL_OPEN)), (GL_CLOSED, gl_category(GL_CLOSED))].to_vec()
+}
+
+/// The types of GitLab, with their fields and moves between states. GitLab keeps them fixed, so nothing is read.
+pub fn gl_kind_infos() -> Vec<core.KindInfo> {
+    let moves: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    moves.insert("", gl_one_str(GL_OPEN))
+    moves.insert(GL_OPEN.clone(), gl_one_str(GL_CLOSED))
+    moves.insert(GL_CLOSED.clone(), gl_one_str(GL_OPEN))
+    let out: Vec<core.KindInfo> = []
+    for k in move gl_kinds() {
+        let fields: Vec<core.FieldRule> = []
+        fields.push(gl_rule(core.FIELD_TITLE, "Title", Vec.new<str>()))
+        fields.push(gl_rule(core.FIELD_STATE, "State", [GL_OPEN, GL_CLOSED].to_vec()))
+        fields.push(gl_rule(core.FIELD_ASSIGNEE, "Assignee", Vec.new<str>()))
+        fields.push(gl_rule(core.FIELD_ITERATION, "Milestone", Vec.new<str>()))
+        fields.push(gl_rule(core.FIELD_TAGS, "Labels", Vec.new<str>()))
+        fields.push(gl_rule(core.FIELD_DESCRIPTION, "Description", Vec.new<str>()))
+        fields.push(gl_rule(core.FIELD_START, "Start date", Vec.new<str>()))
+        fields.push(gl_rule(core.FIELD_FINISH, "Due date", Vec.new<str>()))
+        if k.1 == "incident" { fields.push(gl_rule(core.FIELD_SEVERITY, "Severity", gl_severities())) }
+        out.push(core.KindInfo { name: k.0, states: gl_states(), moves: moves.clone(), fields: fields })
+    }
+    out
+}
+
+/// One rule of a form.
+/// A list with one text.
+pub fn gl_one_str(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(text.clone())
+    out
+}
+
+pub fn gl_rule(field: str, name: str, move allowed: Vec<str>) -> core.FieldRule {
+    core.FieldRule { field: field.clone(), name: name.clone(), required: field == core.FIELD_TITLE, allowed: allowed, default: .None, help: "" }
+}
+
+/// The milestones of the project and of the groups above it.
+pub fn gl_raw_milestones(d: Desk) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    d.list("/milestones?include_ancestors=true&include_parent_milestones=true", "read the milestones")?
+}
+
+/// The milestones, kept for a while.
+pub fn gl_milestones(d: Desk) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let got: Result<Vec<std.json.Value>, core.AdoError> = try d.rest.remembered("gitlab milestones", "", GL_MILESTONES_KEPT, { => gl_raw_milestones(d.clone())? })
+    match got {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// A milestone as a sprint.
+pub fn gl_sprint(value: std.json.Value) -> core.Sprint {
+    let title = core.text_at(value.clone(), "/title")
+    core.Sprint {
+        id: "${core.u64_at(value.clone(), "/id") ?? 0}",
+        name: title.clone(),
+        path: title,
+        start: gl_day(value.clone(), "/start_date"),
+        finish: gl_day(value, "/due_date"),
+    }
+}
+
+/// The order of sprints: by start (or finish) and then by name.
+pub fn gl_cmp_sprint(a: core.Sprint, b: core.Sprint) -> Ordering {
+    let ka = a.start.clone() ?? (a.finish.clone() ?? "9999")
+    let kb = b.start.clone() ?? (b.finish.clone() ?? "9999")
+    match std.text.cmp(ka, kb) {
+        Ordering.Equal => std.text.cmp(a.name.clone(), b.name.clone()),
+        other => other,
+    }
+}
+
+/// The sprints of the milestones, in order.
+pub fn gl_sprints(values: [std.json.Value]) -> Vec<core.Sprint> {
+    let all: Vec<core.Sprint> = []
+    for v in values { all.push(gl_sprint(v.clone())) }
+    all.sort_by { a, b => gl_cmp_sprint(a.clone(), b.clone()) }
+    all
+}
+
+/// The active milestones that hold today.
+pub fn gl_current_sprints(d: Desk) -> Vec<core.Sprint> needs { core.Web, std.sys.Clock, std.tasks.Tasks } fails { core.AdoError } {
+    let today = match try core.day_at(core.now_ms()) {
+        .Ok(day) => core.Day.iso(day),
+        .Err(_) => "",
+    }
+    let out: Vec<core.Sprint> = []
+    for v in gl_milestones(d)? {
+        let from = core.text_at(v.clone(), "/start_date")
+        let to = core.text_at(v.clone(), "/due_date")
+        if core.text_at(v.clone(), "/state") == "active" && !from.is_empty() && !to.is_empty() && from <= today && today <= to {
+            out.push(gl_sprint(v))
+        }
+    }
+    out
+}
+
+/// The sprint plan of a project: its sprints, the states of each type, and a note when there are none.
+pub fn gl_sprint_plan(d: Desk) -> core.SprintPlan needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let sprints = gl_sprints(gl_milestones(d.clone())?)
+    let notes: Vec<str> = []
+    if sprints.is_empty() { notes.push("This project has no milestones. A sprint is a milestone in GitLab.") }
+    let kinds: Vec<core.KindStates> = []
+    for k in gl_kinds() { kinds.push(core.KindStates { kind: k.0.clone(), states: gl_states() }) }
+    core.SprintPlan { team: .None, teams: [], sprints: sprints, kinds: kinds, reader: d.me.username.clone(), notes: notes }
+}
+
+/// The milestones as a tree with one level, under "No milestone".
+pub fn gl_milestone_tree(d: Desk) -> core.TreeNode needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let children: Vec<core.TreeNode> = []
+    let sprints = gl_sprints(gl_milestones(d)?)
+    for s in move sprints {
+        children.push(core.TreeNode { id: s.id, name: s.name, path: s.path, start: s.start, finish: s.finish, children: [] })
+    }
+    core.TreeNode { name: "No milestone", children: children }
+}
+
+/// A set of items, with the reader and a note when the list was cut.
+pub fn gl_set(d: Desk, items: Vec<core.WorkItem>) -> core.ItemSet {
+    let notes: Vec<str> = []
+    if items.len() >= GL_CUT { notes.push("Only the first ${GL_CUT} issues were read. Use a more exact filter.") }
+    let rows: Vec<(u32, Option<u32>)> = []
+    for i in items.clone() { rows.push((i.id, .None)) }
+    core.ItemSet { items: items.clone(), rows: rows, reader: d.me.username.clone(), notes: notes }
+}
+
+/// The issues of a sprint.
+pub fn gl_sprint_items(d: Desk, sprint: core.Sprint) -> core.ItemSet needs { core.Web } fails { core.AdoError } {
+    let path = "/issues?scope=all&state=all&order_by=updated_at&milestone=${core.segment(sprint.path)}"
+    gl_set(d.clone(), gl_work_items(d.clone(), d.list(path, "read the issues of the milestone")?))
+}
+
+/// The label names of the project: sorted without case, each once.
+pub fn gl_labels(d: Desk) -> Vec<str> needs { core.Web } fails { core.AdoError } {
+    let names: Vec<str> = []
+    for l in d.list("/labels", "read the labels")? { names.push(core.text_at(l, "/name")) }
+    names.sort_by { a, b => std.text.cmp(a.lower(), b.lower()) }
+    let out: Vec<str> = []
+    for n in names {
+        if out.is_empty() || out[out.len() - 1] != n { out.push(n.clone()) }
+    }
+    out
+}
+
+/// The members of the project and its groups, active and once each. A query narrows them.
+pub fn gl_members(d: Desk, wanted: str) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let query = if wanted.trim().is_empty() { "" } else { "?query=${core.segment(wanted.trim())}" }
+    let all = d.list("/members/all${query}", "read the people")?
+    let seen: Vec<Option<u64>> = []
+    let out: Vec<std.json.Value> = []
+    for m in all {
+        let state = core.text_at(m.clone(), "/state")
+        let id = core.u64_at(m.clone(), "/id")
+        let fresh = !seen.contains(id)
+        seen.push(id.clone())
+        if (state.is_empty() || state == "active") && fresh { out.push(m.clone()) }
+    }
+    out
+}
+
+/// The people of the project, sorted by name without case.
+pub fn gl_people(d: Desk, wanted: str) -> Vec<core.Person> needs { core.Web } fails { core.AdoError } {
+    let all: Vec<core.Person> = []
+    for m in gl_members(d, wanted)? { all.push(gl_person(m)) }
+    all.sort_by { a, b => std.text.cmp(a.name.lower(), b.name.lower()) }
+    all
+}
+
+/// The picture of a person. The token goes only to its own host, so a picture on another host stays empty.
+pub fn gl_avatar(d: Desk, wanted: str) -> Vec<u8> needs { core.Web } fails { core.AdoError } {
+    let found = gl_members(d.clone(), if gl_all_digits(wanted) { "" } else { wanted })?
+    let address = ""
+    for m in move found {
+        let same = core.text_at(m.clone(), "/username").lower() == wanted.lower() || core.text_at(m.clone(), "/name").lower() == wanted.lower()
+        let id = match core.u64_at(m.clone(), "/id") {
+            .Some(n) => "${n}" == wanted,
+            .None => false,
+        }
+        if address.is_empty() && (same || id) { address = core.text_at(m, "/avatar_url") }
+    }
+    let (host, path) = core.host_and_path(d.org())
+    let root = "https://$host"
+    if !address.starts_with(root) { return [] }
+    let rest = address[root.len()..].clone()
+    if rest.starts_with("/") && !rest.starts_with("//") {
+        let got: Result<Option<Vec<u8>>, core.AdoError> = try gl_host_client(d.connection.clone()).bytes(rest, 1048576, "read a picture")
+        match got {
+            .Ok(Option.Some(b)) => return b,
+            .Ok(Option.None) => return [],
+            .Err(e) => fail e,
+        }
+    }
+    []
+}
+
+/// A file that was uploaded to this project, by its address in a text.
+pub fn gl_file(d: Desk, url: str, max_bytes: u64) -> Vec<u8> needs { core.Web } fails { core.AdoError } {
+    let (host, path) = core.host_and_path(d.org())
+    let root = "https://$host/-/project/"
+    let below: Option<str> = if url.starts_with(root) {
+        let rest = url[root.len()..].clone()
+        match gl_split_once_slash(rest) {
+            .Some((id, tail)) => {
+                let own = match core.u64_at(d.settings()?, "/id") {
+                    .Some(n) => "${n}" == id,
+                    .None => false,
+                }
+                if own { Option.Some("/${tail}") } else { Option.None }
+            }
+            .None => Option.None,
+        }
+    } else if url.starts_with("/uploads/") {
+        Option.Some(url.clone())
+    } else if url.starts_with(d.page()) {
+        Option.Some(url[d.page().len()..].clone())
+    } else {
+        Option.None
+    }
+    let tail = match below {
+        .Some(b) => b,
+        .None => fail d.rest.error(core.ErrorKind.Blocked, "read a file", "this file is not in the project"),
+    }
+    let parts = gl_split_slashes(tail)
+    if parts.len() != 3 || parts[0] != "uploads" { fail d.rest.error(core.ErrorKind.Blocked, "read a file", "this is not an uploaded file") }
+    let secret = parts[1].clone()
+    let name = parts[2].clone()
+    let hex = !secret.is_empty()
+    for i in 0..secret.len() { if !gl_is_hex(secret.byte(i)) { hex = false } }
+    if !hex || name.is_empty() || name == ".." {
+        fail d.rest.error(core.ErrorKind.Blocked, "read a file", "this is not an uploaded file")
+    }
+    // The name in an address can be encoded already.
+    let shown = if name.contains("%") { name } else { core.segment(name) }
+    match d.rest.bytes(d.at("/uploads/${secret}/${shown}"), max_bytes, "read a file")? {
+        .Some(b) => b,
+        .None => fail d.rest.error(core.ErrorKind.Blocked, "read a file", "the file is too large to show"),
+    }
+}
+
+/// The issues and the merge requests of a search word, with the issue of its number first.
+pub fn gl_search(d: Desk, words: str) -> core.ItemSet needs { core.Web } fails { core.AdoError } {
+    let text = words.trim()
+    let found = d.list("/issues?scope=all&state=all&order_by=updated_at&search=${core.segment(text)}", "search issues")?
+    let digits = gl_trim_hashes(text)
+    let number: Option<u64> = try std.text.parse_u64(digits)
+    match number {
+        .Some(n) => {
+            if n <= 4294967295 {
+                let id = n.to_u32()
+                match try gl_raw_issue(d.clone(), id) {
+                    .Ok(value) => {
+                        let listed = false
+                        for v in found.clone() { if core.number_at(v, "/iid") == Option.Some(id) { listed = true } }
+                        if !listed {
+                            let front: Vec<std.json.Value> = [value]
+                            for v in found { front.push(v.clone()) }
+                            found = front
+                        }
+                    }
+                    .Err(error) => {
+                        if !core.is_expected(error.clone()) { fail error }
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    gl_set(d.clone(), gl_work_items(d, found))
+}
+
+/// The text without its `#` marks at the start.
+pub fn gl_trim_hashes(text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) == '#' { i += 1 }
+    text[i..].clone()
+}
+
+/// The issues that changed after `since`, and are yours or known.
+pub fn gl_changed(d: Desk, since: str, known: Vec<u32>) -> core.ItemSet needs { core.Web } fails { core.AdoError } {
+    let found = d.list("/issues?scope=all&state=all&order_by=updated_at&updated_after=${core.segment(since)}", "read changed issues")?
+    let mine: Vec<std.json.Value> = []
+    for v in found {
+        let assigned = false
+        for a in core.list_at(v.clone(), "assignees") { if d.is_me(.Some(a.clone())) { assigned = true } }
+        let iid = core.number_at(v.clone(), "/iid") ?? 0
+        if assigned || known.contains(iid) { mine.push(v.clone()) }
+    }
+    gl_set(d.clone(), gl_work_items(d, mine))
+}
+
+/// The four lists of mentions: mentioned and directly addressed, pending and done.
+pub fn gl_mention_paths() -> Vec<str> {
+    [
+        "/todos?type=Issue&action=mentioned&state=pending&per_page=100",
+        "/todos?type=Issue&action=mentioned&state=done&per_page=100",
+        "/todos?type=Issue&action=directly_addressed&state=pending&per_page=100",
+        "/todos?type=Issue&action=directly_addressed&state=done&per_page=100",
+    ].to_vec()
+}
+
+/// Where somebody mentioned you in an issue of this project, newest first, also those that are done.
+pub fn gl_mentions(d: Desk, since: i64) -> Vec<(core.WorkItem, core.ItemComment)> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let paths = gl_mention_paths()
+    let reads = std.tasks.for_n_bounded(4, core.WIDTH) { i => try d.rest.get(paths[i], "read mentions") }
+    let path = core.host_and_path(d.org()).1
+    let out: Vec<(core.WorkItem, core.ItemComment)> = []
+    for r in move reads {
+        for todo in core.list_at(r?, "") {
+            let when = core.text_at(todo.clone(), "/created_at")
+            let here = core.text_at(todo.clone(), "/project/path_with_namespace").lower() == path.lower()
+            if !here || (core.millis(when.clone()) ?? 0) < since || d.is_me(gl_sub(todo.clone(), "author")) { continue }
+            let target = match gl_sub(todo.clone(), "target") {
+                .Some(t) => t,
+                .None => continue,
+            }
+            let item = match gl_work_item(d.clone(), target) {
+                .Some(w) => w,
+                .None => continue,
+            }
+            let note = gl_after_note(core.text_at(todo.clone(), "/target_url"))
+            let said = core.ItemComment { id: gl_short(note), when: when, mine: false, source: .None, ..gl_item_comment(d.clone(), todo) }
+            out.push((item, said))
+        }
+    }
+    out.sort_by { a, b => gl_cmp_i64(gl_time_key(b.1.when.clone()), gl_time_key(a.1.when.clone())) }
+    out
+}
+
+/// The number after `#note_` in an address of a note, or 0.
+pub fn gl_after_note(url: str) -> u64 {
+    let mark = "#note_"
+    let at: Option<u64> = try url.find(mark)
+    match at {
+        .Some(i) => std.text.parse_u64(url[i + mark.len()..]) ?? 0,
+        .None => 0,
+    }
+}
+
+/// Compares two numbers.
+pub fn gl_cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+}
+
+/// The mentions of the last days.
+pub fn gl_mentions_of_days(d: Desk, days: u32) -> Vec<(core.ItemRef, core.ItemComment)> needs { core.Web, std.sys.Clock, std.tasks.Tasks } fails { core.AdoError } {
+    let out: Vec<(core.ItemRef, core.ItemComment)> = []
+    let found = gl_mentions(d, core.now_ms() - days.to_i64() * GL_DAY)?
+    for m in move found {
+        out.push((m.0.reference(), m.1))
+    }
+    out
+}
+
+/// The only word of a list, when there is exactly one non-empty word.
+pub fn gl_one(values: Vec<str>) -> Option<str> {
+    let found: Vec<str> = []
+    for v in values {
+        if !v.trim().is_empty() { found.push(v.trim()) }
+    }
+    if found.len() == 1 { Option.Some(found[0].clone()) } else { Option.None }
+}
+
+/// The issues that a filter asks for: GitLab narrows the list where it can, then the filter decides.
+pub fn gl_filter_place(d: Desk, filter: core.TaskFilter) -> core.ItemSet needs { core.Web } fails { core.AdoError } {
+    let state = match gl_one(filter.states.clone()) {
+        .Some(s) if GL_OPEN.lower().contains(s.lower()) && !GL_CLOSED.lower().contains(s.lower()) => "opened",
+        .Some(s) if GL_CLOSED.lower().contains(s.lower()) && !GL_OPEN.lower().contains(s.lower()) => "closed",
+        _ => "all",
+    }
+    let path = "/issues?scope=all&state=${state}&order_by=updated_at"
+    if !filter.text.trim().is_empty() {
+        path = "${path}&in=title&search=${core.segment(filter.text.trim())}"
+    }
+    match gl_one(filter.kinds.clone()) {
+        .Some(k) => {
+            for kind in gl_kinds() {
+                if kind.0.lower() == k.lower() {
+                    path = "${path}&issue_type=${kind.1}"
+                    break
+                }
+            }
+        }
+        .None => {}
+    }
+    let found = d.list(path, "filter issues")?
+    let cut = found.len() >= GL_CUT
+    let items: Vec<core.WorkItem> = []
+    for w in gl_work_items(d.clone(), found) {
+        if core.TaskFilter.matches(filter.clone(), w.clone()) { items.push(w.clone()) }
+    }
+    let out = gl_set(d.clone(), items)
+    out.notes = []
+    if cut {
+        out.notes.push("${core.org_name(d.org())}: only the last ${GL_CUT} changed issues were read, so there can be more.")
+    }
+    out
+}
+
+/// The items of a filter over several projects. Fails only when every project fails.
+pub fn gl_filter_tasks(found: core.Import, places: [core.Project], filter: core.TaskFilter) -> core.ItemSet needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    if core.TaskFilter.is_empty(filter.clone()) {
+        fail core.problem("Enter an assignee, tag, state, type or title word.")
+    }
+    let read = std.tasks.for_n_bounded(places.len(), core.WIDTH) { i => try gl_first(found.clone(), places[i].clone(), false, { d => try gl_filter_place(d, filter.clone()) }) }
+    let out = core.ItemSet {}
+    let failed: Vec<str> = []
+    let count = read.len()
+    for part in move read {
+        match part {
+            .Ok(p) => {
+                for i in p.0.items { out.items.push(i.clone()) }
+                for r in p.0.rows { out.rows.push(r.clone()) }
+                for n in p.0.notes { out.notes.push(n.clone()) }
+                out.reader = p.0.reader.clone()
+            }
+            .Err(e) => failed.push(e.text.clone()),
+        }
+    }
+    if count > 0 && failed.len() == count { fail core.problem(std.text.join(failed, "; ")) }
+    for f in failed { out.notes.push(f.clone()) }
+    out
+}
+
+/// One of the three kinds of link to look for: by the item, by the merge request, or by the number alone.
+pub fn gl_any_item(d: Desk, id: u32) -> Option<core.WorkItem> needs { core.Web } fails { core.AdoError } {
+    match gl_gone(try gl_raw_issue(d.clone(), id)) {
+        .Ok(Option.Some(v)) => gl_work_item(d, v),
+        .Ok(Option.None) => Option.None,
+        .Err(e) => fail e,
+    }
+}
+
+/// A read that gives nothing when GitLab says the thing is not there.
+pub fn gl_gone(move result: Result<std.json.Value, core.AdoError>) -> Result<Option<std.json.Value>, core.AdoError> {
+    match result {
+        .Ok(v) => .Ok(Option.Some(v)),
+        .Err(e) => if e.kind is core.ErrorKind.NotFound { .Ok(Option.None) } else { .Err(e) },
+    }
+}
+
+/// The merge request with this number, as a pull request, or nothing.
+pub fn gl_any_pr(d: Desk, id: u32) -> Option<core.PullRequest> needs { core.Web } fails { core.AdoError } {
+    match gl_gone(try gl_raw_merge_request(d.clone(), id))? {
+        .Some(value) => {
+            let vote = my_vote(d.clone(), value.clone())
+            pull_request(d, value, vote)
+        }
+        .None => Option.None,
+    }
+}
+
+/// The items and the merge requests with this number, in one project.
+pub fn gl_any_org(found: core.Import, org: str, id: u32, item: bool, pull: bool) -> (Result<Option<core.WorkItem>, core.Problem>, Result<Option<core.PullRequest>, core.Problem>) needs { core.Web, std.tasks.Tasks } {
+    let place = core.Project { org: org.clone(), project: "", account: "" }
+    let items: Result<Option<core.WorkItem>, core.Problem> = if item {
+        match try gl_first(found.clone(), place.clone(), false, { d => try gl_any_item(d, id) }) {
+            .Ok(pair) => .Ok(pair.0),
+            .Err(e) => .Err(e),
+        }
+    } else { .Ok(Option.None) }
+    let prs: Result<Option<core.PullRequest>, core.Problem> = if pull {
+        match try gl_first(found, place, true, { d => try gl_any_pr(d, id) }) {
+            .Ok(pair) => .Ok(pair.0),
+            .Err(e) => .Err(e),
+        }
+    } else { .Ok(Option.None) }
+    (items, prs)
+}
+
+/// An issue or merge request by its number, in one project or in all of them.
+pub fn gl_any(found: core.Import, move link: core.Link) -> core.Matches needs { core.Web, std.tasks.Tasks } {
+    let (only, id, item, pull): (Option<str>, u32, bool, bool) = match link {
+        core.Link.Item { org, id } => (Option.Some(org), id, true, false),
+        core.Link.Pr { org, id } => (Option.Some(org), id, false, true),
+        core.Link.Bare(id) => (Option.None, id, true, true),
+    }
+    let orgs: Vec<str> = []
+    for c in found.connections {
+        let wanted = match only.clone() {
+            .Some(o) => core.same_text(o, c.org.clone()),
+            .None => true,
+        }
+        let known = false
+        for o in orgs.clone() { if core.same_text(o, c.org.clone()) { known = true } }
+        if wanted && !known { orgs.push(c.org.clone()) }
+    }
+    let out = core.Matches {}
+    if orgs.is_empty() {
+        let name = match only.clone() {
+            .Some(o) => core.org_name(o),
+            .None => "GitLab",
+        }
+        out.notes.push("no token for ${name}. Add it in Accounts.")
+    }
+    let parts = std.tasks.for_n_bounded(orgs.len(), core.WIDTH) { i => gl_any_org(found.clone(), orgs[i].clone(), id, item, pull) }
+    for i in 0..orgs.len() {
+        let empty = true
+        match parts[i].0.clone() {
+            .Ok(Option.Some(w)) => {
+                empty = false
+                out.items.push(w.clone())
+            }
+            .Ok(Option.None) => {}
+            .Err(e) => out.notes.push(e.text.clone()),
+        }
+        match parts[i].1.clone() {
+            .Ok(Option.Some(p)) => {
+                empty = false
+                out.prs.push(p.clone())
+            }
+            .Ok(Option.None) => {}
+            .Err(e) => out.notes.push(e.text.clone()),
+        }
+        if empty && out.notes.is_empty() {
+            out.notes.push("${core.org_name(orgs[i])} has no ${id}, or it is hidden from your accounts")
+        }
+    }
+    if only is .None && (!out.items.is_empty() || !out.prs.is_empty()) { out.notes = [] }
+    out
+}
+
+/// The time of a number of days ago, as a date and a time.
+pub fn gl_since_days(days: i64) -> str needs { std.sys.Clock } {
+    core.iso_at(core.now_ms() - days * GL_DAY)
+}
+
+/// The text before and after the first slash, or nothing without a slash.
+pub fn gl_split_once_slash(text: str) -> Option<(str, str)> {
+    let at: Option<u64> = try text.find("/")
+    match at {
+        .Some(i) => Option.Some((text[0..i].clone(), text[i + 1..].clone())),
+        .None => Option.None,
+    }
+}
+
+/// The parts of a path, split at its slashes. Empty parts are kept.
+pub fn gl_split_slashes(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let rest = text.clone()
+    loop_parts(rest, parts)
+}
+
+/// Helper that splits a path text at each slash into the list.
+pub fn loop_parts(rest: str, move parts: Vec<str>) -> Vec<str> {
+    let cur = rest.clone()
+    let done = false
+    while !done {
+        let at: Option<u64> = try cur.find("/")
+        match at {
+            .Some(i) => {
+                parts.push(cur[0..i].clone())
+                cur = cur[i + 1..].clone()
+            }
+            .None => {
+                parts.push(cur.clone())
+                done = true
+            }
+        }
+    }
+    parts
+}
+
+/// A hexadecimal digit, as a byte.
+pub fn gl_is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}

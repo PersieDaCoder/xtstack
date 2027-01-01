@@ -1,0 +1,435 @@
+/// Ported from `work_items/read_item_lists.rs`.
+namespace core
+
+
+/// The most items that one list shows.
+pub const WORK_ITEM_LIMIT: u64 = 500
+
+/// A kept work item is read again only after this long, as in the Rust app.
+pub const ITEMS_KEPT_MS: i64 = 600000
+
+pub const MINE_QUERY: str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.AssignedTo] = @Me AND [System.State] NOT IN ('Closed', 'Removed') ORDER BY [System.ChangedDate] DESC"
+
+pub const RECENT_QUERY: str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project ORDER BY [System.ChangedDate] DESC"
+
+/// The fields that a list reads. Home reads the same ones, so that both share one kept copy of an item.
+pub fn work_item_fields() -> Vec<str> {
+    [
+        "System.WorkItemType",
+        "System.Title",
+        "System.State",
+        "System.TeamProject",
+        "System.AssignedTo",
+        "System.IterationPath",
+        "System.AreaPath",
+        "System.Tags",
+        "Microsoft.VSTS.Common.Priority",
+        "System.CreatedDate",
+        "System.ChangedDate",
+        "System.Description",
+        "Microsoft.VSTS.Common.AcceptanceCriteria",
+        "Microsoft.VSTS.Scheduling.RemainingWork",
+        "Microsoft.VSTS.Scheduling.OriginalEstimate",
+        "Microsoft.VSTS.Scheduling.StartDate",
+        "Microsoft.VSTS.Scheduling.FinishDate",
+    ].to_vec()
+}
+
+/// User-entered filter for finding work items across configured projects.
+@derive(Eq)
+pub struct TaskFilter {
+    pub assignees: Vec<str> = []
+    pub tags: Vec<str> = []
+    pub states: Vec<str> = []
+    pub kinds: Vec<str> = []
+    pub text: str = ""
+}
+
+pub struct Items {
+    pub values: Vec<std.json.Value>
+    /// The fields arrived, the links did not.
+    pub links_failed: Option<AdoError>
+}
+
+/// The work item lists of the readers that answered.
+pub struct ItemLists {
+    pub items: Vec<WorkItem> = []
+    /// Organization and project of each list that did not come. An empty project is all of the organization.
+    pub missing: Vec<(str, str)> = []
+    /// Worth another try soon. Not after a refusal.
+    pub again: bool = false
+}
+
+/// A work item as it is kept for a few minutes: the value and the time it was read (wall clock, ms).
+@derive(std.Json)
+pub struct HeldItem { pub id: u64, pub at: i64, pub value: std.json.Value }
+
+@derive(std.Json)
+pub struct HeldItems { pub entries: Vec<HeldItem> = [] }
+
+/// True when the category is empty, or when any selected value matches. Values inside one
+/// category are ORed together; callers AND the categories together.
+priv fn any_value_matches(values: [str], want: (str) -> bool) -> bool {
+    let any: bool = false
+    for value in values {
+        let value = value.trim()
+        if value.is_empty() { continue }
+        any = true
+        if want(value) { return true }
+    }
+    !any
+}
+
+priv fn tag_has(value: str, wanted: str) -> bool { value.lower().contains(wanted.trim().lower()) }
+
+priv fn all_blank(values: [str]) -> bool { !values.any { v => !v.trim().is_empty() } }
+
+pub fn TaskFilter.is_empty(f: TaskFilter) -> bool {
+    all_blank(f.assignees) && all_blank(f.tags) && all_blank(f.states) && all_blank(f.kinds) && f.text.trim().is_empty()
+}
+
+/// Local matching used by the demo data and tests.
+pub fn TaskFilter.matches(f: TaskFilter, item: WorkItem) -> bool {
+    let item_tags: Vec<str> = []
+    for t in item.tags.split(";") {
+        let s = t.trim()
+        if !s.is_empty() { item_tags.push(s.clone()) }
+    }
+    let tag_values: Vec<str> = []
+    for t in f.tags {
+        for part in t.split(";") { tag_values.push(part.clone()) }
+    }
+    any_value_matches(f.assignees, { wanted => tag_has(item.assigned_to, wanted) })
+        && any_value_matches(tag_values, { wanted => item_tags.any { tag => tag_has(tag, wanted) } })
+        && any_value_matches(f.states, { wanted => tag_has(item.state, wanted) })
+        && any_value_matches(f.kinds, { wanted => tag_has(item.kind, wanted) })
+        && (f.text.trim().is_empty() || tag_has(item.title, f.text))
+}
+
+
+/// A zero-RC buffer of the values (the JSON value types take `buf`).
+priv fn values_buf(move items: Vec<std.json.Value>) -> buf<std.json.Value> {
+    let b: buf<std.json.Value> = std.buf.new()
+    for x in items.clone() { std.buf.push(mut b, x.clone()) }
+    b
+}
+
+/// A zero-RC buffer of the keys of an object.
+priv fn keys_buf(move items: Vec<str>) -> buf<str> {
+    let b: buf<str> = std.buf.new()
+    for x in items.clone() { std.buf.push(mut b, x.clone()) }
+    b
+}
+
+/// A JSON object with the given members, in order.
+pub fn json_object_of(keys: [str], move values: Vec<std.json.Value>) -> std.json.Value {
+    let ks: Vec<str> = []
+    for k in keys { ks.push(k.clone()) }
+    std.json.Value.Object { keys: keys_buf(ks), values: values_buf(values) }
+}
+
+/// A JSON array of text.
+pub fn json_text_list(items: [str]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for s in items { out.push(std.json.Value.Str { value: s.clone() }) }
+    std.json.Value.List { items: values_buf(out) }
+}
+
+/// The unsigned number at the path, or nothing.
+pub fn u64_at(v: std.json.Value, path: str) -> Option<u64> {
+    let .Some(found) = value_at(v, path) else { return .None }
+    found.as_u64()
+}
+
+/// The part of the value at the path, or null.
+pub fn part_of(v: std.json.Value, path: str) -> std.json.Value {
+    if value_at(v, path) is .Some(found) { found.to_owned() } else { .Null }
+}
+
+/// The ids of `query`, in the order that Azure DevOps gives them.
+pub fn wiql(session: Session, query: str, top: u64) -> Vec<u64> needs { Web } fails { AdoError } {
+    let url = "${BASE}/${session.connection.org}/${segment(session.connection.project)}/_apis/wit/wiql?$$top=${top}&api-version=7.1"
+    let body = json_object_of(["query"], [std.json.Value.Str { value: query.clone() }].to_vec())
+    let reply = session.client.post_read(url, body, "query work items", WORK)?
+    let ids: Vec<u64> = []
+    for w in list_at(reply, "workItems") {
+        if u64_at(w, "id") is .Some(id) { ids.push(id) }
+    }
+    ids
+}
+
+/// The work items of `ids` with the given fields, in the order of `ids`.
+pub fn batch(session: Session, ids: [u64], fields: [str], operation: str) -> Vec<std.json.Value> needs { Web } fails { AdoError } {
+    batch_with(session, ids, "fields", json_text_list(fields), operation)?
+}
+
+/// The same read with another member in the body (`fields` or `$expand`). Nulls are left out.
+pub fn batch_with(session: Session, ids: [u64], key: str, ask: std.json.Value, operation: str) -> Vec<std.json.Value> needs { Web } fails { AdoError } {
+    let url = "${BASE}/${session.connection.org}/_apis/wit/workitemsbatch?api-version=7.1"
+    let items: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = std.num.min(at + PAGE, ids.len())
+        let chunk: Vec<std.json.Value> = []
+        for i in at..end { chunk.push(std.json.Value.from_u64(ids[i])) }
+        let body = json_object_of(["ids", "errorPolicy", key.clone()], [std.json.Value.List { items: values_buf(chunk) }, std.json.Value.Str { value: "omit" }, ask.clone()].to_vec())
+        let reply = session.client.post_read(url, body, operation, WORK)?
+        for v in list_at(reply, "value") {
+            if !(v is .Null) { items.push(v.clone()) }
+        }
+        at = end
+    }
+    items
+}
+
+/// Work items in the order of `ids`, with their links when `links` is set. An item read a short time
+/// ago is only read again when its revision moved, so a quiet list costs one small request instead of
+/// every field of every item.
+pub fn current_items(session: Session, ids: [u64], fields: [str], links: bool, operation: str) -> Items needs { Web, std.sys.Clock } fails { AdoError } {
+    let topic = if links { "linked items" } else { "items" }
+    let key = "${session.client.org}/${session.connection.project}".lower()
+    let held: Vec<HeldItem> = []
+    if Web.recall(topic, key, session.client.token) is .Some(kept) {
+        let decoded: Result<HeldItems, std.json.Bad> = try std.json.decode<HeldItems>(kept)
+        if decoded is .Ok(h) { held = h.entries }
+    }
+    let now = now_ms()
+    let check: Vec<u64> = []
+    for id in ids {
+        if held_entry(held, id, now) is .Some(_) { check.push(id) }
+    }
+    let revisions: Map<u64, u64> = Map.new()
+    for v in batch(session, check, ["System.Rev"], operation)? {
+        if u64_at(v, "id") is .Some(id) {
+            if u64_at(v, "rev") is .Some(rev) { revisions.insert(id, rev) }
+        }
+    }
+    let found: Vec<HeldItem> = []
+    let wanted: Vec<u64> = []
+    for id in ids {
+        let handled = false
+        if held_entry(held, id, now) is .Some(entry) {
+            if revisions.lookup(id) is .Some(rev) && u64_at(entry.value, "rev") == .Some(rev) {
+                found.push(entry)
+                handled = true
+            } else if !revisions.contains(id) {
+                handled = true
+            }
+        }
+        if !handled { wanted.push(id) }
+    }
+    let read: Vec<std.json.Value> = batch(session, wanted, fields, operation)?
+    let links_failed: Option<AdoError> = .None
+    if links {
+        let linked: Result<Vec<std.json.Value>, AdoError> = try batch_with(session, wanted, "$$expand", std.json.Value.Str { value: "Relations" }, "read links of work items")
+        if linked is .Ok(items) {
+            let relations: Map<u64, std.json.Value> = Map.new()
+            for v in items {
+                if u64_at(v, "id") is .Some(id) { relations.insert(id, part_of(v, "relations")) }
+            }
+            let joined: Vec<std.json.Value> = []
+            for value in read {
+                let id = u64_at(value, "id") ?? 0
+                if relations.lookup(id) is .Some(rel) { joined.push(with_member(value.clone(), "relations", rel)) } else { joined.push(value.clone()) }
+            }
+            read = joined
+        } else if linked is .Err(error) {
+            links_failed = .Some(error)
+        }
+    }
+    let stamp = now_ms()
+    for value in read {
+        if u64_at(value, "id") is .Some(id) {
+            found.retain { h => h.id != id }
+            found.push(HeldItem { id, at: stamp, value: value.clone() })
+        }
+    }
+    let values: Vec<std.json.Value> = []
+    for id in ids {
+        if held_entry(found, id, stamp) is .Some(h) { values.push(h.value) }
+    }
+    // Without the links the answer is not complete: read it all again the next time.
+    if links_failed is .None {
+        Web.remember(topic, key, session.client.token, ITEMS_KEPT_MS, std.json.encode(HeldItems { entries: found }))
+    }
+    Items { values, links_failed }
+}
+
+/// The kept item with this id, if it was read less than ITEMS_KEPT_MS ago.
+priv fn held_entry(held: [HeldItem], id: u64, now: i64) -> Option<HeldItem> {
+    for h in held {
+        if h.id == id && now - h.at < ITEMS_KEPT_MS { return .Some(h.clone()) }
+    }
+    .None
+}
+
+/// A copy of the object with the member set (added or replaced). A value that is not an object is returned as it is.
+priv fn with_member(move v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match move v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            let done = false
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    ks.push(keys[i].clone())
+                    vs.push(value.clone())
+                    done = true
+                } else {
+                    ks.push(keys[i].clone())
+                    vs.push(values[i].clone())
+                }
+            }
+            if !done {
+                ks.push(key.clone())
+                vs.push(value.clone())
+            }
+            std.json.Value.Object { keys: keys_buf(ks), values: values_buf(vs) }
+        },
+        other => other,
+    }
+}
+
+/// The work item of a batch or a detail reply. `.None` when it has no id.
+pub fn work_item(session: Session, value: std.json.Value) -> Option<WorkItem> {
+    let .Some(id) = number_at(value, "id") else { return .None }
+    let fields = part_of(value, "fields")
+    let project = text_at(fields, "System.TeamProject")
+    let assigned = part_of(fields, "System.AssignedTo")
+    let assigned_to: str = if assigned.as_str() is .Some(s) { s } else { text_at(assigned, "displayName") }
+    let priority: Option<u32> = number_at(fields, "Microsoft.VSTS.Common.Priority")
+    .Some(WorkItem {
+        org: session.connection.org.clone(),
+        project: if project.is_empty() { session.connection.project.clone() } else { project },
+        account: session.identity.sign_in_name.clone(),
+        id,
+        rev: number_at(value, "rev") ?? 0,
+        kind: text_at(fields, "System.WorkItemType"),
+        title: text_at(fields, "System.Title"),
+        state: text_at(fields, "System.State"),
+        assigned_to,
+        iteration: text_at(fields, "System.IterationPath"),
+        area: text_at(fields, "System.AreaPath"),
+        tags: text_at(fields, "System.Tags"),
+        priority,
+        created: text_at(fields, "System.CreatedDate"),
+        changed: text_at(fields, "System.ChangedDate"),
+        description_html: text_at(fields, "System.Description"),
+        acceptance_html: text_at(fields, "Microsoft.VSTS.Common.AcceptanceCriteria"),
+        remaining_work: hours_at(fields, "Microsoft.VSTS.Scheduling.RemainingWork"),
+        original_estimate: hours_at(fields, "Microsoft.VSTS.Scheduling.OriginalEstimate"),
+        start_date: str_at_opt(fields, "Microsoft.VSTS.Scheduling.StartDate"),
+        finish_date: str_at_opt(fields, "Microsoft.VSTS.Scheduling.FinishDate"),
+    })
+}
+
+/// The text at the path, or nothing when it is not a text.
+pub fn str_at_opt(v: std.json.Value, path: str) -> Option<str> {
+    let .Some(found) = value_at(v, path) else { return .None }
+    found.as_str()
+}
+
+priv fn hours_at(v: std.json.Value, path: str) -> Option<Hours> {
+    let .Some(found) = value_at(v, path) else { return .None }
+    let .Some(n) = found.as_f64() else { return .None }
+    Hours.new(std.num.max(n, 0.0))
+}
+
+/// The work items of the project that are assigned to me, with a sync of the changes when the cache keeps them.
+pub fn my_work_items(session: Session) -> (Vec<WorkItem>, Vec<AdoError>) needs { Web, std.sys.Clock } {
+    let followed = follow(session)
+    let errors: Vec<AdoError> = []
+    let ids: Vec<u64> = []
+    let listed: Result<Vec<u64>, AdoError> = try wiql_since(session, followed, MINE_QUERY, "", WORK_ITEM_LIMIT)
+    if listed is .Err(error) { return (Vec.new(), [error.clone()].to_vec()) }
+    ids = listed.ok() ?? []
+    if ids.len() >= WORK_ITEM_LIMIT {
+        let hint = "showing only the ${WORK_ITEM_LIMIT} most recently changed items"
+        errors.push(session.client.error(.Unexpected, "query work items", hint))
+    }
+    let out: Vec<WorkItem> = []
+    let fields = work_item_fields()
+    if followed is .Some(_) {
+        // The fields of Home too, so that both share one kept copy of an item.
+        fields.push("System.CommentCount")
+        fields.push("Microsoft.VSTS.Common.StateChangeDate")
+        let read: Result<Vec<std.json.Value>, AdoError> = try batch_since(session, followed, ids, fields, "read work items")
+        if read is .Err(error) {
+            errors.push(error.clone())
+            return (Vec.new(), errors)
+        }
+        for v in read.ok() ?? [] {
+            if work_item(session, v) is .Some(w) { out.push(w) }
+        }
+    } else {
+        let items: Result<Items, AdoError> = try current_items(session, ids, fields, false, "read work items")
+        if items is .Err(error) {
+            errors.push(error.clone())
+            return (Vec.new(), errors)
+        }
+        let got = items.ok() ?? Items { values: Vec.new(), links_failed: .None }
+        for v in got.values {
+            if work_item(session, v) is .Some(w) { out.push(w) }
+        }
+    }
+    (out, errors)
+}
+
+/// The names of the projects of the organization. Kept for a few minutes.
+pub fn projects(session: Session) -> Vec<str> needs { Web } {
+    remembered(session.client, "projects", "", PROJECTS_KEPT, { =>
+        let names: Vec<str> = []
+        let asked: Result<std.json.Value, AdoError> = try session.client.get_json("${BASE}/${session.connection.org}/_apis/projects?$$top=${PAGE}&api-version=7.1", "list projects", "Project and Team (read)")
+        if asked is .Ok(reply) {
+            for p in list_at(reply, "value") {
+                let name = text_at(p, "name")
+                if !name.is_empty() { names.push(name) }
+            }
+        }
+        names
+    })
+}
+
+/// The work items of the PATs that are not in `skip` (the readers that are left alone), newest first. The items of
+/// each PAT are read at the same time. The lists that did not come are named in `missing`.
+pub fn load_items_with(found: Import, skip: [str]) -> ItemLists needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let held: Vec<Connection> = []
+    let connections: Vec<Connection> = []
+    for c in found.connections.clone() {
+        let r = reader(c.org.clone(), c.key.clone())
+        let skipped = skip.any { s => s == r }
+        if skipped { held.push(c.clone()) } else { connections.push(c.clone()) }
+    }
+    let errors: Vec<AdoError> = []
+    let live = sessions(connections.clone(), mut errors)
+    let again: bool = errors.any { e => !is_refused(e.clone()) }
+    let missing: Vec<(str, str)> = []
+    for c in held { missing.push((c.org.clone(), c.project.clone())) }
+    for c in connections {
+        let signed = live.any { s => s.connection.key == c.key && same_text(s.connection.org, c.org) }
+        if !signed { missing.push((c.org.clone(), c.project.clone())) }
+    }
+    let reads: Vec<(Vec<WorkItem>, Vec<AdoError>)> = std.tasks.for_n_bounded(live.len(), WIDTH) { i => my_work_items(live[i].clone()) }
+    let seen: Set<(str, u32)> = Set.new()
+    let items: Vec<WorkItem> = []
+    let again_all = again
+    for i in 0..live.len() {
+        let session = live[i].clone()
+        let (got, failed_all) = reads[i].clone()
+        let quiet = !is_routed(found.routes.clone(), session.clone(), false)
+        let failed: Vec<AdoError> = []
+        for e in failed_all {
+            let keep = (!quiet || !is_expected(e.clone())) && (!(e.kind is .Unexpected) || got.is_empty())
+            if keep { failed.push(e.clone()) }
+        }
+        if !failed.is_empty() {
+            missing.push((session.connection.org.clone(), session.connection.project.clone()))
+            again_all = again_all || failed.any { e => !is_refused(e.clone()) }
+        }
+        for w in got {
+            if seen.insert((w.org.lower(), w.id)) { items.push(w.clone()) }
+        }
+    }
+    items.sort_by { a, b => if a.changed > b.changed { .Less } else if a.changed == b.changed { .Equal } else { .Greater } }
+    ItemLists { items, missing, again: again_all }
+}

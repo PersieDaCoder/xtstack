@@ -1,0 +1,77 @@
+namespace core
+
+priv fn wd_place() -> Project { Project { org: "contoso", project: "Alpha", account: "ana@x.com" } }
+
+priv fn wd_error(kind: ErrorKind, unsure: bool) -> WriteError {
+    WriteError.Ado(AdoError { kind, unsure, ..no_account(wd_place()) })
+}
+
+priv fn wd_found(move connections: Vec<Connection>, move routes: Vec<Place>) -> Import { Import { connections, routes } }
+
+priv fn wd_pat(project: str, token: str, account: Option<str>) -> Connection {
+    Connection { key: project.clone(), org: "Contoso", project: project.clone(), token: Secret.new(token.clone()), account: account.clone() }
+}
+
+priv fn wd_who(name: str) -> FakeReply {
+    FakeReply { body: "{\"authenticatedUser\":{\"id\":\"1\",\"providerDisplayName\":\"N\",\"properties\":{\"Account\":{\"$$value\":\"$name\"}}}}" }
+}
+
+test "a batch keeps done rows and looks for unsure ones before it sends" {
+    let sent: Vec<u32> = []
+    let before: Vec<Row<u32>> = [.Done(10), .Unsure(wd_error(.Network, true)), .Unsure(wd_error(.Network, true)), .NotSent]
+    let rows = each([1u32, 2, 3, 4], move before, { job => if job == 2 { .Ok(.Some(20)) } else { .Ok(.None) } }, { job => sent.push(job); .Ok(job * 10) })?
+    assert rows == [.Done(10), .Done(20), .Done(30), .Done(40)]
+    assert sent == [3, 4]
+}
+
+test "a batch stops after an error that stops and goes on after one that does not" {
+    let none: Vec<Row<u32>> = []
+    let soft = each([1u32, 2], none.clone(), { _j => .Ok(.None) }, { job => if job == 1 { .Err(wd_error(.Rejected, false)) } else { .Ok(job) } })?
+    assert soft == [.Failed(wd_error(.Rejected, false)), .Done(2)]
+    let hard = each([1u32, 2], none.clone(), { _j => .Ok(.None) }, { _j => .Err(wd_error(.Throttled, false)) })?
+    assert hard == [.Failed(wd_error(.Throttled, false)), .NotSent]
+    let unsure = each([1u32, 2], none.clone(), { _j => .Ok(.None) }, { _j => .Err(wd_error(.Network, true)) })?
+    assert unsure == [.Unsure(wd_error(.Network, true)), .NotSent]
+}
+
+test "a batch refuses rows of another batch" {
+    let before: Vec<Row<u32>> = [.NotSent]
+    let got: Result<Vec<Row<u32>>, WriteError> = try each([1u32, 2], move before, { _j => .Ok(.None) }, { job => .Ok(job) })
+    assert got == .Err(WriteError.Plan(.Rows))
+}
+
+test "the log says what a write is about without its text" {
+    let pr = PrKey { place: wd_place(), repo: "web", id: 7 }
+    let spot = Spot { place: wd_place(), id: 5 }
+    assert Write.Vote { pr: pr.clone(), seen: 1, vote: .Waiting }.about() == ("pull request 7", ["vote Waiting"].to_vec())
+    assert Write.Thread { pr: pr.clone(), thread: 3, status: .Fixed }.about() == ("pull request 7", ["thread 3 Fixed"].to_vec())
+    assert Write.Comment { spot, html: "secret" }.about() == ("item 5", ["comment"].to_vec())
+    assert Write.Finish { pr: pr.clone(), how: .Abandon }.writing_as() == "Writing as ana@x.com to contoso"
+    assert Write.Finish { pr, how: .Abandon }.is_code()
+}
+
+test "another account than the routed one does not write and sends nothing" {
+    provide { Web.Fake([], []) } {
+        let d = Pens { found: wd_found([wd_pat("Alpha", "t1", .None)], [Place { org: "contoso", project: "alpha", work: .Some("bo@x.com"), code: .Some("ana@x.com") }]) }
+        let got: Result<Session, WriteError> = try d.pen(wd_place(), false)
+        assert got is .Err(.Plan(.WrongAccount { .. }))
+        assert FakeWeb.asked().is_empty()
+    }
+}
+
+test "the pen of the same project is tried first and each PAT once" {
+    provide { Web.Fake([wd_who("bo@x.com"), wd_who("ANA@x.com")], []) } {
+        let d = Pens { found: wd_found([wd_pat("Beta", "t2", .None), wd_pat("Alpha", "t1", .None), wd_pat("Gamma", "t1", .None)], []) }
+        let session = d.pen(wd_place(), true)?
+        assert session.connection.project == "Beta"
+        assert FakeWeb.asked().len() == 2
+    }
+}
+
+test "without a PAT of the account the write names the place" {
+    provide { Web.Fake([], []) } {
+        let d = Pens { found: wd_found([wd_pat("Alpha", "t1", .Some("bo@x.com"))], []) }
+        let got: Result<Session, WriteError> = try d.reader(wd_place())
+        assert got is .Err(.Ado(e)) && e.kind is .NoAccount && e.target == "Alpha"
+    }
+}

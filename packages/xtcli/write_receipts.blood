@@ -1,0 +1,325 @@
+namespace xtcli
+
+// The receipts of the writes: what a write did, as the JSON of the data envelope and as the human text.
+// The Markdown of GitHub and GitLab text needs the connector dispatch, which comes with the next wave.
+
+/// The paragraphs of a plain text: each line that is not blank in its own escaped <p>. A text with no such
+/// line is escaped whole.
+priv fn receipt_paragraphs(text: str) -> str {
+    let out: str = ""
+    for line in text.lines() {
+        if line.trim().len() > 0 {
+            out.push("<p>")
+            out.push(core.html_escape(line.trim_end()))
+            out.push("</p>")
+        }
+    }
+    if out.len() == 0 {
+        out.push(core.html_escape(text))
+    }
+    out
+}
+
+/// The HTML of typed text. Azure DevOps and Jira keep HTML, so plain lines become paragraphs; the HTML of
+/// GitHub and GitLab Markdown is not ported yet and fails here instead of guessing.
+pub fn html_from_text(org: str, text: str) -> str fails { core.Problem } {
+    let trimmed: str = text.trim()
+    if trimmed.starts_with("<") && trimmed.ends_with(">") {
+        return trimmed.clone()
+    }
+    match core.Provider.of(org) {
+        core.Provider.AzureDevOps => receipt_paragraphs(text),
+        core.Provider.Jira => receipt_paragraphs(text),
+        _ => fail core.Problem { text: "Markdown text for ${org} is not ported to Blood yet. Use HTML (start it with < and end it with >)." },
+    }
+}
+
+/// One JSON object from its pairs, each already encoded as JSON text: the keys are given in sorted order.
+priv fn receipt_object(pairs: Vec<str>) -> str {
+    "{${std.text.join(pairs, ",")}}"
+}
+
+/// One JSON array from its items, each already encoded.
+priv fn receipt_array(items: Vec<str>) -> str {
+    "[${std.text.join(items, ",")}]"
+}
+
+/// One key and its encoded value.
+priv fn receipt_pair(key: str, encoded: str) -> str {
+    "${std.json.encode(key)}:${encoded}"
+}
+
+/// A text as a JSON string.
+priv fn receipt_text(text: str) -> str {
+    std.json.encode(text)
+}
+
+/// A record or a text that the command holds as Option: its encoded value, or null.
+priv fn receipt_option_person(person: Option<core.Person>) -> str {
+    match person {
+        .Some(p) => std.json.encode(p),
+        .None => "null",
+    }
+}
+
+/// The JSON of one row of a list of work items.
+priv fn receipt_item_row(row: core.Row<core.WorkItem>) -> str {
+    match row {
+        core.Row.Done(item) => receipt_object(["${receipt_pair("item", std.json.encode(item))}", receipt_pair("status", receipt_text("done"))]),
+        core.Row.Failed(error) => receipt_object([receipt_pair("error", receipt_text("${error}")), receipt_pair("status", receipt_text("failed"))]),
+        core.Row.Unsure(error) => receipt_object([receipt_pair("error", receipt_text("${error}")), receipt_pair("status", receipt_text("unsure"))]),
+        core.Row.NotSent => receipt_object([receipt_pair("status", receipt_text("not_sent"))]),
+    }
+}
+
+/// The JSON of one row of a list of ids (links and review notes).
+priv fn receipt_id_row(row: core.Row<u32>) -> str {
+    match row {
+        core.Row.Done(id) => receipt_object([receipt_pair("id", "${id}"), receipt_pair("status", receipt_text("done"))]),
+        core.Row.Failed(error) => receipt_object([receipt_pair("error", receipt_text("${error}")), receipt_pair("status", receipt_text("failed"))]),
+        core.Row.Unsure(error) => receipt_object([receipt_pair("error", receipt_text("${error}")), receipt_pair("status", receipt_text("unsure"))]),
+        core.Row.NotSent => receipt_object([receipt_pair("status", receipt_text("not_sent"))]),
+    }
+}
+
+/// The JSON of the vote row of a review.
+priv fn receipt_vote_row(row: core.Row<core.Vote>) -> str {
+    match row {
+        core.Row.Done(vote) => receipt_object([receipt_pair("status", receipt_text("done")), receipt_pair("vote", std.json.encode(vote))]),
+        core.Row.Failed(error) => receipt_object([receipt_pair("error", receipt_text("${error}")), receipt_pair("status", receipt_text("failed"))]),
+        core.Row.Unsure(error) => receipt_object([receipt_pair("error", receipt_text("${error}")), receipt_pair("status", receipt_text("unsure"))]),
+        core.Row.NotSent => receipt_object([receipt_pair("status", receipt_text("not_sent"))]),
+    }
+}
+
+/// Whether every note and the vote (when there is one) are done.
+priv fn receipt_review_complete(report: core.ReviewReport) -> bool {
+    let notes_done: bool = true
+    for row in report.notes {
+        if !(row is core.Row.Done(_)) {
+            notes_done = false
+        }
+    }
+    let vote_done: bool = match report.vote {
+        .Some(row) => row is core.Row.Done(_),
+        .None => true,
+    }
+    notes_done && vote_done
+}
+
+/// The JSON of one review: its notes, its vote (null when there is none) and whether it is complete.
+priv fn receipt_review_value(report: core.ReviewReport) -> str {
+    let notes: Vec<str> = Vec.new<str>()
+    for row in report.notes {
+        notes.push(receipt_id_row(row))
+    }
+    let vote: str = match report.vote {
+        .Some(row) => receipt_vote_row(row),
+        .None => "null",
+    }
+    let complete: str = if receipt_review_complete(report) { "true" } else { "false" }
+    receipt_object([
+        receipt_pair("complete", complete),
+        receipt_pair("kind", receipt_text("review")),
+        receipt_pair("notes", receipt_array(notes)),
+        receipt_pair("vote", vote),
+    ])
+}
+
+/// The JSON text of a receipt: an object with a kind and the receipt's data. Its keys are in sorted order.
+pub fn receipt_value(receipt: core.Receipt) -> str {
+    match receipt {
+        core.Receipt.Item { item, notes } => {
+            let texts: Vec<str> = Vec.new<str>()
+            for note in notes {
+                texts.push(receipt_text(note))
+            }
+            receipt_object([
+                receipt_pair("item", std.json.encode(item)),
+                receipt_pair("kind", receipt_text("item")),
+                receipt_pair("notes", receipt_array(texts)),
+            ])
+        }
+        core.Receipt.Items(rows) => {
+            let items: Vec<str> = Vec.new<str>()
+            for row in rows {
+                items.push(receipt_item_row(row))
+            }
+            receipt_object([receipt_pair("items", receipt_array(items)), receipt_pair("kind", receipt_text("items"))])
+        }
+        core.Receipt.Comment(comment) => receipt_object([receipt_pair("comment", std.json.encode(comment)), receipt_pair("kind", receipt_text("comment"))]),
+        core.Receipt.Gone(id) => receipt_object([receipt_pair("id", "${id}"), receipt_pair("kind", receipt_text("gone"))]),
+        core.Receipt.Restored(id) => receipt_object([receipt_pair("id", "${id}"), receipt_pair("kind", receipt_text("restored"))]),
+        core.Receipt.File(file) => receipt_object([receipt_pair("file", std.json.encode(file)), receipt_pair("kind", receipt_text("file"))]),
+        core.Receipt.Review(report) => receipt_review_value(report),
+        core.Receipt.Vote(vote) => receipt_object([receipt_pair("kind", receipt_text("vote")), receipt_pair("vote", std.json.encode(vote))]),
+        core.Receipt.Thread(status) => receipt_object([receipt_pair("kind", receipt_text("thread")), receipt_pair("status", std.json.encode(status))]),
+        core.Receipt.Links(links) => {
+            let rows: Vec<str> = Vec.new<str>()
+            for row in links {
+                rows.push(receipt_id_row(row))
+            }
+            receipt_object([receipt_pair("kind", receipt_text("links")), receipt_pair("links", receipt_array(rows))])
+        }
+        core.Receipt.Pr(pr) => receipt_object([
+            receipt_pair("auto_complete", receipt_option_person(pr.auto_complete)),
+            receipt_pair("draft", if pr.draft { "true" } else { "false" }),
+            receipt_pair("id", "${pr.id}"),
+            receipt_pair("kind", receipt_text("pull_request")),
+            receipt_pair("merge", receipt_text(pr.merge)),
+            receipt_pair("repo", receipt_text(pr.repo)),
+            receipt_pair("status", std.json.encode(pr.status)),
+            receipt_pair("url", receipt_text(pr.url)),
+        ]),
+    }
+}
+
+/// The name of a vote as Rust's Debug prints it.
+priv fn receipt_vote_name(vote: core.Vote) -> str {
+    match vote {
+        core.Vote.Approved => "Approved",
+        core.Vote.ApprovedWithSuggestions => "ApprovedWithSuggestions",
+        core.Vote.NoVote => "NoVote",
+        core.Vote.Waiting => "Waiting",
+        core.Vote.Rejected => "Rejected",
+    }
+}
+
+/// The name of a thread status as Rust's Debug prints it.
+priv fn receipt_thread_name(status: core.ThreadStatus) -> str {
+    match status {
+        core.ThreadStatus.Active => "Active",
+        core.ThreadStatus.Fixed => "Fixed",
+        core.ThreadStatus.WontFix => "WontFix",
+        core.ThreadStatus.Closed => "Closed",
+        core.ThreadStatus.ByDesign => "ByDesign",
+        core.ThreadStatus.Pending => "Pending",
+    }
+}
+
+/// One line of a review note.
+priv fn receipt_note_line(row: core.Row<u32>) -> str {
+    match row {
+        core.Row.Done(id) => "comment ${id}: done",
+        core.Row.Failed(error) => "comment failed: ${error}",
+        core.Row.Unsure(error) => "comment not sure: ${error}",
+        core.Row.NotSent => "comment not sent",
+    }
+}
+
+/// One line of a work item row of a batch.
+priv fn receipt_batch_line(row: core.Row<core.WorkItem>) -> str {
+    match row {
+        core.Row.Done(item) => "created ${item.id}: ${item.title}",
+        core.Row.Failed(error) => "failed: ${error}",
+        core.Row.Unsure(error) => "not sure: ${error}",
+        core.Row.NotSent => "not sent",
+    }
+}
+
+/// One line of a link row.
+priv fn receipt_link_line(row: core.Row<u32>) -> str {
+    match row {
+        core.Row.Done(id) => "item ${id}: linked",
+        core.Row.Failed(error) => "failed: ${error}",
+        core.Row.Unsure(error) => "not sure: ${error}",
+        core.Row.NotSent => "not sent",
+    }
+}
+
+/// The human text of a receipt: one line, or several lines for a batch.
+pub fn receipt_line(receipt: core.Receipt) -> str {
+    match receipt {
+        core.Receipt.Item { item, notes } => {
+            let line: str = "Saved item ${core.item_name_of(item.org, item.id)}"
+            match core.revision(item.org, item.rev) {
+                .Some(rev) => line.push(" revision ${rev}"),
+                .None => {}
+            }
+            for note in notes {
+                line.push("\n${note}")
+            }
+            line
+        }
+        core.Receipt.Items(rows) => {
+            let lines: Vec<str> = Vec.new<str>()
+            for row in rows {
+                lines.push(receipt_batch_line(row))
+            }
+            std.text.join(lines, "\n")
+        }
+        core.Receipt.Comment(comment) => "Saved comment ${comment.id}",
+        core.Receipt.Gone(id) => "Deleted item ${id} to the Recycle Bin",
+        core.Receipt.Restored(id) => "Restored item ${id}",
+        core.Receipt.File(file) => "Uploaded ${file.name} (${file.size} bytes)",
+        core.Receipt.Review(report) => {
+            let lines: Vec<str> = Vec.new<str>()
+            for row in report.notes {
+                lines.push(receipt_note_line(row))
+            }
+            match report.vote {
+                .Some(row) => lines.push(match row {
+                    core.Row.Done(vote) => "vote ${receipt_vote_name(vote)}: done",
+                    core.Row.Failed(error) => "vote failed: ${error}",
+                    core.Row.Unsure(error) => "vote not sure: ${error}",
+                    core.Row.NotSent => "vote not sent",
+                }),
+                .None => {}
+            }
+            std.text.join(lines, "\n")
+        }
+        core.Receipt.Vote(vote) => "Vote saved: ${receipt_vote_name(vote)}",
+        core.Receipt.Thread(status) => "Thread set to ${receipt_thread_name(status)}",
+        core.Receipt.Links(rows) => {
+            let lines: Vec<str> = Vec.new<str>()
+            for row in rows {
+                lines.push(receipt_link_line(row))
+            }
+            std.text.join(lines, "\n")
+        }
+        core.Receipt.Pr(pr) => "Pull request ${pr.id} (${pr.url})",
+    }
+}
+
+/// Prints a write's receipt: its JSON data with --json, else its human text.
+pub fn write_ok(ctx: Context, receipt: core.Receipt) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if ctx.format.json {
+        Format.value_text(ctx.format, receipt_value(receipt))?
+    } else {
+        Format.line(ctx.format, receipt_line(receipt))?
+    }
+}
+
+/// The text of a write error.
+pub fn write_error(error: core.WriteError) -> str {
+    "${error}"
+}
+
+test "a receipt line names what the write did" {
+    assert receipt_line(core.Receipt.Gone(7)) == "Deleted item 7 to the Recycle Bin"
+    assert receipt_line(core.Receipt.Restored(7)) == "Restored item 7"
+    assert receipt_line(core.Receipt.File(core.FileRef { url: "u", name: "a.txt", size: 12 })) == "Uploaded a.txt (12 bytes)"
+    assert receipt_line(core.Receipt.Thread(core.ThreadStatus.WontFix)) == "Thread set to WontFix"
+    assert receipt_line(core.Receipt.Vote(core.Vote.NoVote)) == "Vote saved: NoVote"
+}
+
+test "a batch of links prints one line each" {
+    assert receipt_line(core.Receipt.Links([core.Row.Done(3), core.Row.NotSent])) == "item 3: linked\nnot sent"
+}
+
+test "a review prints its notes and its vote" {
+    let report: core.ReviewReport = core.ReviewReport { notes: [core.Row.Done(1), core.Row.NotSent], vote: .Some(core.Row.Done(core.Vote.Approved)) }
+    assert receipt_line(core.Receipt.Review(report)) == "comment 1: done\ncomment not sent\nvote Approved: done"
+}
+
+test "a receipt value has its keys sorted" {
+    assert receipt_value(core.Receipt.Gone(7)) == "{\"id\":7,\"kind\":\"gone\"}"
+    assert receipt_value(core.Receipt.Links([core.Row.NotSent])) == "{\"kind\":\"links\",\"links\":[{\"status\":\"not_sent\"}]}"
+    let report: core.ReviewReport = core.ReviewReport { notes: [core.Row.Done(1)], vote: .None }
+    assert receipt_value(core.Receipt.Review(report)) == "{\"complete\":true,\"kind\":\"review\",\"notes\":[{\"id\":1,\"status\":\"done\"}],\"vote\":null}"
+}
+
+test "html of plain text is one escaped paragraph per line" {
+    assert html_from_text("contoso", "Hello\n\n  world  ")? == "<p>Hello</p><p>  world</p>"
+    assert html_from_text("contoso", "<b>kept</b>")? == "<b>kept</b>"
+}

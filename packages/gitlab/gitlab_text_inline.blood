@@ -1,0 +1,288 @@
+namespace gitlab
+
+// Inline pieces of a line: the parser of one line of text. Split from gitlab_text.blood.
+
+/// The inline pieces of the characters `c`. `in_link`: the text is the label of a link.
+pub fn tx_run(mut r: TxReader, c: [u32], in_link: bool) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    let at: u64 = 0
+    while at < c.len() {
+        let next = if at + 1 < c.len() { c[at + 1] } else { TX_NONE }
+        let word = at > 0 && tx_is_alnum(c[at - 1])
+        let ch = c[at]
+        if ch == '\\' && next == '\n' {
+            out.push(Inline.Break)
+            at += 2
+            continue
+        }
+        if ch == '\\' && tx_is_punct(next) {
+            tx_push(mut out, next)
+            at += 2
+            continue
+        }
+        if ch == '\n' {
+            if tx_ends_hard(out.clone()) { out.push(Inline.Break) } else { tx_push(mut out, ' ') }
+            at += 1
+            continue
+        }
+        if ch == '`' {
+            let length = tx_same_run(c, at)
+            match tx_ticks(c, at + length, length) {
+                .Some(end) => {
+                    out.push(Inline.Code(tx_code_text(c[at + length..end])))
+                    at = end + length
+                }
+                .None => {
+                    for i in 0..length { tx_push(mut out, '`') }
+                    at += length
+                }
+            }
+            continue
+        }
+        if ch == '!' && next == '[' {
+            match tx_target(mut r, c, at + 1) {
+                .Some(t) => {
+                    out.push(Inline.Image(tx_absolute(r.base, t.1), tx_string(t.0)))
+                    at = t.2
+                    continue
+                }
+                .None => {}
+            }
+            tx_push(mut out, '!')
+            at += 1
+            continue
+        }
+        if ch == '[' {
+            match tx_target(mut r, c, at) {
+                .Some(t) => {
+                    let label = tx_tidy(tx_run(mut r, t.0, true), false)
+                    out.push(Inline.Link(tx_absolute(r.base, t.1), label))
+                    at = t.2
+                    continue
+                }
+                .None => {}
+            }
+            let close = tx_find_from(c, at, ']')
+            let bracket_after = false
+            if close is .Some(n) { bracket_after = n + 1 < c.len() && c[n + 1] == '[' }
+            if r.defined || next == '[' || next == '^' || next == '_' || bracket_after { r.odd = true }
+            tx_push(mut out, '[')
+            at += 1
+            continue
+        }
+        if ch == '<' {
+            let (moved, grown) = tx_angle(mut r, c, at, move out)
+            out = grown
+            match moved {
+                .Some(end) => {
+                    at = end
+                    continue
+                }
+                .None => {}
+            }
+            tx_push(mut out, '<')
+            at += 1
+            continue
+        }
+        if ch == '&' {
+            let end = tx_find_from(c, at, ';')
+            let usable = false
+            let plain: u32 = 0
+            if end is .Some(e) && e - at <= 10 {
+                let name = tx_string(c[at + 1..e])
+                usable = true
+                plain = if name == "amp" { '&' } else if name == "lt" { '<' } else if name == "gt" { '>' } else if name == "quot" { '"' } else if name == "nbsp" { ' ' } else if name == "#39" { '\'' } else { 0 }
+                if plain != 0 {
+                    r.odd = true
+                    tx_push(mut out, plain)
+                    at = e + 1
+                    continue
+                }
+            }
+            tx_push(mut out, '&')
+            at += 1
+            continue
+        }
+        if ch == '*' || ch == '_' || ch == '~' {
+            let mark = ch
+            let length = tx_same_run(c, at)
+            let wanted = if mark == '~' { 2 } else if length < 3 { length } else { 3 }
+            let opens = length == wanted && at + length < c.len() && !tx_is_space(c[at + length]) && !(mark == '_' && word)
+            let closing_at: Option<u64> = if opens { tx_closing(c, at + length, mark, length) } else { .None }
+            if closing_at is .Some(end) {
+                let inner = tx_run(mut r, c[at + length..end], in_link)
+                if mark == '~' {
+                    out.push(Inline.Struck(inner))
+                } else if length == 1 {
+                    out.push(Inline.Slanted(inner))
+                } else if length == 2 {
+                    out.push(Inline.Strong(inner))
+                } else {
+                    out.push(Inline.Strong(tx_single(Inline.Slanted(inner))))
+                }
+                at = end + length
+                continue
+            }
+            for i in 0..length { tx_push(mut out, mark) }
+            at += length
+            continue
+        }
+        if ch == 'h' && !in_link && !word {
+            match tx_bare_address(c, at) {
+                .Some(end) => {
+                    let address = tx_string(c[at..end])
+                    out.push(Inline.Link(address.clone(), tx_single(Inline.Text(address))))
+                    at = end
+                    continue
+                }
+                .None => {}
+            }
+        }
+        tx_push(mut out, ch)
+        at += 1
+    }
+    out
+}
+
+/// Puts one character on the text of the line: onto its last text piece, or a new one.
+pub fn tx_push(mut out: Vec<Inline>, c: u32) {
+    let n = out.len()
+    if n > 0 {
+        match out[n - 1].clone() {
+            .Text(t) => {
+                let grown = t
+                grown.push_scalar(c)
+                out[n - 1] = Inline.Text(grown)
+                return
+            }
+            _ => {}
+        }
+    }
+    out.push(Inline.Text(std.text.from_scalar(c)))
+}
+
+/// Whether the text ends with two spaces, which is a hard line break.
+pub fn tx_ends_hard(out: Vec<Inline>) -> bool {
+    let n = out.len()
+    n > 0 && out[n - 1] is .Text(t) && t.ends_with("  ")
+}
+
+/// Adds the text of `text` with single spaces for white space.
+pub fn tx_add(mut out: Vec<Inline>, text: str) {
+    for c in tx_chars(text) {
+        let x = if tx_is_space(c) { 32 } else { c }
+        let n = out.len()
+        let after_space = n > 0 && out[n - 1] is .Text(t) && t.ends_with(" ")
+        if x != 32 || !after_space { tx_push(mut out, x) }
+    }
+}
+
+/// The inner pieces of a wrapper, or nothing.
+pub fn tx_inner_of(move one: Inline) -> Vec<Inline> {
+    match one {
+        .Strong(inner) => inner,
+        .Slanted(inner) => inner,
+        .Struck(inner) => inner,
+        .Link(_, inner) => inner,
+        _ => [],
+    }
+}
+
+/// The same wrapper with other inner pieces.
+pub fn tx_with_inner(move one: Inline, move inner: Vec<Inline>) -> Inline {
+    match one {
+        .Strong(_) => Inline.Strong(inner),
+        .Slanted(_) => Inline.Slanted(inner),
+        .Struck(_) => Inline.Struck(inner),
+        .Link(address, _) => Inline.Link(address, inner),
+        other => other,
+    }
+}
+
+/// Whether the piece is a wrapper that holds other pieces.
+pub fn tx_is_wrap(one: Inline) -> bool {
+    match one {
+        .Strong(_) | .Slanted(_) | .Struck(_) | .Link(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Puts the pieces together, gives each gap one space and takes spaces out of the ends of formatted words.
+/// `whole`: the lines are joined with a break, and empty lines at the ends go.
+pub fn tx_tidy(move line: Vec<Inline>, whole: bool) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    for one in move line {
+        match one {
+            .Text(text) => tx_add(mut out, text),
+            other => {
+                if !tx_is_wrap(other.clone()) {
+                    out.push(other.clone())
+                } else {
+                    let words = tx_tidy(tx_inner_of(other.clone()), false)
+                    let n = words.len()
+                    let before = n > 0 && words[0] is .Text(t) && t.starts_with(" ")
+                    let after = n > 0 && words[n - 1] is .Text(t) && t.ends_with(" ")
+                    let inner = tx_trim_inline(words)
+                    let empty = inner.is_empty()
+                    if before { tx_add(mut out, " ") }
+                    if !empty { out.push(tx_with_inner(other, inner)) }
+                    if after { tx_add(mut out, " ") }
+                }
+            }
+        }
+    }
+    if !whole { return out }
+    let lines: Vec<Vec<Inline>> = []
+    lines.push(tx_empty_line())
+    for one in move out {
+        match one {
+            .Break => lines.push(tx_empty_line()),
+            other => {
+                let last = lines.len() - 1
+                lines[last].push(other.clone())
+            }
+        }
+    }
+    let trimmed: Vec<Vec<Inline>> = []
+    for l in move lines { trimmed.push(tx_trim_inline(move l)) }
+    let end = trimmed.len()
+    while end > 0 && trimmed[end - 1].is_empty() { end -= 1 }
+    let blank = 0
+    while blank < end && trimmed[blank].is_empty() { blank += 1 }
+    let kept: Vec<Vec<Inline>> = []
+    for i in blank..end { kept.push(trimmed[i].clone()) }
+    tx_join_lines(kept)
+}
+
+/// The lines of pieces, joined with a break.
+pub fn tx_join_lines(move lines: Vec<Vec<Inline>>) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    let first = true
+    for l in move lines {
+        if !first { out.push(Inline.Break) }
+        first = false
+        for x in move l { out.push(x.clone()) }
+    }
+    out
+}
+
+/// The pieces of a line without the spaces at its ends.
+pub fn tx_trim_inline(move line: Vec<Inline>) -> Vec<Inline> {
+    let n = line.len()
+    let out: Vec<Inline> = []
+    let at: u64 = 0
+    for one in move line {
+        match one {
+            .Text(s) => {
+                let t = s
+                if at == 0 { t = t.trim_start() }
+                if at + 1 == n { t = t.trim_end() }
+                if !t.is_empty() { out.push(Inline.Text(t)) }
+            }
+            other => out.push(other.clone()),
+        }
+        at += 1
+    }
+    out
+}
+

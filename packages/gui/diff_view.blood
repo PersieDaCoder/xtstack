@@ -1,0 +1,318 @@
+/// The diff viewer: the changed lines of each file, unified or side by side, with the syntax colours,
+/// a line selection, a reveal of one line and the collapse of a file. Port of the diff of rune that the
+/// pull request page draws. The logic is plain functions on `DiffState`.
+namespace gui
+
+/// What a line of a diff is.
+@derive(Eq, Copy)
+pub enum DiffKind { Same, Added, Removed }
+
+/// One line of a diff. `old` and `new` are the numbers of the line on each side, from 1; 0 when the side has no such line.
+pub struct DiffRow { pub kind: DiffKind, pub old: u32, pub new: u32, pub text: str }
+
+/// The rows of one file.
+pub struct DiffBlock { pub path: str, pub rows: Vec<DiffRow> }
+
+/// What the viewer tells its owner.
+pub enum DiffAct {
+    /// The arrow of a file was pressed: open or close it.
+    Collapse { path: str },
+    /// A line was pressed. `extend` is true with Shift: the range from the selection's first line.
+    Pick { path: str, side: core.Side, line: u32, extend: bool },
+    /// The mode changed: true for side by side.
+    Split { on: bool },
+}
+
+/// Longest product of the line counts that the line diff computes with a table; bigger files show as all removed then all added.
+const DIFF_TABLE_LIMIT: u64 = 4000000
+
+/// The line diff of two texts, in the order of the file. Lines that both texts have are `Same`.
+pub fn diff_rows(old: str, new: str) -> Vec<DiffRow> {
+    let a = old.lines()
+    let b = new.lines()
+    let n = a.len()
+    let m = b.len()
+    let out: Vec<DiffRow> = []
+    if n * m > DIFF_TABLE_LIMIT {
+        let i: u64 = 0
+        while i < n {
+            out.push(DiffRow { kind: .Removed, old: (i + 1).to_u32(), new: 0, text: a[i].clone() })
+            i += 1
+        }
+        let j: u64 = 0
+        while j < m {
+            out.push(DiffRow { kind: .Added, old: 0, new: (j + 1).to_u32(), text: b[j].clone() })
+            j += 1
+        }
+        return out
+    }
+    let w = m + 1
+    // dp[i * w + j] is the longest common run of a[i..] and b[j..].
+    let dp: Vec<u32> = Vec.filled((n + 1) * w, 0)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            let v: u32 = if a[i] == b[j] {
+                dp[(i + 1) * w + j + 1] + 1
+            } else {
+                std.num.max(dp[(i + 1) * w + j], dp[i * w + j + 1])
+            }
+            dp[i * w + j] = v
+            let _ = v
+        }
+    }
+    let x: u64 = 0
+    let y: u64 = 0
+    while x < n || y < m {
+        if x < n && y < m && a[x] == b[y] {
+            out.push(DiffRow { kind: .Same, old: (x + 1).to_u32(), new: (y + 1).to_u32(), text: a[x].clone() })
+            x += 1
+            y += 1
+        } else if y >= m || (x < n && dp[(x + 1) * w + y] >= dp[x * w + y + 1]) {
+            out.push(DiffRow { kind: .Removed, old: (x + 1).to_u32(), new: 0, text: a[x].clone() })
+            x += 1
+        } else {
+            out.push(DiffRow { kind: .Added, old: 0, new: (y + 1).to_u32(), text: b[y].clone() })
+            y += 1
+        }
+    }
+    out
+}
+
+/// The rows of each file of the pull request.
+pub fn diff_blocks(files: [core.ChangedFile]) -> Vec<DiffBlock> {
+    let out: Vec<DiffBlock> = []
+    let i: u64 = 0
+    while i < files.len() {
+        out.push(DiffBlock { path: files[i].path.clone(), rows: diff_rows(files[i].old_text.clone(), files[i].new_text.clone()) })
+        i += 1
+    }
+    out
+}
+
+/// The side by side pairs of the rows: each pair is the index of a row on the left and on the right, where
+/// `std.u64.MAX` means no row there. Removed and added runs pair up in order; same lines sit on both sides.
+pub fn diff_split(rows: [DiffRow]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let none = std.u64.MAX
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows[i].kind == .Same {
+            out.push((i, i))
+            i += 1
+            continue
+        }
+        let removed: Vec<u64> = []
+        while i < rows.len() && rows[i].kind == .Removed {
+            removed.push(i)
+            i += 1
+        }
+        let added: Vec<u64> = []
+        while i < rows.len() && rows[i].kind == .Added {
+            added.push(i)
+            i += 1
+        }
+        let k: u64 = 0
+        let count = std.num.max(removed.len(), added.len())
+        while k < count {
+            let left = if k < removed.len() { removed[k] } else { none }
+            let right = if k < added.len() { added[k] } else { none }
+            out.push((left, right))
+            k += 1
+        }
+    }
+    out
+}
+
+/// What a piece of a line is, for the colours.
+@derive(Eq, Copy)
+pub enum DiffTok { Plain, Keyword, Text, Comment, Number }
+
+/// A piece of a line with its kind.
+pub struct DiffPiece { pub tok: DiffTok, pub text: str }
+
+/// Whether a word is a keyword of the languages that the viewer knows.
+fn diff_keyword(w: str) -> bool {
+    match w {
+        "fn" | "let" | "pub" | "if" | "else" | "for" | "while" | "loop" | "return" | "match" | "struct" | "enum" | "impl" | "use" | "mod" | "const" | "var" | "def" | "class" | "import" | "from" | "export" | "function" | "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err" | "self" | "async" | "await" | "new" | "in" | "as" | "type" | "interface" => true,
+        _ => false,
+    }
+}
+
+/// Whether a byte can be in a word.
+fn diff_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+/// The pieces of one line: comments (`//` or `#` to the end), quoted text, numbers, keywords, and the rest.
+pub fn diff_tokens(line: str) -> Vec<DiffPiece> {
+    let out: Vec<DiffPiece> = []
+    let n = line.len()
+    let i: u64 = 0
+    let plain: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        let is_comment = c == 35u8 || (c == 47u8 && i + 1 < n && line.byte(i + 1) == 47u8)
+        if is_comment || c == 34u8 || c == 39u8 {
+            if plain < i {
+                out.push(DiffPiece { tok: .Plain, text: line[plain..i].clone() })
+            }
+            let end: u64 = n
+            if is_comment {
+                out.push(DiffPiece { tok: .Comment, text: line[i..n].clone() })
+            } else {
+                let j = i + 1
+                while j < n && line.byte(j) != c {
+                    if line.byte(j) == 92u8 {
+                        j += 1
+                    }
+                    j += 1
+                }
+                end = std.num.min(j + 1, n)
+                out.push(DiffPiece { tok: .Text, text: line[i..end].clone() })
+            }
+            i = end
+            plain = end
+            continue
+        }
+        if diff_word_byte(c) {
+            let j = i
+            while j < n && diff_word_byte(line.byte(j)) {
+                j += 1
+            }
+            let word = line[i..j]
+            let numeric = c >= 48u8 && c <= 57u8
+            if numeric || diff_keyword(word.clone()) {
+                if plain < i {
+                    out.push(DiffPiece { tok: .Plain, text: line[plain..i].clone() })
+                }
+                out.push(DiffPiece { tok: if numeric { .Number } else { .Keyword }, text: word.clone() })
+                plain = j
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    if plain < n {
+        out.push(DiffPiece { tok: .Plain, text: line[plain..n].clone() })
+    }
+    out
+}
+
+/// Chooses the lines of a press. With \`extend\` the range runs from the first line of the selection to \`line\` on the same side of the same file.
+pub fn diff_pick(move s: DiffState, move path: str, side: core.Side, line: u32, extend: bool) -> DiffState {
+    let range = LineRange { path: path.clone(), side, first: line, last: line }
+    if extend {
+        if s.selection.clone() is .Some(r) {
+            if r.path == path && r.side == side {
+                range = LineRange { path: path.clone(), side, first: std.num.min(r.first, line), last: std.num.max(r.first, line) }
+            }
+        }
+    }
+    s.selection = .Some(range)
+    s
+}
+
+/// Opens a closed file, or closes an open one.
+pub fn diff_collapse(move s: DiffState, move path: str) -> DiffState {
+    if s.collapsed.contains(path.clone()) {
+        let _ = s.collapsed.remove(path)
+    } else {
+        let _ = s.collapsed.insert(path)
+    }
+    s
+}
+
+/// Shows the file and, when `line` is known, scrolls to it. When the line is not in the file the view goes to the head.
+pub fn diff_reveal(move s: DiffState, move path: str, line: Option<u32>) -> DiffState {
+    s.visible = .Some(path.clone())
+    s.reveal = .Some((path, line))
+    s
+}
+
+/// Switches between unified and side by side.
+pub fn diff_mode(move s: DiffState, split: bool) -> DiffState {
+    s.mode = if split { .Split } else { .Unified }
+    s
+}
+
+/// The colour of a piece.
+fn diff_ink(tok: DiffTok, t: kit.Tone) -> ui.Color {
+    match tok {
+        .Plain => t.ink,
+        .Keyword => t.marker,
+        .Text => t.active,
+        .Comment => t.second,
+        .Number => t.active_dot,
+    }
+}
+
+/// Lines of the viewer as a list. Each item is a file header or a line of an open file.
+/// Returns the items as `(block, row)`; a header has `row` equal to `std.u64.MAX`.
+pub fn diff_items(s: DiffState, blocks: [DiffBlock]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let none = std.u64.MAX
+    let b: u64 = 0
+    while b < blocks.len() {
+        out.push((b, none))
+        if !s.collapsed.contains(blocks[b].path.clone()) {
+            let r: u64 = 0
+            while r < blocks[b].rows.len() {
+                out.push((b, r))
+                r += 1
+            }
+        }
+        b += 1
+    }
+    out
+}
+
+/// The diff: every file with its header, then its lines when the file is open. A line press sends `Pick`.
+pub fn diff_view<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, blocks: [DiffBlock], row_h: f32, viewport_h: f32, top: f32, theme: kit.Theme, send: |DiffAct| -> Msg) {
+    let t = theme.tone
+    let items = diff_items(s.clone(), blocks)
+    let (first, end) = table_window(top, row_h, viewport_h, items.len())
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - top, sticky: .None, count: items.len() }
+    v.list(key, ui.Box { w: .Fill, h: .Fixed { pt: viewport_h } }, at, |mut v| {
+        let i = first
+        while i < end {
+            let (b, r) = items[i]
+            if r == std.u64.MAX {
+                let path = blocks[b].path.clone()
+                let head = v.style(ui.Style { font: kit.label_font(), color: .Some(t.ink), bg: .Some(t.panel) })
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center }, |mut v| {
+                    v.text("${key}-file-${i}", path.clone(), head)
+                    v.on_click(send(DiffAct.Collapse { path: path.clone() }))
+                })
+            } else {
+                let row = blocks[b].rows[r].clone()
+                let bg: Option<ui.Color> = match row.kind {
+                    .Added => .Some(ui.Color.with_alpha(t.added, t.diff_add_line)),
+                    .Removed => .Some(ui.Color.with_alpha(t.danger, t.diff_cut_line)),
+                    .Same => .None,
+                }
+                let gutter = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second), bg })
+                let path = blocks[b].path.clone()
+                let side: core.Side = if row.kind == .Removed { .Old } else { .New }
+                let line: u32 = if side == .Old { row.old } else { row.new }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 8.0, align: .Center }, |mut v| {
+                    v.text("${key}-old-${i}", if row.old == 0 { "" } else { "${row.old}" }, gutter)
+                    v.text("${key}-new-${i}", if row.new == 0 { "" } else { "${row.new}" }, gutter)
+                    let pieces = diff_tokens(row.text.clone())
+                    let k: u64 = 0
+                    while k < pieces.len() {
+                        let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(diff_ink(pieces[k].tok, t)), bg })
+                        v.text("${key}-tok-${i}-${k}", pieces[k].text.clone(), ink)
+                        k += 1
+                    }
+                    v.on_click(send(DiffAct.Pick { path: path.clone(), side, line, extend: false }))
+                })
+            }
+            i += 1
+        }
+    })
+}

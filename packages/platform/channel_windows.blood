@@ -1,0 +1,90 @@
+namespace platform
+
+/// The named pipe of the local channel on Windows: the calls are in `windows/xtstack_pipe.c`.
+shareable extern service XtPipe {
+    fn xt_pipe_create(@ptr name: [u16], first: i32, mut err: u32) -> u64 = "xt_pipe_create"
+    fn xt_pipe_connect(pipe: u64, mut err: u32) -> i32 = "xt_pipe_connect"
+    fn xt_pipe_open(@ptr name: [u16], patience_ms: u32, mut err: u32) -> u64 = "xt_pipe_open"
+    fn xt_pipe_is_live(@ptr name: [u16], mut err: u32) -> i32 = "xt_pipe_is_live"
+    fn xt_pipe_read(pipe: u64, @ptr mut buf: [u8], cap: u32, mut got: u32, mut err: u32) -> i32 = "xt_pipe_read"
+    fn xt_pipe_write(pipe: u64, @ptr buf: [u8], len: u32, mut err: u32) -> i32 = "xt_pipe_write"
+    fn xt_pipe_finish(pipe: u64) = "xt_pipe_finish"
+    fn xt_pipe_close(pipe: u64) = "xt_pipe_close"
+}
+
+/// How long a client waits for a busy pipe, in milliseconds.
+const PIPE_PATIENCE_MS: u32 = 5000
+
+/// One line from a pipe, read a byte at a time so that nothing after the line is taken.
+fn pipe_read_line(pipe: u64) -> str needs { XtPipe } fails { ChannelError } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        let one: Vec<u8> = Vec.filled(1, 0)
+        let got: u32 = 0
+        let err: u32 = 0
+        let status = XtPipe.xt_pipe_read(pipe, mut one, 1, mut got, mut err)
+        if status != 1 { fail ChannelError { kind: .UnexpectedEof, text: "the message is not complete (Windows error $err)" } }
+        if one[0] == 10 { break }
+        if line.len() >= CHANNEL_LONGEST { fail ChannelError { kind: .UnexpectedEof, text: "the message is too long" } }
+        line.push_byte(one[0])
+    }
+    line.to_str() catch { _ => fail ChannelError { kind: .Failed, text: "the message is not text" } }
+}
+
+/// Writes one line, with its end, to a pipe.
+fn pipe_write_line(pipe: u64, line: str) -> () needs { XtPipe } fails { ChannelError } {
+    let bytes = std.bytes.of_str(line)
+    bytes.push(10)
+    let err: u32 = 0
+    let status = XtPipe.xt_pipe_write(pipe, bytes, bytes.len().to_u32(), mut err)
+    if status != 1 { fail ChannelError { kind: .Failed, text: "the line did not go out (Windows error $err)" } }
+}
+
+/// Sends one line to the app listening on the pipe `name` and returns its reply.
+pub fn win_channel_call(name: str, line: str) -> str needs { XtPipe } fails { ChannelError } {
+    let err: u32 = 0
+    let pipe = XtPipe.xt_pipe_open(win_wide(name), PIPE_PATIENCE_MS, mut err)
+    if pipe == 0 { fail ChannelError { kind: .Missing, text: "no XTStack listens there (Windows error $err)" } }
+    let reply = try win_call_on(pipe, line)
+    XtPipe.xt_pipe_close(pipe)
+    reply?
+}
+
+fn win_call_on(pipe: u64, line: str) -> str needs { XtPipe } fails { ChannelError } {
+    pipe_write_line(pipe, line)?
+    pipe_read_line(pipe)?
+}
+
+/// True when an app listens on the pipe `name`.
+pub fn win_channel_is_live(name: str) -> bool needs { XtPipe } {
+    let err: u32 = 0
+    XtPipe.xt_pipe_is_live(win_wide(name), mut err) == 1
+}
+
+/// Answers one client of the pipe: reads its line, writes the reply, and closes the pipe.
+fn win_serve_connection(pipe: u64, answer: (str) -> str) -> () needs { XtPipe } {
+    let asked = try pipe_read_line(pipe)
+    if asked is .Ok(text) {
+        let reply = answer(text)
+        let _ = try pipe_write_line(pipe, reply)
+    }
+    XtPipe.xt_pipe_finish(pipe)
+}
+
+/// Serves the pipe `name` until it fails: the first instance is the one that XTStack keeps; a second app fails `InUse`.
+pub fn win_channel_serve(name: str, answer: (str) -> str) -> () needs { XtPipe } fails { ChannelError } {
+    if win_channel_is_live(name.clone()) { fail ChannelError { kind: .InUse, text: "another XTStack listens there" } }
+    let err: u32 = 0
+    let next = XtPipe.xt_pipe_create(win_wide(name.clone()), 1, mut err)
+    if next == 0 { fail ChannelError { kind: .InUse, text: "another XTStack listens there (Windows error $err)" } }
+    let running = true
+    while running {
+        let connect_err: u32 = 0
+        let connected = XtPipe.xt_pipe_connect(next, mut connect_err)
+        let served = next
+        // The next caller finds an open instance while this one is served.
+        let create_err: u32 = 0
+        next = XtPipe.xt_pipe_create(win_wide(name.clone()), 0, mut create_err)
+        if connected == 1 { win_serve_connection(served, answer) } else { XtPipe.xt_pipe_close(served) }
+    }
+}

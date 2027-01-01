@@ -1,0 +1,236 @@
+/// Ported from `shell/sidebar_view.rs`: who you are, the search, the screens, and the groups below them.
+namespace gui
+
+/// What stands behind the sidebar in this window.
+@derive(Eq, Copy)
+pub enum Backing {
+    /// The system blurs the desktop behind the sidebar; the tint is thin.
+    Material,
+    /// The tint is the ground.
+    Solid,
+}
+
+/// The Skills group is off for now. Set this to `true` to show it again.
+pub const SHOW_SKILLS: bool = false
+
+const PROJECTS: u64 = 4
+const PINNED: u64 = 4
+const BOTS: u64 = 6
+
+/// A line of text with a font and an ink.
+priv fn sidebar_text(mut v: ui.View<Msg>, text: str, font: ui.Font, ink: ui.Color) {
+    let style = v.style(ui.Style { font, color: .Some(ink) })
+    v.label_styled(text, style)
+}
+
+/// The count after a screen, a project or a run: nothing when there is none.
+priv fn count_fact(n: u64) -> str {
+    if n > 0 { "$n" } else { "" }
+}
+
+/// The shortcut of a key, as the help of the Rust app shows it (Cmd on the Mac).
+pub fn combo_text(key: str) -> str { "Cmd+$key" }
+
+/// The glyph of the service of an organization.
+priv fn service_glyph(org: str) -> kit.Glyph {
+    match core.Provider.of(org) {
+        .AzureDevOps => .AzureDevOps,
+        .GitHub => .GitHub,
+        .GitLab => .GitLab,
+        .Jira => .Jira,
+    }
+}
+
+/// One row of the sidebar: a mark, a name and a fact at the end. Closed, only the mark shows.
+priv fn nav_entry(mut v: ui.View<Msg>, cx: Cx, key: str, glyph: kit.Glyph, name: str, label: str, fact: str, on: bool, open: bool, move msg: Msg) {
+    let t = cx.theme.tone
+    let ink = if on { t.ink } else { t.second }
+    kit.press_row(mut v, key, label, cx.theme, move msg, |mut v| {
+        v.row("${key}-cells", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: kit.SPACE_MD, pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }, |mut v| {
+            kit.icon(mut v, "${key}-mark", glyph, 18.0, ink)
+            if open {
+                sidebar_text(mut v, name, if on { kit.body_medium_font() } else { kit.body_font() }, t.ink)
+                if fact != "" {
+                    sidebar_text(mut v, fact, kit.data_font(), t.second)
+                }
+            }
+        })
+    })
+}
+
+/// The screens of the rail, each with its shortcut. A screen that the service of this tab lacks has no row.
+priv fn screen_rows(s: App, cx: Cx, mut v: ui.View<Msg>, open: bool) {
+    let here = match s.screen {
+        .Item | .PrReview => if s.from_home { s.base } else if s.screen == .Item { s.home } else { Screen.PrList },
+        screen => screen,
+    }
+    let entries: [(str, kit.Glyph, str, str, Screen, u64)] = [
+        ("rail-home", .Home, "Home", "Home", .Home, 0),
+        ("rail-work", .Work, "Work", "My work", .Work, s.in_scope),
+        ("rail-prs", .PullRequest, "PRs", "PRs: pull requests", .PrList, s.tab_count(.Mine)),
+        ("rail-sprint", .Sprint, "Sprint", "Sprint", .Sprint, 0),
+        ("rail-query", .Query, "Query", "Query: work item queries", .Query, 0),
+        ("rail-board", .Board, "Board", "Board", .Board, 0),
+        ("rail-repos", .Repos, "Repos", "Repos: repositories", .Repos, s.repo_total()),
+        ("rail-runs", .Auto, "Runs", "Runs: tasks that agents do", .Runs, s.open_runs()),
+    ]
+    for (key, glyph, name, full, screen, fact) in entries {
+        if s.gap_on(screen) is .None {
+            nav_entry(mut v, cx, key, glyph, name, full, count_fact(fact), here == screen, open, Msg.Shell(.Show(screen)))
+        }
+    }
+}
+
+/// The window from which the sidebar has room to open. Settings has the same number for `rail_is_open`.
+const RAIL_ROOM_MIN: f32 = 1200.0
+
+/// The entries of the Projects group: All projects, then the projects that were used last.
+priv fn project_rows(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let counts = s.project_counts()
+    let all = s.scope().is_none()
+    let total = s.projects.len()
+    nav_entry(mut v, cx, "side-project-all", .Grid, "All projects", "Show all projects", "$total", all, true, Msg.Shell(.Project("all")))
+    let order: Vec<u64> = []
+    for i in 0..s.projects.len() {
+        order.push(i)
+    }
+    // Recent first, then the order of the list: the key is the rank and the index in one number.
+    std.sort.sort_by_key(mut order, |i| project_rank(s, i) * 1000000 + i)
+    let shown = if order.len() < PROJECTS { order.len() } else { PROJECTS }
+    for n in 0..shown {
+        let i = order[n]
+        let p = s.projects[i]
+        let reviews = counts[i].1
+        let id = project_id(p)
+        let fact: str = if reviews > 0 { "$reviews to review" } else { "" }
+        nav_entry(mut v, cx, "side-project-$i", service_glyph(p.org), p.project, "Open the tab of ${core.place_name(p.org, p.project)}", fact, s.project == .Some(i), true, Msg.Shell(.Project(id)))
+    }
+}
+
+/// The id of a project, as the tabs and the switcher keep it: "org/project".
+priv fn project_id(p: ProjectChoice) -> str { "${p.org}/${p.project}" }
+
+/// Where a project is in the list of the recent ones. The ones never used come last.
+priv fn project_rank(s: App, i: u64) -> u64 {
+    let id = project_id(s.projects[i])
+    for k in 0..s.recent.len() {
+        if s.recent[k] == id { return k }
+    }
+    std.u64.MAX
+}
+
+
+
+/// The Components row. Only the demo has it.
+priv fn developer_rows(s: App, cx: Cx, mut v: ui.View<Msg>, open: bool) {
+    if s.mode == .Demo {
+        nav_entry(mut v, cx, "dev-components", .Keys, "Components", "Components: every part of the UI package", "", s.screen == .Components, open, Msg.Shell(.Show(.Components)))
+    }
+}
+
+/// The pinned items: changes that are not sent. They stay here until they are sent or dropped.
+priv fn pinned_rows(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let at: u64 = 0
+    let edited = s.edited_keys().to_vec_cloned()
+    for key in edited {
+        if at >= PINNED { return }
+        let title: str = match s.index_of(key) {
+            .Some(i) => s.items[i].title.clone(),
+            .None => key.clone(),
+        }
+        let on = s.screen == .Item && s.selected == .Some(key.clone())
+        nav_entry(mut v, cx, "pinned-${at}", .Draft, title.clone(), title.clone(), "not sent", on, true, Msg.Shell(.OpenItem(key.clone())))
+        at += 1
+    }
+}
+
+/// Who you are: the first account, and the place of the projects. Opens the accounts.
+priv fn header_row(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let name: str = if s.accounts.len() > 0 { s.accounts[0].display_name.clone() } else { "Add an account" }
+    let orgs: Vec<str> = []
+    for i in 0..s.projects.len() {
+        if !orgs.contains(s.projects[i].org) { orgs.push(s.projects[i].org.clone()) }
+    }
+    let place: str = if orgs.is_empty() {
+        "No projects"
+    } else if orgs.len() == 1 {
+        core.org_name(orgs[0])
+    } else {
+        "${s.projects.len()} projects"
+    }
+    v.row("sidebar-user", ui.Box { w: .Fill, h: .Fixed { pt: 56.0 }, gap: kit.SPACE_MD, align: .Center, pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }, |mut v| {
+        kit.avatar(mut v, "sidebar-user-avatar", name.clone(), 40.0, cx.theme)
+        v.col("sidebar-user-text", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            sidebar_text(mut v, name.clone(), kit.body_long_medium_font(), t.ink)
+            sidebar_text(mut v, place.clone(), kit.body_small_font(), t.second)
+        })
+    })
+}
+
+/// The buttons at the foot: settings, accounts, the keys and the sidebar switch.
+priv fn tools_row(s: App, cx: Cx, mut v: ui.View<Msg>, open: bool, room: bool) {
+    if !open {
+        // A window with no room for the open sidebar has no switch, because it would do nothing.
+        v.col("sidebar-tools", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS, align: .Center, pad: ui.Insets.xy(0.0, kit.SPACE_MD) }, |mut v| {
+            if room && !open {
+                tool_button(mut v, cx, "sidebar-toggle", .Expand, "Expand the sidebar", Msg.Shell(.Sidebar))
+            }
+            tool_button(mut v, cx, "settings-open", .Settings, "Settings", Msg.Shell(.Settings))
+        })
+        return
+    }
+    v.row("sidebar-tools", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, gap: kit.SPACE_XS, align: .Center, pad: ui.Insets.xy(kit.SPACE_LG, 0.0) }, |mut v| {
+        tool_button(mut v, cx, "settings-open", .Settings, "Settings", Msg.Shell(.Settings))
+        tool_button(mut v, cx, "sidebar-accounts", .People, "Accounts, tokens and projects", Msg.Shell(.Accounts))
+        tool_button(mut v, cx, "sidebar-keys", .Keys, "Show the keys (?)", Msg.Shell(.Keys))
+        tool_button(mut v, cx, "sidebar-toggle", .Collapse, "Collapse the sidebar", Msg.Shell(.Sidebar))
+    })
+}
+
+/// An icon button of the foot.
+priv fn tool_button(mut v: ui.View<Msg>, cx: Cx, key: str, glyph: kit.Glyph, name: str, move msg: Msg) {
+    kit.press_row(mut v, key, name, cx.theme, move msg, |mut v| {
+        kit.icon(mut v, "${key}-mark", glyph, 16.0, cx.theme.tone.second)
+    })
+}
+
+/// The mark of the app, and the band that moves the window.
+priv fn brand_row(cx: Cx, open: bool, lights: bool, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let pt: f32 = if open { 30.0 } else { 28.0 }
+    let _ = lights
+    v.row("brand", ui.Box { w: .Fill, h: .Fixed { pt: TOP_H }, align: .Center, pad: ui.Insets.xy(kit.SPACE_XL, 0.0) }, |mut v| {
+        kit.icon(mut v, "brand-mark", .AppMark, pt, t.ink)
+    })
+}
+
+/// The sidebar: the rail with the mark, the search, the screens and the groups, and the foot.
+pub fn sidebar(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let window = cx.w
+    let open = s.rail_is_open(window)
+    let room = window >= RAIL_ROOM_MIN
+    let panel = v.style(ui.Style { bg: .Some(t.panel) })
+    v.col("rail", ui.Box { w: .Fixed { pt: s.rail_w(window) }, h: .Fill, style: panel }, |mut v| {
+        brand_row(cx, open, false, mut v)
+        if open {
+            v.col("sidebar-groups", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_MD, pad: ui.Insets.xy(kit.SPACE_MD, kit.SPACE_MD) }, |mut v| {
+                header_row(s, cx, mut v)
+                nav_entry(mut v, cx, "sidebar-search", .Search, "Search", "Search: a command, a title, an ID or a URL", combo_text("K"), false, true, Msg.Shell(.Palette))
+                screen_rows(s, cx, mut v, true)
+                kit.nav_group(mut v, "projects", "Projects", 1, cx.theme, |mut v| project_rows(s, cx, mut v))
+                kit.nav_group(mut v, "pinned", "Pinned", s.edited_keys().len(), cx.theme, |mut v| pinned_rows(s, cx, mut v))
+                kit.nav_group(mut v, "developer", "Developer", if s.mode == .Demo { 1 } else { 0 }, cx.theme, |mut v| developer_rows(s, cx, mut v, true))
+            })
+            tools_row(s, cx, mut v, true, true)
+        } else {
+            v.col("sidebar-rail", ui.Box { w: .Fill, h: .Fill, align: .Center }, |mut v| {
+                nav_entry(mut v, cx, "sidebar-search", .Search, "Search", "Search: a command, a title, an ID or a URL", "", false, false, Msg.Shell(.Palette))
+                screen_rows(s, cx, mut v, false)
+                developer_rows(s, cx, mut v, false)
+            })
+            tools_row(s, cx, mut v, false, room)
+        }
+    })
+}

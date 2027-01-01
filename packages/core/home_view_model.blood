@@ -1,0 +1,408 @@
+/// What Home shows: groups of rows, the counts and the sprint notes.
+namespace core
+
+@derive(Eq)
+pub struct Lens {
+    pub now: i64
+    pub day_start: i64
+    pub today: Day
+    pub project: Option<(str, str)>
+    pub focus: Option<PrKey>
+    pub switches: Switches
+}
+
+@derive(Eq, Copy)
+pub enum GroupKind {
+    MyPrs,
+    ToReview,
+    StillOpen,
+    PlanGaps,
+    News,
+    DoneToday,
+}
+
+/// How many rows a group shows.
+pub fn GroupKind.limit(k: GroupKind) -> u64 {
+    match k {
+        .MyPrs | .DoneToday => 8,
+        .ToReview => 6,
+        _ => 5,
+    }
+}
+
+@derive(Eq, Copy)
+pub enum Gap {
+    Remaining,
+    Estimate,
+    Start,
+    Finish,
+}
+
+@derive(Eq, Copy)
+pub enum Tone {
+    Alert,
+    Info,
+    Quiet,
+}
+
+@derive(Eq)
+pub enum Reason {
+    Comments { count: u64, thread: Option<u32> },
+    CheckFailed { name: str, url: Option<str> },
+    Conflict,
+    Ready,
+    AuthorAnswered { thread: Option<u32> },
+    Required,
+    Optional,
+    StillOpen { merged: u64, no_screenshot: bool },
+    Gaps(Vec<Gap>),
+    ItemComments { count: u64, mentions_me: bool },
+    Reopened,
+    NewToMe,
+    Done(str),
+}
+
+/// Words with the count: one comment, two comments.
+pub fn plural(count: u64, word: str) -> str {
+    let end = if count == 1 { "" } else { "s" }
+    "$count $word$end"
+}
+
+pub fn Reason.text(r: Reason) -> str {
+    match r {
+        .Comments { count, thread } => plural(count, "new comment"),
+        .CheckFailed { name, url } => "$name failed",
+        .Conflict => "Conflict",
+        .Ready => "Ready, no auto",
+        .AuthorAnswered { thread } => "Author answered",
+        .Required => "Required",
+        .Optional => "Optional",
+        .StillOpen { merged, no_screenshot } => "${plural(merged, "PR")} merged",
+        .Gaps(gaps) => {
+            let hours = gaps.any { g => g is .Remaining || g is .Estimate }
+            let dates = gaps.any { g => g is .Start || g is .Finish }
+            if hours && dates { "Hours, dates" } else if hours { "Hours" } else { "Dates" }
+        },
+        .ItemComments { count, mentions_me } => if mentions_me { "Mentions you" } else { plural(count, "comment") },
+        .Reopened => "Reopened",
+        .NewToMe => "New to you",
+        .Done(state) => state.clone(),
+    }
+}
+
+pub fn Reason.tone(r: Reason) -> Tone {
+    match r {
+        .Comments { count, thread } => Tone.Alert,
+        .CheckFailed { name, url } => Tone.Alert,
+        .Conflict => Tone.Alert,
+        .Gaps(gaps) => Tone.Alert,
+        .Ready => Tone.Info,
+        .AuthorAnswered { thread } => Tone.Info,
+        _ => Tone.Quiet,
+    }
+}
+
+/// The reasons that wait for you.
+pub fn Reason.needs_me(r: Reason) -> bool {
+    match r {
+        .Comments { count, thread } => true,
+        .CheckFailed { name, url } => true,
+        .Conflict => true,
+        .AuthorAnswered { thread } => true,
+        .Required => true,
+        _ => false,
+    }
+}
+
+@derive(Eq)
+pub enum Target {
+    Pr(PrKey),
+    Item(ItemRef),
+}
+
+/// Organization and account that read it.
+pub fn Target.reader(t: Target) -> (str, str) {
+    match t {
+        .Pr(key) => (key.place.org.clone(), key.place.account.clone()),
+        .Item(item) => (item.org.clone(), item.account.clone()),
+    }
+}
+
+/// The same pull request or the same work item, whatever the case of the organization.
+pub fn Target.is_same(a: Target, b: Target) -> bool {
+    let (ka, oa, ida) = target_part(a)
+    let (kb, ob, idb) = target_part(b)
+    ka == kb && oa == ob && ida == idb
+}
+
+priv fn target_part(t: Target) -> (bool, str, u32) {
+    match t {
+        .Pr(key) => (true, key.place.org.lower(), key.id),
+        .Item(item) => (false, item.org.lower(), item.id),
+    }
+}
+
+@derive(Eq)
+pub struct HomeRow {
+    pub target: Target
+    pub name: str
+    pub title: str
+    pub reason: Reason
+    pub more: u64
+    pub when: Option<str>
+    /// The subject's latest change: PR `updated` or work-item `changed`. Primary sort key.
+    pub updated: Option<str>
+    pub fresh: bool
+    pub url: str
+    pub stamp: str
+}
+
+@derive(Eq)
+pub struct HomeGroup {
+    pub kind: GroupKind
+    pub rows: Vec<HomeRow>
+    pub idle: u64
+}
+
+@derive(Eq)
+pub struct SprintNote {
+    pub place: Project
+    pub name: str
+    pub work_days_left: u64
+    pub remaining: f64
+}
+
+@derive(Eq)
+pub struct HomeView {
+    pub groups: Vec<HomeGroup> = []
+    pub need_you: u64 = 0
+    pub fresh: u64 = 0
+    pub elsewhere: u64 = 0
+    pub waiting: Vec<PrKey> = []
+    pub sprints: Vec<SprintNote> = []
+}
+
+/// A mention can show up in Azure DevOps a little later than it was written.
+pub const LATE: i64 = 900000
+
+/// The sprint note of one current sprint: its work days left and the hours still to do in it.
+pub fn sprint_note(current: CurrentSprint, items: [ItemWatch], lens: Lens) -> Option<SprintNote> {
+    let .Some(finish_text) = current.sprint.finish else { return .None }
+    let .Some(finish) = Day.from_iso(finish_text) else { return .None }
+    let total: f64 = 0.0
+    for w in items {
+        if w.done.is_some() { continue }
+        if !w.item.org.eq_ignore_ascii_case(current.place.org) { continue }
+        if !w.item.project.eq_ignore_ascii_case(current.place.project) { continue }
+        if !w.item.iteration.eq_ignore_ascii_case(current.sprint.path) { continue }
+        if w.item.remaining_work is .Some(h) { total += h.get() }
+    }
+    .Some(SprintNote {
+        place: current.place.clone(),
+        name: current.sprint.name.clone(),
+        work_days_left: lens.today.work_days_to(finish),
+        remaining: total,
+    })
+}
+
+priv fn home_here(lens: Lens, org: str, project: str) -> bool {
+    match lens.project {
+        .None => true,
+        .Some((o, p)) => o.eq_ignore_ascii_case(org) && p.eq_ignore_ascii_case(project),
+    }
+}
+
+priv fn home_is_today(when: Option<str>, lens: Lens) -> bool { home_at(when) >= lens.day_start }
+
+priv fn home_kind_index(kind: GroupKind) -> u64 {
+    match kind {
+        .MyPrs => 0,
+        .ToReview => 1,
+        .StillOpen => 2,
+        .PlanGaps => 3,
+        .News => 4,
+        .DoneToday => 5,
+    }
+}
+
+priv fn home_kind_of(index: u64) -> GroupKind {
+    match index {
+        0 => .MyPrs,
+        1 => .ToReview,
+        2 => .StillOpen,
+        3 => .PlanGaps,
+        4 => .News,
+        _ => .DoneToday,
+    }
+}
+
+priv fn home_rank(reason: Reason) -> i64 {
+    match reason {
+        .Comments { count, thread } => 0,
+        .AuthorAnswered { thread } => 0,
+        .CheckFailed { name, url } => 1,
+        .Required => 1,
+        .Conflict => 2,
+        .Optional => 2,
+        _ => 3,
+    }
+}
+
+priv fn home_active(row: HomeRow, items: [ItemWatch]) -> bool {
+    match row.target {
+        .Item(item) => items.any({ w => ItemWatch.key(w) == mark_key(item.org, item.id) && w.category.eq_ignore_ascii_case("InProgress") }),
+        .Pr(key) => false,
+    }
+}
+
+/// The order of a row: the newest update first, then the rule of its group.
+priv fn home_order(kind: GroupKind, row: HomeRow, items: [ItemWatch]) -> (i64, i64, i64) {
+    let newest: i64 = match row.updated.clone() {
+        .Some(t) => millis(t) ?? 0,
+        .None => 0,
+    }
+    let when = home_at(row.when.clone())
+    match kind {
+        .MyPrs => (-newest, home_rank(row.reason.clone()), -when),
+        .ToReview => (-newest, home_rank(row.reason.clone()), when),
+        .PlanGaps => (-newest, if home_active(row.clone(), items) { 0 } else { 1 }, 0),
+        _ => (-newest, -when, 0),
+    }
+}
+
+priv fn home_cmp(a: (i64, i64, i64), b: (i64, i64, i64)) -> Ordering {
+    if a.0 != b.0 { return if a.0 < b.0 { .Less } else { .Greater } }
+    if a.1 != b.1 { return if a.1 < b.1 { .Less } else { .Greater } }
+    if a.2 != b.2 { return if a.2 < b.2 { .Less } else { .Greater } }
+    .Equal
+}
+
+/// The rows of one group in their order.
+priv fn home_sort(kind: GroupKind, move rows: Vec<HomeRow>, items: [ItemWatch]) -> Vec<HomeRow> {
+    let sorted = rows
+    sorted.sort_by({ a, b => home_cmp(home_order(kind, a.clone(), items), home_order(kind, b.clone(), items)) })
+    sorted
+}
+
+priv fn home_newest_pr(prs: [PrWatch], key: PrKey) -> i64 {
+    for w in prs {
+        if PullRequest.key(w.pr) == key { return millis(PullRequest.last_updated(w.pr)) ?? 0 }
+    }
+    0
+}
+
+/// What Home shows for the marks, the data and the lens: the groups, the counts and the sprints.
+pub fn view(data: HomeData, marks: Marks, lens: Lens) -> HomeView {
+    let groups: Vec<Vec<HomeRow>> = []
+    for i in 0..6 { groups.push(Vec.new<HomeRow>()) }
+    let idle: u64 = 0
+    let waiting: Vec<PrKey> = []
+    let elsewhere: u64 = 0
+    for watch in data.prs {
+        let key = PrWatch.key(watch)
+        let mark: Option<PrMark> = marks.prs.get_cloned(key)
+        let reasons = PrWatch.reasons(watch, mark.clone())
+        let shown = home_here(lens, watch.pr.org, watch.pr.project)
+        let kind = if watch.mine { GroupKind.MyPrs } else { GroupKind.ToReview }
+        if watch.mine && watch.status == PrStatus.Completed && home_is_today(watch.closed.clone(), lens) {
+            kind = GroupKind.DoneToday
+            reasons.push((Reason.Done("Merged"), watch.closed.clone()))
+        }
+        let stamp = if kind == GroupKind.DoneToday { "merged" } else { PrWatch.stamp(watch, reasons.clone()) }
+        if reasons.is_empty() {
+            if shown && watch.mine && watch.status == PrStatus.Active {
+                idle += 1
+                if !watch.pr.draft { waiting.push(PullRequest.key(watch.pr)) }
+            }
+            continue
+        }
+        let hidden = match mark.clone() {
+            .Some(m) => m.hidden == .Some(stamp.clone()),
+            .None => false,
+        }
+        if hidden { continue }
+        let more = reasons.len() - 1
+        let (reason, when) = reasons[0].clone()
+        if !shown {
+            if reason.needs_me() { elsewhere += 1 }
+            continue
+        }
+        let fresh = kind != GroupKind.DoneToday && match mark.clone() {
+            .Some(m) => m.viewed != stamp,
+            .None => true,
+        }
+        let row = HomeRow {
+            target: Target.Pr(PullRequest.key(watch.pr)),
+            name: PrWatch.name(watch),
+            title: watch.pr.title.clone(),
+            reason,
+            more,
+            when,
+            updated: .Some(PullRequest.last_updated(watch.pr)),
+            fresh,
+            url: PrWatch.url(watch),
+            stamp,
+        }
+        groups[home_kind_index(kind)].push(row)
+    }
+    for watch in data.items {
+        if !home_here(lens, watch.item.org, watch.item.project) { continue }
+        let mark: Option<ItemMark> = marks.items.get_cloned(ItemWatch.key(watch))
+        let reasons = ItemWatch.reasons(watch, mark.clone(), data.sprints.clone())
+        if reasons.is_empty() { continue }
+        let stamp = ItemWatch.stamp(watch, reasons.clone())
+        let hidden = match mark.clone() {
+            .Some(m) => m.hidden == .Some(stamp.clone()),
+            .None => false,
+        }
+        if hidden { continue }
+        let more = reasons.len() - 1
+        let (kind, reason, when) = reasons[0].clone()
+        let fresh = kind != GroupKind.DoneToday && match mark.clone() {
+            .Some(m) => m.viewed != stamp,
+            .None => true,
+        }
+        let row = HomeRow {
+            target: Target.Item(WorkItem.reference(watch.item)),
+            name: "${watch.item.id}",
+            title: watch.item.title.clone(),
+            reason,
+            more,
+            when,
+            updated: .Some(watch.item.changed.clone()),
+            fresh,
+            url: ItemWatch.url(watch),
+            stamp,
+        }
+        groups[home_kind_index(kind)].push(row)
+    }
+    let items = data.items.clone()
+    let sorted: Vec<Vec<HomeRow>> = []
+    for i in 0..6 { sorted.push(home_sort(home_kind_of(i), groups[i].clone(), items.clone())) }
+    let need_you: u64 = 0
+    let fresh: u64 = 0
+    for rows in sorted {
+        for r in rows {
+            if r.reason.needs_me() { need_you += 1 }
+            if r.fresh { fresh += 1 }
+        }
+    }
+    let waiting_sorted: Vec<PrKey> = []
+    let newest: Vec<(i64, PrKey)> = []
+    for k in waiting { newest.push((home_newest_pr(data.prs.clone(), k.clone()), k.clone())) }
+    newest.sort_by({ a, b => if a.0 != b.0 { if a.0 > b.0 { .Less } else { .Greater } } else if a.1.id < b.1.id { .Less } else if a.1.id > b.1.id { .Greater } else { .Equal } })
+    for (t, k) in newest { waiting_sorted.push(k.clone()) }
+    let out_groups: Vec<HomeGroup> = []
+    for i in 0..6 {
+        let kind = home_kind_of(i)
+        let rows = sorted[i].clone()
+        let group_idle = if kind == GroupKind.MyPrs { idle } else { 0 }
+        if !rows.is_empty() || group_idle > 0 { out_groups.push(HomeGroup { kind, rows, idle: group_idle }) }
+    }
+    let sprints: Vec<SprintNote> = []
+    for s in data.sprints {
+        if !home_here(lens, s.place.org, s.place.project) { continue }
+        if sprint_note(s, data.items.clone(), lens) is .Some(note) { sprints.push(note) }
+    }
+    HomeView { groups: out_groups, need_you, fresh, elsewhere, waiting: waiting_sorted, sprints }
+}

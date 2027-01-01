@@ -1,0 +1,512 @@
+namespace gitlab
+
+// Changes to merge requests of GitLab: create, edit, reviewers, linked issues, merge and close. Ported from gitlab_write_merge_requests.rs.
+
+/// The most characters of a text that a write accepts.
+pub const GL_TEXT_LIMIT: u64 = 1000000
+/// The reason of a reviewer that must be required: GitLab has no such thing.
+pub const GL_NOT_REQUIRED: str = "GitLab has no required reviewer. Approval rules ask for a number of approvals. Add the person as optional."
+/// The line that links an issue from a merge request.
+pub const GL_RELATED: str = "Related to"
+
+/// A write error of the setup kind.
+pub fn gl_setup(move reason: str) -> core.WriteError {
+    core.WriteError.Setup(reason)
+}
+
+/// The value of a read that can fail, as a write error.
+pub fn gl_w<T>(move r: Result<T, core.AdoError>) -> T fails { core.WriteError } {
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+}
+
+/// The merge request as GitLab replies, for a write.
+pub fn gl_open_any(pen: Desk, key: core.PrKey) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    gl_w(try gl_raw_merge_request(pen, key.id))?
+}
+
+/// The merge request, when it is still open.
+pub fn gl_open_active(pen: Desk, key: core.PrKey) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let value = gl_open_any(pen, key)?
+    if gl_status(value.clone()) != core.PrStatus.Active { fail core.WriteError.Plan(core.PlanError.PrClosed) }
+    value
+}
+
+/// The state of a merge request after a write.
+pub fn gl_state(key: core.PrKey, value: std.json.Value) -> core.PrState {
+    let id = core.number_at(value.clone(), "/iid") ?? key.id
+    let shown = core.PrKey { place: key.place.clone(), repo: key.repo.clone(), id: id }
+    let status = gl_status(value.clone())
+    let auto = core.bool_at(value.clone(), "/merge_when_pipeline_succeeds") && status == core.PrStatus.Active
+    let auto_complete: Option<core.Person> = if auto {
+        Option.Some(match gl_sub(value.clone(), "merge_user") {
+            .Some(u) => if u.is_object() { gl_person(u) } else { core.Person {} },
+            .None => core.Person {},
+        })
+    } else { Option.None }
+    core.PrState {
+        url: core.pull_page_of(shown.clone()),
+        place: key.place.clone(),
+        repo: key.repo.clone(),
+        id: id,
+        status: status,
+        draft: core.bool_at(value.clone(), "/draft"),
+        auto_complete: auto_complete,
+        merge: merge_state(value),
+    }
+}
+
+/// A body of a write from its members. Each value is already JSON text.
+pub fn gl_body(pairs: Vec<(str, str)>) -> std.json.Value {
+    let text = "{"
+    let first = true
+    for p in pairs {
+        if !first { text.push(",") }
+        first = false
+        text.push(std.json.encode(p.0.clone()))
+        text.push(":")
+        text.push(p.1.clone())
+    }
+    text.push("}")
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+/// A list of numbers as JSON text.
+pub fn gl_ids_text(ids: Vec<u64>) -> str {
+    let out = "["
+    let first = true
+    for i in ids {
+        if !first { out.push(",") }
+        first = false
+        out.push("${i}")
+    }
+    out.push("]")
+    out
+}
+
+/// Saves the merge request. A reply without the merge request is unsure.
+pub fn gl_save(pen: Desk, key: core.PrKey, move body: std.json.Value, operation: str) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let saved = gl_w(try pen.rest.write(core.Method.Put, pen.at("/merge_requests/${key.id}"), Option.Some(body), operation))?
+    if core.number_at(saved.clone(), "/iid") != Option.Some(key.id) {
+        let error = pen.rest.error(core.ErrorKind.Unexpected, operation, "sent, but the reply has no merge request. Read it again")
+        fail core.WriteError.Ado(core.AdoError { unsure: true, ..error })
+    }
+    saved
+}
+
+/// A branch name without its prefix `refs/heads/`.
+pub fn gl_branch(name: str) -> str {
+    let text = name.trim()
+    while text.starts_with("refs/heads/") { text = text["refs/heads/".len()..].clone() }
+    text
+}
+
+/// The title of a merge request, with `Draft: ` in front when it is a draft.
+pub fn gl_draft_title(title: str, draft: bool) -> str {
+    let prefix = if draft { "Draft: " } else { "" }
+    "${prefix}${gl_bare_title(title)}"
+}
+
+/// Checks a title and a description before a write.
+pub fn gl_check_words(title: Option<str>, description: Option<str>) fails { core.WriteError } {
+    match title {
+        .Some(t) => {
+            let r: Result<(), core.PlanError> = try core.check_title(gl_bare_title(t))
+            match r {
+                .Ok(_) => {}
+                .Err(e) => fail core.WriteError.Plan(e),
+            }
+        }
+        .None => {}
+    }
+    match description {
+        .Some(d) => {
+            if tx_chars(d).len() > GL_TEXT_LIMIT { fail core.WriteError.Plan(core.PlanError.LongText(GL_TEXT_LIMIT)) }
+        }
+        .None => {}
+    }
+}
+
+/// The user id of a person, or a plan error when it is not a number.
+pub fn gl_user_id(person: core.Person) -> u64 fails { core.WriteError } {
+    let parsed: Option<u64> = try std.text.parse_u64(person.id.clone())
+    match parsed {
+        .Some(n) => n,
+        .None => fail core.WriteError.Plan(core.PlanError.UnknownPerson(person.name.clone())),
+    }
+}
+
+/// The reviewer ids of a merge request.
+pub fn gl_reviewer_ids(value: std.json.Value) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in core.list_at(value, "reviewers") {
+        match core.u64_at(r, "/id") {
+            .Some(n) => out.push(n.clone()),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// Creates a merge request, with its reviewers and the issues it names.
+pub fn gl_create_pr(pen: Desk, new: core.NewPr) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    gl_check_words(Option.Some(new.title.clone()), Option.Some(new.description.clone()))?
+    let source = gl_branch(new.source.clone())
+    let target = gl_branch(new.target.clone())
+    if source.is_empty() || target.is_empty() || source == target {
+        fail core.WriteError.Plan(core.PlanError.BadValue("the branch"))
+    }
+    for r in new.reviewers.clone() {
+        if r.1 { fail gl_setup(GL_NOT_REQUIRED.clone()) }
+    }
+    let ids: Vec<u64> = []
+    for r in new.reviewers.clone() { ids.push(gl_user_id(r.0)?) }
+    let words = no_commands(without_addresses(pen.clone(), new.description.clone()))
+    for id in new.items.clone() {
+        words = gl_with_line(words, "${GL_RELATED} #${id}")
+    }
+    let pairs: Vec<(str, str)> = [
+        ("source_branch", std.json.encode(source)),
+        ("target_branch", std.json.encode(target)),
+        ("title", std.json.encode(gl_draft_title(new.title.clone(), new.draft))),
+        ("description", std.json.encode(words)),
+    ].to_vec()
+    if !ids.is_empty() { pairs.push(("reviewer_ids", gl_ids_text(ids))) }
+    let saved = gl_w(try pen.rest.write(core.Method.Post, pen.at("/merge_requests"), Option.Some(gl_body(pairs)), "create the merge request"))?
+    let id = match core.number_at(saved.clone(), "/iid") {
+        .Some(n) => n,
+        .None => {
+            let hint = "the reply has no merge request. Look for it before you send it again"
+            let error = pen.rest.error(core.ErrorKind.Unexpected, "create the merge request", hint)
+            fail core.WriteError.Ado(core.AdoError { unsure: true, ..error })
+        }
+    }
+    core.Receipt.Pr(gl_state(core.PrKey { place: new.place.clone(), repo: new.repo.clone(), id: id }, saved))
+}
+
+/// Edits the title, the draft flag, the description or the target branch, when nobody changed them since the read.
+pub fn gl_edit_pr(pen: Desk, key: core.PrKey, edit: core.PrEdit) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let new_title_words: Option<str> = match edit.title.clone() { .Some(s) => Option.Some(s.new), .None => Option.None }
+    let new_desc: Option<str> = match edit.description.clone() { .Some(s) => Option.Some(s.new), .None => Option.None }
+    gl_check_words(new_title_words.clone(), new_desc)?
+    let value = gl_open_active(pen.clone(), key.clone())?
+    let title = core.text_at(value.clone(), "/title")
+    let pairs: Vec<(str, str)> = []
+    match edit.title.clone() {
+        .Some(swap) => {
+            if gl_bare_title(title.clone()) != gl_bare_title(swap.old) { fail core.WriteError.Plan(core.PlanError.Changed("title")) }
+        }
+        .None => {}
+    }
+    if edit.title.is_some() || edit.draft.is_some() {
+        // The title says whether it is a draft.
+        let words = match new_title_words.clone() { .Some(w) => w, .None => title.clone() }
+        let draft = match edit.draft { .Some(d) => d, .None => core.bool_at(value.clone(), "/draft") }
+        let next = gl_draft_title(words, draft)
+        if next != title { pairs.push(("title", std.json.encode(next))) }
+    }
+    match edit.description.clone() {
+        .Some(swap) => {
+            if gl_with_addresses(pen.clone(), core.text_at(value.clone(), "/description")) != swap.old { fail core.WriteError.Plan(core.PlanError.Changed("description")) }
+            pairs.push(("description", std.json.encode(no_commands(without_addresses(pen.clone(), swap.new)))))
+        }
+        .None => {}
+    }
+    match edit.target.clone() {
+        .Some(swap) => {
+            if core.text_at(value.clone(), "/target_branch") != gl_branch(swap.old) { fail core.WriteError.Plan(core.PlanError.Changed("target branch")) }
+            pairs.push(("target_branch", std.json.encode(gl_branch(swap.new))))
+        }
+        .None => {}
+    }
+    if pairs.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    let saved = gl_guarded(pen.clone(), key.clone(), value, pairs, "edit the merge request")?
+    core.Receipt.Pr(gl_state(key, saved))
+}
+
+/// Saves the title or the description only when nobody changed them after `value` was read.
+pub fn gl_guarded(pen: Desk, key: core.PrKey, value: std.json.Value, move pairs: Vec<(str, str)>, operation: str) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    match core.u64_at(value.clone(), "/lock_version") {
+        .Some(v) => pairs.push(("lock_version", "${v}")),
+        .None => {}
+    }
+    let r: Result<std.json.Value, core.WriteError> = try gl_save(pen, key, gl_body(pairs), operation)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => if e is core.WriteError.Ado(x) && x.status == Option.Some(409) {
+            fail core.WriteError.Plan(core.PlanError.Changed("title or description"))
+        } else {
+            fail e
+        },
+    }
+}
+
+/// Adds a reviewer: GitLab takes one reviewer in the free edition.
+pub fn gl_add_reviewer(pen: Desk, key: core.PrKey, person: core.Person, required: bool) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    if required { fail gl_setup(GL_NOT_REQUIRED.clone()) }
+    let id = gl_user_id(person.clone())?
+    let value = gl_open_active(pen.clone(), key.clone())?
+    let old = gl_reviewer_ids(value)
+    if old.contains(id) { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    let all: Vec<u64> = []
+    for o in old { all.push(o.clone()) }
+    all.push(id.clone())
+    let saved = gl_save(pen.clone(), key.clone(), gl_body([("reviewer_ids", gl_ids_text(all))].to_vec()), "add the reviewer")?
+    if !gl_reviewer_ids(saved.clone()).contains(id) {
+        fail gl_setup("GitLab did not take ${person.name} as a reviewer. The free edition allows only one.")
+    }
+    core.Receipt.Pr(gl_state(key, saved))
+}
+
+/// Removes a reviewer. Zero takes all of them away.
+pub fn gl_remove_reviewer(pen: Desk, key: core.PrKey, person: core.Person) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let id = gl_user_id(person)?
+    let value = gl_open_active(pen.clone(), key.clone())?
+    let all: Vec<u64> = []
+    let found = false
+    for r in gl_reviewer_ids(value) {
+        if r == id { found = true } else { all.push(r.clone()) }
+    }
+    if !found { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    let ids = if all.is_empty() { gl_ids_text([0u64].to_vec()) } else { gl_ids_text(all) }
+    let saved = gl_save(pen.clone(), key.clone(), gl_body([("reviewer_ids", ids)].to_vec()), "remove the reviewer")?
+    core.Receipt.Pr(gl_state(key, saved))
+}
+
+/// How a merge request names an issue: `#5`, `group/other#5`, or its page on another host.
+pub fn gl_reference(key: core.PrKey, spot: core.Spot) -> str {
+    let (host, path) = core.host_and_path(spot.place.org.clone())
+    let (own_host, own_path) = core.host_and_path(key.place.org.clone())
+    if !core.same_text(host.clone(), own_host) {
+        core.item_page(spot.place.org.clone(), spot.place.project.clone(), spot.id)
+    } else if core.same_text(path.clone(), own_path) {
+        "#${spot.id}"
+    } else {
+        "${path}#${spot.id}"
+    }
+}
+
+/// Adds a line to the text, unless the text has it already.
+pub fn gl_with_line(words: str, line: str) -> str {
+    for l in words.lines() {
+        if l.trim().lower() == line.lower() { return words.clone() }
+    }
+    let parts: Vec<str> = []
+    if !words.trim_end().is_empty() { parts.push(words.trim_end()) }
+    parts.push(line.clone())
+    std.text.join(parts, "\n\n")
+}
+
+/// Takes out the lines that only link this issue, such as `Closes #5`.
+pub fn gl_without_line(words: str, reference: str) -> str {
+    let starts = ["related to", "relates to", "closes", "close", "fixes", "fix", "resolves", "resolve", "implements", "implement"]
+    let kept: Vec<str> = []
+    let refl = reference.lower()
+    for line in words.lines() {
+        let text = gl_trim_dots(line.trim()).lower()
+        let links = false
+        if text.ends_with(refl) {
+            let start = gl_trim_colons(text[0..text.len() - refl.len()].trim_end())
+            links = gl_str_in(starts, start)
+        }
+        if !links { kept.push(line.clone()) }
+    }
+    std.text.join(kept, "\n").trim_end()
+}
+
+/// Whether the merge request links the issue, by its closing or its related issues.
+pub fn gl_is_linked(pen: Desk, id: u32, spot: core.Spot) -> bool needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let (closes, related) = gl_w(try linked_issues(pen, id))?
+    for i in closes { if i.id == spot.id && core.same_text(i.org.clone(), spot.place.org.clone()) { return true } }
+    for i in related { if i.id == spot.id && core.same_text(i.org.clone(), spot.place.org.clone()) { return true } }
+    false
+}
+
+/// Links or unlinks one issue by the text of the description. Each link is read again before it is sent.
+pub fn gl_link_send(pen: Desk, key: core.PrKey, item: (core.Spot, bool)) -> u32 needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let value = gl_open_any(pen.clone(), key.clone())?
+    let old = core.text_at(value.clone(), "/description")
+    let name = gl_reference(key.clone(), item.0.clone())
+    let next = if item.1 { gl_with_line(old.clone(), "${GL_RELATED} ${name}") } else { gl_without_line(old.clone(), name.clone()) }
+    let linked = gl_is_linked(pen.clone(), key.id, item.0.clone())?
+    if linked == item.1 { return item.0.id }
+    if next.trim_end() == old.trim_end() {
+        if item.1 { return item.0.id }
+        fail gl_setup("the text of the merge request names ${name}. Edit the title, the description or the commits.")
+    }
+    gl_guarded(pen, key, value, [("description", std.json.encode(next))].to_vec(), "link the issue")?
+    item.0.id
+}
+
+/// GitLab links an issue that the description names. Each link is sent once.
+pub fn gl_link_items(pen: Desk, key: core.PrKey, move add: Vec<core.Spot>, move remove: Vec<core.Spot>, before: Vec<core.Row<u32>>) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if add.is_empty() && remove.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    let work: Vec<(core.Spot, bool)> = []
+    for s in move add { work.push((s.clone(), true)) }
+    for s in move remove { work.push((s.clone(), false)) }
+    let rows = core.each(work, before.clone(), { _ => Result.Ok(Option.None) }, { w => try gl_link_send(pen.clone(), key.clone(), w) })?
+    core.Receipt.Links(rows)
+}
+
+/// The commit to merge, when the merge request is still what the user read. Names the rules that refuse it.
+pub fn gl_ready(pen: Desk, key: core.PrKey, value: std.json.Value, settings: std.json.Value, seen: u32, wanted: core.MergeOptions) -> str needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if core.bool_at(value.clone(), "/draft") { fail core.WriteError.Plan(core.PlanError.PrDraft) }
+    let all = same_push(pen.clone(), key.id, seen)?
+    if !strategies(settings.clone()).contains(wanted.strategy.clone()) {
+        fail core.WriteError.Plan(core.PlanError.Strategy(wanted.strategy.clone()))
+    }
+    let (closes, related) = gl_w(try linked_issues(pen.clone(), key.id))?
+    let closing = match gl_sub(settings.clone(), "autoclose_referenced_issues") {
+        .Some(v) => v.as_bool() ?? true,
+        .None => true,
+    }
+    let will = ""
+    let stay = ""
+    if closing {
+        will = gl_names_of(closes)
+        stay = gl_names_of(related)
+    } else {
+        let both: Vec<core.ItemRef> = []
+        for c in closes { both.push(c.clone()) }
+        for r in related { both.push(r.clone()) }
+        stay = gl_names_of(both)
+    }
+    // The text decides which issues a merge closes, so a merge cannot do anything else.
+    if !wanted.close_items && !will.is_empty() {
+        fail gl_setup("the merge closes ${will}, because the text says so. Choose to complete the linked items, or edit the text.")
+    }
+    if wanted.close_items && !stay.is_empty() {
+        fail gl_setup("the merge does not close ${stay}. Write \"Closes #…\" in the description, or do not choose to complete the linked items.")
+    }
+    let last = gl_last_head(all)
+    match last {
+        .Some(h) => if h.is_empty() { fail gl_setup("GitLab gave no last commit. Read it again.") } else { h },
+        .None => fail gl_setup("GitLab gave no last commit. Read it again."),
+    }
+}
+
+/// The numbers of the open items, as `#5, #6`.
+pub fn gl_names_of(items: Vec<core.ItemRef>) -> str {
+    let parts: Vec<str> = []
+    for i in items {
+        if i.state != GL_CLOSED { parts.push("#${i.id}") }
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Merges the merge request, or sets the merge to happen when the pipeline succeeds.
+pub fn gl_merge(pen: Desk, key: core.PrKey, seen: u32, wanted: core.MergeOptions, head: str, auto: bool) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let squash = wanted.strategy == core.MergeStrategy.Squash
+    let pairs: Vec<(str, str)> = [("sha", std.json.encode(head)), ("squash", if squash { "true" } else { "false" }), ("should_remove_source_branch", if wanted.delete_source { "true" } else { "false" })].to_vec()
+    if auto {
+        // The second name is for GitLab before 17.11.
+        pairs.push(("auto_merge", "true"))
+        pairs.push(("merge_when_pipeline_succeeds", "true"))
+    }
+    match wanted.message.clone() {
+        .Some(m) => {
+            if !m.trim().is_empty() {
+                let field = if squash { "squash_commit_message" } else { "merge_commit_message" }
+                pairs.push((field, std.json.encode(m)))
+            }
+        }
+        .None => {}
+    }
+    let path = pen.at("/merge_requests/${key.id}/merge")
+    let operation = if auto { "set auto-merge" } else { "merge" }
+    let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Put, path, Option.Some(gl_body(pairs)), operation)
+    match sent {
+        .Ok(saved) => {
+            if core.number_at(saved.clone(), "/iid") == Option.Some(key.id) { return core.Receipt.Pr(gl_state(key, saved)) }
+            let error = pen.rest.error(core.ErrorKind.Unexpected, operation, "sent, but the reply has no merge request. Read it again")
+            fail core.WriteError.Ado(core.AdoError { unsure: true, ..error })
+        }
+        .Err(e) => {
+            if e.status == Option.Some(409) {
+                let pushed: Result<Vec<Version>, core.WriteError> = try same_push(pen.clone(), key.id, seen)
+                match pushed {
+                    .Err(we) => fail we,
+                    .Ok(_) => fail core.WriteError.Ado(e),
+                }
+            }
+            fail core.WriteError.Ado(e)
+        }
+    }
+}
+
+/// Finishes a merge request: closes it, reopens it, merges it, sets or cancels the auto-merge.
+pub fn gl_finish_merge(pen: Desk, key: core.PrKey, how: core.Finish) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if how is core.Finish.Reactivate {
+        if gl_status(gl_open_any(pen.clone(), key.clone())?) != core.PrStatus.Abandoned {
+            fail core.WriteError.Plan(core.PlanError.PrClosed)
+        }
+        let saved = gl_save(pen.clone(), key.clone(), gl_body([("state_event", std.json.encode("reopen"))].to_vec()), "reopen the merge request")?
+        return core.Receipt.Pr(gl_state(key, saved))
+    }
+    let value = gl_open_active(pen.clone(), key.clone())?
+    match how.clone() {
+        core.Finish.Complete { seen, options } => {
+            let settings = gl_w(try pen.get("", "read the project"))?
+            let head = gl_ready(pen.clone(), key.clone(), value.clone(), settings.clone(), seen, options.clone())?
+            if merge_state(value.clone()) == "conflicts" { fail core.WriteError.Plan(core.PlanError.PrConflict) }
+            let approved = match try approvals(pen.clone(), key.id) {
+                .Ok(a) => a,
+                .Err(_) => std.json.Value.Null,
+            }
+            let waiting: Vec<core.Check> = []
+            for c in checks(value, settings, approved) {
+                if c.blocking && !c.passes() { waiting.push(c.clone()) }
+            }
+            if !waiting.is_empty() { fail core.WriteError.Policy(waiting) }
+            gl_merge(pen, key, seen, options, head, false)?
+        }
+        core.Finish.AutoComplete { seen, options } => {
+            let settings = gl_w(try pen.get("", "read the project"))?
+            let head = gl_ready(pen.clone(), key.clone(), value, settings, seen, options.clone())?
+            gl_merge(pen, key, seen, options, head, true)?
+        }
+        core.Finish.CancelAutoComplete => {
+            if !core.bool_at(value.clone(), "/merge_when_pipeline_succeeds") { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+            // GitLab 19.5 has a new name, but every version 4 of the API knows this one.
+            let path = pen.at("/merge_requests/${key.id}/cancel_merge_when_pipeline_succeeds")
+            let reply = gl_w(try pen.rest.write(core.Method.Post, path, Option.None, "cancel auto-merge"))?
+            if core.text_at(reply.clone(), "/status") == "error" {
+                fail gl_setup("GitLab did not cancel the auto-merge: ${core.text_at(reply, "/message")}.")
+            }
+            let read: Result<std.json.Value, core.AdoError> = try gl_raw_merge_request(pen.clone(), key.id)
+            let now = match read {
+                .Ok(v) => v,
+                .Err(error) => {
+                    let hint = "the auto-merge is cancelled, but the merge request could not be read (${error.hint})"
+                    fail core.WriteError.Ado(core.AdoError { hint: hint, unsure: true, ..error })
+                }
+            }
+            core.Receipt.Pr(gl_state(key, now))
+        }
+        _ => {
+            let saved = gl_save(pen, key.clone(), gl_body([("state_event", std.json.encode("close"))].to_vec()), "close the merge request")?
+            core.Receipt.Pr(gl_state(key, saved))
+        }
+    }
+}
+
+/// The description with the uploaded files named with their project.
+pub fn gl_with_addresses(pen: Desk, markdown: str) -> str {
+    with_addresses(pen, markdown)
+}
+
+/// The text without the dots at its end.
+pub fn gl_trim_dots(text: str) -> str {
+    let t = text.clone()
+    while t.ends_with(".") { t = t[0..t.len() - 1].clone() }
+    t
+}
+
+/// The text without the colons at its end.
+pub fn gl_trim_colons(text: str) -> str {
+    let t = text.clone()
+    while t.ends_with(":") { t = t[0..t.len() - 1].clone() }
+    t
+}

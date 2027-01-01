@@ -1,0 +1,762 @@
+/// Ported from `html.rs`: the round-trip check of the editor subset, the parts of a description
+/// the editor may change, plain text, and the attachment links of work item comments.
+namespace core
+
+pub enum HtmlToken {
+    Start(str, Vec<(str, str)>),
+    End(str),
+    Text(str),
+}
+
+@derive(Eq)
+pub struct HtmlPart {
+    pub html: str
+    pub editable: bool
+}
+
+pub const HTML_SUPPORTED: str = "a b blockquote br code del div em font h1 h2 h3 h4 h5 h6 hr i img ins li ol p pre s span strike strong u ul"
+pub const HTML_VOID: str = "area base br col embed hr img input link meta source track wbr"
+pub const HTML_HEADINGS: str = "h1 h2 h3 h4 h5 h6"
+pub const HTML_INLINE_FORMATS: str = "a b code del em font i ins s strike strong u"
+pub const HTML_NAMED_COLORS: str = "aqua black blue fuchsia gray green grey lime maroon navy olive orange purple red silver teal white yellow"
+pub const HTML_STANDARD_STRUCTURE: str = "list-depth li>text-after-list li>multiple-blocks li-without-list stray-end-tag"
+pub const HTML_STANDARD_ELEMENTS: str = "a abbr acronym address area article aside audio b base bdi bdo big blockquote body br button canvas caption center cite code col colgroup data datalist dd del details dfn dialog dir div dl dt em embed fieldset figcaption figure font footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend li link main map mark menu meta meter nav nobr noscript object ol optgroup option output p param picture pre progress q rp rt ruby s samp script section select slot small source span strike strong style sub summary sup svg table tbody td template textarea tfoot th thead time title tr track tt u ul var video wbr path o:p v:shape v:imagedata"
+pub const HTML_STANDARD_ATTRIBUTES: str = "abbr accept action align alink alt aria-hidden aria-label aria-level bgcolor border cellpadding cellspacing charset cite class color cols colspan content contenteditable controls coords data-hveid data-ved data-vss-mention data-teams data-tid data-ccp-props data-contrast data-olk-copy-source datetime dir disabled download draggable face for headers height hidden href hreflang hspace id itemid itemprop itemscope itemtype lang loading method name nowrap rel role rows rowspan rules scope shape size span spellcheck src srcset start style summary tabindex target title translate type usemap valign value vspace width xmlns"
+
+/// The inline formatting and the heading state of an open element.
+pub struct HtmlFormat { pub any: bool, pub bold: bool, pub decorated: bool }
+
+pub struct HtmlFrame { pub name: str, pub has_text: bool, pub closed_list: bool, pub format: HtmlFormat }
+
+pub struct HtmlCheck { pub stack: Vec<HtmlFrame>, pub issues: Vec<str>, pub stray_break: bool }
+
+pub struct HtmlTag { pub start: u64, pub end: u64, pub name: str, pub closes: bool }
+
+pub struct HtmlText { pub out: str }
+
+priv fn html_frame_blank() -> HtmlFrame {
+    HtmlFrame { name: "", has_text: false, closed_list: false, format: HtmlFormat { any: false, bold: false, decorated: false } }
+}
+
+/// Block-level elements (they end a run of text in the round-trip check and a line in plain text).
+pub fn html_is_block(name: str) -> bool { html_in_list("p div ul ol li blockquote pre hr table tr", name) || html_in_list(HTML_HEADINGS, name) }
+
+/// A number written with digits only (an optional plus) that is at most `max`, or none.
+priv fn html_number(text: str, max: u64) -> Option<u64> {
+    let i: u64 = 0
+    if text.starts_with("+") { i = 1 }
+    if i >= text.len() { return .None }
+    let value: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10 + (b - '0').to_u64()
+        if value > max { return .None }
+        i += 1
+    }
+    .Some(value)
+}
+
+priv fn html_is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// Whether a character ends a URL scheme check as white space or a control (Unicode White_Space too).
+priv fn html_is_control_or_space(c: u32) -> bool {
+    c < 33 || (c >= 127 && c <= 160) || c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+/// The scheme of a URL (lower case), or none when it has none.
+priv fn html_scheme(url: str) -> Option<str> {
+    let compact = ""
+    for c in url.chars() {
+        if !html_is_control_or_space(c) { compact.push_scalar(c) }
+    }
+    let end: u64 = 0
+    while end < compact.len() {
+        let b = compact.byte(end)
+        let scheme_byte = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !scheme_byte { break }
+        end += 1
+    }
+    if end >= compact.len() || compact.byte(end) != ':' { return .None }
+    .Some(compact[..end].lower())
+}
+
+/// The value of the first attribute called `name`.
+priv fn html_attr_value(attrs: Vec<(str, str)>, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < attrs.len() {
+        let pair = attrs.get_cloned(i) ?? ("", "")
+        if pair.0 == name { return .Some(pair.1) }
+        i += 1
+    }
+    .None
+}
+
+/// The value of the last declaration of `property` in the style attribute (a prefix of the name counts).
+priv fn html_style_value(attrs: Vec<(str, str)>, property: str) -> Option<str> {
+    let style = html_attr_value(attrs, "style")
+    let text = match style {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let decls = text.split(";")
+    let k = decls.len()
+    while k > 0 {
+        k -= 1
+        let declaration = (decls.get_cloned(k) ?? "").clone()
+        if html_find_byte(declaration, 0, ':') is .Some(colon) {
+            let name = declaration[..colon].trim().lower()
+            let value = declaration[colon + 1..].trim().lower()
+            if name.starts_with(property) { return .Some(value) }
+        }
+    }
+    .None
+}
+
+priv fn html_format_of(name: str, attrs: Vec<(str, str)>) -> HtmlFormat {
+    let heavy = match html_style_value(attrs, "font-weight") {
+        .Some(w) => w.starts_with("bold") || (html_number(w, 65535) is .Some(n) && n >= 600),
+        .None => false,
+    }
+    let line = match html_style_value(attrs, "text-decoration") {
+        .Some(d) => d != "none",
+        .None => false,
+    }
+    let has_style = html_attr_value(attrs, "style") is .Some(_)
+    HtmlFormat {
+        any: html_in_list(HTML_INLINE_FORMATS, name) || has_style,
+        bold: name == "b" || name == "strong" || heavy,
+        decorated: html_in_list("u ins s del strike a", name) || line,
+    }
+}
+
+/// Whether every word of `value` is one of the `words` (an empty value is fine).
+priv fn html_all_words(value: str, words: str) -> bool {
+    for word in value.split(" ") {
+        if !word.is_empty() && !html_in_list(words, word) { return false }
+    }
+    true
+}
+
+priv fn html_keeps_color(value: str) -> bool {
+    let v = value.trim().lower()
+    if v.starts_with("#") {
+        let hex = v[1..].clone()
+        if hex.len() != 3 && hex.len() != 6 { return false }
+        let i: u64 = 0
+        while i < hex.len() {
+            if !html_is_hex(hex.byte(i)) { return false }
+            i += 1
+        }
+        return true
+    }
+    if v.starts_with("rgb(") && v.ends_with(")") {
+        let inner = v[4..v.len() - 1].clone()
+        let parts = inner.split(",")
+        if parts.len() != 3 { return false }
+        for p in parts {
+            if html_number(p.trim(), 255) is .None { return false }
+        }
+        return true
+    }
+    if v.starts_with("rgba(") && v.ends_with(")") {
+        let inner = v[5..v.len() - 1].clone()
+        let parts = inner.split(",")
+        if parts.len() != 4 { return false }
+        let k: u64 = 0
+        while k < 3 {
+            if html_number(parts.get_cloned(k) ?? "", 255) is .None { return false }
+            k += 1
+        }
+        return (parts.get_cloned(3) ?? "") == "1"
+    }
+    html_in_list(HTML_NAMED_COLORS, v)
+}
+
+priv fn html_keeps_style(style: str) -> bool {
+    for raw in style.split(";") {
+        let declaration = raw.trim()
+        if declaration.is_empty() { continue }
+        let .Some(colon) = html_find_byte(declaration.clone(), 0, ':') else { return false }
+        let property = declaration[..colon].trim().lower()
+        let value = declaration[colon + 1..].trim().lower()
+        let ok = if property == "font-weight" {
+            html_in_list("bold bolder normal lighter", value.clone()) || html_number(value, 65535).is_some()
+        } else if property == "font-style" {
+            html_in_list("italic oblique normal", value)
+        } else if property == "text-decoration" || property == "text-decoration-line" {
+            html_all_words(value, "underline line-through none")
+        } else if property == "color" {
+            html_keeps_color(value)
+        } else {
+            false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Whether the attribute of the element may stay (the editor subset).
+priv fn html_keeps(element: str, attribute: str, value: str) -> bool {
+    if (element == "br" || element == "hr" || element == "img") && attribute == "style" { return false }
+    if attribute == "style" { return html_keeps_style(value) }
+    if attribute == "dir" {
+        let v = value.lower()
+        return v == "ltr" || v == "auto"
+    }
+    if element == "a" && attribute == "href" {
+        return match html_scheme(value) {
+            .None => true,
+            .Some(s) => html_in_list("http https mailto tel", s),
+        }
+    }
+    if element == "img" && attribute == "src" {
+        return match html_scheme(value) {
+            .None => true,
+            .Some(s) => s != "javascript" && s != "vbscript",
+        }
+    }
+    if element == "img" && attribute == "alt" { return true }
+    if element == "font" && attribute == "color" { return html_keeps_color(value) }
+    false
+}
+
+priv fn html_check_open(c: HtmlCheck, name: str) -> bool {
+    c.stack.any { f => f.name == name }
+}
+
+priv fn html_report(mut c: HtmlCheck, issue: str) {
+    if !c.issues.contains(issue) { c.issues.push(issue.clone()) }
+}
+
+/// The index of the last frame called `name`.
+priv fn html_last_frame(stack: Vec<HtmlFrame>, name: str) -> Option<u64> {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The index just after the last list (ul or ol) in the stack, or zero.
+priv fn html_list_start(stack: Vec<HtmlFrame>) -> u64 {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i].name == "ul" || stack[i].name == "ol" { return i + 1 }
+    }
+    0
+}
+
+/// The stack without the frames from `at` on, except those that are not blocks (block frames are dropped).
+priv fn html_check_inline_tail(mut c: HtmlCheck, at: u64) {
+    let tail: Vec<HtmlFrame> = []
+    let i = at
+    while i < c.stack.len() {
+        tail.push(c.stack[i].clone())
+        i += 1
+    }
+    c.stack.truncate(at)
+    let j: u64 = 0
+    while j < tail.len() {
+        if !html_is_block(tail[j].name.clone()) { c.stack.push(tail[j].clone()) }
+        j += 1
+    }
+}
+
+priv fn html_check_close(mut c: HtmlCheck, index: u64) {
+    let closed_list = false
+    let j = index
+    while j < c.stack.len() {
+        if c.stack[j].name == "ul" || c.stack[j].name == "ol" { closed_list = true }
+        j += 1
+    }
+    c.stack.truncate(index)
+    if closed_list {
+        if html_last_frame(c.stack, "li") is .Some(item) { c.stack[item].closed_list = true }
+    }
+}
+
+priv fn html_check_implied(mut c: HtmlCheck, name: str) {
+    if name == "li" {
+        let list = html_list_start(c.stack)
+        let k = list
+        while k < c.stack.len() {
+            if c.stack[k].name == "li" {
+                html_check_inline_tail(mut c, k)
+                break
+            }
+            k += 1
+        }
+    }
+    if html_is_block(name) {
+        if html_last_frame(c.stack, "p") is .Some(p) {
+            let rest: Vec<HtmlFrame> = []
+            let i: u64 = 0
+            while i < c.stack.len() {
+                if i != p { rest.push(c.stack[i].clone()) }
+                i += 1
+            }
+            c.stack = rest
+        }
+    }
+}
+
+priv fn html_check_end(mut c: HtmlCheck, name: str) {
+    let found = html_last_frame(c.stack, name)
+    let .Some(index) = found else {
+        if name == "br" { html_report(mut c, "stray-end-tag") }
+        c.stray_break = c.stray_break || name == "p"
+        return
+    }
+    let block = html_is_block(name)
+    let crossed: Option<str> = .None
+    let k = index + 1
+    while k < c.stack.len() && crossed is .None {
+        let frame = c.stack[k].clone()
+        let hit = if html_is_block(frame.name) { !block } else { frame.format.any }
+        if hit { crossed = .Some(frame.name.clone()) }
+        k += 1
+    }
+    if crossed is .Some(other) { html_report(mut c, "${name}>${other}") }
+    html_check_close(mut c, index)
+}
+
+priv fn html_check_after_list(mut c: HtmlCheck) {
+    if html_last_frame(c.stack, "li") is .Some(item) {
+        if c.stack[item].closed_list { html_report(mut c, "li>text-after-list") }
+    }
+}
+
+priv fn html_check_formatting(mut c: HtmlCheck, name: str, attrs: Vec<(str, str)>) {
+    let heading: Option<str> = .None
+    let k: u64 = 0
+    while k < c.stack.len() {
+        if html_in_list(HTML_HEADINGS, c.stack[k].name.clone()) {
+            heading = .Some(c.stack[k].name.clone())
+            break
+        }
+        k += 1
+    }
+    if heading.clone() is .Some(h) {
+        if html_is_block(name) || name == "b" || name == "strong" { html_report(mut c, "${h}>${name}") }
+    }
+    let formatted: Option<str> = .None
+    if name == "pre" {
+        formatted = html_first_format(c.stack, false)
+    } else if html_in_list(HTML_HEADINGS, name) {
+        formatted = html_first_format(c.stack, true)
+    }
+    if formatted is .Some(outer) { html_report(mut c, "${outer}>${name}") }
+    let has_weight = html_style_value(attrs, "font-weight") is .Some(_)
+    let weighted_heading = (heading is .Some(_) || html_in_list(HTML_HEADINGS, name)) && has_weight
+    let no_line = match html_style_value(attrs, "text-decoration") {
+        .Some(d) => d == "none",
+        .None => false,
+    }
+    let decorated = c.stack.any { f => f.format.decorated }
+    let cancels_line = no_line && (name == "a" || decorated)
+    if weighted_heading || cancels_line { html_report(mut c, "${name}@style") }
+}
+
+/// The name of the first frame that has formatting (bold when `bold` is set, else any formatting).
+priv fn html_first_format(stack: Vec<HtmlFrame>, bold: bool) -> Option<str> {
+    let k: u64 = 0
+    while k < stack.len() {
+        let hit = if bold { stack[k].format.bold } else { stack[k].format.any }
+        if hit { return .Some(stack[k].name.clone()) }
+        k += 1
+    }
+    .None
+}
+
+priv fn html_check_start(mut c: HtmlCheck, name: str, attrs: Vec<(str, str)>) {
+    html_check_implied(mut c, name)
+    c.stray_break = c.stray_break && !html_is_block(name)
+    if name == "li" && !html_check_open(c, "ul") && !html_check_open(c, "ol") { html_report(mut c, "li-without-list") }
+    let supported = html_in_list(HTML_SUPPORTED, name)
+    let heading = html_in_list(HTML_HEADINGS, name)
+    if !supported { html_report(mut c, name) }
+    if html_check_open(c, "blockquote") && (heading || html_in_list("blockquote ul ol li pre hr table", name)) {
+        html_report(mut c, "blockquote>${name}")
+    }
+    if html_check_open(c, "li") && (heading || html_in_list("blockquote pre hr", name)) {
+        html_report(mut c, "li>${name}")
+    }
+    if name != "li" && name != "ul" && name != "ol" { html_check_after_list(mut c) }
+    html_check_formatting(mut c, name, attrs)
+    if name == "p" || name == "div" {
+        if html_last_frame(c.stack, "li") is .Some(item) {
+            if c.stack[item].has_text { html_report(mut c, "li>multiple-blocks") }
+        }
+    }
+    if name == "ul" || name == "ol" {
+        let lists: u64 = 0
+        let k: u64 = 0
+        while k < c.stack.len() {
+            if c.stack[k].name == "ul" || c.stack[k].name == "ol" { lists += 1 }
+            k += 1
+        }
+        if lists >= 4 { html_report(mut c, "list-depth") }
+    }
+    let in_pre = html_check_open(c, "pre")
+    if in_pre && !html_in_list("code br span", name) { html_report(mut c, "pre>${name}") }
+    if supported {
+        let i: u64 = 0
+        while i < attrs.len() {
+            let pair = attrs.get_cloned(i) ?? ("", "")
+            i += 1
+            if in_pre && name == "span" {
+                html_report(mut c, "pre>span@${pair.0}")
+            } else if !html_keeps(name, pair.0, pair.1) {
+                html_report(mut c, "${name}@${pair.0}")
+            }
+        }
+    }
+    if !html_in_list(HTML_VOID, name) {
+        let format = html_format_of(name, attrs)
+        c.stack.push(HtmlFrame { name: name.clone(), has_text: false, closed_list: false, format })
+    }
+}
+
+priv fn html_check_text(mut c: HtmlCheck, text: str) {
+    let blank = true
+    let k: u64 = 0
+    while k < text.len() {
+        let b = text.byte(k)
+        if !html_is_space(b) { blank = false }
+        k += 1
+    }
+    if blank { return }
+    html_check_after_list(mut c)
+    if c.stray_break {
+        c.stray_break = false
+        html_report(mut c, "stray-end-tag")
+    }
+    let i: u64 = 0
+    while i < c.stack.len() {
+        c.stack[i].has_text = true
+        i += 1
+    }
+}
+
+/// The round-trip issues of the HTML: what an editor that keeps only the editor subset would lose or change.
+pub fn html_round_trip_issues(src: str) -> Vec<str> {
+    let c = HtmlCheck { stack: [], issues: [], stray_break: false }
+    for token in html_tokens(src) {
+        match token {
+            .Start(name, attrs) => html_check_start(mut c, name, attrs),
+            .End(name) => html_check_end(mut c, name),
+            .Text(text) => html_check_text(mut c, text),
+        }
+    }
+    let issues = c.issues
+    issues.sort()
+    issues
+}
+
+pub fn html_round_trip_safe(src: str) -> bool { html_round_trip_issues(src).is_empty() }
+
+/// Whether the HTML can be edited as it is: its only issues are the mentions.
+pub fn html_can_write(src: str) -> bool {
+    for issue in html_round_trip_issues(src) {
+        if issue != "a@data-vss-mention" { return false }
+    }
+    true
+}
+
+/// The end of the first `needle` at or after `from`, or none. An empty needle is found at `from`.
+priv fn html_find_str(src: str, from: u64, needle: str) -> Option<u64> {
+    let i = from
+    while i + needle.len() <= src.len() {
+        if std.text.matches_at(src, i, needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Tags with their positions, or none when the markup is not simple enough to split.
+priv fn html_tags(src: str) -> Option<Vec<HtmlTag>> {
+    let out: Vec<HtmlTag> = []
+    let n = src.len()
+    let at: u64 = 0
+    loop {
+        let start = match html_find_byte(src, at, '<') {
+            .Some(p) => p,
+            .None => break,
+        }
+        if std.text.matches_at(src, start, "<!--") {
+            let close = html_find_str(src, start + 4, "-->") ?? return .None
+            at = close + 3
+            continue
+        }
+        let closes = start + 1 < n && src.byte(start + 1) == '/'
+        let from = if closes { start + 2 } else { start + 1 }
+        if !(from < n && html_is_letter(src.byte(from))) {
+            if closes || (from < n && (src.byte(from) == '!' || src.byte(from) == '?')) { return .None }
+            at = start + 1
+            continue
+        }
+        let quote: u8 = 0
+        let k = from
+        let stop: Option<u64> = .None
+        while k < n {
+            let b = src.byte(k)
+            if quote == 0 {
+                if b == '>' {
+                    stop = .Some(k + 1)
+                    break
+                }
+                if (b == '"' || b == '\'') && src.byte(k - 1) == '=' { quote = b }
+            } else if b == quote {
+                quote = 0
+            }
+            k += 1
+        }
+        let .Some(end) = stop else { return .None }
+        let j = from
+        while j < end && !html_is_space(src.byte(j)) && src.byte(j) != '>' && src.byte(j) != '/' { j += 1 }
+        let name = src[from..j].lower()
+        if html_in_list("script style textarea title xmp iframe noembed noframes", name) { return .None }
+        out.push(HtmlTag { start, end, name, closes })
+        at = end
+    }
+    .Some(out)
+}
+
+/// The pieces of the markup, cut before and after each block element at the top level.
+priv fn html_split(src: str) -> Option<Vec<str>> {
+    let cuts: Vec<u64> = []
+    cuts.push(0)
+    let open: Vec<str> = []
+    let tags = html_tags(src) ?? return .None
+    for tag in tags {
+        if tag.closes {
+            let top: Option<str> = try open.pop()
+            let .Some(t) = top else { return .None }
+            if t != tag.name { return .None }
+            if open.len() == 0 && html_is_block(tag.name) { cuts.push(tag.end) }
+        } else {
+            if open.len() == 0 && html_is_block(tag.name) { cuts.push(tag.start) }
+            if !html_in_list(HTML_VOID, tag.name) {
+                open.push(tag.name.clone())
+            } else if open.len() == 0 && tag.name == "hr" {
+                cuts.push(tag.end)
+            }
+        }
+    }
+    if open.len() > 0 { return .None }
+    cuts.push(src.len())
+    let pieces: Vec<str> = []
+    let i: u64 = 0
+    while i + 1 < cuts.len() {
+        let piece = src[cuts[i]..cuts[i + 1]].clone()
+        if piece.len() > 0 { pieces.push(piece) }
+        i += 1
+    }
+    .Some(pieces)
+}
+
+/// Adds a piece to the parts; an editable piece joins the last editable part when that still round-trips.
+priv fn html_add_part(mut out: Vec<HtmlPart>, piece: str, editable: bool) {
+    let n = out.len()
+    if n > 0 && out[n - 1].editable == editable {
+        let joined = "${out[n - 1].html}${piece}"
+        if !editable || html_can_write(joined) {
+            out[n - 1].html = joined
+            return
+        }
+    }
+    out.push(HtmlPart { html: piece.clone(), editable })
+}
+
+priv fn html_collect_parts(src: str, depth: u64, mut out: Vec<HtmlPart>) {
+    if html_can_write(src) {
+        html_add_part(mut out, src, true)
+        return
+    }
+    let pieces: Option<Vec<str>> = if depth < 8 { html_split(src) } else { Option.None }
+    let .Some(list) = pieces else {
+        html_add_part(mut out, src, false)
+        return
+    }
+    for piece in list {
+        if html_can_write(piece) {
+            html_add_part(mut out, piece, true)
+            continue
+        }
+        let inside: Option<Vec<HtmlTag>> = .None
+        if html_tags(piece) is .Some(found) {
+            if found.len() > 1 && found[0].start == 0 && found[0].name == "div" { inside = .Some(found) }
+        }
+        let wrapped = match inside {
+            .Some(found) => found[found.len() - 1].end == piece.len(),
+            .None => false,
+        }
+        if wrapped {
+            let found = inside ?? []
+            let first_end = found[0].end
+            let last = found.len() - 1
+            let last_start = found[last].start
+            html_add_part(mut out, piece[..first_end].clone(), false)
+            html_collect_parts(piece[first_end..last_start].clone(), depth + 1, mut out)
+            html_add_part(mut out, piece[last_start..].clone(), false)
+        } else {
+            html_add_part(mut out, piece, false)
+        }
+    }
+}
+
+/// The description cut into parts: the editable ones and the locked ones (that the editor must not change).
+pub fn html_parts(src: str) -> Vec<HtmlPart> {
+    let out: Vec<HtmlPart> = []
+    if src.len() > 0 { html_collect_parts(src, 0, mut out) }
+    out
+}
+
+/// The parts joined again.
+pub fn html_join(parts: Vec<HtmlPart>) -> str {
+    let s = ""
+    for p in parts { s.push(p.html) }
+    s
+}
+
+/// Whether an edit of the description (`before` to `after`) changes a locked part or leaves markup that cannot be written.
+pub fn html_edit_loses(before: str, after: str) -> bool {
+    let rest = after.clone()
+    for locked in html_parts(before) {
+        if locked.editable { continue }
+        let .Some(at) = html_find_str(rest.clone(), 0, locked.html.clone()) else { return true }
+        if !html_can_write(rest[..at].clone()) { return true }
+        rest = rest[at + locked.html.len()..].clone()
+    }
+    !html_can_write(rest)
+}
+
+/// A mention of a person as Azure DevOps writes it.
+pub fn html_mention(id: str, name: str) -> str {
+    "<a href=\"#\" data-vss-mention=\"version:2.0,${html_escape(id)}\">@${html_escape(name)}</a>"
+}
+
+/// The text with the characters that are special in HTML.
+pub fn html_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// Whether the HTML shows nothing: no text and no image.
+pub fn html_is_blank(src: str) -> bool {
+    if !html_to_text(src.clone()).trim().is_empty() { return false }
+    for token in html_tokens(src) {
+        if token is .Start(name, _) {
+            if name == "img" { return false }
+        }
+    }
+    true
+}
+
+/// Whether an issue name is one of the fixed vocabulary (an element, an attribute, or a structure), so it
+/// can be printed without showing anything a person typed.
+pub fn html_is_standard_issue(issue: str) -> bool {
+    if html_in_list(HTML_STANDARD_STRUCTURE, issue) { return true }
+    let at = html_find_byte(issue.clone(), 0, '@')
+    let path = match at {
+        .Some(p) => issue[..p].clone(),
+        .None => issue.clone(),
+    }
+    let all_elements = true
+    for element in path.split(">") {
+        if !html_in_list(HTML_STANDARD_ELEMENTS, element) { all_elements = false }
+    }
+    if !all_elements { return false }
+    match at {
+        .Some(p) => html_in_list(HTML_STANDARD_ATTRIBUTES, issue[p + 1..].clone()),
+        .None => true,
+    }
+}
+
+priv fn html_text_line_empty(out: str) -> bool { out.len() == 0 || out.byte(out.len() - 1) == '\n' }
+
+/// Whether the current line is exactly a list bullet `- `.
+priv fn html_text_line_bullet(out: str) -> bool {
+    out.len() >= 2 && out.ends_with("- ") && (out.len() == 2 || out.byte(out.len() - 3) == '\n')
+}
+
+priv fn html_trim_end_spaces(s: str) -> str {
+    let to = s.len()
+    while to > 0 && s.byte(to - 1) == ' ' { to -= 1 }
+    s[..to].clone()
+}
+
+priv fn html_text_newline(mut t: HtmlText) {
+    if !html_text_line_empty(t.out.clone()) && !html_text_line_bullet(t.out.clone()) {
+        t.out = html_trim_end_spaces(t.out.clone())
+        t.out.push("\n")
+    }
+}
+
+priv fn html_text_flow(mut t: HtmlText, text: str) {
+    for c in text.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 12 || c == 13 || c == 11 || c == 160 || (c >= 8192 && c <= 8202) || c == 12288 {
+            if !html_text_line_empty(t.out) && !t.out.ends_with(" ") && !t.out.ends_with("\t") { t.out.push(" ") }
+        } else {
+            t.out.push_scalar(c)
+        }
+    }
+}
+
+/// The plain text of the HTML: the lines and the list bullets kept, the white space collapsed,
+/// script, style and head left out, and the character references decoded once.
+pub fn html_to_text(src: str) -> str {
+    let t = HtmlText { out: "" }
+    let skipped: u64 = 0
+    let pre: u64 = 0
+    for event in html_tokens(src) {
+        match event {
+            .Start(name, _) => {
+                if name == "script" || name == "style" || name == "head" {
+                    skipped += 1
+                } else if name == "br" {
+                    t.out = html_trim_end_spaces(t.out.clone())
+                    t.out.push("\n")
+                } else if name == "li" {
+                    html_text_newline(mut t)
+                    t.out.push("- ")
+                } else if name == "td" || name == "th" {
+                    if !html_text_line_empty(t.out.clone()) { t.out.push("\t") }
+                } else {
+                    if html_is_block(name.clone()) { html_text_newline(mut t) }
+                    if name == "pre" { pre += 1 }
+                }
+            }
+            .End(name) => {
+                if name == "script" || name == "style" || name == "head" {
+                    if skipped > 0 { skipped -= 1 }
+                } else {
+                    if html_is_block(name.clone()) { html_text_newline(mut t) }
+                    if name == "pre" && pre > 0 { pre -= 1 }
+                }
+            }
+            .Text(value) => {
+                if skipped > 0 {
+                } else if pre > 0 {
+                    t.out.push(value)
+                } else {
+                    html_text_flow(mut t, value)
+                }
+            }
+        }
+    }
+    let out = t.out
+    while out.contains("\n\n\n") { out = out.replace("\n\n\n", "\n\n") }
+    out.trim()
+}
+
+/// Azure DevOps shows the pictures of work item comments with a placeholder instead of the attachment
+/// address. This puts back the organization and project path, so the picture is fetched like any attachment.
+pub fn html_resolve_attachments(src: str, org: str, project: str) -> str {
+    let placeholder = "\u{0006}/"
+    if !src.contains(placeholder) { return src.clone() }
+    let base = "https://dev.azure.com/${segment(org)}/${segment(project)}/_apis/wit/attachments/"
+    src.replace(placeholder, base)
+}

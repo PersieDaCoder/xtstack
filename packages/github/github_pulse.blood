@@ -1,0 +1,381 @@
+// The small question that the app asks every few seconds, at the pace of GitHub.
+// A token has 5000 requests and 5000 points of GraphQL for an hour, for all of its repositories together.
+// So each part of the question has a pace of its own, which gets slower with more repositories, and in
+// between the answer is empty. When GitHub says that there were too many requests, all repositories of
+// the token wait. Ported from `github_pulse.rs`. The marks are hashes of the JSON text, not SipHash.
+namespace github
+
+priv const GH_ITEMS_MS: i64 = 10000
+priv const GH_ITEMS_EACH_MS: i64 = 4000
+priv const GH_PULLS_MS: i64 = 30000
+priv const GH_PULLS_EACH_MS: i64 = 10000
+priv const GH_THREADS_MS: i64 = 20000
+priv const GH_FIRST_HOLD: u64 = 60
+priv const GH_LONGEST_HOLD: u64 = 900
+priv const GH_HOLD_KEPT_MS: i64 = 3600000
+priv const GH_HOLD_TOPIC: str = "github hold"
+
+/// A token that GitHub asked to wait.
+@derive(std.Json)
+priv struct GhHold {
+    pub until: i64 = 0
+    pub strikes: u32 = 0
+}
+
+priv fn gh_hold_of(client: core.RestClient) -> GhHold needs { core.Web } {
+    match core.RestClient.recall(client, "github hold", "") {
+        .Some(text) => {
+            if (try std.json.decode<GhHold>(text)) is .Ok(v) { v } else { GhHold {} }
+        }
+        .None => GhHold {},
+    }
+}
+
+/// A hash of a text, for the marks. Changes when the text changes.
+@overflow(wrap)
+priv fn gh_mark_of(text: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+/// Whether it is time for this part. The moment counts from the question, not from the answer.
+priv fn gh_is_due(client: core.RestClient, topic: str, about: str, pace: i64) -> bool needs { core.Web } {
+    if core.RestClient.recall(client.clone(), topic, about).is_some() { return false }
+    core.RestClient.remember(client, topic, about, pace, "null")
+    true
+}
+
+priv fn gh_is_limit(error: core.AdoError) -> bool {
+    error.kind is .Throttled || error.retry_after.is_some()
+}
+
+/// Holds every repository of the token, longer each time. The answer is the wait in seconds.
+priv fn gh_hold(found: core.Import, by: core.Connection, error: core.AdoError) -> u32 needs { core.Web, std.sys.Clock } {
+    let old = gh_hold_of(gh_client(by.clone()))
+    let current = core.now_ms()
+    if old.until > current {
+        // Another part of the same question was refused a moment ago.
+        return ((old.until - current) / 1000 + 1).to_u32()
+    }
+    let strikes_cap = if old.strikes < 8 { old.strikes } else { 8 }
+    let grown = gh_min_u64(GH_FIRST_HOLD * (1u64 << strikes_cap.to_u64()), GH_LONGEST_HOLD)
+    let retry = match error.retry_after.clone() {
+        .Some(r) => r,
+        .None => 0,
+    }
+    let wait = if retry > grown { retry } else { grown }
+    let hold = GhHold { until: current + wait.to_i64() * 1000, strikes: old.strikes + 1 }
+    let text = std.json.encode(hold)
+    let keep_ms = if GH_HOLD_KEPT_MS > wait.to_i64() * 2000 { GH_HOLD_KEPT_MS } else { wait.to_i64() * 2000 }
+    for connection in found.connections {
+        if core.same_pat_of(connection.clone(), by.clone()) {
+            core.RestClient.remember(gh_client(connection.clone()), "github hold", "", keep_ms, text.clone())
+        }
+    }
+    wait.to_u32()
+}
+
+priv fn gh_min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// The issues that changed, and the time of the newest change. Ported from `changed`.
+priv fn gh_changed(hub: Hub, ask: core.PulseAsk) -> (Vec<core.WorkItem>, Option<i64>) needs { core.Web } fails { core.AdoError } {
+    let org = hub.connection.org.clone()
+    let since_text = match ask.since_by.lookup(hub.reader()) {
+        .Some(s) => s,
+        .None => ask.since.clone(),
+    }
+    let since = match core.millis(since_text) {
+        .Some(at) => "&since=${gh_second(at)}",
+        .None => "",
+    }
+    let path = Hub.at(hub.clone(), "/issues?state=all&sort=updated&direction=desc${since}")
+    let rows: Vec<std.json.Value> = []
+    let listed: Result<Vec<std.json.Value>, core.AdoError> = try core.RestClient.list(hub.client.clone(), path, "look for changed issues")
+    match listed {
+        .Ok(found_rows) => rows = found_rows,
+        .Err(error) => {
+            if !gh_is_off(error.clone()) { fail error }
+        }
+    }
+    let newest: Option<i64> = .None
+    for row in rows.clone() {
+        if core.millis(core.text_at(row, "/updated_at")) is .Some(when) {
+            newest = match newest {
+                .Some(n) => if when > n { Option.Some(when) } else { Option.Some(n) },
+                .None => Option.Some(when),
+            }
+        }
+    }
+    let sprint: Option<str> = match ask.sprint.clone() {
+        .Some(pair) => if core.same_text(pair.0.clone(), org.clone()) { Option.Some(pair.1.clone()) } else { .None },
+        .None => .None,
+    }
+    let items: Vec<core.WorkItem> = []
+    for issue in rows {
+        let known = match core.number_at(issue.clone(), "/number") {
+            .Some(id) => ask.items.any({ pair => core.same_text(pair.0.clone(), org.clone()) && pair.1 == id }),
+            .None => false,
+        }
+        let planned = match sprint.clone() {
+            .Some(s) => core.text_at(issue.clone(), "/milestone/title") == s,
+            .None => false,
+        }
+        if planned || gh_assigned_to_me(hub.clone(), issue.clone()) || known {
+            if gh_work_item(hub.clone(), issue) is .Some(w) { items.push(w.clone()) }
+        }
+    }
+    (items, newest)
+}
+
+/// The changed issues when the look is due, and nothing otherwise.
+priv fn gh_changed_if(hub: Hub, ask: core.PulseAsk, due: bool) -> (Vec<core.WorkItem>, Option<i64>) needs { core.Web } fails { core.AdoError } {
+    if due { gh_changed(hub, ask)? } else { (gh_no_items(), Option<i64>.None) }
+}
+
+priv fn gh_no_items() -> Vec<core.WorkItem> { [] }
+
+priv fn gh_no_pulls() -> Vec<(core.PullRequest, GhExtra)> { [] }
+
+priv fn gh_talked(hub: Hub, key: core.PrKey) -> core.Talked needs { core.Web } fails { core.AdoError } {
+    let talk = gh_talk_of(hub, key.id)?
+    core.Talked {
+        key: key.clone(),
+        open: gh_talk_open(talk.clone()),
+        latest: gh_talk_latest(talk.clone()),
+        mark: gh_mark_of(std.json.encode(talk.threads.clone())),
+    }
+}
+
+/// What one reader looked at in one question.
+priv struct GhLook {
+    pub items: Option<Result<(Vec<core.WorkItem>, Option<i64>), core.AdoError>> = .None
+    pub pulls: Option<Result<Vec<(core.PullRequest, GhExtra)>, core.AdoError>> = .None
+    pub threads: Vec<Result<core.Talked, core.AdoError>> = []
+}
+
+priv fn gh_pulse_look(hub: Hub, found: core.Import, ask: core.PulseAsk, keys: Vec<core.PrKey>) -> GhLook needs { core.Web, std.tasks.Tasks } {
+    let repos: u64 = 0
+    for c in found.connections.clone() {
+        if core.same_pat_of(c, hub.connection.clone()) { repos += 1 }
+    }
+    if repos < 1 { repos = 1 }
+    let work = gh_is_chosen(found.clone(), hub.clone(), false) && !ask.skip_items.contains(hub.reader())
+    let items_due = work && gh_is_due(hub.client.clone(), "github items look", "", max_i64(GH_ITEMS_MS, GH_ITEMS_EACH_MS * repos.to_i64()))
+    let pulls_due = ask.prs && gh_is_chosen(found.clone(), hub.clone(), true) && gh_is_due(hub.client.clone(), "github pulls look", "", max_i64(GH_PULLS_MS, GH_PULLS_EACH_MS * repos.to_i64()))
+    let due: Vec<core.PrKey> = []
+    for key in keys {
+        if gh_is_due(hub.client.clone(), "github threads look", "${key.id}", GH_THREADS_MS) { due.push(key.clone()) }
+    }
+    let (items_joined, pulls_joined, threads) = scope {
+        let items_task = fork { gh_changed_if(hub.clone(), ask.clone(), items_due)? }
+        let pulls_task = fork { gh_pulls_if(hub.clone(), pulls_due)? }
+        let threads: Vec<Result<core.Talked, core.AdoError>> = std.tasks.for_n_bounded(due.len(), core.WIDTH) { i => try gh_talked(hub.clone(), due[i].clone()) }
+        let items_joined = std.tasks.Task.join(move items_task)
+        let pulls_joined = std.tasks.Task.join(move pulls_task)
+        (items_joined, pulls_joined, threads)
+    }
+    GhLook {
+        items: if items_due { .Some(items_joined) } else { .None },
+        pulls: if pulls_due { .Some(pulls_joined) } else { .None },
+        threads: threads,
+    }
+}
+
+priv fn max_i64(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+priv fn gh_pulls_if(hub: Hub, due: bool) -> Vec<(core.PullRequest, GhExtra)> needs { core.Web } fails { core.AdoError } {
+    if due { gh_find(hub.clone(), gh_my_open(hub), GhWith { threads: true, commits: false }, "list pull requests")? } else { gh_no_pulls() }
+}
+
+/// The question of the app. Ported from `load_pulse`.
+pub fn gh_load_pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let asked: Vec<core.Connection> = []
+    for c in found.connections.clone() {
+        let skipped = ask.skip.contains(core.reader(c.org.clone(), c.key.clone()))
+        let held = gh_hold_until_now(c.clone())
+        if !skipped && !held { asked.push(c.clone()) }
+    }
+    let out = core.Pulse {}
+    let signed: Vec<Result<Hub, core.AdoError>> = std.tasks.for_n_bounded(asked.len(), core.WIDTH) { i => try gh_sign_in(gh_client(asked[i].clone()).once(), asked[i].clone()) }
+    let hubs: Vec<Hub> = []
+    let k: u64 = 0
+    while k < asked.len() {
+        match signed[k].clone() {
+            .Ok(hub) => hubs.push(hub.clone()),
+            .Err(error) => out.trouble.push(gh_trouble(found.clone(), asked[k].clone(), error, false)),
+        }
+        k += 1
+    }
+    // One reader for the threads of a pull request: the account that the user sees it with.
+    let per_hub: Vec<Vec<core.PrKey>> = []
+    let at: u64 = 0
+    while at < hubs.len() {
+        let mine: Vec<core.PrKey> = []
+        for key in ask.threads.clone() {
+            if gh_reader_index(hubs.clone(), key.clone()) == .Some(at) { mine.push(key.clone()) }
+        }
+        per_hub.push(mine.clone())
+        at += 1
+    }
+    let looks: Vec<GhLook> = std.tasks.for_n_bounded(hubs.len(), core.WIDTH) { i => gh_pulse_look(hubs[i].clone(), found.clone(), ask.clone(), per_hub[i].clone()) }
+    // A repository is whole when every account that is chosen for it gave its complete list now.
+    let orgs: Vec<str> = []
+    for c in found.connections.clone() {
+        if gh_codes(found.clone(), c.clone()) { orgs.push(c.org.lower()) }
+    }
+    let left = orgs.clone()
+    let seen_items: Vec<(str, u32)> = []
+    let seen_pulls: Vec<(str, u32)> = []
+    let idx: u64 = 0
+    while idx < hubs.len() {
+        let hub = hubs[idx].clone()
+        let look = looks[idx].clone()
+        idx += 1
+        let connection = hub.connection.clone()
+        let org = connection.org.lower()
+        let fine = !gh_errs(look.items.clone()) && !gh_errs_pulls(look.pulls.clone()) && gh_all_ok(look.threads.clone())
+        let looked = look.items.is_some() || look.pulls.is_some() || !look.threads.is_empty()
+        match look.items.clone() {
+            .Some(.Ok((changed, newest))) => {
+                out.looked.push((hub.reader(), newest))
+                for w in changed {
+                    if !seen_items.contains((org.clone(), w.id)) {
+                        seen_items.push((org.clone(), w.id))
+                        out.items.push(w.clone())
+                    }
+                }
+            }
+            .Some(.Err(error)) => {
+                let items_only = core.is_expected(error.clone())
+                out.trouble.push(gh_trouble(found.clone(), connection.clone(), error, items_only))
+            }
+            .None => {}
+        }
+        match look.pulls.clone() {
+            .Some(.Ok(active)) => {
+                if active.len() < 50 && left.contains(org.clone()) {
+                    gh_remove_first(mut left, org.clone())
+                }
+                let rows: Vec<(core.PullRequest, u64)> = []
+                for pair in active.clone() {
+                    let pr = pair.0.clone()
+                    let extra = pair.1.clone()
+                    if !seen_pulls.contains((org.clone(), pr.id)) {
+                        seen_pulls.push((org.clone(), pr.id))
+                        let mark = gh_mark_of(std.text.concat(std.json.encode(pr.clone()), extra.head.clone()))
+                        rows.push((pr, mark))
+                    }
+                }
+                let prs: Vec<(core.PullRequest, u64)> = match out.prs.clone() {
+                    .Some(existing) => existing,
+                    .None => [],
+                }
+                for r in rows { prs.push(r.clone()) }
+                out.prs = Option.Some(prs)
+            }
+            // The items of this reader are fine, so only a request to wait slows it down.
+            .Some(.Err(error)) => {
+                if gh_is_limit(error.clone()) { out.trouble.push(gh_trouble(found.clone(), connection.clone(), error, false)) }
+            }
+            .None => {}
+        }
+        for read in look.threads {
+            match read {
+                .Ok(talked) => out.threads.push(talked.clone()),
+                .Err(error) => {
+                    if gh_is_limit(error.clone()) { out.trouble.push(gh_trouble(found.clone(), connection.clone(), error, false)) }
+                }
+            }
+        }
+        if fine && looked && gh_hold_of(gh_client(connection.clone())).strikes > 0 {
+            core.RestClient.remember(gh_client(connection), "github hold", "", GH_HOLD_KEPT_MS, std.json.encode(GhHold {}))
+        }
+    }
+    if out.prs.is_some() {
+        let whole: Vec<str> = []
+        for o in orgs { if !left.contains(o.clone()) { whole.push(o.clone()) } }
+        whole.sort()
+        out.whole = whole
+    }
+    out.failed = out.looked.is_empty() && out.trouble.any({ t => !t.items_only })
+    out
+}
+
+priv fn gh_hold_until_now(c: core.Connection) -> bool needs { core.Web, std.sys.Clock } {
+    gh_hold_of(gh_client(c.clone())).until > core.now_ms()
+}
+
+priv fn gh_trouble(found: core.Import, connection: core.Connection, error: core.AdoError, items_only: bool) -> core.PulseTrouble needs { core.Web, std.sys.Clock } {
+    let retry: Option<u32> = if gh_is_limit(error.clone()) { Option.Some(gh_hold(found, connection.clone(), error.clone())) } else { Option.None }
+    core.PulseTrouble {
+        reader: core.reader(connection.org.clone(), connection.key.clone()),
+        refused: core.is_refused(error),
+        items_only: items_only,
+        retry_after: retry,
+    }
+}
+
+/// The index of the reader that looks at a pull request: the account of its place, or else the first of the organization.
+priv fn gh_reader_index(hubs: [Hub], key: core.PrKey) -> Option<u64> {
+    let named: Option<u64> = .None
+    let first_here: Option<u64> = .None
+    let k: u64 = 0
+    while k < hubs.len() {
+        let here = core.same_text(hubs[k].connection.org.clone(), key.place.org.clone())
+        if here && hubs[k].is_me(key.place.account.clone()) && named.is_none() { named = Option.Some(k) }
+        if here && first_here.is_none() { first_here = Option.Some(k) }
+        k += 1
+    }
+    if named.is_some() { named } else { first_here }
+}
+
+/// Whether the connection's organization list is complete (its code account is the one chosen).
+priv fn gh_codes(found: core.Import, c: core.Connection) -> bool {
+    for p in found.routes.clone() {
+        if p.same_as(c.org.clone(), c.project.clone()) {
+            return match p.code.clone() {
+                .Some(code) => match c.account.clone() {
+                    .Some(a) => core.same_text(a, code),
+                    .None => true,
+                },
+                .None => false,
+            }
+        }
+    }
+    true
+}
+
+priv fn gh_errs(look: Option<Result<(Vec<core.WorkItem>, Option<i64>), core.AdoError>>) -> bool {
+    match look {
+        .Some(.Err(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn gh_errs_pulls(look: Option<Result<Vec<(core.PullRequest, GhExtra)>, core.AdoError>>) -> bool {
+    match look {
+        .Some(.Err(_)) => true,
+        _ => false,
+    }
+}
+
+priv fn gh_all_ok(threads: Vec<Result<core.Talked, core.AdoError>>) -> bool {
+    for t in threads {
+        if t.is_err() { return false }
+    }
+    true
+}
+
+priv fn gh_remove_first(mut list: Vec<str>, org: str) {
+    let k: u64 = 0
+    while k < list.len() {
+        if list[k] == org { break }
+        k += 1
+    }
+    if k < list.len() {
+        let _removed: Option<str> = try list.remove(k)
+    }
+}

@@ -1,0 +1,474 @@
+/// Rich text of Jira. Jira keeps the Atlassian Document Format (ADF), the app edits HTML.
+///
+/// A block that HTML cannot hold without a loss (a panel, a table, a picture) shows with the attribute
+/// data-adf and its place in the document. The editor keeps such a block as it is, and on the way back
+/// the original block is put there again. So a change never loses what it did not touch.
+/// Ported from connectors/jira_text.rs.
+namespace jira
+
+priv const TEXT_KEPT: str = "data-adf"
+priv const TEXT_MENTION: str = "data-vss-mention"
+priv const TEXT_MENTION_START: str = "version:2.0,"
+
+priv fn text_named_color(name: str) -> Option<str> {
+    match name {
+        "aqua" => .Some("#00ffff"),
+        "black" => .Some("#000000"),
+        "blue" => .Some("#0000ff"),
+        "fuchsia" => .Some("#ff00ff"),
+        "gray" => .Some("#808080"),
+        "green" => .Some("#008000"),
+        "grey" => .Some("#808080"),
+        "lime" => .Some("#00ff00"),
+        "maroon" => .Some("#800000"),
+        "navy" => .Some("#000080"),
+        "olive" => .Some("#808000"),
+        "orange" => .Some("#ffa500"),
+        "purple" => .Some("#800080"),
+        "red" => .Some("#ff0000"),
+        "silver" => .Some("#c0c0c0"),
+        "teal" => .Some("#008080"),
+        "white" => .Some("#ffffff"),
+        "yellow" => .Some("#ffff00"),
+        _ => .None,
+    }
+}
+
+// ---- JSON helpers -------------------------------------------------------------------------------
+
+priv fn text_kind(node: std.json.Value) -> str { core.text_at(node, "type") }
+
+priv fn text_inside(node: std.json.Value) -> Vec<std.json.Value> { core.list_at(node, "content") }
+
+priv fn text_path(node: std.json.Value, path: str) -> str { core.text_at(node, path) }
+
+priv fn text_buf(move items: Vec<std.json.Value>) -> buf<std.json.Value> {
+    let b: buf<std.json.Value> = std.buf.new()
+    for x in items.clone() { std.buf.push(mut b, x.clone()) }
+    b
+}
+
+priv fn text_str(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+priv fn text_arr(move items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: text_buf(items) } }
+
+priv fn text_object(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for pair in pairs.clone() {
+        keys.push(pair.0.clone())
+        values.push(pair.1.clone())
+    }
+    core.json_object_of(keys, values)
+}
+
+/// The members of an object in their order. Another value has none.
+priv fn text_members(node: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match node {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// The object with one member set: replaced where it is, or added at the end.
+priv fn text_with_member(node: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    let done = false
+    for pair in text_members(node) {
+        if pair.0 == key {
+            out.push((key.clone(), value.clone()))
+            done = true
+        } else {
+            out.push(pair.clone())
+        }
+    }
+    if !done { out.push((key.clone(), value.clone())) }
+    text_object(out)
+}
+
+/// The members of an object, without the ones that skip names.
+priv fn text_members_kept(node: std.json.Value, skip: (str, std.json.Value) -> bool) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    for pair in text_members(node) {
+        if !skip(pair.0.clone(), pair.1.clone()) { out.push(pair.clone()) }
+    }
+    out
+}
+
+/// Whether two lists of values are the same, value by value.
+priv fn text_same_list(a: Vec<std.json.Value>, b: Vec<std.json.Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
+}
+
+// ---- Document to HTML ----------------------------------------------------------------------------
+
+/// The document as HTML. Text that is not a document shows as it is.
+pub fn text_to_html(doc: std.json.Value) -> str {
+    if doc.is_str() {
+        let plain = doc.as_str() ?? ""
+        if plain.trim().is_empty() { return "" }
+        let out = ""
+        for line in plain.lines() {
+            if line.trim().is_empty() {
+                out.push("<p><br></p>")
+            } else {
+                out.push("<p>${core.html_escape(line)}</p>")
+            }
+        }
+        return out
+    }
+    if doc.is_object() {
+        let out = ""
+        let items = text_inside(doc)
+        for at in 0..items.len() {
+            out.push(text_top(at, items[at].clone()))
+        }
+        return out
+    }
+    ""
+}
+
+/// If the app can change all of this text.
+pub fn text_editable(html: str) -> bool { core.html_can_write(html) }
+
+/// Where the first tag ends: at the first > or space. Zero when there is none.
+priv fn text_tag_end(html: str) -> u64 {
+    for i in 0..html.len() {
+        let b = html.byte(i)
+        if b == '>' || b == ' ' { return i }
+    }
+    0
+}
+
+priv fn text_top(at: u64, node: std.json.Value) -> str {
+    let html = text_block(node.clone())
+    if core.html_can_write(html.clone()) && text_round_same(html.clone(), node.clone()) { return html }
+    // The attribute goes into the first tag, which holds the whole block.
+    let end = text_tag_end(html.clone())
+    "${html[0..end]} data-adf=\"$at\"${html[end..]}"
+}
+
+/// Whether the HTML of a block reads back as the same block.
+priv fn text_round_same(html: str, node: std.json.Value) -> bool {
+    let back = try text_from_html(html, .None)
+    match back {
+        .Ok(doc) => text_same(doc, text_object([("type", text_str("doc")), ("content", text_arr([node.clone()].to_vec()))])),
+        .Err(_) => false,
+    }
+}
+
+priv fn text_blocks(nodes: Vec<std.json.Value>) -> str {
+    let out = ""
+    for node in nodes { out.push(text_block(node)) }
+    out
+}
+
+priv fn text_block(node: std.json.Value) -> str {
+    let content = text_inside(node.clone())
+    let kind = text_kind(node.clone())
+    if kind == "paragraph" && content.is_empty() { return "<p><br></p>" }
+    if kind == "paragraph" { return "<p>${text_inline(content)}</p>" }
+    if kind == "heading" {
+        let level = core.number_at(node.clone(), "/attrs/level") ?? 1
+        let shown = if level < 1 { 1 } else if level > 6 { 6 } else { level }
+        return "<h$shown>${text_inline(content)}</h$shown>"
+    }
+    if kind == "bulletList" || kind == "decisionList" || kind == "taskList" { return "<ul>${text_items(content)}</ul>" }
+    if kind == "orderedList" { return "<ol>${text_items(content)}</ol>" }
+    if kind == "codeBlock" { return "<pre><code>${core.html_escape(text_words(node))}</code></pre>" }
+    if kind == "blockquote" || kind == "panel" || kind == "layoutSection" || kind == "layoutColumn" || kind == "bodiedExtension" || kind == "bodiedSyncBlock" {
+        return "<blockquote>${text_blocks(content)}</blockquote>"
+    }
+    if kind == "expand" || kind == "nestedExpand" {
+        return "<blockquote><p><strong>${core.html_escape(text_path(node.clone(), "/attrs/title"))}</strong></p>${text_blocks(content)}</blockquote>"
+    }
+    if kind == "rule" { return "<hr>" }
+    if kind == "table" {
+        let rows = ""
+        for n in content { rows.push(text_row(n)) }
+        return "<table>${rows}</table>"
+    }
+    if kind == "mediaSingle" || kind == "mediaGroup" {
+        let shown: Vec<str> = []
+        for n in content {
+            if text_kind(n.clone()) == "caption" {
+                shown.push(text_inline(text_inside(n)))
+            } else {
+                shown.push(text_inline_node(n))
+            }
+        }
+        let joined = std.text.join(shown, " ")
+        return "<p>${joined}</p>"
+    }
+    if kind == "blockCard" || kind == "embedCard" { return "<p>${text_card(node)}</p>" }
+    let said = text_words(node)
+    if said.trim().is_empty() { return "<p>[Only Jira can show this part]</p>" }
+    "<p>${core.html_escape(said)}</p>"
+}
+
+priv fn text_items(nodes: Vec<std.json.Value>) -> str {
+    let out = ""
+    for node in nodes {
+        let kind = text_kind(node.clone())
+        let content = text_inside(node.clone())
+        if kind == "listItem" && !content.is_empty() && text_kind(content[0].clone()) == "paragraph" {
+            let first = content[0].clone()
+            let rest = content.slice(1, content.len())
+            out.push("<li>${text_inline(text_inside(first))}${text_blocks(rest)}</li>")
+        } else if kind == "listItem" {
+            out.push("<li>${text_blocks(content)}</li>")
+        } else if kind == "taskItem" {
+            let box_text = if text_path(node.clone(), "/attrs/state") == "DONE" { "[x]" } else { "[ ]" }
+            out.push("<li>${box_text} ${text_inline(content)}</li>")
+        } else if kind == "decisionItem" {
+            out.push("<li>${text_inline(content)}</li>")
+        } else {
+            out.push("<li>${text_block(node)}</li>")
+        }
+    }
+    out
+}
+
+priv fn text_row(node: std.json.Value) -> str {
+    let out = ""
+    for cell in text_inside(node) {
+        let tag = if text_kind(cell.clone()) == "tableHeader" { "th" } else { "td" }
+        out.push("<${tag}>${text_blocks(text_inside(cell))}</${tag}>")
+    }
+    "<tr>${out}</tr>"
+}
+
+priv fn text_card(node: std.json.Value) -> str {
+    let url = text_path(node, "/attrs/url")
+    if url.is_empty() { return "[A link that only Jira can show]" }
+    "<a href=\"${core.html_escape(url)}\">${core.html_escape(url)}</a>"
+}
+
+priv fn text_inline(nodes: Vec<std.json.Value>) -> str {
+    let out = ""
+    for node in nodes { out.push(text_inline_node(node)) }
+    out
+}
+
+priv fn text_inline_node(node: std.json.Value) -> str {
+    let kind = text_kind(node.clone())
+    if kind == "text" { return text_marked(node) }
+    if kind == "hardBreak" { return "<br>" }
+    if kind == "mention" {
+        let bare = text_name_of(node.clone())
+        while bare.starts_with("@") { bare = bare[1..bare.len()].clone() }
+        return core.html_mention(text_path(node, "/attrs/id"), bare)
+    }
+    if kind == "emoji" { return core.html_escape(text_emoji(node)) }
+    if kind == "date" {
+        let ts = text_path(node.clone(), "/attrs/timestamp")
+        let parsed: Option<i64> = try std.text.parse_i64(ts)
+        let at = match parsed {
+            .Some(ms) => core.iso_at(ms),
+            .None => "",
+        }
+        let day = if at.len() >= 10 { at[0..10].clone() } else { "[date]" }
+        return core.html_escape(day)
+    }
+    if kind == "status" { return "<strong>${core.html_escape(text_path(node, "/attrs/text"))}</strong>" }
+    if kind == "inlineCard" { return text_card(node) }
+    if kind == "media" || kind == "mediaInline" {
+        let url = text_path(node.clone(), "/attrs/url")
+        let alt = text_path(node, "/attrs/alt")
+        if !url.is_empty() {
+            let shown = if alt.is_empty() { url.clone() } else { alt }
+            return "<a href=\"${core.html_escape(url)}\">${core.html_escape(shown)}</a>"
+        }
+        if !alt.is_empty() { return "[File: ${core.html_escape(alt)}]" }
+        return "[A file. Open the issue in Jira to see it]"
+    }
+    let said = text_words(node)
+    if said.is_empty() { return "[Only Jira can show this part]" }
+    core.html_escape(said)
+}
+
+priv fn text_name_of(node: std.json.Value) -> str {
+    let name = text_path(node, "/attrs/text")
+    if name.is_empty() { "someone" } else { name }
+}
+
+priv fn text_emoji(node: std.json.Value) -> str {
+    let shown = text_path(node.clone(), "/attrs/text")
+    if shown.is_empty() { text_path(node, "/attrs/shortName") } else { shown }
+}
+
+/// The text with its marks as tags, the last mark outside. Marks that HTML does not show are left out.
+priv fn text_marked(node: std.json.Value) -> str {
+    let html = core.html_escape(text_path(node.clone(), "text"))
+    let marks = core.list_at(node.clone(), "marks")
+    let n = marks.len()
+    for k in 0..n {
+        let mark = marks[n - 1 - k].clone()
+        let kind = text_kind(mark.clone())
+        if kind == "strong" { html = "<strong>${html}</strong>" }
+        else if kind == "em" { html = "<em>${html}</em>" }
+        else if kind == "underline" { html = "<u>${html}</u>" }
+        else if kind == "strike" { html = "<s>${html}</s>" }
+        else if kind == "code" { html = "<code>${html}</code>" }
+        else if kind == "link" { html = "<a href=\"${core.html_escape(text_path(mark, "/attrs/href"))}\">${html}</a>" }
+        else if kind == "textColor" { html = "<span style=\"color:${core.html_escape(text_path(mark, "/attrs/color"))}\">${html}</span>" }
+    }
+    html
+}
+
+/// All words in a node, for what has no HTML of its own and for search.
+priv fn text_words(node: std.json.Value) -> str {
+    let kind = text_kind(node.clone())
+    if kind == "text" { return text_path(node, "text") }
+    if kind == "hardBreak" { return "\n" }
+    if kind == "mention" { return text_name_of(node) }
+    if kind == "emoji" { return text_emoji(node) }
+    let out = ""
+    for child in text_inside(node) { out.push(text_words(child)) }
+    out
+}
+
+/// If somebody mentions this account in the document.
+pub fn text_mentions(doc: std.json.Value, id: str) -> bool {
+    if text_kind(doc.clone()) == "mention" && text_path(doc.clone(), "/attrs/id") == id { return true }
+    for node in text_inside(doc) {
+        if text_mentions(node, id) { return true }
+    }
+    false
+}
+
+/// If two documents say the same with the same formatting.
+pub fn text_same(a: std.json.Value, b: std.json.Value) -> bool { text_normal(a) == text_normal(b) }
+
+/// The text with the color of a text mark in lower case, the other attributes kept.
+priv fn text_recolor(mark: std.json.Value) -> std.json.Value {
+    if text_kind(mark.clone()) != "textColor" { return mark.clone() }
+    let attrs = match mark.get_view("attrs") {
+        .Some(a) => a.to_owned(),
+        .None => text_object([]),
+    }
+    let color = text_path(mark.clone(), "/attrs/color").lower()
+    text_with_member(mark, "attrs", text_with_member(attrs, "color", text_str(color)))
+}
+
+/// The marks in the order of their kind. The sort is stable.
+priv fn text_sorted_marks(marks: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for mark in marks {
+        let kind = text_kind(mark.clone())
+        let at = out.len()
+        while at > 0 && text_kind(out[at - 1].clone()) > kind {
+            at -= 1
+        }
+        out = text_insert_at(out, at, mark.clone())
+    }
+    out
+}
+
+priv fn text_insert_at(move items: Vec<std.json.Value>, at: u64, move value: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if i == at { out.push(value.clone()) }
+        out.push(items[i].clone())
+    }
+    if at >= items.len() { out.push(value) }
+    out
+}
+
+/// A document without what makes no difference to a reader: ids of the editor, the order of marks, double spaces.
+priv fn text_normal(node: std.json.Value) -> std.json.Value {
+    let kind = text_kind(node.clone())
+    if kind == "text" {
+        let marks = core.list_at(node.clone(), "marks").map(text_recolor)
+        return text_object([("type", text_str("text")), ("text", text_str(text_path(node.clone(), "text"))), ("marks", text_arr(text_sorted_marks(marks)))])
+    }
+    // Jira shows the character itself in the same way.
+    if kind == "emoji" && !text_emoji(node.clone()).starts_with(":") {
+        return text_object([("type", text_str("text")), ("text", text_str(text_emoji(node))), ("marks", text_arr(text_none()))])
+    }
+    if kind == "mention" {
+        return text_object([("type", text_str("mention")), ("id", text_str(text_path(node, "/attrs/id")))])
+    }
+    if kind == "inlineCard" && !text_path(node.clone(), "/attrs/url").is_empty() {
+        let url = text_path(node, "/attrs/url")
+        let link = text_object([("type", text_str("link")), ("attrs", text_object([("href", text_str(url.clone()))]))])
+        return text_object([("type", text_str("text")), ("text", text_str(url)), ("marks", text_arr([link].to_vec()))])
+    }
+    let pairs: Vec<(str, std.json.Value)> = []
+    pairs.push(("type", text_str(kind.clone())))
+    let attrs_value = match node.get_view("attrs") {
+        .Some(a) => a.to_owned(),
+        .None => text_object([]),
+    }
+    let attrs = text_members_kept(attrs_value, { k, v => k == "localId" || v.is_null() || (kind == "orderedList" && k == "order" && v == std.json.Value.from_u64(1)) })
+    if !attrs.is_empty() { pairs.push(("attrs", text_object(attrs))) }
+    let marks = core.list_at(node.clone(), "marks")
+    if !marks.is_empty() { pairs.push(("marks", text_arr(marks))) }
+    let content: Vec<std.json.Value> = []
+    for child in text_inside(node) {
+        let normal_child = text_normal(child)
+        let n = content.len()
+        if n > 0 && text_kind(content[n - 1].clone()) == "text" && text_kind(normal_child.clone()) == "text"
+            && text_same_list(core.list_at(content[n - 1].clone(), "marks"), core.list_at(normal_child.clone(), "marks")) {
+            let joined = std.text.concat(text_path(content[n - 1].clone(), "text"), text_path(normal_child, "text"))
+            content[n - 1] = text_with_member(content[n - 1].clone(), "text", text_str(joined))
+        } else {
+            content.push(normal_child)
+        }
+    }
+    if kind != "codeBlock" { content = text_tidy(content) }
+    if !content.is_empty() { pairs.push(("content", text_arr(content))) }
+    text_object(pairs)
+}
+
+/// White space as HTML shows it: one space, and none at the start or the end of a line.
+priv fn text_tidy(content: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    let nodes: Vec<std.json.Value> = []
+    let space = true
+    for node in content {
+        if text_kind(node.clone()) == "text" {
+            let said = ""
+            for c in text_path(node.clone(), "text").chars() {
+                let white = c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+                if !(white && space) { said.push_char(if white { std.text.Char(32) } else { c }) }
+                space = white
+            }
+            nodes.push(text_with_member(node, "text", text_str(said)))
+        } else {
+            space = text_kind(node.clone()) == "hardBreak"
+            nodes.push(node.clone())
+        }
+    }
+    let n = nodes.len()
+    let trimmed: Vec<std.json.Value> = []
+    for at in 0..n {
+        let node = nodes[at].clone()
+        let ends_line = at + 1 >= n || text_kind(nodes[at + 1].clone()) == "hardBreak"
+        if text_kind(node.clone()) == "text" && ends_line {
+            trimmed.push(text_with_member(node.clone(), "text", text_str(text_trim_end_spaces(text_path(node, "text")))))
+        } else {
+            trimmed.push(node)
+        }
+    }
+    let kept: Vec<std.json.Value> = []
+    for node in trimmed {
+        if text_kind(node.clone()) != "text" || !text_path(node.clone(), "text").is_empty() { kept.push(node.clone()) }
+    }
+    let end = kept.len()
+    while end > 0 && text_kind(kept[end - 1].clone()) == "hardBreak" { end -= 1 }
+    kept.slice(0, end)
+}
+
+priv fn text_trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' { end -= 1 }
+    s[0..end].clone()
+}

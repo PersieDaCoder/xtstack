@@ -1,0 +1,383 @@
+/// The cache layer: a reply that cannot have changed is not asked again. With `CacheSync` it also keeps the
+/// watermarks of the incremental work item sync (XTSTACK_SYNC=1) and the items they cover, in a file.
+///
+/// A write, `stale` and a refused credential drop what was read. `forget` drops everything, also the sync state.
+/// `forget` and `stale` reach the layers below. A read whose request is `is_foreign` passes through.
+/// The credential is never kept: only a keyed hash of it.
+namespace core
+
+pub enum CacheSync { Off, Memory, File(str) }
+
+/// The identity, the work item types, and the projects stay for this long (milliseconds).
+priv const CACHE_IDENTITY_MS: i64 = 3600000
+priv const CACHE_TYPES_MS: i64 = 3600000
+priv const CACHE_PROJECTS_MS: i64 = 600000
+
+/// A list of ids is asked again after this, also when no change was reported.
+priv const CACHE_LIST_MS: i64 = 900000
+
+/// A work item is read again after this: renamed areas and iterations make no new revision.
+priv const CACHE_ITEM_MS: i64 = 3600000
+
+priv const CACHE_BLOB_BYTES: u64 = 33554432
+
+/// The watermark of one project: the token to read from and the version of the list it belongs to.
+@derive(std.Json)
+pub struct SyncMark { pub token: str, pub version: u64 }
+
+@derive(std.Json)
+pub struct SyncList { pub ids: Vec<u64>, pub version: u64, pub at: i64 }
+
+@derive(std.Json)
+pub struct SyncItem { pub value: std.json.Value, pub at: i64 }
+
+/// What is kept in the sync file. The shape is the one of the Rust app.
+@derive(std.Json)
+pub struct SyncKept {
+    pub version: u64 = 0
+    pub marks: std.BTreeMap<str, SyncMark> = std.BTreeMap.new()
+    pub lists: std.BTreeMap<str, SyncList> = std.BTreeMap.new()
+    pub items: std.BTreeMap<str, std.BTreeMap<str, SyncItem>> = std.BTreeMap.new()
+}
+
+priv struct CachedReply { who: u64, url: str, until: i64, reply: HttpResponse }
+
+priv struct CacheState {
+    sync_on: bool = false
+    file: Option<str> = .None
+    kept: SyncKept = SyncKept {}
+    /// Key: the credential's keyed hash, then the URL and the wanted type of reply.
+    replies: Map<str, CachedReply> = Map.new()
+    refused: Set<str> = Set.new()
+    off: Set<str> = Set.new()
+    blob_bytes: u64 = 0
+    epoch: u64 = 0
+    dirty: bool = false
+}
+
+priv fn cache_state(sync: CacheSync) -> std.sync.Mutex<CacheState> needs { std.sys.Fs } {
+    let on = !(sync is .Off)
+    let file: Option<str> = match sync { .File(p) => .Some(p.clone()), _ => .None }
+    let kept = match sync { .File(p) => cache_read(p), _ => SyncKept {} }
+    std.sync.Mutex.new(CacheState { sync_on: on, file, kept })
+}
+
+/// The kept state, or nothing when the file is missing or cannot be read.
+priv fn cache_read(path: str) -> SyncKept needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(t) = text else { return SyncKept {} }
+    let kept: Option<SyncKept> = try std.json.decode<SyncKept>(t)
+    match kept { .Some(k) => k, .None => SyncKept {} }
+}
+
+/// Writes the file through a part file, so that a broken write leaves the last good one. True when it is saved.
+priv fn cache_write(path: str, kept: SyncKept) -> bool needs { std.sys.Fs } {
+    let text: Option<str> = try std.json.format_pretty(std.json.encode(kept))
+    let .Some(t) = text else { return false }
+    let folder: Option<str> = try std.path.parent(path)
+    if folder is .Some(f) { let _made: Option<()> = try std.sys.Fs.create_dir(f) }
+    let done: Option<()> = try std.sys.Fs.write_atomic(path, std.bytes.of_str(t))
+    done.is_some()
+}
+
+priv fn cache_is_blob(url: str) -> bool { url.contains("/blobs/") && url.contains("octetstream") }
+
+/// How long a reply may be used again, in milliseconds. `.None` is never.
+priv fn cache_lifetime(url: str) -> Option<i64> {
+    let path = before(url, "?")
+    if path.ends_with("/_apis/connectionData") { .Some(CACHE_IDENTITY_MS) }
+    else if path.ends_with("/_apis/wit/workitemtypes") { .Some(CACHE_TYPES_MS) }
+    else if path.ends_with("/_apis/projects") { .Some(CACHE_PROJECTS_MS) }
+    else if cache_is_blob(url) { .Some(std.i64.MAX) }
+    else { .None }
+}
+
+/// True for a request that may change data: anything that is not a read.
+priv fn cache_changes(r: HttpRequest) -> bool {
+    let path = before(r.url, "?")
+    let read = r.method is .Get || (r.method is .Post && (read_only_post(path) || path.contains("/_apis/search/")))
+    !read
+}
+
+/// A body that holds the text of an anonymous identity.
+priv fn cache_anonymous(body: [u8]) -> bool {
+    let text = body.to_vec().into_str_lossy()
+    text.contains("aaaaaaaa-aaaa") || text.contains("\"Anonymous\"")
+}
+
+/// The key of a reply: the credential's keyed hash, the URL, and the wanted type of reply.
+priv fn cache_asked(r: HttpRequest, who: u64) -> str {
+    let accept = r.header("Accept") ?? ""
+    "$who\n${r.url} $accept"
+}
+
+/// Under the lock: the kept reply, when it is young and not bigger than the caller takes.
+priv fn cache_hit(s: CacheState, asked: str, now: i64, max_bytes: u64) -> Option<HttpResponse> {
+    match s.replies.get_cloned(asked) {
+        .Some(e) if now < e.until && e.reply.body.len() <= max_bytes => .Some(e.reply),
+        _ => .None,
+    }
+}
+
+/// A reply that may be kept: a clean 200 that is not a sign-in page, nor an anonymous identity.
+priv fn cache_keepable(reply: HttpResponse, life: i64) -> bool {
+    reply.status == 200
+        && !reply.too_large
+        && reply.retry_after.is_none()
+        && !reply.content_type.starts_with("text/html")
+        && !(life == CACHE_IDENTITY_MS && cache_anonymous(reply.body))
+}
+
+/// A reply that says that the credential is not signed in, or sends to a sign-in page.
+priv fn cache_refusal(reply: HttpResponse) -> bool {
+    reply.status == 401 || reply.status == 203 || (reply.status >= 300 && reply.status < 400)
+}
+
+/// Under the lock: stores a reply. A blob is counted once, and the blobs go when they pass the limit.
+priv fn cache_keep(mut s: CacheState, move asked: str, who: u64, move url: str, life: i64, move reply: HttpResponse, now: i64) {
+    let until = if life >= std.i64.MAX - now { std.i64.MAX } else { now + life }
+    if cache_is_blob(url) {
+        // Counted once per address: a second reader may have kept it meanwhile.
+        if s.replies.contains(asked) { return }
+        if s.blob_bytes + reply.body.len() > CACHE_BLOB_BYTES {
+            s.replies.retain { _k, e => !cache_is_blob(e.url) }
+            s.blob_bytes = 0
+        }
+        s.blob_bytes += reply.body.len()
+    }
+    s.replies.insert(asked, CachedReply { who, url, until, reply })
+}
+
+/// Under the lock: the first refusal of an address drops what that credential was told before.
+/// An address that is always refused does not drop it again.
+priv fn cache_refused(mut s: CacheState, who: u64, move asked: str) {
+    if s.refused.insert(asked) {
+        s.replies.retain { _k, e => e.who != who || cache_is_blob(e.url) }
+        s.kept.lists.clear()
+        s.kept.items.clear()
+        s.epoch += 1
+    }
+}
+
+/// Under the lock: drops the kept replies that a write can have made old, and the sync lists and items.
+priv fn cache_written(mut s: CacheState) needs { std.sys.Fs } {
+    s.kept.lists.clear()
+    s.kept.items.clear()
+    // Work item types are megabytes and are not something that a write or a sync changes.
+    s.replies.retain { _k, e => e.url.contains("/_apis/connectionData") || e.url.contains("/_apis/wit/workitemtypes?") || cache_is_blob(e.url) }
+    s.epoch += 1
+    s.dirty = true
+    cache_save(mut s)
+}
+
+/// Under the lock: drops everything, also the sync state. The sync file is emptied, because `std.sys.Fs` has no delete.
+priv fn cache_clear(mut s: CacheState) needs { std.sys.Fs } {
+    let version = s.kept.version
+    let epoch = s.epoch + 1
+    let on = s.sync_on
+    let file = s.file.clone()
+    s.replies.clear()
+    s.refused.clear()
+    s.off.clear()
+    s.blob_bytes = 0
+    s.epoch = epoch
+    s.kept = SyncKept {}
+    s.kept.version = version
+    s.dirty = false
+    if on { if file is .Some(path) { let _gone = cache_write(path, SyncKept {}) } }
+}
+
+/// Under the lock: writes the sync state to the file, when there is one and something changed.
+priv fn cache_save(mut s: CacheState) needs { std.sys.Fs } {
+    if !s.sync_on || !s.dirty { return }
+    let .Some(path) = s.file.clone() else { return }
+    s.dirty = !cache_write(path, s.kept)
+}
+
+/// Under the lock: the new watermark of a project. A change forgets the items that changed.
+priv fn cache_advance(mut s: CacheState, key: str, org: str, move token: str, changed: [u64]) -> u64 {
+    if changed.len() > 0 {
+        s.epoch += 1
+        for k in s.kept.items.keys_cloned() {
+            if k.starts_with("$org|") {
+                let .Some(inner) = s.kept.items.remove(k.clone()) else { continue }
+                for id in changed { let _gone = inner.remove("$id") }
+                s.kept.items.insert(k.clone(), inner)
+            }
+        }
+    }
+    let same: Option<u64> = if changed.len() == 0 {
+        match s.kept.marks.get_cloned(key) { .Some(m) => .Some(m.version), .None => .None }
+    } else { .None }
+    let version = match same {
+        .Some(v) => v,
+        .None => {
+            s.kept.version += 1
+            s.kept.version
+        },
+    }
+    s.kept.marks.insert(key.clone(), SyncMark { token, version })
+    s.dirty = true
+    version
+}
+
+/// Under the lock: the chain of a project broke. `off` stops more tries until the cache is cleared.
+priv fn cache_lose(mut s: CacheState, key: str, org: str, off: bool) {
+    let _gone = s.kept.marks.remove(key)
+    for k in s.kept.items.keys_cloned() {
+        if k.starts_with("$org|") { let _dropped = s.kept.items.remove(k) }
+    }
+    if off { let _added = s.off.insert(key.clone()) }
+    s.epoch += 1
+    s.dirty = true
+}
+
+priv fn cache_list(s: CacheState, key: str, version: u64, now: i64) -> Option<Vec<u64>> {
+    match s.kept.lists.get_cloned(key) {
+        .Some(l) if l.version == version && now - l.at < CACHE_LIST_MS => .Some(l.ids),
+        _ => .None,
+    }
+}
+
+priv fn cache_keep_list(mut s: CacheState, key: str, version: u64, ids: [u64], now: i64) {
+    let old: Vec<str> = []
+    for k in s.kept.lists.keys_cloned() {
+        match s.kept.lists.get_view(k) {
+            .Some(l) => { if now - l.at >= CACHE_LIST_MS { old.push(k.clone()) } },
+            .None => {},
+        }
+    }
+    for k in old { let _gone = s.kept.lists.remove(k) }
+    s.kept.lists.insert(key.clone(), SyncList { ids: ids.to_vec(), version, at: now })
+    s.dirty = true
+}
+
+/// Under the lock: the items of the project that are young enough, in the order asked.
+priv fn cache_items(s: CacheState, key: str, ids: [u64], now: i64) -> Vec<KeptItem> {
+    let out: Vec<KeptItem> = []
+    match s.kept.items.get_view(key) {
+        .Some(inner) => {
+            for id in ids {
+                match inner.get_view("$id") {
+                    .Some(i) => { if now - i.at < CACHE_ITEM_MS { out.push(KeptItem { id, value: i.value.clone() }) } },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+priv fn value_id(v: std.json.Value) -> Option<u64> {
+    match v.get_view("id") { .Some(x) => x.as_u64(), .None => .None }
+}
+
+/// Under the lock: keeps the items that were read after `epoch`, unless something was forgotten in between.
+priv fn cache_keep_items(mut s: CacheState, key: str, epoch: u64, values: [std.json.Value], now: i64) {
+    if s.epoch != epoch { return }
+    let inner: std.BTreeMap<str, SyncItem> = match s.kept.items.remove(key) { .Some(m) => m, .None => std.BTreeMap.new() }
+    let old: Vec<str> = []
+    for k in inner.keys_cloned() {
+        match inner.get_view(k) {
+            .Some(i) => { if now - i.at >= CACHE_ITEM_MS { old.push(k.clone()) } },
+            .None => {},
+        }
+    }
+    for k in old { let _gone = inner.remove(k) }
+    for v in values {
+        match value_id(v) {
+            .Some(id) => inner.insert("$id", SyncItem { value: v.clone(), at: now }),
+            .None => {},
+        }
+    }
+    s.kept.items.insert(key.clone(), inner)
+    s.dirty = true
+}
+
+pub layer Web.Cached(move sync: CacheSync): Web needs { Web, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let state: std.sync.Mutex<CacheState> = cache_state(sync)
+    let hasher: std.crypto.SipKey = credential_key()
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        if request.is_foreign() { return Web.send(request)? }
+        if cache_changes(request) {
+            // Also after the reply: a read that ran at the same time may hold the old value.
+            state.with { mut s => cache_written(mut s) }
+            let reply = try Web.send(request)
+            state.with { mut s => cache_written(mut s) }
+            return reply?
+        }
+        let who = credential_hash(request, hasher)
+        let asked = cache_asked(request, who)
+        let life: Option<i64> = if request.method is .Get { cache_lifetime(request.url) } else { .None }
+        let now = now_ms()
+        if life is .Some(_) {
+            let max = request.max_bytes
+            let hit = state.with { mut s => cache_hit(s, asked.clone(), now, max) }
+            if hit is .Some(r) { return r }
+        }
+        let reply = Web.send(request)?
+        if cache_refusal(reply) {
+            state.with { mut s => cache_refused(mut s, who, asked.clone()) }
+        } else if life is .Some(l) {
+            if cache_keepable(reply, l) {
+                let url = request.url.clone()
+                state.with { mut s => cache_keep(mut s, asked.clone(), who, url, l, reply.clone(), now) }
+            }
+        }
+        reply
+    }
+
+    fn forget() {
+        state.with { mut s => cache_clear(mut s) }
+        Web.forget()
+    }
+
+    fn stale() {
+        state.with { mut s => cache_written(mut s) }
+        Web.stale()
+    }
+
+    fn syncs() -> bool { state.with { mut s => s.sync_on } }
+
+    fn sync_off(key: str) -> bool { state.with { mut s => s.off.contains(key) } }
+
+    fn sync_mark(key: str) -> Option<str> {
+        state.with { mut s => match s.kept.marks.get_cloned(key) { .Some(m) => .Some(m.token), .None => .None } }
+    }
+
+    fn sync_advance(key: str, org: str, token: str, changed: Vec<u64>) -> u64 {
+        state.with { mut s => cache_advance(mut s, key, org, token.clone(), changed.view_of()) }
+    }
+
+    fn sync_lose(key: str, org: str, off: bool) {
+        state.with { mut s => cache_lose(mut s, key, org, off) }
+    }
+
+    fn sync_list(key: str, version: u64) -> Option<Vec<u64>> {
+        let now = now_ms()
+        state.with { mut s => cache_list(s, key, version, now) }
+    }
+
+    fn sync_keep_list(key: str, version: u64, ids: Vec<u64>) {
+        let now = now_ms()
+        state.with { mut s => cache_keep_list(mut s, key, version, ids.view_of(), now) }
+    }
+
+    fn sync_epoch() -> u64 { state.with { mut s => s.epoch } }
+
+    fn sync_items(key: str, ids: Vec<u64>) -> Vec<KeptItem> {
+        let now = now_ms()
+        state.with { mut s => cache_items(s, key, ids.view_of(), now) }
+    }
+
+    fn sync_keep_items(key: str, epoch: u64, values: Vec<std.json.Value>) {
+        let now = now_ms()
+        state.with { mut s => cache_keep_items(mut s, key, epoch, values.view_of(), now) }
+    }
+
+    fn sync_save() { state.with { mut s => cache_save(mut s) } }
+
+    ..
+}

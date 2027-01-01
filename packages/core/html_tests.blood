@@ -1,0 +1,126 @@
+namespace core
+
+test "sanitize drops script, handlers and foreign images" {
+    let clean = html_sanitize("<p onclick=\"x()\">Hi<script>alert(1)</script><a href=\"javascript:alert(1)\">a</a></p><img src=\"https://tracker.example.com/p.png\"><img src=\"https://dev.azure.com/contoso/_apis/wit/attachments/abc\"><iframe src=\"https://example.com\"></iframe><table><tr><td>c</td></tr></table>")
+    for gone in ["onclick", "script", "alert", "javascript", "tracker.example.com", "iframe"] {
+        assert !clean.contains(gone)
+    }
+    assert clean.contains("dev.azure.com/contoso/_apis/wit/attachments/abc")
+    assert clean.contains("<td>c</td>")
+}
+
+test "comment attachment placeholders become absolute urls" {
+    let id = "0f0f0f0f-0000-1111-2222-333333333333"
+    let rendered = "<p>Evidence:</p><img src=\"\u{0006}/${id}?fileName=shot.png\">"
+    let resolved = html_resolve_attachments(rendered, "contoso", "Alpha One")
+    assert resolved == "<p>Evidence:</p><img src=\"https://dev.azure.com/contoso/Alpha%20One/_apis/wit/attachments/${id}?fileName=shot.png\">"
+    let absolute = "<img src=\"https://dev.azure.com/contoso/Alpha/_apis/wit/attachments/${id}?fileName=shot.png\">"
+    assert html_resolve_attachments(absolute.clone(), "contoso", "Alpha") == absolute
+}
+
+test "to_text keeps structure and decodes entities once" {
+    let text = html_to_text("<div>A &amp;lt; B</div><ul><li>one</li><li>two</li></ul><p>x<br>y</p><style>p{}</style>")
+    assert text == "A &lt; B\n- one\n- two\nx\ny"
+    assert html_to_text("<p>a</p>\n\n<p></p><p></p><p></p><p>b   c</p>") == "a\nb c"
+    assert html_to_text("<pre>  k = 1\n  j</pre>") == "k = 1\n  j"
+}
+
+test "editor subset is round-trip safe" {
+    for html in [
+        "",
+        "plain text",
+        "<div><b>Goal</b></div><div><br></div><ul><li>a<ul><li>b</li></ul></li></ul>",
+        "<p><strong>x</strong> <em>y</em> <u>z</u> <s>w</s> <code>c</code></p>",
+        "<h2>Title</h2><ol><li><p>only one</p></li></ol><hr>",
+        "<pre><code>let a = 1;\n&lt;b&gt;</code></pre>",
+        "<blockquote><p>quoted</p></blockquote>",
+        "<a href=\"https://example.com/x\">link</a><img src=\"https://dev.azure.com/o/a.png\" alt=\"s\">",
+        "<span style=\"font-weight: bold; color: rgb(1, 2, 3);\">x</span><span>y</span><font color=\"#ff0000\">z</font>",
+        "<!--StartFragment--><p dir=\"auto\">x</p>",
+    ] {
+        assert html_round_trip_safe(html)
+    }
+}
+
+test "lossy content is reported by name" {
+    for (html, issue) in [
+        ("<table><tbody><tr><td>x</td></tr></tbody></table>", "table"),
+        ("<blockquote><blockquote>x</blockquote></blockquote>", "blockquote>blockquote"),
+        ("<blockquote><div>a<ul><li>x</li></ul></div></blockquote>", "blockquote>ul"),
+        ("<li><div>a</div><div>b</div></li>", "li>multiple-blocks"),
+        ("<ul><li>a<pre>x</pre></li></ul>", "li>pre"),
+        ("<ul><li><ul><li><ul><li><ul><li><ul><li>x</li></ul></li></ul></li></ul></li></ul></li></ul>", "list-depth"),
+        ("<ul><li>a<ul><li>b</li></ul>c</li></ul>", "li>text-after-list"),
+        ("<pre><span style=\"color:red\">x</span></pre>", "pre>span@style"),
+        ("<pre><b>x</b></pre>", "pre>b"),
+        ("<video></video>", "video"),
+        ("<p class=\"MsoNormal\">x</p>", "p@class"),
+        ("<div style=\"margin:0\">x</div>", "div@style"),
+        ("<span style=\"color:var(--x)\">x</span>", "span@style"),
+        ("<a href=\"https://x.example\" data-vss-mention=\"v\">x</a>", "a@data-vss-mention"),
+        ("<a href=\"file:///etc\">x</a>", "a@href"),
+        ("<a name=\"top\">x</a>", "a@name"),
+        ("<img src=\"https://dev.azure.com/a.png\" width=\"10\">", "img@width"),
+        ("<br style=\"color:red\">", "br@style"),
+        ("<script>x</script>", "script"),
+        ("<h3><b>x</b></h3>", "h3>b"),
+        ("<h2><div>x</div></h2>", "h2>div"),
+        ("<h2><span style=\"font-weight:700\">x</span></h2>", "span@style"),
+        ("<strong><h2>x</h2></strong>", "strong>h2"),
+        ("<span style=\"color:red\"><pre>x</pre></span>", "span>pre"),
+        ("<u><span style=\"text-decoration:none\">x</span></u>", "span@style"),
+    ] {
+        assert !html_round_trip_safe(html)
+        assert html_round_trip_issues(html).contains(issue)
+    }
+}
+
+test "issue names the probe may print are from a fixed vocabulary" {
+    for known in ["table", "p@class", "h3>b", "li>multiple-blocks", "list-depth", "stray-end-tag", "a@data-vss-mention"] {
+        assert html_is_standard_issue(known)
+    }
+    for typed_by_a_person in ["jane.doe@example.com", "secret-project", "p@secretname", "div>clientname"] {
+        assert !html_is_standard_issue(typed_by_a_person)
+    }
+}
+
+test "paragraphs and lists close implicitly" {
+    assert html_round_trip_safe("<ul><li>a<li>b</ul><p>x<p>y")
+}
+
+test "sanitize keeps no script, handler, javascript or data link" {
+    assert !html_sanitize("<a href=\"https://x.example\" onmouseover=\"alert(1)\">x</a>").contains("onmouseover")
+    assert !html_sanitize("<a href=\"data:text/html;base64,PHNjcmlwdD4=\">x</a>").contains("data:")
+    assert !html_sanitize("<img src=\"data:image/png;base64,AAAA\">").contains("data:")
+    assert !html_sanitize("<a href=\"  JaVaScRiPt:alert(1)\">x</a>").contains("alert")
+    assert !html_sanitize("<a href=\"&#106;avascript:alert(1)\">x</a>").contains("avascript")
+    assert !html_sanitize("<a href=\"/relative\">x</a>").contains("relative")
+    assert !html_sanitize("<a href=\"https://a.example").contains("a.example")
+}
+
+test "sanitize keeps only azure images and safe links" {
+    assert !html_sanitize("<img src=\"https://dev.azure.com.evil.example/x.png\">").contains("evil")
+    assert !html_sanitize("<img src=\"https://dev.azure.com@evil.example/x.png\">").contains("evil")
+    assert !html_sanitize("<img src=\"https://evil.example\\@dev.azure.com/x.png\">").contains("evil")
+    assert !html_sanitize("<img src=\"http://dev.azure.com/x.png\">").contains("src")
+    assert html_sanitize("<img src=\"https://dev.azure.com:443/a\">").contains("dev.azure.com:443/a")
+    assert html_sanitize("<a href=\"mailto:a@b.example\">x</a>").contains("mailto:a@b.example")
+}
+
+test "sanitize drops script and style content and escapes text" {
+    assert html_sanitize("<p>ok<script>alert(1)</script></p>").contains("ok")
+    assert !html_sanitize("<p>ok<script>alert(1)</script></p>").contains("alert")
+    assert !html_sanitize("<style>body{}</style><p>x</p>").contains("body")
+    assert html_sanitize("a &lt;b&gt; c").contains("a &lt;b&gt; c")
+    assert html_sanitize("<b><i>x</b>y</i>").contains("y")
+}
+
+test "sanitize closes what it opened and drops unknown tags but keeps their text" {
+    assert html_sanitize("<div><span>a</div>").contains("</span></div>")
+    assert html_sanitize("<font color=\"red\">x</font>") == "x"
+    assert html_sanitize("<marquee>x</marquee>") == "x"
+}
+
+test "sanitize rejects unterminated tags without output" {
+    assert html_sanitize("<a href=\"https://a.example/x") == ""
+}

@@ -1,0 +1,130 @@
+/// Ported from `pull_requests/pr_contributors_state.rs`.
+namespace gui
+
+/// True when a read of this want is on its way.
+priv fn pr_reading(s: App, want: Want) -> bool {
+    for k in s.library.asked.keys_view() {
+        if s.library.asked.lookup(k.clone()) is .Some(w) {
+            if w == want { return true }
+        }
+    }
+    false
+}
+
+/// The last index of a text in the list, or none.
+priv fn pr_last_index_of(found: [str], text: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0..found.len() {
+        if found[i] == text { at = .Some(i) }
+    }
+    at
+}
+
+/// Fills the main contributor of the pull requests from the ones the home screen read.
+pub fn App.sync_contributors(mut s: App, mut tx: Tx) -> bool {
+    let keys: Vec<str> = []
+    let names: Vec<str> = []
+    let counts: Vec<u32> = []
+    if s.dash.data is .Some(d) {
+        for w in d.prs {
+            if w.pr.contributors_loaded {
+                keys.push(pr_key_text(w.pr.clone()))
+                names.push(w.pr.main_contributor.clone())
+                counts.push(w.pr.main_contributor_commits)
+            }
+        }
+    }
+    if keys.len() == 0 { return false }
+    let changed = false
+    for i in 0..s.prs.len() {
+        let pr = s.prs[i].clone()
+        if pr_last_index_of(keys, pr_key_text(pr.clone())) is .Some(at) {
+            let name = names[at].clone()
+            let count = counts[at]
+            if !(pr.contributors_loaded && pr.main_contributor == name && pr.main_contributor_commits == count) {
+                let fixed = pr.clone()
+                fixed.main_contributor = name.clone()
+                fixed.main_contributor_commits = count
+                fixed.contributors_loaded = true
+                s.prs[i] = fixed
+                changed = true
+            }
+        }
+    }
+    if s.open_pr is .Some(open) {
+        if pr_last_index_of(keys, pr_key_text(open.clone())) is .Some(at) {
+            let name = names[at].clone()
+            let count = counts[at]
+            if !(open.contributors_loaded && open.main_contributor == name && open.main_contributor_commits == count) {
+                let fixed = open.clone()
+                fixed.main_contributor = name.clone()
+                fixed.main_contributor_commits = count
+                fixed.contributors_loaded = true
+                s.open_pr = .Some(fixed)
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Takes the answers of the contributor reads. A failed one is not asked again.
+pub fn App.take_contributors(mut s: App, move results: Vec<core.ContributorReply>, mut tx: Tx) {
+    for reply in results {
+        let name = "${reply.pr.place.org}/${reply.pr.repo}/${reply.pr.id}"
+        match reply.who {
+            .Ok(found) => {
+                let _ = s.contributors_failed.remove(name.clone())
+                let (contributor, commits): (str, u32) = match found {
+                    .Some(c) => (c.name.clone(), c.commits),
+                    .None => ("", 0),
+                }
+                for i in 0..s.prs.len() {
+                    let pr = s.prs[i].clone()
+                    if pr.contributors_loaded || pr.id != reply.pr.id || pr.org != reply.pr.place.org || pr.repo != reply.pr.repo { continue }
+                    let fixed = pr.clone()
+                    fixed.main_contributor = contributor.clone()
+                    fixed.main_contributor_commits = commits
+                    fixed.contributors_loaded = true
+                    s.prs[i] = fixed
+                }
+                if s.open_pr is .Some(open) {
+                    if !open.contributors_loaded && open.id == reply.pr.id && open.org == reply.pr.place.org && open.repo == reply.pr.repo {
+                        let fixed = open.clone()
+                        fixed.main_contributor = contributor.clone()
+                        fixed.main_contributor_commits = commits
+                        fixed.contributors_loaded = true
+                        s.open_pr = .Some(fixed)
+                    }
+                }
+            },
+            .Err(_) => {
+                let _ = s.contributors_failed.insert(name.clone())
+            },
+        }
+    }
+    s.keep_pr_filters(mut tx)
+    s.refilter_prs(mut tx)
+    s.need_avatars(mut tx)
+}
+
+/// Asks for the main contributor of up to 32 pull requests in view that do not have it.
+pub fn App.tick_pr_contributors(mut s: App, mut tx: Tx) {
+    if s.screen != .PrList || (s.dash.data is .None && s.dash.error is .None) { return }
+    let searching = !s.pr_search.value.trim().is_empty()
+    let keys: Vec<str> = []
+    let prs_wanted: Vec<core.PrKey> = []
+    for pr in s.prs {
+        if keys.len() >= 32 { break }
+        if pr.contributors_loaded || s.contributors_failed.contains(pr_key_text(pr.clone())) { continue }
+        let in_scope = if searching { s.in_project(pr.org.clone(), pr.project.clone()) } else { s.in_tab(pr.clone(), s.tab) }
+        if in_scope && s.pr_matches_without_contributor(pr.clone()) {
+            keys.push(pr_key_text(pr.clone()))
+            prs_wanted.push(pr.key())
+        }
+    }
+    if keys.len() == 0 { return }
+    let want = Want.Contributors(keys)
+    if pr_reading(s, want.clone()) { return }
+    s.want(want, core.Read.Contributors(prs_wanted), mut tx)
+}

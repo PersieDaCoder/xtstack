@@ -1,0 +1,435 @@
+// Reading HTML back into Markdown, the second half of github_text.rs (split to stay under 900 lines).
+namespace github
+
+priv enum MdNode {
+    Text(str),
+    Tag(str, Vec<(str, str)>, Vec<MdNode>),
+}
+
+priv struct MdOpen {
+    pub name: str
+    pub attrs: Vec<(str, str)>
+    pub kids: Vec<MdNode>
+}
+
+// ---- reading HTML back into Markdown ----
+
+priv fn md_is_block(name: str) -> bool {
+    name == "p" || name == "div" || name == "ul" || name == "ol" || name == "li" || name == "blockquote" || name == "pre" || name == "hr" || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+}
+
+/// Builds the tree of the HTML the way the Rust `tree` does: the end of a paragraph and of a list item may be left out.
+priv fn md_tree(html: str) -> Vec<MdNode> {
+    let stack: Vec<MdOpen> = Vec.new()
+    stack.push(MdOpen { name: "", attrs: Vec.new(), kids: Vec.new() })
+    let tokens: Vec<core.HtmlToken> = core.html_tokens(html)
+    for event in move tokens {
+        match move event {
+            core.HtmlToken.Text(text) => {
+                md_attach(mut stack, MdNode.Text(text))
+            }
+            core.HtmlToken.Start(name, attrs) => {
+                let list = md_last_list(stack)
+                if md_closing_at(stack, list, name) is .Some(at) {
+                    md_close(mut stack, list + at)
+                }
+                let empty = name == "br" || name == "hr" || name == "img"
+                stack.push(MdOpen { name: name, attrs: attrs, kids: Vec.new() })
+                if empty {
+                    let to = stack.len() - 1
+                    md_close(mut stack, to)
+                }
+            }
+            core.HtmlToken.End(name) => {
+                if md_rpos(stack, name) is .Some(at) {
+                    if at > 0 { md_close(mut stack, at) }
+                }
+            }
+        }
+    }
+    md_close(mut stack, 1)
+    let top: Option<MdOpen> = try stack.pop()
+    if top is .Some(root) { root.kids } else { Vec.new() }
+}
+
+/// The index of the last open list, or 0.
+priv fn md_last_list(stack: [MdOpen]) -> u64 {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i].name == "ul" || stack[i].name == "ol" { return i }
+    }
+    0
+}
+
+/// The index, counted from `list`, of the first open element that the new element `name` ends.
+priv fn md_closing_at(stack: [MdOpen], list: u64, name: str) -> Option<u64> {
+    let i = list
+    while i < stack.len() {
+        let o = stack[i].name
+        if (o == "p" && md_is_block(name)) || (o == "li" && name == "li") { return .Some(i - list) }
+        i += 1
+    }
+    .None
+}
+
+/// The index of the last open element called `name`.
+priv fn md_rpos(stack: [MdOpen], name: str) -> Option<u64> {
+    let i = stack.len()
+    while i > 0 {
+        i -= 1
+        if stack[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Puts `node` in the element on the top of the stack, if there is one.
+priv fn md_attach(mut stack: Vec<MdOpen>, move node: MdNode) {
+    if stack.len() == 0 { return }
+    let top: Option<MdOpen> = try stack.pop()
+    if top is .Some(parent) {
+        parent.kids.push(move node)
+        stack.push(parent)
+    }
+}
+
+/// Closes the open elements above `to`, each one into the element below it.
+priv fn md_close(mut stack: Vec<MdOpen>, to: u64) {
+    while stack.len() > to && stack.len() > 0 {
+        let top: Option<MdOpen> = try stack.pop()
+        if top is .Some(done) {
+            md_attach(mut stack, MdNode.Tag(done.name, done.attrs, done.kids))
+        }
+    }
+}
+
+/// Writes Markdown. `None`: Markdown has nothing for a part, such as a text color.
+pub fn to_markdown(html: str) -> Option<str> {
+    let nodes = md_tree(html)
+    let .Some(safe) = md_wblocks(true, nodes) else { return .None }
+    let .Some(light) = md_wblocks(false, nodes) else { return .None }
+    if shown(light) == shown(safe) { .Some(light) } else { .Some(safe) }
+}
+
+priv fn md_wblocks(strict: bool, nodes: [MdNode]) -> Option<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < nodes.len() {
+        if md_is_block_node(nodes[i]) {
+            let .Some(before) = md_wflush(strict, nodes, start, i) else { return .None }
+            out.push(before)
+            let .Some(block) = md_wnode_block(strict, nodes[i]) else { return .None }
+            out.push(block)
+            start = i + 1
+        }
+        i += 1
+    }
+    let .Some(last) = md_wflush(strict, nodes, start, nodes.len()) else { return .None }
+    out.push(last)
+    let kept: Vec<str> = Vec.new()
+    let k: u64 = 0
+    while k < out.len() {
+        let part = out[k].clone()
+        if !part.trim().is_empty() { kept.push(move part) }
+        k += 1
+    }
+    .Some(md_join(kept, "\n\n"))
+}
+
+priv fn md_is_block_node(node: MdNode) -> bool {
+    match node {
+        MdNode.Tag(name, _, _) => md_is_block(name),
+        MdNode.Text(_) => false,
+    }
+}
+
+priv fn md_wnode_block(strict: bool, node: MdNode) -> Option<str> {
+    match node {
+        MdNode.Tag(name, _, kids) => md_wblock(strict, name, kids),
+        MdNode.Text(t) => .Some(t.clone()),
+    }
+}
+
+/// The text of the nodes from `from` to `to`, as lines that are safe to read again.
+priv fn md_wflush(strict: bool, nodes: [MdNode], from: u64, to: u64) -> Option<str> {
+    let run: Vec<MdNode> = Vec.new()
+    let i = from
+    while i < to {
+        run.push(nodes[i].clone())
+        i += 1
+    }
+    let .Some(text) = md_winline(strict, run) else { return .None }
+    let trimmed = md_trim_sp_nl(text)
+    let lines: Vec<str> = Vec.new()
+    for l in trimmed.lines() {
+        lines.push(md_guarded(strict, l.trim()))
+    }
+    .Some(md_join(lines, "\n"))
+}
+
+priv fn md_trim_sp_nl(s: str) -> str {
+    let a = md_trim_start_set(s, " \n")
+    md_trim_end_set(a, " \n")
+}
+
+/// A line of text that looks like a list, a heading or a quote stays text.
+priv fn md_guarded(strict: bool, line: str) -> str {
+    if !strict || line.is_empty() || !(md_starts_block(line) || md_marker(line).is_some()) {
+        return line.clone()
+    }
+    let digits = md_digits(line)
+    "${line[0..digits]}\\${line[digits..line.len()]}"
+}
+
+priv fn md_wblock(strict: bool, name: str, kids: [MdNode]) -> Option<str> {
+    if name == "hr" { return .Some("---") }
+    if name == "pre" {
+        let text = md_raw(kids)
+        let sign = "```"
+        while text.contains(sign) { sign.push("`") }
+        return .Some("${sign}\n${md_trim_end_set(text, "\n")}\n${sign}")
+    }
+    if name == "ul" || name == "ol" {
+        return md_wlist(strict, name == "ol", kids)
+    }
+    if name == "blockquote" {
+        let .Some(body) = md_wblocks(strict, kids) else { return .None }
+        let parts: Vec<str> = Vec.new()
+        for l in body.lines() {
+            parts.push(md_trim_end_sp("> ${l}"))
+        }
+        return .Some(md_join(parts, "\n"))
+    }
+    if md_heading_level(name) is .Some(level) {
+        let .Some(inline) = md_winline(strict, kids) else { return .None }
+        let text = inline.replace("\n", " ").trim()
+        return .Some("${std.text.repeat("#", level)} ${text}")
+    }
+    md_wblocks(strict, kids)
+}
+
+/// The level of a heading name such as `h2`.
+priv fn md_heading_level(name: str) -> Option<u64> {
+    if name.len() < 2 || !name.starts_with("h") { return .None }
+    let digits: view str = name[1..name.len()]
+    let i: u64 = 0
+    while i < digits.len() {
+        if !md_ascii_digit(digits.byte(i)) { return .None }
+        i += 1
+    }
+    let v: Option<u64> = try std.text.parse_u64(digits)
+    v
+}
+
+priv fn md_trim_end_sp(s: str) -> str { s.trim_end() }
+
+priv fn md_prefix_lines(text: str, prefix: str) -> str {
+    let parts: Vec<str> = Vec.new()
+    for l in text.lines() {
+        parts.push("${prefix}${l}")
+    }
+    md_join(parts, "\n")
+}
+
+priv fn md_wlist(strict: bool, ordered: bool, items: [MdNode]) -> Option<str> {
+    let out: Vec<str> = Vec.new()
+    for item in items {
+        let MdNode.Tag(name, _, kids) = item else { continue }
+        if name != "li" {
+            let .Some(block) = md_wblock(strict, name, kids) else { return .None }
+            out.push(md_prefix_lines(block, "  "))
+            continue
+        }
+        let sign = if ordered { "${out.len() + 1}. " } else { "- " }
+        let indent = std.text.repeat(" ", sign.len())
+        let .Some(body) = md_wblocks(strict, kids) else { return .None }
+        let text = body.replace("\n\n", "\n")
+        out.push("${sign}${text.replace("\n", "\n${indent}")}")
+    }
+    .Some(md_join(out, "\n"))
+}
+
+priv fn md_winline(strict: bool, nodes: [MdNode]) -> Option<str> {
+    let out = ""
+    for node in nodes {
+        match node {
+            MdNode.Text(text) => {
+                let piece = md_wtext(strict, text, out)
+                out.push(piece)
+            }
+            MdNode.Tag(name, attrs, kids) => {
+                let .Some(piece) = md_wtag(strict, name, attrs, kids) else { return .None }
+                out.push(piece)
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn md_wtext(strict: bool, text: str, before: str) -> str {
+    let flat = ""
+    let skip: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        let w = std.text.scalar_len(text.byte(at))
+        if at < skip {
+            at += w
+            continue
+        }
+        // The address of a page is a link in Markdown too.
+        if !md_last_char_is_alnum(flat) && md_address(text[at..text.len()]) is .Some(url) {
+            flat.push(url)
+            skip = at + url.len()
+            at += w
+            continue
+        }
+        let space = md_ws(c)
+        let after_space = md_last_char_is_ws_or_none(flat, before)
+        if space && after_space {
+        } else if space {
+            flat.push(" ")
+        } else if strict && md_in_set(c, "\\`*_~[]<>&!") {
+            flat.push("\\")
+            flat.push(std.text.from_scalar(c))
+        } else {
+            flat.push(std.text.from_scalar(c))
+        }
+        at += w
+    }
+    flat
+}
+
+priv fn md_attr(attrs: [(str, str)], wanted: str) -> Option<str> {
+    for a in attrs {
+        if a.0 == wanted { return .Some(a.1.clone()) }
+    }
+    .None
+}
+
+priv fn md_attr_or(attrs: [(str, str)], wanted: str) -> str {
+    if md_attr(attrs, wanted) is .Some(v) { v } else { "" }
+}
+
+/// The value of a `font-weight` such as `600`: a u16 as Rust parses it, or none.
+priv fn md_u16_value(s: str) -> Option<u64> {
+    let digits: view str = if s.starts_with("+") { s[1..s.len()] } else { s[0..s.len()] }
+    if digits.is_empty() || !md_all_digits(digits) { return .None }
+    let v: Option<u64> = try std.text.parse_u64(digits)
+    if v is .Some(n) && n <= 65535 { .Some(n) } else { .None }
+}
+
+priv fn md_all_digits(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if !md_ascii_digit(s.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn md_wtag(strict: bool, name: str, attrs: [(str, str)], kids: [MdNode]) -> Option<str> {
+    let style = md_attr_or(attrs, "style")
+    let marks: Vec<(str, str)> = Vec.new()
+    for part in md_split_semis(style) {
+        if part.trim().is_empty() { continue }
+        let colon = md_find(part, ":")
+        if colon is .None { return .None }
+        let c = colon.unwrap_or(0)
+        let property = part[0..c].trim()
+        let set = part[c + 1..part.len()].trim()
+        let deco = property == "text-decoration" || property == "text-decoration-line"
+        if property == "font-weight" && (set.starts_with("bold") || md_u16_value(set) is .Some(w) && w >= 600) {
+            marks.push(("**", "**"))
+        } else if property == "font-style" && (set == "italic" || set == "oblique") {
+            marks.push(("*", "*"))
+        } else if deco && set == "line-through" {
+            marks.push(("~~", "~~"))
+        } else if deco && set == "underline" {
+            marks.push(("<ins>", "</ins>"))
+        } else if (property == "font-weight" || property == "font-style") || (deco && set == "none") {
+            // Nothing to write for these.
+        } else {
+            return .None
+        }
+    }
+    if name == "br" { return .Some("\n") }
+    if name == "img" {
+        let Some(src) = md_attr(attrs, "src") else { return .None }
+        return .Some("![${md_attr_or(attrs, "alt")}](${src})")
+    }
+    if name == "code" {
+        let text = md_raw(kids)
+        let sign = "`"
+        while text.contains(sign) { sign.push("`") }
+        let gap = if text.starts_with("`") || text.ends_with("`") { " " } else { "" }
+        return .Some("${sign}${gap}${text}${gap}${sign}")
+    }
+    if name == "a" {
+        if md_attr(attrs, "data-vss-mention") is .Some(v) {
+            return .Some("@${md_after_last(v, ",")}")
+        }
+        let href = md_attr_or(attrs, "href")
+        let .Some(text) = md_winline(strict, kids) else { return .None }
+        let raw_text = md_raw(kids)
+        let bare = raw_text == href && md_address(href) is .Some(a) && a == href
+        if href.is_empty() || (bare && text.is_empty()) { return .Some(text) }
+        if bare { return .Some(href) }
+        let target = href.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+        return .Some("[${text}](${target})")
+    }
+    if name == "b" || name == "strong" {
+        marks.push(("**", "**"))
+    } else if name == "i" || name == "em" {
+        marks.push(("*", "*"))
+    } else if name == "s" || name == "del" || name == "strike" {
+        marks.push(("~~", "~~"))
+    } else if name == "u" || name == "ins" {
+        marks.push(("<ins>", "</ins>"))
+    } else if name == "font" && md_attr(attrs, "color").is_some() {
+        return .None
+    }
+    let .Some(text) = md_winline(strict, kids) else { return .None }
+    // The signs stand against the words, so the spaces go outside.
+    let inner = text.trim()
+    if inner.is_empty() || marks.is_empty() { return .Some(text) }
+    let start = text.len() - text.trim_start().len()
+    let open = ""
+    for m in marks.clone() { open.push(m.0) }
+    let close = ""
+    let k = marks.len()
+    while k > 0 {
+        k -= 1
+        close.push(marks[k].1)
+    }
+    .Some("${text[0..start]}${open}${inner}${close}${text[start + inner.len()..text.len()]}")
+}
+
+priv fn md_split_semis(s: str) -> Vec<str> { std.text.split(s, ";") }
+
+/// The text after the last `sep`, or the whole text when there is none.
+priv fn md_after_last(v: str, sep: str) -> str {
+    let parts = std.text.split(v, sep)
+    if parts.len() == 0 { v } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn md_trim_end_spaces(s: str) -> str { s.trim_end() }
+
+/// The text of code, where each space counts.
+priv fn md_raw(nodes: [MdNode]) -> str {
+    let out = ""
+    for node in nodes {
+        match node {
+            MdNode.Text(text) => out.push(text),
+            MdNode.Tag(name, _, kids) => {
+                if name == "br" {
+                    out.push("\n")
+                } else {
+                    out.push(md_raw(kids))
+                }
+            }
+        }
+    }
+    out
+}
