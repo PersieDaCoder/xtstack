@@ -41,16 +41,6 @@ pub struct MmdErDiagram {
 }
 
 /// Letters, digits, `_`, `-` and `.`, and `*` for an entity; any letter outside ASCII counts.
-priv fn mmd_entity_id(s: str, star: bool) -> bool {
-    if s.len() == 0 { return false }
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8 || b >= 128u8 || (star && b == 42u8)
-        if !ok { return false }
-    }
-    true
-}
-
 priv fn mmd_word_byte(b: u8) -> bool { (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b >= 128u8 }
 
 priv fn mmd_dir_word(text: str) -> Option<(bool, bool)> {
@@ -59,6 +49,16 @@ priv fn mmd_dir_word(text: str) -> Option<(bool, bool)> {
     if text == "LR" { return .Some((false, false)) }
     if text == "RL" { return .Some((false, true)) }
     .None
+}
+
+/// A `direction` statement; false for a word that is no direction. `apply` says whether it still counts.
+priv fn mmd_take_direction(mut vertical: bool, mut reverse: bool, apply: bool, word: str) -> bool {
+    let .Some(d) = mmd_dir_word(word) else { return false }
+    if apply {
+        vertical = d.0
+        reverse = d.1
+    }
+    true
 }
 
 /// Where the first `:` outside quotes is that is not part of `::`.
@@ -138,7 +138,7 @@ priv fn mmd_ensure_class(mut p: MmdClassParser, raw: str) -> Option<u64> {
     id = id.trim().clone()
     while id.starts_with("`") { id = id[1..id.len()].clone() }
     while id.ends_with("`") { id = id[0..id.len() - 1].clone() }
-    if !mmd_entity_id(id, false) { return .None }
+    if !mmd_id(id, false) { return .None }
     for i in 0..p.d.classes.len() {
         if p.d.classes[i].id != id { continue }
         if p.d.classes[i].space is .None { p.d.classes[i].space = p.space }
@@ -338,22 +338,14 @@ priv fn mmd_class_statement(mut p: MmdClassParser, s: str) -> bool {
         p.space = .None
         return true
     }
-    let word = kit.mmd_keyword(s)
-    let rest = s[word.len()..s.len()].trim().clone()
+    let (word, rest) = kit.mmd_head_word(s)
     if word == "title" {
-        let t = kit.mmd_clean_quoted(rest)
-        if t.len() > 0 { p.d.title = t }
+        kit.mmd_take_title(mut p.d.title, rest)
         return true
     }
     if word == "direction" {
-        if mmd_dir_word(rest) is .Some(d) {
-            if p.d.edges.len() == 0 {
-                p.d.vertical = d.0
-                p.d.reverse = d.1
-            }
-            return true
-        }
-        return false
+        let at_start = p.d.edges.len() == 0
+        return mmd_take_direction(mut p.d.vertical, mut p.d.reverse, at_start, rest)
     }
     if word == "namespace" {
         if p.space is .Some(_) || !rest.ends_with("{") { return false }
@@ -372,7 +364,7 @@ priv fn mmd_class_statement(mut p: MmdClassParser, s: str) -> bool {
         if mmd_rsplit_space(rest) is .Some(pair) {
             let names = pair.0.replace("\"", "")
             let class = pair.1.replace("\"", "")
-            for id in names.split(",") { p.sheet.add_class(id.trim().clone(), class.clone()) }
+            for id in names.split(",") { p.sheet.add_class(id.trim().clone(), class) }
         }
         return true
     }
@@ -411,23 +403,17 @@ pub fn mmd_parse_class(source: str) -> Option<kit.MmdClassDiagram> {
         inside: .None, space: .None, sheet: kit.mmd_sheet(), members: 0, full: false,
     }
     let skipping: u64 = 0
-    for k in 0..lines.len() {
-        let line = if k == 0 { lines[0][12..lines[0].len()].trim().clone() } else { lines[k].clone() }
-        for s in kit.mmd_statements(line) {
-            if skipping > 0 {
-                if s == "}" { skipping = skipping - 1 } else if s.ends_with("{") { skipping = skipping + 1 }
-                continue
-            }
-            let classes = p.d.classes.len()
-            let edges = p.d.edges.len()
-            if !mmd_class_statement(mut p, s.clone()) {
-                if p.full { return .None }
-                while p.d.edges.len() > edges { let _e = p.d.edges.pop() ?? kit.mmd_edge(0, 0, "", 0u8, 0u8, 0u8, 1) }
-                if p.d.classes.len() > classes { let _c = p.d.classes.truncate(classes) }
-                if s.ends_with("{") { skipping = 1 }
-            }
+    for s in kit.mmd_body_statements(lines, 12) {
+        if kit.mmd_skipped(mut skipping, s) { continue }
+        let classes = p.d.classes.len()
+        let edges = p.d.edges.len()
+        if !mmd_class_statement(mut p, s.clone()) {
             if p.full { return .None }
+            while p.d.edges.len() > edges { let _e = p.d.edges.pop() ?? kit.mmd_edge(0, 0, "", 0u8, 0u8, 0u8, 1) }
+            if p.d.classes.len() > classes { let _c = p.d.classes.truncate(classes) }
+            if s.ends_with("{") { skipping = 1 }
         }
+        if p.full { return .None }
     }
     if p.d.classes.len() == 0 { return .None }
     for i in 0..p.d.classes.len() { p.d.classes[i].style = p.sheet.get(p.d.classes[i].id.clone()) }
@@ -435,15 +421,11 @@ pub fn mmd_parse_class(source: str) -> Option<kit.MmdClassDiagram> {
     .Some(p.d)
 }
 
-priv fn mmd_paint_box(mut node: kit.MmdNodeBox, own: kit.MmdNodeStyle, style: kit.MmdStyle) {
+fn mmd_paint_box(mut node: kit.MmdNodeBox, own: kit.MmdNodeStyle, style: kit.MmdStyle) {
     let colors = kit.mmd_node_colors(own, style)
     node.fill = colors.0
     node.border = colors.1
     node.ink = colors.2
-}
-
-priv fn mmd_entity_wire(e: kit.MmdEdge) -> kit.MmdWire {
-    kit.MmdWire { from: e.from, to: e.to, label: e.label.clone(), line: e.line, start: e.start, end: e.end }
 }
 
 pub fn mmd_class_scene(source: str, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
@@ -455,10 +437,8 @@ pub fn mmd_class_scene(source: str, style: kit.MmdStyle, measure: |str, ui.Font|
             node.cluster = d.classes[i].space
             nodes.push(node)
         }
-        let wires: Vec<kit.MmdWire> = Vec.new()
-        for i in 0..d.edges.len() { wires.push(mmd_entity_wire(d.edges[i])) }
-        let scene = kit.mmd_layered(nodes, wires, d.spaces, d.vertical, d.reverse, 38.0, 48.0, 3.0, style, measure)
-        if scene is .Some(s) { return .Some(kit.mmd_titled(s, d.title.clone(), measure)) }
+        let scene = kit.mmd_layered(nodes, kit.mmd_wires(d.edges), d.spaces, d.vertical, d.reverse, 38.0, 48.0, 3.0, style, measure)
+        return kit.mmd_titled_some(scene, d.title.clone(), measure)
     }
     .None
 }
@@ -498,7 +478,7 @@ priv fn mmd_ensure_entity(mut p: MmdErParser, raw: str) -> Option<u64> {
         id = id[1..id.len() - 1].clone()
         named = true
     }
-    if !named && !mmd_entity_id(id, true) { return .None }
+    if !named && !mmd_id(id, true) { return .None }
     if class is .Some(c) { p.sheet.add_class(id.clone(), c.clone()) }
     let found: Option<u64> = .None
     for i in 0..p.d.entities.len() { if p.d.entities[i].id == id { found = .Some(i) } }
@@ -686,26 +666,17 @@ priv fn mmd_er_statement(mut p: MmdErParser, s: str) -> bool {
         }
         return mmd_add_attribute(mut p, i, s)
     }
-    let word = kit.mmd_keyword(s)
-    let rest = s[word.len()..s.len()].trim().clone()
+    let (word, rest) = kit.mmd_head_word(s)
     if word == "title" {
-        let t = kit.mmd_clean_quoted(rest)
-        if t.len() > 0 { p.d.title = t }
+        kit.mmd_take_title(mut p.d.title, rest)
         return true
     }
-    if word == "direction" {
-        if mmd_dir_word(rest) is .Some(d) {
-            p.d.vertical = d.0
-            p.d.reverse = d.1
-            return true
-        }
-        return false
-    }
+    if word == "direction" { return mmd_take_direction(mut p.d.vertical, mut p.d.reverse, true, rest) }
     if word == "accTitle" || word == "accDescr" { return true }
     if word == "classDef" { return p.sheet.class_def(rest) }
     if word == "class" {
         if mmd_rsplit_space(rest) is .Some(pair) {
-            for id in pair.0.split(",") { p.sheet.add_class(id.trim().clone(), pair.1.clone()) }
+            for id in pair.0.split(",") { p.sheet.add_class(id.trim().clone(), pair.1) }
             return true
         }
         return false
@@ -745,23 +716,17 @@ pub fn mmd_parse_er(source: str) -> Option<kit.MmdErDiagram> {
         inside: .None, sheet: kit.mmd_sheet(), attrs: 0, full: false,
     }
     let skipping: u64 = 0
-    for k in 0..lines.len() {
-        let line = if k == 0 { lines[0][9..lines[0].len()].trim().clone() } else { lines[k].clone() }
-        for s in kit.mmd_statements(line) {
-            if skipping > 0 {
-                if s == "}" { skipping = skipping - 1 } else if s.ends_with("{") { skipping = skipping + 1 }
-                continue
-            }
-            let entities = p.d.entities.len()
-            let edges = p.d.edges.len()
-            if !mmd_er_statement(mut p, s.clone()) {
-                if p.full { return .None }
-                while p.d.edges.len() > edges { let _e = p.d.edges.pop() ?? kit.mmd_edge(0, 0, "", 0u8, 0u8, 0u8, 1) }
-                if p.d.entities.len() > entities { let _c = p.d.entities.truncate(entities) }
-                if s.ends_with("{") { skipping = 1 }
-            }
+    for s in kit.mmd_body_statements(lines, 9) {
+        if kit.mmd_skipped(mut skipping, s) { continue }
+        let entities = p.d.entities.len()
+        let edges = p.d.edges.len()
+        if !mmd_er_statement(mut p, s.clone()) {
             if p.full { return .None }
+            while p.d.edges.len() > edges { let _e = p.d.edges.pop() ?? kit.mmd_edge(0, 0, "", 0u8, 0u8, 0u8, 1) }
+            if p.d.entities.len() > entities { let _c = p.d.entities.truncate(entities) }
+            if s.ends_with("{") { skipping = 1 }
         }
+        if p.full { return .None }
     }
     if p.d.entities.len() == 0 { return .None }
     for i in 0..p.d.entities.len() { p.d.entities[i].style = p.sheet.get(p.d.entities[i].id.clone()) }
@@ -777,11 +742,9 @@ pub fn mmd_er_scene(source: str, style: kit.MmdStyle, measure: |str, ui.Font| ->
             mmd_paint_box(mut node, d.entities[i].style, style)
             nodes.push(node)
         }
-        let wires: Vec<kit.MmdWire> = Vec.new()
-        for i in 0..d.edges.len() { wires.push(mmd_entity_wire(d.edges[i])) }
         let groups: Vec<kit.MmdGroup> = Vec.new()
-        let scene = kit.mmd_layered(nodes, wires, groups, d.vertical, d.reverse, 40.0, 52.0, 3.0, style, measure)
-        if scene is .Some(s) { return .Some(kit.mmd_titled(s, d.title.clone(), measure)) }
+        let scene = kit.mmd_layered(nodes, kit.mmd_wires(d.edges), groups, d.vertical, d.reverse, 40.0, 52.0, 3.0, style, measure)
+        return kit.mmd_titled_some(scene, d.title.clone(), measure)
     }
     .None
 }

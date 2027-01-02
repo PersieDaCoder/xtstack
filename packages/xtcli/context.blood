@@ -62,6 +62,11 @@ pub fn normalise_org(text: str) -> str fails { core.Problem } {
     spot.org
 }
 
+/// An organization as the user may type it, in its service's own name (the text itself when it is no address).
+pub fn typed_org_name(typed: str) -> str {
+    normalise_org(typed.clone()) catch { core.Problem { .. } => typed.clone() }
+}
+
 /// A place as the user types it: `contoso/Alpha`, or `github:owner/repo`.
 pub fn named(org: str, project: str) -> str {
     if core.Provider.of(org) is core.Provider.AzureDevOps {
@@ -308,13 +313,14 @@ pub fn Context.project(c: Context, org: str) -> str needs { core.Desk, core.Conn
     for p in book.places {
         if std.text.eq_ignore_ascii_case(p.org, org) { names.push(p.project.clone()) }
     }
-    let sorted = ctx_sorted_unique(names)
-    if sorted.len() == 1 {
-        sorted[0].clone()
-    } else if sorted.len() == 0 {
+    names.sort()
+    names.dedup()
+    if names.len() == 1 {
+        names[0].clone()
+    } else if names.len() == 0 {
         fail core.Problem { text: "no project is configured for ${org}; pass --project and add it with `xtstack auth login`" }
     } else {
-        fail core.Problem { text: "several projects are configured for ${org} (${std.text.join(sorted, ", ")}); pass --project" }
+        fail core.Problem { text: "several projects are configured for ${org} (${std.text.join(names, ", ")}); pass --project" }
     }
 }
 
@@ -341,15 +347,16 @@ pub fn Context.link_of(c: Context, typed: str, pr: bool) -> Option<core.Link> ne
     if parts.len() >= 2 {
         let id_text = parts[parts.len() - 1].clone()
         let key = t[0..t.len() - id_text.len() - 1].clone()
-        let id = std.num.parse_u64(id_text) catch { _ => return .None }
-        if !key.contains("/") && !key.contains(":") {
-            let found = c.found() catch { _ => return .None }
+        // A last part that is no number is a part of an address, so the text is read as one below.
+        let number: Option<u32> = try std.num.parse_u32(id_text)
+        if number is .Some(id) && !key.contains("/") && !key.contains(":") {
+            let found = c.found() catch { core.Problem { .. } => return .None }
             let candidates: Vec<str> = []
             if org is .Some(o) { candidates.push(o.clone()) }
             for conn in found.connections { candidates.push(conn.org.clone()) }
             for candidate in candidates {
                 if core.Provider.of(candidate) == core.Provider.Jira && std.text.eq_ignore_ascii_case(core.org_name(candidate), key) {
-                    return .Some(core.Link.Item { org: candidate.clone(), id: id.to_u32() })
+                    return .Some(core.Link.Item { org: candidate.clone(), id: id })
                 }
             }
             return .None
@@ -452,8 +459,9 @@ pub fn Context.audit_api(c: Context, method: str, path: str, result: str) needs 
     let project = c.options.project.clone() ?? ""
     let account = c.options.account.clone() ?? ""
     let line = "{\"at\":${ctx_json(core.utc(std.time.wall_ns() / 1000000))},\"places\":[{\"account\":${ctx_json(account)},\"org\":${ctx_json(org)},\"project\":${ctx_json(project)}}],\"result\":${ctx_json(result)},\"target\":${ctx_json("api ${base}")},\"what\":[\"api\",${ctx_json(method)}]}"
-    let value = std.json.Value.parse(line) catch { _ => return }
-    let _ = try core.record_audit(std.path.join(c.folders.config, "audit.jsonl"), value)
+    let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => return }
+    // The audit line is best effort, as in the Rust app: a line that cannot be written is dropped.
+    let _: Option<()> = try core.record_audit(std.path.join(c.folders.config, "audit.jsonl"), value)
 }
 
 /// A text as a JSON string.
@@ -479,7 +487,12 @@ pub fn Context.confirm(c: Context, what: str) -> bool needs { std.sys.Stdio } fa
     }
     std.sys.Stdio.write_err_bytes(std.bytes.of_str("${what}\nProceed? [y/N] "))?
     let reader = std.io.StdinLineReader.new(std.io.Options {})
-    let line: str = try { reader.next_line()? ?? "" } catch { std.io.TooLong { .. } => "", std.Malformed { .. } => "", _ => ? }
+    // A line too long to keep is not "y", and bytes that are not text fail as in the Rust app.
+    let line: str = try { reader.next_line()? ?? "" } catch {
+        std.io.TooLong { .. } => fail core.Problem { text: "cancelled" },
+        std.Malformed { .. } => fail core.Problem { text: "stream did not contain valid UTF-8" },
+        _ => ?,
+    }
     confirm_answer(line)?
 }
 
@@ -490,25 +503,6 @@ pub fn confirm_answer(line: str) -> bool fails { core.Problem } {
         return true
     }
     fail core.Problem { text: "cancelled" }
-}
-
-/// The sorted list of texts, each text once.
-priv fn ctx_sorted_unique(move items: Vec<str>) -> Vec<str> {
-    let sorted = items
-    for i in 1..sorted.len() {
-        let j = i
-        while j > 0 && sorted[j - 1] > sorted[j] {
-            let tmp = sorted[j - 1].clone()
-            sorted[j - 1] = sorted[j].clone()
-            sorted[j] = tmp
-            j -= 1
-        }
-    }
-    let out: Vec<str> = []
-    for s in sorted {
-        if out.is_empty() || out[out.len() - 1] != s { out.push(s.clone()) }
-    }
-    out
 }
 
 test "a place is named as the user types it" {
@@ -527,4 +521,18 @@ test "the organization of an address is the service's own name" {
     assert normalise_org("github:octo/web")? == "github:octo/web"
     assert normalise_org("https://github.com/octo/web/issues")? == "github:octo/web"
     assert normalise_org("gitlab:gitlab.example.com/group/web")? == "gitlab:gitlab.example.com/group/web"
+}
+
+test "an address with a hyphen is read as an address, not as KEY-12" {
+    provide { services.Host } {
+        let config = xt_temp("link")?
+        provide { core.Web.Fake([], []), core.Connector.Route, core.Vault.Fixed(.None) } {
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let ctx = Context.new(xt_options(config.clone()))?
+                let found: Option<core.Link> = Context.link_of(ctx, "https://dev.azure.com/contoso/My-Project/_workitems/edit/5", false)
+                Context.close(move ctx)
+                assert found == core.parse_link("https://dev.azure.com/contoso/My-Project/_workitems/edit/5") && found.is_some()
+            }
+        }
+    }
 }

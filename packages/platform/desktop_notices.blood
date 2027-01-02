@@ -1,0 +1,101 @@
+/// New with the Blood port: the banners of Linux on the session bus (`org.freedesktop.Notifications`), with their
+/// clicks, as rune-notify does it for the Rust app. A banner of the same subject replaces the old one.
+namespace platform
+
+const NOTICE_DEST: str = "org.freedesktop.Notifications"
+const NOTICE_PATH: str = "/org/freedesktop/Notifications"
+/// The types of the values of `Notify`.
+const NOTICE_SIG: str = "susssasa{sv}i"
+const NOTICE_MATCH: str = "type='signal',interface='org.freedesktop.Notifications'"
+/// How often the listener looks for a new banner while the bus is quiet, in milliseconds.
+const NOTICE_LOOK_MS: u64 = 100
+
+/// One banner. `name` is its subject.
+pub struct Banner {
+    pub name: str
+    pub title: str
+    pub body: str
+}
+
+/// One message of the bus: a header with `fields`, then `body` with the types `sig`.
+fn notice_bytes(kind: u8, serial: u32, move fields: Vec<DVal>, sig: str, body: [DVal]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    for v in body { enc(mut payload, 0, v) }
+    if sig != "" { fields.push(DVal.Struct([DVal.Byte(8), DVal.Variant(Box.new(DVal.Signature(sig.clone())))])) }
+    let head = std.bytes.Bytes.new()
+    head.push_byte(108)
+    head.push_byte(kind)
+    head.push_byte(0)
+    head.push_byte(1)
+    head.push_u32_le(payload.len().to_u32())
+    head.push_u32_le(serial)
+    enc(mut head, 0, DVal.Array("(yv)".clone(), move fields))
+    pad_out(mut head, 0, 8)
+    head.push_bytes(payload.view_of())
+    head.into_vec()
+}
+
+/// The call that shows `banner` in the place of `replaces` (0 for a new one). A click on it is the action `default`.
+fn notify_bytes(serial: u32, replaces: u32, banner: Banner, app_id: str) -> Vec<u8> {
+    let fields: Vec<DVal> = []
+    fields.push(DVal.Struct([DVal.Byte(1), DVal.Variant(Box.new(DVal.Path(NOTICE_PATH.clone())))]))
+    fields.push(DVal.Struct([DVal.Byte(2), DVal.Variant(Box.new(DVal.Text(NOTICE_DEST.clone())))]))
+    fields.push(DVal.Struct([DVal.Byte(3), DVal.Variant(Box.new(DVal.Text("Notify".clone())))]))
+    fields.push(DVal.Struct([DVal.Byte(6), DVal.Variant(Box.new(DVal.Text(NOTICE_DEST.clone())))]))
+    let actions = DVal.Array("s".clone(), [DVal.Text("default".clone()), DVal.Text("Open".clone())])
+    let hints = DVal.Array("{sv}".clone(), [DVal.Entry(Box.new(DVal.Text("desktop-entry".clone())), Box.new(DVal.Variant(Box.new(DVal.Text(app_id.clone())))))])
+    // The last value is the time on screen, as a signed number: -1 leaves it to the system.
+    let body: Vec<DVal> = [DVal.Text("XTStack".clone()), DVal.Uint32(replaces), DVal.Text("".clone()), DVal.Text(banner.title.clone()), DVal.Text(banner.body.clone()), actions, hints, DVal.Uint32(4294967295)]
+    notice_bytes(1, serial, move fields, NOTICE_SIG, body)
+}
+
+/// The next message of the bus, whole.
+fn notice_read(fd: std.os.Fd) -> Message needs { std.sys.Fs } fails { DbusError } {
+    let head = read_exact(fd, 16)?
+    let fields_len = u32_at(head.view_of(), 12)
+    let pad = (8 - (16 + fields_len) % 8) % 8
+    let rest = read_exact(fd, fields_len + pad + u32_at(head.view_of(), 4))?
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(head.view_of())
+    data.push_bytes(rest.view_of())
+    parse_message(data.into_vec())?
+}
+
+/// Shows the banners that come through `asks` on the signed-in connection `fd`, and gives the name of each clicked one
+/// to `clicked`. Ends when `stop` is 1, or when the bus closes.
+pub fn serve_notices(fd: std.os.Fd, asks: std.sync.Channel<Banner>, stop: std.sync.Atomic<u32>, app_id: str, clicked: |str| -> ()) -> () needs { std.sys.Fs, std.os.Libc } fails { DbusError } {
+    // 1 was the `Hello` of `bus_open`.
+    let serial: u32 = 1
+    let _ = bus_call(fd, mut serial, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", [DVal.Text(NOTICE_MATCH.clone())])?
+    // The banner that each call is for, until its reply gives the number of the banner.
+    let sent: Map<u32, str> = Map.new()
+    let numbers: Map<str, u32> = Map.new()
+    let names: Map<u32, str> = Map.new()
+    while stop.load(.Acquire) == 0 {
+        while asks.try_recv() is .Ok(banner) {
+            serial += 1
+            let replaces = numbers.lookup(banner.name.clone()) ?? 0
+            std.sys.Fs.write_all(fd, notify_bytes(serial, replaces, banner, app_id)) catch { e => fail DbusError { text: "the session bus did not take the banner: $e" } }
+            sent.insert(serial, banner.name.clone())
+        }
+        if !channel_ready(fd.borrow().raw_fd(), std.os.POLLIN, NOTICE_LOOK_MS) { continue }
+        let got = notice_read(fd)?
+        if got.body.len() == 0 { continue }
+        let first: u32 = match got.body[0].clone() { .Uint32(n) => n, _ => continue }
+        if got.kind == 2 {
+            if sent.lookup(got.reply_serial) is .Some(name) {
+                numbers.insert(name.clone(), first)
+                names.insert(first, name.clone())
+            }
+        } else if got.kind == 4 && got.body.len() == 2 {
+            let action: str = match got.body[1].clone() { .Text(t) => t, _ => continue }
+            if action == "default" && names.lookup(first) is .Some(name) { clicked(name.clone()) }
+        }
+    }
+}
+
+/// Connects to the session bus of this user.
+pub fn notice_bus() -> std.os.Fd needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { DbusError } {
+    let uid = user_number()?
+    bus_open(bus_path()?, uid)?
+}

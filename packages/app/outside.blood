@@ -1,0 +1,67 @@
+/// New with the Blood port: what reaches the window from outside of its own events: the appearance of the system, the
+/// files that are dropped on it, and a second start of the app.
+namespace app
+
+/// How long the app waits between two looks at the appearance. Linux and Windows start a program for each look.
+const LOOK_MAC_NS: u64 = 1000000000
+const LOOK_OTHER_NS: u64 = 5000000000
+
+/// Calls `tell` for each change that `read` sees, until `stop` closes. `dark` is what the window has at the start. A look
+/// that gives nothing changes nothing.
+pub fn watch_look(stop: std.sync.Channel<u64>, every_ns: u64, dark: bool, read: || -> Option<bool>, tell: |bool| -> ()) {
+    let seen = dark
+    while stop.recv_timeout(every_ns) is .Err(.Timeout) {
+        if read() is .Some(now) && now != seen {
+            seen = now
+            tell(now)
+        }
+    }
+}
+
+/// The task that follows the appearance of the system, and gives each change to the window.
+pub fn follow_look(stop: std.sync.Channel<u64>, dark: bool, post: std.sync.Sink<gui.Msg>, wake: WakePipe) needs { Posix, platform.XtBanner, std.sys.Env, std.sys.Process } {
+    let every = if std.os.target() is .MacOs { LOOK_MAC_NS } else { LOOK_OTHER_NS }
+    watch_look(stop, every, dark, { => platform.system_dark() }, { now =>
+        let _ = post.send(gui.Msg.Dark(now))
+        wake.call()
+    })
+}
+
+/// Gives a message from outside of the window's events to the state.
+pub fn Stage.hear(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move msg: gui.Msg) {
+    // A release page that did not open also shows its address beside the button, as in the Rust app.
+    let page = gui.UpdateState.url(st.app.update.clone())
+    let lost: Option<str> = match msg {
+        .Host(.Trouble(text)) => if page is .Some(url) && text.ends_with("Go to ${url}") { .Some(text.clone()) } else { .None },
+        _ => .None,
+    }
+    // With no theme chosen, the window follows the system, and so does its native frame.
+    let follows: Option<bool> = match msg {
+        .Dark(dark) => if st.app.theme.is_none() { .Some(dark) } else { .None },
+        _ => .None,
+    }
+    st.send(mut scene, move msg)
+    if lost is .Some(text) { st.app.update_open_error = .Some(text.clone()) }
+    if follows is .Some(dark) { st.tx.window.push(.Scheme { dark }) }
+}
+
+/// The files that the user let go on the window, at `x` and `y` in the points of the elements. As in the Rust app, only
+/// the files section of an item takes them, and only when it can take files.
+pub fn Stage.files_dropped(mut st: Stage, mut scene: ui.Scene<gui.Msg>, paths: Vec<str>, x: f32, y: f32) {
+    // A section that can take files has the button that attaches one.
+    if gui.find_key(scene.slab.v.decl, "file-attach") is .None { return }
+    let .Some(msg) = gui.item_drop_msg(st.app, scene, paths.clone(), x, y) else { return }
+    st.send(mut scene, move msg)
+}
+
+/// Takes what the system and the other starts of the app have for the window.
+pub fn Stage.hear_window(mut st: Stage, mut scene: ui.Scene<gui.Msg>, sh: ui.Window, wake: WakePipe) needs { platform.XtBanner, ui.WindowHost } {
+    if wake.wants_front() { st.tx.window.push(.Raise) }
+    let dropped = platform.dropped_files()
+    if dropped.is_empty() { return }
+    let paths: Vec<str> = []
+    for file in dropped { paths.push(file.path.clone()) }
+    // The system gives points of the window. The elements are larger or smaller by the text size.
+    let scale = std.f32.max(sh.ui_scale(), 0.1)
+    st.files_dropped(mut scene, paths, dropped[0].x / scale, dropped[0].y / scale)
+}

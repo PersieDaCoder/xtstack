@@ -122,9 +122,6 @@ pub fn upload(pen: Session, place: Project, file: Upload) -> FileRef needs { Web
 /// A text as a JSON string value.
 priv fn write_text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
 
-/// A JSON array of the given values.
-priv fn write_list(move items: Vec<std.json.Value>) -> std.json.Value { std.json.Value.List { items: values_buf(items) } }
-
 /// One link as Azure DevOps takes it in a patch. `.None` for a removal, which is found by its index instead.
 pub fn relation(org: str, link: LinkEdit) -> Option<std.json.Value> {
     if link is .Parent(pid) {
@@ -231,11 +228,11 @@ pub fn create_one(pen: Session, place: Project, new: NewItem) -> WorkItem needs 
     if new.parent is .Some(pid) { links.push(LinkEdit.Parent(.Some(pid))) }
     for l in new.links { links.push(l.clone()) }
     for link in links {
-        if relation(org.clone(), link) is .Some(value) {
+        if relation(org, link) is .Some(value) {
             ops.push(json_object_of(["op", "path", "value"], [write_text("add"), write_text("/relations/-"), value].to_vec()))
         }
     }
-    let saved = pen.client.write(Method.Post, url, Payload.Patch(write_list(ops)), "create work item", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
+    let saved = pen.client.write(Method.Post, url, Payload.Patch(json_list_of(ops)), "create work item", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
     if work_item(pen.clone(), saved.clone()) is .Some(w) { return w }
     let base = pen.client.error(.Unexpected, "create work item", "the reply has no work item. Look for it before you send it again")
     fail WriteError.Ado(AdoError { unsure: true, ..base })
@@ -313,8 +310,8 @@ pub fn stale(pen: Session, value: std.json.Value, rev: u32, edits: [FieldEdit]) 
     let changes: Vec<ServerChange> = []
     for name in names {
         if (noise.any { n => n == name }) { continue }
-        let show_now = write_shown(now.clone(), name)
-        let show_old: Option<str> = match before.clone() {
+        let show_now = write_shown(now, name)
+        let show_old: Option<str> = match before {
             .Some(b) => .Some(write_shown(b, name)),
             .None => .None,
         }
@@ -341,7 +338,7 @@ pub fn stale(pen: Session, value: std.json.Value, rev: u32, edits: [FieldEdit]) 
     let assignee_json = part_of(value.clone(), "fields/System.AssignedTo")
     let assignee: Option<Person> = if assignee_json.is_object() { .Some(person(assignee_json)) } else { .None }
     WriteError.Stale(Stale {
-        server: server ?? WorkItem { org: "", project: "", account: "", id: 0, rev: 0, kind: "", title: "", state: "", assigned_to: "", iteration: "", area: "", tags: "", priority: .None, created: "", changed: "", description_html: "", acceptance_html: "", remaining_work: .None, original_estimate: .None, start_date: .None, finish_date: .None },
+        server: server ?? WorkItem.blank("", "", "", 0),
         assignee,
         by: person(part_of(value.clone(), "fields/System.ChangedBy")),
         when: text_at(value, "fields/System.ChangedDate"),
@@ -389,11 +386,6 @@ priv fn write_prefix(text: str, n: u64) -> str {
     if text.len() <= n { text.clone() } else { text[0..n].clone() }
 }
 
-/// The message for an edit that was saved with another value.
-pub fn not_kept_note(saved: std.json.Value, edit: FieldEdit) -> str {
-    not_kept(saved, edit)
-}
-
 /// Sends one change to an item, once. It tests the revision first and sends only the edits that changed.
 pub fn send(pen: Session, patch: ItemPatch) -> (WorkItem, Vec<str>) needs { Web } fails { WriteError } {
     let shape: Result<(), PlanError> = try ItemPatch.check_shape(patch.clone())
@@ -407,13 +399,13 @@ pub fn send(pen: Session, patch: ItemPatch) -> (WorkItem, Vec<str>) needs { Web 
     let rich = json_entries(part_of(value.clone(), "multilineFieldsFormat"))
     let ops: Vec<std.json.Value> = [json_object_of(["op", "path", "value"], [write_text("test"), write_text("/rev"), std.json.Value.from_u64(patch.rev.to_u64())].to_vec())].to_vec()
     for edit in patch.edits.clone() {
-        let before = part_of(value.clone(), "fields/${edit.field}")
+        let before = part_of(value, "fields/${edit.field}")
         let before_set = !before.is_null()
         let before_text = if before_set { plain(before.clone()) } else { "" }
         let is_markdown = markdown.any { m => m == edit.field }
         check_rich(edit.clone(), before_text, is_markdown) catch { e => fail WriteError.Plan(e) }
         let text_value = if edit.value is .Some(FieldValue.Text(_)) { true } else { false }
-        if text_value && write_entry(rich.clone(), edit.field).is_some() {
+        if text_value && write_entry(rich, edit.field).is_some() {
             fail WriteError.Plan(PlanError.Lossy(edit.field.clone()))
         }
         let path = "/fields/${edit.field}"
@@ -433,10 +425,10 @@ pub fn send(pen: Session, patch: ItemPatch) -> (WorkItem, Vec<str>) needs { Web 
     if ops.len() == 1 {
         let same = work_item(pen.clone(), value.clone())
         if same is .None { fail WriteError.Ado(pen.client.error(.Unexpected, "save work item", "saved, but the reply has no work item. Read it again")) }
-        return (same ?? blank_work_item(), ["the item already has these values"].to_vec())
+        return (same ?? WorkItem.blank("", "", "", 0), ["the item already has these values"].to_vec())
     }
     let url = item_url(pen.connection.org.clone(), patch.place.project.clone(), patch.id)
-    let sent: Result<std.json.Value, AdoError> = try pen.client.write(Method.Patch, url, Payload.Patch(write_list(ops)), "save work item", WORK_ITEM_WRITE)
+    let sent: Result<std.json.Value, AdoError> = try pen.client.write(Method.Patch, url, Payload.Patch(json_list_of(ops)), "save work item", WORK_ITEM_WRITE)
     let saved: std.json.Value = .Null
     match sent {
         .Ok(v) => saved = v.clone(),
@@ -459,12 +451,8 @@ pub fn send(pen: Session, patch: ItemPatch) -> (WorkItem, Vec<str>) needs { Web 
     for e in patch.edits.clone() {
         if !kept(saved.clone(), e.clone()) { notes.push(not_kept(saved.clone(), e.clone())) }
     }
-    (got ?? blank_work_item(), notes)
-}
-
-/// A work item with empty fields, for a reply that had the item but could not be read (never shown as real).
-priv fn blank_work_item() -> WorkItem {
-    WorkItem { org: "", project: "", account: "", id: 0, rev: 0, kind: "", title: "", state: "", assigned_to: "", iteration: "", area: "", tags: "", priority: .None, created: "", changed: "", description_html: "", acceptance_html: "", remaining_work: .None, original_estimate: .None, start_date: .None, finish_date: .None }
+    // The blank item is never shown as real: `got` was checked above.
+    (got ?? WorkItem.blank("", "", "", 0), notes)
 }
 
 /// Updates one item with the receipt of the change.
@@ -515,50 +503,28 @@ pub fn create(pen: Session, place: Project, items: [NewItem], before: [Row<WorkI
     for n in items {
         NewItem.check(n.clone()) catch { e => fail WriteError.Plan(e) }
     }
-    if !before.is_empty() && before.len() != items.len() { fail WriteError.Plan(PlanError.Rows) }
     // The items made so far in this call, and those done before: a lost create never takes one of them for its own.
-    let made: Vec<u32> = []
-    for row in before {
-        if Row.done(row.clone()) is .Some(i) { made.push(i.id) }
-    }
-    let rows: Vec<Row<WorkItem>> = []
-    let stopped = false
-    for i in 0..items.len() {
-        let old: Row<WorkItem> = if before.is_empty() { .NotSent } else { before[i].clone() }
-        if stopped || old is .Done(_) {
-            rows.push(old)
-            continue
-        }
-        let got: Option<WorkItem> = .None
-        if old is .Unsure(_) {
-            let lost: Result<Option<WorkItem>, WriteError> = try find_made(pen.clone(), place.clone(), items[i].clone(), made.clone())
-            match lost {
-                .Ok(value) => { got = value.clone() },
-                .Err(error) => {
-                    stopped = error.stops()
-                    rows.push(.Unsure(error.clone()))
-                    continue
-                },
-            }
-        }
-        if got is .Some(item) {
-            made.push(item.id)
-            rows.push(.Done(item.clone()))
-            continue
-        }
-        let sent: Result<WorkItem, WriteError> = try create_one(pen.clone(), place.clone(), items[i].clone())
-        match sent {
-            .Ok(item) => {
-                made.push(item.id)
-                rows.push(.Done(item.clone()))
-            },
-            .Err(error) => {
-                stopped = error.stops()
-                rows.push(if error.unsure() { .Unsure(error.clone()) } else { .Failed(error.clone()) })
-            },
-        }
-    }
+    let made = made_ids(items.len(), before)
+    let rows = each(items, before.to_vec(),
+        { n => try find_new(pen.clone(), place.clone(), n.clone(), made) },
+        { n => try send_new(pen.clone(), place.clone(), n.clone(), made) })?
     Receipt.Items(rows)
+}
+
+/// The item that a lost create made, which is then not taken for another row.
+priv fn find_new(pen: Session, place: Project, new: NewItem, made: [std.cell.Cell<u32>]) -> Option<WorkItem> needs { Web } fails { WriteError } {
+    let ids: Vec<u32> = []
+    for i in 0..made.len() { ids.push(made[i].get()) }
+    let found = find_made(pen, place, new, ids)?
+    if found is .Some(item) { note_made(made, item.id) }
+    found
+}
+
+/// Creates one item of a batch and notes it.
+priv fn send_new(pen: Session, place: Project, new: NewItem, made: [std.cell.Cell<u32>]) -> WorkItem needs { Web } fails { WriteError } {
+    let item = create_one(pen, place, new)?
+    note_made(made, item.id)
+    item
 }
 
 /// Deletes an item into the Recycle Bin, when the typed id and the revision are right.
@@ -577,9 +543,7 @@ pub fn delete(pen: Session, spot: Spot, rev: u32, typed: u32) -> Receipt needs {
 /// Adds a comment to the item.
 pub fn comment(pen: Session, spot: Spot, html: str) -> Receipt needs { Web } fails { WriteError } {
     check_text(html) catch { e => fail WriteError.Plan(e) }
-    let body = std.json.Value.Object { keys: keys_buf(["text"].to_vec()), values: values_buf([write_text(html)].to_vec()) }
-    let saved = pen.client.write(Method.Post, work_comment_url(pen.clone(), spot.clone(), .None), Payload.Json(body), "add comment", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
-    Receipt.Comment(item_comment(saved, pen.identity.id.clone(), pen.connection.org.clone(), spot.place.project.clone()))
+    send_comment(pen, spot, Method.Post, .None, html, "add comment")?
 }
 
 /// Edits one of my comments, when its version is the one that was read and the edit keeps the text.
@@ -589,8 +553,13 @@ pub fn edit_comment(pen: Session, spot: Spot, id: u32, version: u32, html: str) 
     if old.version != version { fail WriteError.Plan(PlanError.Changed("comment")) }
     if same_text(text_at(value.clone(), "format"), "markdown") { fail WriteError.Plan(PlanError.Markdown("the comment")) }
     if html_edit_loses(text_at(value.clone(), "text"), html) { fail WriteError.Plan(PlanError.Lossy("the comment")) }
-    let body = std.json.Value.Object { keys: keys_buf(["text"].to_vec()), values: values_buf([write_text(html)].to_vec()) }
-    let saved = pen.client.write(Method.Patch, work_comment_url(pen.clone(), spot.clone(), .Some(id)), Payload.Json(body), "edit comment", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
+    send_comment(pen, spot, Method.Patch, .Some(id), html, "edit comment")?
+}
+
+/// Sends the text of a comment, new or changed, and reads the comment that Azure DevOps saved.
+priv fn send_comment(pen: Session, spot: Spot, method: Method, id: Option<u32>, html: str, operation: str) -> Receipt needs { Web } fails { WriteError } {
+    let body = json_object_of(["text"], [write_text(html)].to_vec())
+    let saved = pen.client.write(method, work_comment_url(pen.clone(), spot.clone(), id), Payload.Json(body), operation, WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
     Receipt.Comment(item_comment(saved, pen.identity.id.clone(), pen.connection.org.clone(), spot.place.project.clone()))
 }
 
@@ -604,7 +573,7 @@ pub fn attach(pen: Session, spot: Spot, rev: u32, files: [Upload]) -> Receipt ne
     for f in files { list.push(f.clone()) }
     let at: u64 = 0
     while at < list.len() {
-        let got: Result<FileRef, WriteError> = try upload(pen.clone(), spot.place.clone(), list[at].clone())
+        let got: Result<FileRef, WriteError> = try upload(pen, spot.place, list[at].clone())
         match got {
             .Ok(saved) => list[at] = Upload { name: list[at].name.clone(), bytes: list[at].bytes.clone(), url: .Some(saved.url.clone()) },
             .Err(cause) => fail WriteError.NotAttached { files: list.clone(), cause: cause.clone() },

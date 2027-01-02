@@ -74,6 +74,18 @@ priv fn read_identity(c: Client) -> Identity needs { Web } fails { AdoError } {
     Identity { id, sign_in_name, display_name }
 }
 
+/// The client of a connection. A `fresh` one asks the server every time and never waits.
+priv fn client_for(c: Connection, fresh: bool) -> Client {
+    Client { fresh, ..client_of(c) }
+}
+
+/// Signs in with the identity that was kept, or, for a `fresh` client, asks the server.
+priv fn sign_in_one(move c: Connection, fresh: bool) -> Session needs { Web } fails { AdoError } {
+    let client = client_for(c.clone(), fresh)
+    if fresh { return sign_in_as(client, move c)? }
+    known_sign_in(client, move c)?
+}
+
 /// Two connections use the same PAT on the same organization.
 pub fn same_pat_of(a: Connection, b: Connection) -> bool {
     same_text(a.org, b.org) && a.token == b.token
@@ -82,11 +94,16 @@ pub fn same_pat_of(a: Connection, b: Connection) -> bool {
 /// The sessions of the connections. Each PAT is asked once, all at the same time; a PAT that fails is an error in ${'`'}errors${'`'}.
 /// The errors keep the order of the connections.
 pub fn sessions(connections: [Connection], mut errors: Vec<AdoError>) -> Vec<Session> needs { Web, std.tasks.Tasks } {
+    sessions_from(connections, mut errors, false)
+}
+
+/// `fresh`: each client asks the server every time and never waits, and no kept identity is used.
+priv fn sessions_from(connections: [Connection], mut errors: Vec<AdoError>, fresh: bool) -> Vec<Session> needs { Web, std.tasks.Tasks } {
     let once: Vec<Connection> = []
     for c in connections {
         if !(once.any { o => same_pat_of(o, c) }) { once.push(c.clone()) }
     }
-    let attempts: Vec<Result<Session, AdoError>> = std.tasks.for_n_bounded(once.len(), WIDTH) { i => try known_sign_in(client_of(once[i].clone()), once[i].clone()) }
+    let attempts: Vec<Result<Session, AdoError>> = std.tasks.for_n_bounded(once.len(), WIDTH) { i => try sign_in_one(once[i].clone(), fresh) }
     let known: Vec<Session> = []
     for attempt in attempts.clone() {
         match attempt {
@@ -98,7 +115,7 @@ pub fn sessions(connections: [Connection], mut errors: Vec<AdoError>) -> Vec<Ses
     for c in connections {
         for s in known {
             if same_pat_of(s.connection, c) {
-                let signed = Client { account: s.identity.sign_in_name.clone(), ..client_of(c.clone()) }
+                let signed = Client { account: s.identity.sign_in_name.clone(), ..client_for(c.clone(), fresh) }
                 out.push(Session { connection: c.clone(), identity: s.identity.clone(), client: signed })
                 break
             }

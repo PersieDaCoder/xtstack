@@ -37,6 +37,8 @@ pub struct Stage {
     pub moving: bool = false
     /// Until when a change on the screen moves, in milliseconds since 1970: the user made it with a press or a key.
     pub glide_until: i64 = 0
+    /// The text size that the window has now, in percent.
+    pub scaled: u16 = 100
     /// A mouse button is down: what follows the pointer is in its place at once.
     pub held: bool = false
     /// The screen of the last frame.
@@ -136,7 +138,7 @@ priv fn give_focus(mut st: Stage, mut scene: ui.Scene<gui.Msg>, id: ui.Id) {
     ui.dispatch_with(mut scene, mut st, .Nothing, stage_draw, stage_on)
 }
 
-priv fn do_act(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, move act: gui.WindowAct) needs { ui.WindowHost, ui.desktop.Host } {
+priv fn do_act(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, move act: gui.WindowAct) needs { ui.WindowHost, ui.desktop.Host, std.sys.Process } {
     match move act {
         .Focus(key) => if gui.find_key(scene.slab.v.decl, key) is .Some(at) { give_focus(mut st, mut scene, scene.slab.v.decl.id[at]) },
         .FocusId(id) => give_focus(mut st, mut scene, id),
@@ -185,9 +187,34 @@ priv fn Stage.keep_exits(mut st: Stage, mut scene: ui.Scene<gui.Msg>) {
     st.drawn = .Some(st.app.screen)
 }
 
+/// Applies the text size of the settings to the window, as the Rust app does with its zoom (`window_view.rs`). The
+/// title band grows with it, so the window buttons of macOS stay in its middle.
+priv fn Stage.follow_scale(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>) needs { ui.WindowHost } {
+    let percent = st.app.scale()
+    if percent == st.scaled { return }
+    st.scaled = percent
+    let zoom = percent.to_f64().to_f32() / 100.0
+    let _ = sh.set_ui_scale(percent.to_u64() * 10)
+    if std.os.macos() {
+        st.app.lights_w = gui.LIGHTS_W / zoom
+        let _ = sh.set_traffic_light_inset(.Some(ui.TrafficLightInset { start: LIGHTS_X, top: LIGHTS_Y + gui.TOP_H * (zoom - 1.0) / 2.0 }))
+    }
+    scene.invalidate()
+}
+
+/// Scrolls the element with this key by its own height.
+priv fn scroll_page(mut scene: ui.Scene<gui.Msg>, key: str, down: bool) {
+    let .Some(at) = gui.find_key(scene.slab.v.decl, key) else { return }
+    let id = scene.slab.v.decl.id[at]
+    let .Some(rect) = scene.rect_of(id) else { return }
+    let page = if down { rect.h } else { -rect.h }
+    let _ = scene.set_host_scroll(id, std.f32.max(scene.scroll_of(id) + page, 0.0), .Settled, scene.now_ns)
+}
+
 /// Draws, and does what the state asked of the window, until nothing is left to do.
-pub fn Stage.settle(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>) needs { ui.WindowHost, ui.desktop.Host } {
+pub fn Stage.settle(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Process } {
     for _ in 0..8 {
+        st.follow_scale(mut sh, mut scene)
         st.watch_hover(scene)
         st.keep_exits(mut scene)
         gui.load_pictures(mut st.app, mut sh)
@@ -203,6 +230,7 @@ pub fn Stage.settle(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Ms
             continue
         }
         gui.want_pictures(mut st.app, scene, mut st.tx)
+        for (key, down) in std.mem.take(mut st.tx.scrolls) { scroll_page(mut scene, key, down) }
         if st.tx.window.is_empty() { break }
         let acts = move st.tx.window
         st.tx.window = []
@@ -223,11 +251,11 @@ pub fn Stage.look(mut st: Stage, scene: ui.Scene<gui.Msg>, by_key: bool) needs {
     st.tx.keyboard = by_key
 }
 
-/// Tells the state how wide the window is. A small screen gives a smaller window than the one that was asked for, and
+/// Tells the state how large the window is. A small screen gives a smaller window than the one that was asked for, and
 /// no event says so.
 pub fn Stage.follow_size(mut st: Stage, mut scene: ui.Scene<gui.Msg>) {
     let size = scene.vp()
-    if size.w > 0.0 && size.w != st.app.window { st.send(mut scene, .Size { w: size.w, h: size.h }) }
+    if size.w > 0.0 && (size.w != st.app.window || size.h != st.app.window_h) { st.send(mut scene, .Size { w: size.w, h: size.h }) }
 }
 
 priv fn Stage.event(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, ev: ui.engine.HostEvent) needs { ui.WindowHost, std.sys.Clock } {
@@ -240,6 +268,7 @@ priv fn Stage.event(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Ms
         return
     }
     st.keep_exits(mut scene)
+    if ev.kind == ui.engine.EV_DOWN && gui.close_pickers_beside(mut st.app, scene, ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0) { scene.invalidate() }
     if !sh.route_event_with(ev, mut scene, mut st, stage_draw, stage_on) { st.quit = true }
     st.follow_size(mut scene)
     if ev.kind == ui.engine.EV_FOCUS { st.send(mut scene, .Active(true)) }
@@ -248,7 +277,7 @@ priv fn Stage.event(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Ms
 
 /// One turn of the window: the timers, the clock of the state, a frame, and the events that came. `longest` limits the
 /// wait for an event, in milliseconds. False when the window must close.
-pub fn Stage.turn(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, longest: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Clock } {
+pub fn Stage.turn(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, longest: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Clock, std.sys.Process } {
     st.look(scene, false)
     st.app.glide = st.tx.now < st.glide_until
     if st.help_due != 0 && st.tx.now >= st.help_due {
@@ -300,11 +329,13 @@ pub fn open_window(mut st: Stage, mode: ui.SurfaceMode, fonts: str) -> Option<ui
 pub fn window_mode() -> ui.SurfaceMode { .Standard { tabbed: true, min_w_pt: MIN_W, min_h_pt: MIN_H } }
 
 /// Runs the demo until its window closes. Links open in the browser, and `xtstack gui --demo` moves the window.
-pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, platform.XtBanner, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     let st = demo_stage()
-    if system_dark() is .Some(dark) { st.app.was_dark = dark }
+    if platform.system_dark() is .Some(dark) { st.app.was_dark = dark }
     st.fonts = fonts.clone()
+    platform.present_banners_in_front()
     let .Some(opened) = open_window(mut st, window_mode(), fonts) else { return false }
+    platform.accept_drops()
     let sh = opened
     defer sh.close()
     let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
@@ -325,6 +356,8 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
     let wake = make_wake()
     let watch = sh.watch_fd(wake.read)
     let longest = if watch.is_some() { TICK_MS.to_u64() } else { LOOK_EACH_MS }
+    let looks = std.sync.Channel.new<u64>(1)
+    let dark = st.app.was_dark
     // Without a home folder the demo has no place to listen.
     let at: Option<platform.ChannelAddress> = match platform.Folders.find() { .Some(own) => .Some(platform.ChannelAddress.new(own.data, true)), .None => .None }
     let own = at.clone()
@@ -339,6 +372,11 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
             let mine = sink.share()
             let _sent = mine.send(platform.installed_font_families_in(folders.clone()))
             mine.release()
+        }
+        let looker = fork {
+            let post = asks.sink()
+            provide { std.sys.Env.Fixed(env.clone()) } { follow_look(looks, dark, post, wake) }
+            post.release()
         }
         // The programs of the system run here: the window does not wait for them.
         let hands = fork {
@@ -362,8 +400,9 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
                 let got = asks.try_recv()
                 let .Ok(msg) = move got else { break }
                 st.look(scene, false)
-                st.send(mut scene, move msg)
+                st.hear(mut scene, move msg)
             }
+            st.hear_window(mut scene, sh, wake)
             st.tell_agents(lanes)
             if found.try_recv() is .Ok(list) {
                 st.send(mut scene, gui.Msg.Settings(.FontsFound(scanned_choices(list))))
@@ -379,6 +418,8 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
         }
         let _done = scan.join()
         sink.release()
+        looks.close()
+        std.tasks.Task.join_ok(move looker)
         if own is .Some(place) { end_agents(place, lanes, stop) }
         std.tasks.Task.join_ok(move agents)
         stop.store(1, .Release)
@@ -388,6 +429,7 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
     if watch is .Some(w) { w.close() }
     wake.close()
     for lane in move lanes { lane.release() }
+    looks.release()
     asks.release()
     chores.release()
     found.release()
@@ -401,15 +443,6 @@ pub fn scanned_choices(list: [platform.FontFamily]) -> Vec<gui.FontChoice> {
         out.push(gui.FontChoice { name: f.name.clone(), mono: f.mono, included: false })
     }
     out
-}
-
-/// Whether the system is dark. `None` when this system does not tell.
-pub fn system_dark() -> Option<bool> needs { std.sys.Process } {
-    if !std.os.macos() { return .None }
-    let cmd = std.sys.command("/usr/bin/defaults")
-    for word in ["read", "-g", "AppleInterfaceStyle"] { std.sys.arg(mut cmd, word) }
-    let out = std.sys.Process.run_status(cmd) catch { _ => return .None }
-    .Some(out.stdout.trim() == "Dark")
 }
 
 /// Whether the user asked the system for less motion. False when this system does not tell.

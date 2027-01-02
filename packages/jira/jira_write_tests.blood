@@ -8,14 +8,9 @@ priv fn wr_canon(v: std.json.Value) -> str {
         std.json.Value.Object { keys, values } => {
             let pairs: Vec<(str, std.json.Value)> = []
             for i in 0..keys.len() { pairs.push((keys[i].clone(), values[i].clone())) }
-            let sorted: Vec<(str, std.json.Value)> = []
-            for p in pairs {
-                let at = sorted.len()
-                while at > 0 && sorted[at - 1].0 > p.0 { at -= 1 }
-                sorted = jira_insert_pair(sorted, at, p.clone())
-            }
+            pairs.sort_by_key({ p => p.0.clone() })
             let out = "{"
-            for p in sorted { out.push("\"${p.0}\":${wr_canon(p.1)},") }
+            for p in pairs { out.push("\"${p.0}\":${wr_canon(p.1)},") }
             out.push("}")
             out
         },
@@ -29,33 +24,16 @@ priv fn wr_canon(v: std.json.Value) -> str {
     }
 }
 
-priv fn jira_insert_pair(move items: Vec<(str, std.json.Value)>, at: u64, move value: (str, std.json.Value)) -> Vec<(str, std.json.Value)> {
-    let out: Vec<(str, std.json.Value)> = []
-    for i in 0..items.len() {
-        if i == at { out.push(value.clone()) }
-        out.push(items[i].clone())
-    }
-    if at >= items.len() { out.push(value) }
-    out
-}
-
 /// The requests that change something: method, address and body, in order.
 priv fn wr_writes() -> Vec<(core.Method, str, std.json.Value)> needs { JiraFakeWeb } {
     let out: Vec<(core.Method, str, std.json.Value)> = []
     for r in JiraFakeWeb.asked() {
         if r.method != core.Method.Get && !r.url.ends_with("/search/jql") {
-            let body = match r.body.clone() {
-                .Some(bytes) => std.json.Value.parse(std.text.from_utf8_lossy(bytes)) catch { _ => std.json.Value.Null },
-                .None => std.json.Value.Null,
-            }
-            out.push((r.method.clone(), r.url.replace(JIRA_ROOT, ""), body))
+            out.push((r.method, r.url.replace(JIRA_ROOT, ""), jira_sent_json(r.body.clone())))
         }
     }
     out
 }
-
-/// The body of a write as JSON text, in canonical order.
-priv fn wr_body_text(w: (core.Method, str, std.json.Value)) -> str { wr_canon(w.2) }
 
 /// The canonical text of a JSON text written in the fixtures.
 priv fn wr_json(text: str) -> str { wr_canon(jira_json(text)) }
@@ -83,16 +61,23 @@ priv fn wr_steps() -> core.FakeReply {
 /// The routes of KEY-12 as it is now, and after the change (the second read is the changed one).
 priv fn wr_routes(later_fields: std.json.Value) -> Vec<JiraRoute> {
     let later = jira_issue(12, text_with_member(later_fields, "updated", jira_text_value(WR_LATER)))
-    jira_site([
-        jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}")))),
+    wr_saved_site([
         jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(later)),
         jira_on(core.Method.Get, "/transitions", wr_steps()),
         jira_on(core.Method.Post, "/transitions", jira_status(204)),
-        jira_on(core.Method.Put, "/issue/KEY-12", jira_status(204)),
         jira_on(core.Method.Get, "/board?projectKeyOrId=KEY", jira_reply(jira_json("{'isLast': true, 'values': [{'id': 1, 'name': 'A', 'type': 'scrum'}]}"))),
         jira_on(core.Method.Get, "/board/1/sprint", jira_reply(jira_json("{'isLast': true, 'values': [{'id': 5, 'name': 'Sprint 5', 'state': 'active'}, {'id': 6, 'name': 'Sprint 6', 'state': 'future'}]}"))),
         jira_on(core.Method.Post, "/rest/agile/1.0/", jira_status(204)),
     ].to_vec())
+}
+
+/// The routes of a test, and a KEY-12 that reads and takes a save.
+priv fn wr_saved_site(extra: [JiraRoute]) -> Vec<JiraRoute> {
+    // The read comes first: a second reply for the same address is the next read.
+    let routes = [jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}"))))].to_vec()
+    for r in extra { routes.push(r.clone()) }
+    routes.push(jira_on(core.Method.Put, "/issue/KEY-12", jira_status(204)))
+    jira_site(routes)
 }
 
 priv fn wr_now() -> i64 needs { std.sys.Clock } { core.now_ms() }
@@ -134,7 +119,7 @@ test "the project as sprint is the backlog" {
 }
 
 test "a change of somebody else stops the write" {
-    let history = jira_obj([("total", std.json.Value.from_u64(1)), ("values", jira_array([jira_obj([("created", jira_text_value("2026-01-05T02:20:00.000+0000")), ("author", jira_test_person("712020:bob", "Bob")), ("items", jira_json("[{'field': 'summary', 'fieldId': 'summary', 'fromString': 'Pay by card', 'toString': 'Pay by phone'}]"))].to_vec())].to_vec()))].to_vec())
+    let history = jira_obj([("total", std.json.Value.from_u64(1)), ("values", core.json_value_list([jira_obj([("created", jira_text_value("2026-01-05T02:20:00.000+0000")), ("author", jira_test_person("712020:bob", "Bob")), ("items", jira_json("[{'field': 'summary', 'fieldId': 'summary', 'fromString': 'Pay by card', 'toString': 'Pay by phone'}]"))].to_vec())].to_vec()))].to_vec())
     let routes = jira_site([
         jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_obj([("summary", jira_text_value("Pay by phone")), ("updated", jira_text_value(WR_LATER))].to_vec())))),
         jira_on(core.Method.Get, "/changelog?", jira_reply(history)),
@@ -171,11 +156,9 @@ test "a state that the workflow does not allow is named before anything is sent"
 }
 
 test "an error after the first request says what is saved" {
-    let routes = jira_site([
-        jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}")))),
+    let routes = wr_saved_site([
         jira_on(core.Method.Get, "/transitions", wr_steps()),
         jira_on(core.Method.Post, "/transitions", jira_status(400)),
-        jira_on(core.Method.Put, "/issue/KEY-12", jira_status(204)),
     ].to_vec())
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
         let edits = [core.FieldEdit.text(core.FIELD_TITLE, "New"), core.FieldEdit.text(core.FIELD_STATE, "Done")].to_vec()
@@ -206,15 +189,13 @@ test "a lost answer is not sent again" {
 }
 
 test "a person is found by id, email or name" {
-    let bob = jira_array([jira_test_person("712020:bob", "Bob")].to_vec())
+    let bob = core.json_value_list([jira_test_person("712020:bob", "Bob")].to_vec())
     let who_id = core.Person { id: "712020:bob", unique: "712020:bob", name: "Bob" }
     let who_mail = core.Person { id: "", unique: "bob@example.com", name: "Bob" }
     let choices = [core.FieldEdit.assignee(.Some(who_id)), core.FieldEdit.assignee(.Some(who_mail)), core.FieldEdit.text(core.FIELD_ASSIGNEE, "Bob")].to_vec()
     for edit in choices {
-        let routes = jira_site([
-            jira_on(core.Method.Get, "/user/assignable/search", jira_reply(bob.clone())),
-            jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}")))),
-            jira_on(core.Method.Put, "/issue/KEY-12", jira_status(204)),
+        let routes = wr_saved_site([
+            jira_on(core.Method.Get, "/user/assignable/search", jira_reply(bob)),
         ].to_vec())
         provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
             let _ = write(jira_found(), core.Write.Update(wr_patch([edit.clone()].to_vec())), wr_now())?
@@ -223,7 +204,7 @@ test "a person is found by id, email or name" {
         }
     }
     let nobody_routes = jira_site([
-        jira_on(core.Method.Get, "/user/assignable/search", jira_reply(jira_array(wr_empty()))),
+        jira_on(core.Method.Get, "/user/assignable/search", jira_reply(core.json_value_list(wr_empty()))),
         jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}")))),
     ].to_vec())
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(nobody_routes) } {
@@ -342,7 +323,7 @@ test "a create without an answer is looked for before it is sent again" {
         }
         assert unsure
         let made = jira_issue(30, jira_json("{'summary': 'Broken', 'issuetype': {'id': '11', 'name': 'Bug'}, 'parent': {'key': 'KEY-3'}}"))
-        let routes = jira_site([jira_on(core.Method.Post, "/search/jql", jira_issues(jira_array([made].to_vec())))].to_vec())
+        let routes = jira_site([jira_on(core.Method.Post, "/search/jql", jira_issues(core.json_value_list([made].to_vec())))].to_vec())
         provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
             let again = match write(jira_found(), wr_create([wr_bug("Broken")].to_vec(), rows.clone()), wr_now())? {
                 core.Receipt.Items(r) => r,
@@ -412,10 +393,7 @@ test "comments are added, changed and deleted by their author" {
 }
 
 test "many changes give one row each" {
-    let routes = jira_site([
-        jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}")))),
-        jira_on(core.Method.Put, "/issue/KEY-12", jira_status(204)),
-    ].to_vec())
+    let routes = wr_saved_site([])
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
         let one = wr_patch([core.FieldEdit.text(core.FIELD_TITLE, "New")].to_vec())
         let gone = core.ItemPatch { id: 99, ..one.clone() }

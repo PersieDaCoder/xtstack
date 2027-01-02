@@ -1,0 +1,158 @@
+/// Tests of outside.blood and of what the window does with an answer: the restart of an update, a browser that does not
+/// open, the appearance of the system, a dropped file, the text size and a second start. No window is on the screen.
+namespace app
+
+test "the window closes only when the update helper started" {
+    provide { std.sys.Clock.Fixed } {
+        let st = demo_stage()
+        let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
+        defer scene.close()
+        st.app.install = .Installing { version: "2.0" }
+        st.restarted(mut scene, .Some(gui.HostReply.Restart { version: "2.0", staged: "updates/2.0", error: "no helper" }))
+        assert !st.quit
+        assert st.app.update_restart_error == .Some("no helper")
+        st.restarted(mut scene, .None)
+        assert st.quit
+    }
+}
+
+test "a page that does not open is named, as in the Rust app" {
+    let release = "${core.RELEASES_PAGE}/tag/v9.0.0"
+    assert link_trouble(release, "no browser") == "The browser did not open (no browser). Go to ${release}"
+    for org in ["contoso", "github:demo/demo", "gitlab:gitlab.example.com/demo/demo", "jira:demo"] {
+        let page = core.token_page(org)
+        assert link_trouble(page, "no browser") == "The browser did not open. Go to ${page}"
+    }
+    assert link_trouble("https://example.com/a", "no browser") == "The browser did not open."
+}
+
+test "the release page that did not open also shows beside the update button" {
+    provide { std.sys.Clock.Fixed } {
+        let st = demo_stage()
+        let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
+        defer scene.close()
+        let release = "${core.RELEASES_PAGE}/tag/v9.0.0"
+        st.app.update = .Newer { version: "9.0.0", url: release.clone(), assets: [] }
+        st.hear(mut scene, .Host(.Trouble(link_trouble(release, "no browser"))))
+        let said = "The browser did not open (no browser). Go to ${release}"
+        assert st.app.notice == .Some(said.clone())
+        assert st.app.update_open_error == .Some(said)
+        st.app.update_open_error = .None
+        st.hear(mut scene, .Host(.Trouble("something else")))
+        assert st.app.update_open_error.is_none()
+    }
+}
+
+test "only macOS opens a link on the window's thread" {
+    assert !opens_on_worker(.MacOs)
+    assert opens_on_worker(.Linux)
+    assert opens_on_worker(.Windows)
+}
+
+test "each change of the appearance is told once, and a look that says nothing changes nothing" {
+    let stop = std.sync.Channel.new<u64>(1)
+    let looks = std.sync.Atomic.new(0u32)
+    let told = std.sync.Channel.unbounded<bool>()
+    watch_look(stop, 1000, true, { =>
+        match looks.fetch_add(1, .AcqRel) {
+            0 => .Some(true),
+            1 => .Some(false),
+            2 => .Some(false),
+            3 => .None,
+            4 => .Some(true),
+            _ => { stop.close()
+                .None },
+        }
+    }, { dark => let _ = told.send(dark) })
+    told.close()
+    assert told.into_vec() == [false, true]
+    stop.release()
+}
+
+test "a change of the system reaches the window, and its frame only when no theme is chosen" {
+    provide { std.sys.Clock.Fixed } {
+        let st = demo_stage()
+        let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
+        defer scene.close()
+        st.app.theme = .None
+        st.tx.window = []
+        st.hear(mut scene, .Dark(false))
+        assert !st.app.was_dark
+        assert st.tx.window.len() == 1 && st.tx.window[0] is .Scheme { dark: false }
+        st.app.theme = .Some(true)
+        st.tx.window = []
+        st.hear(mut scene, .Dark(true))
+        assert st.tx.window.is_empty()
+    }
+}
+
+test "a second start asks for the window, without the setting for agents" {
+    provide { Posix } {
+        let wake = make_wake()
+        let answers = std.sync.Channel.unbounded<gui.Msg>()
+        let post = answers.sink()
+        let back = std.sync.Channel.unbounded<AgentReply>()
+        assert !wake.wants_front()
+        assert agent_answer(0, platform.RAISE_LINE, post, wake, back) == platform.RAISE_REPLY
+        assert wake.wants_front()
+        assert !wake.wants_front()
+        assert answers.try_recv() is .Err(_)
+        post.release()
+        wake.close()
+        answers.release()
+        back.release()
+    }
+}
+
+/// The middle of an element on the screen.
+priv fn middle(scene: ui.Scene<gui.Msg>, key: str) -> Option<(f32, f32)> {
+    let .Some(at) = gui.find_key(scene.slab.v.decl, key) else { return .None }
+    let .Some(box) = scene.rect_of(scene.slab.v.decl.id[at]) else { return .None }
+    .Some((box.x + box.w / 2.0, box.y + box.h / 2.0))
+}
+
+test "a dropped file is taken on the files section only, and the text size of the settings is applied" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory } {
+        let st = demo_stage()
+        // A computer without graphics has no window to test.
+        let .Some(opened) = open_window(mut st, .Headless {}, "packages/kit/fonts") else { return }
+        let sh = opened
+        defer sh.close()
+        let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)
+        defer scene.close()
+        scene.prefer(.Instant)
+        st.app.open_item(0, mut st.tx)
+        scene.invalidate()
+        for _ in 0..4 { assert st.turn(mut sh, mut scene, 0) }
+        let .Some(files) = middle(scene, "item-files") else { assert false; return }
+        st.files_dropped(mut scene, ["/made-up/log.txt"], 1.0, 1.0)
+        assert st.app.shots.orders.is_empty()
+        st.files_dropped(mut scene, ["/made-up/log.txt"], files.0, files.1)
+        assert st.app.shots.orders.len() == 1 && st.app.shots.orders[0].paths == ["/made-up/log.txt"]
+
+        assert sh.ui_scale() == 1.0
+        st.app.set_scale(125, mut st.tx)
+        scene.invalidate()
+        for _ in 0..2 { assert st.turn(mut sh, mut scene, 0) }
+        assert sh.ui_scale() == 1.25
+    }
+}
+
+test "the banners of Linux name their subject, as the ones of the other systems" {
+    let item = core.ItemRef { org: "contoso", project: "Alpha", account: "work@example.com", id: 7, kind: "", title: "", state: "", assigned_to: "", remaining: .None }
+    let event = core.Event { kind: .ItemComments, text: "New comment", detail: "", title: "Old title", target: .Item(item), thread: .None }
+    let banner = linux_banner(.Notify(event.clone())) ?? platform.Banner { name: "", title: "", body: "" }
+    assert banner.name == banner_name(event.target)
+    assert banner.title == "New comment" && banner.body == "Old title"
+    assert linux_banner(.TestBanner) is .Some(test_one) && test_one.name == "test" && test_one.title == "XTStack can reach you"
+    assert linux_banner(.Refresh).is_none()
+}
+
+@target(os: "macos")
+test "a banner shows while the app is in front" {
+    provide { platform.XtBanner } {
+        platform.present_banners_in_front()
+        // UNNotificationPresentationOptionList and Banner. Nothing is posted.
+        assert platform.XtBanner.xt_banner_front_options() == 24
+    }
+}

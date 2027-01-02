@@ -4,7 +4,7 @@ namespace github
 
 /// What is shown when the token cannot sign in.
 pub fn gh_no_sign_in(error: core.AdoError) -> core.Trouble {
-    let fix = match error.kind.clone() {
+    let fix = match error.kind {
         core.ErrorKind.Unauthorized => "Copy the token again, or make a new one on GitHub: Settings, Developer settings, Personal access tokens.",
         core.ErrorKind.Network => "Check the network connection, then verify again.",
         core.ErrorKind.Throttled => "Wait some minutes, then verify again.",
@@ -101,55 +101,6 @@ pub fn verify(asked: core.Asked) -> core.Verdict needs { core.Web, std.tasks.Tas
     }
 }
 
-/// The items of the repository that are in the order of Rust: changed newest first.
-priv fn gh_work_before(a: core.WorkItem, b: core.WorkItem) -> bool { a.changed > b.changed }
-
-priv fn gh_pull_before(a: core.PullRequest, b: core.PullRequest) -> bool {
-    (a.required && !b.required) || (a.required == b.required && a.created > b.created)
-}
-
-priv fn gh_sorted_work(items: Vec<core.WorkItem>) -> Vec<core.WorkItem> {
-    let out: Vec<core.WorkItem> = []
-    for item in items {
-        let at = out.len()
-        while at > 0 && gh_work_before(item.clone(), out[at - 1].clone()) { at -= 1 }
-        let next: Vec<core.WorkItem> = []
-        let j: u64 = 0
-        while j < at {
-            next.push(out[j].clone())
-            j += 1
-        }
-        next.push(item.clone())
-        while j < out.len() {
-            next.push(out[j].clone())
-            j += 1
-        }
-        out = next
-    }
-    out
-}
-
-priv fn gh_sorted_pulls(items: Vec<core.PullRequest>) -> Vec<core.PullRequest> {
-    let out: Vec<core.PullRequest> = []
-    for item in items {
-        let at = out.len()
-        while at > 0 && gh_pull_before(item.clone(), out[at - 1].clone()) { at -= 1 }
-        let next: Vec<core.PullRequest> = []
-        let j: u64 = 0
-        while j < at {
-            next.push(out[j].clone())
-            j += 1
-        }
-        next.push(item.clone())
-        while j < out.len() {
-            next.push(out[j].clone())
-            j += 1
-        }
-        out = next
-    }
-    out
-}
-
 /// Records a fault of one account in the snapshot: the error line and the fault.
 priv fn gh_fault(move snap: core.Snapshot, connection: core.Connection, account: str, area: core.Area, error: core.AdoError) -> core.Snapshot {
     let out = snap
@@ -206,7 +157,7 @@ pub fn snapshot(found: core.Import, early: Option<fn(core.Snapshot)>) -> core.Sn
             }
             .Err(error) => {
                 // The account is not the one for this place, so that it sees nothing is no news.
-                if !(core.is_expected(error.clone()) && !gh_is_chosen(found.clone(), hub.clone(), false)) {
+                if !(core.is_expected(error.clone()) && !gh_is_chosen(found, hub.clone(), false)) {
                     out = gh_fault(out, hub.connection.clone(), hub.login.clone(), core.Area.Items, error)
                 }
             }
@@ -223,18 +174,19 @@ pub fn snapshot(found: core.Import, early: Option<fn(core.Snapshot)>) -> core.Sn
                     }
                 }
                 .Err(error) => {
-                    if core.is_expected(error.clone()) && !gh_is_chosen(found.clone(), hub.clone(), true) {
+                    if core.is_expected(error.clone()) && !gh_is_chosen(found, hub, true) {
                     } else if !told {
                         told = true
-                        out = gh_fault(out, hub.connection.clone(), hub.login.clone(), core.Area.Code, error)
+                        out = gh_fault(out, hub.connection, hub.login, core.Area.Code, error)
                     }
                 }
             }
         }
     }
     out.errors = gh_consecutive_unique(out.errors.clone())
-    out.work_items = gh_sorted_work(out.work_items.clone())
-    out.pull_requests = gh_sorted_pulls(out.pull_requests.clone())
+    out.work_items.sort_by({ a, b => b.changed.cmp(a.changed) })
+    // A review that you must do comes first, then the newest.
+    out.pull_requests.sort_by({ a, b => b.required.cmp(a.required).then(b.created.cmp(a.created)) })
     if early is .Some(f) { f(out.clone()) }
     out
 }
@@ -276,6 +228,10 @@ pub fn item_detail(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail 
 
 /// The answer to a request of the screens. Ported from `answer`.
 pub fn answer(found: core.Import, request: core.Request) -> core.Reply needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    gh_load_answer(found, request)?
+}
+
+priv fn gh_load_answer(found: core.Import, request: core.Request) -> core.Reply needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
     match request {
         core.Request.Sprints { place, team: _ } => gh_load_plan(found, place)?,
         core.Request.SprintItems { place, team: _, sprint } => gh_load_sprint_items(found, place, sprint)?,
@@ -298,85 +254,6 @@ priv fn gh_kind_of(found: core.Import, place: core.Project, wanted: str) -> core
     gh_kind(hubs[0].clone(), wanted)
 }
 
-/// The milestones as a tree. The first reader that answers.
-priv fn gh_tree_read(found: core.Import, place: core.Project) -> core.TreeNode needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
-    let hubs = gh_readers(found, place)?
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<core.TreeNode, core.AdoError> = try gh_iteration_tree(hub.clone())
-        match got {
-            .Ok(tree) => return tree,
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
-priv fn gh_tags_read(found: core.Import, place: core.Project) -> Vec<str> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
-    let hubs = gh_readers(found, place)?
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<str>, core.AdoError> = try gh_tags(hub.clone())
-        match got {
-            .Ok(names) => return names,
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
-priv fn gh_people_read(found: core.Import, place: core.Project, wanted: str) -> Vec<core.Person> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
-    let hubs = gh_readers(found, place)?
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<core.Person>, core.AdoError> = try gh_people(hub.clone(), wanted.clone())
-        match got {
-            .Ok(people) => return people,
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
-priv fn gh_repos_read(found: core.Import, place: core.Project) -> Vec<core.Repo> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
-    let hubs = gh_readers(found, place)?
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<core.Repo>, core.AdoError> = try gh_repos(hub.clone())
-        match got {
-            .Ok(repos) => return repos,
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
-priv fn gh_branches_read(found: core.Import, place: core.Project, wanted: str) -> Vec<core.Branch> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
-    let hubs = gh_readers(found, place)?
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<core.Branch>, core.AdoError> = try gh_branches(hub.clone(), wanted.clone())
-        match got {
-            .Ok(found_branches) => return found_branches,
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
-priv fn gh_builds_read(found: core.Import, key: core.PrKey) -> Vec<core.BuildInfo> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
-    let hubs = gh_readers(found, key.place.clone())?
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<core.BuildInfo>, core.AdoError> = try gh_builds(hub.clone(), key.clone())
-        match got {
-            .Ok(runs) => return runs,
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
 /// One read of the screens. Ported from `read`.
 pub fn read(found: core.Import, read: core.Read) -> core.Data needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
     match read {
@@ -385,9 +262,9 @@ pub fn read(found: core.Import, read: core.Read) -> core.Data needs { core.Web, 
         core.Read.Kinds(place) => core.Data.Kinds(gh_kinds_of(found, place)?),
         core.Read.Kind { place, kind: wanted } => core.Data.Kind(gh_kind_of(found, place, wanted)?),
         core.Read.Areas(_) => fail core.problem(core.has_no(provider(), "areas")),
-        core.Read.Iterations(place) => core.Data.Tree(gh_tree_read(found, place)?),
-        core.Read.Tags(place) => core.Data.Tags(gh_tags_read(found, place)?),
-        core.Read.People { place, wanted } => core.Data.People(gh_people_read(found, place, wanted)?),
+        core.Read.Iterations(place) => core.Data.Tree(gh_read_first(found, place, { hub => try gh_iteration_tree(hub) })?),
+        core.Read.Tags(place) => core.Data.Tags(gh_read_first(found, place, { hub => try gh_tags(hub) })?),
+        core.Read.People { place, wanted } => core.Data.People(gh_read_first(found, place, { hub => try gh_people(hub, wanted.clone()) })?),
         // The pictures are on another host, and the token goes only to the API. An empty file shows initials.
         core.Read.Avatar { org: _, wanted: _ } => core.Data.File(gh_no_bytes()),
         core.Read.File { place: _, url: _, max_bytes: _ } => fail core.problem(core.has_no(provider(), "pictures and files, which are on another host,")),
@@ -397,9 +274,9 @@ pub fn read(found: core.Import, read: core.Read) -> core.Data needs { core.Web, 
         core.Read.Boards { place: _, team: _ } => fail core.problem(core.has_no(provider(), "boards")),
         core.Read.Overview(key) => core.Data.Overview(gh_load_overview(found, key)?),
         core.Read.Compare { pr, from, to } => core.Data.Compare(gh_load_files(found, pr, Option.Some((from, to)), core.Limits {})?),
-        core.Read.Repos(place) => core.Data.Repos(gh_repos_read(found, place)?),
-        core.Read.Branches { place, repo: _, wanted } => core.Data.Branches(gh_branches_read(found, place, wanted)?),
-        core.Read.Builds(key) => core.Data.Builds(gh_builds_read(found, key)?),
+        core.Read.Repos(place) => core.Data.Repos(gh_read_first(found, place, { hub => try gh_repos(hub) })?),
+        core.Read.Branches { place, repo: _, wanted } => core.Data.Branches(gh_read_first(found, place, { hub => try gh_branches(hub, wanted.clone()) })?),
+        core.Read.Builds(key) => core.Data.Builds(gh_read_first(found, key.place.clone(), { hub => try gh_builds(hub, key.clone()) })?),
         core.Read.Contributors(keys) => core.Data.Contributors(gh_contributors(found, keys)),
     }
 }

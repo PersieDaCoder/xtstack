@@ -1,24 +1,14 @@
 namespace xtcli
 
-// The filters of `item list` and the WIQL they make, the list and the search of `item list` and `item search`,
-// with their tests. The reads go through the connector (`core.Connector`), the printing through `Format`.
+// The filters of `item list` and the WIQL they make, and the list and the search of `item list` and `item search`.
+// The reads go through the connector (`core.Connector`), the printing through `Format`.
 
 /// The closed states that the services use; their WIQL clause excludes them.
 const ITEM_CLOSED_CLAUSE: str = "[System.State] NOT IN ('Closed', 'Removed', 'Done', 'Completed', 'Cancelled')"
 
-/// The arguments of `item list`, as the command line gives them.
-pub struct ItemListArgs {
-    pub all: bool = false
-    pub open: bool = false
-    pub state: Vec<str> = []
-    pub kind: Vec<str> = []
-    pub assignee: Vec<str> = []
-    pub iteration: Vec<str> = []
-    pub tags: Vec<str> = []
-}
-
-/// The checked filters of `item list`: values trimmed, split on commas, without empties or repeats, and an
-/// iteration given by its short name gets the project in front of it.
+/// The filters of `item list`, as the command line gives them or checked by `ItemListFilters.new`: values
+/// trimmed, split on commas, without empties or repeats, and an iteration given by its short name gets the project
+/// in front of it.
 pub struct ItemListFilters {
     pub all: bool = false
     pub open: bool = false
@@ -30,7 +20,7 @@ pub struct ItemListFilters {
 }
 
 /// The values with their commas split, trimmed, and the empty ones left out.
-priv fn item_split_values(values: [str]) -> Vec<str> {
+priv fn comma_values(values: [str]) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
     for value in values {
         for part in value.split(",") {
@@ -62,7 +52,7 @@ priv fn item_dedupe_values(values: Vec<str>) -> Vec<str> {
 
 /// A filter value as the list takes it: split, trimmed and without repeats.
 priv fn item_clean_values(values: [str]) -> Vec<str> {
-    item_dedupe_values(item_split_values(values))
+    item_dedupe_values(comma_values(values))
 }
 
 /// An iteration as WIQL reads it: a full path stays, a short name gets the project in front.
@@ -75,7 +65,7 @@ priv fn item_iteration_path(project: str, value: str) -> str {
 }
 
 /// The checked filters of `item list` in a project.
-pub fn ItemListFilters.new(args: ItemListArgs, project: str) -> ItemListFilters {
+pub fn ItemListFilters.new(args: ItemListFilters, project: str) -> ItemListFilters {
     let paths: Vec<str> = Vec.new<str>()
     for value in item_clean_values(args.iteration) {
         paths.push(item_iteration_path(project, value))
@@ -262,14 +252,14 @@ priv fn ilist_top(set: core.ItemSet, limit: u64) -> core.ItemSet {
     for item in items { ids.push(item.id) }
     let rows: Vec<(u32, Option<u32>)> = []
     for row in set.rows {
-        if ids.contains(row.0) { rows.push(row.clone()) }
+        if ids.contains(row.0) { rows.push(row) }
     }
     core.ItemSet { items: items, rows: rows, reader: set.reader.clone(), notes: set.notes.clone() }
 }
 
 /// `item list` in a place that is not Azure DevOps: the items of the service, or the filtered tasks of it.
 /// Without a filter it is your open items, as in the app.
-priv fn ilist_elsewhere(c: Context, place: core.Project, args: ItemListArgs) -> core.ItemSet needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+priv fn ilist_elsewhere(c: Context, place: core.Project, args: ItemListFilters) -> core.ItemSet needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
     let filters: ItemListFilters = ItemListFilters.new(args, place.project.clone())
     let me: bool = filters.assignee.any { name => name.lower() == "@me" } || (filters.assignee.is_empty() && !filters.all)
     let assignees: Vec<str> = if me { Vec.new<str>() } else { filters.assignee.clone() }
@@ -316,7 +306,8 @@ priv fn ilist_search_for(c: Context, place: core.Project, words: str) -> core.It
 /// Prints the items: the data with --json, else a table, then the notes of the reader.
 priv fn ilist_print(c: Context, set: core.ItemSet) -> () needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
     if c.format.json {
-        let ignored: Option<()> = try Format.data(c.format, set)
+        // A list that cannot be written is dropped here, as in the Rust app.
+        let _: Option<()> = try Format.data(c.format, set)
         return
     }
     let rows: Vec<Vec<str>> = []
@@ -348,7 +339,7 @@ priv fn ilist_validate(c: Context, place: core.Project, filters: ItemListFilters
 
 /// `item list`: the items of the filters, or of a raw WIQL with --query, or of a search with --search. Each
 /// check runs before its request, as in the Rust app.
-pub fn item_list(c: Context, args: ItemListArgs, query: Option<str>, search_words: Option<str>, top: Option<u64>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+pub fn item_list(c: Context, args: ItemListFilters, query: Option<str>, search_words: Option<str>, top: Option<u64>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     let place: core.Project = if query.is_some() { c.azure_place()? } else { c.place(false)? }
     let set: core.ItemSet = if search_words is .Some(words) {
         ilist_search_for(c, place.clone(), words)?
@@ -386,163 +377,4 @@ pub fn item_search(c: Context, words: str, top: Option<u64>) -> () needs { core.
         .None => set,
     }
     ilist_print(c, shown)?
-}
-
-priv fn item_test_kinds() -> Vec<core.KindInfo> {
-    let kinds: Vec<core.KindInfo> = Vec.new<core.KindInfo>()
-    kinds.push(core.KindInfo { name: "Task", states: [("Active", "InProgress"), ("Resolved", "InProgress"), ("Closed", "InProgress")] })
-    kinds.push(core.KindInfo { name: "Bug", states: [("Active", "InProgress"), ("Resolved", "InProgress"), ("Closed", "InProgress")] })
-    kinds.push(core.KindInfo { name: "User Story", states: [("New", "Proposed"), ("Active", "InProgress"), ("Closed", "Completed")] })
-    kinds
-}
-
-priv fn item_test_place() -> core.Project {
-    core.Project { org: "contoso", project: "Alpha", account: "me@example.com" }
-}
-
-priv fn item_test_filters(args: ItemListArgs) -> ItemListFilters {
-    ItemListFilters.new(args, "Alpha")
-}
-
-test "repeated and comma values of item list are cleaned" {
-    let parsed: ItemListFilters = item_test_filters(ItemListArgs {
-        state: [" Active ", "Resolved,Active", " , "],
-        kind: ["Bug, task", "BUG"],
-        assignee: [" Alice ", "alice, Bob"],
-        iteration: ["Sprint 1", "Alpha\\Sprint 2, Sprint 1"],
-        tags: [" backend ", "api,backend"],
-    })
-    assert parsed.state == ["Active", "Resolved"]
-    assert parsed.kind == ["Bug", "task"]
-    assert parsed.assignee == ["Alice", "Bob"]
-    assert parsed.iteration == ["Alpha\\Sprint 1", "Alpha\\Sprint 2"]
-    assert parsed.tags == ["backend", "api"]
-}
-
-test "default item filters keep my open items" {
-    let default_filters: ItemListFilters = item_test_filters(ItemListArgs {})
-    assert item_filter_clauses(default_filters) == ["[System.TeamProject] = @project", "[System.AssignedTo] = @Me", ITEM_CLOSED_CLAUSE]
-    assert item_query_for(item_test_filters(ItemListArgs {})) == "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.AssignedTo] = @Me AND ${ITEM_CLOSED_CLAUSE} ORDER BY [System.ChangedDate] DESC"
-}
-
-test "all and open keep their defaults" {
-    let all: ItemListFilters = item_test_filters(ItemListArgs { all: true })
-    assert item_filter_clauses(all) == ["[System.TeamProject] = @project"]
-
-    let all_open: ItemListFilters = item_test_filters(ItemListArgs { all: true, open: true })
-    assert item_filter_clauses(all_open) == ["[System.TeamProject] = @project", ITEM_CLOSED_CLAUSE]
-
-    let open: ItemListFilters = item_test_filters(ItemListArgs { open: true })
-    assert item_filter_clauses(open) == ["[System.TeamProject] = @project", "[System.AssignedTo] = @Me", ITEM_CLOSED_CLAUSE]
-
-    let explicit: ItemListFilters = item_test_filters(ItemListArgs { open: true, all: true, state: ["Closed"] })
-    assert item_filter_clauses(explicit) == ["[System.TeamProject] = @project", "[System.State] = 'Closed'"]
-}
-
-test "explicit assignees replace the me default" {
-    let one: ItemListFilters = item_test_filters(ItemListArgs { assignee: ["Alice"] })
-    assert item_filter_clauses(one) == ["[System.TeamProject] = @project", "[System.AssignedTo] = 'Alice'", ITEM_CLOSED_CLAUSE]
-    assert !item_query_for(one).contains("@Me")
-
-    let two: ItemListFilters = item_test_filters(ItemListArgs { assignee: ["Alice", "Bob"] })
-    assert item_filter_clauses(two)[1] == "([System.AssignedTo] = 'Alice' OR [System.AssignedTo] = 'Bob')"
-    assert !item_query_for(two).contains("@Me")
-
-    let with_me: ItemListFilters = item_test_filters(ItemListArgs { assignee: ["@me", "Alice"] })
-    assert item_filter_clauses(with_me)[1] == "([System.AssignedTo] = @Me OR [System.AssignedTo] = 'Alice')"
-
-    let all_only: ItemListFilters = item_test_filters(ItemListArgs { all: true })
-    assert item_filter_clauses(all_only) == ["[System.TeamProject] = @project"]
-
-    let all_person: ItemListFilters = item_test_filters(ItemListArgs { all: true, assignee: ["Alice"] })
-    assert item_filter_clauses(all_person) == ["[System.TeamProject] = @project", "[System.AssignedTo] = 'Alice'"]
-
-    let all_me: ItemListFilters = item_test_filters(ItemListArgs { all: true, assignee: ["@ME"] })
-    assert item_filter_clauses(all_me) == ["[System.TeamProject] = @project", "[System.AssignedTo] = @Me"]
-}
-
-test "multiple states and types use in groups" {
-    let single: ItemListFilters = item_test_filters(ItemListArgs { state: ["Active"], kind: ["Task"] })
-    assert item_filter_clauses(single) == ["[System.TeamProject] = @project", "[System.AssignedTo] = @Me", "[System.State] = 'Active'", "[System.WorkItemType] = 'Task'"]
-
-    let many: ItemListFilters = item_test_filters(ItemListArgs { state: ["Active", "Resolved"], kind: ["Task", "Bug"] })
-    assert item_filter_clauses(many) == [
-        "[System.TeamProject] = @project",
-        "[System.AssignedTo] = @Me",
-        "[System.State] IN ('Active', 'Resolved')",
-        "[System.WorkItemType] IN ('Task', 'Bug')",
-    ]
-}
-
-test "multiple iterations and tags combine with OR inside AND" {
-    let single: ItemListFilters = item_test_filters(ItemListArgs { iteration: ["Sprint 1"], tags: ["backend"] })
-    assert item_filter_clauses(single) == [
-        "[System.TeamProject] = @project",
-        "[System.AssignedTo] = @Me",
-        ITEM_CLOSED_CLAUSE,
-        "[System.IterationPath] = 'Alpha\\Sprint 1'",
-        "[System.Tags] CONTAINS 'backend'",
-    ]
-
-    let many: ItemListFilters = item_test_filters(ItemListArgs {
-        state: ["Active", "Resolved"],
-        kind: ["Task"],
-        iteration: ["Sprint 1", "Alpha\\Sprint 2"],
-        tags: ["backend", "api"],
-    })
-    assert item_filter_clauses(many) == [
-        "[System.TeamProject] = @project",
-        "[System.AssignedTo] = @Me",
-        "[System.State] IN ('Active', 'Resolved')",
-        "[System.WorkItemType] = 'Task'",
-        "([System.IterationPath] = 'Alpha\\Sprint 1' OR [System.IterationPath] = 'Alpha\\Sprint 2')",
-        "([System.Tags] CONTAINS 'backend' OR [System.Tags] CONTAINS 'api')",
-    ]
-}
-
-test "apostrophes are quoted in every item filter" {
-    let quoted: ItemListFilters = item_test_filters(ItemListArgs {
-        assignee: ["O'Brien", "D'Angelo"],
-        state: ["O'Brien's"],
-        kind: ["D'Task"],
-        iteration: ["Sprint '1'"],
-        tags: ["team's"],
-    })
-    let clauses: Vec<str> = item_filter_clauses(quoted)
-    assert clauses[1] == "([System.AssignedTo] = 'O''Brien' OR [System.AssignedTo] = 'D''Angelo')"
-    assert clauses[2] == "[System.State] = 'O''Brien''s'"
-    assert clauses[3] == "[System.WorkItemType] = 'D''Task'"
-    assert clauses[4] == "[System.IterationPath] = 'Alpha\\Sprint ''1'''"
-    assert clauses[5] == "[System.Tags] CONTAINS 'team''s'"
-}
-
-test "every invalid state and type is reported with the valid options" {
-    let kinds: Vec<core.KindInfo> = item_test_kinds()
-    let place: core.Project = item_test_place()
-
-    let bad_state: ItemListFilters = item_test_filters(ItemListArgs { state: ["Active", "Bogus"] })
-    let state_error: str = try {
-        item_validate_known_values(bad_state, kinds, place)?
-        ""
-    } catch {
-        core.Problem { text } => text,
-    }
-    assert state_error == "state \"Bogus\" is not valid for contoso/Alpha; valid states: Active, Closed, New, Resolved"
-
-    let bad_kind: ItemListFilters = item_test_filters(ItemListArgs { kind: ["Task", "Bogus"] })
-    let kind_error: str = try {
-        item_validate_known_values(bad_kind, kinds, place)?
-        ""
-    } catch {
-        core.Problem { text } => text,
-    }
-    assert kind_error == "work item type \"Bogus\" is not valid for contoso/Alpha; valid types: Bug, Task, User Story"
-
-    let good: ItemListFilters = item_test_filters(ItemListArgs { state: ["active", "RESOLVED"], kind: ["task", "BUG"] })
-    item_validate_known_values(good, kinds, place)?
-
-    let values_only: ItemListFilters = item_test_filters(ItemListArgs { assignee: ["Alice"], tags: ["x"] })
-    item_validate_known_values(values_only, kinds, place)?
-    item_validate_known_values(values_only, [], place)?
-    item_validate_known_values(bad_state, [], place)?
 }

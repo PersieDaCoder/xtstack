@@ -13,15 +13,23 @@ fn write_helper_script(path: str, contents: str) -> () needs { std.sys.Fs } fail
     }
 }
 
-/// Starts the helper script without waiting for it: it runs after this process has quit. The shell that starts it
-/// returns at once, because the helper goes to the background (on Windows, PowerShell starts it detached).
-fn start_helper(script: str) -> () needs { std.sys.Process } fails { UpdateError } {
-    let cmd = std.sys.command(if std.os.target() is .Windows { "powershell.exe" } else { "/bin/sh" })
-    if std.os.target() is .Windows {
-        cmd.args = ["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',${ps_quote(script)}) -WindowStyle Hidden"].to_vec()
+/// The command that starts the helper in the background.
+fn helper_command(windows: bool, script: str) -> std.sys.Command {
+    let cmd = std.sys.command(if windows { "powershell.exe" } else { "/bin/sh" })
+    if windows {
+        // `Start-Process` joins its list with spaces and adds no quotes, so the path of the script brings its own.
+        let path = ps_quote("\"$script\"")
+        cmd.args = ["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File',$path) -WindowStyle Hidden"].to_vec()
     } else {
         cmd.args = ["-c", "/bin/sh \"$1\" >/dev/null 2>&1 </dev/null &", "sh", script.clone()].to_vec()
     }
+    cmd
+}
+
+/// Starts the helper script without waiting for it: it runs after this process has quit. The shell that starts it
+/// returns at once, because the helper goes to the background (on Windows, PowerShell starts it detached).
+fn start_helper(script: str) -> () needs { std.sys.Process } fails { UpdateError } {
+    let cmd = helper_command(std.os.target() is .Windows, script)
     let out = std.sys.Process.run_status(cmd) catch { e => fail UpdateError { text: "could not start the update helper ($e)" } }
     if !(match out.status { .Code { code } => code == 0, _ => false }) { fail UpdateError { text: "could not start the update helper" } }
 }
@@ -111,9 +119,11 @@ pub fn restart(target: Target, staged: str, version: str) -> () needs { std.sys.
             start_helper(script) catch { e => { remove_work(work.clone())
                 fail e } }
         },
-        .WindowsInstaller(dir, exe) => {
-            let script = std.path.join(dir.clone(), "xtstack-update-$pid.ps1")
-            let body = windows_update_script(pid, staged, exe, dir, script.clone())
+        .WindowsInstaller(_, exe) => {
+            // The script removes its folder at the end. That is the folder of the download, never the folder of the app.
+            let updates = std.path.parent_in(std.path.host_flavor(), staged.clone()) catch { NotFound { .. } => fail UpdateError { text: "the update download has no folder" } }
+            let script = std.path.join(updates.clone(), "xtstack-update-$pid.ps1")
+            let body = windows_update_script(pid, staged, exe, updates, script.clone())
             write_helper_script(script.clone(), body)?
             start_helper(script)?
         },

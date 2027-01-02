@@ -1,7 +1,7 @@
 namespace github
 
 // The item writes of the GitHub connector, from `github_write_tests.rs`. The pull request writes are not here:
-// another agent ports them. Each test answers from the fake web of `github_fake_web.blood`.
+// another agent ports them. Each test answers from the fake web of `github_fake_web_tests.blood`.
 
 priv const WR_REV: u32 = 1767607200
 
@@ -10,19 +10,19 @@ priv fn wr_json(text: str) -> std.json.Value {
     v ?? std.json.Value.Null
 }
 
-/// The requests that change something, as the Rust tests see them: the method, the path, and the body. GraphQL is not a change.
-priv fn wr_sent(asked: [core.HttpRequest]) -> Vec<(core.Method, str, std.json.Value)> {
-    let out: Vec<(core.Method, str, std.json.Value)> = []
-    for r in asked {
-        if r.method == core.Method.Get || r.url.contains("/graphql") { continue }
-        let path = r.url.replace("https://api.github.com", "").replace("/repos/acme/rocket", "")
-        let body = match r.body.clone() {
-            .Some(b) => wr_json(std.text.from_utf8_slice(b.view_of()) ?? ""),
-            .None => std.json.Value.Null,
-        }
-        out.push((r.method, path, body))
+/// A sent request as the Rust tests see it: the method, the path, and the body.
+priv fn wr_change(r: core.HttpRequest) -> (core.Method, str, std.json.Value) {
+    let path = r.url.replace("https://api.github.com", "").replace("/repos/acme/rocket", "")
+    let body = match r.body.clone() {
+        .Some(b) => wr_json(std.text.from_utf8_slice(b.view_of()) ?? ""),
+        .None => std.json.Value.Null,
     }
-    out
+    (r.method, path, body)
+}
+
+/// The requests that change something. GraphQL is not a change.
+priv fn wr_sent(asked: [core.HttpRequest]) -> Vec<(core.Method, str, std.json.Value)> {
+    asked.to_vec().filter({ r => r.method != core.Method.Get && !r.url.contains("/graphql") }).map({ r => wr_change(r) })
 }
 
 /// The JSON as text with the members sorted, so that the order of the members does not count.
@@ -132,21 +132,20 @@ test "an edit that changes nothing is not sent" {
     }
 }
 
+/// A new title whose save gets no usable answer is unsure, and is sent once.
+priv fn wr_lost_save(move save: GhRoute) {
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake([GhRoute { method: core.Method.Get, part: "/issues/7", replies: [GhReply { body: fx_issue(7, "Fly", []) }] }, save], false) } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Soar")]
+        let r = try gh_update(fx_found(), wr_patch(edits, []))
+        let .Err(e) = r else { assert false; return }
+        assert e.unsure()
+        assert wr_sent(GhAsked.asked()).len() == 1
+    }
+}
+
 test "a write without an answer is unsure and sent once" {
-    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake([GhRoute { method: core.Method.Get, part: "/issues/7", replies: [GhReply { body: fx_issue(7, "Fly", []) }] }, GhRoute { method: core.Method.Patch, part: "/issues/7", replies: [GhReply { broken: true }] }], false) } {
-        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Soar")]
-        let r = try gh_update(fx_found(), wr_patch(edits, []))
-        let .Err(e) = r else { assert false; return }
-        assert e.unsure()
-        assert wr_sent(GhAsked.asked()).len() == 1
-    }
-    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake([GhRoute { method: core.Method.Get, part: "/issues/7", replies: [GhReply { body: fx_issue(7, "Fly", []) }] }, fx_on(core.Method.Patch, "/issues/7", "{}", 502)], false) } {
-        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Soar")]
-        let r = try gh_update(fx_found(), wr_patch(edits, []))
-        let .Err(e) = r else { assert false; return }
-        assert e.unsure()
-        assert wr_sent(GhAsked.asked()).len() == 1
-    }
+    wr_lost_save(GhRoute { method: core.Method.Patch, part: "/issues/7", replies: [GhReply { broken: true }] })
+    wr_lost_save(fx_on(core.Method.Patch, "/issues/7", "{}", 502))
 }
 
 test "a part that github left out is told" {
@@ -159,6 +158,13 @@ test "a part that github left out is told" {
         let .Item { notes, .. } = receipt else { assert false; return }
         assert notes.len() > 0 && notes[0].contains("the labels: bug; urgent")
     }
+}
+
+/// The write was refused before it was sent, in words of GitHub.
+priv fn wr_assert_refused<T>(r: Result<T, core.WriteError>) {
+    let .Err(e) = r else { assert false; return }
+    assert e is core.WriteError.Setup(_)
+    assert !core.WriteError.text(e).contains("Azure")
 }
 
 test "what an issue does not have is refused before the write" {
@@ -174,10 +180,7 @@ test "what an issue does not have is refused before the write" {
         refused.push(wr_patch([core.FieldEdit.text(core.FIELD_ITERATION, "v9")], []))
         refused.push(wr_patch([title.clone()], [core.LinkEdit.Item { rel: core.ItemRel.Related, id: 8 }]))
         for p in refused {
-            let r = try gh_update(fx_found(), p)
-            let .Err(e) = r else { assert false; return }
-            assert e is core.WriteError.Setup(_)
-            assert !core.WriteError.text(e).contains("Azure")
+            wr_assert_refused(try gh_update(fx_found(), p))
         }
         assert wr_sent(GhAsked.asked()).is_empty()
     }
@@ -195,18 +198,27 @@ test "a description that the editor cannot keep is not overwritten" {
     }
 }
 
+/// Issue 7, and issue 2 that the tests make its parent.
+priv fn wr_two_issues() -> Vec<GhRoute> {
+    [fx_get("/issues/7", fx_issue(7, "Fly", [])), fx_get("/issues/2", fx_issue(2, "Space", []))].to_vec()
+}
+
+/// Saves the links of issue 7, and gives the one change that was sent.
+priv fn wr_link_change(move links: Vec<core.LinkEdit>) -> (core.Method, str, std.json.Value) needs { core.Web, std.tasks.Tasks, GhAsked } fails { core.WriteError } {
+    let _ = gh_update(fx_found(), wr_patch([], links))?
+    let sent = wr_sent(GhAsked.asked())
+    assert sent.len() == 1
+    sent[0].clone()
+}
+
 test "a parent is a sub-issue link" {
-    let routes: Vec<GhRoute> = []
-    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
-    routes.push(fx_get("/issues/2", fx_issue(2, "Space", [])))
+    let routes = wr_two_issues()
     routes.push(fx_on(core.Method.Post, "/issues/2/sub_issues", "{}", 201))
     provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
         let links: Vec<core.LinkEdit> = [core.LinkEdit.Parent(.Some(2))]
-        let _ = gh_update(fx_found(), wr_patch([], links))?
-        let sent = wr_sent(GhAsked.asked())
-        assert sent.len() == 1
-        assert sent[0].0 == core.Method.Post && sent[0].1 == "/issues/2/sub_issues"
-        assert wr_same(sent[0].2.clone(), wr_json("{\"sub_issue_id\": 9000000007, \"replace_parent\": true}"))
+        let sent = wr_link_change(links)?
+        assert sent.0 == core.Method.Post && sent.1 == "/issues/2/sub_issues"
+        assert wr_same(sent.2.clone(), wr_json("{\"sub_issue_id\": 9000000007, \"replace_parent\": true}"))
     }
     let routes2: Vec<GhRoute> = []
     routes2.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
@@ -214,18 +226,14 @@ test "a parent is a sub-issue link" {
     routes2.push(fx_on(core.Method.Delete, "/issues/2/sub_issue", "{}", 200))
     provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes2, false) } {
         let links: Vec<core.LinkEdit> = [core.LinkEdit.Parent(.None)]
-        let _ = gh_update(fx_found(), wr_patch([], links))?
-        let sent = wr_sent(GhAsked.asked())
-        assert sent.len() == 1
-        assert sent[0].0 == core.Method.Delete && sent[0].1 == "/issues/2/sub_issue"
-        assert wr_same(sent[0].2.clone(), wr_json("{\"sub_issue_id\": 9000000007}"))
+        let sent = wr_link_change(links)?
+        assert sent.0 == core.Method.Delete && sent.1 == "/issues/2/sub_issue"
+        assert wr_same(sent.2.clone(), wr_json("{\"sub_issue_id\": 9000000007}"))
     }
 }
 
 test "a second step that fails says what is saved" {
-    let routes: Vec<GhRoute> = []
-    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
-    routes.push(fx_get("/issues/2", fx_issue(2, "Space", [])))
+    let routes = wr_two_issues()
     routes.push(fx_on(core.Method.Patch, "/issues/7", fx_issue(7, "Soar", []), 200))
     routes.push(fx_on(core.Method.Post, "/issues/2/sub_issues", "{\"message\": \"no\"}", 403))
     provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
@@ -240,7 +248,6 @@ test "a second step that fails says what is saved" {
 }
 
 test "many edits stop after a lost one and look before they go on" {
-    let closed = "{\"state\": \"closed\", \"updated_at\": \"2026-01-06T00:00:00Z\"}"
     let routes: Vec<GhRoute> = []
     routes.push(GhRoute { method: core.Method.Get, part: "/issues/7", replies: [GhReply { body: fx_issue(7, "Fly", []) }, GhReply { body: fx_issue(7, "Fly", [("state", fx_s("closed")), ("updated_at", fx_s("2026-01-06T00:00:00Z"))]) }] })
     routes.push(fx_get("/issues/8", fx_issue(8, "Dig", [])))
@@ -399,10 +406,7 @@ test "what an issue does not have is refused before the write, as a whole" {
         refused.push(core.Write.Restore(spot.clone()))
         refused.push(core.Write.AttachFiles { spot: spot.clone(), rev: WR_REV, files: [core.Upload { name: "a.png", bytes: bytes, url: .None }] })
         for change in refused {
-            let r = try write(fx_found(), change, core.now_ms())
-            let .Err(e) = r else { assert false; return }
-            assert e is core.WriteError.Setup(_)
-            assert !core.WriteError.text(e).contains("Azure")
+            wr_assert_refused(try write(fx_found(), change, core.now_ms()))
         }
         assert wr_sent(GhAsked.asked()).is_empty()
     }

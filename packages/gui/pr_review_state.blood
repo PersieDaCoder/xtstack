@@ -362,8 +362,10 @@ pub fn App.receive_detail(mut s: App, key: str, move detail: Result<core.PrDetai
     let files = detail.files.clone()
     files.sort_by_key { f => f.path.clone() }
     detail.files = files.clone()
-    s.diff.files = files.clone()
-    s.tree = pr_tree_of(files.clone(), s.diff.collapsed.clone())
+    // A new detail starts the diff again: no selection, no scroll, unified, every file open.
+    s.diff = DiffState { files: files.clone() }
+    s.diff_nav = DiffNav { blocks: diff_blocks(files.clone()) }
+    s.tree = pr_tree_of(files.clone(), s.diff_nav.blocks.clone(), std.BTreeSet.new())
     let threads = detail.threads.clone()
     threads.sort_by_key { t => pr_rank_open(t.status) }
     s.threads = threads
@@ -389,7 +391,6 @@ pub fn App.receive_detail(mut s: App, key: str, move detail: Result<core.PrDetai
         }
     }
     s.place_drafts(mut tx)
-    s.annotate(mut tx)
     s.filter_files(mut tx)
     s.need_prose_pictures(mut tx)
     s.need_avatars(mut tx)
@@ -481,7 +482,7 @@ pub fn App.show_changed(mut s: App, mut tx: Tx) {
     }
     s.filter_files(mut tx)
     if s.since.len() > 0 {
-        if s.path_at(s.since[0]) is .Some(path) { s.diff.reveal = .Some((path.clone(), .None)) }
+        if s.path_at(s.since[0]) is .Some(path) { s.show_file(path.clone()) }
     }
     s.focus_screen(mut tx)
 }
@@ -516,10 +517,17 @@ pub fn App.read_on(mut s: App, file: u64, mut tx: Tx) {
         if found.is_none() && !s.reviewed.contains(next) && (!changed || s.since.contains(next)) { found = .Some(next) }
     }
     if found is .Some(next) {
-        if s.path_at(next) is .Some(path) { s.diff.reveal = .Some((path.clone(), .None)) }
+        if s.path_at(next) is .Some(path) { s.show_file(path.clone()) }
     } else {
         s.notice = .Some(if changed { "All changed files are read." } else { "All files are read." })
     }
+}
+
+/// Takes the diff and the tree to the header of a file.
+priv fn App.show_file(mut s: App, move path: str) {
+    s.diff = diff_reveal(s.diff.clone(), path, .None)
+    s.tree_follow()
+    s.diff.tree_follow = true
 }
 
 pub fn App.set_unread_only(mut s: App, on: bool, mut tx: Tx) {
@@ -538,11 +546,11 @@ priv fn App.filter_files(mut s: App, mut tx: Tx) {
             if !read && listed { shown.insert(s.diff.files[i].path.clone()) }
         }
         s.tree.filter = filter_text
-        s.tree.nodes = pr_tree_of(s.diff.files.clone(), s.diff.collapsed.clone()).nodes
+        s.tree.nodes = pr_tree_of(s.diff.files.clone(), s.diff_nav.blocks.clone(), s.diff.collapsed.clone()).nodes
         s.tree.nodes = pr_keep_nodes(s.tree.nodes.clone(), shown)
     } else {
         s.tree.filter = filter_text
-        s.tree.nodes = pr_tree_of(s.diff.files.clone(), s.diff.collapsed.clone()).nodes
+        s.tree.nodes = pr_tree_of(s.diff.files.clone(), s.diff_nav.blocks.clone(), s.diff.collapsed.clone()).nodes
     }
 }
 
@@ -617,7 +625,7 @@ fn pr_children(edges: [(str, str)], parent: str) -> u64 {
 
 /// The tree of the changed files: a folder per level, except that a folder whose only child is a folder is shown
 /// with it (`agent/tools`). The files keep the order they have, with their added and removed lines.
-priv fn pr_tree_of(files: Vec<core.ChangedFile>, move collapsed: std.BTreeSet<str>) -> TreeModel<FileNode<FileMark>> {
+priv fn pr_tree_of(files: Vec<core.ChangedFile>, blocks: Vec<DiffBlock>, move collapsed: std.BTreeSet<str>) -> TreeModel<FileNode<FileMark>> {
     let nodes: Vec<TreeNodeOf<FileNode<FileMark>>> = []
     let edges: Vec<(str, str)> = []
     for f in files.clone() {
@@ -656,7 +664,7 @@ priv fn pr_tree_of(files: Vec<core.ChangedFile>, move collapsed: std.BTreeSet<st
                 k += 1
             }
         }
-        let (added, removed) = pr_changes(files[i].old_text.clone(), files[i].new_text.clone())
+        let (added, removed) = pr_changes(blocks[i].rows)
         let mark = FileMark { index: i, added, removed }
         nodes.push(TreeNodeOf { id: path.clone(), depth: level, branch: false, data: FileNode { name: parts[parts.len() - 1].clone(), path: path.clone(), mark: .Some(mark) } })
     }
@@ -664,10 +672,10 @@ priv fn pr_tree_of(files: Vec<core.ChangedFile>, move collapsed: std.BTreeSet<st
 }
 
 /// The lines added and removed by a change of a file.
-fn pr_changes(old: str, new: str) -> (u64, u64) {
+fn pr_changes(rows: [DiffRow]) -> (u64, u64) {
     let added: u64 = 0
     let removed: u64 = 0
-    for r in diff_rows(old, new) {
+    for r in rows {
         if r.kind == .Added { added += 1 }
         if r.kind == .Removed { removed += 1 }
     }

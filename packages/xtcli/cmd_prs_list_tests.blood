@@ -1,0 +1,180 @@
+namespace xtcli
+
+// Tests of the filters of `pr list`.
+
+test "pr status names and aliases parse to filters" {
+    assert pr_parse_status("active")? == PrStatusFilter.Active
+    assert pr_parse_status("OPEN")? == PrStatusFilter.Active
+    assert pr_parse_status("draft")? == PrStatusFilter.Draft
+    assert pr_parse_status("auto_complete")? == PrStatusFilter.AutoComplete
+    assert pr_parse_status("conflicts")? == PrStatusFilter.Conflicts
+    assert pr_parse_status("merge-conflicts")? == PrStatusFilter.Conflicts
+    assert pr_parse_status("completed")? == PrStatusFilter.Completed
+    assert pr_parse_status("merged")? == PrStatusFilter.Completed
+    assert pr_parse_status("abandoned")? == PrStatusFilter.Abandoned
+    assert pr_parse_status("all")? == PrStatusFilter.Any
+}
+
+test "an unknown pr status names the choices" {
+    let error: str = try { let _ = pr_parse_status("bogus")?; "" } catch { core.Problem { text } => text }
+    assert error.contains("unknown pull request status") && error.contains("merge-conflicts")
+}
+
+test "repeated and comma values of pr list are cleaned" {
+    let parsed: PrListFilters = PrListFilters.new(PrListArgs {
+        who: PrPicked { repo: [" Web ", "api,web"], contributor: ["Alice, Bob"] },
+        status: ["draft,conflicts", "completed"],
+        all: false,
+        search: .None,
+    })?
+    assert parsed.who.repo == ["web", "api"]
+    assert parsed.who.contributor == ["alice", "bob"]
+    assert parsed.statuses == [PrStatusFilter.Draft, PrStatusFilter.Conflicts, PrStatusFilter.Completed]
+}
+
+priv fn pr_test_filters(status: [str]) -> PrListFilters fails { core.Problem } {
+    PrListFilters.new(PrListArgs { status: status.to_vec() })?
+}
+
+priv fn pr_test_watch(id: u32, title: str, author: str, contributor: str, status: core.PrStatus, draft: bool, conflicts: bool, auto: bool) -> core.PrWatch {
+    let repo: str = if id % 2 == 0 { "web-demo" } else { "api-demo" }
+    core.PrWatch {
+        pr: core.PullRequest {
+            org: "contoso",
+            project: "Alpha",
+            repo: repo.clone(),
+            account: "me@example.com",
+            id: id,
+            title: title.clone(),
+            author: author.clone(),
+            source_branch: "feature/${id}",
+            target_branch: "develop",
+            created: "2026-01-01T00:00:00Z",
+            updated: "2026-01-02T00:00:00Z",
+            status: status,
+            draft: draft,
+            auto_complete: auto,
+            my_vote: .None,
+            required: false,
+            conflicts: conflicts,
+            open_threads: 0,
+            threads_loaded: true,
+            main_contributor: contributor.clone(),
+            main_contributor_commits: 3,
+            contributors_loaded: true,
+        },
+        status: status,
+        creator: "${author}-id",
+        repo_id: "repo-${id}",
+        project_id: "proj-id",
+        head: "head-${id}",
+        mine: author == "Me",
+        auto_complete: auto,
+        reviewers: [],
+        checks: .None,
+        threads: .None,
+        my_last: .None,
+        pushed: .None,
+        closed: .None,
+    }
+}
+
+priv fn pr_test_sample() -> Vec<core.PrWatch> {
+    let reviewer: core.PrWatch = pr_test_watch(2, "Fix conflict in calendar", "Bob", "Bob", core.PrStatus.Active, false, true, true)
+    reviewer.reviewers.push(core.Reviewer {
+        person: core.Person { id: "dana-id", name: "Dana Dev", unique: "dana@example.com" },
+        vote: core.Vote.NoVote,
+        required: false,
+        declined: false,
+        me: false,
+    })
+    let list: Vec<core.PrWatch> = Vec.new<core.PrWatch>()
+    list.push(pr_test_watch(1, "Draft change", "Me", "Alice", core.PrStatus.Active, true, false, false))
+    list.push(reviewer)
+    list.push(pr_test_watch(3, "Merged work", "Me", "Carol", core.PrStatus.Completed, false, false, false))
+    list.push(pr_test_watch(4, "Abandoned work", "Bob", "Alice", core.PrStatus.Abandoned, false, false, false))
+    list
+}
+
+priv fn pr_test_kept(list: [core.PrWatch], f: PrListFilters) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.new<u32>()
+    for w in list {
+        if PrListFilters.matches(f, w) {
+            ids.push(w.pr.id)
+        }
+    }
+    ids
+}
+
+test "the default pr list keeps active rows and status filters are or like" {
+    let list: Vec<core.PrWatch> = pr_test_sample()
+    assert pr_test_kept(list, pr_test_filters([])?) == [1, 2]
+    assert pr_test_kept(list, pr_test_filters(["draft"])?) == [1]
+    assert pr_test_kept(list, pr_test_filters(["merge-conflicts"])?) == [2]
+    assert pr_test_kept(list, pr_test_filters(["auto-complete"])?) == [2]
+    assert pr_test_kept(list, pr_test_filters(["draft", "conflicts"])?) == [1, 2]
+    assert pr_test_kept(list, pr_test_filters(["completed"])?) == [3]
+    assert pr_test_kept(list, pr_test_filters(["abandoned"])?) == [4]
+    assert pr_test_kept(list, pr_test_filters(["draft,completed"])?) == [1, 3]
+    assert pr_test_kept(list, pr_test_filters(["all"])?) == [1, 2, 3, 4]
+    assert PrListFilters.needs_closed(pr_test_filters(["completed"])?)
+    assert PrListFilters.needs_closed(pr_test_filters(["abandoned"])?)
+    assert PrListFilters.needs_closed(pr_test_filters(["all"])?)
+    assert !PrListFilters.needs_closed(pr_test_filters(["draft"])?)
+    assert !PrListFilters.needs_closed(pr_test_filters([])?)
+    let all: PrListFilters = PrListFilters.new(PrListArgs { all: true })?
+    assert pr_test_kept(list, all) == [1, 2, 3, 4]
+}
+
+test "text filters of pr list combine with AND and accept repeats" {
+    let list: Vec<core.PrWatch> = pr_test_sample()
+    let query: PrListFilters = pr_test_filters(["all"])?
+    query.who.repo = ["web"]
+    assert pr_test_kept(list, query) == [2, 4]
+    query.who.repo = ["API"]
+    assert pr_test_kept(list, query) == [1, 3]
+    query.who.repo = []
+
+    query.who.creator = ["me"]
+    assert pr_test_kept(list, query) == [1, 3]
+    query.who.contributor = ["alice"]
+    assert pr_test_kept(list, query) == [1]
+    query.who.contributor = ["alice", "bob"]
+    assert pr_test_kept(list, query) == [1]
+    query.who.creator = []
+    assert pr_test_kept(list, query) == [1, 2, 4]
+    query.who.contributor = []
+    query.who.repo = ["web"]
+    assert pr_test_kept(list, query) == [2, 4]
+
+    let reviewer: PrListFilters = pr_test_filters([])?
+    reviewer.who.reviewer = ["dana"]
+    assert pr_test_kept(list, reviewer) == [2]
+    reviewer.who.reviewer = ["dana@example.com"]
+    assert pr_test_kept(list, reviewer) == [2]
+    reviewer.who.reviewer = ["nobody"]
+    assert pr_test_kept(list, reviewer).len() == 0
+}
+
+test "mine, required and search filters of pr list work" {
+    let list: Vec<core.PrWatch> = pr_test_sample()
+    list[1].pr.required = true
+    let query: PrListFilters = pr_test_filters(["all"])?
+    query.who.mine = true
+    assert pr_test_kept(list, query) == [1, 3]
+    let review: PrListFilters = pr_test_filters(["all"])?
+    review.who.to_review = true
+    assert pr_test_kept(list, review) == [2]
+
+    let search: PrListFilters = pr_test_filters(["all"])?
+    search.search = .Some("calendar")
+    assert pr_test_kept(list, search) == [2]
+    search.search = .Some("feature/1")
+    assert pr_test_kept(list, search) == [1]
+    search.search = .Some("alice")
+    assert pr_test_kept(list, search) == [1, 4]
+    search.search = .Some("merged")
+    assert pr_test_kept(list, search) == [3]
+    search.search = .Some("contoso")
+    assert pr_test_kept(list, search) == [1, 2, 3, 4]
+}

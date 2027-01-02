@@ -50,18 +50,7 @@ priv fn prt_url() -> str {
 
 priv fn prt_context(config: str, json: bool, dry: bool, yes: bool) -> Context {
     Context {
-        options: Options {
-            org: .Some("contoso"),
-            project: .Some("Alpha"),
-            account: .Some("work@example.com"),
-            team: .None,
-            config_dir: .Some(std.path.OsPath.from_str(config.clone())),
-            data_dir: .Some(std.path.OsPath.from_str(config.clone())),
-            json: json,
-            quiet: false,
-            yes: yes,
-            dry_run: dry,
-        },
+        options: Options { org: .Some("contoso"), project: .Some("Alpha"), account: .Some("work@example.com"), json: json, yes: yes, dry_run: dry, ..xt_options(config.clone()) },
         format: Format { json: json, quiet: false },
         folders: platform.Folders { config: config.clone(), data: config.clone(), old_pats: config.clone() },
         env_pat: .Some("tok-work"),
@@ -71,18 +60,10 @@ priv fn prt_context(config: str, json: bool, dry: bool, yes: bool) -> Context {
 
 /// Runs one pull request command in the layers of the test: its outcome (empty when it ended well), its standard
 /// output, and every request that was sent so far.
-priv fn prt_exec(config: str, command: PrCmd, json: bool, dry: bool, yes: bool) -> (str, str, Vec<core.HttpRequest>) needs { core.Desk, core.Connector, core.Web, core.FakeWeb, std.tasks.Tasks, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn prt_exec(config: str, move command: PrCmd, json: bool, dry: bool, yes: bool) -> (str, str, Vec<core.HttpRequest>) needs { core.Desk, core.Connector, core.Web, core.FakeWeb, core.Vault, platform.XtPipe, platform.XtCred, std.os.Libc, std.tasks.Tasks, std.sys.Env, std.sys.Tty, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.Malformed } {
     std.sys.Stdio.Capture.clear_stdout()
     let ctx: Context = prt_context(config.clone(), json, dry, yes)
-    let outcome: str = try {
-        run_prs(command, ctx)?
-        ""
-    } catch {
-        core.Problem { text } => text,
-        std.sys.IoError { .. } => "io failure",
-        std.json.Bad { .. } => "json failure",
-    }
-    Context.close(move ctx)
+    let outcome: str = xt_outcome(move ctx, Command.Pr(move command))?
     (outcome, std.sys.Stdio.Capture.stdout_text()?, core.FakeWeb.asked())
 }
 
@@ -97,21 +78,9 @@ priv fn prt_writes(asked: [core.HttpRequest]) -> Vec<core.HttpRequest> {
     out
 }
 
-/// The method and address of each request, one per line (for the messages of a failing test).
-priv fn prt_urls(asked: [core.HttpRequest]) -> str {
-    let parts: Vec<str> = []
-    for r in asked {
-        parts.push("${r.method} ${r.url}")
-    }
-    std.text.join(parts, "\n")
-}
-
 /// The body of a request as text.
 priv fn prt_body(r: core.HttpRequest) -> str {
-    match r.body.clone() {
-        .Some(bytes) => std.text.from_utf8(bytes) catch { _ => "" },
-        .None => "",
-    }
+    (r.body.clone() ?? []).into_str_lossy()
 }
 
 /// A pull request whose reviewer is the user of the reviewer tests.
@@ -133,7 +102,7 @@ priv fn prt_method_name(m: core.Method) -> str {
 /// The body of the first request with this method whose address contains `part`, or "not sent".
 priv fn prt_sent(asked: [core.HttpRequest], method: str, part: str) -> str {
     for r in asked {
-        if prt_method_name(r.method.clone()) == method && r.url.contains(part) {
+        if prt_method_name(r.method) == method && r.url.contains(part) {
             return prt_body(r.clone())
         }
     }
@@ -142,8 +111,8 @@ priv fn prt_sent(asked: [core.HttpRequest], method: str, part: str) -> str {
 
 test "pr show prints the overview as text and as json" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, _) = prt_exec(config.clone(), PrCmd.Show { id: prt_url() }, false, false, false)?
                 assert outcome == ""
@@ -165,8 +134,8 @@ test "pr show prints the overview as text and as json" {
 
 test "pr threads lists the threads as text and as json" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, _) = prt_exec(config.clone(), PrCmd.Threads { id: prt_url() }, false, false, false)?
                 assert outcome == ""
@@ -184,8 +153,8 @@ test "pr threads lists the threads as text and as json" {
 
 test "pr diff prints the unified diff of the changed files and the thread comments" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "/iterations/2/changes", reply: prt_changes() }, core.FakeRoute { part: "blobs/aaaa", reply: core.FakeReply { body: "one\n" } }, core.FakeRoute { part: "blobs/bbbb", reply: core.FakeReply { body: "two\n" } }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "/iterations/2/changes", reply: prt_changes() }, core.FakeRoute { part: "blobs/aaaa", reply: core.FakeReply { body: "one\n" } }, core.FakeRoute { part: "blobs/bbbb", reply: core.FakeReply { body: "two\n" } }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, _) = prt_exec(config.clone(), PrCmd.Diff { id: prt_url(), from: .None, to: .None, file: .None }, false, false, false)?
                 assert outcome == ""
@@ -200,8 +169,8 @@ test "pr diff prints the unified diff of the changed files and the thread commen
 
 test "pr checks prints the checks as text and as json" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, _) = prt_exec(config.clone(), PrCmd.Checks { id: prt_url() }, false, false, false)?
                 assert outcome == ""
@@ -217,8 +186,8 @@ test "pr checks prints the checks as text and as json" {
 
 test "pr builds prints the build table" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "build/builds?", reply: prt_reply("{'value': [{'id': 41, 'buildNumber': '20260201.1', 'status': 'completed', 'result': 'succeeded', 'definition': {'name': 'CI'}, '_links': {'web': {'href': 'https://dev.azure.com/contoso/Alpha/_build/results?buildId=41'}}}]}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "build/builds?", reply: prt_reply("{'value': [{'id': 41, 'buildNumber': '20260201.1', 'status': 'completed', 'result': 'succeeded', 'definition': {'name': 'CI'}, '_links': {'web': {'href': 'https://dev.azure.com/contoso/Alpha/_build/results?buildId=41'}}}]}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, _) = prt_exec(config.clone(), PrCmd.Builds { id: prt_url() }, false, false, false)?
                 assert outcome == ""
@@ -232,8 +201,8 @@ test "pr builds prints the build table" {
 
 test "pr repos and branches print their tables" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "repositories?", reply: prt_reply("{'value': [{'id': 'repo-1', 'name': 'Web App', 'defaultBranch': 'refs/heads/main', 'project': {'id': 'proj-1'}}]}") }, core.FakeRoute { part: "refs?filter", reply: prt_reply("{'value': [{'name': 'refs/heads/feat', 'objectId': 'abc123'}]}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "repositories?", reply: prt_reply("{'value': [{'id': 'repo-1', 'name': 'Web App', 'defaultBranch': 'refs/heads/main', 'project': {'id': 'proj-1'}}]}") }, core.FakeRoute { part: "refs?filter", reply: prt_reply("{'value': [{'name': 'refs/heads/feat', 'objectId': 'abc123'}]}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (repo_outcome, repo_text, _) = prt_exec(config.clone(), PrCmd.Repos, false, false, false)?
                 assert repo_outcome == ""
@@ -251,8 +220,8 @@ test "pr repos and branches print their tables" {
 
 test "pr list prints the empty table and the problems of the read" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, _) = prt_exec(config.clone(), PrCmd.List { mine: false, to_review: false, repo: [], creator: [], contributor: [], reviewer: [], status: [], all: false, search: .None, top: .None }, false, false, false)?
                 assert outcome == ""
@@ -264,10 +233,10 @@ test "pr list prints the empty table and the problems of the read" {
 
 test "a dry run of a comment sends nothing and says what it would ask" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
-                let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Comment { id: prt_url(), text: .Some("Looks good"), text_file: .None, reply: .None, file: .None, line: .None, side: "new" }, false, true, false)?
+                let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Comment { id: prt_url(), text: .Some("Looks good"), text_from: CommentTextFile { text_file: .None }, reply: .None, file: .None, line: .None, side: "new" }, false, true, false)?
                 assert outcome == ""
                 assert text.contains("Posting review comment. New push check will refuse if the PR changed.")
                 assert text.contains("Dry run: Post this comment.")
@@ -279,8 +248,8 @@ test "a dry run of a comment sends nothing and says what it would ask" {
 
 test "a dry run of abandon in json prints its data and sends nothing" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Abandon { id: prt_url() }, true, true, false)?
                 assert outcome == ""
@@ -295,8 +264,8 @@ test "a dry run of abandon in json prints its data and sends nothing" {
 }
 test "pr vote sends the vote of the signed-in account" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "reviewers/id-work", reply: prt_reply("{'vote': 10}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "reviewers/id-work", reply: prt_reply("{'vote': 10}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Vote { id: prt_url(), vote: "approve" }, false, false, true)?
                 assert outcome == ""
@@ -311,8 +280,8 @@ test "pr vote sends the vote of the signed-in account" {
 
 test "pr resolve sends the thread status" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "threads/1?", reply: prt_reply("{'id': 1, 'status': 'fixed'}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "threads/1?", reply: prt_reply("{'id': 1, 'status': 'fixed'}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Resolve { id: prt_url(), thread: 1, status: "fixed" }, false, false, true)?
                 assert outcome == ""
@@ -325,10 +294,10 @@ test "pr resolve sends the thread status" {
 
 test "pr comment posts the text as a new thread" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
-                let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Comment { id: prt_url(), text: .Some("Looks good"), text_file: .None, reply: .None, file: .None, line: .None, side: "new" }, false, false, true)?
+                let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Comment { id: prt_url(), text: .Some("Looks good"), text_from: CommentTextFile { text_file: .None }, reply: .None, file: .None, line: .None, side: "new" }, false, false, true)?
                 assert text.contains("Posting review comment.")
                 assert prt_sent(asked, "POST", "/threads?").contains("Looks good")
             }
@@ -338,8 +307,8 @@ test "pr comment posts the text as a new thread" {
 
 test "pr edit sends the new title" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullRequests/7?", reply: prt_pr("active", "succeeded") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullRequests/7?", reply: prt_pr("active", "succeeded") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Edit { id: prt_url(), title: .Some("New title"), description: .None, description_file: .None, target: .None, draft: false, publish: false }, false, false, true)?
                 assert outcome == ""
@@ -352,8 +321,8 @@ test "pr edit sends the new title" {
 
 test "pr abandon sends the state" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullRequests/7?", reply: prt_pr("abandoned", "succeeded") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullRequests/7?", reply: prt_pr("abandoned", "succeeded") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Abandon { id: prt_url() }, false, false, true)?
                 assert outcome == ""
@@ -366,8 +335,8 @@ test "pr abandon sends the state" {
 
 test "pr reactivate sends the state" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullrequests/7?", reply: prt_pr("abandoned", "succeeded") }, core.FakeRoute { part: "pullRequests/7?", reply: prt_pr("active", "succeeded") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullrequests/7?", reply: prt_pr("abandoned", "succeeded") }, core.FakeRoute { part: "pullRequests/7?", reply: prt_pr("active", "succeeded") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Reactivate { id: prt_url() }, false, false, true)?
                 assert outcome == ""
@@ -380,8 +349,8 @@ test "pr reactivate sends the state" {
 
 test "pr complete in json dry run lists the merge options and sends nothing" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Complete { id: prt_url(), strategy: "squash", delete_source: true, close_items: false, message: .None, auto: false }, true, true, false)?
                 assert outcome == ""
@@ -396,8 +365,8 @@ test "pr complete in json dry run lists the merge options and sends nothing" {
 
 test "pr complete sends the completed state" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullRequests/7?", reply: prt_pr("completed", "succeeded") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullRequests/7?", reply: prt_pr("completed", "succeeded") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Complete { id: prt_url(), strategy: "squash", delete_source: false, close_items: false, message: .None, auto: false }, false, false, true)?
                 assert text.contains("Complete pull request 7 as work@example.com")
@@ -409,8 +378,8 @@ test "pr complete sends the completed state" {
 
 test "pr reviewer-add sends the reviewer with the required flag" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "reviewers/id-r", reply: prt_reply("{'vote': 0, 'isRequired': true}") }, core.FakeRoute { part: "/teams?", reply: prt_reply("{'value': [{'id': 'team-1', 'name': 'Team'}]}") }, core.FakeRoute { part: "/members?", reply: prt_reply("{'value': [{'identity': {'id': 'id-r', 'displayName': 'Rae', 'uniqueName': 'rae@example.com'}}]}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "reviewers/id-r", reply: prt_reply("{'vote': 0, 'isRequired': true}") }, core.FakeRoute { part: "/teams?", reply: prt_reply("{'value': [{'id': 'team-1', 'name': 'Team'}]}") }, core.FakeRoute { part: "/members?", reply: prt_reply("{'value': [{'identity': {'id': 'id-r', 'displayName': 'Rae', 'uniqueName': 'rae@example.com'}}]}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.ReviewerAdd { id: prt_url(), person: "rae@example.com", required: true }, false, false, true)?
                 assert outcome == ""
@@ -423,8 +392,8 @@ test "pr reviewer-add sends the reviewer with the required flag" {
 
 test "pr reviewer-remove sends a delete of the reviewer" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullrequests/7?", reply: prt_pr_reviewed() }, core.FakeRoute { part: "reviewers/id-r", reply: core.FakeReply { status: 204 } }, core.FakeRoute { part: "/teams?", reply: prt_reply("{'value': [{'id': 'team-1', 'name': 'Team'}]}") }, core.FakeRoute { part: "/members?", reply: prt_reply("{'value': [{'identity': {'id': 'id-r', 'displayName': 'Rae', 'uniqueName': 'rae@example.com'}}]}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "pullrequests/7?", reply: prt_pr_reviewed() }, core.FakeRoute { part: "reviewers/id-r", reply: core.FakeReply { status: 204 } }, core.FakeRoute { part: "/teams?", reply: prt_reply("{'value': [{'id': 'team-1', 'name': 'Team'}]}") }, core.FakeRoute { part: "/members?", reply: prt_reply("{'value': [{'identity': {'id': 'id-r', 'displayName': 'Rae', 'uniqueName': 'rae@example.com'}}]}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.ReviewerRemove { id: prt_url(), person: "rae@example.com" }, false, false, true)?
                 assert outcome == ""
@@ -438,10 +407,10 @@ test "pr reviewer-remove sends a delete of the reviewer" {
 
 test "pr create sends the pull request to its repository" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "repositories/repo-1/pullrequests", reply: prt_pr("active", "succeeded") }, core.FakeRoute { part: "repositories/Web%20App", reply: prt_reply("{'id': 'repo-1', 'name': 'Web App'}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "repositories/repo-1/pullrequests", reply: prt_pr("active", "succeeded") }, core.FakeRoute { part: "repositories/Web%20App", reply: prt_reply("{'id': 'repo-1', 'name': 'Web App'}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
-                let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Create { repo: .Some("Web App"), source: .Some("feat"), target: "develop", title: .Some("Add feature"), description: .Some("Why"), description_file: .None, draft: false, reviewer: [], required_reviewer: [], work_item: [] }, false, false, true)?
+                let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Create { repo: .Some("Web App"), source: .Some("feat"), target: "develop", title: .Some("Add feature"), description: .Some("Why"), description_from: NewDescriptionFile { description_file: .None }, draft: false, reviewer: [], required_reviewer: [], work_item: [] }, false, false, true)?
                 assert outcome == ""
                 assert text.contains("Create pull request feat -> develop in contoso/Alpha/Web App as work@example.com")
                 let sent: str = prt_sent(asked, "POST", "repositories/repo-1/pullrequests")
@@ -454,10 +423,10 @@ test "pr create sends the pull request to its repository" {
 
 test "a dry run of create in json sends nothing" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "repositories/Web%20App", reply: prt_reply("{'id': 'repo-1', 'name': 'Web App'}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "repositories/Web%20App", reply: prt_reply("{'id': 'repo-1', 'name': 'Web App'}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
-                let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Create { repo: .Some("Web App"), source: .Some("feat"), target: "develop", title: .Some("Add feature"), description: .None, description_file: .None, draft: true, reviewer: [], required_reviewer: [], work_item: [] }, true, true, false)?
+                let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Create { repo: .Some("Web App"), source: .Some("feat"), target: "develop", title: .Some("Add feature"), description: .None, description_from: NewDescriptionFile { description_file: .None }, draft: true, reviewer: [], required_reviewer: [], work_item: [] }, true, true, false)?
                 assert outcome == ""
                 let value = std.json.Value.parse(text)?
                 let title: str = value.get("data")?.get("title")?.as_str() ?? ""
@@ -470,8 +439,8 @@ test "a dry run of create in json sends nothing" {
 
 test "a dry run of link says what it would ask and sends nothing" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Link { id: prt_url(), add: [5], remove: [] }, false, true, false)?
                 assert outcome == ""
@@ -484,8 +453,8 @@ test "a dry run of link says what it would ask and sends nothing" {
 }
 test "pr show rejects a word that is not a pull request" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, _) = prt_exec(config.clone(), PrCmd.Show { id: "words" }, false, false, false)?
                 assert outcome == "words is not a pull request ID or URL"
@@ -497,8 +466,8 @@ test "pr show rejects a word that is not a pull request" {
 
 test "pr vote rejects an unknown vote" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Vote { id: prt_url(), vote: "bogus" }, false, false, true)?
                 assert outcome == "unknown vote bogus"
@@ -511,8 +480,8 @@ test "pr vote rejects an unknown vote" {
 
 test "pr resolve rejects an unknown thread status" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Resolve { id: prt_url(), thread: 1, status: "bogus" }, false, false, true)?
                 assert outcome == "unknown thread status bogus"
@@ -524,8 +493,8 @@ test "pr resolve rejects an unknown thread status" {
 
 test "pr complete rejects an unknown merge strategy" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Complete { id: prt_url(), strategy: "bogus", delete_source: false, close_items: false, message: .None, auto: false }, false, false, true)?
                 assert outcome == "unknown merge strategy bogus"
@@ -537,12 +506,12 @@ test "pr complete rejects an unknown merge strategy" {
 
 test "pr comment needs a text and rejects an empty one" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
-                let (no_text, _, _) = prt_exec(config.clone(), PrCmd.Comment { id: prt_url(), text: .None, text_file: .None, reply: .None, file: .None, line: .None, side: "new" }, false, false, false)?
+                let (no_text, _, _) = prt_exec(config.clone(), PrCmd.Comment { id: prt_url(), text: .None, text_from: CommentTextFile { text_file: .None }, reply: .None, file: .None, line: .None, side: "new" }, false, false, false)?
                 assert no_text == "comment needs --text or --text-file"
-                let (empty, _, asked) = prt_exec(config.clone(), PrCmd.Comment { id: prt_url(), text: .Some("  "), text_file: .None, reply: .None, file: .None, line: .None, side: "new" }, false, false, false)?
+                let (empty, _, asked) = prt_exec(config.clone(), PrCmd.Comment { id: prt_url(), text: .Some("  "), text_from: CommentTextFile { text_file: .None }, reply: .None, file: .None, line: .None, side: "new" }, false, false, false)?
                 assert empty == "the comment is empty"
                 assert prt_writes(asked).len() == 0
             }
@@ -552,8 +521,8 @@ test "pr comment needs a text and rejects an empty one" {
 
 test "pr edit needs something to change" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Edit { id: prt_url(), title: .None, description: .None, description_file: .None, target: .None, draft: false, publish: false }, false, false, true)?
                 assert outcome == "nothing to change; pass --title, --description, --target, --draft or --publish"
@@ -566,8 +535,8 @@ test "pr edit needs something to change" {
 
 test "pr link needs work items" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Link { id: prt_url(), add: [], remove: [] }, false, false, true)?
                 assert outcome == "pass --add and/or --remove with work item IDs"
@@ -579,8 +548,8 @@ test "pr link needs work items" {
 
 test "pr abandon in text shows the question and says nothing when it is refused" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Abandon { id: prt_url() }, false, false, false)?
                 assert outcome == "not a terminal: pass --yes to confirm, or --dry-run to preview"
@@ -611,8 +580,8 @@ test "an azure devops remote names its project as the place of the create" {
 
 test "pr link sends the artifact link to each work item" {
     provide { services.Host } {
-        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "/workitems/5?", reply: prt_reply("{'id': 5, 'rev': 4, 'fields': {'System.TeamProject': 'Alpha', 'System.Title': 'Item'}}") }])), core.Connector.Route, core.Vault.Empty } {
-            let config: str = xs_temp("prt")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], prt_routes([core.FakeRoute { part: "/workitems/5?", reply: prt_reply("{'id': 5, 'rev': 4, 'fields': {'System.TeamProject': 'Alpha', 'System.Title': 'Item'}}") }])), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("prt")?
             provide { core.Desk.Live(config.clone(), .None) } {
                 let (outcome, text, asked) = prt_exec(config.clone(), PrCmd.Link { id: prt_url(), add: [5], remove: [] }, false, false, true)?
                 assert outcome == ""

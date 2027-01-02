@@ -7,6 +7,51 @@ const DIFF_BAR_W: f32 = 3.0
 const DIFF_NUM_W: f32 = 38.0
 const DIFF_CODE_PAD: f32 = 12.0
 
+/// What the owner of the viewer adds to its drawing: the sideways scroll of the code, the width of the viewer and
+/// the line of the keyboard. A width of 0 is a viewer without a sideways scroll.
+pub struct DiffLook { pub x: f32 = 0.0, pub width: f32 = 0.0, pub cursor: Option<DiffCursor> = .None }
+
+/// The room after the longest line.
+const DIFF_CODE_END: f32 = 24.0
+
+/// Whether the keyboard is on this line of a file.
+fn diff_on_cursor(look: DiffLook, path: str, side: core.Side, line: u32) -> bool {
+    match look.cursor {
+        .Some(c) => c.path == path && c.side == side && c.line == line && line > 0,
+        .None => false,
+    }
+}
+
+/// Over a line: the ring around the line of the keyboard, and the "+" of the line under the pointer or the keys, at
+/// `x`. `show` is a line with either.
+fn diff_over<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, x: f32, s: DiffState, path: str, side: core.Side, line: u32, on_cursor: bool, show: bool, theme: kit.Theme, send: |DiffAct| -> Msg) {
+    if on_cursor {
+        let ring = v.style(ui.Style { border: .Some(theme.tone.marker), border_w: 1.0 })
+        v.rect("${key}-cursor", ui.Box { style: ring, w: .Fill, h: .Fill })
+    }
+    if show && line > 0 {
+        diff_plus(mut v, "${key}-plus", x, diff_comment_range(s, path.clone(), side, line), theme, send)
+    }
+}
+
+/// How far the code of the viewer can scroll sideways.
+fn diff_most_x(look: DiffLook, blocks: [DiffBlock], split: bool, adv: f32) -> f32 {
+    let most: f32 = 0.0
+    if look.width <= 0.0 { return most }
+    for b in blocks {
+        if b.wide == 0 { continue }
+        let code = b.wide.to_f32() * adv + DIFF_CODE_PAD + DIFF_CODE_END
+        let over = if split {
+            let column = if diff_single(b.rows).is_some() { look.width } else { (look.width - 1.0) / 2.0 }
+            code - std.f32.max(0.0, column - (DIFF_BAR_W + DIFF_NUM_W))
+        } else {
+            DIFF_BAR_W + 2.0 * DIFF_NUM_W + code - look.width
+        }
+        most = std.f32.max(most, over)
+    }
+    most
+}
+
 /// The colours of one kind of line: its ground, the ground of its numbers, its bar and the ground of a changed word.
 @derive(Copy)
 struct DiffPaint { line: ui.Color, gutter: ui.Color, bar: ui.Color, word: ui.Color, number: ui.Color, changed: bool }
@@ -150,10 +195,13 @@ fn diff_number_box<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str,
     }
 }
 
-/// The code of a line: its pieces in their colours over the ground of the changed words `mark`.
-fn diff_code<Msg>(mut v: ui.View<Msg>, key: str, text: str, mark: (u64, u64), paint: DiffPaint, t: kit.Tone) {
+/// The code of a line: its pieces in their colours over the ground of the changed words `mark`, moved left by the
+/// sideways scroll. `row.inside` is the block comment that the line starts in.
+fn diff_code<Msg>(mut v: ui.View<Msg>, key: str, row: DiffRow, lang: DiffLang, x: f32, mark: (u64, u64), paint: DiffPaint, t: kit.Tone) {
+    let text = row.text.clone()
     let shown = diff_tabs(text.clone())
-    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: DIFF_LINE_H } }, |mut v| {
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack(key, ui.Box { style: clip, w: .Fill, h: .Fixed { pt: DIFF_LINE_H }, min_w: 0.0 }, |mut v| {
         let (from, to) = mark
         if to > from {
             let adv = v.measure_text("0000000000", kit.code_font()) / 10.0
@@ -163,14 +211,16 @@ fn diff_code<Msg>(mut v: ui.View<Msg>, key: str, text: str, mark: (u64, u64), pa
             v.col("word-box", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: DIFF_CODE_PAD + start.to_f32() * adv, top: 2.0, right: 0.0, bottom: 0.0 } }, |mut v| {
                 v.rect("word", ui.Box { style: word, w: .Fixed { pt: (end - start).to_f32() * adv }, h: .Fixed { pt: 17.0 } })
             })
+            v.margin_x(-x, 0.0)
         }
         v.row("pieces", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: DIFF_CODE_PAD, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
-            let pieces = diff_tokens(shown.clone())
+            let pieces = diff_tokens_in(shown.clone(), lang, row.inside)
             for k in 0..pieces.len() {
                 let ink = v.style(ui.Style { font: kit.code_font(), color: .Some(diff_ink(pieces[k].tok, t)) })
                 v.text("tok-${k}", pieces[k].text.clone(), ink)
             }
         })
+        v.margin_x(-x, 0.0)
     })
 }
 
@@ -204,12 +254,13 @@ fn diff_comment_range(s: DiffState, path: str, side: core.Side, line: u32) -> Li
 }
 
 /// One line of the viewer, unified: the bar and both numbers, then the code, on the ground of the line.
-fn diff_line_unified<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, row: DiffRow, mark: (u64, u64), path: str, theme: kit.Theme, send: |DiffAct| -> Msg) {
+fn diff_line_unified<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, row: DiffRow, mark: (u64, u64), path: str, theme: kit.Theme, send: |DiffAct| -> Msg, look: DiffLook) {
     let t = theme.tone
     let side: core.Side = if row.kind == .Removed { .Old } else { .New }
     let line: u32 = if side == .Old { row.old } else { row.new }
+    let on_cursor = diff_on_cursor(look, path, .Old, row.old) || diff_on_cursor(look, path, .New, row.new)
     let hover = v.hover_within(v.scope_id().child(key))
-    let paint = diff_paint(row.kind, theme, diff_selected(s, path, side, line), hover)
+    let paint = diff_paint(row.kind, theme, diff_selected(s, path, side, line), hover || on_cursor)
     let ground = v.style(ui.Style { bg: .Some(paint.line), clip_children: true })
     let gutter = v.style(ui.Style { bg: .Some(paint.gutter) })
     let bar = v.style(ui.Style { bg: .Some(paint.bar) })
@@ -224,17 +275,15 @@ fn diff_line_unified<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: st
                 diff_number_box(mut v, "${key}-g-no", diff_number(row.clone(), true), num, gutter, path.clone(), old_side, if old_side == .Old { row.old } else { row.new }, send)
                 diff_number_box(mut v, "${key}-g-nn", diff_number(row.clone(), false), num, gutter, path.clone(), new_side, if new_side == .New { row.new } else { row.old }, send)
             })
-            diff_code(mut v, "${key}-c", row.text.clone(), mark, paint, t)
+            diff_code(mut v, "${key}-c", row.clone(), diff_lang(path), look.x, mark, paint, t)
         })
-        if hover && line > 0 {
-            diff_plus(mut v, "${key}-plus", DIFF_BAR_W + 2.0 * DIFF_NUM_W - 10.0, diff_comment_range(s, path.clone(), side, line), theme, send)
-        }
+        diff_over(mut v, key, DIFF_BAR_W + 2.0 * DIFF_NUM_W - 10.0, s, path, side, line, on_cursor, hover || on_cursor, theme, send)
     })
     diff_hoverable(mut v)
 }
 
 /// One half of a side by side line: the bar, the number of its side and the code. A side with no line is blank.
-fn diff_half<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, cell: Option<DiffRow>, mark: (u64, u64), side: core.Side, path: str, theme: kit.Theme, send: |DiffAct| -> Msg) {
+fn diff_half<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, cell: Option<DiffRow>, mark: (u64, u64), side: core.Side, path: str, theme: kit.Theme, send: |DiffAct| -> Msg, look: DiffLook) {
     let t = theme.tone
     let Some(row) = cell else {
         let blank = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.canvas, t.ink, if theme.dark { 0.03 } else { 0.025 })) })
@@ -242,8 +291,9 @@ fn diff_half<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: Di
         return
     }
     let line: u32 = if side == .Old { row.old } else { row.new }
+    let on_cursor = diff_on_cursor(look, path, side, line)
     let hover = v.hover_within(v.scope_id().child(key))
-    let paint = diff_paint(row.kind, theme, diff_selected(s, path, side, line), hover)
+    let paint = diff_paint(row.kind, theme, diff_selected(s, path, side, line), hover || on_cursor)
     let ground = v.style(ui.Style { bg: .Some(paint.line), clip_children: true })
     let gutter = v.style(ui.Style { bg: .Some(paint.gutter) })
     let bar = v.style(ui.Style { bg: .Some(paint.bar) })
@@ -254,11 +304,9 @@ fn diff_half<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: Di
                 v.rect("bar", ui.Box { style: bar, w: .Fixed { pt: DIFF_BAR_W }, h: .Fill })
                 diff_number_box(mut v, "${key}-g-num", diff_number(row.clone(), side == .Old), num, gutter, path.clone(), side, line, send)
             })
-            diff_code(mut v, "${key}-c", row.text.clone(), mark, paint, t)
+            diff_code(mut v, "${key}-c", row.clone(), diff_lang(path), look.x, mark, paint, t)
         })
-        if hover && line > 0 {
-            diff_plus(mut v, "${key}-plus", DIFF_BAR_W + DIFF_NUM_W - 10.0, diff_comment_range(s, path.clone(), side, line), theme, send)
-        }
+        diff_over(mut v, key, DIFF_BAR_W + DIFF_NUM_W - 10.0, s, path, side, line, on_cursor, hover || on_cursor, theme, send)
     })
     diff_hoverable(mut v)
 }
@@ -316,13 +364,16 @@ fn diff_file_head<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, 
 /// The viewer: every file with its header, then its hunks and gaps when the file is open, unified or side by side.
 /// The header of the file at the top stays in view. The scroll is `s.scroll`, or the place of a pending reveal.
 /// `actions` draws the controls of a file's header (its index is the argument).
-pub fn diff_view_with<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, blocks: [DiffBlock], threads: [DiffThread], viewport_h: f32, theme: kit.Theme, actions: |mut ui.View<Msg>, u64| -> (), send: |DiffAct| -> Msg) {
+pub fn diff_view_with<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, blocks: [DiffBlock], threads: [DiffThread], viewport_h: f32, theme: kit.Theme, actions: |mut ui.View<Msg>, u64| -> (), send: |DiffAct| -> Msg, look: DiffLook) {
     let t = theme.tone
     let none = std.u64.MAX
     let shown = if s.reveal.is_some() { diff_reveal_scroll(s.clone(), blocks, threads, DIFF_LINE_H, viewport_h) } else { s.clone() }
     let items = diff_items(shown, blocks, threads)
     let most = diff_most(items, viewport_h)
     let scroll = std.f32.max(0.0, std.f32.min(shown.scroll, most))
+    let most_x = diff_most_x(look, blocks, shown.mode == .Split, v.measure_text("0000000000", kit.code_font()) / 10.0)
+    let x = std.f32.max(0.0, std.f32.min(look.x, most_x))
+    let drawn = DiffLook { x, width: look.width, cursor: look.cursor.clone() }
     // Some rows past the bottom edge are built too, as the virtual list of Rust does; the list clips them.
     let (first, end, top) = diff_window(items, scroll, viewport_h + 64.0)
     // The header of the file at the top, when it has left the view, and where it sits: the next header pushes it out.
@@ -370,20 +421,20 @@ pub fn diff_view_with<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: s
                     match single {
                         .Some(side) => {
                             if side == .Old {
-                                diff_half(mut v, "${key}-l-${i}", shown, left.clone(), lm, .Old, path.clone(), theme, send)
+                                diff_half(mut v, "${key}-l-${i}", shown, left.clone(), lm, .Old, path.clone(), theme, send, drawn)
                             } else {
-                                diff_half(mut v, "${key}-r-${i}", shown, right.clone(), rm, .New, path.clone(), theme, send)
+                                diff_half(mut v, "${key}-r-${i}", shown, right.clone(), rm, .New, path.clone(), theme, send, drawn)
                             }
                         }
                         .None => {
-                            diff_half(mut v, "${key}-l-${i}", shown, left.clone(), lm, .Old, path.clone(), theme, send)
+                            diff_half(mut v, "${key}-l-${i}", shown, left.clone(), lm, .Old, path.clone(), theme, send, drawn)
                             v.rect("${key}-divider-${i}", ui.Box { style: divider, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: DIFF_LINE_H } })
-                            diff_half(mut v, "${key}-r-${i}", shown, right.clone(), rm, .New, path.clone(), theme, send)
+                            diff_half(mut v, "${key}-r-${i}", shown, right.clone(), rm, .New, path.clone(), theme, send, drawn)
                         }
                     }
                 })
             } else {
-                diff_line_unified(mut v, row_key, shown, blocks[b].rows[it.left].clone(), diff_mark(blocks[b].rows, it.left), path.clone(), theme, send)
+                diff_line_unified(mut v, row_key, shown, blocks[b].rows[it.left].clone(), diff_mark(blocks[b].rows, it.left), path.clone(), theme, send, drawn)
             }
             i += 1
         }
@@ -394,12 +445,16 @@ pub fn diff_view_with<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: s
     })
     v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
         match ev.kind {
-            .Wheel { dy, .. } => {
-                let to = std.f32.max(0.0, std.f32.min(scroll + dy, most))
-                if to == scroll { return .Pass }
+            .Wheel { dx, dy, .. } => {
+                // Shift turns a wheel that has one direction.
+                let turned = ev.mods.shift && dx == 0.0
+                let (across, down) = if turned { (dy, 0.0f32) } else { (dx, dy) }
+                let to = std.f32.max(0.0, std.f32.min(scroll + down, most))
+                let to_x = std.f32.max(0.0, std.f32.min(x + across, most_x))
+                if to == scroll && to_x == x { return .Pass }
                 let (at_top, _, _) = diff_window(items, to, viewport_h)
                 let visible = if at_top < items.len() { blocks[items[at_top].block].path.clone() } else { "" }
-                .Send(send(DiffAct.Scroll { to, visible }))
+                .Send(send(if to_x != x { DiffAct.Pan { x: to_x, to, visible } } else { DiffAct.Scroll { to, visible } }))
             }
             _ => .Pass,
         }
@@ -408,5 +463,5 @@ pub fn diff_view_with<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: s
 
 /// The viewer without controls in the file headers.
 pub fn diff_view<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, s: DiffState, blocks: [DiffBlock], threads: [DiffThread], row_h: f32, viewport_h: f32, theme: kit.Theme, send: |DiffAct| -> Msg) {
-    diff_view_with(mut v, key, s, blocks, threads, viewport_h, theme, |mut v: ui.View<Msg>, f: u64| -> () {}, send)
+    diff_view_with(mut v, key, s, blocks, threads, viewport_h, theme, |mut v: ui.View<Msg>, f: u64| -> () {}, send, DiffLook {})
 }

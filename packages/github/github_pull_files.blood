@@ -41,15 +41,15 @@ priv fn gh_sides(hub: Hub, row: std.json.Value, base: str, new: str, limits: cor
     let status = core.text_at(row.clone(), "/status")
     let previous = core.text_at(row.clone(), "/previous_filename")
     let before = if previous.is_empty() { path.clone() } else { previous }
-    let left = if status == "added" { GhContent.Text("") } else { gh_content(hub.clone(), before, base, limits.clone(), total) }
-    let right = if status == "removed" { GhContent.Text("") } else { gh_content(hub.clone(), path.clone(), new, limits.clone(), total) }
+    let left = if status == "added" { GhContent.Text("") } else { gh_content(hub.clone(), before, base, limits, total) }
+    let right = if status == "removed" { GhContent.Text("") } else { gh_content(hub.clone(), path.clone(), new, limits, total) }
     (path, left, right)
 }
 
 /// The changed files between two commits. Ported from `files`.
 priv fn gh_files(hub: Hub, rows: [std.json.Value], base: str, new: str, limits: core.Limits, move notes: Vec<str>) -> (Vec<core.ChangedFile>, Vec<str>) needs { core.Web, std.tasks.Tasks } {
     let total = std.sync.Atomic.new(0u64)
-    let read = std.tasks.for_n_bounded(rows.len(), core.WIDTH) { i => gh_sides(hub.clone(), rows[i].clone(), base, new, limits.clone(), total) }
+    let read = std.tasks.for_n_bounded(rows.len(), core.WIDTH) { i => gh_sides(hub.clone(), rows[i].clone(), base, new, limits, total) }
     let out: Vec<core.ChangedFile> = []
     let extra_notes: Vec<str> = []
     for i in 0..read.len() {
@@ -119,20 +119,14 @@ priv fn gh_detail_now(hub: Hub, pr: core.PullRequest, range: Option<(u32, u32)>,
     let (base, rows0) = rows_result?
     let notes: Vec<str> = []
     let rows = rows0
-    if rows.len() > limits.max_files || (!whole && rows.len() >= 300) {
+    if rows.len() > limits.max_files || (!whole && rows.len() >= GH_COMPARED) {
         let shown = if limits.max_files < rows.len() { limits.max_files } else { rows.len() }
         notes.push("showing the first ${shown} changed files; there can be more")
         rows = rows.clone()
         rows.truncate(limits.max_files)
     }
     let talk_ok = talk_result.is_ok()
-    let talk = match talk_result {
-        .Ok(t) => t,
-        .Err(error) => {
-            notes = gh_noted(notes, core.AdoError.text(error))
-            GhTalk {}
-        }
-    }
+    let talk = gh_or_note(talk_result, mut notes) ?? GhTalk {}
     let pr2 = pr.clone()
     pr2.threads_loaded = talk_ok
     pr2.open_threads = gh_talk_open(talk.clone())
@@ -147,25 +141,13 @@ priv fn gh_detail_now(hub: Hub, pr: core.PullRequest, range: Option<(u32, u32)>,
     core.PrDetail { pr: pr2, files: files, threads: threads, errors: all_notes, from: from, seen: to }
 }
 
-priv fn gh_first_files(hubs: [Hub], pr: core.PullRequest, range: Option<(u32, u32)>, limits: core.Limits) -> (core.PrDetail, Hub) needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<core.PrDetail, core.AdoError> = try gh_detail_now(hub.clone(), pr.clone(), range, limits.clone())
-        match got {
-            .Ok(loaded) => return (loaded, hub.clone()),
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
 /// `range` is two pushes to compare. Without it all changes are read. Ported from `load_files`.
 pub fn gh_load_files(found: core.Import, pr: core.PullRequest, range: Option<(u32, u32)>, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
     if range is .Some((from, to)) {
         if from >= to { fail core.problem("Choose an older push on the left.") }
     }
     let hubs = gh_readers(found, core.PullRequest.key(pr.clone()).place)?
-    let (loaded, hub) = gh_first_files(hubs, pr.clone(), range, limits)?
+    let (loaded, hub) = gh_first(hubs, { hub => try gh_detail_now(hub, pr.clone(), range, limits) })?
     if !hub.is_me(pr.account.clone()) && !pr.account.is_empty() {
         let with_note = gh_noted(loaded.errors.clone(), "read with ${hub.login}; ${pr.account} could not read it")
         core.PrDetail { errors: with_note, ..loaded }

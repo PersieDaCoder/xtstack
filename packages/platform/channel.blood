@@ -4,6 +4,15 @@ namespace platform
 
 /// The longest line that is read: no request or reply is near this size.
 const CHANNEL_LONGEST: u64 = 1048576
+/// How long the app waits for the next bytes of a caller, and for room to write its reply, in milliseconds.
+const CALLER_PATIENCE_MS: u64 = 5000
+/// How long `xtstack gui` waits for the next bytes of a reply, in milliseconds.
+const CALL_PATIENCE_MS: u64 = (core.WAIT_SECS + 15) * 1000
+/// The most that one write gives to the socket: a socket that says it has room takes this much and does not wait.
+const CHANNEL_PIECE: u64 = 1024
+/// The line that brings the window of the running app to the front, and the reply to it.
+pub const RAISE_LINE: str = "raise"
+pub const RAISE_REPLY: str = "ok"
 
 /// Why a channel call failed. `Missing`: no app listens there (not found or refused). `InUse`: another app has the address.
 @derive(Show, Eq)
@@ -47,10 +56,25 @@ fn with_end(line: str) -> Vec<u8> {
     b.into_vec()
 }
 
-/// The reply of one line, read up to its end. The end is not part of the text.
-pub fn read_line_from(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { ChannelError } {
+/// Waits until the socket can read or write (`events`). False when nothing happens for `patience_ms`.
+fn channel_ready(fd: i32, events: i16, patience_ms: u64) -> bool needs { std.os.Libc } {
+    let wait = std.num.min(patience_ms, 2000000000).to_i64().to_i32()
+    loop {
+        let one = std.os.poll_batch(fd, events)
+        match try std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), wait) {
+            .Ok(n) => return n > 0,
+            // A signal ended the wait early: wait again.
+            .Err(e) => if e.code != std.os.EINTR { return false },
+        }
+    }
+}
+
+/// The reply of one line, read up to its end. The end is not part of the text. Fails when nothing comes for
+/// `patience_ms`.
+pub fn read_line_from(fd: std.os.Fd, patience_ms: u64 = CALL_PATIENCE_MS) -> str needs { std.sys.Fs, std.os.Libc } fails { ChannelError } {
     let line = std.bytes.Bytes.new()
     loop {
+        if !channel_ready(fd.borrow().raw_fd(), std.os.POLLIN, patience_ms) { fail ChannelError { kind: .Failed, text: "the app did not answer in time" } }
         let one = std.bytes.Bytes.with_capacity(1)
         let got = std.sys.Fs.read_some_max(fd, mut one, 1) catch { e => fail ChannelError { kind: .Failed, text: "the app did not answer: $e" } }
         if got == 0 { fail ChannelError { kind: .UnexpectedEof, text: "the message is not complete" } }
@@ -62,10 +86,22 @@ pub fn read_line_from(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { Channel
     line.to_str() catch { _ => fail ChannelError { kind: .Failed, text: "the message is not text" } }
 }
 
+/// Writes one line, with its end. Fails when the other side takes nothing for `patience_ms`.
+fn write_line_to(fd: std.os.Fd, line: str, patience_ms: u64) -> () needs { std.sys.Fs, std.os.Libc } fails { ChannelError } {
+    let bytes = with_end(line)
+    let at: u64 = 0
+    while at < bytes.len() {
+        if !channel_ready(fd.borrow().raw_fd(), std.os.POLLOUT, patience_ms) { fail ChannelError { kind: .Failed, text: "the line did not go out in time" } }
+        let end = std.num.min(at + CHANNEL_PIECE, bytes.len())
+        std.sys.Fs.write_all(fd, bytes.view_of()[at..end]) catch { e => fail ChannelError { kind: .Failed, text: "the line did not go out: $e" } }
+        at = end
+    }
+}
+
 /// Sends one line on an open channel, and reads the reply.
-pub fn call_on(fd: std.os.Fd, line: str) -> str needs { std.sys.Fs } fails { ChannelError } {
-    std.sys.Fs.write_all(fd, with_end(line)) catch { e => fail ChannelError { kind: .Failed, text: "the line did not go out: $e" } }
-    read_line_from(fd)?
+pub fn call_on(fd: std.os.Fd, line: str, patience_ms: u64 = CALL_PATIENCE_MS) -> str needs { std.sys.Fs, std.os.Libc } fails { ChannelError } {
+    write_line_to(fd, line, patience_ms)?
+    read_line_from(fd, patience_ms)?
 }
 
 /// Sends one line to the app at `at` and returns its reply.
@@ -75,6 +111,15 @@ pub fn channel_call(at: ChannelAddress, line: str) -> str needs { std.sys.Fs, st
     let reply = try call_on(fd, line)
     let _ = try std.sys.Fs.close(move fd)
     reply?
+}
+
+/// Asks the app at `at` to show its window. False when it did not answer, as an app of an older version.
+pub fn channel_raise(at: ChannelAddress) -> bool needs { std.sys.Fs, std.os.Libc, XtPipe } {
+    let got: Result<str, ChannelError> = try channel_call(at, RAISE_LINE)
+    match got {
+        .Ok(reply) => reply == RAISE_REPLY,
+        .Err(_) => false,
+    }
 }
 
 /// True when an app listens at `at`.
@@ -90,11 +135,11 @@ pub fn channel_is_live(at: ChannelAddress) -> bool needs { std.os.Libc, std.sys.
 }
 
 /// Gives the answer of one connection: reads its line, writes the reply, and closes it.
-pub fn serve_connection(move fd: std.os.Fd, answer: (str) -> str) -> () needs { std.sys.Fs } {
-    let asked = try read_line_from(fd)
+pub fn serve_connection(move fd: std.os.Fd, answer: (str) -> str, patience_ms: u64 = CALLER_PATIENCE_MS) -> () needs { std.sys.Fs, std.os.Libc } {
+    let asked = try read_line_from(fd, patience_ms)
     if asked is .Ok(text) {
         let reply = answer(text)
-        let _ = try std.sys.Fs.write_all(fd, with_end(reply))
+        let _ = try write_line_to(fd, reply, patience_ms)
     }
     let _ = try std.sys.Fs.close(move fd)
 }

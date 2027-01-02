@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds fonts/xtstack-icons.ttf and ../icon_codes.blood for the kit.
+"""Builds fonts/xtstack-icons.ttf and ../icon_codes_tests.blood for the kit.
 
 The icons are read from the Rust sources of the app with regular expressions (no Rust toolchain):
   crates/xtstack-kit/src/icons.rs      carbon(...) / glyph(...) / Icon { ... } statics
@@ -36,7 +36,7 @@ RUNE_GLYPHS = os.environ.get(
     os.path.expanduser("~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/fe9b5cf/crates/rune-kit-core/src/tokens/glyphs.rs"),
 )
 FONT_PATH = os.path.join(HERE, "xtstack-icons.ttf")
-CODES_PATH = os.path.join(KIT, "icon_codes.blood")
+CODES_PATH = os.path.join(KIT, "icon_codes_tests.blood")
 
 GLYPH_BASE = 0xE000
 BOT_BODY_BASE = 0xE100
@@ -347,7 +347,7 @@ def write_codes(codes):
         "",
         "/// The code points that have a glyph in the icon font, read from its cmap: the glyphs of the",
         "/// enum, the mascot bodies and eyes, and the app mark accent.",
-        "pub fn icon_font_codepoints() -> Vec<u32> {",
+        "fn icon_font_codepoints() -> Vec<u32> {",
         "    let out: Vec<u32> = Vec.new()",
     ]
     for c in codes:

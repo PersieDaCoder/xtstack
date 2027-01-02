@@ -1,0 +1,68 @@
+namespace checks
+
+// The findings of `blood lint --dead`, the lint of the language: each warning, each definition that nothing uses, and
+// each one that only tests use. The last kind is a part of the app that works in its tests and is connected to nothing.
+
+/// The programs. What none of them reaches is dead.
+priv const ENTRIES: [str; 4] = ["app.main", "xtcli.main", "shots.main", "checks.main"]
+
+/// Why the lint gave no report.
+pub struct NoReport {
+    pub why: str
+}
+
+/// Runs the lint in the folder of the workspace, and gives its report as JSON.
+pub fn run_lint() -> str needs { std.sys.Process } fails { NoReport } {
+    let cmd = std.sys.command("blood")
+    cmd.args = ["--json", "lint", "--dead"].to_vec()
+    for entry in ENTRIES {
+        cmd.args.push("--entry")
+        cmd.args.push(entry.clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch { e => fail NoReport { why: "blood lint did not start: $e" } }
+    if !out.stdout.starts_with("{") { fail NoReport { why: "blood lint gave no report: ${out.stderr}" } }
+    out.stdout
+}
+
+/// What the report holds against the sources. Advice does not count. A definition that stands for tests on purpose says
+/// so in its line: `// allow only_tests: reason`.
+pub fn lint_breaks(report: str, files: [Source]) -> Vec<Finding> fails { NoReport } {
+    let value = std.json.Value.parse(report) catch { _ => fail NoReport { why: "the report of blood lint is not JSON" } }
+    let .Some(dead) = value.get_view("dead") else { fail NoReport { why: "the report of blood lint has no list of dead code" } }
+    let out: Vec<Finding> = []
+    for item in members(value, "findings") {
+        if text_of(item, "severity") == "advice" { continue }
+        let .Some(span) = item.get_view("span") else { continue }
+        out.push(Finding { path: text_of(span.to_owned(), "file"), line: line_of(span.to_owned()), rule: text_of(item, "rule"), message: text_of(item, "message") })
+    }
+    for item in members(dead.to_owned(), "dead") {
+        out.push(Finding { path: text_of(item, "file"), line: line_of(item), rule: "dead", message: "nothing uses ${text_of(item, "name")}" })
+    }
+    for item in members(dead.to_owned(), "test_only") {
+        let path = text_of(item, "file")
+        for file in files {
+            if file.path == path && !file.is_test() { note(mut out, file, line_of(item), "only_tests", "only tests use ${text_of(item, "name")}: it is connected to nothing") }
+        }
+    }
+    out
+}
+
+priv fn members(value: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if value.get_view(name) is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+        }
+    }
+    out
+}
+
+priv fn text_of(value: std.json.Value, name: str) -> str {
+    let .Some(member) = value.get_view(name) else { return "" }
+    member.as_str() ?? ""
+}
+
+priv fn line_of(value: std.json.Value) -> u32 {
+    let .Some(member) = value.get_view("line") else { return 1 }
+    (member.as_u64() ?? 1).to_u32()
+}

@@ -12,7 +12,7 @@ pub fn jira_write(found: core.Import, write: core.Write, reviewed: i64) -> core.
     if core.now_ms() - reviewed > core.REVIEW_LIFETIME_MS { fail core.WriteError.Expired }
     match write {
         core.Write.Update(patch) => {
-            jira_check_shape(patch.clone())?
+            core.plan_checked(try core.ItemPatch.check_shape(patch.clone()))?
             let s = jira_pen(found.clone(), patch.place.clone())?
             let sent = jira_send(s, patch.clone())?
             core.Receipt.Item { item: sent.0, notes: sent.1 }
@@ -40,17 +40,9 @@ pub fn jira_write(found: core.Import, write: core.Write, reviewed: i64) -> core.
         // The app promises that a deleted item can come back. In Jira it is gone for good.
         core.Write.Delete { .. } => fail jira_setup("Jira has no Recycle Bin: a deleted issue cannot come back. Delete it in Jira if you are sure."),
         core.Write.Restore(_) => fail jira_setup("Jira has no Recycle Bin: a deleted issue cannot come back. Delete it in Jira if you are sure."),
-        core.Write.UploadFile { .. } => fail jira_setup(core.has_no(core.Provider.Jira, "file upload")),
-        core.Write.AttachFiles { .. } => fail jira_setup(core.has_no(core.Provider.Jira, "file upload")),
-        _ => fail jira_setup(core.has_no(core.Provider.Jira, "pull requests")),
-    }
-}
-
-/// The patch is checked against its shape before anything is read.
-priv fn jira_check_shape(patch: core.ItemPatch) fails { core.WriteError } {
-    match try core.ItemPatch.check_shape(patch) {
-        .Ok(_) => {},
-        .Err(e) => fail core.WriteError.from_plan(e),
+        core.Write.UploadFile { .. } => fail jira_setup(core.has_no(provider(), "file upload")),
+        core.Write.AttachFiles { .. } => fail jira_setup(core.has_no(provider(), "file upload")),
+        _ => fail jira_setup(core.has_no(provider(), "pull requests")),
     }
 }
 
@@ -67,10 +59,10 @@ priv fn jira_pen(found: core.Import, place: core.Project) -> Site needs { core.W
     let mine: Option<core.Connection> = .None
     for c in found.connections.clone() {
         let account_ok = match c.account.clone() {
-            .Some(a) => a.eq_ignore_ascii_case(place.account.clone()),
+            .Some(a) => a.eq_ignore_ascii_case(place.account),
             .None => false,
         }
-        if mine.is_none() && c.org.eq_ignore_ascii_case(place.org.clone()) && account_ok { mine = .Some(c.clone()) }
+        if mine.is_none() && c.org.eq_ignore_ascii_case(place.org) && account_ok { mine = .Some(c.clone()) }
     }
     let connection = match mine {
         .Some(c) => c,
@@ -139,7 +131,7 @@ priv fn jira_write_or_fail(s: Site, method: core.Method, path: str, body: Option
 priv fn jira_run(s: Site, steps: Vec<JiraStep>, done: Vec<str>) needs { core.Web } fails { core.WriteError } {
     let saved = done.clone()
     for step in steps {
-        let sent = try s.client.write(step.method.clone(), step.path.clone(), step.body.clone(), "save issue")
+        let sent = try s.client.write(step.method, step.path.clone(), step.body.clone(), "save issue")
         match sent {
             .Ok(_) => {
                 if !saved.contains(step.name.clone()) { saved.push(step.name.clone()) }
@@ -212,8 +204,8 @@ priv fn jira_send(s: Site, patch: core.ItemPatch) -> (core.WorkItem, Vec<str>) n
     let after = JiraBefore { fields: jira_named_fields(shape.clone(), now_item.clone(), now.clone()), issue: now.clone() }
     let notes: Vec<str> = []
     for edit in patch.edits.clone() {
-        if !jira_kept(s.clone(), shape.clone(), before.clone(), after.clone(), edit.clone())? {
-            let shown = jira_shown_now(after.clone(), edit.field.clone())
+        if !jira_kept(s, shape, before, after, edit.clone())? {
+            let shown = jira_shown_now(after, edit.field.clone())
             notes.push("Jira saved another value for ${edit.field}: ${shown}")
         }
     }
@@ -288,23 +280,7 @@ priv fn jira_history_since(s: Site, id: u32, rev: u32) -> Vec<std.json.Value> ne
         },
         .Err(_) => {},
     }
-    let sorted: Vec<std.json.Value> = []
-    for entry in out {
-        let when = jira_moment(core.text_at(entry.clone(), "created"))
-        let at = sorted.len()
-        while at > 0 && jira_moment(core.text_at(sorted[at - 1].clone(), "created")) > when { at -= 1 }
-        sorted = jira_insert_value(sorted, at, entry.clone())
-    }
-    sorted
-}
-
-priv fn jira_insert_value(move items: Vec<std.json.Value>, at: u64, move value: std.json.Value) -> Vec<std.json.Value> {
-    let out: Vec<std.json.Value> = []
-    for i in 0..items.len() {
-        if i == at { out.push(value.clone()) }
-        out.push(items[i].clone())
-    }
-    if at >= items.len() { out.push(value) }
+    out.sort_by_key({ entry => jira_moment(core.text_at(entry.clone(), "created")) })
     out
 }
 
@@ -326,12 +302,8 @@ priv fn jira_add_change(move changes: Vec<core.ServerChange>, name: str, before:
     for c in changes.clone() {
         if c.field == name { return changes }
     }
-    let current = ""
-    for pair in now {
-        if pair.0 == name { current = pair.1.clone() }
-    }
     let out = changes
-    out.push(core.ServerChange { field: name.clone(), before: before.clone(), now: current, mine: jira_mine_of(edits, name) })
+    out.push(core.ServerChange { field: name.clone(), before: before.clone(), now: jira_pair_text(now, name), mine: jira_mine_of(edits, name) })
     out
 }
 
@@ -348,9 +320,9 @@ priv fn jira_stale(s: Site, shape: Shape, issue: std.json.Value, server: core.Wo
             let label: Option<str> = match jira_moved_name(named.clone()) {
                 .Some(n) => .Some(n),
                 .None => {
-                    if shape.start.clone() == .Some(id.clone()) {
+                    if shape.start == .Some(id.clone()) {
                         .Some(core.FIELD_START)
-                    } else if jira_custom(shape.clone(), id.clone()) is .Some(c) {
+                    } else if jira_custom(shape, id.clone()) is .Some(c) {
                         .Some(c.id.clone())
                     } else {
                         .None
@@ -362,7 +334,7 @@ priv fn jira_stale(s: Site, shape: Shape, issue: std.json.Value, server: core.Wo
                 let shown_before = if field_name == core.FIELD_REMAINING || field_name == core.FIELD_ESTIMATE {
                     jira_seconds_hours(from.clone())
                 } else if field_name == core.FIELD_PRIORITY {
-                    let rank = jira_rank_text_of(shape.clone(), from.clone())
+                    let rank = jira_rank_text(shape, from.clone())
                     rank ?? old.clone()
                 } else if field_name == core.FIELD_TAGS {
                     std.text.join(old.split_whitespace(), "; ")
@@ -371,12 +343,12 @@ priv fn jira_stale(s: Site, shape: Shape, issue: std.json.Value, server: core.Wo
                 } else {
                     old.clone()
                 }
-                changes = jira_add_change(changes.clone(), field_name.clone(), .Some(shown_before), now.clone(), edits.clone())
+                changes = jira_add_change(changes.clone(), field_name.clone(), .Some(shown_before), now, edits)
             }
         }
     }
     for e in edits.clone() {
-        changes = jira_add_change(changes.clone(), e.field.clone(), .None, now.clone(), edits.clone())
+        changes = jira_add_change(changes.clone(), e.field.clone(), .None, now, edits)
     }
     let by = match jira_last_entry(history.clone()) {
         .Some(entry) => match core.value_at(entry.clone(), "author") {
@@ -392,14 +364,6 @@ priv fn jira_stale(s: Site, shape: Shape, issue: std.json.Value, server: core.Wo
     core.WriteError.Stale(core.Stale { server: server.clone(), assignee, by, when: server.changed.clone(), changes })
 }
 
-/// The place of a priority, as the text of its number, when the id is one of the site.
-priv fn jira_rank_text_of(shape: Shape, id: str) -> Option<str> {
-    for i in 0..shape.priorities.len() {
-        if shape.priorities[i].id == id { return .Some("${i + 1}") }
-    }
-    .None
-}
-
 /// The value of a field of the issue by name, or nothing.
 priv fn jira_pair_text(now: Vec<(str, str)>, name: str) -> str {
     for pair in now {
@@ -413,9 +377,9 @@ priv fn jira_update_many(found: core.Import, patches: Vec<core.ItemPatch>, befor
     if patches.is_empty() { fail core.WriteError.from_plan(core.PlanError.NoChanges) }
     let sites: Vec<(core.Project, Site)> = []
     for patch in patches.clone() {
-        jira_check_shape(patch.clone())?
+        core.plan_checked(try core.ItemPatch.check_shape(patch.clone()))?
         if !sites.any({ pair => pair.0 == patch.place }) {
-            sites.push((patch.place.clone(), jira_pen(found.clone(), patch.place.clone())?))
+            sites.push((patch.place.clone(), jira_pen(found, patch.place.clone())?))
         }
     }
     core.Receipt.Items(core.each(patches, before.clone(), { patch => try jira_lost_patch(sites.clone(), patch) }, { patch => try jira_send_patch(sites.clone(), patch) })?)
@@ -444,7 +408,7 @@ priv fn jira_lost_patch(sites: Vec<(core.Project, Site)>, patch: core.ItemPatch)
     let now = JiraBefore { fields: jira_named_fields(shape.clone(), read.1.clone(), read.0.clone()), issue: read.0.clone() }
     let all_there = true
     for e in patch.edits.clone() {
-        if !jira_has(s.clone(), shape.clone(), now.clone(), e.clone()) { all_there = false }
+        if !jira_has(s, shape, now, e.clone()) { all_there = false }
     }
     if read.1.rev != patch.rev && patch.links.is_empty() && all_there { .Some(read.1.clone()) } else { .None }
 }
@@ -464,7 +428,7 @@ priv fn jira_check_new(shape: Shape, new: core.NewItem) fails { core.WriteError 
         .Err(e) => fail core.WriteError.from_plan(e),
     }
     for edit in new.edits.clone() {
-        if !jira_takes_html(shape.clone(), edit.clone()) { fail core.WriteError.from_plan(core.PlanError.BadField(edit.field.clone())) }
+        if !jira_takes_html(shape, edit.clone()) { fail core.WriteError.from_plan(core.PlanError.BadField(edit.field.clone())) }
     }
 }
 
@@ -473,7 +437,7 @@ priv fn jira_create(s: Site, items: Vec<core.NewItem>, before: Vec<core.Row<core
     if items.is_empty() { fail core.WriteError.from_plan(core.PlanError.NoChanges) }
     if !before.is_empty() && before.len() != items.len() { fail core.WriteError.from_plan(core.PlanError.Rows) }
     let shape = jira_shape_of(s.clone())?
-    for new in items.clone() { jira_check_new(shape.clone(), new.clone())? }
+    for new in items.clone() { jira_check_new(shape, new.clone())? }
     let made: Vec<u32> = []
     for row in before.clone() {
         if core.Row.done(row.clone()) is .Some(item) { made.push(item.id) }
@@ -487,7 +451,7 @@ priv fn jira_create(s: Site, items: Vec<core.NewItem>, before: Vec<core.Row<core
             continue
         }
         if old is core.Row.Unsure(_) {
-            let looked: Result<Option<core.WorkItem>, core.WriteError> = try jira_find_made(s.clone(), shape.clone(), items[i].clone(), made.clone())
+            let looked: Result<Option<core.WorkItem>, core.WriteError> = try jira_find_made(s, shape, items[i].clone(), made.clone())
             match looked {
                 .Ok(.Some(item)) => {
                     made.push(item.id)
@@ -502,7 +466,7 @@ priv fn jira_create(s: Site, items: Vec<core.NewItem>, before: Vec<core.Row<core
                 },
             }
         }
-        let made_now: Result<core.WorkItem, core.WriteError> = try jira_create_one(s.clone(), shape.clone(), items[i].clone())
+        let made_now: Result<core.WorkItem, core.WriteError> = try jira_create_one(s, shape, items[i].clone())
         match made_now {
             .Ok(item) => {
                 made.push(item.id)
@@ -623,11 +587,11 @@ priv fn jira_find_made(s: Site, shape: Shape, new: core.NewItem, made: Vec<u32>)
     let jql = "${site_in_project(s.clone())} AND reporter = currentUser() AND created >= -1d${words} ORDER BY created DESC"
     let found = jira_sure_search(s.clone(), jql.clone(), jira_shape_fields(shape.clone(), []), JIRA_LOOKED, "look for the new issue")?
     for issue in found.issues {
-        let same_parent = jira_parent_of(s.clone(), issue.clone()) == new.parent
+        let same_parent = jira_parent_of(s, issue.clone()) == new.parent
         let same_title = core.text_at(issue.clone(), "fields/summary") == new.title.trim()
         let same_kind = core.text_at(issue.clone(), "fields/issuetype/name").eq_ignore_ascii_case(new.kind.trim())
         if same_parent && same_title && same_kind {
-            if jira_work_item(s.clone(), shape.clone(), issue.clone()) is .Some(item) {
+            if jira_work_item(s, shape, issue.clone()) is .Some(item) {
                 if !made.contains(item.id) { return .Some(item) }
             }
         }

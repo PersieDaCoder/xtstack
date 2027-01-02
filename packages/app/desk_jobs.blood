@@ -102,6 +102,29 @@ pub fn desk_job(move job: gui.Effect) -> DeskStep needs { ui.desktop.Host } {
     }
 }
 
+/// Whether `url` is a page where a token is made (see `core.token_page`).
+priv fn is_token_page(url: str) -> bool {
+    url.ends_with("/_usersSettings/tokens") || url.ends_with("/-/user_settings/personal_access_tokens")
+        || url == core.token_page("github:owner/repo") || url == core.token_page("jira:site")
+}
+
+/// What the user reads when the browser did not open. A page of a release or of a token is named, so that the user can
+/// type it, as in the Rust app.
+pub fn link_trouble(url: str, reason: str) -> str {
+    if url.starts_with(core.RELEASES_PAGE) { return "The browser did not open (${reason}). Go to ${url}" }
+    if is_token_page(url) { return "The browser did not open. Go to ${url}" }
+    "The browser did not open."
+}
+
+/// Opens a link in the browser. The answer comes back only when it failed.
+pub fn open_replies(url: str) -> Vec<gui.HostReply> needs { std.sys.Env, std.sys.Process } {
+    if platform.open_link(url) is .Err(reason) { [gui.HostReply.Trouble(link_trouble(url, reason))] } else { [] }
+}
+
+/// Whether the browser is opened by a worker. PowerShell needs a second to start, and `xdg-open` may wait for the
+/// browser that it starts: the window would stand still.
+pub fn opens_on_worker(os: std.os.Os) -> bool { !(os is .MacOs) }
+
 /// The same effects with the programs of the system, for a system without the calls, and the links. It waits for the
 /// program, and PowerShell alone needs a second to start, so the window's thread must not do it.
 pub fn program_job(job: gui.Effect) -> Vec<gui.HostReply> needs { std.sys.Env, std.sys.Process } {
@@ -115,7 +138,7 @@ pub fn program_job(job: gui.Effect) -> Vec<gui.HostReply> needs { std.sys.Env, s
             let _ = platform.show_notice(TEST_TITLE, TEST_BODY)
             []
         },
-        .OpenUrl(url) => if platform.open_link(url) is .Err(text) { [gui.HostReply.Trouble(text.clone())] } else { [] },
+        .OpenUrl(url) => open_replies(url),
         // A large picture needs some time to read.
         .ReadPicture { id, bytes } => [gui.HostReply.Rasters { id: id.clone(), sizes: gui.read_rasters(bytes) }],
         .PickFiles { ticket, many } => picked_replies(ticket, platform.pick_paths(if many { .Many } else { .One }, ATTACH_TITLE, "")),
@@ -125,12 +148,31 @@ pub fn program_job(job: gui.Effect) -> Vec<gui.HostReply> needs { std.sys.Env, s
 }
 
 /// What the clipboard holds. A picture costs time to read, so a paste of words does not read one unless `any` says so.
-pub fn pasted_now(sh: ui.Window, any: bool) -> gui.Pasted needs { ui.WindowHost, ui.desktop.Host } {
+pub fn pasted_now(sh: ui.Window, any: bool) -> gui.Pasted needs { ui.WindowHost, ui.desktop.Host, std.sys.Process } {
     let text = sh.clipboard_read() ?? ""
-    let files: Vec<str> = ui.desktop.clipboard_read_files() catch { _ => [] }
+    // `ui.desktop` has no files and no pictures on Linux: the programs of the desktop read them there.
+    let linux = std.os.target() is .Linux
+    let files: Vec<str> = if linux { platform.linux_clipboard_files() } else { ui.desktop.clipboard_read_files() catch { _ => [] } }
     let look = files.is_empty() && (any || text.trim().is_empty())
-    let image: Option<Vec<u8>> = if look { ui.desktop.clipboard_read_png() catch { _ => .None } } else { .None }
+    let image: Option<Vec<u8>> = if !look { .None } else if linux { platform.linux_clipboard_png() } else { ui.desktop.clipboard_read_png() catch { _ => .None } }
     gui.Pasted { text, image, files }
+}
+
+/// The banner that Linux gets for an effect, or `.None` for another effect.
+pub fn linux_banner(job: gui.Effect) -> Option<platform.Banner> {
+    match job {
+        .Notify(event) => {
+            let note = toast(event)
+            .Some(platform.Banner { name: note.identifier ?? "", title: note.title.clone(), body: note.body.clone() })
+        },
+        .TestBanner => .Some(platform.Banner { name: "test", title: TEST_TITLE, body: TEST_BODY }),
+        _ => .None,
+    }
+}
+
+/// Opens what the banner of `name` is about.
+pub fn Stage.open_banner(mut st: Stage, mut scene: ui.Scene<gui.Msg>, name: str) {
+    if clicked(name, st.app.dash.told) is .Some(found) { st.send(mut scene, .Host(.OpenEvent { target: found.0.clone(), thread: found.1 })) }
 }
 
 /// Opens what the user clicked in the banners of the system.
@@ -138,7 +180,7 @@ pub fn Stage.take_clicks(mut st: Stage, mut scene: ui.Scene<gui.Msg>) needs { ui
     loop {
         let name = ui.desktop.poll_notification_click() catch { _ => return }
         let .Some(banner) = name else { return }
-        if clicked(banner, st.app.dash.told) is .Some(found) { st.send(mut scene, .Host(.OpenEvent { target: found.0.clone(), thread: found.1 })) }
+        st.open_banner(mut scene, banner)
     }
 }
 

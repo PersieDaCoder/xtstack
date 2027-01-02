@@ -71,7 +71,7 @@ priv fn gh_reviewers(hub: Hub, node: std.json.Value) -> Vec<core.Reviewer> {
         let login = gh_login_of(gh_part(review.clone(), "/author"))
         let seen = false
         for r in out.clone() {
-            if core.same_text(r.person.id.clone(), login.clone()) { seen = true }
+            if core.same_text(r.person.id.clone(), login) { seen = true }
         }
         if !seen {
             let vote = gh_vote(core.text_at(review, "/state"))
@@ -119,7 +119,7 @@ pub fn gh_pull(hub: Hub, node: std.json.Value) -> Option<(core.PullRequest, GhEx
     let threads = core.value_at(node.clone(), "/reviewThreads/nodes")
     let creator = gh_login_of(gh_part(node.clone(), "/author"))
     let open_threads: u32 = 0
-    if threads.clone() is .Some(list) {
+    if threads is .Some(list) {
         for t in core.list_at(list.to_owned(), "") {
             if core.value_at(t, "/isResolved") is .Some(v) && v.as_bool() == .Some(false) { open_threads += 1 }
         }
@@ -234,7 +234,7 @@ pub fn gh_find(hub: Hub, searches: [GhSearch], with: GhWith, operation: str) -> 
         keys.push("q${at}")
         values.push(std.json.Value.Str { value: "repo:${owner}/${name} is:pr ${searches[at].words} sort:updated-desc" })
         heads = "${heads},$$q${at}:String!"
-        parts = "${parts} s${at}:search(type:ISSUE,query:$$q${at},first:50){nodes{...Pull}}"
+        parts = "${parts} s${at}:search(type:ISSUE,query:$$q${at},first:${gh_page()}){nodes{...Pull}}"
         at += 1
     }
     let query = "query($$owner:String!,$$name:String!${heads}){repository(owner:$$owner,name:$$name){databaseId}${parts}} fragment Pull on PullRequest{${gh_fields(with)}}"
@@ -248,9 +248,9 @@ pub fn gh_find(hub: Hub, searches: [GhSearch], with: GhWith, operation: str) -> 
     let seen_ids: Vec<u32> = []
     let k: u64 = 0
     while k < searches.len() {
-        let nodes = core.list_at(data.clone(), "/s${k}/nodes")
+        let nodes = core.list_at(data, "/s${k}/nodes")
         for node in nodes {
-            if gh_pull(hub.clone(), node) is .Some((pr, extra0)) {
+            if gh_pull(hub, node) is .Some((pr, extra0)) {
                 let search = searches[k].clone()
                 if seen_ids.contains(pr.id) {
                     // Already found by an earlier search: it only gains the reviewed mark.
@@ -267,7 +267,7 @@ pub fn gh_find(hub: Hub, searches: [GhSearch], with: GhWith, operation: str) -> 
                 if search.asks_me && !extra.reviewers.any({ r => r.me }) {
                     // Only a team of yours was asked.
                     let reviewers = extra.reviewers.clone()
-                    reviewers.push(core.Reviewer { person: gh_person(hub.login.clone()), vote: .NoVote, required: true, declined: false, me: true })
+                    reviewers.push(core.Reviewer { person: gh_person(hub.login), vote: .NoVote, required: true, declined: false, me: true })
                     let pr3 = core.PullRequest { my_vote: .Some(.NoVote), required: true, ..pr2 }
                     found.push((pr3, GhExtra { reviewers: reviewers, repo_id: repo_id.clone(), ..extra }))
                     flags.push(extra.reviewed || search.reviewed)
@@ -312,8 +312,8 @@ pub fn gh_by_number(hub: Hub, ids: [u32]) -> Vec<(core.PullRequest, GhExtra)> ne
     }
     let out: Vec<(core.PullRequest, GhExtra)> = []
     for id in ids {
-        if core.value_at(data.clone(), "/p${id}") is .Some(p) {
-            if gh_pull(hub.clone(), p.to_owned()) is .Some((pr, extra)) {
+        if core.value_at(data, "/p${id}") is .Some(p) {
+            if gh_pull(hub, p.to_owned()) is .Some((pr, extra)) {
                 out.push((pr, GhExtra { repo_id: repo_id.clone(), ..extra }))
             }
         }
@@ -321,45 +321,39 @@ pub fn gh_by_number(hub: Hub, ids: [u32]) -> Vec<(core.PullRequest, GhExtra)> ne
     out
 }
 
-/// The commits of some pull requests, read in pages of 50.
-pub fn gh_commit_lists(hub: Hub, ids: [u32]) -> Vec<(u32, Vec<core.CommitInfo>)> needs { core.Web } fails { core.AdoError } {
-    let out: Vec<(u32, Vec<core.CommitInfo>)> = []
-    let start: u64 = 0
-    while start < ids.len() {
-        let end = if start + 50 < ids.len() { start + 50 } else { ids.len() }
-        let chunk: Vec<u32> = []
-        let k = start
-        while k < end {
-            chunk.push(ids[k])
-            k += 1
+/// The ids in rows of at most `size`, in their order.
+priv fn gh_chunks(ids: [u32], size: u64) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    let chunk: Vec<u32> = []
+    for id in ids {
+        chunk.push(id)
+        if chunk.len() == size {
+            out.push(chunk.clone())
+            chunk.clear()
         }
-        let (data, _) = gh_numbered(hub.clone(), chunk.clone(), gh_commits_part(), "read pull request commits")?
-        for id in chunk {
-            if core.value_at(data.clone(), "/p${id}") is .Some(n) {
-                if n.is_object() { out.push((id, gh_commits(n.to_owned()))) }
-            }
-        }
-        start = end
     }
+    if !chunk.is_empty() { out.push(chunk) }
     out
 }
 
-priv fn gh_first_commit_lists(hubs: [Hub], ids: [u32]) -> Vec<(u32, Vec<core.CommitInfo>)> needs { core.Web } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<(u32, Vec<core.CommitInfo>)>, core.AdoError> = try gh_commit_lists(hub.clone(), ids)
-        match got {
-            .Ok(all) => return all,
-            .Err(error) => why.push(core.AdoError.text(error)),
+/// The commits of some pull requests, read in pages of 50.
+pub fn gh_commit_lists(hub: Hub, ids: [u32]) -> Vec<(u32, Vec<core.CommitInfo>)> needs { core.Web } fails { core.AdoError } {
+    let out: Vec<(u32, Vec<core.CommitInfo>)> = []
+    for chunk in gh_chunks(ids, gh_page()) {
+        let (data, _) = gh_numbered(hub, chunk.clone(), gh_commits_part(), "read pull request commits")?
+        for id in chunk {
+            if core.value_at(data, "/p${id}") is .Some(n) {
+                if n.is_object() { out.push((id, gh_commits(n.to_owned()))) }
+            }
         }
     }
-    fail core.problem(gh_join_unique(why))
+    out
 }
 
 /// The main contributor of each pull request of one organization, read with the first reader that answers.
 priv fn gh_contributor_rows(found: core.Import, place: core.Project, ids: Vec<u32>) -> Vec<(u32, Option<core.Contributor>)> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
     let hubs = gh_readers(found, place)?
-    let all = gh_first_commit_lists(hubs, ids)?
+    let (all, _) = gh_first(hubs, { hub => try gh_commit_lists(hub, ids) })?
     let out: Vec<(u32, Option<core.Contributor>)> = []
     for row in all {
         out.push((row.0, core.main_contributor(row.1)))
@@ -377,7 +371,7 @@ pub fn gh_contributors(found: core.Import, keys: [core.PrKey]) -> Vec<core.Contr
     for o in orgs {
         let ids: Vec<u32> = []
         for k in keys {
-            if core.same_text(k.place.org.clone(), o.place.org.clone()) { ids.push(k.id) }
+            if core.same_text(k.place.org.clone(), o.place.org) { ids.push(k.id) }
         }
         groups.push(ids)
     }
@@ -387,7 +381,7 @@ pub fn gh_contributors(found: core.Import, keys: [core.PrKey]) -> Vec<core.Contr
         let at: u64 = 0
         let k: u64 = 0
         while k < orgs.len() {
-            if core.same_text(orgs[k].place.org.clone(), key.place.org.clone()) { at = k; break }
+            if core.same_text(orgs[k].place.org.clone(), key.place.org) { at = k; break }
             k += 1
         }
         let got = results[at].clone()

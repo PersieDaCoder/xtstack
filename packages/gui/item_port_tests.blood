@@ -1,0 +1,258 @@
+/// The places where the Item screen and the Rust app differed.
+namespace gui
+
+priv fn port_story(item: core.WorkItem) -> bool { item.kind == "User Story" && item.state == "Active" }
+
+/// Selects the first two items of one project.
+priv fn port_mark_two(mut app: App) {
+    let first = app.items[0].clone()
+    app.marked.insert(app.item_key(0u64))
+    for i in 1..app.items.len() {
+        if app.items[i].org == first.org && app.items[i].project == first.project {
+            app.marked.insert(app.item_key(i))
+            return
+        }
+    }
+    assert false
+}
+
+priv fn port_pad(p: Page, pad: Pad) -> str { p.seat.app.pad_field(pad).unwrap_or(ui.TextField {}).value.clone() }
+
+/// Puts a picture of the clipboard into a pad.
+priv fn port_paste(mut p: Page, pad: Pad) {
+    let _ = p.seat.app.paste_into(pad, Pasted { image: .Some([1u8, 2u8, 3u8]) }, mut p.seat.tx)
+    p.settle()
+}
+
+/// The HTML that the comment of the open item goes out with.
+priv fn port_comment(mut p: Page) -> str {
+    p.click("comment-add")
+    p.click("plan-confirm")
+    let .UploadFile { .. } = flow_last(p) else { assert false }
+    let url = "https://dev.azure.com/x/_apis/wit/attachments/1"
+    flow_answer(mut p, .Ok(.File(core.FileRef { url, name: "shot.png", size: 1u64 })))
+    let .Comment { html, .. } = flow_last(p) else { assert false }
+    html
+}
+
+test "a picture pasted into a typed description stays after the next key" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(port_story)
+        let pad: Pad = .Body(.Description, 0u64)
+        page.click("description-edit")
+        page.typed(" Seen: ")
+        port_paste(mut page, pad)
+        assert port_pad(page, pad).ends_with(" Seen: screenshot-20261225-090000.png")
+        page.typed("!")
+        let html = kit.rich_to_html(item_doc(page.seat.app, pad))
+        assert html.contains(" Seen: <img src=\"local:1\" alt=\"screenshot-20261225-090000.png\">!")
+        let sent = kit.Rich.source(flow_draft(page).description.clone())
+        assert !sent.contains("![")
+    }
+}
+
+test "a picture in a comment goes to the caret, and goes out as a picture" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("comment-new")
+        page.typed("ab")
+        page.press(.Left)
+        port_paste(mut page, .Comment)
+        assert port_pad(page, .Comment) == "ascreenshot-20261225-090000.pngb"
+        assert port_comment(mut page) == "<p>a<img src=\"https://dev.azure.com/x/_apis/wit/attachments/1\" alt=\"screenshot-20261225-090000.png\">b</p>"
+    }
+}
+
+test "text typed before a picture keeps the picture" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("comment-new")
+        port_paste(mut page, .Comment)
+        page.press(.Home)
+        page.typed("s")
+        assert port_pad(page, .Comment) == "sscreenshot-20261225-090000.png"
+        assert port_comment(mut page).starts_with("<p>s<img src=\"https://dev.azure.com/")
+    }
+}
+
+test "files dropped on the Files section open the same review as Attach files" {
+    provide { std.sys.Clock.Fixed } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/drop")?
+            std.sys.Fs.write("/drop/notes.txt", std.bytes.of_str("notes"))?
+            let page = flow_page(flow_mine)
+            let files = page.rect("item-files")
+            let (x, y) = (files.x + files.w / 2.0, files.y + files.h / 2.0)
+            assert item_drop_msg(page.seat.app, page.scene, ["/drop/notes.txt"], x, files.y - 40.0).is_none()
+            let .Some(drop) = item_drop_msg(page.seat.app, page.scene, ["/drop/notes.txt"], x, y) else { assert false }
+            page.send(drop)
+            page.seat.app.read_file_orders(mut page.seat.tx)
+            page.settle()
+            let .Some(plan) = page.seat.app.plan.clone() else { assert false }
+            assert plan.title == "Attach files" && plan.button == "Attach 1 file"
+            assert item_drop_msg(page.seat.app, page.scene, ["/drop/notes.txt"], x, y).is_none()
+        }
+    }
+}
+
+test "the date of an item is cut between letters, and a short one stays" {
+    provide { std.sys.Clock.Fixed } {
+        let item = App.demo().items[0].clone()
+        item.start_date = .Some("123456789é12")
+        item.finish_date = .Some("2026")
+        let d = Draft.new(item)
+        assert d.start.value == "123456789" && d.finish.value == "2026"
+    }
+}
+
+test "a title is counted in letters, not in bytes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = App.demo()
+        let d = Draft.new(app.items[0].clone())
+        d.title = field_of(port_letters(200))
+        assert Draft.problem_in(d.clone(), .Title, app.today).is_none()
+        d.title = field_of(port_letters(256))
+        assert Draft.problem_in(d, .Title, app.today) == .Some("The title has more than 255 characters.")
+        let split = Split { parent: "x", rows: [SplitRow { title: field_of(port_letters(200)), hours: field_of("1") }] }
+        assert Split.problem(split).is_none()
+    }
+}
+
+priv fn port_letters(count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count { out.push("é") }
+    out
+}
+
+test "one letter with a mark is not two letters of a name" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("pick-assignee")
+        page.typed("é")
+        assert page.says("Type two letters of the name.")
+        let place = core.Project { org: "north-demo", project: "Orchard", account: "alex.demo@example.com" }
+        assert picker_people_note(page.seat.app, place, "é") == "Type two letters of a name."
+    }
+}
+
+test "a text that lost a part with formats cannot be sent" {
+    provide { std.sys.Clock.Fixed } {
+        let app = App.demo()
+        let item = app.items[0].clone()
+        item.description_html = "<p>a</p><table><tr><td>x</td></tr></table>"
+        let d = Draft.new(item)
+        assert Draft.problem(d.clone(), app.today).is_none()
+        // An edit that lost the part that the app keeps as it is.
+        let words = d.description.pieces[0].clone()
+        kit.RichDoc.type_text(mut words.doc, "b")
+        d.description.pieces = [words]
+        assert Draft.problem(d, app.today) == .Some("This text has formatting that the app cannot send without a loss. Undo the last change, or edit it in the browser.")
+    }
+}
+
+test "the button of the review gives the keyboard back to the field that asked for the review" {
+    provide { std.sys.Clock.Fixed } {
+        let app = App.demo()
+        let tx = Tx {}
+        for i in 0..app.items.len() {
+            if flow_mine(app.items[i].clone()) {
+                app.select_item(i, mut tx)
+                app.open_item(i, mut tx)
+                break
+            }
+        }
+        let page = Page.sized(app, 1440.0, 1800.0)
+        page.click("edit-remaining")
+        page.cmd(.Char { ch: 'a' })
+        page.typed("7")
+        page.cmd(.Enter)
+        page.click("review-confirm")
+        assert !page.has("review-confirm")
+        assert page.focused("edit-remaining")
+    }
+}
+
+test "Page Down and Page Up ask for a page of the item" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let pane = "item-main-${page.seat.app.item_key(page.seat.app.selected_index() ?? 0)}"
+        assert page.has(pane)
+        page.press(.PageDown)
+        page.press(.PageUp)
+        assert page.seat.tx.scrolls == [(pane.clone(), true), (pane, false)]
+    }
+}
+
+test "the More menu names the keys of Copy link" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        page.click("more-actions")
+        assert page.says(if std.os.target_os() == 1 { "\u{21E7}\u{2318}C" } else { "Ctrl+Shift+C" })
+    }
+}
+
+test "the picture of a person is asked for where the item names the person" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(flow_mine)
+        let name = flow_item(page).assigned_to.clone()
+        let header: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 2u8].to_vec()
+        page.seat.app.keep_avatar(name.clone(), header, mut page.seat.tx)
+        page.send(Msg.Tick)
+        want_pictures(mut page.seat.app, page.scene, mut page.seat.tx)
+        let asked = false
+        for effect in page.seat.tx.effects {
+            if effect is .ReadPicture { id, .. } {
+                if id == "avatar:${name.lower()}" { asked = true }
+            }
+        }
+        assert asked
+    }
+}
+
+test "Change fields under the table opens the form for the selected items" {
+    provide { std.sys.Clock.Fixed } {
+        let app = flow_app(port_story)
+        app.screen = .Work
+        port_mark_two(mut app)
+        let page = Page.sized(app, 1440.0, 900.0)
+        page.click("marks-change")
+        assert page.seat.app.many.is_some()
+    }
+}
+
+test "Change fields names the selected item that has unsent changes" {
+    provide { std.sys.Clock.Fixed } {
+        let app = flow_app(port_story)
+        app.screen = .Work
+        port_mark_two(mut app)
+        let first = app.item_key(0u64)
+        app.parked.insert(first.clone(), port_renamed(app.items[0].clone()))
+        app.selected = .None
+        app.draft = .None
+        let tx = Tx {}
+        app.open_many(mut tx)
+        assert app.many.is_none()
+        assert app.notice == .Some("${first} has unsent changes. Send or undo them first.")
+    }
+}
+
+priv fn port_renamed(item: core.WorkItem) -> Draft {
+    let d = Draft.new(item)
+    d.title = field_of("Another title")
+    d
+}
+
+test "the x of a text change puts the text of the item back on the screen" {
+    provide { std.sys.Clock.Fixed } {
+        let page = flow_page(port_story)
+        let pad: Pad = .Body(.Description, 0u64)
+        let before = port_pad(page, pad)
+        page.click("description-edit")
+        page.typed("Added words ")
+        assert port_pad(page, pad).contains("Added words")
+        page.click("review-changes")
+        page.click("drop-change-description")
+        assert port_pad(page, pad) == before
+        assert !page.says("Added words")
+    }
+}

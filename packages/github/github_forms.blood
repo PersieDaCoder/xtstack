@@ -30,49 +30,49 @@ pub fn gh_relation(move rel: str, issue: std.json.Value) -> core.Relation {
     }
 }
 
+/// The value of a part that was read on its own. A failed part leaves its reason in the notes, once.
+priv fn gh_or_note<T>(move part: Result<T, core.AdoError>, mut notes: Vec<str>) -> Option<T> {
+    match part {
+        .Ok(value) => .Some(value),
+        .Err(error) => {
+            let line = core.AdoError.text(error)
+            if !notes.contains(line.clone()) { notes.push(line.clone()) }
+            .None
+        },
+    }
+}
+
+/// The comments, the parent and the children of an issue, read at the same time. `meanwhile` runs on this task.
+priv fn gh_family<T>(hub: Hub, issue: std.json.Value, id: u32, meanwhile: () -> T from {}) -> (Result<Vec<core.ItemComment>, core.AdoError>, Result<Option<std.json.Value>, core.AdoError>, Result<Vec<std.json.Value>, core.AdoError>, T) needs { core.Web, std.tasks.Tasks } {
+    let count: u32 = core.number_at(issue.clone(), "/comments") ?? 0
+    let has_children = match core.value_at(issue, "/sub_issues_summary/total") {
+        .Some(total) => total.as_u64() != .Some(0),
+        .None => true,
+    }
+    scope {
+        let comments_task = fork { gh_item_comments(hub.clone(), id, count)? }
+        let parent_task = fork { gh_parent_of(hub.clone(), id)? }
+        let children_task = fork { if has_children { gh_children_of(hub.clone(), id)? } else { gh_no_values() } }
+        let own = meanwhile()
+        let comments = std.tasks.Task.join(move comments_task)
+        let parent = std.tasks.Task.join(move parent_task)
+        let children = std.tasks.Task.join(move children_task)
+        (comments, parent, children, own)
+    }
+}
+
 /// The issue with its fields for the form. `None`: the issue is a pull request.
 priv fn gh_form_now(hub: Hub, id: u32) -> Option<core.ItemForm> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
     let issue = gh_raw_issue(hub.clone(), id)?
     let .Some(item) = gh_work_item(hub.clone(), issue.clone()) else { return .None }
     let notes: Vec<str> = []
-    let count: u32 = core.number_at(issue.clone(), "/comments") ?? 0
-    let has_children = match core.value_at(issue.clone(), "/sub_issues_summary/total") {
-        .Some(total) => total.as_u64() != .Some(0),
-        .None => true,
+    let (comments, parent, children, _) = gh_family(hub.clone(), issue.clone(), id, { => () })
+    let comment_rows: Vec<core.ItemComment> = gh_or_note(comments, mut notes) ?? []
+    let parent_rows: Vec<std.json.Value> = match gh_or_note(parent, mut notes) {
+        .Some(.Some(found)) => [found],
+        _ => [],
     }
-    let (comments, parent, children) = scope {
-        let comments_task = fork { gh_item_comments(hub.clone(), id, count)? }
-        let parent_task = fork { gh_parent_of(hub.clone(), id)? }
-        let children_task = fork { if has_children { gh_children_of(hub.clone(), id)? } else { gh_no_values() } }
-        let comments = std.tasks.Task.join(move comments_task)
-        let parent = std.tasks.Task.join(move parent_task)
-        let children = std.tasks.Task.join(move children_task)
-        (comments, parent, children)
-    }
-    let comment_rows: Vec<core.ItemComment> = match comments {
-        .Ok(rows) => rows,
-        .Err(error) => {
-            notes = gh_noted(notes, core.AdoError.text(error))
-            []
-        }
-    }
-    let parent_rows: Vec<std.json.Value> = match parent {
-        .Ok(found) => match found {
-            .Some(p) => [p],
-            .None => [],
-        },
-        .Err(error) => {
-            notes = gh_noted(notes, core.AdoError.text(error))
-            []
-        }
-    }
-    let child_rows: Vec<std.json.Value> = match children {
-        .Ok(rows) => rows,
-        .Err(error) => {
-            notes = gh_noted(notes, core.AdoError.text(error))
-            []
-        }
-    }
+    let child_rows: Vec<std.json.Value> = gh_or_note(children, mut notes) ?? []
     let relations: Vec<core.Relation> = []
     for p in parent_rows { relations.push(gh_relation(gh_parent_rel(), p)) }
     for c in child_rows { relations.push(gh_relation(core.ItemRel.name(core.ItemRel.Child), c)) }
@@ -84,7 +84,7 @@ priv fn gh_form_now(hub: Hub, id: u32) -> Option<core.ItemForm> needs { core.Web
         notes.push("Also assigned to ${std.text.join(others, ", ")}. A new assignee takes the place of ${item.assigned_to} only.")
     }
     let markdown: Vec<str> = []
-    if editable(core.text_at(issue.clone(), "/body")).is_none() { markdown.push("System.Description".clone()) }
+    if editable(core.text_at(issue.clone(), "/body")).is_none() { markdown.push("System.Description") }
     let pairs: Vec<(str, str)> = [
         ("System.WorkItemType", item.kind.clone()),
         ("System.Title", item.title.clone()),
@@ -112,9 +112,9 @@ priv fn gh_form_now(hub: Hub, id: u32) -> Option<core.ItemForm> needs { core.Web
 
 /// The form of an issue, read with the first reader that answers. Ported from `load_form`.
 pub fn gh_load_form(found: core.Import, wanted: core.ItemRef) -> core.ItemForm needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
-    let place = core.Project { org: wanted.org.clone(), project: wanted.project.clone(), account: wanted.account.clone() }
+    let place = core.ItemRef.as_project(wanted.clone())
     let hubs = gh_readers(found, place)?
-    let (form, hub) = gh_first_form(hubs, wanted.id)?
+    let (form, hub) = gh_first(hubs, { hub => try gh_form_now(hub, wanted.id) })?
     let .Some(made) = form else { fail core.problem("${wanted.id} is a pull request, not an issue.") }
     let notes = made.notes.clone()
     let with_note = if !hub.is_me(wanted.account.clone()) && !wanted.account.is_empty() {
@@ -125,16 +125,22 @@ pub fn gh_load_form(found: core.Import, wanted: core.ItemRef) -> core.ItemForm n
     core.ItemForm { notes: with_note, ..made }
 }
 
-priv fn gh_first_form(hubs: [Hub], id: u32) -> (Option<core.ItemForm>, Hub) needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+/// Reads with each sign-in until one answers, and says who did. When none does, it fails with every reason.
+priv fn gh_first<T>(hubs: [Hub], read: (Hub) -> Result<T, core.AdoError> from {}) -> (T, Hub) needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
     let why: Vec<str> = []
     for hub in hubs {
-        let got: Result<Option<core.ItemForm>, core.AdoError> = try gh_form_now(hub.clone(), id)
-        match got {
-            .Ok(form) => return (form, hub.clone()),
+        match read(hub.clone()) {
+            .Ok(value) => return (value, hub.clone()),
             .Err(error) => why.push(core.AdoError.text(error)),
         }
     }
     fail core.problem(gh_join_unique(why))
+}
+
+/// Reads with the first sign-in of the place that answers.
+priv fn gh_read_first<T>(found: core.Import, place: core.Project, read: (Hub) -> Result<T, core.AdoError> from {}) -> T needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let (value, _) = gh_first(gh_readers(found, place)?, read)?
+    value
 }
 
 /// Joins the texts with "; ", and a text that repeats the one before it is written once (as `dedup`).
@@ -257,25 +263,13 @@ pub fn gh_current(all: [GhMilestone], today: core.Day) -> Vec<core.Sprint> {
     out
 }
 
-priv fn gh_first_plan(hubs: [Hub]) -> (Vec<GhMilestone>, Hub) needs { core.Web } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<GhMilestone>, core.AdoError> = try gh_milestones(hub.clone())
-        match got {
-            .Ok(all) => return (all, hub.clone()),
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
 /// The sprints and the kinds of a place. Ported from `load_plan`.
 pub fn gh_load_plan(found: core.Import, place: core.Project) -> core.Reply needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
     let hubs = gh_readers(found, place)?
-    let (all, hub) = gh_first_plan(hubs)?
+    let (all, hub) = gh_first(hubs, { hub => try gh_milestones(hub) })?
     let notes: Vec<str> = []
     if all.is_empty() {
-        notes.push("This repository has no milestones. Make one on GitHub to plan with it.".clone())
+        notes.push("This repository has no milestones. Make one on GitHub to plan with it.")
     }
     let sprints: Vec<core.Sprint> = []
     for m in all { sprints.push(m.sprint.clone()) }
@@ -296,24 +290,12 @@ pub fn gh_item_set(hub: Hub, issues: [std.json.Value], move notes: Vec<str>) -> 
     let items: Vec<core.WorkItem> = []
     let rows: Vec<(u32, Option<u32>)> = []
     for issue in issues {
-        if gh_work_item(hub.clone(), issue.clone()) is .Some(item) {
-            rows.push((item.id, gh_parent_id(hub.clone(), issue.clone())))
+        if gh_work_item(hub, issue.clone()) is .Some(item) {
+            rows.push((item.id, gh_parent_id(hub, issue.clone())))
             items.push(item.clone())
         }
     }
     core.ItemSet { items: items, rows: rows, reader: hub.login.clone(), notes: notes }
-}
-
-priv fn gh_first_issues(hubs: [Hub], number: u32) -> (Vec<std.json.Value>, Hub) needs { core.Web } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<std.json.Value>, core.AdoError> = try gh_issues(hub.clone(), "state=all&milestone=${number}", "list issues of the milestone")
-        match got {
-            .Ok(issues) => return (issues, hub.clone()),
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
 }
 
 /// The items of a sprint, read with the first reader that answers. Ported from `load_sprint_items`.
@@ -327,7 +309,7 @@ pub fn gh_load_sprint_items(found: core.Import, place: core.Project, sprint: cor
         }
         .None => fail core.problem("${sprint.name} is not a milestone of GitHub."),
     }
-    let (issues, hub) = gh_first_issues(hubs, number)?
+    let (issues, hub) = gh_first(hubs, { hub => try gh_issues(hub, "state=all&milestone=${number}", "list issues of the milestone") })?
     core.Reply.Items(gh_item_set(hub, issues, []))
 }
 
@@ -360,7 +342,7 @@ pub fn gh_people(hub: Hub, wanted: str) -> Vec<core.Person> needs { core.Web } f
     let out: Vec<core.Person> = []
     for login in logins {
         let p = gh_person(login)
-        if p.unique.lower().contains(needle.clone()) { out.push(p.clone()) }
+        if p.unique.lower().contains(needle) { out.push(p.clone()) }
     }
     out
 }
@@ -460,7 +442,7 @@ pub fn gh_builds(hub: Hub, key: core.PrKey) -> Vec<core.BuildInfo> needs { core.
 pub fn gh_kind(hub: Hub, wanted: str) -> core.KindInfo needs { core.Web } {
     let known = gh_kinds(hub)
     for k in known {
-        if core.same_text(k.name.clone(), wanted.clone()) { return k.clone() }
+        if core.same_text(k.name.clone(), wanted) { return k.clone() }
     }
     core.KindInfo { name: wanted.clone(), ..gh_kind_info(gh_issue()) }
 }

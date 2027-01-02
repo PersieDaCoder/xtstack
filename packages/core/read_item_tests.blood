@@ -4,18 +4,12 @@ priv fn it_identity_route() -> FakeRoute {
     FakeRoute { part: "connectionData", reply: FakeReply { body: items_json("{'authenticatedUser': {'id': 'id-work', 'providerDisplayName': 'Work', 'properties': {'Account': {'$$value': 'work@example.com'}}}}") } }
 }
 
-priv fn it_found() -> Import {
-    let list: Vec<Connection> = []
-    list.push(Connection { key: "a-work", org: "contoso", project: "Alpha", token: Secret.new("tok-work"), account: .Some("work@example.com") })
-    Import { connections: list }
-}
-
 priv fn it_wanted(move account: str) -> ItemRef {
     ItemRef { org: "contoso", project: "Alpha One", account, id: 7, kind: "Task", title: "seven", state: "New", assigned_to: "", remaining: .None }
 }
 
 priv fn it_join(parts: [str]) -> str {
-    let s: str = "".clone()
+    let s: str = ""
     for p in parts { s.push(p) }
     s
 }
@@ -50,7 +44,7 @@ priv fn it_comments_json() -> str {
 }
 
 priv fn it_updates_json() -> str {
-    let s: str = "{'value': [".clone()
+    let s: str = "{'value': ["
     s.push("{'id': 1, 'revisedBy': {'displayName': 'A'}, 'revisedDate': '2026-02-01T00:00:00Z', 'fields': {'System.State': {'newValue': 'New'}, 'System.ChangedDate': {'newValue': '2026-01-31T00:00:00Z'}}},")
     s.push("{'id': 2, 'revisedBy': {'displayName': 'B'}, 'revisedDate': '2026-02-02T00:00:00Z', 'fields': {'System.Rev': {'oldValue': 1, 'newValue': 2}, 'System.ChangedDate': {'newValue': '2026-02-01T00:00:00Z'}}},")
     s.push("{'id': 3, 'revisedBy': {'displayName': 'C'}, 'revisedDate': '9999-01-01T00:00:00Z', 'fields': {'System.State': {'oldValue': 'New', 'newValue': 'Active'}, 'System.AssignedTo': {'newValue': {'displayName': 'Dev Person'}}, 'Microsoft.VSTS.Scheduling.RemainingWork': {'oldValue': 4.0, 'newValue': 2.5}, 'System.Description': {'oldValue': '<p>a</p>', 'newValue': '<p>b</p>'}, 'System.ChangedDate': {'newValue': '2026-02-03T00:00:00Z'}}, 'relations': {'added': [{'rel': 'Hyperlink'}]}}")
@@ -72,15 +66,22 @@ priv fn it_parent_is(r: ItemRef, id: u32, kind: str, title: str, assigned: str) 
     r.id == id && r.kind == kind && r.title == title && r.assigned_to == assigned
 }
 
-test "an item loads with its family, links, comments and history" {
-    provide { std.tasks.PoolTasks, Web.Fake([], [
+/// The replies that load item 7, with the given ones for its comments and its linked items.
+priv fn it_item_routes(move comments: FakeReply, move linked: FakeReply) -> Vec<FakeRoute> {
+    [
         it_identity_route(),
         FakeRoute { part: "workitems/7?", reply: FakeReply { body: items_json(it_full_item()) } },
-        FakeRoute { part: "workItems/7/comments", reply: FakeReply { body: items_json(it_comments_json()) } },
+        FakeRoute { part: "workItems/7/comments", reply: comments },
         FakeRoute { part: "workItems/7/updates", reply: FakeReply { body: items_json(it_updates_json()) } },
-        FakeRoute { part: "workitemsbatch", reply: FakeReply { body: items_json(it_batch_json()) } },
-    ]) } {
-        let detail = load_item_detail_with(it_found(), it_wanted("work@example.com"))?
+        FakeRoute { part: "workitemsbatch", reply: linked },
+    ].to_vec()
+}
+
+test "an item loads with its family, links, comments and history" {
+    let comments = FakeReply { body: items_json(it_comments_json()) }
+    let linked = FakeReply { body: items_json(it_batch_json()) }
+    provide { std.tasks.PoolTasks, Web.Fake([], it_item_routes(comments, linked)) } {
+        let detail = load_item_detail_with(work_found(), it_wanted("work@example.com"))?
         assert detail.item.id == 7
         assert detail.item.rev == 4
         assert detail.item.description_html == "<p>full text</p>"
@@ -123,14 +124,8 @@ priv fn it_link_is_address_with(l: ItemLink, part: str) -> bool {
 }
 
 test "a failed part is named and the rest still loads" {
-    provide { std.tasks.PoolTasks, Web.Fake([], [
-        it_identity_route(),
-        FakeRoute { part: "workitems/7?", reply: FakeReply { body: items_json(it_full_item()) } },
-        FakeRoute { part: "workItems/7/comments", reply: FakeReply { status: 403 } },
-        FakeRoute { part: "workItems/7/updates", reply: FakeReply { body: items_json(it_updates_json()) } },
-        FakeRoute { part: "workitemsbatch", reply: FakeReply { status: 403 } },
-    ]) } {
-        let detail = load_item_detail_with(it_found(), it_wanted("work@example.com"))?
+    provide { std.tasks.PoolTasks, Web.Fake([], it_item_routes(FakeReply { status: 403 }, FakeReply { status: 403 })) } {
+        let detail = load_item_detail_with(work_found(), it_wanted("work@example.com"))?
         assert detail.history.len() == 2
         assert detail.children.len() == 2
         assert (detail.children[0].id, detail.children[1].id) == (8, 9)
@@ -142,18 +137,18 @@ test "a failed part is named and the rest still loads" {
 
 test "an unreadable item names the account, the organization and the id" {
     provide { std.tasks.PoolTasks, Web.Fake([], [it_identity_route()]) } {
-        let r: Result<ItemDetail, Problem> = try load_item_detail_with(it_found(), it_wanted("work@example.com"))
+        let r: Result<ItemDetail, Problem> = try load_item_detail_with(work_found(), it_wanted("work@example.com"))
         assert r.is_err()
         let text = r.err() ?? problem("")
         assert text.text.contains("7") && text.text.contains("contoso") && text.text.contains("work@example.com")
         let other = ItemRef { org: "unknown", ..it_wanted("work@example.com") }
-        let r2: Result<ItemDetail, Problem> = try load_item_detail_with(it_found(), other)
+        let r2: Result<ItemDetail, Problem> = try load_item_detail_with(work_found(), other)
         assert (r2.err() ?? problem("")).text.contains("unknown")
     }
 }
 
 priv fn item_updates_json() -> str {
-    let s: str = "{'value': [".clone()
+    let s: str = "{'value': ["
     s.push("{'id': 1, 'revisedBy': {'displayName': 'A'}, 'revisedDate': '2026-02-01T00:00:00Z', 'fields': {'System.State': {'newValue': 'New'}, 'System.ChangedDate': {'newValue': '2026-01-31T00:00:00Z'}}},")
     s.push("{'id': 2, 'revisedBy': {'displayName': 'B'}, 'revisedDate': '2026-02-02T00:00:00Z', 'fields': {'System.Rev': {'oldValue': 1, 'newValue': 2}, 'System.ChangedDate': {'newValue': '2026-02-01T00:00:00Z'}}},")
     s.push("{'id': 3, 'revisedBy': {'displayName': 'C'}, 'revisedDate': '9999-01-01T00:00:00Z', 'fields': {'System.State': {'oldValue': 'New', 'newValue': 'Active'}, 'System.AssignedTo': {'newValue': {'displayName': 'Dev Person'}}, 'Microsoft.VSTS.Scheduling.RemainingWork': {'oldValue': 4.0, 'newValue': 2.5}, 'System.Description': {'oldValue': '<p>a</p>', 'newValue': '<p>b</p>'}, 'System.ChangedDate': {'newValue': '2026-02-03T00:00:00Z'}}, 'relations': {'added': [{'rel': 'Hyperlink'}]}}")
@@ -175,13 +170,13 @@ test "a link to a pull request, a commit, a branch or a file is understood" {
 test "a related item is read, a remote link is not an item" {
     let related = items_json("{'rel': 'System.LinkTypes.Related', 'url': 'https://dev.azure.com/contoso/_apis/wit/workItems/20'}")
     let remote = items_json("{'rel': 'System.LinkTypes.Remote.Related', 'url': 'https://dev.azure.com/fabrikam/_apis/wit/workItems/5'}")
-    assert linked_item(std.json.Value.parse(related) catch { _ => std.json.Value.Null }) == .Some(20)
-    assert linked_item(std.json.Value.parse(remote) catch { _ => std.json.Value.Null }) == .None
+    assert linked_item(json_or_null(related)) == .Some(20)
+    assert linked_item(json_or_null(remote)) == .None
 }
 
 test "a hyperlink and an attached file keep their names" {
-    let hyperlink = std.json.Value.parse(items_json("{'rel': 'Hyperlink', 'url': 'https://example.com/spec', 'attributes': {'name': ''}}")) catch { _ => std.json.Value.Null }
-    let file = std.json.Value.parse(items_json("{'rel': 'AttachedFile', 'url': 'https://dev.azure.com/contoso/_apis/wit/attachments/1', 'attributes': {'name': 'notes.pdf'}}")) catch { _ => std.json.Value.Null }
+    let hyperlink = json_or_null(items_json("{'rel': 'Hyperlink', 'url': 'https://example.com/spec', 'attributes': {'name': ''}}"))
+    let file = json_or_null(items_json("{'rel': 'AttachedFile', 'url': 'https://dev.azure.com/contoso/_apis/wit/attachments/1', 'attributes': {'name': 'notes.pdf'}}"))
     let a = link("Hyperlink", hyperlink, .None)
     assert a.relation == "Hyperlink"
     assert a.target == LinkTarget.Address("https://example.com/spec")
@@ -223,7 +218,7 @@ test "a rendered comment picture uses the work item attachment address" {
         FakeRoute { part: "workItems/7/updates", reply: FakeReply { body: items_json("{'value': []}") } },
         FakeRoute { part: "workitemsbatch", reply: FakeReply { body: items_json("{'value': []}") } },
     ]) } {
-        let detail = load_item_detail_with(it_found(), it_wanted("work@example.com"))?
+        let detail = load_item_detail_with(work_found(), it_wanted("work@example.com"))?
         assert detail.comments.len() == 1
         assert detail.comments[0].body == "<p>Evidence:</p><img src=\"https://dev.azure.com/contoso/Alpha%20One/_apis/wit/attachments/0f0f0f0f-0000-1111-2222-333333333333?fileName=shot.png\">"
     }

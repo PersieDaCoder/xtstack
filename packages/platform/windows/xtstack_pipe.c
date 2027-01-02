@@ -3,6 +3,9 @@
  * for the first creation. Ported from the Windows part of channel.rs. */
 #include <windows.h>
 
+/* The app is linked without a console, and the linker then looks for WinMain. It starts in main, like the CLI. */
+#pragma comment(linker, "/ENTRY:mainCRTStartup")
+
 /* The handle of one pipe instance, or 0 (*err is set). */
 HANDLE xt_pipe_create(const wchar_t *name, int first, unsigned long *err) {
     DWORD mode = PIPE_ACCESS_DUPLEX | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0);

@@ -1,0 +1,387 @@
+/// The keyboard in the diff of a review: the line cursor, the selection that it extends, and the jumps to the next
+/// change and file. Port of `diff/state/cursor.rs` and `nav.rs` of rune, over the items of `diff_items`.
+namespace gui
+
+/// A line of one side of a file.
+@derive(Eq)
+pub struct DiffCursor { pub path: str, pub side: core.Side, pub line: u32 }
+
+/// What the review keeps about the diff on the screen, beside `DiffState`. A new detail starts it again.
+pub struct DiffNav {
+    /// The lines of each file, computed one time for the files that are shown.
+    pub blocks: Vec<DiffBlock> = []
+    pub cursor: Option<DiffCursor> = .None
+    /// The side that the cursor keeps when a line has both.
+    pub side: core.Side = .New
+    /// The line where the selection that the keys extend began.
+    pub anchor: Option<DiffCursor> = .None
+    /// The item that the keys moved to last.
+    pub at: Option<u64> = .None
+    /// The sideways scroll of the code, in points.
+    pub x: f32 = 0.0
+}
+
+/// The characters that the review takes as keys: v, f, t, n and p in both cases, and j, k, [ and ] of the diff.
+pub const REVIEW_CHARS: [u32; 14] = ['v', 'V', 'f', 'F', 't', 'T', 'n', 'N', 'p', 'P', 'j', 'k', '[', ']']
+
+/// Whether the item is a line of code, or a pair of them.
+fn diff_is_line(it: DiffItem) -> bool { !it.header && !it.gap && it.thread == std.u64.MAX }
+
+/// The first line item from `from` on.
+fn diff_first_line(items: [DiffItem], from: u64) -> Option<u64> {
+    for r in std.num.min(from, items.len())..items.len() {
+        if diff_is_line(items[r]) { return .Some(r) }
+    }
+    .None
+}
+
+/// The last line item up to `to`.
+fn diff_last_line(items: [DiffItem], to: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for r in 0..items.len() {
+        if r <= to && diff_is_line(items[r]) { found = .Some(r) }
+    }
+    found
+}
+
+/// The line item `steps` lines down or up from `from`, or the last one on the way there.
+fn diff_step_line(items: [DiffItem], from: u64, down: bool, steps: u64) -> Option<u64> {
+    let at = from
+    let last: Option<u64> = if diff_is_line(items[at]) { .Some(at) } else { .None }
+    let moved: u64 = 0
+    while moved < steps && (if down { at + 1 < items.len() } else { at > 0 }) {
+        at = if down { at + 1 } else { at - 1 }
+        if diff_is_line(items[at]) {
+            last = .Some(at)
+            moved += 1
+        }
+    }
+    last
+}
+
+/// The number of the line that an item shows on a side, or 0.
+fn diff_item_line(it: DiffItem, rows: [DiffRow], split: bool, side: core.Side) -> u32 {
+    let at = if split && side == .New { it.right } else { it.left }
+    if at == std.u64.MAX { return 0 }
+    if side == .Old { rows[at].old } else { rows[at].new }
+}
+
+/// The cursor that the item takes: the new line unified, else the line of `preferred` when the pair has it.
+fn diff_item_cursor(items: [DiffItem], blocks: [DiffBlock], split: bool, r: u64, preferred: core.Side) -> Option<DiffCursor> {
+    if !diff_is_line(items[r]) { return .None }
+    let b = items[r].block
+    let first: core.Side = if !split {
+        .New
+    } else if diff_single(blocks[b].rows) is .Some(sole) {
+        sole
+    } else {
+        preferred
+    }
+    let other: core.Side = if first == .Old { .New } else { .Old }
+    for side in [first, other] {
+        let line = diff_item_line(items[r], blocks[b].rows, split, side)
+        if line > 0 { return .Some(DiffCursor { path: blocks[b].path.clone(), side, line }) }
+    }
+    .None
+}
+
+/// The item that shows the cursor. None when its line is hidden, or on the side that a single column leaves out.
+fn diff_cursor_item(items: [DiffItem], blocks: [DiffBlock], split: bool, c: DiffCursor) -> Option<u64> {
+    for r in 0..items.len() {
+        let b = items[r].block
+        if !diff_is_line(items[r]) || blocks[b].path != c.path { continue }
+        if split && diff_single(blocks[b].rows) is .Some(sole) && sole != c.side { return .None }
+        if diff_item_line(items[r], blocks[b].rows, split, c.side) == c.line { return .Some(r) }
+    }
+    .None
+}
+
+/// The scroll of the state, inside what the items allow.
+fn diff_scroll_of(s: DiffState, items: [DiffItem], h: f32) -> f32 {
+    std.f32.max(0.0, std.f32.min(s.scroll, diff_most(items, h)))
+}
+
+/// The item under the header that stays in view.
+fn diff_below_header(items: [DiffItem], scroll: f32, h: f32) -> u64 {
+    let (first, _, _) = diff_window(items, scroll, h)
+    if first >= items.len() { return 0 }
+    if items[first].header { return first }
+    let r = first
+    let room: f32 = 0.0
+    while r + 1 < items.len() && room < DIFF_HEAD_H {
+        room += items[r].h
+        r += 1
+    }
+    r
+}
+
+/// The place of the keys: where they moved last, unless the list has scrolled away since.
+fn diff_position(s: App, items: [DiffItem], h: f32) -> u64 {
+    let top = diff_below_header(items, diff_scroll_of(s.diff, items, h), h)
+    match s.diff_nav.at {
+        .Some(n) => if n < items.len() && (if n > top { n - top } else { top - n }) <= 3 { n } else { top },
+        .None => top,
+    }
+}
+
+/// Moves the scroll of the diff, and the tree to the file at the top. `file` is the file of a jump: it stays the
+/// file that is shown when the list cannot move.
+fn App.diff_scroll_to(mut s: App, items: [DiffItem], to: f32, file: Option<u64>, h: f32, mut tx: Tx) {
+    let was = diff_scroll_of(s.diff, items, h)
+    let scroll = std.f32.max(0.0, std.f32.min(to, diff_most(items, h)))
+    let (before, _, _) = diff_window(items, was, h)
+    let (after, _, _) = diff_window(items, scroll, h)
+    s.diff.scroll = scroll
+    let shown: Option<u64> = if before != after && after < items.len() { .Some(items[after].block) } else { file }
+    if shown is .Some(b) {
+        s.diff.visible = .Some(s.diff_nav.blocks[b].path.clone())
+        s.tree_follow()
+        s.diff.tree_follow = true
+    }
+}
+
+/// Puts the item `r` just under the header of its file.
+fn App.diff_reveal_below(mut s: App, items: [DiffItem], r: u64, file: Option<u64>, h: f32, mut tx: Tx) {
+    let top = r
+    let room: f32 = 0.0
+    while top > 0 && room < DIFF_HEAD_H && !items[top].header {
+        top -= 1
+        room += items[top].h
+    }
+    s.diff_scroll_to(items, diff_top(items, top), file, h, mut tx)
+}
+
+/// Keeps the item of the cursor inside the view and under the header.
+fn App.diff_reveal_cursor(mut s: App, items: [DiffItem], r: u64, h: f32, mut tx: Tx) {
+    let scroll = diff_scroll_of(s.diff, items, h)
+    if r < diff_below_header(items, scroll, h) {
+        s.diff_reveal_below(items, r, .None, h, mut tx)
+    } else if diff_top(items, r) + items[r].h > scroll + h {
+        s.diff_scroll_to(items, diff_top(items, r) + items[r].h - h, .None, h, mut tx)
+    }
+}
+
+/// The lines from `a` to `b` on the side of `b`. A start on the other side moves to the first line toward `b`.
+fn diff_range(items: [DiffItem], blocks: [DiffBlock], split: bool, a: DiffCursor, b: DiffCursor) -> LineRange {
+    let from = a.line
+    if a.side != b.side {
+        from = b.line
+        if diff_cursor_item(items, blocks, split, a) is .Some(i) && diff_cursor_item(items, blocks, split, b) is .Some(j) {
+            let r = i
+            while r != j {
+                let line = diff_item_line(items[r], blocks[items[r].block].rows, split, b.side)
+                if diff_is_line(items[r]) && line > 0 {
+                    from = line
+                    break
+                }
+                r = if i < j { r + 1 } else { r - 1 }
+            }
+        }
+    }
+    LineRange { path: b.path.clone(), side: b.side, first: std.num.min(from, b.line), last: std.num.max(from, b.line) }
+}
+
+/// Moves the cursor to the item `r`. With `extend` (Shift) the selection goes with it.
+fn App.diff_cursor_to(mut s: App, items: [DiffItem], r: u64, extend: bool, h: f32, mut tx: Tx) -> bool {
+    let split = s.diff.mode == .Split
+    let prev = s.diff_nav.cursor.clone()
+    let Some(next) = diff_item_cursor(items, s.diff_nav.blocks, split, r, s.diff_nav.side) else { return false }
+    s.diff_nav.cursor = .Some(next.clone())
+    s.diff_nav.at = .Some(r)
+    s.diff_reveal_cursor(items, r, h, mut tx)
+    tx.focus("diff")
+    if !extend { return true }
+    let start = next.clone()
+    if prev is .Some(p) && p.path == next.path {
+        start = p.clone()
+        if s.diff_nav.anchor.clone() is .Some(a) && a.path == next.path {
+            // The selection that ends at the cursor keeps its start.
+            if s.diff.selection == .Some(diff_range(items, s.diff_nav.blocks, split, a, p)) { start = a }
+        }
+    }
+    s.diff.selection = .Some(diff_range(items, s.diff_nav.blocks, split, start, next))
+    s.diff_nav.anchor = .Some(start)
+    true
+}
+
+/// Moves the cursor by lines. Without one, it starts at the place of the keys.
+fn App.diff_move(mut s: App, items: [DiffItem], down: bool, steps: u64, extend: bool, h: f32, mut tx: Tx) -> bool {
+    let split = s.diff.mode == .Split
+    let at: Option<u64> = .None
+    if s.diff_nav.cursor is .Some(c) { at = diff_cursor_item(items, s.diff_nav.blocks, split, c.clone()) }
+    let target: Option<u64> = if at is .Some(r) {
+        diff_step_line(items, r, down, steps)
+    } else {
+        let pos = diff_position(s, items, h)
+        let near = if down { diff_first_line(items, pos) } else { diff_last_line(items, pos) }
+        if near.is_some() { near } else { diff_first_line(items, 0) }
+    }
+    if at.is_none() { s.diff_nav.cursor = .None }
+    let Some(r) = target else { return false }
+    s.diff_cursor_to(items, r, extend, h, mut tx)
+}
+
+/// The lines of code that a page step goes: those that show, less one.
+fn diff_page(s: DiffState, items: [DiffItem], h: f32) -> u64 {
+    let (first, end, _) = diff_window(items, diff_scroll_of(s, items, h), h)
+    let lines: u64 = 0
+    for r in first..std.num.min(end, items.len()) {
+        if diff_is_line(items[r]) { lines += 1 }
+    }
+    if lines > 2 { lines - 1 } else { 1 }
+}
+
+/// Goes to the next or previous change.
+fn App.diff_jump_hunk(mut s: App, items: [DiffItem], down: bool, h: f32, mut tx: Tx) -> bool {
+    let pos = diff_position(s, items, h)
+    let found: Option<u64> = .None
+    for r in 0..items.len() {
+        if !items[r].hunk { continue }
+        if down && r > pos && found.is_none() { found = .Some(r) }
+        if !down && r < pos { found = .Some(r) }
+    }
+    let Some(r) = found else { return false }
+    s.diff_reveal_below(items, r, .Some(items[r].block), h, mut tx)
+    s.diff_nav.at = .Some(r)
+    if s.diff_nav.cursor.is_some() && diff_first_line(items, r) is .Some(line) {
+        let _ = s.diff_cursor_follow(items, line)
+    }
+    true
+}
+
+/// Goes to the header of the next or previous file.
+fn App.diff_jump_file(mut s: App, items: [DiffItem], down: bool, h: f32, mut tx: Tx) -> bool {
+    if items.len() == 0 { return false }
+    let at = items[diff_position(s, items, h)].block
+    if !down && at == 0 { return false }
+    let to = if down { at + 1 } else { at - 1 }
+    for r in 0..items.len() {
+        if !items[r].header || items[r].block != to { continue }
+        s.diff_scroll_to(items, diff_top(items, r), .Some(to), h, mut tx)
+        s.diff_nav.at = .Some(r)
+        if s.diff_nav.cursor.is_some() && diff_first_line(items, r) is .Some(line) {
+            if items[line].block == to { let _ = s.diff_cursor_follow(items, line) }
+        }
+        return true
+    }
+    false
+}
+
+/// Takes the cursor to a line without a scroll: the jump has made it.
+fn App.diff_cursor_follow(mut s: App, items: [DiffItem], r: u64) -> bool {
+    let split = s.diff.mode == .Split
+    let Some(next) = diff_item_cursor(items, s.diff_nav.blocks, split, r, s.diff_nav.side) else { return false }
+    s.diff_nav.cursor = .Some(next)
+    true
+}
+
+/// Left and Right side by side: the other half of a pair.
+fn App.diff_switch_side(mut s: App, items: [DiffItem], side: core.Side) -> bool {
+    if s.diff.mode != .Split { return false }
+    let Some(c) = s.diff_nav.cursor.clone() else { return false }
+    if c.side == side { return false }
+    let Some(r) = diff_cursor_item(items, s.diff_nav.blocks, true, c.clone()) else { return false }
+    let b = items[r].block
+    if diff_single(s.diff_nav.blocks[b].rows).is_some() { return false }
+    let line = diff_item_line(items[r], s.diff_nav.blocks[b].rows, true, side)
+    if line == 0 { return false }
+    s.diff_nav.cursor = .Some(DiffCursor { path: c.path.clone(), side, line })
+    s.diff_nav.side = side
+    true
+}
+
+/// The selected lines of the side of the selection, one per line.
+fn diff_selected_text(s: DiffState, items: [DiffItem], blocks: [DiffBlock]) -> Option<str> {
+    let Some(sel) = s.selection.clone() else { return .None }
+    let out: Vec<str> = []
+    for r in 0..items.len() {
+        let b = items[r].block
+        if !diff_is_line(items[r]) || blocks[b].path != sel.path { continue }
+        let split = s.mode == .Split
+        let at = if split && sel.side == .New { items[r].right } else { items[r].left }
+        if at == std.u64.MAX { continue }
+        let line = if sel.side == .Old { blocks[b].rows[at].old } else { blocks[b].rows[at].new }
+        if line >= sel.first && line <= sel.last && line > 0 { out.push(blocks[b].rows[at].text.clone()) }
+    }
+    if out.len() == 0 { return .None }
+    .Some(std.text.join(out, "\n"))
+}
+
+/// The lines of the diff as they show, after a reveal that waits.
+fn App.diff_shown_items(mut s: App) -> Vec<DiffItem> {
+    let threads: Vec<DiffThread> = []
+    if s.diff.reveal.is_some() {
+        s.diff = diff_reveal_scroll(s.diff.clone(), s.diff_nav.blocks, threads, DIFF_LINE_H, s.diff_height())
+        s.diff_nav.at = .None
+    }
+    diff_items(s.diff, s.diff_nav.blocks, threads)
+}
+
+/// The keys of the diff. Returns true when the key is used.
+pub fn App.diff_keys(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    let copy = ev.is_command('c') && !ev.mods.shift
+    if !copy && (tx.typing || ev.mods.cmd || ev.mods.opt || ev.mods.ctrl || s.open_menu.is_some()) { return false }
+    let shift = ev.mods.shift
+    let items = s.diff_shown_items()
+    if copy {
+        let Some(text) = diff_selected_text(s.diff, items, s.diff_nav.blocks) else { return false }
+        tx.put_clipboard(text)
+        return true
+    }
+    let h = s.diff_height()
+    match ev.key {
+        .Down => s.diff_move(items, true, 1, shift, h, mut tx),
+        .Up => s.diff_move(items, false, 1, shift, h, mut tx),
+        .PageDown => s.diff_move(items, true, diff_page(s.diff, items, h), shift, h, mut tx),
+        .PageUp => s.diff_move(items, false, diff_page(s.diff, items, h), shift, h, mut tx),
+        .Home => if diff_first_line(items, 0) is .Some(r) { s.diff_cursor_to(items, r, shift, h, mut tx) } else { false },
+        .End => if diff_last_line(items, items.len()) is .Some(r) { s.diff_cursor_to(items, r, shift, h, mut tx) } else { false },
+        .Left => !shift && s.diff_switch_side(items, .Old),
+        .Right => !shift && s.diff_switch_side(items, .New),
+        .Char { ch } => !shift && s.diff_char(items, ch, h, mut tx),
+        .Space => !shift && s.diff_toggle_line(),
+        .Enter => !shift && s.diff_comment_cursor(items, mut tx),
+        .Escape => {
+            if shift || s.diff.selection.is_none() { return false }
+            s.diff.selection = .None
+            s.diff_nav.anchor = .None
+            true
+        },
+        _ => false,
+    }
+}
+
+fn App.diff_char(mut s: App, items: [DiffItem], ch: u32, h: f32, mut tx: Tx) -> bool {
+    let used = if ch == 'j' {
+        s.diff_jump_hunk(items, true, h, mut tx)
+    } else if ch == 'k' {
+        s.diff_jump_hunk(items, false, h, mut tx)
+    } else if ch == ']' {
+        s.diff_jump_file(items, true, h, mut tx)
+    } else if ch == '[' {
+        s.diff_jump_file(items, false, h, mut tx)
+    } else {
+        false
+    }
+    // Enter and Space act on the cursor line, so the diff takes the keyboard.
+    if used && s.diff_nav.cursor.is_some() { tx.focus("diff") }
+    used
+}
+
+/// Space: selects the cursor line, or clears the selection that is that line.
+fn App.diff_toggle_line(mut s: App) -> bool {
+    let Some(c) = s.diff_nav.cursor.clone() else { return false }
+    let one: Option<LineRange> = .Some(LineRange { path: c.path.clone(), side: c.side, first: c.line, last: c.line })
+    s.diff.selection = if s.diff.selection == one { .None } else { one }
+    s.diff_nav.anchor = .Some(c)
+    true
+}
+
+/// Enter: a comment on the selection that has the cursor line, else on that line.
+fn App.diff_comment_cursor(mut s: App, items: [DiffItem], mut tx: Tx) -> bool {
+    let Some(c) = s.diff_nav.cursor.clone() else { return false }
+    if diff_cursor_item(items, s.diff_nav.blocks, s.diff.mode == .Split, c.clone()).is_none() { return false }
+    let range = diff_comment_range(s.diff, c.path.clone(), c.side, c.line)
+    s.diff_act(DiffAct.Comment { range }, mut tx)
+    true
+}

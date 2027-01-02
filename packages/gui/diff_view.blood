@@ -8,10 +8,11 @@ namespace gui
 pub enum DiffKind { Same, Added, Removed }
 
 /// One line of a diff. `old` and `new` are the numbers of the line on each side, from 1; 0 when the side has no such line.
-pub struct DiffRow { pub kind: DiffKind, pub old: u32, pub new: u32, pub text: str }
+/// `inside` is the block comment that the line starts in: see `diff_comment_after`.
+pub struct DiffRow { pub kind: DiffKind, pub old: u32, pub new: u32, pub text: str, pub inside: u8 = 0 }
 
-/// The rows of one file.
-pub struct DiffBlock { pub path: str, pub rows: Vec<DiffRow> }
+/// The rows of one file, and the columns of its longest line.
+pub struct DiffBlock { pub path: str, pub rows: Vec<DiffRow>, pub wide: u64 = 0 }
 
 /// Which way an unchanged range opens: twenty lines up from the hunk below, twenty down from the hunk above, or all.
 @derive(Eq, Copy)
@@ -31,6 +32,8 @@ pub enum DiffAct {
     Expand { path: str, gap: u32, len: u32, how: DiffHow },
     /// The wheel moved the list: the new scroll, and the file at the top.
     Scroll { to: f32, visible: str },
+    /// The wheel moved the code sideways to `x`, and the list to `to`. The owner keeps `x`.
+    Pan { x: f32, to: f32, visible: str },
     /// The wheel moved the tree of the changed files to `to`.
     TreeScroll { to: f32 },
     /// The "+" of a line was pressed: comment on these lines.
@@ -39,9 +42,6 @@ pub enum DiffAct {
 
 /// Unchanged lines kept around each change, as `git diff` and rune do.
 const DIFF_CONTEXT: u64 = 3
-
-/// Longest product of the line counts that the line diff computes with a table; bigger files show as all removed then all added.
-const DIFF_TABLE_LIMIT: u64 = 4000000
 
 /// The lines that one press of a gap button shows.
 const DIFF_EXPAND_STEP: u32 = 20
@@ -60,7 +60,7 @@ pub fn diff_rows(old: str, new: str) -> Vec<DiffRow> {
     let n = a.len()
     let m = b.len()
     let out: Vec<DiffRow> = []
-    // The equal head and tail need no table.
+    // The equal head and tail need no search.
     let pre: u64 = 0
     while pre < n && pre < m && a[pre] == b[pre] {
         out.push(DiffRow { kind: .Same, old: (pre + 1).to_u32(), new: (pre + 1).to_u32(), text: a[pre].clone() })
@@ -70,49 +70,24 @@ pub fn diff_rows(old: str, new: str) -> Vec<DiffRow> {
     while suf < n - pre && suf < m - pre && a[n - 1 - suf] == b[m - 1 - suf] {
         suf += 1
     }
-    let x: u64 = pre
-    let y: u64 = pre
     let xe = n - suf
     let ye = m - suf
-    if (xe - pre) * (ye - pre) <= DIFF_TABLE_LIMIT {
-        let w = ye - pre + 1
-        // dp[i * w + j] is the longest common run of the middles from i and from j.
-        let dp: Vec<u32> = Vec.filled((xe - pre + 1) * w, 0)
-        let i = xe - pre
-        while i > 0 {
-            i -= 1
-            let j = ye - pre
-            while j > 0 {
-                j -= 1
-                let v: u32 = if a[pre + i] == b[pre + j] {
-                    dp[(i + 1) * w + j + 1] + 1
-                } else {
-                    std.num.max(dp[(i + 1) * w + j], dp[i * w + j + 1])
-                }
-                dp[i * w + j] = v
-            }
+    let (gone, came) = diff_changed(a[pre..xe], b[pre..ye])
+    let x: u64 = pre
+    let y: u64 = pre
+    // In a change the removed lines come before the added ones.
+    while x < xe || y < ye {
+        if x < xe && y < ye && !gone[x - pre] && !came[y - pre] {
+            out.push(DiffRow { kind: .Same, old: (x + 1).to_u32(), new: (y + 1).to_u32(), text: a[x].clone() })
+            x += 1
+            y += 1
+        } else if x < xe && (gone[x - pre] || y >= ye) {
+            out.push(DiffRow { kind: .Removed, old: (x + 1).to_u32(), new: 0, text: a[x].clone() })
+            x += 1
+        } else {
+            out.push(DiffRow { kind: .Added, old: 0, new: (y + 1).to_u32(), text: b[y].clone() })
+            y += 1
         }
-        while x < xe && y < ye {
-            if a[x] == b[y] {
-                out.push(DiffRow { kind: .Same, old: (x + 1).to_u32(), new: (y + 1).to_u32(), text: a[x].clone() })
-                x += 1
-                y += 1
-            } else if dp[(x - pre + 1) * w + y - pre] >= dp[(x - pre) * w + y - pre + 1] {
-                out.push(DiffRow { kind: .Removed, old: (x + 1).to_u32(), new: 0, text: a[x].clone() })
-                x += 1
-            } else {
-                out.push(DiffRow { kind: .Added, old: 0, new: (y + 1).to_u32(), text: b[y].clone() })
-                y += 1
-            }
-        }
-    }
-    while x < xe {
-        out.push(DiffRow { kind: .Removed, old: (x + 1).to_u32(), new: 0, text: a[x].clone() })
-        x += 1
-    }
-    while y < ye {
-        out.push(DiffRow { kind: .Added, old: 0, new: (y + 1).to_u32(), text: b[y].clone() })
-        y += 1
     }
     for k in 0..suf {
         let o = n - suf + k
@@ -126,7 +101,14 @@ pub fn diff_blocks(files: [core.ChangedFile]) -> Vec<DiffBlock> {
     let out: Vec<DiffBlock> = []
     let i: u64 = 0
     while i < files.len() {
-        out.push(DiffBlock { path: files[i].path.clone(), rows: diff_rows(files[i].old_text.clone(), files[i].new_text.clone()) })
+        let rows = diff_rows(files[i].old_text.clone(), files[i].new_text.clone())
+        diff_mark_comments(diff_lang(files[i].path), mut rows)
+        let wide: u64 = 0
+        for r in rows {
+            let shown = diff_tabs(r.text)
+            wide = std.num.max(wide, diff_column(shown, shown.len()))
+        }
+        out.push(DiffBlock { path: files[i].path.clone(), rows, wide })
         i += 1
     }
     out
@@ -279,102 +261,6 @@ pub fn diff_fold(rows: [DiffRow]) -> Vec<DiffSpan> {
     }
     out
 }
-
-/// What a piece of a line is, for the colours.
-@derive(Eq, Copy)
-pub enum DiffTok { Plain, Keyword, Text, Comment, Number, Punct }
-
-/// A piece of a line with its kind.
-pub struct DiffPiece { pub tok: DiffTok, pub text: str }
-
-/// Whether a word is a keyword of the languages that the viewer knows.
-fn diff_keyword(w: str) -> bool {
-    match w {
-        "fn" | "let" | "pub" | "if" | "else" | "for" | "while" | "loop" | "return" | "match" | "struct" | "enum" | "impl" | "use" | "mod" | "const" | "var" | "def" | "class" | "import" | "from" | "export" | "function" | "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err" | "self" | "async" | "await" | "new" | "in" | "as" | "type" | "interface" => true,
-        _ => false,
-    }
-}
-
-/// Whether a byte can be in a word.
-fn diff_word_byte(c: u8) -> bool {
-    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
-}
-
-/// Whether a byte is an operator or a mark of punctuation.
-fn diff_punct_byte(c: u8) -> bool {
-    (c >= 33u8 && c <= 47u8 && c != 36u8) || (c >= 58u8 && c <= 64u8) || (c >= 91u8 && c <= 94u8) || c == 96u8 || (c >= 123u8 && c <= 126u8)
-}
-
-/// Adds the piece `line[from..to]` of a kind. Spaces before it go with it, and a mark joins a mark before it.
-fn diff_piece(mut out: Vec<DiffPiece>, line: str, from: u64, to: u64, tok: DiffTok) {
-    if from >= to { return }
-    let text = line[from..to].clone()
-    if out.len() > 0 {
-        let last = out.len() - 1
-        if out[last].tok == tok {
-            out[last].text = "${out[last].text}${text}"
-            return
-        }
-    }
-    out.push(DiffPiece { tok, text })
-}
-
-/// The pieces of one line: comments (`//` or `#` to the end), quoted text, numbers, keywords, marks, and the rest.
-pub fn diff_tokens(line: str) -> Vec<DiffPiece> {
-    let out: Vec<DiffPiece> = []
-    let n = line.len()
-    let i: u64 = 0
-    // The start of the spaces and words that are not yet in a piece.
-    let plain: u64 = 0
-    while i < n {
-        let c = line.byte(i)
-        let is_comment = c == 35u8 || (c == 47u8 && i + 1 < n && line.byte(i + 1) == 47u8)
-        if is_comment || c == 34u8 || c == 39u8 {
-            diff_plain(mut out, line, plain, i)
-            if is_comment {
-                diff_piece(mut out, line, i, n, .Comment)
-                i = n
-            } else {
-                let j = i + 1
-                while j < n && line.byte(j) != c {
-                    if line.byte(j) == 92u8 { j += 1 }
-                    j += 1
-                }
-                let end = std.num.min(j + 1, n)
-                diff_piece(mut out, line, i, end, .Text)
-                i = end
-            }
-            plain = i
-            continue
-        }
-        if diff_word_byte(c) {
-            let j = i
-            while j < n && diff_word_byte(line.byte(j)) { j += 1 }
-            let word = line[i..j].clone()
-            let numeric = c >= 48u8 && c <= 57u8
-            if numeric || diff_keyword(word) {
-                diff_plain(mut out, line, plain, i)
-                diff_piece(mut out, line, i, j, if numeric { .Number } else { .Keyword })
-                plain = j
-            }
-            i = j
-            continue
-        }
-        if diff_punct_byte(c) {
-            diff_plain(mut out, line, plain, i)
-            diff_piece(mut out, line, i, i + 1, .Punct)
-            i += 1
-            plain = i
-            continue
-        }
-        i += 1
-    }
-    diff_plain(mut out, line, plain, n)
-    out
-}
-
-/// The words and spaces between two pieces.
-fn diff_plain(mut out: Vec<DiffPiece>, line: str, from: u64, to: u64) { diff_piece(mut out, line, from, to, .Plain) }
 
 /// A line with each tab padded to four columns.
 pub fn diff_tabs(line: str) -> str {
@@ -550,6 +436,11 @@ pub fn diff_apply(move s: DiffState, blocks: [DiffBlock], act: DiffAct) -> DiffS
         .Pick { path, side, line, extend } => diff_pick(s, path.clone(), side, line, extend),
         .Split { on } => diff_mode(s, on),
         .Expand { path, gap, len, how } => diff_expand(s, path.clone(), gap, len, how),
+        .Pan { to, visible, .. } => {
+            s.scroll = to
+            s.visible = .Some(visible.clone())
+            s
+        }
         .Scroll { to, visible } => {
             s.scroll = to
             s.visible = .Some(visible.clone())
@@ -609,8 +500,9 @@ pub struct DiffThread { pub id: u32, pub path: str, pub side: core.Side, pub lin
 /// One item of the viewer: a file header, a gap of unchanged lines, a line (unified) or a pair of lines (side by side).
 /// `left` and `right` are rows of the block; `std.u64.MAX` means no row in that place. `h` is its height in points.
 /// A gap has its place in the file (`at`), the lines it had (`len`) and the lines still hidden (`hidden`).
-/// `thread` is the place of the thread whose card this item is, or `std.u64.MAX`.
-pub struct DiffItem { pub block: u64, pub left: u64, pub right: u64, pub header: bool, pub thread: u64, pub gap: bool, pub at: u32, pub len: u32, pub hidden: u32, pub head: str, pub first: bool, pub last: bool, pub h: f32 }
+/// `thread` is the place of the thread whose card this item is, or `std.u64.MAX`. `hunk` is the item that a jump to
+/// a change goes to: the gap before the change, or its first line.
+pub struct DiffItem { pub block: u64, pub left: u64, pub right: u64, pub header: bool, pub thread: u64, pub gap: bool, pub at: u32, pub len: u32, pub hidden: u32, pub head: str, pub first: bool, pub last: bool, pub h: f32, pub hunk: bool = false }
 
 /// An item with no rows.
 fn diff_item(block: u64, h: f32) -> DiffItem {
@@ -673,13 +565,19 @@ pub fn diff_items(s: DiffState, blocks: [DiffBlock], threads: [DiffThread]) -> V
         if !s.collapsed.contains(blocks[b].path.clone()) {
             let spans = diff_fold(blocks[b].rows)
             let at: u32 = 0
+            // Where the change after the last gap begins.
+            let anchor: Option<u64> = .None
             for sp in spans {
                 if !sp.gap {
+                    let begins = anchor ?? out.len()
                     diff_lines(mut out, blocks[b].rows, b, blocks[b].path, threads, sp.from, sp.to, split)
+                    if begins < out.len() { out[begins].hunk = true }
+                    anchor = .None
                     continue
                 }
                 let (top, bottom) = diff_shown(s.folds, blocks[b].path, at, sp.hidden)
                 diff_lines(mut out, blocks[b].rows, b, blocks[b].path, threads, sp.from, sp.from + top.to_u64(), split)
+                anchor = .Some(out.len())
                 if top + bottom < sp.hidden {
                     out.push(DiffItem { gap: true, at, len: sp.hidden, hidden: sp.hidden - top - bottom, head: sp.head.clone(), first: sp.from == 0, last: sp.to == blocks[b].rows.len(), ..diff_item(b, DIFF_GAP_H) })
                 }

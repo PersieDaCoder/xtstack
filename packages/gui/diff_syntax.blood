@@ -1,0 +1,223 @@
+/// The colours of the code of a diff: what a piece of a line is, by the language that the file name says.
+namespace gui
+
+/// What a piece of a line is, for the colours.
+@derive(Eq, Copy)
+pub enum DiffTok { Plain, Keyword, Text, Comment, Number, Punct }
+
+/// A piece of a line with its kind.
+pub struct DiffPiece { pub tok: DiffTok, pub text: str }
+
+/// Whether a word is a keyword of the languages that the viewer knows.
+fn diff_keyword(w: str) -> bool {
+    match w {
+        "fn" | "let" | "pub" | "if" | "else" | "for" | "while" | "loop" | "return" | "match" | "struct" | "enum" | "impl" | "use" | "mod" | "const" | "var" | "def" | "class" | "import" | "from" | "export" | "function" | "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err" | "self" | "async" | "await" | "new" | "in" | "as" | "type" | "interface" => true,
+        _ => false,
+    }
+}
+
+/// Whether a byte can be in a word.
+fn diff_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+/// Whether a byte is an operator or a mark of punctuation.
+fn diff_punct_byte(c: u8) -> bool {
+    (c >= 33u8 && c <= 47u8 && c != 36u8) || (c >= 58u8 && c <= 64u8) || (c >= 91u8 && c <= 94u8) || c == 96u8 || (c >= 123u8 && c <= 126u8)
+}
+
+/// Adds the piece `line[from..to]` of a kind. Spaces before it go with it, and a mark joins a mark before it.
+fn diff_piece(mut out: Vec<DiffPiece>, line: str, from: u64, to: u64, tok: DiffTok) {
+    if from >= to { return }
+    let text = line[from..to].clone()
+    if out.len() > 0 {
+        let last = out.len() - 1
+        if out[last].tok == tok {
+            out[last].text = "${out[last].text}${text}"
+            return
+        }
+    }
+    out.push(DiffPiece { tok, text })
+}
+
+/// How a language writes its comments: from a mark to the end of the line, and as a block over lines.
+@derive(Eq, Copy)
+pub struct DiffLang { pub slash: bool = false, pub hash: bool = false, pub dash: bool = false, pub star: bool = false, pub markup: bool = false, pub lua: bool = false, pub haskell: bool = false }
+
+/// The block comments that a line can start in.
+const DIFF_STAR: u8 = 1
+const DIFF_MARKUP: u8 = 2
+const DIFF_LUA: u8 = 3
+const DIFF_HASKELL: u8 = 4
+
+/// The language of a file, by the end of its name. An unknown one has no comments.
+pub fn diff_lang(path: str) -> DiffLang {
+    let low = path.lower()
+    let parts = low.split("/")
+    let name = parts[parts.len() - 1]
+    let dots = name.split(".")
+    let ext = dots[dots.len() - 1]
+    match ext {
+        "rs" | "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "cs" | "java" | "kt" | "kts" | "go" | "swift" | "scala" | "dart" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "scss" | "less" | "proto" | "groovy" | "gradle" | "m" | "mm" | "sol" | "zig" | "blood" | "jsonc" | "json5" | "bicep" => DiffLang { slash: true, star: true },
+        "css" => DiffLang { star: true },
+        "py" | "pyi" | "rb" | "sh" | "bash" | "zsh" | "fish" | "yaml" | "yml" | "toml" | "pl" | "r" | "ps1" | "cfg" | "conf" | "ini" | "env" | "properties" | "cmake" | "mk" | "makefile" | "dockerfile" | "gitignore" | "dockerignore" | "editorconfig" => DiffLang { hash: true },
+        "php" | "tf" | "hcl" => DiffLang { slash: true, hash: true, star: true },
+        "sql" => DiffLang { dash: true, star: true },
+        "lua" => DiffLang { dash: true, lua: true },
+        "hs" | "elm" => DiffLang { dash: true, haskell: true },
+        "html" | "htm" | "xml" | "xaml" | "svg" | "md" | "markdown" | "csproj" | "fsproj" | "vbproj" | "props" | "targets" | "config" | "resx" | "plist" => DiffLang { markup: true },
+        "vue" | "svelte" | "cshtml" | "razor" | "astro" => DiffLang { slash: true, star: true, markup: true },
+        _ => DiffLang {},
+    }
+}
+
+/// Whether `part` is in the line at byte `at`.
+fn diff_here(line: str, at: u64, part: str) -> bool {
+    at + part.len() <= line.len() && line[at..line.len()].starts_with(part)
+}
+
+/// The block comment that opens at byte `at`, or 0.
+fn diff_opens(line: str, at: u64, lang: DiffLang) -> u8 {
+    if lang.star && diff_here(line, at, "/*") { return DIFF_STAR }
+    if lang.markup && diff_here(line, at, "<!--") { return DIFF_MARKUP }
+    if lang.lua && diff_here(line, at, "--[[") { return DIFF_LUA }
+    if lang.haskell && diff_here(line, at, "{-") { return DIFF_HASKELL }
+    0
+}
+
+fn diff_open_len(block: u8) -> u64 { if block == DIFF_MARKUP || block == DIFF_LUA { 4 } else { 2 } }
+
+/// The byte after the end of a block comment, looking from `from`. `None` when the line does not end it.
+fn diff_closes(line: str, from: u64, block: u8) -> Option<u64> {
+    let mark = if block == DIFF_STAR { "*/" } else if block == DIFF_MARKUP { "-->" } else if block == DIFF_LUA { "]]" } else { "-}" }
+    let i = from
+    while i < line.len() {
+        if diff_here(line, i, mark) { return .Some(i + mark.len()) }
+        i += 1
+    }
+    .None
+}
+
+/// Whether a comment that ends with the line starts at byte `at`.
+fn diff_line_comment(line: str, at: u64, lang: DiffLang) -> bool {
+    (lang.slash && diff_here(line, at, "//")) || (lang.hash && diff_here(line, at, "#")) || (lang.dash && diff_here(line, at, "--"))
+}
+
+/// The byte after the quoted text that starts at `at`.
+fn diff_quote_end(line: str, at: u64) -> u64 {
+    let c = line.byte(at)
+    let j = at + 1
+    while j < line.len() && line.byte(j) != c {
+        if line.byte(j) == 92u8 { j += 1 }
+        j += 1
+    }
+    std.num.min(j + 1, line.len())
+}
+
+/// The block comment that the next line starts in, for a line that starts in `inside`.
+pub fn diff_comment_after(line: str, lang: DiffLang, inside: u8) -> u8 {
+    let n = line.len()
+    let i: u64 = 0
+    let block = inside
+    while i < n {
+        if block != 0 {
+            let Some(end) = diff_closes(line, i, block) else { return block }
+            i = end
+            block = 0
+            continue
+        }
+        block = diff_opens(line, i, lang)
+        if block != 0 {
+            i += diff_open_len(block)
+            continue
+        }
+        if diff_line_comment(line, i, lang) { return 0 }
+        let c = line.byte(i)
+        i = if c == 34u8 || c == 39u8 { diff_quote_end(line, i) } else { i + 1 }
+    }
+    block
+}
+
+/// Notes on each row the block comment that it starts in. Each side of the file has its own.
+pub fn diff_mark_comments(lang: DiffLang, mut rows: Vec<DiffRow>) {
+    if !(lang.star || lang.markup || lang.lua || lang.haskell) { return }
+    let old: u8 = 0
+    let new: u8 = 0
+    for i in 0..rows.len() {
+        let kind = rows[i].kind
+        let inside = if kind == .Removed { old } else { new }
+        rows[i].inside = inside
+        let after = diff_comment_after(rows[i].text, lang, inside)
+        if kind == .Removed {
+            old = after
+        } else if kind == .Added {
+            new = after
+        } else {
+            new = after
+            old = diff_comment_after(rows[i].text, lang, old)
+        }
+    }
+}
+
+/// The pieces of one line of a file with slash comments, outside a block comment.
+pub fn diff_tokens(line: str) -> Vec<DiffPiece> { diff_tokens_in(line, DiffLang { slash: true, star: true }, 0) }
+
+/// The pieces of one line: comments, quoted text, numbers, keywords, marks, and the rest. `inside` is the block
+/// comment that the line starts in.
+pub fn diff_tokens_in(line: str, lang: DiffLang, inside: u8) -> Vec<DiffPiece> {
+    let out: Vec<DiffPiece> = []
+    let n = line.len()
+    let i: u64 = 0
+    if inside != 0 {
+        i = diff_closes(line, 0, inside) ?? n
+        diff_piece(mut out, line, 0, i, .Comment)
+    }
+    // The start of the spaces and words that are not yet in a piece.
+    let plain: u64 = i
+    while i < n {
+        let c = line.byte(i)
+        let block = diff_opens(line, i, lang)
+        let is_comment = block != 0 || diff_line_comment(line, i, lang)
+        if is_comment || c == 34u8 || c == 39u8 {
+            diff_plain(mut out, line, plain, i)
+            let end = if block != 0 {
+                diff_closes(line, i + diff_open_len(block), block) ?? n
+            } else if is_comment {
+                n
+            } else {
+                diff_quote_end(line, i)
+            }
+            diff_piece(mut out, line, i, end, if is_comment { .Comment } else { .Text })
+            i = end
+            plain = i
+            continue
+        }
+        if diff_word_byte(c) {
+            let j = i
+            while j < n && diff_word_byte(line.byte(j)) { j += 1 }
+            let word = line[i..j].clone()
+            let numeric = c >= 48u8 && c <= 57u8
+            if numeric || diff_keyword(word) {
+                diff_plain(mut out, line, plain, i)
+                diff_piece(mut out, line, i, j, if numeric { .Number } else { .Keyword })
+                plain = j
+            }
+            i = j
+            continue
+        }
+        if diff_punct_byte(c) {
+            diff_plain(mut out, line, plain, i)
+            diff_piece(mut out, line, i, i + 1, .Punct)
+            i += 1
+            plain = i
+            continue
+        }
+        i += 1
+    }
+    diff_plain(mut out, line, plain, n)
+    out
+}
+
+/// The words and spaces between two pieces.
+fn diff_plain(mut out: Vec<DiffPiece>, line: str, from: u64, to: u64) { diff_piece(mut out, line, from, to, .Plain) }
+

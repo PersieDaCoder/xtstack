@@ -35,10 +35,16 @@ test "conflict files are sorted, unique and named with their kind" {
     }
 }
 
+/// The names of 600 files in order: "0000" to "0599".
+priv fn pr_file_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..600 { out.push(if i < 10 { "000$i" } else if i < 100 { "00$i" } else { "0$i" }) }
+    out
+}
+
 test "conflict files stop at 500 and the total stays" {
     let parts: Vec<str> = []
-    for i in 0..600 {
-        let n = if i < 10 { "000$i" } else if i < 100 { "00$i" } else if i < 1000 { "0$i" } else { "$i" }
+    for n in pr_file_names() {
         parts.push("{\"conflictPath\":\"/f/$n.txt\",\"conflictType\":\"edit\"}")
     }
     let body = "{\"count\":600,\"value\":[${std.text.join(parts, ",")}]}"
@@ -219,7 +225,7 @@ test "the main contributor of each pull request is read on its own" {
     routes.push(FakeRoute { part: "/pullRequests/7/commits", reply: FakeReply { body: commits } })
     provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
         let key = PrKey { place: Project { org: "contoso", project: "Web App", account: "" }, repo: "Web App", id: 7 }
-        let got = load_contributors(pr_import(), [key.clone()])
+        let got = load_contributors(pr_import(), [key])
         assert got.len() == 1
         assert got[0].who == .Ok(.Some(Contributor { name: "Ana", commits: 2 }))
     }
@@ -320,10 +326,9 @@ priv fn prd_threads() -> str {
 
 priv fn prd_target(account: str) -> PullRequest {
     PullRequest {
-        org: "contoso", project: "Alpha", repo: "Web App", account: account.clone(), id: 11, title: "PR 11", author: "Someone",
+        project: "Alpha", account: account.clone(), id: 11, title: "PR 11", author: "Someone",
         source_branch: "feature/x", target_branch: "develop", created: "2026-02-01", updated: "2026-02-01",
-        status: .Active, draft: false, auto_complete: false, my_vote: .None, required: false, conflicts: false,
-        open_threads: 0, threads_loaded: false, main_contributor: "", main_contributor_commits: 0, contributors_loaded: false,
+        ..pr_fixture()
     }
 }
 
@@ -495,8 +500,7 @@ test "conflict_pr_loads_conflict_files_sorted_with_kinds_and_total" {
 
 test "conflict_pr_caps_files_at_500_while_keeping_the_reported_total" {
     let parts: Vec<str> = []
-    for i in 0..600 {
-        let n = if i < 10 { "000$i" } else if i < 100 { "00$i" } else if i < 1000 { "0$i" } else { "$i" }
+    for n in pr_file_names() {
         parts.push("{'conflictPath': '/f/$n.txt', 'conflictType': 'edit'}")
     }
     let body = prd_json("{'count': 600, 'value': [${std.text.join(parts, ",")}]}")
@@ -524,65 +528,57 @@ test "non_conflict_pr_never_requests_conflicts" {
 
 test "conflict_fetch_failure_keeps_the_overview_with_a_note" {
     let none = PrConflicts {}
-    provide { std.tasks.PoolTasks, Web.Fake([], prd_overview_routes("conflicts", prd_empty_reply(), .Some(FakeReply { status: 500 }))) } {
-        let overview = load_overview_with(prd_overview_found(), prd_overview_key())?
-        assert overview.pr.id == 7 && overview.merge == "conflicts"
-        assert overview.conflicts == none
-        assert overview.notes.any { n => n.contains("read pull request conflicts") && n.contains("HTTP 500") }
+    for status in [500u16, 404u16] {
+        provide { std.tasks.PoolTasks, Web.Fake([], prd_overview_routes("conflicts", prd_empty_reply(), .Some(FakeReply { status }))) } {
+            let overview = load_overview_with(prd_overview_found(), prd_overview_key())?
+            assert overview.pr.id == 7 && overview.merge == "conflicts"
+            assert overview.conflicts == none
+            assert overview.notes.any { n => n.contains("read pull request conflicts") && n.contains("HTTP $status") }
+        }
     }
-    provide { std.tasks.PoolTasks, Web.Fake([], prd_overview_routes("conflicts", prd_empty_reply(), .Some(FakeReply { status: 404 }))) } {
-        let overview = load_overview_with(prd_overview_found(), prd_overview_key())?
-        assert overview.pr.id == 7 && overview.merge == "conflicts"
-        assert overview.conflicts == none
-        assert overview.notes.any { n => n.contains("read pull request conflicts") && n.contains("HTTP 404") }
-    }
-}
-
-priv fn prd_commit(sha: str, author: str, email: str, when: str) -> CommitInfo {
-    CommitInfo { sha: sha.clone(), author: author.clone(), email: email.clone(), message: "", when: when.clone() }
 }
 
 test "main_contributor_groups_case_insensitively_and_names_from_the_newest_commit" {
     let got = main_contributor([
-        prd_commit("a1", "  Alice  ", " ALICE@Example.com ", "2026-02-01T10:00:00Z"),
-        prd_commit("a2", "Alicia", "alice@example.com", "2026-02-03T10:00:00Z"),
-        prd_commit("b1", "Bob", "bob@example.com", "2026-02-04T10:00:00Z"),
-        prd_commit("d1", "  ", "", "2026-02-05T10:00:00Z"),
+        commit("a1", "  Alice  ", " ALICE@Example.com ", "2026-02-01T10:00:00Z"),
+        commit("a2", "Alicia", "alice@example.com", "2026-02-03T10:00:00Z"),
+        commit("b1", "Bob", "bob@example.com", "2026-02-04T10:00:00Z"),
+        commit("d1", "  ", "", "2026-02-05T10:00:00Z"),
     ])
     assert got == .Some(Contributor { name: "Alicia", commits: 2 })
     let empty: Vec<CommitInfo> = []
     assert main_contributor(empty).is_none()
-    assert main_contributor([prd_commit("x", " ", " ", "2026-02-01T10:00:00Z")]).is_none()
+    assert main_contributor([commit("x", " ", " ", "2026-02-01T10:00:00Z")]).is_none()
 }
 
 test "main_contributor_falls_back_to_names_and_dedupes_non_empty_shas" {
     let deduped = [
-        prd_commit("s1", "Dana", "", "2026-02-01T10:00:00Z"),
-        prd_commit("s1", "Dana", "", "2026-02-02T10:00:00Z"),
-        prd_commit("", "Dana", "", "2026-02-03T10:00:00Z"),
+        commit("s1", "Dana", "", "2026-02-01T10:00:00Z"),
+        commit("s1", "Dana", "", "2026-02-02T10:00:00Z"),
+        commit("", "Dana", "", "2026-02-03T10:00:00Z"),
     ]
     assert main_contributor(deduped) == .Some(Contributor { name: "Dana", commits: 2 })
     let by_name = [
-        prd_commit("n1", "Dana", "   ", "2026-02-01T10:00:00Z"),
-        prd_commit("n2", "DANA", "", "2026-02-03T10:00:00Z"),
-        prd_commit("n3", "dana", "dana@example.com", "2026-02-02T10:00:00Z"),
+        commit("n1", "Dana", "   ", "2026-02-01T10:00:00Z"),
+        commit("n2", "DANA", "", "2026-02-03T10:00:00Z"),
+        commit("n3", "dana", "dana@example.com", "2026-02-02T10:00:00Z"),
     ]
     assert main_contributor(by_name) == .Some(Contributor { name: "DANA", commits: 2 })
 }
 
 test "main_contributor_breaks_ties_by_newest_commit_then_alphabetical_name" {
     let newer = [
-        prd_commit("a1", "Alice", "alice@example.com", "2026-02-05T10:00:00Z"),
-        prd_commit("a2", "Alice", "alice@example.com", "2026-02-01T10:00:00Z"),
-        prd_commit("b1", "Bob", "bob@example.com", "2026-02-06T10:00:00Z"),
-        prd_commit("b2", "Bob", "bob@example.com", "2026-02-02T10:00:00Z"),
+        commit("a1", "Alice", "alice@example.com", "2026-02-05T10:00:00Z"),
+        commit("a2", "Alice", "alice@example.com", "2026-02-01T10:00:00Z"),
+        commit("b1", "Bob", "bob@example.com", "2026-02-06T10:00:00Z"),
+        commit("b2", "Bob", "bob@example.com", "2026-02-02T10:00:00Z"),
     ]
     assert main_contributor(newer) == .Some(Contributor { name: "Bob", commits: 2 })
     let alphabetical = [
-        prd_commit("x1", "Zed", "zed@example.com", "2026-02-06T10:00:00Z"),
-        prd_commit("x2", "Zed", "zed@example.com", "2026-02-01T10:00:00Z"),
-        prd_commit("y1", "alice", "alice@example.com", "2026-02-06T10:00:00Z"),
-        prd_commit("y2", "alice", "alice@example.com", "2026-02-02T10:00:00Z"),
+        commit("x1", "Zed", "zed@example.com", "2026-02-06T10:00:00Z"),
+        commit("x2", "Zed", "zed@example.com", "2026-02-01T10:00:00Z"),
+        commit("y1", "alice", "alice@example.com", "2026-02-06T10:00:00Z"),
+        commit("y2", "alice", "alice@example.com", "2026-02-02T10:00:00Z"),
     ]
     assert main_contributor(alphabetical) == .Some(Contributor { name: "alice", commits: 2 })
 }

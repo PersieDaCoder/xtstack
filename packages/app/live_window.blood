@@ -89,23 +89,45 @@ priv fn flush(chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, tick
     }
 }
 
+/// The banners of Linux: one connection of the session bus shows them and hears their clicks, until `stop`. Without a
+/// bus, `notify-send` shows them, and a click does nothing.
+priv fn banner_task(asks: std.sync.Channel<platform.Banner>, clicks: std.sync.Channel<str>, wake: WakePipe, stop: std.sync.Atomic<u32>) needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !(std.os.target() is .Linux) { return }
+    let bus: Result<std.os.Fd, platform.DbusError> = try platform.notice_bus()
+    if move bus is .Ok(fd) {
+        let _ = try platform.serve_notices(fd, asks, stop, APP_ID, { name =>
+            let _ = clicks.send(name.clone())
+            wake.call()
+        })
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    loop {
+        let got: Result<platform.Banner, std.sync.ChannelClosed> = try asks.recv()
+        let .Ok(banner) = got else { break }
+        let _ = platform.show_notice(banner.title, banner.body)
+    }
+}
+
 /// Starts one effect of the state. What must keep its order is done here: a list that is asked for after `Forget`
 /// must not get an old reply, and the app may end after `Flush`.
-priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, banners: std.sync.Channel<platform.Banner>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    // `ui.desktop` has no banners on Linux.
+    if std.os.target() is .Linux && linux_banner(job) is .Some(banner) {
+        let _ = banners.send(banner.clone())
+        return
+    }
     match move job {
-        // PowerShell opens the links on Windows, and it needs a second to start: the window would stand still.
-        .OpenUrl(url) => if std.os.target() is .Windows {
+        .OpenUrl(url) => if opens_on_worker(std.os.target()) {
             let _ = jobs.send(.OpenUrl(url.clone()))
-        } else if platform.open_link(url) is .Err(text) { st.send(mut scene, .Host(.Trouble(text.clone()))) },
+        } else {
+            for reply in open_replies(url) { st.hear(mut scene, .Host(reply.clone())) }
+        },
         .Forget => core.Web.stale(),
         .Keep(what) => { let _ = chores.send(Chore.Keep(move what)) },
         .Flush => flush(chores, acks, std.sync.next_unique_id()),
         .SaveQueries(queries) => st.send(mut scene, .Host(.QueriesSaved(save_queries_text(queries_file(folders), queries)))),
         // The app ends right after this, so no worker may have it.
-        .Restart { version, staged } => match move restart_reply(version, staged) {
-            .Some(reply) => st.send(mut scene, .Host(move reply)),
-            .None => {},
-        },
+        .Restart { version, staged } => st.restarted(mut scene, restart_reply(version, staged)),
         other => {
             let DeskStep { replies, rest } = desk_job(move other)
             for reply in move replies { st.send(mut scene, .Host(move reply)) }
@@ -114,11 +136,19 @@ priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect
     }
 }
 
+/// Takes the answer of `restart_reply`. The helper waits for the app to end, so the window closes only when it started.
+pub fn Stage.restarted(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move failed: Option<gui.HostReply>) {
+    match move failed {
+        .Some(reply) => st.send(mut scene, .Host(move reply)),
+        .None => st.quit = true,
+    }
+}
+
 /// Starts all that the state asked for in the last turn.
-priv fn Stage.start_jobs(mut st: Stage, mut scene: ui.Scene<gui.Msg>, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn Stage.start_jobs(mut st: Stage, mut scene: ui.Scene<gui.Msg>, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, banners: std.sync.Channel<platform.Banner>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let todo = move st.jobs
     st.jobs = []
-    for job in move todo { do_job(mut st, mut scene, move job, jobs, chores, acks, folders) }
+    for job in move todo { do_job(mut st, mut scene, move job, jobs, chores, acks, banners, folders) }
 }
 
 /// One worker: does the effects that come, one after the other, until there are no more.
@@ -151,7 +181,19 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
     let lanes = agent_lanes()
     let at = platform.ChannelAddress.new(folders.data, false)
     let stop = std.sync.Atomic.new(0u32)
+    let looks = std.sync.Channel.new<u64>(1)
+    let dark = st.app.was_dark
+    let banners = std.sync.Channel.unbounded<platform.Banner>()
+    let clicks = std.sync.Channel.unbounded<str>()
     scope {
+        let notices = fork {
+            provide { std.sys.Env.Fixed(env.clone()) } { banner_task(banners, clicks, wake, stop) }
+        }
+        let looker = fork {
+            let post = answers.sink()
+            provide { std.sys.Env.Fixed(env.clone()) } { follow_look(looks, dark, post, wake) }
+            post.release()
+        }
         let agents = fork {
             let post = answers.sink()
             serve_agents(at, lanes, post, wake, stop)
@@ -177,22 +219,28 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
             loop {
                 let got = answers.try_recv()
                 let .Ok(msg) = move got else { break }
-                st.send(mut scene, move msg)
+                st.hear(mut scene, move msg)
             }
+            st.hear_window(mut scene, sh, wake)
             st.take_clicks(mut scene)
+            while clicks.try_recv() is .Ok(name) { st.open_banner(mut scene, name) }
             st.tell_agents(lanes)
-            st.start_jobs(mut scene, jobs, chores, acks, folders)
+            st.start_jobs(mut scene, jobs, chores, acks, banners, folders)
             st.read_orders(mut scene)
         }
         // The last turn may still have asked for something, such as to keep a draft.
         let last = move st.tx.effects
         st.tx.effects = []
         st.jobs.append_move(last)
-        st.start_jobs(mut scene, jobs, chores, acks, folders)
+        st.start_jobs(mut scene, jobs, chores, acks, banners, folders)
         flush(chores, acks, std.sync.next_unique_id())
         if hard { std.os.exit(0) }
+        looks.close()
+        std.tasks.Task.join_ok(move looker)
         end_agents(at, lanes, stop)
         std.tasks.Task.join_ok(move agents)
+        banners.close()
+        std.tasks.Task.join_ok(move notices)
         jobs.close()
         std.tasks.Task.join_ok(move crew)
         chores.close()
@@ -201,6 +249,9 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
     if watch is .Some(w) { w.close() }
     wake.close()
     for lane in move lanes { lane.release() }
+    looks.release()
+    banners.release()
+    clicks.release()
     answers.release()
     jobs.release()
     chores.release()
@@ -210,12 +261,14 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
 /// Opens the window with the accounts of this user, until it closes. False when the window cannot open.
 pub fn run_live(fonts: str, folders: platform.Folders) -> bool needs { Direct, Posix, core.Desk, core.Web, platform.XtBanner, platform.XtPipe, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
     let st = live_stage(folders)
-    if st.app.theme.is_none() && system_dark() is .Some(dark) { st.app.was_dark = dark }
+    if st.app.theme.is_none() && platform.system_dark() is .Some(dark) { st.app.was_dark = dark }
     st.fonts = fonts.clone()
+    platform.present_banners_in_front()
     // macOS gives the click that started the app only to a program that listens before its window opens.
     let _ = try ui.desktop.poll_notification_click()
     let .Some(opened) = open_window(mut st, window_mode(), fonts) else { return false }
     platform.ask_for_banners()
+    platform.accept_drops()
     let sh = opened
     defer sh.close()
     let scene = ui.Scene.open<gui.Msg>(2048, gui.WINDOW_W, gui.WINDOW_H)

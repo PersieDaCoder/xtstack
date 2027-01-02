@@ -62,7 +62,7 @@ priv fn auth_stamp() -> str needs { std.sys.Clock } {
 
 /// A time of the book, in the local zone, or the time as it is when it cannot be converted.
 priv fn auth_local(at: str) -> str needs { std.sys.Clock } {
-    core.local_iso(at.clone()) catch { _ => at.clone() }
+    core.local_iso(at.clone()) catch { std.sys.IoError { .. } => at.clone() }
 }
 
 /// A text as a JSON string.
@@ -113,22 +113,32 @@ priv fn auth_access_json(a: core.Access) -> str {
     ])
 }
 
-/// The JSON of one account, its keys in sorted order.
-priv fn auth_holder_json(h: core.Holder) -> str {
+/// The pairs that both forms of an account begin with, in sorted order.
+priv fn auth_holder_head(h: core.Holder) -> Vec<str> {
     let access: Vec<str> = []
     for a in h.access {
         access.push(auth_access_json(a.clone()))
     }
-    auth_object([
+    [
         auth_pair("access", "[${std.text.join(access, ",")}]"),
         auth_pair("account", auth_json(h.account.clone())),
         auth_pair("checked", auth_json(h.checked.clone())),
         auth_pair("display_name", auth_json(h.display_name.clone())),
+    ].to_vec()
+}
+
+/// The JSON of one account, its keys in sorted order.
+priv fn auth_holder_json(h: core.Holder) -> str {
+    let pairs: Vec<str> = auth_holder_head(h.clone())
+    for pair in [
         auth_pair("enabled", if h.enabled { "true" } else { "false" }),
         auth_pair("expires", auth_opt_json(h.expires.clone())),
         auth_pair("listing", auth_json(auth_reach(h.listing.clone()))),
         auth_pair("org", auth_json(h.org.clone())),
-    ])
+    ] {
+        pairs.push(pair.clone())
+    }
+    auth_object(pairs)
 }
 
 /// The JSON of one route, its keys in sorted order.
@@ -227,23 +237,10 @@ priv fn auth_book_of(move done: core.Done, message: str) -> (core.Book, Vec<str>
 
 /// The texts sorted by their lower case form, each text once when it differs only in case.
 priv fn auth_sorted_unique(move items: Vec<str>) -> Vec<str> {
-    let sorted = items
-    for i in 1..sorted.len() {
-        let j = i
-        while j > 0 && sorted[j - 1].lower() > sorted[j].lower() {
-            let tmp = sorted[j - 1].clone()
-            sorted[j - 1] = sorted[j].clone()
-            sorted[j] = tmp
-            j -= 1
-        }
-    }
-    let out: Vec<str> = []
-    for s in sorted {
-        if out.is_empty() || !std.text.eq_ignore_ascii_case(out[out.len() - 1], s) {
-            out.push(s.clone())
-        }
-    }
-    out
+    let sorted: Vec<str> = items
+    sorted.sort_by({ a, b => a.lower().cmp(b.lower()) })
+    sorted.dedup_by({ a, b => std.text.eq_ignore_ascii_case(a, b) })
+    sorted
 }
 
 /// The one account of a list, or the reason there is none or several.
@@ -258,32 +255,33 @@ priv fn auth_only_account(move accounts: Vec<str>, org: str) -> str fails { core
     }
 }
 
-/// The account that the command uses on an organization: the option, or the one enabled account of it.
-priv fn auth_selected_account(c: Context, org: str) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+/// The account that the command uses: the option, or else the one account that `accounts` finds in the book.
+priv fn auth_account_or(c: Context, org: str, accounts: (core.Book) -> Vec<str>) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
     if c.options.account is .Some(a) {
         if a.len() > 0 {
             return a.clone()
         }
     }
     let (book, _, _) = c.book()?
-    let accounts: Vec<str> = []
-    for h in book.holders {
-        if std.text.eq_ignore_ascii_case(h.org, org) && h.enabled {
-            accounts.push(h.account.clone())
+    auth_only_account(accounts(book), org)?
+}
+
+/// The account that the command uses on an organization: the option, or the one enabled account of it.
+priv fn auth_selected_account(c: Context, org: str) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    auth_account_or(c, org.clone(), { book =>
+        let found: Vec<str> = []
+        for h in book.holders {
+            if std.text.eq_ignore_ascii_case(h.org, org) && h.enabled {
+                found.push(h.account.clone())
+            }
         }
-    }
-    auth_only_account(accounts, org)?
+        found
+    })?
 }
 
 /// The account whose stored token can read `org`, which may be a repository that is not added yet.
 priv fn auth_token_account(c: Context, org: str) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
-    if c.options.account is .Some(a) {
-        if a.len() > 0 {
-            return a.clone()
-        }
-    }
-    let (book, _, _) = c.book()?
-    auth_only_account(book.accounts_for(org), org)?
+    auth_account_or(c, org.clone(), { book => book.accounts_for(org) })?
 }
 
 /// The projects that a check of this organization reads: one project for a service other than Azure DevOps.
@@ -368,7 +366,7 @@ priv fn auth_login(projects: Vec<str>, pat_stdin: bool, expires: Option<str>, c:
     let pat = auth_read_pat(pat_stdin, service)?
     let token = core.Secret.new(pat)
     let expect = c.options.account.clone()
-    let first_done = auth_run(core.Order.Verify { org: org.clone(), projects: auth_only_project(c, org)?, token: .Some(token.clone()), expect: expect.clone() })?
+    let first_done = auth_run(core.Order.Verify { org: org.clone(), projects: auth_only_project(c, org)?, token: .Some(token.clone()), expect: expect })?
     let first = auth_verdict_of(first_done, "unexpected verify reply")?
     let picked: Vec<str> = []
     if c.options.project is .Some(p) {
@@ -409,14 +407,14 @@ priv fn auth_login(projects: Vec<str>, pat_stdin: bool, expires: Option<str>, c:
     with_holder.put(holder.clone(), [])
     let places: Vec<core.Place> = []
     for project in picked {
-        let suggested = with_holder.suggest(org.clone(), project.clone())
+        let suggested = with_holder.suggest(org, project)
         places.push(core.Place { org: suggested.org.clone(), project: suggested.project.clone(), work: suggested.work.clone(), code: suggested.code.clone(), confirmed: true })
     }
     let saved = auth_run(core.Order.Save { holder: holder, places: places, token: .Some(token) })?
     let (saved_book, notes) = auth_book_of(saved, "unexpected save reply")?
     let projects_saved: Vec<str> = []
     for h in saved_book.holders {
-        if h.same_as(org.clone(), verdict.account.clone()) {
+        if h.same_as(org, verdict.account) {
             projects_saved = h.projects()
             break
         }
@@ -501,20 +499,16 @@ priv fn auth_check(c: Context) -> () needs { core.Desk, core.Connector, core.Web
 
 /// The JSON of a checked account: its access, its listing and the time of the check, with sorted keys.
 priv fn auth_holder_detail_json(h: core.Holder) -> str {
-    let access: Vec<str> = []
-    for a in h.access {
-        access.push(auth_access_json(a.clone()))
-    }
-    auth_object([
-        auth_pair("access", "[${std.text.join(access, ",")}]"),
-        auth_pair("account", auth_json(h.account.clone())),
-        auth_pair("checked", auth_json(h.checked.clone())),
-        auth_pair("display_name", auth_json(h.display_name.clone())),
+    let pairs: Vec<str> = auth_holder_head(h.clone())
+    for pair in [
         auth_pair("expires", auth_opt_json(h.expires.clone())),
         auth_pair("listing", auth_json(auth_reach(h.listing.clone()))),
         auth_pair("listing_note", auth_json(h.listing.note.clone())),
         auth_pair("org", auth_json(h.org.clone())),
-    ])
+    ] {
+        pairs.push(pair.clone())
+    }
+    auth_object(pairs)
 }
 
 /// `enable` and `disable`: turns an account on or off, and prints the book.
@@ -615,7 +609,7 @@ priv fn auth_drop_project(name: Option<str>, c: Context) -> () needs { core.Desk
         let fates: Vec<str> = []
         for h in book.holders {
             if std.text.eq_ignore_ascii_case(h.org, org) {
-                fates.push("Remove ${h.account} on ${org} ${auth_token_fate(book.clone(), org.clone(), h.account.clone())}.")
+                fates.push("Remove ${h.account} on ${org} ${auth_token_fate(book, org, h.account.clone())}.")
             }
         }
         std.text.join(fates, " ")
@@ -634,7 +628,7 @@ priv fn auth_drop_project(name: Option<str>, c: Context) -> () needs { core.Desk
 /// `keychain-smoke`: writes, reads and deletes a dummy secret in the system credential store.
 priv fn auth_smoke(c: Context) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, platform.XtCred, std.sys.Stdio } fails { core.Problem, std.sys.IoError } {
     let place = platform.VaultPlace.find()
-    let steps: Vec<str> = platform.keychain_smoke(place) catch { core.VaultError { reason } => fail core.Problem { text: reason } }
+    let _ = platform.keychain_smoke(place) catch { core.VaultError { reason } => fail core.Problem { text: reason } }
     if c.format.json {
         Format.value_text(c.format, "{\"ok\":true}")?
     } else if !c.format.quiet {

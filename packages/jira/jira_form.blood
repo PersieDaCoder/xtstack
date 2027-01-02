@@ -112,28 +112,11 @@ priv fn jira_seconds_hours(seconds: str) -> str {
 pub fn jira_history(s: Site, id: u32) -> Vec<core.HistoryEntry> needs { core.Web } fails { core.AdoError } {
     let entries: Vec<core.HistoryEntry> = []
     for v in jira_raw_history(s.clone(), id)? {
-        if jira_history_entry(v) is .Some(e) {
-            // A stable insert: an entry goes after the ones that are as new as it.
-            let at = entries.len()
-            while at > 0 && entries[at - 1].when < e.when { at -= 1 }
-            entries = jira_insert_entry(entries, at, e)
-        }
+        if jira_history_entry(v) is .Some(e) { entries.push(e) }
     }
-    let shown: Vec<core.HistoryEntry> = []
-    for i in 0..entries.len() {
-        if i < JIRA_HISTORY { shown.push(entries[i].clone()) }
-    }
-    shown
-}
-
-priv fn jira_insert_entry(move items: Vec<core.HistoryEntry>, at: u64, move value: core.HistoryEntry) -> Vec<core.HistoryEntry> {
-    let out: Vec<core.HistoryEntry> = []
-    for i in 0..items.len() {
-        if i == at { out.push(value.clone()) }
-        out.push(items[i].clone())
-    }
-    if at >= items.len() { out.push(value) }
-    out
+    entries.sort_by({ a, b => b.when.cmp(a.when) })
+    entries.truncate(JIRA_HISTORY)
+    entries
 }
 
 /// The children of an issue, as links of the app.
@@ -143,7 +126,7 @@ pub fn jira_children(s: Site, id: u32) -> Vec<core.ItemRef> needs { core.Web } f
     let found = site_search(s.clone(), jql, fields, JIRA_CHILDREN, "read child issues")?
     let out: Vec<core.ItemRef> = []
     for v in found.issues {
-        if jira_item_ref(s.clone(), v) is .Some(r) { out.push(r) }
+        if jira_item_ref(s, v) is .Some(r) { out.push(r) }
     }
     out
 }
@@ -183,11 +166,12 @@ priv fn jira_capital(words: str) -> str {
     out
 }
 
-/// What the form needs from the rest of the issue: children, web links and comments. A failed part leaves a line, and the rest still shows.
+/// The rest of an issue: children, web links, comments and history. A failed part leaves a line, and the rest still shows.
 priv struct JiraAround {
     pub children: Vec<core.ItemRef> = []
     pub webs: Vec<std.json.Value> = []
     pub comments: Vec<std.json.Value> = []
+    pub history: Vec<core.HistoryEntry> = []
     pub errors: Vec<str> = []
 }
 
@@ -199,14 +183,17 @@ priv enum JiraPart {
     Hist(Result<Vec<core.HistoryEntry>, core.AdoError>),
 }
 
-priv fn jira_around(s: Site, id: u32) -> JiraAround needs { core.Web, std.tasks.Tasks } {
-    let parts = std.tasks.for_n_bounded(3, 3) { i =>
+/// Reads the children, the web links, the comments and, with `count` 4, the history at the same time.
+priv fn jira_around(s: Site, id: u32, count: u64) -> JiraAround needs { core.Web, std.tasks.Tasks } {
+    let parts = std.tasks.for_n_bounded(count, count) { i =>
         if i == 0 {
             JiraPart.Kids(try jira_children(s.clone(), id))
         } else if i == 1 {
             JiraPart.Webs(try jira_web_links(s.clone(), id))
-        } else {
+        } else if i == 2 {
             JiraPart.Talk(try jira_raw_comments(s.clone(), id))
+        } else {
+            JiraPart.Hist(try jira_history(s.clone(), id))
         }
     }
     let around = JiraAround {}
@@ -224,7 +211,10 @@ priv fn jira_around(s: Site, id: u32) -> JiraAround needs { core.Web, std.tasks.
                 .Ok(v) => around.comments = v,
                 .Err(e) => around.errors.push(e.text()),
             },
-            JiraPart.Hist(_) => {},
+            JiraPart.Hist(r) => match move r {
+                .Ok(v) => around.history = v,
+                .Err(e) => around.errors.push(e.text()),
+            },
         }
     }
     around
@@ -238,42 +228,7 @@ pub fn jira_detail(s: Site, id: u32) -> core.ItemDetail needs { core.Web, std.ta
         .Some(w) => w,
         .None => fail jira_not_an_issue(s.clone()),
     }
-    let parts = std.tasks.for_n_bounded(4, 4) { i =>
-        if i == 0 {
-            JiraPart.Kids(try jira_children(s.clone(), id))
-        } else if i == 1 {
-            JiraPart.Webs(try jira_web_links(s.clone(), id))
-        } else if i == 2 {
-            JiraPart.Talk(try jira_raw_comments(s.clone(), id))
-        } else {
-            JiraPart.Hist(try jira_history(s.clone(), id))
-        }
-    }
-    let children: Vec<core.ItemRef> = []
-    let webs: Vec<std.json.Value> = []
-    let talk: Vec<std.json.Value> = []
-    let history: Vec<core.HistoryEntry> = []
-    let errors: Vec<str> = []
-    for part in move parts {
-        match move part {
-            JiraPart.Kids(r) => match move r {
-                .Ok(v) => children = v,
-                .Err(e) => errors.push(e.text()),
-            },
-            JiraPart.Webs(r) => match move r {
-                .Ok(v) => webs = v,
-                .Err(e) => errors.push(e.text()),
-            },
-            JiraPart.Talk(r) => match move r {
-                .Ok(v) => talk = v,
-                .Err(e) => errors.push(e.text()),
-            },
-            JiraPart.Hist(r) => match move r {
-                .Ok(v) => history = v,
-                .Err(e) => errors.push(e.text()),
-            },
-        }
-    }
+    let around = jira_around(s.clone(), id, 4)
     let fields = match core.value_at(issue.clone(), "fields") {
         .Some(f) => f.to_owned(),
         .None => std.json.Value.Null,
@@ -281,25 +236,25 @@ pub fn jira_detail(s: Site, id: u32) -> core.ItemDetail needs { core.Web, std.ta
     let links: Vec<core.ItemLink> = []
     for link in core.list_at(fields.clone(), "issuelinks") {
         if jira_other_end(link.clone()) is .Some((words, other, _)) {
-            if jira_item_ref(s.clone(), other) is .Some(r) {
+            if jira_item_ref(s, other) is .Some(r) {
                 links.push(core.ItemLink { relation: jira_capital(words), target: core.LinkTarget.Item(r) })
             }
         }
     }
-    for web in webs.clone() {
+    for web in around.webs.clone() {
         let title = core.text_at(web.clone(), "object/title")
         let relation = if title.is_empty() { "Web link" } else { title }
         links.push(core.ItemLink { relation, target: core.LinkTarget.Address(core.text_at(web, "object/url")) })
     }
     let comments: Vec<core.Comment> = []
-    for c in talk {
+    for c in around.comments.clone() {
         comments.push(core.Comment { author: core.text_at(c.clone(), "author/displayName"), body: text_to_html(core.value_at(c.clone(), "body") ?? std.json.Value.Null), when: jira_moment(core.text_at(c, "created")) })
     }
     let parent: Option<core.ItemRef> = match core.value_at(fields.clone(), "parent") {
         .Some(p) => jira_item_ref(s.clone(), p.to_owned()),
         .None => .None,
     }
-    core.ItemDetail { item, parent, children, links, comments, history, errors }
+    core.ItemDetail { item, parent, children: around.children.clone(), links, comments, history: around.history.clone(), errors: around.errors.clone() }
 }
 
 /// The name of a link in Azure DevOps, where it has one. inward: the words are those of the other issue.
@@ -348,16 +303,16 @@ priv fn jira_relations(s: Site, item: core.WorkItem, issue: std.json.Value, arou
         .None => {},
     }
     for r in around.children.clone() {
-        out.push(jira_family(JIRA_CHILD, "Child", r, item.org.clone()))
+        out.push(jira_family(JIRA_CHILD, "Child", r, item.org))
     }
     for link in core.list_at(fields.clone(), "issuelinks") {
         if jira_other_end(link.clone()) is .Some((words, other, inward)) {
-            if jira_split_key(s.clone(), core.text_at(other.clone(), "key")) is .Some((org, _, id)) {
-                let here = org.eq_ignore_ascii_case(item.org.clone())
+            if jira_split_key(s, core.text_at(other.clone(), "key")) is .Some((org, _, id)) {
+                let here = org.eq_ignore_ascii_case(item.org)
                 let name = if here { jira_capital(words.clone()) } else { "${jira_capital(words.clone())} ${core.text_at(other.clone(), "key")}" }
                 out.push(core.Relation {
                     rel: jira_relation_name(link.clone(), words, inward),
-                    url: jira_link_address(s.clone(), link),
+                    url: jira_link_address(s, link),
                     name,
                     comment: core.text_at(other, "fields/summary"),
                     item: if here { .Some(id) } else { .None },
@@ -379,7 +334,7 @@ pub fn jira_form(s: Site, id: u32) -> core.ItemForm needs { core.Web, std.tasks.
         .Some(w) => w,
         .None => fail jira_not_an_issue(s.clone()),
     }
-    let around = jira_around(s.clone(), id)
+    let around = jira_around(s.clone(), id, 3)
     let fields = match core.value_at(issue.clone(), "fields") {
         .Some(f) => f.to_owned(),
         .None => std.json.Value.Null,
@@ -399,7 +354,7 @@ pub fn jira_form(s: Site, id: u32) -> core.ItemForm needs { core.Web, std.tasks.
     }
     let comments: Vec<core.ItemComment> = []
     for c in around.comments.clone() {
-        comments.push(jira_comment(s.clone(), c))
+        comments.push(jira_comment(s, c))
     }
     core.ItemForm {
         item,
@@ -466,7 +421,7 @@ pub fn jira_kind(s: Site, name: str) -> core.KindInfo needs { core.Web } fails {
     let rows = site_rows(s.clone(), path, "fields", "read field rules")?
     let fields: Vec<core.FieldRule> = []
     for row in rows {
-        for r in jira_rules(shape.clone(), row) { fields.push(r.clone()) }
+        for r in jira_rules(shape, row) { fields.push(r.clone()) }
     }
     jira_kind_info(kind, fields)
 }
@@ -575,24 +530,8 @@ pub fn jira_people(s: Site, wanted: str) -> Vec<core.Person> needs { core.Web } 
             if !person.unique.is_empty() { people.push(person) }
         }
     }
-    // A stable sort by name, without case.
-    let sorted: Vec<core.Person> = []
-    for person in people {
-        let at = sorted.len()
-        while at > 0 && sorted[at - 1].name.lower() > person.name.lower() { at -= 1 }
-        sorted = jira_insert_person(sorted, at, person.clone())
-    }
-    sorted
-}
-
-priv fn jira_insert_person(move items: Vec<core.Person>, at: u64, move value: core.Person) -> Vec<core.Person> {
-    let out: Vec<core.Person> = []
-    for i in 0..items.len() {
-        if i == at { out.push(value.clone()) }
-        out.push(items[i].clone())
-    }
-    if at >= items.len() { out.push(value) }
-    out
+    people.sort_by_key({ person => person.name.lower() })
+    people
 }
 
 /// The labels of the site, kept for a few minutes.

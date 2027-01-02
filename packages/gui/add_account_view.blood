@@ -8,13 +8,22 @@ pub fn acct_mask(n: u64) -> str {
     out
 }
 
-/// The token of a field of stars: the stars that stay, then what is typed after them.
-pub fn acct_secret_edit(plain: str, text: str) -> str {
-    let stars: u64 = 0
-    while stars < text.len() && text.byte(stars) == 42 { stars += 1 }
-    let kept = if stars > plain.len() { plain.len() } else { stars }
-    let rest = text[stars..].clone()
-    "${plain[0..kept]}${rest}"
+/// The token field as it is drawn: a star for each byte of the token, with the caret and the selection of the user.
+pub fn acct_token_field(flow: Flow) -> ui.TextField {
+    let n = core.Secret.expose(flow.token.value).len()
+    if flow.token_field.value.len() != n { return field_of(acct_mask(n)) }
+    ui.TextField { value: acct_mask(n), rev: flow.token_field.rev, selection: flow.token_field.selection }
+}
+
+/// Makes a change of the token field on the token itself: a byte of it is where its star is.
+pub fn acct_edit_token(mut s: App, change: ui.FieldChange) {
+    let .Some(flow) = s.keyring.flow.take() else { return }
+    let field = acct_token_field(flow)
+    field.value = core.Secret.expose(flow.token.value)
+    let _ = field.apply_change(change)
+    flow.token = SecretInput { value: core.Secret.new(field.value.clone()) }
+    flow.token_field = ui.TextField { value: acct_mask(field.value.len()), rev: field.rev, selection: field.selection }
+    s.keyring.flow = .Some(flow)
 }
 
 pub fn acct_flow_view(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
@@ -60,7 +69,7 @@ pub fn acct_flow_view(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
                 acct_back_button(mut v, cx, locked)
             }
             let look = if blocked.is_some() { kit.Look.Outline } else { kit.Look.Primary }
-            kit.pill_if(mut v, "flow-next", "${next}  ${acct_send_key_text()}", look, blocked.is_none(), cx.theme, Msg.Accounts(.Next))
+            guarded_pill(mut v, "flow-next", "${next}  ${acct_send_key_text()}", look, blocked.is_none(), cx.theme, Msg.Accounts(.Next))
         })
     })
 }
@@ -115,6 +124,7 @@ pub fn acct_flow_address(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
         kit.text_input_hint(mut v, "flow-address", says.label, says.example, flow.address, cx.theme, |move change: ui.FieldChange| -> Msg {
             Msg.Accounts(.AddressEdit(change))
         })
+        v.on_key(.Enter, ui.Mods {}, Msg.Accounts(.Next))
         kit.note(mut v, "flow-address-note", says.note, cx.theme)
         let typed = flow.address.value.trim().clone()
         if !typed.is_empty() {
@@ -256,7 +266,7 @@ pub fn acct_flow_token(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
     let t = cx.theme.tone
     let token = flow.provider.token_name()
     let title = if flow.provider == .Jira { "API token" } else { "Personal access token" }
-    let plain_len = core.Secret.expose(flow.token.value).len()
+    let typed = acct_token_field(flow)
     let read: (str, ui.Color) = match s.flow_expiry() {
         .Err(error) => (error.clone(), t.danger),
         .Ok(.Some(day)) => ("The $token expires on ${day.iso()}. The app warns you ${WARN_DAYS} days before.", t.ink),
@@ -268,13 +278,16 @@ pub fn acct_flow_token(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
             kit.text_input_hint(mut v, "flow-email", "Email of the Atlassian account", "you@example.com", flow.email, cx.theme, |move change: ui.FieldChange| -> Msg {
                 Msg.Accounts(.EmailEdit(change))
             })
+            v.on_key(.Enter, ui.Mods {}, Msg.Accounts(.FocusToken))
             kit.note(mut v, "flow-email-note", "Jira signs in with the email and the token together.", cx.theme)
         }
         acct_line(mut v, "flow-token-label", title, kit.label_font(), t.second)
         kit.field_frame(mut v, "flow-token-frame", false, cx.theme, |mut v| {
-            v.field("flow-token", "Paste the ${token}", acct_mask(plain_len), ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink), caret_ink: .Some(t.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0) }) }, |move text: str| -> Msg {
-                Msg.Accounts(.TokenTyped(text))
+            let ink = if typed.value.is_empty() { t.second } else { t.ink }
+            v.text_field("flow-token", "Paste the ${token}", typed, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: v.style(ui.Style { font: kit.body_font(), color: .Some(ink), caret_ink: .Some(t.ink), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0) }) }, |move change: ui.FieldChange| -> Msg {
+                Msg.Accounts(.TokenEdit(change))
             })
+            v.on_key(.Enter, ui.Mods {}, Msg.Accounts(.Next))
         })
         let who = match flow.account.clone() {
             .Some(a) => " It must belong to ${a}.",
@@ -285,6 +298,7 @@ pub fn acct_flow_token(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
         kit.text_input_hint(mut v, "flow-expires", "Expiry date, optional", "2027-03-31, 31/3 or +90", flow.expires, cx.theme, |move change: ui.FieldChange| -> Msg {
             Msg.Accounts(.ExpiresEdit(change))
         })
+        v.on_key(.Enter, ui.Mods {}, Msg.Accounts(.Next))
         acct_line(mut v, "flow-expiry", read.0, kit.body_font(), read.1)
         kit.pill(mut v, "flow-open-page", "Open token page", kit.Look.Quiet, cx.theme, Msg.Accounts(.OpenToken))
     })
@@ -299,7 +313,7 @@ pub fn acct_flow_access(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
     v.col("flow-access-step", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG }, |mut v| {
         acct_line(mut v, "flow-access-label", "This ${token} belongs to", kit.label_font(), t.second)
         v.row("flow-identity", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
-            kit.avatar(mut v, "flow-identity-avatar", verdict.account.clone(), 28.0, cx.theme)
+            face_avatar(s, mut v, "flow-identity-avatar", verdict.account.clone(), 28.0, cx.theme)
             v.text_box("flow-identity-name", verdict.account.clone(), .Fill, .Hug, v.style(ui.Style { font: kit.item_title_font(), color: .Some(t.ink) }))
         })
         kit.note(mut v, "flow-identity-note", "${verdict.display_name} on ${core.org_name(verdict.org)}. If this is the wrong account, go back and paste another ${token}.", cx.theme)
@@ -374,6 +388,7 @@ pub fn acct_flow_projects(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
         kit.text_input_hint(mut v, "flow-find", "Find or type a project", "Find a project, or type its name", flow.find, cx.theme, |move change: ui.FieldChange| -> Msg {
             Msg.Accounts(.FindEdit(change))
         })
+        v.on_key(.Enter, ui.Mods {}, Msg.Accounts(.AddTypedProject))
         let no_list: Option<str> = match flow.verdict.clone() {
             .Some(verdict) if !core.Finding.ok(verdict.listing.clone()) => .Some(verdict.listing.note),
             _ => .None,
@@ -432,7 +447,7 @@ pub fn acct_flow_summary(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
                     acct_line(mut v, "flow-fact-account-label", "Account", kit.label_font(), t.second)
                 })
                 v.row("flow-fact-account-value", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: kit.SPACE_SM, align: .Center }, |mut v| {
-                    kit.avatar(mut v, "flow-fact-avatar", verdict.account.clone(), 22.0, cx.theme)
+                    face_avatar(s, mut v, "flow-fact-avatar", verdict.account.clone(), 22.0, cx.theme)
                     acct_line(mut v, "flow-fact-account", verdict.account.clone(), kit.body_font(), t.ink)
                 })
             })
@@ -462,7 +477,9 @@ pub fn acct_flow_summary(s: App, cx: Cx, mut v: ui.View<Msg>, flow: Flow) {
                 kit.rule(mut v, "flow-place-rule-${id}", cx.theme)
                 v.col("flow-place-${id}", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, kit.SPACE_SM), gap: kit.SPACE_SM }, |mut v| {
                     v.row("flow-place-row-${id}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .Center }, |mut v| {
-                        acct_cell(mut v, "flow-place-name-${id}", project_w, |mut v| { acct_line(mut v, "flow-place-project-${id}", place.project.clone(), kit.body_font(), t.ink) })
+                        acct_cell(mut v, "flow-place-name-${id}", project_w, |mut v| {
+                            v.text_box("flow-place-project-${id}", place.project.clone(), .Fill, .Fixed { pt: 20.0 }, v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) }))
+                        })
                         v.col("flow-place-work-${id}", ui.Box { w: .Fixed { pt: other_w }, min_w: 0.0 }, |mut v| { acct_route_picker(s, cx, place.clone(), false, mut v) })
                         v.col("flow-place-code-${id}", ui.Box { w: .Fixed { pt: other_w }, min_w: 0.0 }, |mut v| { acct_route_picker(s, cx, place.clone(), true, mut v) })
                     })

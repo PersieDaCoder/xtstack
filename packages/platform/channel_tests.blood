@@ -20,7 +20,7 @@ test "the pipe name is the same for the same folder and differs for the demo" {
 }
 
 /// The line goes out on one end, the answer is read on the other end, both in this thread.
-fn pair_case() -> () needs { std.sys.Fs, std.sys.Unix } fails { ChannelError } {
+fn pair_case() -> () needs { std.sys.Fs, std.sys.Unix, std.os.Libc } fails { ChannelError } {
     let (a, b) = std.sys.Unix.pair() catch { e => fail ChannelError { kind: .Failed, text: "$e" } }
     let wrote = try std.sys.Fs.write_all(a, std.bytes.of_str("one\n"))
     serve_connection(move b, { x => "got $x" })
@@ -32,7 +32,7 @@ fn pair_case() -> () needs { std.sys.Fs, std.sys.Unix } fails { ChannelError } {
 
 @target(os: "linux", os: "macos")
 test "a line goes out and a reply comes back" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         pair_case()?
     }
 }
@@ -62,6 +62,76 @@ test "a dead socket is replaced, the new one is only for the user, and a live on
         let dir = std.r#test.TempDir.new_in(short_root(), "xc")?
         let path = std.path.join(dir.path(), "gui.sock")
         let result = try dead_socket_case(path)
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+/// A caller that says nothing is dropped after the patience of the app. The other end closes only after 3 seconds, so a
+/// server without a limit comes back after that.
+fn silent_case() -> () needs { std.sys.Fs, std.sys.Unix, std.os.Libc, std.sys.Clock, std.tasks.Tasks } fails { ChannelError } {
+    let (a, b) = std.sys.Unix.pair() catch { e => fail ChannelError { kind: .Failed, text: "$e" } }
+    let closed = std.sync.Atomic.new(0u32)
+    let late = false
+    let call_failed = false
+    scope {
+        let closer = fork {
+            std.sys.Clock.sleep(std.time.millis(1500))
+            closed.store(1, .Release)
+            let _ = try std.sys.Fs.write_all(a, std.bytes.of_str("late\n"))
+        }
+        serve_connection(move b, { x => x.clone() }, 100)
+        late = closed.load(.Acquire) == 1
+        std.tasks.Task.join_ok(move closer)
+    }
+    let _ = try std.sys.Fs.close(move a)
+    let (c, d) = std.sys.Unix.pair() catch { e => fail ChannelError { kind: .Failed, text: "$e" } }
+    let asked = try call_on(c, "one", 100)
+    call_failed = asked.is_err()
+    let _ = try std.sys.Fs.close(move c)
+    let _ = try std.sys.Fs.close(move d)
+    assert !late
+    assert call_failed
+}
+
+@target(os: "linux", os: "macos")
+test "a caller that says nothing, and an app that does not answer, are not waited for" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        silent_case()?
+    }
+}
+
+priv fn raise_case(path: str) -> () needs { std.sys.Fs, std.os.Libc, XtPipe, std.tasks.Tasks } fails { ChannelError } {
+    let at = ChannelAddress { path: path.clone() }
+    assert !channel_raise(at.clone())
+    let listener = channel_bind(at.clone())?
+    let stop = std.sync.Atomic.new(0u32)
+    let asked = std.sync.Channel.unbounded<str>()
+    let raised = false
+    scope {
+        let app = fork {
+            provide { std.sys.Clock.Fixed } {
+                serve_lane(listener, stop, { line =>
+                    let _ = asked.send(line.clone())
+                    RAISE_REPLY.clone()
+                })
+            }
+        }
+        raised = channel_raise(at.clone())
+        channel_stop(at.clone(), 1, stop)
+        std.tasks.Task.join_ok(move app)
+    }
+    let _ = try std.sys.Fs.close(move listener)
+    asked.close()
+    let got = asked.into_vec()
+    assert raised && got.contains(RAISE_LINE)
+}
+
+@target(os: "linux", os: "macos")
+test "a second start reaches the app that listens, and it answers" {
+    provide { std.sys.Host, std.os.Libc, XtPipe, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xs")?
+        let result = try raise_case(std.path.join(dir.path(), "gui.sock"))
         std.r#test.TempDir.close(dir)?
         result?
     }

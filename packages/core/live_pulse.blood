@@ -136,43 +136,6 @@ priv fn trouble_of(e: AdoError, items_only: bool) -> PulseTrouble {
     }
 }
 
-/// A client that asks the server every time and never waits.
-priv fn fresh_client(c: Connection) -> Client {
-    Client { fresh: true, ..client_of(c) }
-}
-
-/// Signs in with a client that asks the server (no kept identity) and never waits.
-priv fn fresh_sign_in(move c: Connection) -> Session needs { Web } fails { AdoError } {
-    sign_in_as(fresh_client(c.clone()), move c)?
-}
-
-/// One session for each PAT and organization, all asked at once. The PATs that fail are in the errors.
-priv fn fresh_sessions(connections: [Connection], move errors: Vec<AdoError>) -> (Vec<Session>, Vec<AdoError>) needs { Web, std.tasks.Tasks } {
-    let once: Vec<Connection> = []
-    for c in connections {
-        if !(once.any({ o => same_pat_of(o, c) })) { once.push(c.clone()) }
-    }
-    let attempts: Vec<Result<Session, AdoError>> = std.tasks.for_n_bounded(once.len(), WIDTH) { i => try fresh_sign_in(once[i].clone()) }
-    let known: Vec<Session> = []
-    for attempt in attempts.clone() {
-        match attempt {
-            .Ok(session) => known.push(session.clone()),
-            .Err(error) => errors.push(error.clone()),
-        }
-    }
-    let out: Vec<Session> = []
-    for c in connections {
-        for s in known {
-            if same_pat_of(s.connection, c) {
-                let signed = Client { account: s.identity.sign_in_name.clone(), ..fresh_client(c.clone()) }
-                out.push(Session { connection: c.clone(), identity: s.identity.clone(), client: signed })
-                break
-            }
-        }
-    }
-    (out, errors)
-}
-
 /// The ids of the work items that changed for one PAT, in one query. Timestamps are read with `timePrecision`.
 priv fn changed_ids(session: Session, projects: [str], ask: PulseAsk) -> Vec<u64> needs { Web } fails { AdoError } {
     let url = "$BASE/${session.connection.org}/_apis/wit/wiql?timePrecision=true&$$top=$PULSE_CHANGED_LIMIT&api-version=7.1"
@@ -239,7 +202,7 @@ priv fn changed_items(sessions: [Session], session: Session, ask: PulseAsk) -> V
     let read = batch(session.clone(), ids, work_item_fields(), "read changed work items")?
     let out: Vec<WorkItem> = []
     for v in read {
-        if work_item(session.clone(), v) is .Some(item) { out.push(item) }
+        if work_item(session, v) is .Some(item) { out.push(item) }
     }
     out
 }
@@ -268,7 +231,7 @@ priv fn talk_of(sessions: [Session], key: PrKey) -> Talked needs { Web } fails {
     for s in readers {
         if tried.any({ t => Secret.same(t.clone(), s.connection.token.clone()) }) { continue }
         tried.push(s.connection.token.clone())
-        match try threads_with_activity(s.client.clone(), url.clone()) {
+        match try threads_with_activity(s.client.clone(), url) {
             .Ok(pair) => {
                 let (threads, latest) = pair
                 let said = ""
@@ -352,9 +315,8 @@ pub fn load_pulse_with(found: Import, ask: PulseAsk) -> Pulse needs { Web, std.t
     for c in found.connections {
         if !(skipped.any({ s => same_pat_of(s.clone(), c.clone()) })) { connections.push(c.clone()) }
     }
-    let no_errors: Vec<AdoError> = []
-    let (sessions, errors) = fresh_sessions(connections, move no_errors)
-    let failures = errors.clone()
+    let failures: Vec<AdoError> = []
+    let sessions = sessions_from(connections, mut failures, true)
     let out = Pulse {}
     let partial: Vec<str> = []
     for s in skipped { partial.push(s.org.lower()) }
@@ -420,7 +382,7 @@ pub fn load_pulse_with(found: Import, ask: PulseAsk) -> Pulse needs { Web, std.t
             let session = listers[i].clone()
             let (values, failed) = lists[i].clone()
             for e in failed.clone() {
-                if e.kind is .Unauthorized && reads_code(sessions.clone(), session.clone(), found.clone()) { partial.push(session.connection.org.lower()) }
+                if e.kind is .Unauthorized && reads_code(sessions, session, found) { partial.push(session.connection.org.lower()) }
             }
             for e in failed {
                 if !is_expected(e.clone()) {
@@ -432,7 +394,7 @@ pub fn load_pulse_with(found: Import, ask: PulseAsk) -> Pulse needs { Web, std.t
             let org: Vec<Session> = []
             for s in sessions { if s.connection.org.eq_ignore_ascii_case(session.connection.org) { org.push(s.clone()) } }
             for value in values {
-                if pull_request(value.clone(), org.clone(), session.clone()) is .Some(pr) {
+                if pull_request(value.clone(), org.clone(), session) is .Some(pr) {
                     let key = mark_key(pr.org.clone(), pr.id)
                     if !listed.contains(key.clone()) {
                         listed.push(key)

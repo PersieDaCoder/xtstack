@@ -255,36 +255,39 @@ priv fn decoded(c: Client, r: HttpResponse, call: Call) -> std.json.Value needs 
     value
 }
 
+/// Sends a request. While `again` holds, it is sent again after a network error or a throttle, at most `ATTEMPTS` times.
+priv fn send_again(request: HttpRequest, again: bool) -> HttpResponse needs { Web } fails { SendError } {
+    let attempt: u64 = 1
+    loop {
+        let sent = try Web.send(request)
+        match move sent {
+            .Err(e) => {
+                if !again || attempt >= ATTEMPTS { fail e }
+                Web.pause(1 << attempt)
+            },
+            .Ok(r) => {
+                let wait = r.retry_after ?? (1 << attempt)
+                if !((r.status == 429 || r.status == 503) && again && attempt < ATTEMPTS && wait <= LONGEST_PAUSE) { return move r }
+                Web.pause(wait)
+            },
+        }
+        attempt += 1
+    }
+}
+
 /// Sends a read. It tries again after a network error or a throttle, unless the client is `fresh`.
 priv fn run(c: Client, method: Method, url: str, body: Option<str>, accept: str, max_bytes: u64, call: Call) -> HttpResponse needs { Web } fails { AdoError } {
     if !readable(c, method, url) { fail c.error(.Blocked, call.operation, "refused: not an allowed read-only Azure DevOps address") }
     let kind: Option<str> = if body is .Some(_) { .Some("application/json") } else { .None }
     let bytes: Option<Vec<u8>> = if body is .Some(b) { .Some(std.bytes.of_str(b)) } else { .None }
     let request = HttpRequest { method, url: url.clone(), headers: headers(c, accept, kind), body: bytes, max_bytes }
-    let attempt: u64 = 1
-    loop {
-        let sent = try Web.send(request)
-        match move sent {
-            .Err(e) => {
-                if c.fresh || attempt >= ATTEMPTS { fail c.error(.Network, call.operation, "network error: ${e.reason}") }
-                Web.pause(1 << attempt)
-            },
-            .Ok(r) => {
-                let wait = r.retry_after ?? (1 << attempt)
-                if (r.status == 429 || r.status == 503) && !c.fresh && attempt < ATTEMPTS && wait <= LONGEST_PAUSE {
-                    Web.pause(wait)
-                } else {
-                    if signed_out(r) { fail not_signed_in(c, r.status, call) }
-                    if r.status < 200 || r.status >= 300 { fail status_error(c, r, call) }
-                    if r.retry_after is .Some(w) {
-                        if c.fresh { Web.note_wait(who(c), w) } else { Web.pause(std.num.min(w, LONGEST_PAUSE)) }
-                    }
-                    return move r
-                }
-            },
-        }
-        attempt += 1
+    let r = send_again(request, !c.fresh) catch { SendError { reason } => fail c.error(.Network, call.operation, "network error: $reason") }
+    if signed_out(r) { fail not_signed_in(c, r.status, call) }
+    if r.status < 200 || r.status >= 300 { fail status_error(c, r, call) }
+    if r.retry_after is .Some(w) {
+        if c.fresh { Web.note_wait(who(c), w) } else { Web.pause(std.num.min(w, LONGEST_PAUSE)) }
     }
+    move r
 }
 
 pub fn Client.get_json(c: Client, url: str, operation: str, scope: str) -> std.json.Value needs { Web } fails { AdoError } {
@@ -344,32 +347,19 @@ pub fn Client.raw(c: Client, method: Method, url: str, payload: Payload, content
     let kind = if content_type is .Some(k) { Option.Some(k.clone()) } else { p.kind.clone() }
     let request = HttpRequest { method, url: url.clone(), headers: headers(c, "application/json", kind), body: p.body.clone(), max_bytes }
     let safe = method is .Get || method is .Post && request.path().contains("/_apis/search/")
-    let attempt: u64 = 1
-    loop {
-        let sent = try Web.send(request)
-        match move sent {
-            .Err(e) => {
-                let why = "network error: ${e.reason}"
-                if !safe { fail unsure(c, .Network, .None, operation, why) }
-                if attempt >= ATTEMPTS { fail c.error(.Network, operation, why) }
-                Web.pause(1 << attempt)
-            },
-            .Ok(r) => {
-                let wait = r.retry_after ?? (1 << attempt)
-                if (r.status == 429 || r.status == 503) && safe && attempt < ATTEMPTS && wait <= LONGEST_PAUSE {
-                    Web.pause(wait)
-                } else {
-                    if signed_out(r) { fail not_signed_in(c, r.status, call) }
-                    if r.status >= 500 && !safe { fail unsure(c, .Http, .Some(r.status), operation, "HTTP ${r.status}") }
-                    if r.status < 200 || r.status >= 300 { if safe { fail status_error(c, r, call) } else { fail refusal(c, r, call) } }
-                    if r.too_large { fail c.error(.Unexpected, operation, "reply is too large") }
-                    if r.retry_after is .Some(w) { Web.pause(std.num.min(w, LONGEST_PAUSE)) }
-                    return RawReply { status: r.status, content_type: r.content_type.clone(), body: r.body.clone() }
-                }
-            },
-        }
-        attempt += 1
+    let r = send_again(request, safe) catch {
+        SendError { reason } => {
+            let why = "network error: $reason"
+            if !safe { fail unsure(c, .Network, .None, operation, why) }
+            fail c.error(.Network, operation, why)
+        },
     }
+    if signed_out(r) { fail not_signed_in(c, r.status, call) }
+    if r.status >= 500 && !safe { fail unsure(c, .Http, .Some(r.status), operation, "HTTP ${r.status}") }
+    if r.status < 200 || r.status >= 300 { if safe { fail status_error(c, r, call) } else { fail refusal(c, r, call) } }
+    if r.too_large { fail c.error(.Unexpected, operation, "reply is too large") }
+    if r.retry_after is .Some(w) { Web.pause(std.num.min(w, LONGEST_PAUSE)) }
+    RawReply { status: r.status, content_type: r.content_type.clone(), body: r.body.clone() }
 }
 
 /// One part of a path, safe for an address.

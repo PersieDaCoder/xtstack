@@ -71,7 +71,7 @@ pub fn gh_load_any(found: core.Import, link: core.Link) -> core.Matches needs { 
     }
     let orgs: Vec<str> = []
     for c in found.connections.clone() {
-        let fits = match only.clone() {
+        let fits = match only {
             .Some(o) => core.same_text(o, c.org.clone()),
             .None => true,
         }
@@ -103,22 +103,10 @@ pub fn gh_load_words(found: core.Import, place: core.Project, words: str) -> cor
     let hubs = gh_readers(found, place)?
     // A qualifier in the words, such as "repo:", would search another place.
     let plain = trimmed.replace(":", " ")
-    let (rows, total, hub) = gh_first_search(hubs, plain, trimmed)?
+    let ((rows, total), hub) = gh_first(hubs, { hub => try gh_search_now(hub, plain.clone(), trimmed.clone()) })?
     let notes: Vec<str> = []
     if total > core.PER_PAGE { notes.push("GitHub found ${total} issues and gave ${core.PER_PAGE}. Add a word.") }
     gh_item_set(hub, rows, notes)
-}
-
-priv fn gh_first_search(hubs: [Hub], plain: str, words: str) -> (Vec<std.json.Value>, u64, Hub) needs { core.Web } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<(Vec<std.json.Value>, u64), core.AdoError> = try gh_search_now(hub.clone(), plain.clone(), words.clone())
-        match got {
-            .Ok((rows, total)) => return (rows, total, hub.clone()),
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
 }
 
 priv fn gh_search_now(hub: Hub, plain: str, words: str) -> (Vec<std.json.Value>, u64) needs { core.Web } fails { core.AdoError } {
@@ -170,35 +158,22 @@ priv fn gh_filtered(found: core.Import, place: core.Project, filter: core.TaskFi
     let closed = fits_closed_one || fits_not_planned || fits_duplicate
     let state = if fits_open && !closed { "open" } else if !fits_open && closed { "closed" } else if !fits_open && !closed { "" } else { "all" }
     if state.is_empty() { return core.ItemSet {} }
-    let (rows, hub) = gh_first_list(hubs, state)?
-    let cut = rows.len() >= 500
+    let (rows, hub) = gh_first(hubs, { hub => try gh_issues(hub, "state=${state}", "filter issues") })?
+    let cut = rows.len() >= GH_LIST_LIMIT
     let set = gh_item_set(hub.clone(), rows, [])
     let kept: Vec<core.WorkItem> = []
     for item in set.items.clone() {
-        if core.TaskFilter.matches(filter.clone(), item.clone()) { kept.push(item.clone()) }
+        if core.TaskFilter.matches(filter, item.clone()) { kept.push(item.clone()) }
     }
     let ids: Vec<u32> = []
     for item in kept.clone() { ids.push(item.id) }
     let rows2: Vec<(u32, Option<u32>)> = []
     for row in set.rows.clone() {
-        if ids.contains(row.0) { rows2.push(row.clone()) }
+        if ids.contains(row.0) { rows2.push(row) }
     }
     let notes = set.notes.clone()
-    if cut { notes.push("${core.org_name(place.org.clone())}: only the 500 issues with the latest changes were read") }
+    if cut { notes.push("${core.org_name(place.org.clone())}: only the ${GH_LIST_LIMIT} issues with the latest changes were read") }
     core.ItemSet { items: kept, rows: rows2, reader: set.reader.clone(), notes: notes }
-}
-
-/// The issues of the first reader that can list them, for one state.
-priv fn gh_first_list(hubs: [Hub], state: str) -> (Vec<std.json.Value>, Hub) needs { core.Web } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<std.json.Value>, core.AdoError> = try gh_issues(hub.clone(), "state=${state}", "filter issues")
-        match got {
-            .Ok(rows) => return (rows, hub.clone()),
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
 }
 
 /// The items of the filter, in every place. Ported from `load_filtered`.
@@ -217,7 +192,7 @@ pub fn gh_load_filtered(found: core.Import, places: [core.Project], filter: core
                     out.items.push(gh_item_v.clone())
                 }
                 for gh_item_v in s.rows.clone() {
-                    out.rows.push(gh_item_v.clone())
+                    out.rows.push(gh_item_v)
                 }
                 for gh_item_v in s.notes.clone() {
                     out.notes.push(gh_item_v.clone())
@@ -239,7 +214,7 @@ pub fn gh_load_filtered(found: core.Import, places: [core.Project], filter: core
 pub fn gh_load_changed(found: core.Import, place: core.Project, since: str, known: [u32]) -> core.ItemSet needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
     let .Some(at) = core.millis(since.clone()) else { fail core.problem("${since} is not a time.") }
     let hubs = gh_readers(found, place)?
-    let (rows0, hub) = gh_first_changed(hubs, at)?
+    let (rows0, hub) = gh_first(hubs, { hub => try gh_issues(hub, "state=all&since=${gh_second(at)}", "list changed issues") })?
     // GitHub also gives what changed in this very second.
     let rows: Vec<std.json.Value> = []
     for issue in rows0 {
@@ -251,21 +226,9 @@ pub fn gh_load_changed(found: core.Import, place: core.Project, since: str, know
             .Some(id) => known.any({ k => k == id }),
             .None => false,
         }
-        if later && (gh_assigned_to_me(hub.clone(), issue.clone()) || known_id) { rows.push(issue.clone()) }
+        if later && (gh_assigned_to_me(hub, issue.clone()) || known_id) { rows.push(issue.clone()) }
     }
     gh_item_set(hub, rows, [])
-}
-
-priv fn gh_first_changed(hubs: [Hub], at: i64) -> (Vec<std.json.Value>, Hub) needs { core.Web } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<std.json.Value>, core.AdoError> = try gh_issues(hub.clone(), "state=all&since=${gh_second(at)}", "list changed issues")
-        match got {
-            .Ok(rows) => return (rows, hub.clone()),
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
 }
 
 /// The issues where somebody wrote your login, from this moment on.
@@ -282,11 +245,11 @@ pub fn gh_mentions_me(hub: Hub, comment: core.ItemComment) -> bool {
 /// The comments where somebody mentioned you in the last `days` days, newest first. Ported from `load_mentions`.
 pub fn gh_load_mentions(found: core.Import, place: core.Project, days: u32) -> Vec<(core.ItemRef, core.ItemComment)> needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
     let hubs = gh_readers(found, place)?
-    let since = core.now_ms() - days.to_i64() * 86400000
-    let (rows0, hub) = gh_first_mentions(hubs, since)?
+    let since = core.now_ms() - days.to_i64() * GH_DAY
+    let (rows0, hub) = gh_first(hubs, { hub => try gh_mentioning(hub, since) })?
     let rows: Vec<std.json.Value> = []
     let k: u64 = 0
-    while k < rows0.len() && k < 50 {
+    while k < rows0.len() && k < GH_MENTION_ITEMS {
         rows.push(rows0[k].clone())
         k += 1
     }
@@ -296,7 +259,7 @@ pub fn gh_load_mentions(found: core.Import, place: core.Project, days: u32) -> V
     while j < rows.len() {
         let issue = rows[j].clone()
         j += 1
-        let .Some(item) = gh_work_item(hub.clone(), issue) else { continue }
+        let .Some(item) = gh_work_item(hub, issue) else { continue }
         let comments = match read[j - 1].clone() {
             .Ok(c) => c,
             .Err(error) => fail core.problem(core.AdoError.text(error)),
@@ -307,31 +270,19 @@ pub fn gh_load_mentions(found: core.Import, place: core.Project, days: u32) -> V
                 .Some(when) => when >= since,
                 .None => false,
             }
-            if !c.mine && recent && gh_mentions_me(hub.clone(), c.clone()) {
-                out = gh_insert_newest(out, (core.WorkItem.reference(item.clone()), c.clone()))
+            if !c.mine && recent && gh_mentions_me(hub, c.clone()) {
+                out = gh_insert_newest(out, (core.WorkItem.reference(item), c.clone()))
             }
         }
     }
     out
 }
 
-priv fn gh_first_mentions(hubs: [Hub], since: i64) -> (Vec<std.json.Value>, Hub) needs { core.Web } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<Vec<std.json.Value>, core.AdoError> = try gh_mentioning(hub.clone(), since)
-        match got {
-            .Ok(rows) => return (rows, hub.clone()),
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
 /// Puts a mention in front of the ones that are older than it (stable: equal times keep their order).
 priv fn gh_insert_newest(move list: Vec<(core.ItemRef, core.ItemComment)>, move entry: (core.ItemRef, core.ItemComment)) -> Vec<(core.ItemRef, core.ItemComment)> {
     let key = core.millis(entry.1.when.clone())
     let at = list.len()
-    while at > 0 && gh_millis_before(core.millis(list[at - 1].1.when.clone()), key) {
+    while at > 0 && core.millis(list[at - 1].1.when.clone()) < key {
         at -= 1
     }
     let next: Vec<(core.ItemRef, core.ItemComment)> = []

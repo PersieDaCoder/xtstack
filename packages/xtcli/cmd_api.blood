@@ -38,6 +38,35 @@ priv fn api_method_name(m: core.Method) -> str {
     }
 }
 
+/// A request of the command line: with --project and --account, version 7.1 and a reply of at most 32 MB.
+priv fn api_request(c: Context, method: core.Method, org: str, path: str, move payload: core.Payload) -> core.ApiRequest {
+    core.ApiRequest {
+        method: method,
+        org: org.clone(),
+        project: c.options.project.clone(),
+        account: c.options.account.clone(),
+        path: path.clone(),
+        payload: payload,
+        content_type: .None,
+        api_version: .Some("7.1"),
+        max_bytes: 32 * 1024 * 1024,
+    }
+}
+
+/// Sends the request. When `audited`, its status or its failure is written to the audit file first.
+priv fn api_send(c: Context, move found: core.Import, move request: core.ApiRequest, audited: bool) -> core.ApiReply needs { core.Web, std.sys.Fs, std.sys.Clock } fails { core.Problem } {
+    let method: core.Method = request.method
+    let path: str = request.path.clone()
+    let result: Result<core.ApiReply, core.Problem> = try core.api_with(found, request)
+    if audited {
+        match result.clone() {
+            .Ok(reply) => c.audit_api(api_method_name(method), path.clone(), "HTTP ${reply.status}"),
+            .Err(error) => c.audit_api(api_method_name(method), path.clone(), "failed: ${error.text}"),
+        }
+    }
+    result?
+}
+
 /// The body of the request as a payload: JSON (a JSON patch for PATCH), or the bytes that are not JSON.
 priv fn api_payload(method: core.Method, move body: Option<Vec<u8>>, content_type: Option<str>) -> core.Payload fails { core.Problem } {
     let raw: Vec<u8> = match body {
@@ -95,24 +124,12 @@ pub fn run_api(command: ApiCmd, c: Context) -> () needs { core.Desk, core.Connec
     }
     let found = c.found()?
     let request: core.ApiRequest = core.ApiRequest {
-        method: method,
-        org: org,
-        project: c.options.project.clone(),
-        account: c.options.account.clone(),
-        path: path.clone(),
-        payload: payload,
         content_type: command.content_type.clone(),
         api_version: if command.api_version.len() > 0 { .Some(command.api_version.clone()) } else { .None },
         max_bytes: 64 * 1024 * 1024,
+        ..api_request(c, method, org, path.clone(), payload)
     }
-    let result: Result<core.ApiReply, core.Problem> = try core.api_with(found, request)
-    if method != core.Method.Get {
-        match result.clone() {
-            .Ok(reply) => c.audit_api(api_method_name(method), path.clone(), "HTTP ${reply.status}"),
-            .Err(error) => c.audit_api(api_method_name(method), path.clone(), "failed: ${error.text}"),
-        }
-    }
-    let reply: core.ApiReply = result?
+    let reply: core.ApiReply = api_send(c, move found, move request, method != core.Method.Get)?
     let text_type: bool = reply.content_type.lower().contains("json")
     if command.raw || !text_type {
         let text: str = reply.body.clone().into_str_lossy()

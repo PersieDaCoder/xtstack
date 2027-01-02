@@ -7,7 +7,7 @@ namespace github
 /// as one closed thread with this number.
 pub fn gh_conversation_id() -> u32 { 1 }
 
-priv const GH_FORCED: u64 = 1000
+priv const GH_FORCED: u32 = 1000
 priv const GH_THREAD_PAGES: u64 = 5
 
 priv fn gh_talk_part() -> str {
@@ -81,7 +81,7 @@ priv fn gh_thread(hub: Hub, value: std.json.Value) -> Option<(core.PrThread, GhR
     let at: u64 = 0
     while at < sent.len() {
         let parent = if at == 0 { 0 } else { id }
-        comments.push(gh_comment(hub.clone(), sent[at].clone(), "/createdAt", parent))
+        comments.push(gh_comment(hub, sent[at].clone(), "/createdAt", parent))
         at += 1
     }
     // The line of an old version says nothing about the new one.
@@ -113,26 +113,26 @@ pub fn gh_talk_of(hub: Hub, id: u32) -> GhTalk needs { core.Web } fails { core.A
     let acted = ""
     let after = std.json.Value.Null
     let page: u64 = 0
-    while page < 5 {
+    while page < GH_THREAD_PAGES {
         let rest = if page == 0 { gh_talk_part() } else { "" }
         let query = "query($$owner:String!,$$name:String!,$$number:Int!,$$after:String){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){reviewThreads(first:100,after:$$after){${gh_thread_part()}} ${rest}}}}"
-        let (data, said) = Hub.graph(hub.clone(), query, ["number", "after"], [std.json.Value.from_u64(id.to_u64()), after.clone()].to_vec(), "read pull request threads")?
+        let (data, said) = Hub.graph(hub, query, ["number", "after"], [std.json.Value.from_u64(id.to_u64()), after.clone()].to_vec(), "read pull request threads")?
         let pull = gh_part(data, "/repository/pullRequest")
         if !pull.is_object() {
             fail gh_lost(hub.clone(), "read pull request threads", said)
         }
         for t in core.list_at(pull.clone(), "/reviewThreads/nodes") {
-            if gh_thread(hub.clone(), t) is .Some((thread, root)) {
+            if gh_thread(hub, t) is .Some((thread, root)) {
                 talk.threads.push(thread.clone())
                 talk.roots.push(root.clone())
             }
         }
         for c in core.list_at(pull.clone(), "/comments/nodes") {
-            general.push(gh_comment(hub.clone(), c, "/createdAt", 0))
+            general.push(gh_comment(hub, c, "/createdAt", 0))
         }
         for review in core.list_at(pull.clone(), "/reviews/nodes") {
             if core.text_at(review.clone(), "/state") != "PENDING" {
-                let said_by = gh_comment(hub.clone(), review, "/submittedAt", 0)
+                let said_by = gh_comment(hub, review, "/submittedAt", 0)
                 if said_by.mine { acted = core.keep_later(acted, said_by.when.clone()) }
                 if !said_by.body.trim().is_empty() { general.push(said_by.clone()) }
             }
@@ -141,7 +141,9 @@ pub fn gh_talk_of(hub: Hub, id: u32) -> GhTalk needs { core.Web } fails { core.A
         after = gh_part(pull, "/reviewThreads/pageInfo/endCursor")
         page += 1
     }
-    let sorted = gh_sort_by_millis(general)
+    // A stable sort by time. A comment without a time comes first.
+    let sorted = general
+    sorted.sort_by_key({ c => core.millis(c.when.clone()) })
     if !sorted.is_empty() {
         let start = sorted[0].when.clone()
         let merged: Vec<core.PrThread> = []
@@ -168,39 +170,6 @@ pub fn gh_talk_of(hub: Hub, id: u32) -> GhTalk needs { core.Web } fails { core.A
     talk
 }
 
-/// The comments in the order of their time. Stable; a comment without a time comes first.
-priv fn gh_sort_by_millis(items: Vec<core.PrComment>) -> Vec<core.PrComment> {
-    let out: Vec<core.PrComment> = []
-    for item in items {
-        let key = core.millis(item.when.clone())
-        let at = out.len()
-        while at > 0 && gh_millis_before(key, core.millis(out[at - 1].when.clone())) {
-            at -= 1
-        }
-        let next: Vec<core.PrComment> = []
-        let j: u64 = 0
-        while j < at {
-            next.push(out[j].clone())
-            j += 1
-        }
-        next.push(item.clone())
-        while j < out.len() {
-            next.push(out[j].clone())
-            j += 1
-        }
-        out = next
-    }
-    out
-}
-
-priv fn gh_millis_before(a: Option<i64>, b: Option<i64>) -> bool {
-    match (a, b) {
-        (.Some(x), .Some(y)) => x < y,
-        (.None, .Some(_)) => true,
-        _ => false,
-    }
-}
-
 /// The error of a pull request that GitHub does not find.
 pub fn gh_lost(hub: Hub, operation: str, said: Vec<str>) -> core.AdoError {
     let why = if said.is_empty() { "there is no pull request with this number" } else { "GitHub says: ${std.text.join(said, ". ")}" }
@@ -213,7 +182,7 @@ pub fn gh_iterations(node: std.json.Value) -> Vec<core.Iteration> {
     let listed = core.number_at(node.clone(), "/commits/totalCount") ?? 0
     let total = if listed.to_u64() > all.len() { listed } else { all.len().to_u32() }
     let forced = core.number_at(node.clone(), "/timelineItems/filteredCount") ?? 0
-    let start = forced * 1000 + total - all.len().to_u32()
+    let start = forced * GH_FORCED + total - all.len().to_u32()
     let out: Vec<core.Iteration> = []
     let at: u64 = 0
     while at < all.len() {
@@ -355,7 +324,7 @@ priv fn gh_linked(hub: Hub, node: std.json.Value) -> Vec<core.ItemRef> {
     for issue in core.list_at(node, "/closingIssuesReferences/nodes") {
         let place = core.text_at(issue.clone(), "/repository/nameWithOwner")
         let org = "github:${place}"
-        let same = core.same_text(org.clone(), hub.connection.org.clone()) || place.is_empty()
+        let same = core.same_text(org.clone(), hub.connection.org) || place.is_empty()
         let kind = core.text_at(issue.clone(), "/issueType/name")
         let .Some(id) = core.number_at(issue.clone(), "/number") else { continue }
         let state_text = core.text_at(issue.clone(), "/state")
@@ -394,19 +363,6 @@ priv fn gh_teams(hub: Hub, id: u32) -> Vec<core.Person> needs { core.Web } fails
     out
 }
 
-/// The first reader that can read the pull request. Its errors are joined, with no line twice in a row.
-priv fn gh_first_now(hubs: [Hub], id: u32) -> (GhNow, Hub) needs { core.Web } fails { core.Problem } {
-    let why: Vec<str> = []
-    for hub in hubs {
-        let got: Result<GhNow, core.AdoError> = try gh_now_of(hub.clone(), id)
-        match got {
-            .Ok(now) => return (now, hub.clone()),
-            .Err(error) => why.push(core.AdoError.text(error)),
-        }
-    }
-    fail core.problem(gh_join_unique(why))
-}
-
 priv fn gh_empty_checks() -> Vec<core.Check> { [] }
 
 priv fn gh_empty_texts() -> Vec<str> { [] }
@@ -423,7 +379,7 @@ priv fn gh_not_after(when: Option<i64>, last: Option<i64>) -> bool {
 /// The page of a pull request. Ported from `load_overview`.
 pub fn gh_load_overview(found: core.Import, key: core.PrKey) -> core.PrOverview needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
     let hubs = gh_readers(found, key.place.clone())?
-    let (now, hub) = gh_first_now(hubs, key.id)?
+    let (now, hub) = gh_first(hubs, { hub => try gh_now_of(hub, key.id) })?
     let id = key.id
     let (talk_result, checks_result) = scope {
         let talk_task = fork { gh_talk_of(hub.clone(), id)? }
@@ -433,20 +389,8 @@ pub fn gh_load_overview(found: core.Import, key: core.PrKey) -> core.PrOverview 
     }
     let notes: Vec<str> = []
     let talk_ok = talk_result.is_ok()
-    let talk = match talk_result {
-        .Ok(t) => t,
-        .Err(error) => {
-            notes = gh_noted(notes, core.AdoError.text(error))
-            GhTalk {}
-        }
-    }
-    let (checks, hidden) = match checks_result {
-        .Ok(pair) => pair,
-        .Err(error) => {
-            notes = gh_noted(notes, core.AdoError.text(error))
-            (gh_empty_checks(), gh_empty_texts())
-        }
-    }
+    let talk = gh_or_note(talk_result, mut notes) ?? GhTalk {}
+    let (checks, hidden) = gh_or_note(checks_result, mut notes) ?? (gh_empty_checks(), gh_empty_texts())
     for h in hidden { notes.push(h.clone()) }
     let pr = now.pr.clone()
     pr.threads_loaded = talk_ok
@@ -475,7 +419,7 @@ pub fn gh_load_overview(found: core.Import, key: core.PrKey) -> core.PrOverview 
             reviewers.push(r.clone())
         }
     }
-    if pr.conflicts { notes.push("GitHub does not say which files are in conflict.".clone()) }
+    if pr.conflicts { notes.push("GitHub does not say which files are in conflict.") }
     if !hub.is_me(key.place.account.clone()) && !key.place.account.is_empty() {
         notes.push("read with ${hub.login}; ${key.place.account} could not read it".clone())
     }

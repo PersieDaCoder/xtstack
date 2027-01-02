@@ -53,6 +53,14 @@ priv fn ite_send(c: Context, change: core.Write) -> core.Receipt needs { core.De
     }
 }
 
+/// The form of an item: its fields, comments and files.
+priv fn ite_form(c: Context, item: core.WorkItem) -> core.ItemForm needs { core.Desk, core.Connector } fails { core.Problem } {
+    match c.read(core.Read.Form(item.reference()))? {
+        core.Data.Form(found) => found,
+        _ => fail core.Problem { text: "the work item form could not be read" },
+    }
+}
+
 /// The text of standard input, up to its end.
 priv fn ite_read_stdin() -> str needs { std.sys.Stdio } fails { core.Problem, std.sys.IoError } {
     let bytes: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
@@ -194,7 +202,7 @@ pub fn item_create(c: Context, kind: str, title: str, description: Option<str>, 
         edits.push(core.FieldEdit.assignee(resolve_person(c, place.clone(), text.clone())?))
     }
     for raw in fields {
-        edits.push(ite_field_edit(c, place.clone(), raw.clone())?)
+        edits.push(ite_field_edit(c, place, raw)?)
     }
     let links: Vec<core.LinkEdit> = []
     for url in hyperlink {
@@ -218,10 +226,7 @@ pub fn item_create(c: Context, kind: str, title: str, description: Option<str>, 
 /// form before the request. A dry run prints the review.
 pub fn item_update(c: Context, id: str, title: Option<str>, state: Option<str>, assignee: Option<str>, fields: Vec<str>, parent: Option<u32>, no_parent: bool, hyperlink: Vec<str>, link: Vec<str>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     let item: core.WorkItem = item_resolve(c, id)?
-    let form: core.ItemForm = match c.read(core.Read.Form(item.reference()))? {
-        core.Data.Form(found) => found,
-        _ => fail core.Problem { text: "the work item form could not be read" },
-    }
+    let form: core.ItemForm = ite_form(c, item)?
     let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
     let read_place: core.Project = core.Project { org: item.org.clone(), project: item.project.clone(), account: item.account.clone() }
     let patch: core.ItemPatch = core.ItemPatch.new(form.item.clone(), place.account.clone())
@@ -235,7 +240,7 @@ pub fn item_update(c: Context, id: str, title: Option<str>, state: Option<str>, 
         patch = patch.with(core.FieldEdit.assignee(resolve_person(c, read_place.clone(), text.clone())?))
     }
     for raw in fields {
-        patch = patch.with(ite_field_edit(c, read_place.clone(), raw.clone())?)
+        patch = patch.with(ite_field_edit(c, read_place, raw)?)
     }
     if parent is .Some(value) {
         patch = patch.link(core.LinkEdit.Parent(.Some(value)))
@@ -293,10 +298,7 @@ pub fn item_comment(c: Context, id: str, text: Option<str>, text_file: Option<st
 /// `item edit-comment`: a new text for a comment of the writing account. The comment must be on the item.
 pub fn item_edit_comment(c: Context, id: str, comment_id: u32, text: Option<str>, text_file: Option<std.path.OsPath>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     let item: core.WorkItem = item_resolve(c, id)?
-    let form: core.ItemForm = match c.read(core.Read.Form(item.reference()))? {
-        core.Data.Form(found) => found,
-        _ => fail core.Problem { text: "the work item form could not be read" },
-    }
+    let form: core.ItemForm = ite_form(c, item)?
     let existing: Option<core.ItemComment> = .None
     for found in form.comments {
         if found.id == comment_id && existing.is_none() {
@@ -352,8 +354,8 @@ pub fn item_delete(c: Context, id: str, typed_id: Option<u32>) -> () needs { cor
 /// is taken with the organization and the project of this run.
 pub fn item_restore(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     let found: Result<core.WorkItem, core.Problem> = try item_resolve(c, id)
-    let item: core.WorkItem = match found {
-        .Ok(value) => value,
+    let (org, project, id): (str, str, u32) = match found {
+        .Ok(value) => (value.org.clone(), value.project.clone(), value.id),
         .Err(_) => {
             let number: u32 = match ite_u32(id.clone()) {
                 .Some(n) => n,
@@ -361,47 +363,22 @@ pub fn item_restore(c: Context, id: str) -> () needs { core.Desk, core.Connector
             }
             let org: str = c.org()?
             let project: str = c.project(org.clone())?
-            core.WorkItem {
-                org: org.clone(),
-                project: project,
-                account: c.options.account.clone() ?? "",
-                id: number,
-                rev: 0,
-                kind: "",
-                title: "",
-                state: "",
-                assigned_to: "",
-                iteration: "",
-                area: "",
-                tags: "",
-                priority: .None,
-                created: "",
-                changed: "",
-                description_html: "",
-                acceptance_html: "",
-                remaining_work: .None,
-                original_estimate: .None,
-                start_date: .None,
-                finish_date: .None,
-            }
+            (org, project, number)
         },
     }
-    let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
-    Format.line(c.format, "Restore item ${item.id} in ${item.org}/${item.project} as ${place.account}")?
+    let place: core.Project = c.write_place_for(org.clone(), project.clone(), false)?
+    Format.line(c.format, "Restore item ${id} in ${org}/${project} as ${place.account}")?
     if !c.confirm("Restore this work item.")? {
         return
     }
-    let receipt: core.Receipt = ite_send(c, core.Write.Restore(core.Spot { place: place.clone(), id: item.id }))?
+    let receipt: core.Receipt = ite_send(c, core.Write.Restore(core.Spot { place: place.clone(), id: id }))?
     write_ok(c, receipt)?
 }
 
 /// `item attach`: uploads each file and attaches it to the item. Every file is read before the first line is printed.
 pub fn item_attach(c: Context, id: str, files: Vec<std.path.OsPath>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     let item: core.WorkItem = item_resolve(c, id)?
-    let form: core.ItemForm = match c.read(core.Read.Form(item.reference()))? {
-        core.Data.Form(found) => found,
-        _ => fail core.Problem { text: "the work item form could not be read" },
-    }
+    let form: core.ItemForm = ite_form(c, item)?
     let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
     let uploads: Vec<core.Upload> = []
     for path in files {
@@ -424,10 +401,7 @@ pub fn item_attach(c: Context, id: str, files: Vec<std.path.OsPath>) -> () needs
 /// `item download`: one attachment, to a file (--out) or as JSON with base64, or else to standard output.
 pub fn item_download(c: Context, id: str, name: Option<str>, out: Option<std.path.OsPath>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     let item: core.WorkItem = item_resolve(c, id)?
-    let form: core.ItemForm = match c.read(core.Read.Form(item.reference()))? {
-        core.Data.Form(found) => found,
-        _ => fail core.Problem { text: "the work item form could not be read" },
-    }
+    let form: core.ItemForm = ite_form(c, item)?
     let file: core.FileRef = if name is .Some(wanted) {
         let hit: Option<core.FileRef> = .None
         for f in form.files {

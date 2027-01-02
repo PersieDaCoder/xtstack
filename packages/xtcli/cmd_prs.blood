@@ -68,9 +68,7 @@ pub enum PrCmd {
         /// Comment text
         @cli.Command(long: "text")
         text: Option<str>,
-        /// Read the comment text from a file
-        @cli.Command(long: "text-file")
-        text_file: Option<std.path.OsPath>,
+        text_from: CommentTextFile,
         /// Reply to this review thread ID
         @cli.Command(long: "reply")
         reply: Option<u32>,
@@ -120,9 +118,7 @@ pub enum PrCmd {
         /// Pull request description
         @cli.Command(long: "description")
         description: Option<str>,
-        /// Read the description from a file
-        @cli.Command(long: "description-file")
-        description_file: Option<std.path.OsPath>,
+        description_from: NewDescriptionFile,
         /// Create the pull request as a draft
         @cli.Command(long: "draft")
         draft: bool,
@@ -248,16 +244,16 @@ pub enum PrCmd {
 pub fn run_prs(command: PrCmd, ctx: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
     match command {
         PrCmd.List { mine, to_review, repo, creator, contributor, reviewer, status, all, search, top } => {
-            let filters: PrListFilters = PrListFilters.new(PrListArgs { mine: mine, to_review: to_review, repo: repo.clone(), creator: creator.clone(), contributor: contributor.clone(), reviewer: reviewer.clone(), status: status.clone(), all: all, search: search.clone() })?
-            pr_list(filters, top.clone(), ctx)?
+            let filters: PrListFilters = PrListFilters.new(PrListArgs { who: PrPicked { mine: mine, to_review: to_review, repo: repo.clone(), creator: creator.clone(), contributor: contributor.clone(), reviewer: reviewer.clone() }, status: status.clone(), all: all, search: search.clone() })?
+            pr_list(filters, top, ctx)?
         },
         PrCmd.Show { id } => prs_show(ctx, id)?,
         PrCmd.Diff { id, from, to, file } => prv_diff(ctx, id, from, to, file)?,
         PrCmd.Threads { id } => prs_threads(ctx, id)?,
-        PrCmd.Comment { id, text, text_file, reply, file, line, side } => prv_comment(ctx, id, text, text_file, reply, file, line, side)?,
+        PrCmd.Comment { id, text, text_from, reply, file, line, side } => prv_comment(ctx, id, text, text_from.text_file, reply, file, line, side)?,
         PrCmd.Vote { id, vote } => prv_vote(ctx, id, vote)?,
         PrCmd.Resolve { id, thread, status } => prv_resolve(ctx, id, thread, status)?,
-        PrCmd.Create { repo, source, target, title, description, description_file, draft, reviewer, required_reviewer, work_item } => prw_create(ctx, repo, source, target, title, description, description_file, draft, reviewer, required_reviewer, work_item)?,
+        PrCmd.Create { repo, source, target, title, description, description_from, draft, reviewer, required_reviewer, work_item } => prw_create(ctx, repo, source, target, title, description, description_from.description_file, draft, reviewer, required_reviewer, work_item)?,
         PrCmd.Edit { id, title, description, description_file, target, draft, publish } => prw_edit(ctx, id, title, description, description_file, target, draft, publish)?,
         PrCmd.Complete { id, strategy, delete_source, close_items, message, auto } => prw_complete(ctx, id, strategy, delete_source, close_items, message, auto)?,
         PrCmd.Abandon { id } => prw_finish(ctx, id, core.Finish.Abandon)?,
@@ -285,22 +281,16 @@ pub fn prs_resolve(c: Context, typed: str) -> core.PrKey needs { core.Desk, core
     }
     let kept: Vec<core.PullRequest> = []
     for p in matches.prs.clone() {
-        let org_ok: bool = match c.options.org.clone() {
-            .Some(o) => {
-                let name: str = prs_org_name(o.clone())
-                std.text.eq_ignore_ascii_case(p.org, o) || std.text.eq_ignore_ascii_case(p.org, name)
-            },
-            .None => true,
+        if c.options.org is .Some(o) {
+            if !std.text.eq_ignore_ascii_case(p.org, o) && !std.text.eq_ignore_ascii_case(p.org, typed_org_name(o)) { continue }
         }
-        let project_ok: bool = match c.options.project.clone() {
-            .Some(project) => std.text.eq_ignore_ascii_case(p.project, project),
-            .None => true,
+        if c.options.project is .Some(project) {
+            if !std.text.eq_ignore_ascii_case(p.project, project) { continue }
         }
-        let account_ok: bool = match c.options.account.clone() {
-            .Some(account) => std.text.eq_ignore_ascii_case(p.account, account),
-            .None => true,
+        if c.options.account is .Some(account) {
+            if !std.text.eq_ignore_ascii_case(p.account, account) { continue }
         }
-        if org_ok && project_ok && account_ok { kept.push(p.clone()) }
+        kept.push(p.clone())
     }
     if kept.len() == 0 {
         let detail: str = if matches.notes.len() == 0 { "it was not found, or the PR is hidden from your accounts" } else { std.text.join(matches.notes.clone(), "; ") }
@@ -314,11 +304,6 @@ pub fn prs_resolve(c: Context, typed: str) -> core.PrKey needs { core.Desk, core
         fail core.Problem { text: "${typed} matches several pull requests (${std.text.join(places, ", ")}); pass --org, --project or --account" }
     }
     kept[0].key()
-}
-
-/// An organization as the user may type it, in its service's own name (the text itself when it is no address).
-priv fn prs_org_name(typed: str) -> str {
-    normalise_org(typed.clone()) catch { _ => typed.clone() }
 }
 
 /// The overview of a pull request: its details, reviewers, checks, threads and notes.
@@ -373,11 +358,15 @@ pub fn prs_thread_name(status: core.ThreadStatus) -> str {
     }
 }
 
+/// The overview of the pull request that the typed text names.
+priv fn prs_view(c: Context, id: str) -> core.PrOverview needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    prs_overview(c, key)?
+}
+
 /// `pr show`: the overview of one pull request, as text or as JSON.
 pub fn prs_show(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
-    let key: core.PrKey = prs_resolve(c, id)?
-    let view: core.PrOverview = prs_overview(c, key)?
-    prs_print_overview(c, view)?
+    prs_print_overview(c, prs_view(c, id)?)?
 }
 
 /// Prints an overview: as JSON with --json, else its lines.
@@ -439,8 +428,7 @@ priv fn prs_print_overview(c: Context, o: core.PrOverview) -> () needs { core.De
 
 /// `pr threads`: the review threads of a pull request, as text or as JSON.
 pub fn prs_threads(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
-    let key: core.PrKey = prs_resolve(c, id)?
-    let view: core.PrOverview = prs_overview(c, key)?
+    let view: core.PrOverview = prs_view(c, id)?
     if c.format.json {
         Format.data(c.format, view.threads.clone())?
     } else {
@@ -456,8 +444,7 @@ pub fn prs_threads(c: Context, id: str) -> () needs { core.Desk, core.Connector,
 
 /// `pr checks`: the checks and policies of a pull request, as text or as JSON.
 pub fn prs_checks(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
-    let key: core.PrKey = prs_resolve(c, id)?
-    let view: core.PrOverview = prs_overview(c, key)?
+    let view: core.PrOverview = prs_view(c, id)?
     if c.format.json {
         Format.data(c.format, view.checks.clone())?
     } else {

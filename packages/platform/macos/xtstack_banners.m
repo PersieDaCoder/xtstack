@@ -2,6 +2,11 @@
  * banners and tells the clicks, but it has no call for the answer of the user. Ported from rune-notify (mac.rs). */
 #import <Foundation/Foundation.h>
 #import <UserNotifications/UserNotifications.h>
+#import <objc/runtime.h>
+
+/* The delegate of the notification center in `ui.desktop`. It tells the clicks, but without a method of its own for a
+ * banner that arrives while the app is in front, macOS shows nothing then. */
+static const char *const XT_DELEGATE = "BloodDesktopNotifDelegate";
 
 /* Only an app bundle has a notification center: without one, the call of the system throws. */
 static BOOL xt_has_bundle(void) {
@@ -36,5 +41,36 @@ void xt_banner_ask(void) {
         [[UNUserNotificationCenter currentNotificationCenter]
             requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
                           completionHandler:^(__unused BOOL granted, __unused NSError *error) {}];
+    }
+}
+
+/* Gives the delegate that method: the banner shows and stays in the list, as in the Rust app (rune-notify, mac.rs).
+ * Call it before the first banner call of `ui.desktop`, which sets the delegate. */
+void xt_banner_present(void) {
+    Class delegate = objc_getClass(XT_DELEGATE);
+    if (delegate == Nil) return;
+    IMP present = imp_implementationWithBlock(^(__unused id self, __unused UNUserNotificationCenter *center,
+                                                UNNotification *note, void (^done)(UNNotificationPresentationOptions)) {
+        UNNotificationPresentationOptions options = UNNotificationPresentationOptionList | UNNotificationPresentationOptionBanner;
+        if (note.request.content.sound != nil) options |= UNNotificationPresentationOptionSound;
+        done(options);
+    });
+    class_addMethod(delegate, @selector(userNotificationCenter:willPresentNotification:withCompletionHandler:), present, "v@:@@@?");
+}
+
+/* For the tests: what the delegate answers for a banner that arrives in front. 0 when it has no such method, -1 when
+ * the program has no such delegate. Nothing is posted. */
+int xt_banner_front_options(void) {
+    @autoreleasepool {
+        Class delegate = objc_getClass(XT_DELEGATE);
+        if (delegate == Nil) return -1;
+        id<UNUserNotificationCenterDelegate> one = [[delegate alloc] init];
+        if (![one respondsToSelector:@selector(userNotificationCenter:willPresentNotification:withCompletionHandler:)]) return 0;
+        __block int got = 0;
+        id nothing = nil;
+        [one userNotificationCenter:nothing willPresentNotification:nothing withCompletionHandler:^(UNNotificationPresentationOptions options) {
+            got = (int)options;
+        }];
+        return got;
     }
 }
