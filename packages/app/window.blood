@@ -315,6 +315,9 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
     let folders = platform.font_folders()
     let found = std.sync.Channel.new<Vec<platform.FontFamily>>(1)
     let asks = std.sync.Channel.unbounded<gui.Msg>()
+    let chores = std.sync.Channel.unbounded<gui.Effect>()
+    // A worker cannot ask the system for the environment, so it gets a copy.
+    let env = std.sys.Env.snapshot()
     let lanes = agent_lanes()
     let stop = std.sync.Atomic.new(0u32)
     let wake = make_wake()
@@ -335,6 +338,22 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
             let _sent = mine.send(platform.installed_font_families_in(folders.clone()))
             mine.release()
         }
+        // The programs of the system run here: the window does not wait for them.
+        let hands = fork {
+            let post = asks.sink()
+            provide { std.sys.Env.Fixed(env.clone()) } {
+                loop {
+                    let got: Result<gui.Effect, std.sync.ChannelClosed> = try chores.recv()
+                    let .Ok(job) = got else { break }
+                    if stop.load(.Acquire) == 1 { break }
+                    for reply in program_job(job) {
+                        let _ = post.send(gui.Msg.Host(reply.clone()))
+                        wake.call()
+                    }
+                }
+            }
+            post.release()
+        }
         while st.turn(mut sh, mut scene, longest) {
             if wake.answer() && watch is .Some(w) { let _ = w.rearm() }
             loop {
@@ -350,13 +369,9 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
             let jobs = move st.jobs
             st.jobs = []
             for job in move jobs {
-                if job is .OpenUrl(url) {
-                    if platform.open_link(url) is .Err(text) { st.send(mut scene, .Host(.Trouble(text.clone()))) }
-                    continue
-                }
                 let DeskStep { replies, rest } = desk_job(move job)
                 for reply in move replies { st.send(mut scene, .Host(move reply)) }
-                if rest is .Some(other) { for reply in program_job(other) { st.send(mut scene, .Host(reply.clone())) } }
+                if rest is .Some(other) { let _ = chores.send(move other) }
             }
             st.read_orders(mut scene)
         }
@@ -364,11 +379,15 @@ pub fn run_demo(fonts: str) -> bool needs { Posix, platform.XtPipe, std.sys.Stdi
         sink.release()
         if own is .Some(place) { end_agents(place, lanes, stop) }
         std.tasks.Task.join_ok(move agents)
+        stop.store(1, .Release)
+        chores.close()
+        std.tasks.Task.join_ok(move hands)
     }
     if watch is .Some(w) { w.close() }
     wake.close()
     for lane in move lanes { lane.release() }
     asks.release()
+    chores.release()
     found.release()
     true
 }
