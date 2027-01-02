@@ -105,6 +105,32 @@ priv struct MdReader {
     priv after_picture: bool = false
 }
 
+/// Ends the paragraph before a picture and adds the picture.
+priv fn md_add_picture(mut s: MdReader, move src: str, move alt: str) {
+    // The break before a picture ends the paragraph: it is not an empty line under it.
+    let n = s.runs.len()
+    if n > 0 && s.runs[n - 1].text.ends_with("\n") {
+        let last = s.runs[n - 1].clone()
+        let text = last.text[0..last.text.len() - 1].clone()
+        s.runs.truncate(n - 1)
+        md_add(mut s.runs, kit.MdRun { text, ..last })
+    }
+    if !s.runs.is_empty() { s.out.push(kit.MdBlock.Paragraph { runs: s.runs.clone() }) }
+    s.runs = []
+    s.out.push(kit.MdBlock.Picture { src, alt })
+    s.after_picture = true
+}
+
+/// The pictures of raw HTML that holds `<img>` tags and nothing else. Other HTML stays text.
+priv fn md_html_pictures(html: str) -> Vec<kit.HtmlImage> {
+    let rest = html.trim()
+    while rest.starts_with("<img ") {
+        let .Some(end) = std.text.find_byte_from(rest, 0, |c: u8| -> bool { c == '>' }) else { return [] }
+        rest = rest[end + 1..rest.len()].trim()
+    }
+    if rest.is_empty() { kit.html_images(html) } else { [] }
+}
+
 /// An event inside the words of a picture.
 priv fn md_read_alt(mut s: MdReader, src: str, ev: md.Inline) {
     match ev {
@@ -113,20 +139,9 @@ priv fn md_read_alt(mut s: MdReader, src: str, ev: md.Inline) {
         .Html { text } => s.alt.push(std.text.from_utf8_lossy(text)),
         .Break { .. } => s.alt.push(" "),
         .EndImage => {
-            // The break before a picture ends the paragraph: it is not an empty line under it.
-            let n = s.runs.len()
-            if n > 0 && s.runs[n - 1].text.ends_with("\n") {
-                let last = s.runs[n - 1].clone()
-                let text = last.text[0..last.text.len() - 1].clone()
-                s.runs.truncate(n - 1)
-                md_add(mut s.runs, kit.MdRun { text, ..last })
-            }
-            if !s.runs.is_empty() { s.out.push(kit.MdBlock.Paragraph { runs: s.runs.clone() }) }
-            s.runs = []
-            s.out.push(kit.MdBlock.Picture { src: src.clone(), alt: s.alt.clone() })
+            md_add_picture(mut s, src.clone(), s.alt.clone())
             s.picture = .None
             s.alt = ""
-            s.after_picture = true
         },
         _ => {},
     }
@@ -143,7 +158,12 @@ priv fn md_read(mut s: MdReader, source: str, ev: md.Inline) {
     s.after_picture = false
     match ev {
         .Text { text } => md_add(mut s.runs, kit.MdRun { text: std.text.from_utf8_lossy(text), ..look }),
-        .Html { text } => md_add(mut s.runs, kit.MdRun { text: std.text.from_utf8_lossy(text), ..look }),
+        .Html { text } => {
+            let html = std.text.from_utf8_lossy(text)
+            let pictures = md_html_pictures(html)
+            if pictures.is_empty() { md_add(mut s.runs, kit.MdRun { text: html, ..look }) }
+            for image in pictures { md_add_picture(mut s, image.src.clone(), image.alt.clone()) }
+        },
         .Code { text } => md_add(mut s.runs, kit.MdRun { text: std.text.from_utf8_lossy(text), code: true, ..look }),
         .Autolink { kind, text, .. } => {
             let words = std.text.from_utf8_lossy(text)
@@ -248,7 +268,12 @@ pub fn markdown_blocks(source: str) -> Vec<kit.MdBlock> {
                     let code = std.text.from_utf8_lossy(text.slice(batch.text))
                     md_put(mut stack, .Code { text: if code.ends_with("\n") { code[0..code.len() - 1].clone() } else { code } })
                 },
-                .Raw { text } => md_put(mut stack, .Paragraph { runs: [kit.MdRun { text: std.text.from_utf8_lossy(text.slice(batch.text)).trim_end().clone() }] }),
+                .Raw { text } => {
+                    let html = std.text.from_utf8_lossy(text.slice(batch.text))
+                    let pictures = md_html_pictures(html)
+                    if pictures.is_empty() { md_put(mut stack, .Paragraph { runs: [kit.MdRun { text: html.trim_end().clone() }] }) }
+                    for image in pictures { md_put(mut stack, .Picture { src: image.src.clone(), alt: image.alt.clone() }) }
+                },
                 .Table { text, layout } => md_put(mut stack, md_table(mut inl, text.slice(batch.text), batch.columns[layout.start..layout.end], layout.body)),
             }
         }
