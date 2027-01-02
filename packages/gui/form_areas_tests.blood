@@ -38,3 +38,192 @@ test "the text area of the Components screen takes typed text and a line break" 
         assert p.seat.app.showcase.area.contains("\n")
     }
 }
+
+/// The text cursors that the last frame painted.
+priv fn carets(p: Page) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for paint in p.scene.slab.shown.field_paints {
+        if paint.mark.at.w == 1.5 { out.push(paint.mark.at) }
+    }
+    out
+}
+
+test "a text area with the keyboard shows a cursor where the typed text goes" {
+    provide { std.sys.Clock.Fixed } {
+        let s = App.demo()
+        let tx = Tx {}
+        assert scene_apply("components-forms", mut s, mut tx)
+        let p = Page.new(s)
+        assert carets(p).is_empty()
+        p.click(SHOWCASE_AREA_KEY)
+        to_text_end(mut p)
+        assert carets(p).len() == 1
+        // The edge of the box shows the focus, as on a one-line field: in the marker colour, without the ring of `ui`.
+        let decl = p.scene.slab.v.decl
+        let .Some(box) = find_key(decl, "${SHOWCASE_AREA_KEY}-field") else { return }
+        let .Some(field) = find_key(decl, SHOWCASE_AREA_KEY) else { return }
+        let edge = decl.styles[decl.style[box].to_u64()]
+        assert edge.focus_for != decl.id[field]
+        let marker = kit.theme(theme_family(p.seat.app.dash.settings.theme), p.seat.app.theme ?? p.seat.app.was_dark).tone.marker
+        let got = edge.border ?? ui.Color.clear()
+        assert got.r == marker.r && got.g == marker.g && got.b == marker.b
+        let end = carets(p)[0]
+        p.press(ui.KeyIn.Left)
+        assert carets(p)[0].x < end.x
+        p.press(ui.KeyIn.End)
+        p.press(ui.KeyIn.Enter)
+        assert carets(p)[0].x < end.x
+        assert carets(p)[0].y > end.y
+        // A one-line field takes the keyboard: there is one cursor, and it is no longer in the text area.
+        let inside = carets(p)[0]
+        p.click("text-input")
+        assert carets(p).len() == 1 && carets(p)[0].x != inside.x
+        assert find_key(p.scene.slab.v.decl, "${SHOWCASE_AREA_KEY}-field") is .Some(_)
+    }
+}
+
+/// Cmd+Down on macOS and Ctrl+End elsewhere: the end of the text of a text area.
+priv fn to_text_end(mut p: Page) {
+    p.press(if std.os.macos() { ui.KeyIn.Down } else { ui.KeyIn.End }, ui.Mods { cmd: true })
+}
+
+/// Puts `text` in the field `key` of the Components screen, presses `chords` from its end and types a mark. Returns the
+/// text, so the mark shows where the cursor was and what the keys deleted.
+priv fn after_keys(key: str, text: str, chords: [(ui.KeyIn, ui.Mods)]) -> str needs { std.sys.Clock } {
+    let s = App.demo()
+    let tx = Tx {}
+    assert scene_apply("components-forms", mut s, mut tx)
+    s.showcase.line = field_of(text.clone())
+    s.showcase.area = text.clone()
+    let p = Page.new(s)
+    p.click(key)
+    // A press puts the cursor where it is, so the keys that follow start from the end of the text.
+    if key == SHOWCASE_AREA_KEY { to_text_end(mut p) } else { p.press(ui.KeyIn.End) }
+    for chord in chords { p.press(chord.0, chord.1) }
+    p.typed("|")
+    if key == SHOWCASE_AREA_KEY { p.seat.app.showcase.area.clone() } else { p.seat.app.showcase.line.value.clone() }
+}
+
+test "the editing keys do in a text area what they do in a one-line field" {
+    provide { std.sys.Clock.Fixed } {
+        let text = "alpha beta-gamma delta"
+        let none = ui.Mods {}
+        let shift = ui.Mods { shift: true }
+        let cmd = ui.Mods { cmd: true }
+        let opt = ui.Mods { opt: true }
+        let ctrl = ui.Mods { ctrl: true }
+        let back: (ui.KeyIn, ui.Mods) = (ui.KeyIn.Left, none)
+        let cases: [(str, ui.KeyIn, ui.Mods)] = [
+            ("cmd left", .Left, cmd), ("cmd right", .Right, cmd), ("opt left", .Left, opt), ("opt right", .Right, opt),
+            ("backspace", .Backspace, none), ("opt backspace", .Backspace, opt), ("cmd backspace", .Backspace, cmd),
+            ("delete", .Delete, none), ("opt delete", .Delete, opt), ("cmd delete", .Delete, cmd),
+            ("home", .Home, none), ("end", .End, none),
+            ("ctrl a", .Char { ch: 97 }, ctrl), ("ctrl e", .Char { ch: 101 }, ctrl), ("ctrl k", .Char { ch: 107 }, ctrl),
+            ("ctrl u", .Char { ch: 117 }, ctrl), ("ctrl b", .Char { ch: 98 }, ctrl), ("ctrl f", .Char { ch: 102 }, ctrl),
+            ("ctrl d", .Char { ch: 100 }, ctrl), ("ctrl h", .Char { ch: 104 }, ctrl),
+            ("up", .Up, none), ("down", .Down, none), // Not Cmd+Up and Cmd+Down: a text area goes to an edge of its text, and a one-line field stays.
+            ("shift up", .Up, shift), ("shift down", .Down, shift), ("select all", .Char { ch: 97 }, cmd),
+        ]
+        let wrong: Vec<str> = []
+        for (name, key, mods) in cases {
+            // Only on macOS does a one-line field go to an end of its text on Up and Down. Elsewhere it stays.
+            if !(std.os.target() is .MacOs) && (key is .Up || key is .Down) { continue }
+            // From the middle of a word.
+            let chords = [back, back, back, back, back, back, back, back, (key, mods)]
+            let want = after_keys("text-input", text, chords)
+            let got = after_keys(SHOWCASE_AREA_KEY, text, chords)
+            if want != got { wrong.push("$name: field '$want', area '$got'") }
+        }
+        // A selection made with the keys is replaced, and a plain arrow leaves it at its edge.
+        let picks: [(str, ui.KeyIn, ui.Mods)] = [
+            ("shift left", .Left, shift), ("cmd shift left", .Left, ui.Mods { cmd: true, shift: true }),
+            ("opt shift left", .Left, ui.Mods { opt: true, shift: true }),
+        ]
+        for (name, key, mods) in picks {
+            for (then, next) in [("typed", ui.KeyIn.Backspace), ("left", ui.KeyIn.Left), ("right", ui.KeyIn.Right)] {
+                let chords = [back, back, (key, mods), (next, none)]
+                let want = after_keys("text-input", text, chords)
+                let got = after_keys(SHOWCASE_AREA_KEY, text, chords)
+                if want != got { wrong.push("$name then $then: field '$want', area '$got'") }
+            }
+        }
+        if !wrong.is_empty() { let _ = dbg(wrong.clone()) }
+        assert wrong.is_empty()
+    }
+}
+
+test "a text area goes along its drawn lines" {
+    provide { std.sys.Clock.Fixed } {
+        let two = "one two\nthree four"
+        assert after_keys(SHOWCASE_AREA_KEY, two, [(ui.KeyIn.Home, ui.Mods {})]) == "one two\n|three four"
+        assert after_keys(SHOWCASE_AREA_KEY, two, [(ui.KeyIn.Home, ui.Mods {}), (ui.KeyIn.Up, ui.Mods {})]) == "|one two\nthree four"
+        let first = if std.os.macos() { ui.KeyIn.Up } else { ui.KeyIn.Home }
+        assert after_keys(SHOWCASE_AREA_KEY, two, [(first, ui.Mods { cmd: true })]) == "|one two\nthree four"
+        // One typed line that wraps: Home and Up stay in the drawn lines, and do not jump to the start of the text.
+        let long = std.text.join(Vec.filled(30, "word"), " ")
+        let home = after_keys(SHOWCASE_AREA_KEY, long.clone(), [(ui.KeyIn.Home, ui.Mods {})])
+        assert !home.starts_with("|") && !home.ends_with("|")
+        let up = after_keys(SHOWCASE_AREA_KEY, long.clone(), [(ui.KeyIn.Up, ui.Mods {})])
+        assert !up.starts_with("|") && !up.ends_with("|")
+    }
+}
+
+/// Puts one line of text in the field `key`, and puts the cursor at its end.
+priv fn one_line(key: str) -> Page needs { std.sys.Clock } {
+    let s = App.demo()
+    let tx = Tx {}
+    assert scene_apply("components-forms", mut s, mut tx)
+    s.showcase.line = field_of("alpha beta")
+    s.showcase.area = "alpha beta"
+    let p = Page.new(s)
+    p.click(key)
+    if key == SHOWCASE_AREA_KEY { to_text_end(mut p) } else { p.press(ui.KeyIn.End) }
+    p
+}
+
+priv fn text_of(p: Page, key: str) -> str {
+    if key == SHOWCASE_AREA_KEY { p.seat.app.showcase.area.clone() } else { p.seat.app.showcase.line.value.clone() }
+}
+
+/// What the mouse and the history do in the field `key`: one line of text for each step.
+priv fn mouse_and_history(key: str) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = []
+    let p = one_line(key)
+    p.typed(" one")
+    p.typed(" two")
+    p.cmd(ui.KeyIn.Char { ch: 122 })
+    out.push("undo: ${text_of(p, key)}")
+    p.press(ui.KeyIn.Char { ch: 122 }, ui.Mods { cmd: true, shift: true })
+    out.push("redo: ${text_of(p, key)}")
+
+    // A drag from inside the text to far left of it selects back to the start.
+    let q = one_line(key)
+    let r = q.rect(key)
+    let (x, y) = (r.x + 40.0, r.y + 8.0)
+    q.input(ui.Input.Move { x, y })
+    q.input(ui.Input.Down { x, y })
+    q.input(ui.Input.Move { x: r.x + r.w - 20.0, y })
+    q.input(ui.Input.Up { x: r.x + r.w - 20.0, y })
+    q.settle()
+    q.typed("|")
+    out.push("drag: ${text_of(q, key)}")
+
+    let c = one_line(key)
+    c.cmd(ui.KeyIn.Char { ch: 97 })
+    c.cmd(ui.KeyIn.Char { ch: 99 })
+    let _ = c.wanted_focus()
+    c.press(ui.KeyIn.Right)
+    c.cmd(ui.KeyIn.Char { ch: 118 })
+    let _ = c.wanted_focus()
+    out.push("copy and paste: ${text_of(c, key)}")
+    out
+}
+
+test "the mouse, the history and the clipboard do in a text area what they do in a one-line field" {
+    provide { std.sys.Clock.Fixed } {
+        let want = mouse_and_history("text-input")
+        let got = mouse_and_history(SHOWCASE_AREA_KEY)
+        if want != got { let _ = dbg("field ${std.text.join(want, " / ")}\narea  ${std.text.join(got, " / ")}") }
+        assert want == got
+    }
+}

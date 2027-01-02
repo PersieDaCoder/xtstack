@@ -59,6 +59,18 @@ Each returns a `ui.Font` for `ui.Style { font: ... }`: `kit.body_font()` (13/20)
 | `kit.menu_options(mut v, key, [labels], chosen, theme, |i: u64| -> Msg)` | option list drawn under a trigger by the caller |
 | `kit.segmented(mut v, key, [labels], selected, width, theme, |i: u64| -> Msg)` | segmented control, 30 pt; segments are `key-N` |
 
+## Drawn lines of a text area (area_lines.blood)
+
+The input of a text area is the editor of `ui` (`gui.area_editor`), which paints its own cursor and selection. These
+calls give the app what the editor does not: the edges of a wrapped line, and the edge of a box with the keyboard.
+
+| Call | Does |
+|---|---|
+| `kit.note_focus(mut v, id, width)` | at the start of a draw: the element with the keyboard |
+| `kit.focused_lines(mut v, field, text, font)` | the drawn lines of `field` while it has the keyboard |
+| `kit.has_keyboard(v, field)` | whether `field` has the keyboard |
+| `kit.wrap_spans(mut v, text, font, width)` | the byte range of each wrapped line |
+
 ## Rows (rows.blood)
 
 | Call | Does |
