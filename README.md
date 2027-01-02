@@ -262,7 +262,7 @@ prek install --allow-missing-config
 `git commit` then runs the checks in `prek.toml`. If the formatter changes a file, stage the file and commit again.
 
 - **Rust files:** format, lint, type check, unused dependencies, file names and file length.
-- **Files of `packages/` (Blood):** type check, lint, dead code, copied code, file names and file length, then the builds and all tests. This takes 2 to 4 minutes; a wrong type or a copied part stops it in the first seconds.
+- **Files of `packages/` (Blood):** type check, lint, dead code, copied code, file names and file length, then the builds and the tests. The type check reads all packages, because a change can break a caller in another file. The other checks look only at the staged files: breaks in them, the programs they are part of, and the tests next to them. To run all tests: `blood test --timeout 500`.
 
 A tag such as `v0.1.0` publishes a release from GitHub Actions.
 
