@@ -1,0 +1,75 @@
+namespace gui
+
+priv fn rows_tool(name: str, about: str, state: core.ChatToolState) -> core.ChatRow {
+    .Tool { tool: core.ChatTool { id: about.clone(), name: name.clone(), about: about.clone(), state } }
+}
+
+priv fn rows_mine(turn: core.ChatTurn) -> core.ChatRow { .Mine { id: "", text: "do it", read: true, turn } }
+
+priv fn rows_said(text: str) -> core.ChatRow { .Said { text: text.clone(), at: 1 } }
+
+priv fn rows_shut() -> std.BTreeSet<str> { std.BTreeSet.new() }
+
+test "a turn that is over hides its work and keeps its answer" {
+    let turn = core.ChatTurn { at: 1000, end: 135000, over: true }
+    let chat = core.Chat { state: .YourTurn, rows: [rows_mine(turn), rows_said("I look"), rows_tool("Read", "a", .Done), rows_said("Done")].to_vec() }
+    assert chat_lines(chat, 0, rows_shut()) == [.Mine { at: 0 }, .Fold { at: 0, label: "Worked for 2m 14s", open: false }, .Said { at: 3, last: true }]
+    let open = rows_shut()
+    let _ = open.insert("fold-0")
+    let shown = chat_lines(chat, 0, open)
+    assert shown.len() == 5 && shown[1] is .Fold { open: true, .. } && shown[3] == .Work { rows: [2u64].to_vec(), open: false }
+    // Nothing to hide: no head.
+    let plain = core.Chat { state: .YourTurn, rows: [rows_mine(turn), rows_said("Hi")].to_vec() }
+    assert chat_lines(plain, 0, rows_shut()) == [.Mine { at: 0 }, .Said { at: 1, last: true }]
+}
+
+test "the turn that goes on shows its time, its steps in groups and what the agent does" {
+    let chat = core.Chat { state: .Working, rows: [rows_mine(core.ChatTurn { at: 5 }), rows_tool("Read", "a", .Done), rows_tool("Bash", "ls", .Done)].to_vec() }
+    assert chat_lines(chat, 0, rows_shut()) == [.Mine { at: 0 }, .Working { since: 5 }, .Work { rows: [1u64, 2].to_vec(), open: false }, .Now { label: "Thinking" }]
+    let open = rows_shut()
+    let _ = open.insert("work-1")
+    assert chat_lines(chat, 0, open).len() == 6
+    // A step that goes on says it itself.
+    chat.rows.push(rows_tool("Bash", "pnpm test", .Running))
+    assert !chat_lines(chat, 0, rows_shut()).any { line => line is .Now { .. } }
+    assert chat_group_label(chat, [1, 2, 3]).0 == "Running pnpm"
+}
+
+test "a stopped turn stays open until the next message" {
+    let turn = core.ChatTurn { at: 1000, end: 13000, over: true, stopped: true }
+    let chat = core.Chat { state: .YourTurn, rows: [rows_mine(turn), rows_tool("Bash", "ls", .Cut)].to_vec() }
+    assert chat_lines(chat, 0, rows_shut())[1] == .Fold { at: 0, label: "You stopped after 12s", open: true }
+    chat.rows.push(rows_mine(core.ChatTurn { at: 20000 }))
+    assert chat_lines(chat, 0, rows_shut())[1] is .Fold { open: false, .. }
+}
+
+test "an open question is in the panel, and an approval and a plan are in the chat" {
+    let ask = core.ChatAsk { request: "1", kind: .Questions, tool: "AskUserQuestion", text: "Which?" }
+    let chat = core.Chat { state: .NeedsYou(.Question), rows: [rows_mine(core.ChatTurn { at: 5 }), rows_tool("AskUserQuestion", "Which?", .Running), .Ask { ask: ask.clone(), answer: .None }].to_vec() }
+    assert chat_lines(chat, 0, rows_shut()).len() == 2
+    chat.rows[2] = .Ask { ask, answer: .Some(.Answers { list: [("Which?", "B")].to_vec() }) }
+    assert chat_lines(chat, 0, rows_shut())[2] == .Answers { at: 2 }
+    let plan = core.ChatAsk { request: "2", kind: .Plan, tool: "ExitPlanMode", text: "1. Do" }
+    let planned = core.Chat { state: .NeedsYou(.Question), rows: [rows_tool("ExitPlanMode", "1. Do", .Running), .Ask { ask: plan.clone(), answer: .None }].to_vec() }
+    assert chat_lines(planned, 0, rows_shut()) == [.Plan { at: 1 }]
+    planned.rows[1] = .Ask { ask: plan, answer: .Some(.Once) }
+    assert chat_lines(planned, 0, rows_shut())[0] == .Plan { at: 0 }
+}
+
+test "a group names at most three kinds, and counts each file once" {
+    let chat = core.Chat { rows: [rows_tool("Read", "a", .Done), rows_tool("Read", "a", .Done), rows_tool("Edit", "a", .Done)].to_vec() }
+    assert chat_group_label(chat, [0, 1, 2]).0 == "Read 1 file and changed 1 file"
+    for (name, about) in [("Grep", "x"), ("Bash", "ls"), ("Skill", "y")] { chat.rows.push(rows_tool(name, about, .Done)) }
+    assert chat_group_label(chat, [0, 1, 2, 3, 4, 5]).0 == "Changed 1 file, ran 1 command, and performed 4 other actions"
+    chat.rows = [rows_tool("Bash", "ls", .Denied)].to_vec()
+    assert chat_group_label(chat, [0]).0 == "Tried to run 1 command"
+}
+
+test "a step says what it did" {
+    assert chat_tool_label(core.ChatTool { id: "", name: "Read", about: "/Users/me/work/app/src/login/Form.tsx", state: .Done }) == "Read src/login/Form.tsx"
+    assert chat_tool_label(core.ChatTool { id: "", name: "Write", about: "a.ts" }) == "Creating a.ts"
+    assert chat_tool_label(core.ChatTool { id: "", name: "Bash", about: "CI=1 /usr/bin/pnpm test" }) == "Running pnpm"
+    assert chat_tool_label(core.ChatTool { id: "", name: "Bash", about: "ls", input: r#"{"command":"ls","description":"List files"}"#, state: .Denied }) == "Declined \u{00B7} List files"
+    assert chat_tool_label(core.ChatTool { id: "", name: "Grep", about: "x", input: r#"{"pattern":"TODO","path":"src"}"#, state: .Done }) == "Searched TODO in src"
+    assert chat_tool_label(core.ChatTool { id: "", name: "mcp__github__get_issue", state: .Done }) == "github: get issue"
+}

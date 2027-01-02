@@ -1,0 +1,191 @@
+namespace gui
+
+/// The app with one run in Rex, whose chat is open.
+priv fn chat_app(mut tx: Tx) -> App needs { std.sys.Clock } {
+    let app = App.demo()
+    app.chats.on = true
+    app.runs.sender = true
+    app.receive_runs(.Started([chat_made(app, "b1", "chat-1")].to_vec(), .None), mut tx)
+    app
+}
+
+/// A chat in which the agent asks for an approval.
+priv fn chat_that_asks(mut tx: Tx) -> App needs { std.sys.Clock } {
+    let app = chat_app(mut tx)
+    chat_hear(mut app, .Asked { ask: core.ChatAsk { request: "7", tool: "Bash", text: "rm x" } }, mut tx)
+    let _ = chat_orders(mut tx)
+    app
+}
+
+priv fn chat_made(app: App, block: str, chat: str) -> core.Run {
+    let run = core.Job.new(.FixBug, [item_subject(app.items[0].clone())].to_vec(), "").started(.Rex, "s1", block, 5)
+    run.chat = chat.clone()
+    run
+}
+
+/// The orders since the last look.
+priv fn chat_orders(mut tx: Tx) -> Vec<str> {
+    let out: Vec<str> = []
+    for effect in std.mem.take(mut tx.effects) {
+        if effect is .Chat(order) {
+            out.push(match order {
+                .Watch { go, run } => "watch $go ${run.block}",
+                .Leave => "leave",
+                .Say { text, .. } => "say $text",
+                .Answer { request, text, .. } => "answer $request $text",
+                .Stop { .. } => "stop",
+            })
+        }
+    }
+    out
+}
+
+priv fn chat_hear(mut app: App, event: core.ChatEvent, mut tx: Tx) { app.receive_chat(app.chats.go, .Heard { events: [event.clone()].to_vec() }, mut tx) }
+
+test "a new run opens its chat, and only in a build with chats" {
+    provide { std.sys.Clock.Fixed } {
+        let tx = Tx {}
+        let app = chat_app(mut tx)
+        assert app.chat_run().is_some() && chat_orders(mut tx) == ["watch 1 b1"]
+        let plain = App.demo()
+        plain.receive_runs(.Started([chat_made(plain, "b1", "chat-1")].to_vec(), .None), mut tx)
+        assert plain.chat_run().is_none() && chat_orders(mut tx).is_empty()
+        plain.open_chat("b1", mut tx)
+        assert plain.chat_run().is_none()
+    }
+}
+
+test "only a task for Claude Code in Rex asks for a chat" {
+    provide { std.sys.Clock.Fixed } {
+        for (on, holder, want) in [(true, core.Multiplexer.Rex, true), (true, core.Multiplexer.Terminal, false), (false, core.Multiplexer.Rex, false)] {
+            let tx = Tx {}
+            let app = App.demo()
+            app.chats.on = on
+            app.dash.settings.runs.multiplexer = holder
+            app.open_task([item_subject(app.items[0].clone())].to_vec(), mut tx)
+            app.runs.sender = true
+            tx.effects = []
+            app.confirm_task(mut tx)
+            let seen = false
+            for effect in tx.effects { if effect is .Runs(.Start(jobs)) { seen = true; assert jobs[0].chat == want } }
+            assert seen
+        }
+    }
+}
+
+test "a message goes out once, and comes back when it did not reach the terminal" {
+    provide { std.sys.Clock.Fixed } {
+        let tx = Tx {}
+        let app = chat_app(mut tx)
+        let _ = chat_orders(mut tx)
+        app.set_chat_draft(" go on ")
+        on_chats(mut app, .Submit, mut tx)
+        on_chats(mut app, .Submit, mut tx)
+        assert chat_orders(mut tx) == ["say go on"]
+        app.receive_chat(1, .Unsent { id: "1", why: "Rex is closed." }, mut tx)
+        assert app.chat_draft("b1") == "go on"
+        assert app.chats.chat.rows == [.Note { text: "Not sent: Rex is closed.", bad: true }]
+    }
+}
+
+test "an answer goes to the hook, and a no takes the draft as its reason" {
+    provide { std.sys.Clock.Fixed } {
+        let tx = Tx {}
+        let app = chat_that_asks(mut tx)
+        app.set_chat_draft("use git rm")
+        // Return says no with this message, and does not type into the question in the terminal.
+        on_chats(mut app, .Submit, mut tx)
+        let orders = chat_orders(mut tx)
+        assert orders.len() == 1 && orders[0].starts_with("answer 7") && orders[0].contains("deny") && orders[0].contains("use git rm")
+        // A second press has no question to answer.
+        on_chats(mut app, .Answer(.Once), mut tx)
+        assert chat_orders(mut tx).is_empty() && app.chat_draft("b1").is_empty()
+    }
+}
+
+test "a question takes a choice or the draft" {
+    provide { std.sys.Clock.Fixed } {
+        let tx = Tx {}
+        let app = chat_app(mut tx)
+        let question = core.ChatQuestion { text: "Which?", options: [core.ChatOption { label: "A" }, core.ChatOption { label: "B" }].to_vec() }
+        chat_hear(mut app, .Asked { ask: core.ChatAsk { request: "7", kind: .Questions, tool: "AskUserQuestion", questions: [question].to_vec() } }, mut tx)
+        let _ = chat_orders(mut tx)
+        on_chats(mut app, .SendPicks, mut tx)
+        assert chat_orders(mut tx).is_empty()
+        on_chats(mut app, .Pick(0, "A"), mut tx)
+        on_chats(mut app, .Pick(0, "B"), mut tx)
+        on_chats(mut app, .SendPicks, mut tx)
+        let orders = chat_orders(mut tx)
+        assert orders.len() == 1 && orders[0].contains("\"Which?\":\"B\"")
+    }
+}
+
+test "stop goes out once, and only while the agent works" {
+    provide { std.sys.Clock.Fixed } {
+        let tx = Tx {}
+        let app = chat_app(mut tx)
+        let _ = chat_orders(mut tx)
+        on_chats(mut app, .Stop, mut tx)
+        assert chat_orders(mut tx).is_empty()
+        chat_hear(mut app, .Mine { text: "x" }, mut tx)
+        on_chats(mut app, .Stop, mut tx)
+        on_chats(mut app, .Stop, mut tx)
+        assert chat_orders(mut tx) == ["stop"]
+        chat_hear(mut app, .Stopped, mut tx)
+        assert app.chats.chat.state is .YourTurn && !app.chats.chat.stopping
+    }
+}
+
+test "the chat closes with its run, and late news do not count" {
+    provide { std.sys.Clock.Fixed } {
+        let tx = Tx {}
+        let app = chat_app(mut tx)
+        let _ = chat_orders(mut tx)
+        on_runs(mut app, .Remove("b1"), mut tx)
+        assert chat_orders(mut tx) == ["leave"] && app.chats.open.is_none()
+        chat_hear(mut app, .Said { text: "late" }, mut tx)
+        assert app.chats.chat.rows.is_empty()
+        app.receive_runs(.Started([chat_made(app, "b2", "chat-2")].to_vec(), .None), mut tx)
+        app.receive_chat(1, .Heard { events: [core.ChatEvent.Said { text: "late" }].to_vec() }, mut tx)
+        assert app.chats.chat.rows.is_empty()
+    }
+}
+
+test "an empty message does not answer an approval" {
+    provide { std.sys.Clock.Fixed } {
+        let tx = Tx {}
+        let app = chat_that_asks(mut tx)
+        on_chats(mut app, .Submit, mut tx)
+        assert chat_orders(mut tx).is_empty() && app.chats.chat.waiting().is_some()
+    }
+}
+
+test "the questions come one by one, and each keeps its own answer" {
+    provide { std.sys.Clock.Fixed } {
+        let tx = Tx {}
+        let app = chat_app(mut tx)
+        let options = [core.ChatOption { label: "A" }, core.ChatOption { label: "B" }].to_vec()
+        let ask = core.ChatAsk { request: "7", kind: .Questions, tool: "AskUserQuestion", questions: [core.ChatQuestion { text: "One?", options: options.clone() }, core.ChatQuestion { text: "Two?", options }].to_vec() }
+        chat_hear(mut app, .Asked { ask: ask.clone() }, mut tx)
+        let _ = chat_orders(mut tx)
+        // No answer yet, so the first question stays.
+        on_chats(mut app, .Step(true), mut tx)
+        assert app.question_at(ask) == 0
+        on_chats(mut app, .Pick(0, "A"), mut tx)
+        assert app.question_at(ask) == 1
+        app.set_chat_draft("neither")
+        on_chats(mut app, .Step(false), mut tx)
+        assert app.question_at(ask) == 0 && app.chat_draft("b1").is_empty()
+        on_chats(mut app, .Step(true), mut tx)
+        assert app.chat_draft("b1") == "neither"
+        on_chats(mut app, .Submit, mut tx)
+        let orders = chat_orders(mut tx)
+        assert orders.len() == 1 && orders[0].contains("\"One?\":\"A\"") && orders[0].contains("\"Two?\":\"neither\"")
+        assert app.chat_draft("b1").is_empty()
+    }
+}
+
+test "the name of a model and the time read as in the chat" {
+    assert chat_model_name("claude-opus-5-5-20270101") == "Opus 5.5" && chat_model_name("").is_empty()
+    assert chat_time(1000 * 60 * 5, 0) == "12:05 AM" && chat_time(1000 * 60 * 60 * 13, 0) == "1:00 PM" && chat_time(0, 0).is_empty()
+}

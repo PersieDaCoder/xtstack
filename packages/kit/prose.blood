@@ -6,6 +6,8 @@ priv struct ProseLook {
     priv font: ui.Font
     priv theme: kit.Theme
     priv width: f32
+    /// Draws Mermaid, alerts, figures and the colours of code and of a diff. Without it they show as they are written.
+    priv rich: bool = false
 }
 
 /// A piece of a row: text with one look.
@@ -27,6 +29,12 @@ pub fn prose<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, source: str, widt
 /// The same text in the long reading style, 14 pt on lines of 22 pt: a description or a comment.
 pub fn prose_long<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, source: str, width: f32, theme: kit.Theme, open: |str| -> Msg, picture: |mut ui.View<Msg>, move str, move str, move str| -> bool) {
     prose_in(mut v, key, source, ProseLook { font: kit.body_long_font(), theme, width }, open, picture)
+}
+
+/// The long reading style for the answer of an agent: a Mermaid block is a diagram, a quote that starts with `[!NOTE]` is an
+/// alert, and a `figure` or `diff` block has its colours.
+pub fn prose_rich<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, source: str, width: f32, theme: kit.Theme, open: |str| -> Msg, picture: |mut ui.View<Msg>, move str, move str, move str| -> bool) {
+    prose_in(mut v, key, source, ProseLook { font: kit.body_long_font(), theme, width, rich: true }, open, picture)
 }
 
 priv fn prose_in<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, source: str, look: ProseLook, open: |str| -> Msg, picture: |mut ui.View<Msg>, move str, move str, move str| -> bool) {
@@ -63,6 +71,20 @@ priv fn prose_blocks<Msg: std.Storable>(mut v: ui.View<Msg>, blocks: [kit.MdBloc
                 }
             },
             .Quote { blocks: held } => {
+                if look.rich && prose_alert(held) is .Some((name, role, rest)) {
+                    let hue = kit.Role.tone(role, look.theme)
+                    let bar = v.style(ui.Style { bg: .Some(hue.solid), radius: 1.0 })
+                    let title = v.style(ui.Style { font: ui.Font { face: ui.FACE_SEMIBOLD, ..look.font }, color: .Some(hue.label) })
+                    v.row("b$i", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        v.rect("bar", ui.Box { style: bar, w: .Fixed { pt: 2.0 }, h: .Fill })
+                        v.spacer("room", .Fixed { pt: 10.0 }, .Hug)
+                        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                            v.text_box("name", name, .Hug, .Hug, title)
+                            v.col("rest", ui.Box { w: .Fill, h: .Hug }, |mut v| { prose_blocks(mut v, rest, look, ink, width - 12.0, false, open, picture) })
+                        })
+                    })
+                    continue
+                }
                 let bar = v.style(ui.Style { bg: .Some(t.hairline), radius: 1.0 })
                 v.row("b$i", ui.Box { w: .Fill, h: .Hug }, |mut v| {
                     v.rect("bar", ui.Box { style: bar, w: .Fixed { pt: 2.0 }, h: .Fill })
@@ -92,7 +114,13 @@ priv fn prose_blocks<Msg: std.Storable>(mut v: ui.View<Msg>, blocks: [kit.MdBloc
                 })
             },
             .Table { aligns, rows } => prose_table(mut v, "b$i", aligns, rows, look, ink, width, open),
-            .Code { text } => {
+            .Code { lang, text } => {
+                if look.rich && lang == "mermaid" && prose_diagram(mut v, "b$i", text, width, look.theme) { continue }
+                if look.rich && (lang == "figure" || lang == "diff") {
+                    prose_figure(mut v, "b$i", text, lang == "diff", look.theme)
+                    continue
+                }
+                if look.rich && code_colored(mut v, "b$i", text, lang, width, look.theme) { continue }
                 let box = v.style(ui.Style { bg: .Some(t.panel), border_w: 1.0, border: .Some(t.hairline), radius: kit.CORNER_ROW, pad: ui.Insets.xy(10.0, 8.0) })
                 let st = v.style(ui.Style { font: kit.code_font(), color: .Some(t.ink) })
                 v.row("b$i", ui.Box { style: box, w: .Fill, h: .Hug }, |mut v| { v.text_box("code", text, .Fill, .Hug, st) })
@@ -103,6 +131,107 @@ priv fn prose_blocks<Msg: std.Storable>(mut v: ui.View<Msg>, blocks: [kit.MdBloc
             },
         }
     }
+}
+
+/// The name and the role of an alert, and its text without the mark.
+priv fn prose_alert(held: [kit.MdBlock]) -> Option<(str, kit.Role, Vec<kit.MdBlock>)> {
+    if held.is_empty() { return .None }
+    let .Paragraph { runs } = held[0].clone() else { return .None }
+    if runs.is_empty() { return .None }
+    let kinds: [(str, str, kit.Role)] = [
+        ("[!NOTE]", "Note", kit.Role.Blue), ("[!TIP]", "Tip", kit.Role.Green), ("[!IMPORTANT]", "Important", kit.Role.Purple),
+        ("[!WARNING]", "Warning", kit.Role.Orange), ("[!CAUTION]", "Caution", kit.Role.Red),
+    ]
+    for (mark, name, role) in kinds {
+        if !runs[0].text.starts_with(mark) { continue }
+        let rest = runs[0].text[mark.len()..runs[0].text.len()].trim_start().clone()
+        if rest.is_empty() {
+            let _: Option<kit.MdRun> = try runs.remove(0)
+        } else {
+            runs[0].text = rest
+        }
+        // The line break after the mark can begin the next run.
+        if !runs.is_empty() { runs[0].text = runs[0].text.trim_start().clone() }
+        let blocks: Vec<kit.MdBlock> = []
+        if !runs.is_empty() { blocks.push(.Paragraph { runs }) }
+        for i in 1..held.len() { blocks.push(held[i].clone()) }
+        return .Some((name.clone(), role, blocks))
+    }
+    .None
+}
+
+/// A Mermaid text as its diagram, in the middle of a card. `false`: it does not read, so its source must show.
+priv fn prose_diagram<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, source: str, width: f32, theme: kit.Theme) -> bool {
+    let style = kit.mmd_style(theme, width)
+    let scene = kit.mmd_scene_of(source, style, |t: str, f: ui.Font| -> f32 { kit.measure(mut v, t, f) })
+    let .Some(s) = scene else { return false }
+    let card = v.style(ui.Style { bg: .Some(theme.tone.panel), border_w: 1.0, border: .Some(theme.tone.hairline), radius: kit.CORNER_ROW })
+    v.col(key, ui.Box { style: card, w: .Fill, h: .Hug, pad: ui.Insets.xy(0.0, 16.0), align: .Center }, |mut v| { kit.mmd_draw(mut v, "art", s, kit.mmd_head(source)) })
+    true
+}
+
+/// The parts of a line of a figure: `{warn:disk full}` has the colour of `warn`, and the rest has none.
+pub fn figure_parts(line: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let plain = ""
+    let rest = line.clone()
+    while !rest.is_empty() {
+        let found: Option<u64> = try rest.find_from("{", 0)
+        let .Some(at) = found else { break }
+        plain.push(rest[0..at])
+        rest = rest[at..rest.len()].clone()
+        let took = false
+        for role in ["accent", "warn", "ok", "note", "dim", "strong"] {
+            let open = "{$role:"
+            if !rest.starts_with(open) { continue }
+            let end: Option<u64> = try rest.find_from("}", open.len())
+            let .Some(close) = end else { break }
+            if !plain.is_empty() { out.push(("", std.mem.take(mut plain))) }
+            out.push((role.clone(), rest[open.len()..close].clone()))
+            rest = rest[close + 1..rest.len()].clone()
+            took = true
+            break
+        }
+        if !took {
+            plain.push("{")
+            rest = rest[1..rest.len()].clone()
+        }
+    }
+    plain.push(rest)
+    if !plain.is_empty() { out.push(("", plain)) }
+    out
+}
+
+/// A picture made of letters, line by line as it is written. `diff`: its lines begin with a plus or a minus.
+priv fn prose_figure<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, text: str, diff: bool, theme: kit.Theme) {
+    let t = theme.tone
+    let box = v.style(ui.Style { bg: .Some(t.panel), border_w: 1.0, border: .Some(t.hairline), radius: kit.CORNER_ROW, clip_children: true })
+    let font = kit.code_font()
+    let lines = text.split("\n")
+    v.col(key, ui.Box { style: box, w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 8.0) }, |mut v| {
+        for i in 0..lines.len() {
+            if diff {
+                let color = if lines[i].starts_with("+") { kit.Role.tone(kit.Role.Green, theme).label } else if lines[i].starts_with("-") { t.danger } else if lines[i].starts_with("@@") { t.second } else { t.ink }
+                v.text_box("l$i", lines[i], .Fill, .Hug, v.style(ui.Style { font, color: .Some(color) }))
+                continue
+            }
+            v.row("l$i", ui.Box { w: .Fill, h: .Fixed { pt: font.line_height } }, |mut v| {
+                let parts = kit.figure_parts(lines[i])
+                for k in 0..parts.len() {
+                    let (role, words) = parts[k].clone()
+                    let color = match role {
+                        "accent" => t.active,
+                        "warn" => kit.Role.tone(kit.Role.Orange, theme).label,
+                        "ok" => kit.Role.tone(kit.Role.Green, theme).label,
+                        "note" => kit.Role.tone(kit.Role.Purple, theme).label,
+                        "dim" => t.third,
+                        _ => t.ink,
+                    }
+                    v.text_box("p$k", words, .Hug, .Hug, v.style(ui.Style { font, color: .Some(color) }))
+                }
+            })
+        }
+    })
 }
 
 /// What stands before an item: a dot, its number, or the box of a task.

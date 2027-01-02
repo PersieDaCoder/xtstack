@@ -1,0 +1,283 @@
+/// The chat of a run: a second view of the session in its terminal, and what the user does there.
+///
+/// XTStack sends only what the user types or chooses here. See "Chat" in `docs/run-tracker.md` before you change this.
+namespace gui
+
+/// The text area of the next message. `App.areas` has its caret and undo history, and `Chats.drafts` has its text.
+pub const CHAT_DRAFT_KEY: str = "chat-draft"
+/// The last element of the rows, which the view scrolls to.
+pub const CHAT_END_KEY: str = "chat-end"
+/// The newest rows that the view draws before the user asks for the older ones.
+pub const CHAT_ROWS: u64 = 80
+
+pub struct Chats {
+    /// This build has chats. A release does not.
+    pub on: bool = false
+    /// The run whose chat the Runs screen shows, by its block.
+    pub open: Option<str> = .None
+    pub chat: core.Chat = core.Chat {}
+    /// The number of this opening. News of an older one do not count.
+    pub go: u64 = 0
+    /// The messages that were sent here, to name the next one.
+    pub sent: u64 = 0
+    pub drafts: Map<str, str> = Map.new()
+    /// The rows that show their details.
+    pub wide: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The chosen answers of each question that waits, and the request that they are for.
+    pub picks: Vec<Vec<str>> = []
+    pub picks_of: str = ""
+    /// The question that shows, and the own answers that were typed for the others.
+    pub question: u64 = 0
+    pub typed: Vec<str> = []
+    /// The menu with the other answers to an approval is open.
+    pub more: bool = false
+    /// The view stays at the newest row.
+    pub follow: bool = true
+    /// The older rows show too.
+    pub all: bool = false
+}
+
+pub enum ChatsMsg {
+    Open(str),
+    Back,
+    /// Sends the draft.
+    Submit,
+    Stop,
+    Answer(core.ChatAnswer),
+    /// Chooses an answer of a question, by the number of the question and the words of the answer.
+    Pick(u64, str),
+    SendPicks,
+    /// Shows the next question, or the one before.
+    Step(bool),
+    /// Opens or closes the other answers to an approval.
+    More,
+    /// Copies the text of a row.
+    Copy(u64),
+    /// Shows or hides the details of a row.
+    Flip(str),
+    /// The user scrolled up, so the view stays where it is.
+    Hold,
+    Newest,
+    Earlier,
+    Browse(str),
+}
+
+pub fn on_chats(mut s: App, move msg: ChatsMsg, mut tx: Tx) {
+    s.sync_clock(tx)
+    match move msg {
+        .Open(block) => s.open_chat(block, mut tx),
+        .Back => s.close_chat_view(mut tx),
+        .Submit => s.submit_chat(mut tx),
+        .Stop => s.stop_chat(mut tx),
+        .Answer(answer) => s.answer_chat(answer, mut tx),
+        .Pick(at, label) => s.pick_answer(at, label),
+        .SendPicks => s.send_picks(mut tx),
+        .Step(on) => if s.chats.chat.waiting() is .Some(ask) { s.step_question(ask, on) },
+        .More => s.chats.more = !s.chats.more,
+        .Copy(at) => if at < s.chats.chat.rows.len() {
+            if s.chats.chat.rows[at] is .Mine { text, .. } | .Said { text, .. } { tx.put_clipboard(text) }
+        },
+        .Flip(key) => if !s.chats.wide.remove(key.clone()) { let _ = s.chats.wide.insert(key) },
+        .Hold => s.chats.follow = false,
+        .Newest => {
+            s.chats.follow = true
+            tx.reveal(CHAT_END_KEY)
+        },
+        .Earlier => s.chats.all = true,
+        .Browse(url) => if url.starts_with("https://") || url.starts_with("http://") { tx.open_url(url) },
+    }
+}
+
+/// The run whose chat shows.
+pub fn App.chat_run(s: App) -> Option<core.Run> {
+    let .Some(block) = s.chats.open.clone() else { return .None }
+    for run in s.runs.list { if run.block == block { return .Some(run.clone()) } }
+    .None
+}
+
+/// This build can show the session of this run as a chat.
+pub fn App.has_chat(s: App, run: core.Run) -> bool { s.chats.on && !run.chat.is_empty() }
+
+pub fn App.open_chat(mut s: App, block: str, mut tx: Tx) {
+    let .Some(at) = s.runs.list.find_index({ run => run.block == block }) else {
+        s.notice = .Some("This run is gone.")
+        return
+    }
+    let run = s.runs.list[at].clone()
+    if !s.has_chat(run) { return }
+    s.chats.open = .Some(block.clone())
+    s.chats.chat = core.Chat {}
+    s.chats.go += 1
+    s.chats.follow = true
+    s.chats.all = false
+    s.chats.wide.clear()
+    // The undo history belongs to the draft of the last chat.
+    let _ = s.areas.remove(CHAT_DRAFT_KEY)
+    s.go(.Runs, mut tx)
+    tx.run(.Chat(.Watch { go: s.chats.go, run }))
+    tx.reveal(CHAT_END_KEY)
+    tx.focus(CHAT_DRAFT_KEY)
+}
+
+/// Back to the list of the runs. The session goes on.
+pub fn App.close_chat_view(mut s: App, mut tx: Tx) {
+    if s.chats.open.is_none() { return }
+    s.chats.open = .None
+    s.chats.chat = core.Chat {}
+    tx.run(.Chat(.Leave))
+}
+
+/// The news of the session that was opened as number `go`.
+pub fn App.receive_chat(mut s: App, go: u64, move news: core.ChatNews, mut tx: Tx) {
+    if go != s.chats.go || s.chats.open.is_none() { return }
+    match news {
+        .Heard { events } => for event in events { s.chats.chat.take(event) },
+        .Unsent { id, why } => {
+            let text = s.chats.chat.unsay(id)
+            s.chats.chat.note("Not sent: $why", true)
+            // The text goes back to its field, but not over a newer one.
+            if s.chats.open.clone() is .Some(block) && s.chat_draft(block).trim().is_empty() {
+                s.chats.drafts.insert(block, text)
+                let _ = s.areas.remove(CHAT_DRAFT_KEY)
+            }
+        },
+        .Trouble { why } => {
+            s.chats.chat.stopping = false
+            s.chats.chat.note(why, true)
+        },
+    }
+    if s.chats.follow { tx.reveal(CHAT_END_KEY) }
+}
+
+pub fn App.chat_draft(s: App, block: str) -> str { s.chats.drafts.get_cloned(block) ?? "" }
+
+pub fn App.set_chat_draft(mut s: App, text: str) {
+    if s.chats.open.clone() is .Some(block) { s.chats.drafts.insert(block, text.clone()) }
+}
+
+/// Takes the draft out of its field.
+priv fn App.take_draft(mut s: App, block: str) -> str {
+    let text = s.chat_draft(block)
+    let _ = s.chats.drafts.remove(block)
+    let _ = s.areas.remove(CHAT_DRAFT_KEY)
+    text.trim()
+}
+
+/// Sends the draft. A question takes it as its answer, and an approval or a plan takes it as a no with this reason.
+pub fn App.submit_chat(mut s: App, mut tx: Tx) {
+    let .Some(run) = s.chat_run() else { return }
+    if s.chats.chat.waiting() is .Some(ask) {
+        if ask.kind is .Questions {
+            if s.question_at(ask) + 1 < ask.questions.len() { s.step_question(ask, true) } else { s.send_picks(mut tx) }
+        } else if !s.chat_draft(run.block).trim().is_empty() {
+            s.answer_chat(.No { why: "" }, mut tx)
+        }
+        return
+    }
+    let text = core.chat_clean(s.chat_draft(run.block))
+    if text.is_empty() { return }
+    let _ = s.take_draft(run.block)
+    s.chats.sent += 1
+    let id = "${s.chats.sent}"
+    s.chats.chat.say(id, text)
+    s.chats.follow = true
+    tx.run(.Chat(.Say { go: s.chats.go, run, id, text }))
+    tx.reveal(CHAT_END_KEY)
+    tx.focus(CHAT_DRAFT_KEY)
+}
+
+pub fn App.stop_chat(mut s: App, mut tx: Tx) {
+    let .Some(run) = s.chat_run() else { return }
+    // A second Ctrl+C could close the agent.
+    if s.chats.chat.stopping || !(s.chats.chat.state is .Working) { return }
+    s.chats.chat.stop()
+    tx.run(.Chat(.Stop { go: s.chats.go, run }))
+}
+
+/// Gives the answer of the user to the question that waits. A no takes the draft as its reason.
+pub fn App.answer_chat(mut s: App, move answer: core.ChatAnswer, mut tx: Tx) {
+    let .Some(run) = s.chat_run() else { return }
+    let .Some(ask) = s.chats.chat.waiting() else { return }
+    let given = if answer is .No { .. } { core.ChatAnswer.No { why: s.take_draft(run.block) } } else { answer }
+    let .Some(text) = core.chat_answer_text(ask, given) else { return }
+    tx.run(.Chat(.Answer { go: s.chats.go, run, request: ask.request.clone(), text }))
+    let _ = s.chats.chat.answer(ask.request, given)
+    s.chats.more = false
+    s.chats.follow = true
+    tx.reveal(CHAT_END_KEY)
+}
+
+/// The chosen answers of the question that waits, one list for each of its parts.
+pub fn App.picks_for(s: App, ask: core.ChatAsk) -> Vec<Vec<str>> {
+    if s.chats.picks_of == ask.request && s.chats.picks.len() == ask.questions.len() { return s.chats.picks.clone() }
+    ask.questions.map { _q => [] }
+}
+
+/// The number of the question that shows.
+pub fn App.question_at(s: App, ask: core.ChatAsk) -> u64 { if s.chats.picks_of == ask.request && s.chats.question < ask.questions.len() { s.chats.question } else { 0 } }
+
+/// Another request begins at its first question, with no answers.
+priv fn App.open_picks(mut s: App, ask: core.ChatAsk) {
+    if s.chats.picks_of == ask.request && s.chats.typed.len() == ask.questions.len() { return }
+    s.chats.picks = ask.questions.map { _q => [] }
+    s.chats.typed = ask.questions.map { _q => "" }
+    s.chats.question = 0
+    s.chats.picks_of = ask.request.clone()
+}
+
+/// Goes to the next question, when this one has an answer, or to the one before. Each keeps what was typed for it.
+pub fn App.step_question(mut s: App, ask: core.ChatAsk, on: bool) {
+    let .Some(block) = s.chats.open.clone() else { return }
+    s.open_picks(ask)
+    let at = s.chats.question
+    if on && (at + 1 >= ask.questions.len() || s.answer_at(ask, at).is_empty()) { return }
+    if !on && at == 0 { return }
+    s.chats.typed[at] = s.chat_draft(block)
+    let next = if on { at + 1 } else { at - 1 }
+    s.chats.question = next
+    s.chats.drafts.insert(block, s.chats.typed[next].clone())
+    let _ = s.areas.remove(CHAT_DRAFT_KEY)
+}
+
+/// The answer to one question as it would go out: what was typed for it, or else what was chosen.
+pub fn App.answer_at(s: App, ask: core.ChatAsk, at: u64) -> str {
+    let own = if at == s.question_at(ask) { s.chat_draft(s.chats.open.clone() ?? "") } else if s.chats.picks_of == ask.request && at < s.chats.typed.len() { s.chats.typed[at].clone() } else { "" }
+    if own.trim().is_empty() { std.text.join(s.picks_for(ask)[at], ", ") } else { own.trim() }
+}
+
+priv fn App.pick_answer(mut s: App, at: u64, label: str) {
+    let .Some(ask) = s.chats.chat.waiting() else { return }
+    if at >= ask.questions.len() { return }
+    s.open_picks(ask)
+    let picks = s.picks_for(ask)
+    if picks[at].contains(label.clone()) {
+        picks[at].retain { one => one != label }
+    } else if ask.questions[at].many {
+        picks[at].push(label.clone())
+    } else {
+        picks[at] = [label.clone()]
+    }
+    let chosen = !picks[at].is_empty()
+    s.chats.picks = picks
+    // One choice is the whole answer, so the next question comes.
+    if chosen && !ask.questions[at].many && at == s.chats.question { s.step_question(ask, true) }
+}
+
+/// The answers as they would go out. `None`: one question has no answer.
+pub fn App.answers_for(s: App, ask: core.ChatAsk) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    for i in 0..ask.questions.len() {
+        let said = s.answer_at(ask, i)
+        if said.is_empty() { return .None }
+        out.push((ask.questions[i].text.clone(), said))
+    }
+    .Some(out)
+}
+
+priv fn App.send_picks(mut s: App, mut tx: Tx) {
+    let .Some(run) = s.chat_run() else { return }
+    let .Some(ask) = s.chats.chat.waiting() else { return }
+    let .Some(list) = s.answers_for(ask) else { return }
+    let _ = s.take_draft(run.block)
+    s.answer_chat(.Answers { list }, mut tx)
+}

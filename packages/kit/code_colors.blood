@@ -1,0 +1,140 @@
+/// Code in the colours of its language: the lexer is the `syntax` package of Blood, and the colours are roles of the theme.
+namespace kit
+
+/// Longer code has one colour: each piece is a text of its own, and the window draws all of them.
+const CODE_LINES_MOST: u64 = 400
+const CODE_LINE_MOST: u64 = 2000
+
+/// What a piece of code is, as far as its colour goes.
+@derive(Eq, Copy)
+priv enum CodeHue { Ink, Quiet, Keyword, Text, Number, Name, Member, Added, Cut }
+
+priv fn CodeHue.of(tone: syntax.Tone) -> CodeHue {
+    match tone {
+        .Keyword => .Keyword,
+        .StringLit => .Text,
+        .Number | .Constant => .Number,
+        .Type | .Function => .Name,
+        .Property => .Member,
+        .Comment | .Punctuation | .Operator => .Quiet,
+        .Addition => .Added,
+        .Deletion => .Cut,
+        _ => .Ink,
+    }
+}
+
+priv fn code_color(hue: CodeHue, theme: kit.Theme) -> ui.Color {
+    match hue {
+        .Ink => theme.tone.ink,
+        .Quiet => theme.tone.second,
+        .Keyword => kit.Role.tone(kit.Role.Purple, theme).label,
+        .Text => kit.Role.tone(kit.Role.Green, theme).label,
+        .Number => kit.Role.tone(kit.Role.Orange, theme).label,
+        .Name => kit.Role.tone(kit.Role.Blue, theme).label,
+        .Member => kit.Role.tone(kit.Role.Teal, theme).label,
+        .Added => kit.Role.tone(kit.Role.Green, theme).label,
+        .Cut => theme.tone.danger,
+    }
+}
+
+/// The name that the lexer knows. Languages without a lexer of their own share the general one.
+priv fn code_lexer(lang: str) -> str {
+    match lang {
+        "cs" | "csharp" | "c#" | "java" | "go" | "golang" | "php" | "dart" | "scala" | "rb" | "ruby" | "lua" | "css" | "scss" | "graphql" | "gql" | "hcl" | "terraform" | "powershell" | "ps1" => "generic",
+        "ini" | "env" | "properties" | "dockerfile" => "toml",
+        "shell-session" | "sh-session" => "console",
+        _ => lang.clone(),
+    }
+}
+
+/// The pieces of each line. Spaces belong to the piece before them. `None`: the language is not known, or the code is long.
+priv fn code_lines(text: str, lang: str) -> Option<Vec<Vec<(CodeHue, str)>>> {
+    let lexer = syntax.start(code_lexer(lang))
+    if lexer.language is .Plain { return .None }
+    let lines = text.split("\n")
+    if lines.len() > CODE_LINES_MOST { return .None }
+    let out: Vec<Vec<(CodeHue, str)>> = []
+    for one in lines {
+        let line = one.clone()
+        if line.len() > CODE_LINE_MOST { return .None }
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, line, mut spans)
+        let pieces: Vec<(CodeHue, str)> = []
+        let at: u64 = 0
+        for span in spans {
+            let n = pieces.len()
+            let hue = if span.tone is .Space { if n > 0 { pieces[n - 1].0 } else { CodeHue.Ink } } else { CodeHue.of(span.tone) }
+            // What the lexer leaves out still shows.
+            if span.start > at { code_add(mut pieces, .Ink, line[at..span.start].clone()) }
+            code_add(mut pieces, hue, line[span.start..span.end].clone())
+            at = span.end
+        }
+        if at < line.len() { code_add(mut pieces, .Ink, line[at..line.len()].clone()) }
+        out.push(pieces)
+    }
+    .Some(out)
+}
+
+priv fn code_add(mut pieces: Vec<(CodeHue, str)>, hue: CodeHue, text: str) {
+    let n = pieces.len()
+    if n > 0 && pieces[n - 1].0 == hue { pieces[n - 1].1.push(text) } else { pieces.push((hue, text.clone())) }
+}
+
+/// The rows of a line that is wider than `width`: it breaks after a space, or in a word that is wider than a row.
+priv fn code_rows<Msg: std.Storable>(mut v: ui.View<Msg>, pieces: [(CodeHue, str)], width: f32) -> Vec<Vec<(CodeHue, str)>> {
+    let font = kit.code_font()
+    let rows: Vec<Vec<(CodeHue, str)>> = []
+    let rest = ""
+    for (_, text) in pieces { rest.push(text) }
+    // Where each row ends, in bytes of the line.
+    let ends: Vec<u64> = []
+    let done: u64 = 0
+    while !rest.is_empty() && kit.measure(mut v, rest.trim_end(), font) > width {
+        let cut = prose_cut(mut v, rest, kit.MdRun { text: "" }, font, width)
+        let back = cut
+        while back > 0 && rest.byte(back - 1) != 32u8 { back -= 1 }
+        // The indent is no place to break.
+        if !rest[0..back].trim().is_empty() { cut = back }
+        done += cut
+        ends.push(done)
+        rest = rest[cut..rest.len()].clone()
+    }
+    let row: Vec<(CodeHue, str)> = []
+    let (at, next): (u64, u64) = (0, 0)
+    for (hue, text) in pieces {
+        let from: u64 = 0
+        while next < ends.len() && at + text.len() >= ends[next] {
+            let stop = ends[next] - at
+            if stop > from { row.push((hue, text[from..stop].clone())) }
+            rows.push(std.mem.take(mut row))
+            from = stop
+            next += 1
+        }
+        if from < text.len() { row.push((hue, text[from..text.len()].clone())) }
+        at += text.len()
+    }
+    if !row.is_empty() || rows.is_empty() { rows.push(row) }
+    rows
+}
+
+/// Draws code in its colours, in a box as wide as the text. `false`: it has no colours, so it must show as it is.
+priv fn code_colored<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, text: str, lang: str, width: f32, theme: kit.Theme) -> bool {
+    let .Some(lines) = code_lines(text, lang) else { return false }
+    let t = theme.tone
+    let font = kit.code_font()
+    let box = v.style(ui.Style { bg: .Some(t.panel), border_w: 1.0, border: .Some(t.hairline), radius: kit.CORNER_ROW })
+    v.col(key, ui.Box { style: box, w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 8.0) }, |mut v| {
+        for i in 0..lines.len() {
+            let rows = code_rows(mut v, lines[i], width - 22.0)
+            for r in 0..rows.len() {
+                v.row("l$i-$r", ui.Box { w: .Fill, h: .Fixed { pt: font.line_height } }, |mut v| {
+                    for k in 0..rows[r].len() {
+                        let (hue, words) = rows[r][k].clone()
+                        v.text_box("p$k", words, .Hug, .Hug, v.style(ui.Style { font, color: .Some(code_color(hue, theme)) }))
+                    }
+                })
+            }
+        }
+    })
+    true
+}

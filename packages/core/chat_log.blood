@@ -1,0 +1,233 @@
+/// Reads the transcript and the questions of a Claude Code session, and writes the answers of the user.
+///
+/// The transcript has one JSON value for each line. Its format is internal to the program and can change: `CHAT_TRIED` is
+/// the version that was tried. The questions and answers are those of the documented `PermissionRequest` hook.
+namespace core
+
+/// The version of the program that this was tried with.
+pub const CHAT_TRIED: str = "2.1.358"
+
+priv fn chat_text(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+/// JSON that was kept as text. Broken text gives `null`.
+priv fn chat_json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+/// Most lines of a transcript are for the program itself, and some are long. Only these are parsed.
+priv fn chat_matters(line: str) -> bool {
+    for word in [r#""type":"user""#, r#""type":"assistant""#, r#""type":"system""#, r#""type":"queued_command""#] { if line.contains(word) { return true } }
+    false
+}
+
+/// What one line of the transcript says. A line that the chat does not show says nothing.
+pub fn chat_read(line: str) -> Vec<ChatEvent> {
+    if !chat_matters(line) { return [] }
+    let .Ok(v) = (try std.json.Value.parse(line)) else { return [] }
+    // A helper has its own conversation, and a meta line is for the model only.
+    if bool_at(v, "isSidechain") || bool_at(v, "isMeta") { return [] }
+    let events = chat_read_value(v)
+    let .Some(at) = millis(text_at(v, "timestamp")) else { return events }
+    if events.is_empty() { return events }
+    let out: Vec<ChatEvent> = [.Clock { at }]
+    for event in events { out.push(event.clone()) }
+    out
+}
+
+priv fn chat_read_value(v: std.json.Value) -> Vec<ChatEvent> {
+    match text_at(v, "type") {
+        "user" => chat_read_user(v),
+        "assistant" => chat_read_agent(v),
+        "system" => chat_read_system(v),
+        // A message that came in while the agent worked.
+        "attachment" => if text_at(v, "attachment/type") == "queued_command" && text_at(v, "attachment/origin/kind") == "human" { [.Mine { text: chat_words(v, "attachment/prompt") }] } else { [] },
+        _ => [],
+    }
+}
+
+/// A text, or the texts of a list of parts.
+priv fn chat_words(v: std.json.Value, path: str) -> str {
+    let whole = text_at(v, path)
+    if !whole.is_empty() { return whole }
+    let parts: Vec<str> = []
+    for part in list_at(v, path) {
+        let text = text_at(part, "text")
+        if !text.is_empty() { parts.push(text) } else if text_at(part, "type") == "image" { parts.push("(picture)") }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// What is between `<tag>` and `</tag>`.
+priv fn chat_tagged(text: str, tag: str) -> str {
+    let open = "<$tag>"
+    let from: Option<u64> = try text.find(open)
+    let .Some(at) = from else { return "" }
+    let end: Option<u64> = try text.find_from("</$tag>", at)
+    let .Some(to) = end else { return "" }
+    text[at + open.len()..to].trim()
+}
+
+priv fn chat_read_user(v: std.json.Value) -> Vec<ChatEvent> {
+    let out: Vec<ChatEvent> = []
+    for block in list_at(v, "message/content") {
+        if text_at(block, "type") != "tool_result" { continue }
+        out.push(.Returned { id: text_at(block, "tool_use_id"), text: chat_words(block, "content"), failed: bool_at(block, "is_error"), at: millis(text_at(v, "timestamp")) ?? 0 })
+    }
+    if !out.is_empty() { return out }
+    let text = chat_words(v, "message/content")
+    if text.starts_with("[Request interrupted by user") { return [.Stopped] }
+    if text.starts_with("<command-") { return [.Mine { text: "${chat_tagged(text, "command-name")} ${chat_tagged(text, "command-args")}".trim() }] }
+    if text.starts_with("<local-command-stdout>") { return [.Told { text: chat_clean(chat_tagged(text, "local-command-stdout")) }] }
+    if text.starts_with("<bash-input>") { return [.Mine { text: "! ${chat_tagged(text, "bash-input")}" }] }
+    // Other texts come from the program, such as the summary of a conversation or the end of a background task.
+    let source = text_at(v, "origin/kind")
+    if source != "human" && !(source.is_empty() && !text_at(v, "promptSource").is_empty()) { return [] }
+    [.Version { version: text_at(v, "version") }, .Mine { text }]
+}
+
+priv fn chat_read_agent(v: std.json.Value) -> Vec<ChatEvent> {
+    if bool_at(v, "isApiErrorMessage") { return [.Ended { failed: true, why: chat_words(v, "message/content") }] }
+    let out: Vec<ChatEvent> = []
+    let model = text_at(v, "message/model")
+    // The program names itself in angle brackets when no model wrote the line.
+    if !model.is_empty() && !model.starts_with("<") { out.push(.Model { name: model }) }
+    for block in list_at(v, "message/content") {
+        match text_at(block, "type") {
+            "text" => out.push(.Said { text: text_at(block, "text") }),
+            "thinking" => out.push(.Thought { text: text_at(block, "thinking") }),
+            "tool_use" => {
+                let name = text_at(block, "name")
+                let input: std.json.Value = block.get("input") ?? .Null
+                out.push(.Called { tool: ChatTool { id: text_at(block, "id"), name, about: chat_tool_about(name, input), input: chat_cut(input.encode(), TOOL_TEXT_MOST) } })
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn chat_read_system(v: std.json.Value) -> Vec<ChatEvent> {
+    match text_at(v, "subtype") {
+        "turn_duration" => [.Ended { failed: false, why: "" }],
+        "api_error" => [.Retry { attempt: number_at(v, "retryAttempt") ?? 1, most: number_at(v, "maxRetries") ?? 1 }],
+        "compact_boundary" => [.Compacted],
+        _ => [],
+    }
+}
+
+/// The member of the input that says the most about the work of a tool.
+priv const CHAT_TOOL_WORDS: [str; 11] = ["command", "file_path", "notebook_path", "path", "pattern", "url", "query", "skill", "subject", "description", "prompt"]
+
+pub fn chat_tool_about(name: str, input: std.json.Value) -> str {
+    if name == "AskUserQuestion" { return text_at(input, "questions/0/question") }
+    if name == "ExitPlanMode" { return text_at(input, "plan").trim() }
+    for word in CHAT_TOOL_WORDS {
+        let text = text_at(input, word).trim()
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+/// The question in what the hook got. `at` is when it came. `None`: this is no question.
+pub fn chat_ask_of(request: str, at: i64, text: str) -> Option<ChatAsk> {
+    let v = chat_json(text)
+    let tool = text_at(v, "tool_name")
+    if tool.is_empty() { return .None }
+    let input: std.json.Value = v.get("tool_input") ?? json_object_of([], [])
+    let rules: std.json.Value = v.get("permission_suggestions") ?? json_list_of([])
+    let ask = ChatAsk { request: request.clone(), tool: tool.clone(), text: chat_tool_about(tool, input), input: input.encode(), rules: rules.encode(), at }
+    if tool == "AskUserQuestion" {
+        ask.kind = .Questions
+        ask.questions = chat_questions(input)
+    } else if tool == "ExitPlanMode" {
+        ask.kind = .Plan
+    }
+    .Some(ask)
+}
+
+priv fn chat_questions(input: std.json.Value) -> Vec<ChatQuestion> {
+    let out: Vec<ChatQuestion> = []
+    for one in list_at(input, "questions") {
+        // The answer repeats the question letter by letter, so its spaces stay.
+        let text = text_at(one, "question")
+        if text.trim().is_empty() { continue }
+        let options: Vec<ChatOption> = []
+        for option in list_at(one, "options") {
+            let label = text_at(option, "label")
+            if !label.trim().is_empty() { options.push(ChatOption { label, about: text_at(option, "description") }) }
+        }
+        out.push(ChatQuestion { text, head: text_at(one, "header").trim(), options, many: bool_at(one, "multiSelect") })
+    }
+    out
+}
+
+/// The answer of the user, as the hook gives it to the agent. `None`: there is nothing to say.
+pub fn chat_answer_text(ask: ChatAsk, answer: ChatAnswer) -> Option<str> {
+    let keys: Vec<str> = ["behavior"]
+    let values: Vec<std.json.Value> = []
+    match answer {
+        .Gone => return .None,
+        .Once | .Session => {
+            values.push(chat_text("allow"))
+            // A plan is only approved with its input.
+            if ask.kind is .Plan {
+                keys.push("updatedInput")
+                values.push(chat_json(ask.input))
+            }
+            if answer is .Session {
+                keys.push("updatedPermissions")
+                values.push(chat_session_rules(ask))
+            }
+        },
+        .Answers { list } => {
+            let questions: Vec<str> = []
+            let said: Vec<std.json.Value> = []
+            for (question, words) in list {
+                questions.push(question.clone())
+                said.push(chat_text(words))
+            }
+            values.push(chat_text("allow"))
+            keys.push("updatedInput")
+            values.push(json_object_of(["questions", "answers"], [chat_json(ask.input).get("questions") ?? json_list_of([]), json_object_of(questions, said)].to_vec()))
+        },
+        .No { why } => {
+            values.push(chat_text("deny"))
+            keys.push("message")
+            values.push(chat_text(if why.trim().is_empty() { "The user declined this tool call." } else { "The user declined this tool call and said:\n${why.trim()}" }))
+        },
+    }
+    let output = json_object_of(["hookEventName", "decision"], [chat_text("PermissionRequest"), json_object_of(keys, values)].to_vec())
+    .Some(json_object_of(["hookSpecificOutput"], [output].to_vec()).encode())
+}
+
+/// The modes that a session may change to. The others skip questions.
+priv const CHAT_MODES: [str; 4] = ["default", "acceptEdits", "auto", "plan"]
+
+/// The rules that the agent proposed, for this session only. Without a proposal: this tool.
+priv fn chat_session_rules(ask: ChatAsk) -> std.json.Value {
+    let rules: Vec<std.json.Value> = []
+    for rule in list_at(chat_json(ask.rules), "") {
+        if text_at(rule, "type") == "setMode" && !CHAT_MODES.any({ mode => mode == text_at(rule, "mode") }) { continue }
+        let keys: Vec<str> = []
+        let values: Vec<std.json.Value> = []
+        for (name, held) in json_entries(rule.clone()) {
+            if name == "destination" { continue }
+            keys.push(name.clone())
+            values.push(held.clone())
+        }
+        keys.push("destination")
+        values.push(chat_text("session"))
+        rules.push(json_object_of(keys, values))
+    }
+    if rules.is_empty() {
+        let one = json_object_of(["toolName"], [chat_text(ask.tool)].to_vec())
+        rules.push(json_object_of(["type", "rules", "behavior", "destination"], [chat_text("addRules"), json_list_of([one].to_vec()), chat_text("allow"), chat_text("session")].to_vec()))
+    }
+    json_list_of(rules)
+}
+
+/// Why the chat may not work with this version of the program. `None`: it was tried, or only its last number differs.
+pub fn chat_version_note(version: str) -> Option<str> {
+    if version.is_empty() { return .None }
+    let (mine, tried) = (version.split("."), CHAT_TRIED.split("."))
+    if mine.len() >= 2 && mine[0] == tried[0] && mine[1] == tried[1] { return .None }
+    .Some("This chat was tried with version $CHAT_TRIED of the agent, and you have $version. If something is missing here, look in the terminal.")
+}

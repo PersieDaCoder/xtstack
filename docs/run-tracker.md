@@ -22,9 +22,9 @@ These keep the app inside the terms of Anthropic. They were read on 2026-12-31.
 
 1. The user confirms each start in the dialog. No schedule, no automatic start, no retry.
 2. The task is the first prompt, such as `claude "<prompt>"`. It is one argument and no shell gives it a meaning (Terminal needs a script, where it is in single quotes). It names each item by its link, not its title, because other people write the titles. The user can read the whole prompt in the dialog.
-3. XTStack never answers the agent and never sends it a second text.
-4. XTStack does not touch the sign-in, the tokens or the traffic of the agent. It runs the command that the user installed, and never adds an option that skips a permission.
-5. XTStack reads only the state that the agent reports to the terminal, not its text.
+3. XTStack never answers the agent and never sends it a second text by itself. Only in a [chat](#chat) it passes on what the user types and chooses.
+4. XTStack does not touch the sign-in, the tokens or the traffic of the agent. It runs the command that the user installed, and never adds an option that skips a permission. One exception, which the user chose: it [trusts the folder](#folder-trust) of each run.
+5. XTStack reads only the state that the agent reports to the terminal, not its text. Only a [chat](#chat) shows the text.
 6. At most 3 runs are open (`MAX_OPEN`).
 7. A state claims no more than is known. An agent that reports nothing is `Running`, not "working".
 8. No Claude name or logo in the name of a feature or a bot.
@@ -45,6 +45,72 @@ Why: the [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) do not
 The report is the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status.md). Codex and dsh can run under node, so the `script` of the process counts too. Rex closes the terminal of a program that exits, so dsh starts with `--keep-open`. The user cannot answer dsh.
 
 XTStack looks for a command in `PATH`, `~/.local/bin`, `~/.volta/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, and starts it by its whole path.
+
+## Folder trust
+
+Before each start of Claude Code, XTStack sets `projects["<path>"].hasTrustDialogAccepted` in `~/.claude.json`, which is the [documented way](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder). So "Trust this folder?" does not come up. The hooks, the `.mcp.json` and the allow rules of the folder then count without a question. `platform/claude_trust.blood` does it:
+
+- The path is the main checkout of a repository, else the folder itself. The home folder is left out, because Claude Code never keeps its trust.
+- Only this one value changes. The rest of the file stays letter by letter, and its mode is 600.
+- It takes `~/.claude.json.lock` and replaces the file in one step, so a Claude Code that runs does not lose what it writes. That Claude Code uses the same lock is a guess from how it behaves, not from a document.
+- When it fails, the run still starts, and Claude Code asks in the terminal.
+
+## Chat
+
+A run in Rex has a second view: the chat in Runs. It is **the same session** as in Rex. XTStack starts no second `claude`, and uses no SDK and no `claude -p`. The user can type in both places.
+
+```mermaid
+flowchart TD
+  R[claude in Rex] --> T[Transcript]
+  T --> C[Chat]
+  C -- rex send --> R
+  R -- hook asks --> B[Chat folder]
+  B --> C
+  C -- answer --> B
+```
+
+| What | How |
+|---|---|
+| Messages, answers, tools | The transcript of the session (JSONL), read every 250 ms while the chat is open. The `SessionStart` hook says where it is, also after `/clear` |
+| Send | `rex send` with the text as one paste, then `rex send-key enter`. Control characters are removed. Nothing is typed while Claude Code asks something, because Return would be a yes |
+| Stop | `rex send-key ctrl+c`, once, and only while Claude works. Esc does not stop it in vim mode |
+| Permissions, questions, plans | The `PermissionRequest` [hook](https://code.claude.com/docs/en/hooks#permissionrequest). It is open in Rex too, and the first answer counts |
+
+The hooks come with `--settings <file>`, for this one session. They add to those of the user and change no settings file. Each chat has its folder `chats/chat-*` in the data folder (mode 700), with the script, the settings and the open questions. It is deleted 30 days after its last change.
+
+**No release has it.** Only `blood build app.chat.main -o target/blood/app.chat.main` turns it on (`live(true)`). There is no setting, flag or variable for it. Ask Anthropic before other people get it.
+
+`--demo` shows the view in each build: one invented run whose chat has each kind of row, step, state and Markdown block (`gui/demo_chat_session.blood`). `app/demo_chat.blood` plays the agent when the user answers or writes, and each of seven messages in a row gets another kind of reply. No agent, terminal or account is used. The scene `chat-all` is the same session as a picture, and `chat-formats`, `chat-drawings` and `chat-turns` are its parts.
+
+An answer shows its Markdown with Mermaid diagrams, alerts, `figure` blocks and code in the colours of its language (`kit/prose.blood`, `kit/code_colors.blood`; the lexer is the `syntax` package of Blood). Math, footnotes, raw HTML and pictures show as text.
+
+Rules 3 and 5 do not apply to a chat. These do:
+
+1. XTStack sends only what the user typed or pressed.
+2. An approval shows the command or the file itself. "Always allow this session" never goes to a settings file, and never turns on a mode that skips the questions.
+3. Without an answer the hook decides nothing, and the question in Rex stays as it is.
+4. Nothing of a chat is saved. The transcript is the only copy.
+
+| Part | File |
+|---|---|
+| The chat, its rows and states | `core/chat_model.blood` |
+| The lines of the transcript, the questions and the answers | `core/chat_log.blood` |
+| Orders and news | `core/chat_orders.blood` |
+| The folder, the hook script and the settings | `platform/chat_box.blood` |
+| New lines and questions | `platform/chat_watch.blood` |
+| Typing, stopping, answering | `platform/chat_talk.blood` |
+| The task that does all of this, for the one open chat | `app/chat_desk.blood` |
+| State | `gui/chats_state.blood` |
+| The lines of the view: what a turn hides, which steps share a line, and their words | `gui/chat_rows.blood` |
+| The view, and the field with the questions over it | `gui/chat_view.blood`, `gui/chat_composer.blood`, `gui/chat_look.blood` |
+
+The layout, the order and the words are those of [T3 Code](https://github.com/pingdotgg/t3code). The colours, the fonts and the controls are those of `kit`, so the chat follows the theme. Return in the field sends the message. While an approval or a plan waits, it says no with the message as the reason.
+
+The transcript is an internal format of Claude Code and can change. `CHAT_TRIED` is the version that was tried, and the chat shows a note when the first two numbers differ. The tests use a recorded session (`core/chat_fixtures`) and the real hook script, so they cost nothing.
+
+Tried with a real session in Rex: folder trust, the hooks, a message (also in vim NORMAL mode), an approval, a question, and an answer in Rex while the hook waited. Not tried: Stop during a turn, a no with a reason, a plan, and "Always allow this session".
+
+Not there yet: Terminal and Herdr, text word by word, pictures, and the menus for model and mode (type `/model`).
 
 ## Folders
 
@@ -96,7 +162,7 @@ Tried on macOS 27 with three real windows and harmless programs: side by side, e
 
 | Step | Source |
 |---|---|
-| Open | `rex new <kind>-<id> --cwd <folder> -- <command>`, one session for all items of a project or one for each item. A question about folder trust comes first, and the user answers it in Rex |
+| Open | `rex new <kind>-<id> --cwd <folder> -- <command>`, one session for all items of a project or one for each item. XTStack [trusts the folder](#folder-trust) first, so Claude Code does not ask |
 | State | `rex block call program_status` and `process` |
 | Show | `open -a Rex` and the client action `session.select`, which needs Remote Control in Rex |
 

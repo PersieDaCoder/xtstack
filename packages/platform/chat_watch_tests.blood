@@ -1,0 +1,62 @@
+namespace platform
+
+const WATCH_ASK: str = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls\"}}"
+
+/// Waits for a question, for about ten seconds.
+priv fn watch_ask(mut w: ChatWatch) -> Option<core.ChatAsk> needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..200 {
+        for event in w.look() { if event is .Asked { ask } { return .Some(ask.clone()) } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    .None
+}
+
+test "the chat gets each line once, and a line only when it is whole" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-chat")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        let w = ChatWatch { box: base.clone() }
+        assert w.look().is_empty()
+        std.sys.write_text("$base/session", "{\"transcript_path\":${std.json.encode("$base/a.jsonl")}}")?
+        let one = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"one\"}]}}\n"
+        let two = one.replace("one", "two")
+        std.sys.write_text("$base/a.jsonl", "$one${two[0..20]}")?
+        assert w.look() == [.Said { text: "one" }]
+        assert w.look().is_empty()
+        std.sys.write_text("$base/a.jsonl", "$one$two")?
+        assert w.look() == [.Said { text: "two" }]
+        // /clear goes on in another file.
+        std.sys.write_text("$base/b.jsonl", two)?
+        std.sys.write_text("$base/session", "{\"transcript_path\":${std.json.encode("$base/b.jsonl")}}")?
+        assert w.look() == [.Fresh, .Said { text: "two" }]
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "the hook asks, and gives the agent the answer of the chat" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack chat")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let .Ok(name) = chat_prepare(dir.path()) else { assert false; return }
+        assert is_chat(name) && !is_chat("chat-../x")
+        let box = chat_folder(dir.path(), name)
+        let settings = std.sys.Fs.read_text(chat_settings_file(dir.path(), name))?
+        let v = std.json.Value.parse(settings)?
+        let command = core.text_at(v, "hooks/PermissionRequest/0/hooks/0/command")
+        assert core.number_at(v, "hooks/PermissionRequest/0/hooks/0/timeout") == .Some(86400)
+        std.sys.write_text("$box/in", WATCH_ASK)?
+        // The shell reads the command as Claude Code gives it: the folder has a space. The caller of the hook stays, because
+        // a hook without a caller stops to wait. It writes to the pipe `end` when the hook has ended.
+        assert run_quiet("/bin/sh", ["-c", "mkfifo \"$$1/end\" && ($command < \"$$1/in\" > \"$$1/out\"; echo > \"$$1/end\") > /dev/null 2>&1 &", "sh", box.clone()].to_vec())
+        let w = ChatWatch { box: box.clone() }
+        let .Some(ask) = watch_ask(mut w) else { assert false; return }
+        assert ask.tool == "Bash" && ask.text == "ls"
+        assert chat_answer(box, ask.request, "{\"yes\":1}").is_ok()
+        assert run_quiet("/bin/sh", ["-c", "read -r _ < \"$$1/end\"", "sh", box.clone()].to_vec())
+        let gone = false
+        for event in w.look() { if event is .Withdrawn { request } && request == ask.request { gone = true } }
+        assert gone && std.sys.Fs.read_text("$box/out")? == "{\"yes\":1}"
+        assert chat_answer(box, ask.request, "{}").is_err()
+    }
+}

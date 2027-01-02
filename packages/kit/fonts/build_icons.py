@@ -12,6 +12,7 @@ Code points:
   U+E200 + index   mascot eyes per kit.BotKind (white, drawn over the body)
   U+E300           the amber swoosh of the app mark (drawn in its own colour over AppMark)
   U+E400 + index   one per kit.ViewerGlyph variant
+  U+E500 + index   one per kit.ChatGlyph variant
 
 Run with the venv that has fonttools, skia-pathops: python3 build_icons.py
 """
@@ -38,6 +39,7 @@ BOT_BODY_BASE = 0xE100
 BOT_EYES_BASE = 0xE200
 ACCENT_CODE = 0xE300
 VIEWER_BASE = 0xE400
+CHAT_BASE = 0xE500
 EM = 1000
 EYE_WIDTH = 9.5  # the eyes are 0.095 of the 100 box, as in mascot()
 
@@ -164,10 +166,10 @@ def draw_glyph(path, view, pen):
     path.draw(tp)
 
 
-def build_glyph_table(glyph_order_enum, viewer_order, bot_order):
+def build_glyph_table(glyph_order_enum, viewer_order, chat_order, bot_order):
     with open(SHAPES_PATH, encoding="utf-8") as f:
         shapes = json.load(f)
-    for group, names in (("glyphs", glyph_order_enum), ("viewer", viewer_order), ("mascots", bot_order)):
+    for group, names in (("glyphs", glyph_order_enum), ("viewer", viewer_order), ("chat", chat_order), ("mascots", bot_order)):
         if sorted(shapes[group]) != sorted(names):
             raise SystemExit("the names of " + group + " in icon_shapes.json and the enum of the kit differ")
     glyphs = {}  # code -> (Path, view box size)
@@ -181,9 +183,10 @@ def build_glyph_table(glyph_order_enum, viewer_order, bot_order):
             if v != "AppMark":
                 raise SystemExit("unexpected fixed colour in " + v)
             glyphs[ACCENT_CODE] = (union_all(accent), icon["view"])
-    for index, v in enumerate(viewer_order):
-        icon = shapes["viewer"][v]
-        glyphs[VIEWER_BASE + index] = (union_all([p for _, p in svg_pieces(icon["svg"])]), icon["view"])
+    for base, group, names in ((VIEWER_BASE, "viewer", viewer_order), (CHAT_BASE, "chat", chat_order)):
+        for index, v in enumerate(names):
+            icon = shapes[group][v]
+            glyphs[base + index] = (union_all([p for _, p in svg_pieces(icon["svg"])]), icon["view"])
     for j, b in enumerate(bot_order):
         mascot = shapes["mascots"][b]
         body_pieces = [p for ink, p in svg_pieces('<path fill="currentColor" d="%s"/>' % mascot["body"])]
@@ -196,7 +199,8 @@ def main():
     glyph_order_enum = enum_variants(os.path.join(KIT, "icons.blood"), "Glyph")
     bot_order = enum_variants(os.path.join(KIT, "bot_icons.blood"), "BotKind")
     viewer_order = enum_variants(os.path.join(KIT, "icons.blood"), "ViewerGlyph")
-    glyphs = build_glyph_table(glyph_order_enum, viewer_order, bot_order)
+    chat_order = enum_variants(os.path.join(KIT, "icons.blood"), "ChatGlyph")
+    glyphs = build_glyph_table(glyph_order_enum, viewer_order, chat_order, bot_order)
 
     names = {code: "uni%04X" % code for code in glyphs}
     order = [".notdef"] + [names[c] for c in sorted(glyphs)]

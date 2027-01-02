@@ -53,7 +53,7 @@ priv fn switch_on(mut s: gui.App) {
 }
 
 /// The state of `--live`: what this computer kept from the last time, on the Home screen. It asks for the rest itself.
-pub fn live_stage(folders: platform.Folders) -> Stage needs { std.sys.Clock, std.sys.Fs } {
+pub fn live_stage(folders: platform.Folders, chat: bool) -> Stage needs { std.sys.Clock, std.sys.Fs } {
     let now = core.now_ms()
     let zone = gui.read_zone(now) ?? gui.Zone {}
     let offset = zone.offset_at(now) * 1000
@@ -62,6 +62,7 @@ pub fn live_stage(folders: platform.Folders) -> Stage needs { std.sys.Clock, std
     st.tx.now = now
     st.tx.offset = offset
     st.app.sync_clock(st.tx)
+    st.app.chats.on = chat
     st.app.restore(read_stored(core.Shelf.new(folders.data)), mut st.tx)
     switch_on(mut st.app)
     let kept: Result<Vec<core.LocalQuery>, core.Problem> = try core.load_queries(queries_file(folders))
@@ -109,7 +110,7 @@ priv fn banner_task(asks: std.sync.Channel<platform.Banner>, clicks: std.sync.Ch
 
 /// Starts one effect of the state. What must keep its order is done here: a list that is asked for after `Forget`
 /// must not get an old reply, and the app may end after `Flush`.
-priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, banners: std.sync.Channel<platform.Banner>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect, talk: std.sync.Channel<core.ChatOrder>, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, banners: std.sync.Channel<platform.Banner>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     // `ui.desktop` has no banners on Linux.
     if std.os.target() is .Linux && linux_banner(job) is .Some(banner) {
         let _ = banners.send(banner.clone())
@@ -122,6 +123,7 @@ priv fn do_job(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move job: gui.Effect
             for reply in open_replies(url) { st.hear(mut scene, .Host(reply.clone())) }
         },
         .Forget => core.Web.stale(),
+        .Chat(order) => { let _ = talk.send(move order) },
         .Keep(what) => { let _ = chores.send(Chore.Keep(move what)) },
         .Flush => flush(chores, acks, std.sync.next_unique_id()),
         .SaveQueries(queries) => st.send(mut scene, .Host(.QueriesSaved(save_queries_text(queries_file(folders), queries)))),
@@ -144,10 +146,10 @@ pub fn Stage.restarted(mut st: Stage, mut scene: ui.Scene<gui.Msg>, move failed:
 }
 
 /// Starts all that the state asked for in the last turn.
-priv fn Stage.start_jobs(mut st: Stage, mut scene: ui.Scene<gui.Msg>, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, banners: std.sync.Channel<platform.Banner>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
+priv fn Stage.start_jobs(mut st: Stage, mut scene: ui.Scene<gui.Msg>, talk: std.sync.Channel<core.ChatOrder>, jobs: std.sync.Channel<gui.Effect>, chores: std.sync.Channel<Chore>, acks: std.sync.Channel<u64>, banners: std.sync.Channel<platform.Banner>, folders: platform.Folders) needs { core.Web, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let todo = move st.jobs
     st.jobs = []
-    for job in move todo { do_job(mut st, mut scene, move job, jobs, chores, acks, banners, folders) }
+    for job in move todo { do_job(mut st, mut scene, move job, talk, jobs, chores, acks, banners, folders) }
 }
 
 /// One worker: does the effects that come, one after the other, until there are no more.
@@ -178,6 +180,7 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
     // A worker cannot ask the system for the environment, so it gets a copy.
     let env = std.sys.Env.snapshot()
     let lanes = agent_lanes()
+    let talk = std.sync.Channel.unbounded<core.ChatOrder>()
     let at = platform.ChannelAddress.new(folders.data, false)
     let stop = std.sync.Atomic.new(0u32)
     let looks = std.sync.Channel.new<u64>(1)
@@ -196,6 +199,11 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
         let agents = fork {
             let post = answers.sink()
             serve_agents(at, lanes, post, wake, stop)
+            post.release()
+        }
+        let desk = fork {
+            let post = answers.sink()
+            serve_chat(talk, folders.data, env, post, wake)
             post.release()
         }
         let crew = fork {
@@ -224,15 +232,18 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
             st.take_clicks(mut scene)
             while clicks.try_recv() is .Ok(name) { st.open_banner(mut scene, name) }
             st.tell_agents(lanes)
-            st.start_jobs(mut scene, jobs, chores, acks, banners, folders)
+            st.start_jobs(mut scene, talk, jobs, chores, acks, banners, folders)
             st.read_orders(mut scene)
         }
         // The last turn may still have asked for something, such as to keep a draft.
         let last = move st.tx.effects
         st.tx.effects = []
         st.jobs.append_move(last)
-        st.start_jobs(mut scene, jobs, chores, acks, banners, folders)
+        st.start_jobs(mut scene, talk, jobs, chores, acks, banners, folders)
         flush(chores, acks, std.sync.next_unique_id())
+        // A message that the user sent goes out before the app ends.
+        talk.close()
+        std.tasks.Task.join_ok(move desk)
         if hard { std.os.exit(0) }
         looks.close()
         std.tasks.Task.join_ok(move looker)
@@ -248,6 +259,7 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
     if watch is .Some(w) { w.close() }
     wake.close()
     for lane in move lanes { lane.release() }
+    talk.release()
     looks.release()
     banners.release()
     clicks.release()
@@ -257,9 +269,9 @@ pub fn run_hub(mut st: Stage, mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, f
     acks.release()
 }
 
-/// Opens the window with the accounts of this user, until it closes. False when the window cannot open.
-pub fn run_live(fonts: str, folders: platform.Folders) -> bool needs { Direct, Posix, core.Desk, core.Web, platform.XtBanner, platform.XtPipe, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
-    let st = live_stage(folders)
+/// Opens the window with the accounts of this user, until it closes. `chat`: a run can show its chat here. False when the window cannot open.
+pub fn run_live(fonts: str, folders: platform.Folders, chat: bool) -> bool needs { Direct, Posix, core.Desk, core.Web, platform.XtBanner, platform.XtPipe, std.sys.Stdio, ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks } {
+    let st = live_stage(folders, chat)
     if st.app.theme.is_none() && platform.system_dark() is .Some(dark) { st.app.was_dark = dark }
     st.fonts = fonts.clone()
     platform.present_banners_in_front()

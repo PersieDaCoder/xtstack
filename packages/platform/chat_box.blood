@@ -1,0 +1,100 @@
+/// The folder of a chat: the settings that a Claude Code session starts with, and the notes of its hooks.
+///
+/// `--settings` adds these hooks to those of the user, for this one session. The hook writes each question as `ask-<n>`
+/// and waits for `answer-<n>`. The same question is open in the terminal, and the first answer counts.
+namespace platform
+
+const CHAT_PREFIX: str = "chat-"
+/// Milliseconds after which the folder of a chat that nothing changed is deleted.
+const CHAT_KEEP: i64 = 2592000000
+/// Seconds that a question may wait: one day.
+const CHAT_WAIT: str = "86400"
+
+/// The hook. It gives no decision of its own: without an answer the question in the terminal stays as it is.
+const CHAT_HOOK: str = r#"#!/bin/sh
+# Claude Code runs this for a chat of XTStack. See "Chat" in docs/run-tracker.md.
+box=$(dirname "$0")
+case "$1" in
+session)
+  cat > "$box/new-session" && mv "$box/new-session" "$box/session"
+  ;;
+clear)
+  cat > /dev/null
+  rm -f "$box"/ask-*
+  ;;
+ask)
+  n=$$
+  cat > "$box/new-$n" && mv "$box/new-$n" "$box/ask-$n"
+  while [ -f "$box/ask-$n" ] && kill -0 "$PPID" 2> /dev/null; do
+    if [ -f "$box/answer-$n" ]; then
+      cat "$box/answer-$n"
+      break
+    fi
+    sleep 0.2
+  done
+  rm -f "$box/ask-$n" "$box/answer-$n"
+  ;;
+esac
+exit 0
+"#
+
+fn chats_root(data: str) -> str { std.path.join(data.clone(), "chats") }
+
+/// The name of a chat folder, and nothing that leads to another place.
+pub fn is_chat(name: str) -> bool {
+    if !name.starts_with(CHAT_PREFIX) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(core.is_alnum(b) || b == '-') { return false }
+    }
+    true
+}
+
+/// One hook of the settings: the script with this word.
+priv fn chat_hook(program: str, word: str) -> std.json.Value {
+    let keys: Vec<str> = ["type", "command"]
+    let values: Vec<std.json.Value> = [.Str { value: "command" }, .Str { value: "$program $word" }]
+    if word == "ask" {
+        keys.push("timeout")
+        values.push(std.json.Value.parse(CHAT_WAIT) ?? .Null)
+    }
+    let run = core.json_list_of([core.json_object_of(keys, values)].to_vec())
+    core.json_list_of([core.json_object_of(["hooks"], [run].to_vec())].to_vec())
+}
+
+/// The settings of the session: which hook runs when.
+pub fn chat_settings(script: str) -> str {
+    let program = sh_word(script)
+    let hooks = core.json_object_of(["SessionStart", "PermissionRequest", "Stop", "SessionEnd"], [chat_hook(program, "session"), chat_hook(program, "ask"), chat_hook(program, "clear"), chat_hook(program, "clear")].to_vec())
+    core.json_object_of(["hooks"], [hooks].to_vec()).encode()
+}
+
+/// Makes the folder of a new chat. Gives its name.
+pub fn chat_prepare(data: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let root = chats_root(data)
+    chat_sweep(root)
+    let name = "$CHAT_PREFIX${core.now_ms()}-${std.sys.Process.pid()}-${std.sync.next_unique_id()}"
+    let box = std.path.join(root.clone(), name.clone())
+    let script = std.path.join(box.clone(), "hook.sh")
+    let made = try { std.sys.Fs.make_dir_all(root)?; private_folder(box)?; private_file(script, CHAT_HOOK)?; private_file(chat_settings_file(data, name), chat_settings(script))? }
+    match made {
+        .Ok(_) => .Ok(name),
+        .Err(e) => .Err("The files of the chat were not written: $e"),
+    }
+}
+
+pub fn chat_folder(data: str, name: str) -> str { std.path.join(chats_root(data), name.clone()) }
+
+pub fn chat_settings_file(data: str, name: str) -> str { std.path.join(chat_folder(data, name), "settings.json") }
+
+/// Deletes the folders of old chats. A session that still ran after that time only loses its questions here.
+priv fn chat_sweep(root: str) needs { std.sys.Fs, std.sys.Clock } {
+    // No folder of chats means nothing to delete.
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !is_chat(entry.name.clone()) { continue }
+        let box = std.path.join(root, entry.name)
+        let st = std.sys.Fs.stat(box) catch { std.sys.IoError { .. } => continue }
+        if core.now_ms() - st.modified.ns / 1000000 > CHAT_KEEP { let _ = try std.sys.Fs.remove_tree(box) }
+    }
+}
