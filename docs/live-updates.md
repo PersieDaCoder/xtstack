@@ -44,7 +44,7 @@ Drawing is not the main cause: 2 to 32 ms for each frame on the saved lists (38 
 
 ### The preview beside a list (Blood app)
 
-The list rows do not have the parent or the children. When the selection rests on an item for 250 ms (`PEEK_MS` in `packages/gui/item_open_state.blood`), the preview reads the details of that item: 1 request, plus up to 3 for linked items, comments and history. Each item is read one time, and again after the pulse sees a change. Nothing is read while the preview is hidden or while `Retry-After` runs. Pictures of comments are read only when the item opens.
+The list rows do not have the parent or the children. When the selection rests on an item for 120 ms (`PEEK_MS` in `packages/gui/item_open_state.blood`), the preview reads the details of that item: 1 request, plus up to 3 for linked items, comments and history. Each item is read one time, and again after the pulse sees a change. Nothing is read while the preview is hidden or while `Retry-After` runs. Pictures of comments are read only when the item opens.
 
 ### Faster reads
 

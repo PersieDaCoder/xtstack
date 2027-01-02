@@ -10,6 +10,13 @@ int xt_system_dark(void) {
     }
 }
 
+/* 1 when the user asked the system for less motion: Accessibility, Reduce motion. */
+int xt_system_calm(void) {
+    @autoreleasepool {
+        return [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion] ? 1 : 0;
+    }
+}
+
 /* The drops that wait for the app: each path, and where it was let go, in points from the top left corner of the view.
  * Touched on the main thread only. */
 @interface XtDrop : NSObject

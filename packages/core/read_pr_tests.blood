@@ -635,3 +635,42 @@ test "contributor_batch_reads_each_pull_request_independently" {
         }
     }
 }
+
+test "the parts of an overview start before the pull request has come" {
+    let routes = prd_overview_routes("succeeded", prd_overview_commits(), .None)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, Web.Fake([], routes), Web.Held("pullrequests/7?", "/threads?") } {
+        let overview = load_overview_with(prd_overview_found(), prd_overview_key())?
+        assert overview.commits.len() == 3 && overview.notes.is_empty()
+        let asked = FakeWeb.asked()
+        assert asked_at(asked, "/threads?") < asked_at(asked, "pullrequests/7?")
+        // The identity, the pull request and seven parts: each one once.
+        assert asked.len() == 9
+        // The files of the pull request read the iterations from this same address, so both share one read.
+        assert asked[asked_at(asked, "/iterations?")].url == "https://dev.azure.com/contoso/Alpha/_apis/git/repositories/Web%20App/pullRequests/7/iterations?api-version=7.1"
+    }
+}
+
+test "the parts of a renamed repository are read by its id" {
+    let routes = [FakeRoute { part: "/repositories/Old/", reply: FakeReply { status: 404 } }].to_vec()
+    routes.append_move(prd_overview_routes("succeeded", prd_overview_commits(), .None))
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let overview = load_overview_with(prd_overview_found(), PrKey { repo: "Old", ..prd_overview_key() })?
+        assert overview.commits.len() == 3 && overview.notes.is_empty()
+        assert FakeWeb.asked().any { r => r.url.contains("/repositories/repo-guid/pullRequests/7/commits") }
+    }
+}
+
+test "the parts come from the account that could read the pull request" {
+    let routes = [
+        FakeRoute { part: "connectionData as tok-code", reply: FakeReply { body: prd_identity("id-code", "code@example.com", "Code") } },
+        FakeRoute { part: "/_apis/git/ as tok-code", reply: FakeReply { status: 403 } },
+    ].to_vec()
+    routes.append_move(prd_overview_routes("succeeded", prd_overview_commits(), .None))
+    provide { std.tasks.PoolTasks, Web.Fake([], routes) } {
+        let key = PrKey { place: Project { org: "contoso", project: "Alpha", account: "code@example.com" }, ..prd_overview_key() }
+        let overview = load_overview_with(parse(prd_creds())?, key)?
+        assert overview.commits.len() == 3
+        assert overview.reader == "work@example.com"
+        assert overview.notes.len() == 1 && overview.notes[0].contains("read with work@example.com")
+    }
+}

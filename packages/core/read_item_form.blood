@@ -269,31 +269,51 @@ pub fn item_comments(session: Session, project: str, id: u32) -> Vec<ItemComment
     out
 }
 
+/// The two reads of a form, which run at the same time.
+priv enum FormRead {
+    Item(Result<std.json.Value, AdoError>),
+    Notes(Result<Vec<ItemComment>, AdoError>),
+}
+
 /// The form of a work item as one session reads it. Comments that fail are named in the notes.
-priv fn form_of(session: Session, id: u32) -> ItemForm needs { Web } fails { AdoError } {
-    let value = raw_item(session.clone(), id)?
-    let .Some(item) = work_item(session.clone(), value.clone()) else {
+/// The comments start with the item when its project is `expected`. Empty: they wait for the item.
+priv fn form_of(session: Session, id: u32, expected: str) -> ItemForm needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let started = std.tasks.for_n_bounded(if expected.is_empty() { 1 } else { 2 }, 2) { i =>
+        if i == 0 { FormRead.Item(try raw_item(session.clone(), id)) } else { FormRead.Notes(try item_comments(session.clone(), expected, id)) }
+    }
+    let value: std.json.Value = .Null
+    let early: Option<Result<Vec<ItemComment>, AdoError>> = .None
+    for s in move started {
+        match move s {
+            FormRead.Item(r) => value = r?,
+            FormRead.Notes(r) => early = .Some(r),
+        }
+    }
+    let .Some(item) = work_item(session, value) else {
         fail session.client.error(.Unexpected, "read work item", "the reply has no work item")
     }
     let problems: Vec<str> = []
-    let got: Result<Vec<ItemComment>, AdoError> = try item_comments(session.clone(), item.project.clone(), id)
+    let got: Result<Vec<ItemComment>, AdoError> = match early {
+        .Some(r) if item.project == expected => r,
+        _ => try item_comments(session.clone(), item.project.clone(), id),
+    }
     let comments: Vec<ItemComment> = []
     match got {
         .Ok(list) => comments = list.clone(),
         .Err(e) => problems.push(e.clone().text()),
     }
     let fields: std.BTreeMap<str, str> = std.BTreeMap.new()
-    for (k, v) in json_entries(part_of(value.clone(), "fields")) {
+    for (k, v) in json_entries(part_of(value, "fields")) {
         fields.insert(k.clone(), plain(v))
     }
-    let assignee_json = part_of(value.clone(), "fields/System.AssignedTo")
+    let assignee_json = part_of(value, "fields/System.AssignedTo")
     let assignee: Option<Person> = if assignee_json.is_object() { .Some(person(assignee_json)) } else { .None }
     ItemForm {
         assignee,
         fields,
-        markdown: stored_as_markdown(value.clone()),
-        relations: relations_of(value.clone()),
-        files: files_of(value.clone()),
+        markdown: stored_as_markdown(value),
+        relations: relations_of(value),
+        files: files_of(value),
         comments,
         notes: problems,
         item,
@@ -304,7 +324,10 @@ priv fn form_of(session: Session, id: u32) -> ItemForm needs { Web } fails { Ado
 pub fn load_form_with(found: Import, wanted: ItemRef) -> ItemForm needs { Web, std.tasks.Tasks } fails { Problem } {
     let place = Project { org: wanted.org.clone(), project: wanted.project.clone(), account: wanted.account.clone() }
     let readers = Readers.open(found, place)?
-    let got = Readers.first(readers, { s => try form_of(s, wanted.id) })
+    let got = Readers.first(readers, { s =>
+        // Another account can be refused, so there the comments wait for the item.
+        try form_of(s, wanted.id, if same_text(s.identity.sign_in_name, wanted.account) { wanted.project.clone() } else { "" })
+    })
     match got {
         .Ok((form, session)) => {
             let out = form.clone()
@@ -337,10 +360,17 @@ pub fn load_kinds_with(found: Import, place: Project) -> Vec<KindInfo> needs { W
     work_read_all(found, place, { s => try read_kind_infos(s, here.clone()) })?
 }
 
-priv fn kind_of_type(session: Session, root: str) -> KindInfo needs { Web } fails { AdoError } {
-    let value = session.client.get_json("${root}?api-version=7.1", "read work item type", WORK)?
-    let rules = session.client.get_json("${root}/fields?$$expand=allowedValues&api-version=7.1", "read field rules", WORK)?
-    kind_info(value, list_at(rules, "value"))
+priv fn kind_of_type(session: Session, root: str) -> KindInfo needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let replies: Vec<Result<std.json.Value, AdoError>> = std.tasks.for_n_bounded(2, 2) { i =>
+        if i == 0 {
+            try session.client.get_json("${root}?api-version=7.1", "read work item type", WORK)
+        } else {
+            try session.client.get_json("${root}/fields?$$expand=allowedValues&api-version=7.1", "read field rules", WORK)
+        }
+    }
+    let read: Vec<std.json.Value> = []
+    for r in move replies { read.push((move r)?) }
+    kind_info(read[0], list_at(read[1], "value"))
 }
 
 /// One work item type with its states, moves and field rules.

@@ -3,6 +3,16 @@
  * for the first creation. Ported from the Windows part of channel.rs. */
 #include <windows.h>
 
+#ifndef SPI_GETCLIENTAREAANIMATION
+#define SPI_GETCLIENTAREAANIMATION 0x1042
+#endif
+
+/* 1 when the user turned the animations of Windows off: Accessibility, Visual effects, Animation effects. */
+int xt_system_calm(void) {
+    BOOL animate = TRUE;
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && !animate ? 1 : 0;
+}
+
 /* The app is linked without a console, and the linker then looks for WinMain. It starts in main, like the CLI. */
 #pragma comment(linker, "/ENTRY:mainCRTStartup")
 
