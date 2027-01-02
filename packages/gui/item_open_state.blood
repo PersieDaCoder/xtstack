@@ -178,6 +178,62 @@ pub fn App.load_item(mut s: App, index: u64, mut tx: Tx) {
     }
 }
 
+/// How long the selection rests on an item before the preview reads its details: the arrow keys pass many items.
+pub const PEEK_MS: i64 = 250
+
+/// The item in the preview beside a list whose details are not here, when they can be read.
+priv fn peek_wanted(s: App, now: i64) -> Option<str> {
+    if !s.item_loader || s.widths.hides(Pane.Preview, s.window) || s.is_slowed(now) { return .None }
+    let beside = match s.screen { .Work | .Sprint | .Query => true, _ => false }
+    let key = s.selected.clone()?
+    if !beside || s.details.contains(key) || s.item_loading.contains(key) || s.item_errors.contains(key) { return .None }
+    .Some(key)
+}
+
+/// Reads the details of the item in the preview: only they have its parent and its children. One read for each item,
+/// and one more after a change.
+pub fn App.tick_peek(mut s: App, mut tx: Tx) {
+    let now = tx.now
+    let Some(key) = peek_wanted(s, now) else {
+        s.peek = .None
+        return
+    }
+    if s.peek is .Some((waiting, due)) {
+        if waiting == key {
+            if now < due { return }
+            s.peek = .None
+            let Some(index) = s.index_of(key) else { return }
+            s.item_loading.insert(key)
+            tx.run(.Item(s.items[index].reference()))
+            return
+        }
+    }
+    s.peek = .Some((key, now + PEEK_MS))
+    tx.after(PEEK_MS.to_u64(), .Tick)
+}
+
+/// The parent of an item as far as it is known, or the words that stand in its place.
+pub fn App.parent_shown(s: App, index: u64) -> (Option<core.ItemRef>, str) {
+    let key = s.item_key(index)
+    if s.details.get_cloned(key) is .Some(d) { return (d.parent, "No parent") }
+    if s.mode == .Demo {
+        let up = demo_parent_at(s.items[index])
+        if up is .Some(p) {
+            if p < s.listed { return (.Some(s.items[p].reference()), "") }
+        }
+        return (.None, "No parent")
+    }
+    if s.card_parent(index) is .Some(p) { return (.Some(s.items[p].reference()), "") }
+    (.None, s.unread_words(index))
+}
+
+/// What the preview says in place of a fact that only the details have.
+pub fn App.unread_words(s: App, index: u64) -> str {
+    let key = s.item_key(index)
+    let waits = if s.peek is .Some(p) { p.0 == key } else { false }
+    if waits || s.item_loading.contains(key) { "Reading" } else { "Not loaded" }
+}
+
 /// The answer of the service for an item: its details, or the error that the screen shows.
 pub fn App.receive_item(mut s: App, org: str, id: u32, move result: Result<core.ItemDetail, str>, mut tx: Tx) {
     let key = key_of(org.clone(), id)
@@ -196,7 +252,8 @@ pub fn App.receive_item(mut s: App, org: str, id: u32, move result: Result<core.
             s.live.again.remove(key.clone())
             let _ = s.adopt(detail.item.clone(), mut tx)
             s.details.insert(key.clone(), move detail)
-            s.need_detail_pictures(key, mut tx)
+            // The preview does not show the comments, so their pictures wait until the item opens.
+            if s.screen == .Item { s.need_detail_pictures(key, mut tx) }
             s.need_avatars(mut tx)
         },
         .Err(error) => {
