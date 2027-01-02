@@ -1,0 +1,75 @@
+/// The input of every text area: the editor of `ui`, which has its own cursor, selection, mouse and editing keys.
+namespace gui
+
+/// Draws the field `key` of many lines over the text of `state`, `height` points high. `App` keeps the text, so the
+/// document of the editor is made again for each frame. Its id comes from `key`, so a change that the window sends back
+/// finds the same document. The change carries the revision of `state`, which `TextAreaState.apply` checks.
+pub fn area_editor(mut v: ui.View<Msg>, key: str, name: str, hint: str, state: poraui.TextAreaState, height: f32, style: ui.StyleId, send: |move ui.FieldChange| -> Msg) {
+    let .Some(doc) = ui.SharedDocument.new(ui.key(key), state.value().to_owned(), ui.doc.HistoryLimit {}, 1) else { return }
+    // The pane needs a key of its own: with the key of the document it takes the place of the document.
+    let .Some(pane) = doc.mount(ui.key("${key}-pane"), 1) else { return }
+    let _ = doc.position(pane, 0, state.range(), 0.0)
+    let rev = state.revision()
+    // `ui` shows the label of an empty editor, so the label is the hint, and the name is said after.
+    v.editor(key, hint, doc, pane, ui.EditorSpec { h: .Fixed { pt: height }, style }, |move got: ui.EditorChange| -> Msg {
+        send(ui.FieldChange { basis: .Some(rev), ..got.change })
+    })
+    v.describe_label(name)
+}
+
+/// The keys of the field `key` that are not the editor's own. Call it right after `area_editor`. `preview` takes what
+/// the screen wants for itself, and a key that it passes goes along the drawn lines in `font`, or to the editor.
+pub fn area_input(mut v: ui.View<Msg>, key: str, state: poraui.TextAreaState, font: ui.Font, preview: |ui.InputEvent| -> ui.Reply<Msg>, send: |move ui.FieldChange| -> Msg) {
+    let text: str = state.value().to_owned()
+    let lines = kit.focused_lines(mut v, v.scope_id().child(key), text.clone(), font)
+    v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+        let reply = preview(e)
+        if !(reply is .Pass) { return move reply }
+        let .Some(change) = drawn_line_key(text, state, lines, move e) else { return .Pass }
+        .Send(send(move change))
+    })
+}
+
+/// The keys that go to an edge of a line, in a text that the window wraps. `ui` goes to the edge of the typed line, and a
+/// text area goes to the edge of the drawn one. Every other key is left to the editor.
+priv fn drawn_line_key(text: str, state: poraui.TextAreaState, lines: Vec<(u64, u64)>, move event: ui.InputEvent) -> Option<ui.FieldChange> {
+    let .Key { key, .. } = move event.kind else { return .None }
+    let typed: u64 = 0
+    for _line in text.split("\n") { typed += 1 }
+    if lines.len() <= typed { return .None }
+    let selection = state.range()
+    let from = std.num.min(selection.caret, text.len())
+    let change = ui.FieldChange { operation: .Select, selection, basis: Option.Some(state.revision()), time_ns: event.time_ns }
+    match ui.edit_key(key, event.mods) {
+        .Move { unit, right, extend } => {
+            if !(unit is .Line) { return .None }
+            let to = drawn_edge(lines, from, right)
+            if !extend { change.selection.anchor = to }
+            change.selection.caret = to
+        },
+        .Delete { unit, right } => {
+            if !(unit is .Line) || selection.anchor != selection.caret { return .None }
+            let to = drawn_edge(lines, from, right)
+            // At the edge of a line there is nothing to delete, and the key still stays in the field.
+            if to != from {
+                change.operation = if right { .ForwardDelete } else { .Backspace }
+                let cut = selection
+                cut.anchor = to
+                cut.caret = from
+                change.selection = cut
+            }
+        },
+        _ => return .None,
+    }
+    .Some(move change)
+}
+
+/// The start, or the end, of the drawn line that holds byte `at`.
+priv fn drawn_edge(lines: Vec<(u64, u64)>, at: u64, right: bool) -> u64 {
+    let row: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].0 <= at { row = i }
+    }
+    let (start, end) = lines[row]
+    if right { std.num.max(end, at) } else { start }
+}
