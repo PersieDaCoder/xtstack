@@ -1,0 +1,116 @@
+/// Trusts the folder of a run in Claude Code before it starts there, so that no "Trust this folder?" comes up.
+///
+/// The user chose this for all runs of XTStack. The documented way is `projects["<path>"].hasTrustDialogAccepted` in
+/// `~/.claude.json` (https://code.claude.com/docs/en/permissions, "What runs before you trust a folder").
+namespace platform
+
+/// How often, and how long in milliseconds, a start waits for a Claude Code that writes the same file.
+const TRUST_TRIES: u32 = 20
+const TRUST_PAUSE: i64 = 50
+/// Milliseconds after which the lock of a program that is gone does not count.
+const TRUST_STALE: i64 = 10000
+
+/// Trusts `folder`. When that fails the run still starts, and Claude Code asks the user in the terminal.
+pub fn trust_folder(folder: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(home) = home_dir() else { return false }
+    let own = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let root = trust_root(folder)
+    // Claude Code never keeps the trust of the home folder.
+    if root == home { return false }
+    trust_in(std.path.join(if own.is_empty() { home } else { own }, ".claude.json"), root)
+}
+
+/// The folder that the trust counts for: the main checkout of a repository, else the folder itself.
+pub fn trust_root(folder: str) -> str needs { std.sys.Fs } {
+    let start = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => folder.clone() }
+    let at = start.clone()
+    loop {
+        let git = std.path.join(at.clone(), ".git")
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(git)
+        if st is .Some(found) {
+            if found.kind is .Dir { return at }
+            let note: Option<str> = try std.sys.Fs.read_text(git)
+            let parts = (note ?? "").trim().replace("gitdir: ", "").split("/.git/worktrees/")
+            return if parts.len() == 2 && parts[0].starts_with("/") { parts[0].clone() } else { at }
+        }
+        let up = std.path.parent(at) catch { NotFound { .. } => return start }
+        if up == at || up.is_empty() { return start }
+        at = up
+    }
+}
+
+/// Notes in the file of Claude Code that the user trusts `root`. True when the note is there.
+pub fn trust_in(file: str, root: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    // Without the file the user never ran Claude Code, and its first start asks more than this.
+    let before: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(text) = before else { return false }
+    let first: Result<Option<str>, std.json.Bad> = try trusted_text(text, root)
+    if first is .Ok(.None) { return true }
+    if first is .Err(_) { return false }
+    // The lock that Claude Code is thought to take when it writes the file.
+    let lock = "$file.lock"
+    if !take_trust_lock(lock) { return false }
+    let done = write_trust(file, root)
+    let _ = try std.sys.Fs.remove(lock)
+    done
+}
+
+priv fn take_trust_lock(lock: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..TRUST_TRIES {
+        let made: Result<(), std.sys.IoError> = try std.sys.Fs.create_dir_mode(lock, 448)
+        if made.is_ok() { return true }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(lock)
+        if st is .Some(held) && core.now_ms() - held.modified.ns / 1000000 > TRUST_STALE { let _ = try std.sys.Fs.remove(lock) }
+        std.sys.Clock.sleep(std.time.millis(TRUST_PAUSE))
+    }
+    false
+}
+
+/// Reads the file again under the lock, and replaces it in one step. Only its user can read it, because it can hold a key.
+priv fn write_trust(file: str, root: str) -> bool needs { std.sys.Fs } {
+    // The file can be a link to another place, and the link stays.
+    let target = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => return false }
+    let text: Option<str> = try std.sys.Fs.read_text(target)
+    let .Some(now) = text else { return false }
+    let next: Result<Option<str>, std.json.Bad> = try trusted_text(now, root)
+    match next {
+        .Ok(.None) => true,
+        .Err(_) => false,
+        .Ok(.Some(changed)) => {
+            let saved = try {
+                let out = std.sys.AtomicFile.create(target, 384)?
+                let put = try out.write_all(std.bytes.of_str(changed))
+                if put is .Err(e) {
+                    std.sys.AtomicFile.abort(move out)
+                    fail e
+                }
+                std.sys.AtomicFile.commit(move out)?
+            }
+            saved.is_ok()
+        },
+    }
+}
+
+/// The text of the file with the trust in it. `None`: it has it already. Only this one value changes, letter by letter:
+/// the rest of the file belongs to Claude Code.
+pub fn trusted_text(text: str, root: str) -> Option<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let note = "\"hasTrustDialogAccepted\":true"
+    let key = std.json.encode(root)
+    let all = std.json.Cursor.new(bytes)
+    let .Some(projects) = all.opt_field("projects")? else { return .Some(with_member(text, all.offset(), "\"projects\":{$key:{$note}}")) }
+    let .Some(project) = projects.opt_field(root)? else { return .Some(with_member(text, projects.offset(), "$key:{$note}")) }
+    let .Some(held) = project.opt_field("hasTrustDialogAccepted")? else { return .Some(with_member(text, project.offset(), note)) }
+    if held.as_bool()? { return .None }
+    let from = held.offset()
+    .Some("${text[0..from]}true${text[from + held.raw()?.len()..text.len()]}")
+}
+
+/// The text with one more member at the start of the object at `at`.
+priv fn with_member(text: str, at: u64, member: str) -> str {
+    let open = at
+    while text.byte(open) != '{' { open += 1 }
+    let rest = text[open + 1..text.len()].clone()
+    let comma = if rest.trim().starts_with("}") { "" } else { "," }
+    "${text[0..open + 1]}$member$comma$rest"
+}

@@ -1,0 +1,337 @@
+/// The lines of a chat: what a turn hides when it is over, which steps share a line, and the words of each one.
+///
+/// The words and the order are those of T3 Code (https://github.com/pingdotgg/t3code), so a chat reads the same here and there.
+namespace gui
+
+/// One line of the chat. `at` is the number of its row in `core.Chat.rows`.
+@derive(Eq)
+pub enum ChatLine {
+    Mine { at: u64 },
+    /// The head of a turn that is over. It hides the work, and its answer stays. `at` is the message that began it.
+    Fold { at: u64, label: str, open: bool },
+    /// The head of the turn that goes on.
+    Working { since: i64 },
+    /// Steps that follow each other. More than one share a line until the user opens it.
+    Work { rows: Vec<u64>, open: bool },
+    /// A step of an open group.
+    Inner { at: u64 },
+    /// `last`: the answer of a turn that is over.
+    Said { at: u64, last: bool },
+    Approval { at: u64 },
+    Plan { at: u64 },
+    Answers { at: u64 },
+    /// What the user said with a no.
+    Why { at: u64 },
+    Note { at: u64 },
+    /// What the agent does now, when no step shows it.
+    Now { label: str },
+}
+
+/// The kinds of steps that share a word in the line of a group.
+@derive(Eq, Copy)
+pub enum ChatWork { Command, Edit, Agent, Read, Files, Code, Web, Other }
+
+pub fn chat_work(name: str) -> ChatWork {
+    match name {
+        "Bash" | "BashOutput" | "PowerShell" | "REPL" => .Command,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => .Edit,
+        "Task" | "Agent" => .Agent,
+        "Read" | "NotebookRead" => .Read,
+        "Glob" | "LS" => .Files,
+        "Grep" => .Code,
+        "WebSearch" | "WebFetch" => .Web,
+        _ => .Other,
+    }
+}
+
+pub fn ChatWork.icon(w: ChatWork) -> kit.ChatGlyph {
+    match w {
+        .Command => .Terminal,
+        .Edit => .Pencil,
+        .Agent => .Bot,
+        .Read => .Eye,
+        .Files | .Code => .Search,
+        .Web => .Globe,
+        .Other => .Wrench,
+    }
+}
+
+/// A group with many kinds of steps names the kinds with the lowest number.
+priv fn ChatWork.rank(w: ChatWork) -> u64 {
+    match w {
+        .Command | .Edit | .Agent => 0,
+        .Other => 2,
+        _ => 1,
+    }
+}
+
+priv fn chat_count(n: u64, one: str, many: str) -> str { if n == 1 { "$n $one" } else { "$n $many" } }
+
+priv fn ChatWork.summary(w: ChatWork, n: u64, tried: bool) -> str {
+    match w {
+        .Command => "${if tried { "Tried to run" } else { "Ran" }} ${chat_count(n, "command", "commands")}",
+        .Edit => "${if tried { "Tried to change" } else { "Changed" }} ${chat_count(n, "file", "files")}",
+        .Agent => "Ran ${chat_count(n, "agent", "agents")}",
+        .Read => "Read ${chat_count(n, "file", "files")}",
+        .Files => "Searched files",
+        .Code => "Searched code ${chat_count(n, "time", "times")}",
+        .Web => "Searched the web ${chat_count(n, "time", "times")}",
+        .Other => "Used ${chat_count(n, "tool", "tools")}",
+    }
+}
+
+/// How long something took, in whole seconds: "14s", "2m 14s", "1h 2m".
+pub fn chat_span(ms: i64) -> str {
+    let all = if ms > 0 { ms / 1000 } else { 0 }
+    if all < 60 { return "${all}s" }
+    let (hours, minutes, seconds) = (all / 3600, all % 3600 / 60, all % 60)
+    if hours > 0 { return if minutes > 0 { "${hours}h ${minutes}m" } else { "${hours}h" } }
+    if seconds > 0 { "${minutes}m ${seconds}s" } else { "${minutes}m" }
+}
+
+priv fn chat_fold_label(turn: core.ChatTurn) -> str {
+    let known = turn.at > 0 && turn.end > 0
+    let span = chat_span(turn.end - turn.at)
+    if turn.stopped { return if known { "You stopped after $span" } else { "You stopped this response" } }
+    let word = if turn.steer { "Continued" } else { "Worked" }
+    if known { "$word for $span" } else { word }
+}
+
+/// A plan, as a tool that shows it or as the question about it.
+priv fn chat_is_plan(row: core.ChatRow) -> bool {
+    (row is .Tool { tool } && tool.name == "ExitPlanMode") || (row is .Ask { ask, answer: .None } && ask.kind is .Plan)
+}
+
+/// A step: what the agent thought or did.
+priv fn chat_is_step(row: core.ChatRow) -> bool { row is .Thought { .. } || (row is .Tool { .. } && !chat_is_plan(row)) }
+
+/// Another line already says what this row says.
+priv fn chat_is_double(chat: core.Chat, at: u64) -> bool {
+    let .Tool { tool } = chat.rows[at].clone() else { return false }
+    match tool.name {
+        // The panel over the message shows an open question, and a line of its own shows an answered one.
+        "AskUserQuestion" => chat.rows.any { row => row is .Ask { ask, answer } && ask.kind is .Questions && ask.text == tool.about && !(answer is .Some(.Gone)) },
+        "ExitPlanMode" => chat.rows.any { row => row is .Ask { ask, answer: .None } && ask.kind is .Plan },
+        _ => false,
+    }
+}
+
+/// The chat from the row `from` on. `open` has the keys that the user pressed: `fold-N` and `work-N`.
+pub fn chat_lines(chat: core.Chat, from: u64, open: std.BTreeSet<str>) -> Vec<ChatLine> {
+    let out: Vec<ChatLine> = []
+    let n = chat.rows.len()
+    let at = from
+    while at < n {
+        let head: Option<u64> = if chat.rows[at] is .Mine { .. } { .Some(at) } else { .None }
+        let end = at + 1
+        while end < n && !(chat.rows[end] is .Mine { .. }) { end += 1 }
+        chat_turn_lines(mut out, chat, head, if head.is_some() { at + 1 } else { at }, end, open)
+        at = end
+    }
+    if chat.waiting().is_some() { return out }
+    if chat.state is .Starting {
+        out.push(.Now { label: "Starting" })
+    } else if chat.state is .Working && (chat.stopping || !chat.rows.any { row => row is .Tool { tool } && tool.state is .Running }) {
+        out.push(.Now { label: if chat.stopping { "Stopping\u{2026}" } else { "Thinking" } })
+    }
+    out
+}
+
+/// The lines of the rows from `from` to `to`, which follow the message `head`.
+priv fn chat_turn_lines(mut out: Vec<ChatLine>, chat: core.Chat, head: Option<u64>, from: u64, to: u64, open: std.BTreeSet<str>) {
+    let hides = false
+    let answer: Option<u64> = .None
+    for i in from..to { if chat.rows[i] is .Said { .. } { answer = .Some(i) } }
+    let over = false
+    if head is .Some(at) && chat.rows[at] is .Mine { turn, read, .. } {
+        out.push(.Mine { at })
+        over = turn.over
+        if over {
+            let stop = answer ?? to
+            let any = false
+            for i in from..stop { if chat_is_step(chat.rows[i]) || chat.rows[i] is .Said { .. } { any = true } }
+            if any || turn.stopped {
+                // The turn that the user stopped stays open until the next one comes.
+                let shows = open.contains("fold-$at") != (turn.stopped && to == chat.rows.len())
+                out.push(.Fold { at, label: chat_fold_label(turn), open: shows })
+                hides = !shows
+            }
+        } else if read && !turn.steer {
+            out.push(.Working { since: turn.at })
+        }
+    }
+    let group: Vec<u64> = []
+    for i in from..to {
+        let row = chat.rows[i].clone()
+        let hidden = hides && (answer.is_none() || i < (answer ?? 0))
+        if chat_is_double(chat, i) || (hidden && (chat_is_step(row) || row is .Said { .. })) { continue }
+        if chat_is_step(row) {
+            group.push(i)
+            continue
+        }
+        let line: Option<ChatLine> = match row {
+            .Said { .. } => .Some(ChatLine.Said { at: i, last: over && answer == .Some(i) }),
+            .Note { .. } => .Some(ChatLine.Note { at: i }),
+            .Tool { .. } => .Some(ChatLine.Plan { at: i }),
+            .Ask { ask, answer: .None } => match ask.kind {
+                .Approval => .Some(ChatLine.Approval { at: i }),
+                .Plan => .Some(ChatLine.Plan { at: i }),
+                .Questions => .None,
+            },
+            .Ask { answer: .Some(.Answers { .. }), .. } => .Some(ChatLine.Answers { at: i }),
+            .Ask { answer: .Some(.No { why }), .. } => if why.trim().is_empty() { .None } else { .Some(ChatLine.Why { at: i }) },
+            _ => .None,
+        }
+        let .Some(one) = line else { continue }
+        chat_group_lines(mut out, std.mem.take(mut group), open)
+        out.push(one)
+    }
+    chat_group_lines(mut out, group, open)
+}
+
+priv fn chat_group_lines(mut out: Vec<ChatLine>, rows: Vec<u64>, open: std.BTreeSet<str>) {
+    if rows.is_empty() { return }
+    let shows = rows.len() > 1 && open.contains("work-${rows[0]}")
+    out.push(.Work { rows: rows.clone(), open: shows })
+    if shows { for at in rows { out.push(.Inner { at }) } }
+}
+
+/// The member `name` of what a tool got.
+pub fn chat_input(tool: core.ChatTool, name: str) -> str {
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(tool.input)
+    let .Some(input) = parsed else { return "" }
+    core.text_at(input, name).trim()
+}
+
+/// A path as a reader needs it: its last three parts.
+priv fn chat_path(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 4 || !path.starts_with("/") { return path.clone() }
+    std.text.join(parts.slice(parts.len() - 3, parts.len()), "/")
+}
+
+priv fn chat_first_line(text: str) -> str {
+    for line in text.lines() { if !line.trim().is_empty() { return line.trim() } }
+    ""
+}
+
+/// The program that a command starts, without its folder and without the variables before it.
+priv fn chat_program(command: str) -> str {
+    for word in chat_first_line(command).split(" ") {
+        if word.is_empty() || word.contains("=") { continue }
+        let parts = word.split("/")
+        return parts[parts.len() - 1].clone()
+    }
+    "command"
+}
+
+/// The words of one step.
+pub fn chat_tool_label(tool: core.ChatTool) -> str {
+    let about = chat_first_line(tool.about)
+    let note = match tool.state {
+        .Denied => "Declined \u{00B7} ",
+        .Cut => "Stopped \u{00B7} ",
+        .Failed => "Failed \u{00B7} ",
+        .Running => "Running \u{00B7} ",
+        .Done => "",
+    }
+    match chat_work(tool.name) {
+        .Command => {
+            let words = chat_first_line(chat_input(tool, "description"))
+            if !words.is_empty() { return "$note$words" }
+            if tool.state is .Running { "Running ${chat_program(about)}" } else if about.is_empty() { tool.name.clone() } else { about }
+        },
+        .Edit => {
+            let (file, makes) = (chat_path(about), tool.name == "Write")
+            match tool.state {
+                .Denied | .Cut => "$note$file",
+                .Failed => "Failed to ${if makes { "create" } else { "edit" }} $file",
+                .Running => "${if makes { "Creating" } else { "Editing" }} $file",
+                .Done => "${if makes { "Created" } else { "Edited" }} $file",
+            }
+        },
+        .Read => if about.is_empty() { "Read file" } else { "Read ${chat_path(about)}" },
+        .Code => {
+            let (query, place) = (chat_first_line(chat_input(tool, "pattern")), chat_path(chat_input(tool, "path")))
+            if query.is_empty() { "Searched code" } else if place.is_empty() { "Searched $query" } else { "Searched $query in $place" }
+        },
+        .Files => {
+            let (glob, place) = (chat_first_line(chat_input(tool, "pattern")), chat_path(chat_input(tool, "path")))
+            if glob.is_empty() { if place.is_empty() { "Searched files" } else { "Searched in $place" } } else if place.is_empty() { "Searched files $glob" } else { "Searched files $glob in $place" }
+        },
+        .Web => if about.is_empty() { "Searched the web" } else { "Searched $about" },
+        .Agent => {
+            let words = chat_first_line(chat_input(tool, "description"))
+            if words.is_empty() { about } else { words }
+        },
+        .Other => {
+            if tool.name == "Skill" && !about.is_empty() { return "Skill: $about" }
+            if tool.name == "AskUserQuestion" && !about.is_empty() { return about }
+            // The tool of a connected service: `mcp__github__get_issue`.
+            let name = if tool.name.starts_with("mcp__") { tool.name.replace("mcp__", "").replace("__", ": ").replace("_", " ") } else { tool.name.clone() }
+            if about.is_empty() { name } else { "$name \u{00B7} $about" }
+        },
+    }
+}
+
+/// The words of a thought: all of it on one line.
+pub fn chat_thought_label(text: str) -> str {
+    let words: Vec<str> = []
+    for line in text.lines() { if !line.trim().is_empty() { words.push(line.trim()) } }
+    std.text.join(words, " ").replace("**", "")
+}
+
+priv fn chat_clauses(parts: [str]) -> str {
+    let n = parts.len()
+    if n == 0 { return "" }
+    let words: Vec<str> = []
+    for i in 0..n {
+        let cut = parts[i].floor_char_boundary(1)
+        words.push(if i == 0 { parts[i].clone() } else { std.text.concat(parts[i][0..cut].lower(), parts[i][cut..parts[i].len()].clone()) })
+    }
+    if n == 1 { return words[0].clone() }
+    if n == 2 { return "${words[0]} and ${words[1]}" }
+    "${std.text.join(words.slice(0, n - 1), ", ")}, and ${words[n - 1]}"
+}
+
+/// The words and the icon of a group of steps.
+pub fn chat_group_label(chat: core.Chat, rows: [u64]) -> (str, kit.ChatGlyph) {
+    let kinds: Vec<(ChatWork, Vec<core.ChatTool>)> = []
+    let all: u64 = 0
+    for at in rows {
+        let .Tool { tool } = chat.rows[at].clone() else { continue }
+        // The step that goes on now speaks for the group.
+        if tool.state is .Running { return (chat_tool_label(tool), chat_work(tool.name).icon()) }
+        all += 1
+        let kind = chat_work(tool.name)
+        if kinds.find_index({ one => one.0 == kind }) is .Some(k) { kinds[k].1.push(tool) } else { kinds.push((kind, [tool].to_vec())) }
+    }
+    if kinds.is_empty() { return (if rows.len() == 1 { "Thought" } else { "Thought (\u{00D7}${rows.len()})" }, .Brain) }
+    // At most three kinds have a name. Of more, the two that matter most do.
+    let named: Vec<u64> = []
+    if kinds.len() <= 3 {
+        for k in 0..kinds.len() { named.push(k) }
+    } else {
+        for rank in 0..3 { for k in 0..kinds.len() { if kinds[k].0.rank() == rank && named.len() < 2 { named.push(k) } } }
+        if named[0] > named[1] { named = [named[1], named[0]].to_vec() }
+    }
+    let parts: Vec<str> = []
+    let told: u64 = 0
+    for k in named {
+        let (kind, tools) = kinds[k].clone()
+        told += tools.len()
+        let happened = tools.clone()
+        if kind is .Command | .Edit { happened.retain { tool => !(tool.state is .Denied | .Cut) && !(kind is .Edit && tool.state is .Failed) } }
+        let tried = happened.is_empty()
+        let counted = if tried { tools } else { happened }
+        let n = counted.len()
+        if kind is .Edit | .Read {
+            let files: std.BTreeSet<str> = std.BTreeSet.new()
+            for tool in counted { let _ = files.insert(tool.about.clone()) }
+            n = files.len()
+        }
+        parts.push(kind.summary(n, tried))
+    }
+    if all > told { parts.push("Performed ${chat_count(all - told, "other action", "other actions")}") }
+    (chat_clauses(parts), if kinds.len() == 1 { kinds[0].0.icon() } else { kit.ChatGlyph.Hammer })
+}

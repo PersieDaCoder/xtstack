@@ -1,0 +1,112 @@
+namespace core
+
+priv fn chat_replay() -> Chat needs { std.sys.Fs } {
+    let chat = Chat {}
+    let text: Option<str> = try std.sys.Fs.read_text("packages/core/chat_fixtures/session.ndjson")
+    for line in (text ?? "").lines() { for event in chat_read(line) { chat.take(event) } }
+    chat
+}
+
+const CHAT_ASK_BASH: str = r#"{"tool_name":"Bash","tool_input":{"command":"openssl rand -hex 5 > two.txt","description":"Write"},"permission_suggestions":[{"type":"addDirectories","directories":["/w"],"destination":"localSettings"},{"type":"setMode","mode":"bypassPermissions","destination":"session"}]}"#
+const CHAT_ASK_COLOR: str = r#"{"tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Which color?","header":"Color","options":[{"label":"Red","description":"Choose Red"},{"label":"Blue","description":""}],"multiSelect":false}]}}"#
+
+priv fn chat_asked(text: str, at: i64) -> ChatAsk { chat_ask_of("7", at, text) ?? ChatAsk { request: "" } }
+
+test "a recorded session gives the messages, the answers and the tools" {
+    provide { std.sys.Host } {
+        let chat = chat_replay()
+        let mine: Vec<str> = []
+        let said: Vec<str> = []
+        let tools: Vec<str> = []
+        for row in chat.rows {
+            match row {
+                .Mine { text, read, .. } => { assert read; mine.push(text.clone()) },
+                .Said { text, .. } => said.push(text.clone()),
+                .Tool { tool } => { assert tool.state is .Done; tools.push("${tool.name}: ${tool.about}") },
+                _ => assert false,
+            }
+        }
+        assert mine.len() == 3 && mine[0] == "Reply with exactly: one"
+        assert said.len() == 3 && said[0] == "one" && said[2] == "Blue"
+        assert tools.contains("Bash: openssl rand -hex 7 > rnd.txt") && tools.contains("AskUserQuestion: Which color?")
+        assert chat.state is .YourTurn && chat.version == CHAT_TRIED
+        // Each message has the time that the agent worked on it.
+        for row in chat.rows { if row is .Mine { turn, .. } { assert turn.over && !turn.stopped && !turn.steer && turn.at > 0 && turn.end >= turn.at } }
+    }
+}
+
+test "a question that was answered in the terminal stays closed after the transcript is read again" {
+    provide { std.sys.Host } {
+        let chat = chat_replay()
+        let then = millis("2027-01-02T13:51:03.000Z") ?? 0
+        chat.take(.Asked { ask: chat_asked(CHAT_ASK_BASH, then) })
+        assert chat.waiting().is_none()
+        // The same command again, later, is a new question.
+        chat.take(.Asked { ask: chat_asked(CHAT_ASK_BASH, then + 60000) })
+        assert chat.waiting().is_some() && chat.state == .NeedsYou(.Permission)
+        chat.take(.Called { tool: ChatTool { id: "x", name: "Bash", about: "openssl rand -hex 5 > two.txt" } })
+        chat.take(.Returned { id: "x", text: "", failed: false, at: then + 70000 })
+        assert chat.waiting().is_none() && chat.state is .Working
+    }
+}
+
+test "a message that was sent here shows once, and a lost one gives its text back" {
+    let chat = Chat {}
+    chat.say("1", "go on")
+    chat.take(.Mine { text: "typed in the terminal" })
+    chat.take(.Mine { text: "go on" })
+    assert chat.rows.len() == 2
+    assert chat.rows[0] is .Mine { read: true, .. }
+    chat.say("2", "lost")
+    assert chat.unsay("2") == "lost" && chat.rows.len() == 2
+}
+
+test "the lines that are not the user's stay out" {
+    assert chat_read(r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"x"},"origin":{"kind":"human"}}"#).is_empty()
+    assert chat_read(r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"x"},"origin":{"kind":"human"}}"#).is_empty()
+    assert chat_read(r#"{"type":"user","message":{"role":"user","content":"<task-notification>"},"origin":{"kind":"task-notification"},"promptSource":"system"}"#).is_empty()
+    assert chat_read(r#"{"type":"user","message":{"role":"user","content":"This session is being continued"}}"#).is_empty()
+    assert chat_read("{\"type\":\"user\"").is_empty()
+    assert chat_read(r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"also this","origin":{"kind":"human"}}}"#) == [.Mine { text: "also this" }]
+    assert chat_read(r#"{"type":"user","message":{"role":"user","content":"<command-name>/model</command-name>\n<command-args>opus</command-args>"}}"#) == [.Mine { text: "/model opus" }]
+    assert chat_read(r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#) == [.Stopped]
+}
+
+test "a command of the program itself ends its turn, and a message during the work is a steer" {
+    let chat = Chat {}
+    for line in [r#"{"type":"user","timestamp":"2027-01-02T13:00:00.000Z","message":{"role":"user","content":"<command-name>/cost</command-name>"}}"#, r#"{"type":"user","timestamp":"2027-01-02T13:00:01.000Z","message":{"role":"user","content":"<local-command-stdout>Total: 1</local-command-stdout>"}}"#] {
+        for event in chat_read(line) { chat.take(event) }
+    }
+    assert chat.state is .YourTurn && chat.rows.len() == 2 && chat.rows[1] == .Note { text: "Total: 1", bad: false }
+    chat.take(.Mine { text: "fix it" })
+    chat.take(.Called { tool: ChatTool { id: "1", name: "Bash" } })
+    chat.take(.Mine { text: "and the test" })
+    chat.take(.Stopped)
+    assert chat.rows[2] is .Mine { turn: a, .. } && !a.steer && a.stopped
+    assert chat.rows[4] is .Mine { turn: b, .. } && b.steer && b.over
+}
+
+test "a made-up model of the program is no model" {
+    assert chat_read(r#"{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"x"}]}}"#) == [.Said { text: "x" }]
+}
+
+test "the answers have the form of the hook" {
+    let bash = chat_asked(CHAT_ASK_BASH, 1)
+    assert chat_answer_text(bash, .Once) == .Some(r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}"#)
+    // For the session only, and never a mode that skips the questions.
+    let session = chat_answer_text(bash, .Session) ?? ""
+    assert session.contains(r#""destination":"session""#) && !session.contains("localSettings") && !session.contains("bypassPermissions")
+    let no = chat_answer_text(bash, .No { why: "use head" }) ?? ""
+    assert no.contains(r#""behavior":"deny""#) && no.contains("use head")
+    let color = chat_asked(CHAT_ASK_COLOR, 1)
+    assert color.kind is .Questions && color.questions[0].options.len() == 2
+    assert (chat_answer_text(color, .Answers { list: [("Which color?", "Blue")].to_vec() }) ?? "").contains(r#""answers":{"Which color?":"Blue"}"#)
+    let plan = chat_asked(r#"{"tool_name":"ExitPlanMode","tool_input":{"plan":"1. Do"}}"#, 1)
+    assert plan.kind is .Plan && plan.text == "1. Do" && (chat_answer_text(plan, .Once) ?? "").contains("updatedInput")
+    assert chat_answer_text(bash, .Gone).is_none()
+}
+
+test "a message cannot press keys in the terminal" {
+    assert chat_clean("a\x1b[201~\x03b\nc\td\r") == "a[201~b\nc\td"
+    assert chat_clean("gi\u{1EEF}a \u{9B}1m") == "gi\u{1EEF}a 1m"
+}

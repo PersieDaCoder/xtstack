@@ -1,0 +1,89 @@
+/// Follows the session of a chat: what its transcript got since the last look, and the questions of its hook.
+namespace platform
+
+/// The most bytes of a long transcript that the first look reads: its end.
+const CHAT_READ_MOST: u64 = 6000000
+
+pub struct ChatWatch {
+    /// The folder of the chat.
+    pub box: str
+    /// The transcript. Empty until the session has started.
+    pub file: str = ""
+    /// The bytes of the transcript that were read.
+    pub at: u64 = 0
+    /// The questions that were reported.
+    pub asks: Vec<str> = []
+}
+
+/// What is new since the last look. An answer of the transcript comes before a new question, so an old one stays closed.
+pub fn ChatWatch.look(mut w: ChatWatch) -> Vec<core.ChatEvent> needs { std.sys.Fs } {
+    let out: Vec<core.ChatEvent> = []
+    w.look_at_session(mut out)
+    w.look_at_lines(mut out)
+    w.look_at_asks(mut out)
+    out
+}
+
+/// `/clear` and `/resume` go on in another transcript, and the hook says which.
+priv fn ChatWatch.look_at_session(mut w: ChatWatch, mut out: Vec<core.ChatEvent>) needs { std.sys.Fs } {
+    let note: Option<str> = try std.sys.Fs.read_text(std.path.join(w.box.clone(), "session"))
+    let .Some(text) = note else { return }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    let .Some(v) = parsed else { return }
+    let file = core.text_at(v, "transcript_path")
+    if file.is_empty() || file == w.file { return }
+    if !w.file.is_empty() { out.push(.Fresh) }
+    w.file = file
+    w.at = 0
+    w.asks = []
+}
+
+priv fn ChatWatch.look_at_lines(mut w: ChatWatch, mut out: Vec<core.ChatEvent>) needs { std.sys.Fs } {
+    if w.file.is_empty() { return }
+    // The transcript comes with the first message.
+    let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(w.file, .Read)
+    let .Ok(fd) = move opened else { return }
+    let bytes = std.bytes.Bytes.new()
+    let size = std.sys.Fs.size(fd) ?? w.at
+    if size < w.at {
+        out.push(.Fresh)
+        w.at = 0
+    }
+    let skips = w.at == 0 && size > CHAT_READ_MOST
+    if skips { w.at = size - CHAT_READ_MOST }
+    let got: Result<u64, std.sys.IoError> = if size > w.at { try std.sys.Fs.read_at(fd, w.at, size - w.at, mut bytes) } else { .Ok(0) }
+    std.sys.Fs.close_quiet(move fd)
+    if !(got is .Ok(_)) { return }
+    if skips { out.push(.Earlier) }
+    let all = bytes.view_of()
+    let start: u64 = 0
+    // The first line after a skip has no start. The last one can still grow, so it waits for its end.
+    let whole = !skips
+    for i in 0..all.len() {
+        if all[i] != '\n' { continue }
+        if whole {
+            let line: Option<str> = try std.text.from_utf8_slice(all[start..i])
+            if line is .Some(text) { for event in core.chat_read(text) { out.push(event.clone()) } }
+        }
+        whole = true
+        start = i + 1
+    }
+    w.at += start
+}
+
+priv fn ChatWatch.look_at_asks(mut w: ChatWatch, mut out: Vec<core.ChatEvent>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(w.box) catch { std.sys.IoError { .. } => return }
+    let here: Vec<str> = []
+    for entry in entries {
+        if !entry.name.starts_with("ask-") { continue }
+        let request = entry.name["ask-".len()..entry.name.len()].clone()
+        here.push(request.clone())
+        if w.asks.contains(request) { continue }
+        let file = std.path.join(w.box, entry.name)
+        let st = std.sys.Fs.stat(file) catch { std.sys.IoError { .. } => continue }
+        let text: Option<str> = try std.sys.Fs.read_text(file)
+        if text is .Some(asked) && core.chat_ask_of(request, st.modified.ns / 1000000, asked) is .Some(ask) { out.push(.Asked { ask }) }
+    }
+    for request in w.asks { if !here.contains(request.clone()) { out.push(.Withdrawn { request: request.clone() }) } }
+    w.asks = here
+}

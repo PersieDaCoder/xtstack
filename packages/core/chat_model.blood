@@ -1,0 +1,401 @@
+/// A chat: the session of a run as XTStack shows it. What was said, what the agent did, and what it asks.
+///
+/// The session runs in its terminal. `chat_log` reads its transcript into events, and `Chat.take` adds them here. Nothing
+/// of a chat is saved: the transcript of the agent is the only copy. See "Chat" in `docs/run-tracker.md`.
+namespace core
+
+/// One answer that the user can choose.
+@derive(Eq)
+pub struct ChatOption {
+    pub label: str
+    pub about: str = ""
+}
+
+@derive(Eq)
+pub struct ChatQuestion {
+    pub text: str
+    /// One or two words about it.
+    pub head: str = ""
+    pub options: Vec<ChatOption> = []
+    /// More than one answer may be chosen.
+    pub many: bool = false
+}
+
+@derive(Eq, Copy)
+pub enum ChatAskKind {
+    /// May it use this tool?
+    Approval,
+    Questions,
+    /// It shows a plan, and waits for a yes before it starts.
+    Plan,
+}
+
+/// The agent waits for an answer of the user, here or in its terminal.
+@derive(Eq)
+pub struct ChatAsk {
+    /// The number of the question, which names the file of its answer.
+    pub request: str
+    pub kind: ChatAskKind = .Approval
+    pub tool: str = ""
+    /// The command itself, or the file, or the plan. Never only the summary of the agent.
+    pub text: str = ""
+    pub questions: Vec<ChatQuestion> = []
+    /// What the tool gets, as JSON.
+    pub input: str = "{}"
+    /// The rules that "for this session" adds, as JSON.
+    pub rules: str = "[]"
+    /// When it asked, in milliseconds since 1970.
+    pub at: i64 = 0
+}
+
+@derive(Eq)
+pub enum ChatAnswer {
+    Once,
+    Session,
+    /// With what the user wants instead. It can be empty.
+    No { why: str },
+    /// The chosen or typed answer of each question.
+    Answers { list: Vec<(str, str)> },
+    /// The question was answered in the terminal, or the agent stopped.
+    Gone,
+}
+
+@derive(Eq, Copy)
+pub enum ChatToolState {
+    Running,
+    Done,
+    Failed,
+    /// The user said no here.
+    Denied,
+    /// The agent stopped before it ended.
+    Cut,
+}
+
+@derive(Eq)
+pub struct ChatTool {
+    pub id: str
+    pub name: str
+    /// What it works on: a command, a file, a search.
+    pub about: str = ""
+    /// What the tool got, as JSON, cut to `TOOL_TEXT_MOST`.
+    pub input: str = ""
+    pub output: str = ""
+    pub state: ChatToolState = .Running
+    /// When it ended, in milliseconds since 1970. 0: it did not.
+    pub ended: i64 = 0
+}
+
+/// The part of a turn that one message of the user began. Times are in milliseconds since 1970, and 0 is not known.
+@derive(Eq, Copy)
+pub struct ChatTurn {
+    pub at: i64 = 0
+    pub end: i64 = 0
+    /// The agent stopped, so nothing more comes.
+    pub over: bool = false
+    /// The user stopped it.
+    pub stopped: bool = false
+    /// The message came in while the agent worked on an earlier one.
+    pub steer: bool = false
+}
+
+/// One entry of the chat, from top to bottom.
+@derive(Eq)
+pub enum ChatRow {
+    /// A message of the user. `read`: it is in the transcript, so the agent has it.
+    Mine { id: str, text: str, read: bool, turn: ChatTurn },
+    Said { text: str, at: i64 },
+    Thought { text: str },
+    Tool { tool: ChatTool },
+    Ask { ask: ChatAsk, answer: Option<ChatAnswer> },
+    /// Something that XTStack says about the chat.
+    Note { text: str, bad: bool },
+}
+
+pub struct Chat {
+    pub rows: Vec<ChatRow> = []
+    pub state: RunState = .Starting
+    /// The version of the agent program.
+    pub version: str = ""
+    /// The model of the last answer, as its service names it.
+    pub model: str = ""
+    /// The user stopped the turn, and its end is not here yet.
+    pub stopping: bool = false
+    /// When the newest line of the transcript was written, in milliseconds since 1970.
+    pub clock: i64 = 0
+}
+
+/// One thing that the session says.
+@derive(Eq)
+pub enum ChatEvent {
+    /// Another session follows in the same terminal, such as after `/clear`.
+    Fresh,
+    /// The start of a long session is left out.
+    Earlier,
+    Version { version: str },
+    /// When the next events were written.
+    Clock { at: i64 },
+    Model { name: str },
+    /// What a command of the program itself gave, such as `/cost`. No turn follows it.
+    Told { text: str },
+    Mine { text: str },
+    Said { text: str },
+    Thought { text: str },
+    Called { tool: ChatTool },
+    Returned { id: str, text: str, failed: bool, at: i64 },
+    Asked { ask: ChatAsk },
+    Withdrawn { request: str },
+    Retry { attempt: u32, most: u32 },
+    Compacted,
+    /// The turn is over.
+    Ended { failed: bool, why: str },
+    /// The user stopped the turn, here or in the terminal.
+    Stopped,
+}
+
+/// The most bytes that the chat keeps of what a tool got or gave.
+pub const TOOL_TEXT_MOST: u64 = 16384
+/// The most rows that a chat keeps. The oldest ones go first.
+pub const CHAT_ROWS_MOST: u64 = 400
+
+/// The note after the agent made the conversation shorter.
+pub const CHAT_COMPACTED: str = "Context compacted"
+
+/// The start of a text, at most `most` bytes, never inside a letter.
+pub fn chat_cut(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let end = text.floor_char_boundary(most)
+    "${text[0..end]}\n..."
+}
+
+/// Adds a message that the user sent here.
+pub fn Chat.say(mut c: Chat, id: str, text: str) {
+    c.rows.push(.Mine { id: id.clone(), text: text.clone(), read: false, turn: ChatTurn {} })
+    c.stopping = false
+}
+
+/// The message did not reach the terminal, so it leaves the chat. Gives its text.
+pub fn Chat.unsay(mut c: Chat, id: str) -> str {
+    let text = ""
+    for row in c.rows { if row is .Mine { id: one, text: held, read: false } && one == id { text = held.clone() } }
+    c.rows.retain { row => !(row is .Mine { id: one, read: false, .. } && one == id) }
+    text
+}
+
+/// The question that waits. The oldest one comes first.
+pub fn Chat.waiting(c: Chat) -> Option<ChatAsk> {
+    for row in c.rows { if row is .Ask { ask, answer: .None } { return .Some(ask.clone()) } }
+    .None
+}
+
+/// Notes the answer of the user. `false`: the question is not open any more.
+pub fn Chat.answer(mut c: Chat, request: str, answer: ChatAnswer) -> bool {
+    for i in 0..c.rows.len() {
+        if !(c.rows[i] is .Ask { ask: one, answer: .None } && one.request == request) { continue }
+        let .Ask { ask, .. } = c.rows[i].clone() else { continue }
+        if answer is .No { .. } { c.deny_tool(ask) }
+        c.rows[i] = .Ask { ask, answer: .Some(answer.clone()) }
+        c.settle(.Working)
+        return true
+    }
+    false
+}
+
+/// The state while the turn goes on: a question that waits comes before all else.
+priv fn Chat.settle(mut c: Chat, otherwise: RunState) {
+    c.state = match c.waiting() {
+        .Some(ask) => .NeedsYou(if ask.kind is .Approval { Wait.Permission } else { Wait.Question }),
+        .None => otherwise,
+    }
+}
+
+/// The question is about this tool. The hook of the agent does not give the number of the tool.
+priv fn ChatAsk.is_about(ask: ChatAsk, tool: ChatTool) -> bool { ask.tool == tool.name && (!(ask.kind is .Approval) || ask.text == tool.about) }
+
+priv fn Chat.deny_tool(mut c: Chat, ask: ChatAsk) {
+    let i = c.rows.len()
+    while i > 0 {
+        i -= 1
+        let .Tool { tool } = c.rows[i].clone() else { continue }
+        if !(tool.state is .Running) || !ask.is_about(tool) { continue }
+        tool.state = .Denied
+        c.rows[i] = .Tool { tool }
+        return
+    }
+}
+
+/// The tool of this question ended after the question, so somebody answered it.
+priv fn Chat.is_settled(c: Chat, ask: ChatAsk) -> bool {
+    c.rows.any { row => row is .Tool { tool } && tool.ended > 0 && tool.ended >= ask.at && ask.is_about(tool) }
+}
+
+/// The user stops the turn. The chat shows it when the agent has stopped.
+pub fn Chat.stop(mut c: Chat) { c.stopping = true }
+
+/// Adds one event of the session.
+pub fn Chat.take(mut c: Chat, event: ChatEvent) {
+    match event {
+        .Fresh => {
+            c.rows.retain { row => row is .Mine { read: false, .. } }
+            c.state = .Starting
+            c.stopping = false
+        },
+        .Earlier => c.note("The earlier part is in the terminal.", false),
+        .Version { version } => if version != c.version {
+            c.version = version.clone()
+            if chat_version_note(version) is .Some(text) { c.note(text, false) }
+        },
+        .Clock { at } => c.clock = at,
+        .Model { name } => c.model = name.clone(),
+        .Told { text } => {
+            if !text.trim().is_empty() { c.note(text.trim(), false) }
+            if c.is_command() {
+                c.end_turn(false)
+                c.settle(.YourTurn)
+            }
+        },
+        .Mine { text } => c.hear_mine(text),
+        .Said { text } => {
+            if !text.trim().is_empty() { c.rows.push(.Said { text: text.clone(), at: c.clock }) }
+            c.settle(.Working)
+        },
+        // The agent can hide what it thinks, and then the text is empty.
+        .Thought { text } => {
+            if !text.trim().is_empty() { c.rows.push(.Thought { text: text.clone() }) }
+            c.settle(.Working)
+        },
+        .Called { tool } => {
+            c.rows.push(.Tool { tool: tool.clone() })
+            c.settle(.Working)
+        },
+        .Returned { id, text, failed, at } => c.finish_tool(id, text, failed, at),
+        .Asked { ask } => if !c.is_settled(ask) {
+            c.rows.push(.Ask { ask: ask.clone(), answer: .None })
+            c.settle(.Working)
+        },
+        .Withdrawn { request } => { let _ = c.answer(request, .Gone) },
+        .Retry { attempt, most } => c.retry_note("The service did not answer. Try ${attempt} of ${most}."),
+        .Compacted => c.note(CHAT_COMPACTED, false),
+        .Ended { failed, why } => {
+            c.close_open()
+            c.end_turn(false)
+            if failed { c.note(if why.is_empty() { "The agent stopped with an error." } else { why }, true) }
+            c.stopping = false
+            c.state = if failed { .Failed } else { .YourTurn }
+        },
+        .Stopped => {
+            c.close_open()
+            c.end_turn(true)
+            c.stopping = false
+            c.state = .YourTurn
+        },
+    }
+    if c.rows.len() > CHAT_ROWS_MOST + 50 { c.rows = c.rows.slice(c.rows.len() - CHAT_ROWS_MOST, c.rows.len()) }
+}
+
+pub fn Chat.note(mut c: Chat, text: str, bad: bool) { c.rows.push(.Note { text: text.clone(), bad }) }
+
+/// The turn that goes on began with a command of the program itself, and nothing else came since.
+priv fn Chat.is_command(c: Chat) -> bool {
+    let i = c.rows.len()
+    while i > 0 {
+        i -= 1
+        match c.rows[i] {
+            .Note { .. } | .Mine { read: false, .. } => {},
+            .Mine { text, .. } => return text.starts_with("/"),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The agent works on a message.
+priv fn Chat.in_turn(c: Chat) -> bool { c.rows.any { row => row is .Mine { read: true, turn, .. } && !turn.over } }
+
+priv fn Chat.end_turn(mut c: Chat, stopped: bool) {
+    for i in 0..c.rows.len() {
+        let .Mine { id, text, read: true, turn } = c.rows[i].clone() else { continue }
+        if turn.over { continue }
+        c.rows[i] = .Mine { id, text, read: true, turn: ChatTurn { end: c.clock, over: true, stopped, ..turn } }
+    }
+}
+
+/// A message of the user is in the transcript: one that was sent here, or one that was typed in the terminal.
+priv fn Chat.hear_mine(mut c: Chat, text: str) {
+    let turn = ChatTurn { at: c.clock, steer: c.in_turn() }
+    c.stopping = false
+    c.settle(.Working)
+    for i in 0..c.rows.len() {
+        if !(c.rows[i] is .Mine { text: held, read: false, .. } && held.trim() == text.trim()) { continue }
+        let .Mine { id, text: held, .. } = c.rows[i].clone() else { continue }
+        c.rows[i] = .Mine { id, text: held, read: true, turn }
+        return
+    }
+    c.rows.push(.Mine { id: "", text: text.clone(), read: true, turn })
+}
+
+/// The tries of one wait share a line.
+priv fn Chat.retry_note(mut c: Chat, text: str) {
+    let last = c.rows.len()
+    if last > 0 && c.rows[last - 1] is .Note { text: old, bad: false } && old.starts_with("The service did not answer") {
+        c.rows[last - 1] = .Note { text: text.clone(), bad: false }
+        return
+    }
+    c.note(text, false)
+}
+
+priv fn Chat.finish_tool(mut c: Chat, id: str, text: str, failed: bool, at: i64) {
+    let i = c.rows.len()
+    while i > 0 {
+        i -= 1
+        if !(c.rows[i] is .Tool { tool: one } && one.id == id) { continue }
+        let .Tool { tool } = c.rows[i].clone() else { continue }
+        tool.output = chat_cut(text, TOOL_TEXT_MOST)
+        tool.ended = at
+        if !(tool.state is .Denied) { tool.state = if failed { .Failed } else { .Done } }
+        c.rows[i] = .Tool { tool: tool.clone() }
+        // A question that is still open here was answered in the terminal.
+        for k in 0..c.rows.len() {
+            let .Ask { ask, answer: .None } = c.rows[k].clone() else { continue }
+            if ask.at <= at && ask.is_about(tool) { c.rows[k] = .Ask { ask, answer: .Some(.Gone) } }
+        }
+        break
+    }
+    c.settle(.Working)
+}
+
+/// What was under way has no end any more: tools and questions.
+priv fn Chat.close_open(mut c: Chat) {
+    for i in 0..c.rows.len() {
+        if c.rows[i] is .Tool { tool: one } && one.state is .Running {
+            let .Tool { tool } = c.rows[i].clone() else { continue }
+            tool.state = .Cut
+            c.rows[i] = .Tool { tool }
+        } else if c.rows[i] is .Ask { answer: .None, .. } {
+            let .Ask { ask, .. } = c.rows[i].clone() else { continue }
+            c.rows[i] = .Ask { ask, answer: .Some(.Gone) }
+        }
+    }
+}
+
+/// What a tool got and gave, as the user reads it: a command with its output, or the lines that an edit changes.
+pub fn ChatTool.shown(t: ChatTool) -> str {
+    let parts: Vec<str> = []
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(t.input)
+    if parsed is .Some(input) {
+        let (old, new, whole) = (text_at(input, "old_string"), text_at(input, "new_string"), text_at(input, "content"))
+        if !old.is_empty() || !new.is_empty() {
+            let lines: Vec<str> = []
+            for line in old.lines() { lines.push("- $line") }
+            for line in new.lines() { lines.push("+ $line") }
+            parts.push(std.text.join(lines, "\n"))
+        } else if !whole.is_empty() {
+            parts.push(whole)
+        } else if !t.about.is_empty() {
+            parts.push(if t.name == "Bash" { "$$ ${t.about}" } else { t.about.clone() })
+        }
+    } else if !t.about.is_empty() {
+        parts.push(t.about.clone())
+    }
+    if !t.output.trim().is_empty() { parts.push(t.output.trim_end()) }
+    std.text.join(parts, "\n\n")
+}

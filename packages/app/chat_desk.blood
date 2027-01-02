@@ -1,0 +1,42 @@
+/// The task that follows the open chat. It types, answers and stops for the user, one order after the other, and looks
+/// at the session in between. No worker of the crew waits for a chat.
+namespace app
+
+/// How often it looks at the session, in nanoseconds.
+const CHAT_LOOK_NS: u64 = 250000000
+
+priv fn tell_chat(post: std.sync.Sink<gui.Msg>, wake: WakePipe, go: u64, move news: core.ChatNews) needs { Posix } {
+    let _ = post.send(gui.Msg.Host(.Chat { go, news: move news }))
+    wake.call()
+}
+
+/// Does the orders until their line is closed. The session in the terminal goes on then.
+pub fn serve_chat(orders: std.sync.Channel<core.ChatOrder>, data: str, env: std.sys.EnvMap, post: std.sync.Sink<gui.Msg>, wake: WakePipe) needs { Posix, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let watch: Option<(u64, platform.ChatWatch)> = .None
+    // A task cannot ask the system for the environment, so it gets a copy.
+    provide { std.sys.Env.Fixed(env.clone()) } {
+        loop {
+            let order: Option<core.ChatOrder> = .None
+            if watch.is_none() {
+                let got: Result<core.ChatOrder, std.sync.ChannelClosed> = try orders.recv()
+                match move got { .Ok(next) => order = .Some(next), .Err(_) => break }
+            } else {
+                match orders.recv_timeout(CHAT_LOOK_NS) { .Ok(next) => order = .Some(next.clone()), .Err(.Timeout) => {}, .Err(.Closed) => break }
+            }
+            match order {
+                .None => {},
+                .Some(.Watch { go, run }) => watch = if platform.is_chat(run.chat) { .Some((go, platform.ChatWatch { box: platform.chat_folder(data, run.chat) })) } else { .None },
+                .Some(.Leave) => watch = .None,
+                .Some(.Say { go, run, id, text }) => if platform.chat_say(run, text) is .Err(why) { tell_chat(post, wake, go, .Unsent { id, why }) },
+                .Some(.Answer { go, run, request, text }) => if platform.chat_answer(platform.chat_folder(data, run.chat), request, text) is .Err(why) { tell_chat(post, wake, go, .Trouble { why }) },
+                .Some(.Stop { go, run }) => if platform.chat_stop(run) is .Err(why) { tell_chat(post, wake, go, .Trouble { why }) },
+            }
+            if watch is .Some((go, held)) {
+                let next = held.clone()
+                let events = next.look()
+                watch = .Some((go, next))
+                if !events.is_empty() { tell_chat(post, wake, go, .Heard { events }) }
+            }
+        }
+    }
+}

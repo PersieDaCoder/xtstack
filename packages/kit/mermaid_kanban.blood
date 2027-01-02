@@ -1,0 +1,125 @@
+/// Kanban boards: one column for each state, with its cards below each other.
+namespace kit
+
+pub struct MmdCard { pub text: str, pub assigned: str = "", pub ticket: str = "", pub priority: str = "" }
+pub struct MmdLane { pub name: str, pub cards: Vec<kit.MmdCard> = [] }
+
+const MMD_KANBAN_ITEMS: u64 = 400
+const MMD_KANBAN_GAP: f32 = 10.0
+const MMD_KANBAN_PAD: f32 = 9.0
+
+/// The value of `name` in `assigned: 'Alex', priority: 'High'`; empty without it.
+priv fn mmd_kanban_meta(text: str, name: str) -> str {
+    for piece in text.split(",") {
+        let part = piece.clone()
+        let colon: Option<u64> = try part.find_from(":", 0)
+        let .Some(at) = colon else { continue }
+        if part[0..at].trim() != name { continue }
+        let value = part[at + 1..part.len()].clone()
+        let bare = value.replace("'", "").replace("\"", "")
+        return kit.mmd_clean(bare.trim().clone())
+    }
+    ""
+}
+
+/// `id[Text]@{ assigned: 'Alex' }`, `[Text]`, `id[Text]` or a bare text.
+priv fn mmd_kanban_card(line: str) -> kit.MmdCard {
+    let (body, meta) = (line.clone(), "")
+    let mark: Option<u64> = try line.find_from("@{", 0)
+    if mark is .Some(at) {
+        body = line[0..at].trim().clone()
+        let held = line[at + 2..line.len()].clone()
+        let bare = held.replace("}", "")
+        meta = bare.trim().clone()
+    }
+    let open: Option<u64> = try body.find_from("[", 0)
+    if open is .Some(at) && body.ends_with("]") { body = body[at + 1..body.len() - 1].clone() }
+    kit.MmdCard { text: kit.mmd_clean_quoted(body), assigned: mmd_kanban_meta(meta, "assigned"), ticket: mmd_kanban_meta(meta, "ticket"), priority: mmd_kanban_meta(meta, "priority") }
+}
+
+/// The columns of a board. A line that stands further in than the first column is a card of the last one.
+pub fn mmd_parse_kanban(source: str) -> Option<Vec<kit.MmdLane>> {
+    let lines = kit.mmd_source_lines(source)
+    let lanes: Vec<kit.MmdLane> = []
+    let edge: u64 = 0
+    let begun = false
+    if lines.len() > MMD_KANBAN_ITEMS { return .None }
+    for (indent, line) in lines {
+        if !begun {
+            begun = line == "kanban"
+            continue
+        }
+        let card = mmd_kanban_card(line)
+        if card.text.is_empty() { continue }
+        if lanes.is_empty() || indent <= edge {
+            edge = indent
+            lanes.push(kit.MmdLane { name: card.text.clone() })
+        } else {
+            lanes[lanes.len() - 1].cards.push(card)
+        }
+    }
+    if lanes.is_empty() { .None } else { .Some(lanes) }
+}
+
+pub fn mmd_kanban_scene(lanes: [kit.MmdLane], style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let base = kit.mmd_base_font()
+    let note = kit.mmd_small_font()
+    let head = kit.mmd_bold(base)
+    let n = lanes.len().to_f32()
+    let wide = std.f32.clamp(kit.mmd_room(style) / n - MMD_KANBAN_GAP, 130.0, 230.0)
+    let room = wide - 2.0 * MMD_KANBAN_PAD - 12.0
+    // The names stand on bands of the same height, and all columns are as high as the highest.
+    let band: f32 = 0.0
+    let tall: f32 = 0.0
+    for lane in lanes {
+        band = std.f32.max(band, kit.mmd_measure_wrap(lane.name, head, room, measure).h + 12.0)
+        let h: f32 = 0.0
+        for card in lane.cards { h += mmd_kanban_high(card, room, style, measure) + 8.0 }
+        tall = std.f32.max(tall, h)
+    }
+    let c = kit.mmd_canvas()
+    for i in 0..lanes.len() {
+        let x = i.to_f32() * (wide + MMD_KANBAN_GAP)
+        let hue = kit.mmd_hue(i)
+        let fill = kit.mmd_solid(style, hue)
+        c.fill(kit.mmd_rounded_rect(x, 0.0, x + wide, band + tall + 8.0, 6.0), style.cluster_fill)
+        c.fill(kit.mmd_rounded_rect(x, 0.0, x + wide, band, 6.0), fill)
+        let name = kit.mmd_measure_wrap("${lanes[i].name} \u{00B7} ${lanes[i].cards.len()}", head, wide - 12.0, measure)
+        c.label(name, kit.mmd_pt(x + wide / 2.0, band / 2.0), head, kit.mmd_ink_on(fill), 1u8)
+        let y = band + 8.0
+        for card in lanes[i].cards {
+            let h = mmd_kanban_high(card, room, style, measure)
+            c.shape(kit.mmd_rounded_rect(x + 6.0, y, x + wide - 6.0, y + h, 5.0), style.surface, kit.mmd_strong(style, hue), 1.0)
+            let text = kit.mmd_measure_wrap(card.text, base, room, measure)
+            let left = x + 6.0 + MMD_KANBAN_PAD
+            c.label_at(text, kit.mmd_pt(left, y + 7.0), base, style.text, 0u8)
+            let under = y + 7.0 + text.h + 2.0
+            let who = mmd_kanban_who(card)
+            if !who.is_empty() {
+                let m = kit.mmd_measure_wrap(who, note, room, measure)
+                c.label_at(m, kit.mmd_pt(left, under), note, style.muted, 0u8)
+                under += m.h
+            }
+            if !card.priority.is_empty() {
+                let urgent = card.priority.lower().ends_with("high")
+                c.label_at(kit.mmd_measure_wrap(card.priority, note, room, measure), kit.mmd_pt(left, under), note, if urgent { style.theme.tone.danger } else { style.muted }, 0u8)
+            }
+            y += h + 8.0
+        }
+    }
+    c.finish_fit(style)
+}
+
+priv fn mmd_kanban_who(card: kit.MmdCard) -> str {
+    if card.assigned.is_empty() || card.ticket.is_empty() { "${card.assigned}${card.ticket}" } else { "${card.assigned} \u{00B7} ${card.ticket}" }
+}
+
+/// The height of a card.
+priv fn mmd_kanban_high(card: kit.MmdCard, room: f32, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> f32 {
+    let note = kit.mmd_small_font()
+    let h = kit.mmd_measure_wrap(card.text, kit.mmd_base_font(), room, measure).h + 14.0
+    let who = mmd_kanban_who(card)
+    if !who.is_empty() { h += kit.mmd_measure_wrap(who, note, room, measure).h + 2.0 }
+    if !card.priority.is_empty() { h += kit.mmd_measure_wrap(card.priority, note, room, measure).h }
+    h
+}
