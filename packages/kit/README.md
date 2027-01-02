@@ -110,7 +110,7 @@ Each returns a `ui.Font` for `ui.Style { font: ... }`: `kit.body_font()` (13/20)
 | `kit.Density.metrics(d) -> (row, header)`; `kit.Density.Compact`, `Comfortable`, `Spacious` | row heights |
 | `kit.table_frame(mut v, key, theme, |mut v| ...)` | card around a table |
 | `kit.table_box(mut v, key, name, on, theme, move msg)` | the box that selects a row |
-| `kit.split_layout(mut v, key, span, kit.SplitSide {...}, theme, |mut v| main, |mut v| side, |f32| -> Msg)` | side pane, drag handle and main pane (`Msg: std.Clone + std.Storable`) |
+| `kit.split_layout_events(mut v, key, span, kit.SplitSide {...}, grip, theme, |mut v| main, |mut v| side, |ev| -> Option<Msg>, reset)` | side pane, drag handle and main pane (`Msg: std.Clone + std.Storable`) |
 | `kit.split_icon(mut v, key, leads, ink, on)`, `kit.hide_pane(...)`, `kit.show_pane(...)` | pane buttons |
 
 ## Text: HTML, Markdown and rich text
@@ -202,7 +202,7 @@ HTML written: `<p>`, `<h1>`-`<h6>`, `<ul>`/`<ol>` with `<li>`, `<blockquote>`, `
 ## Hover help and measurement
 
 - `kit.help` (see above) shows after 450 ms of rest; the chart functions take `mut v` and measure every label with `v.measure_text` (`kit.chart_width`, `kit.chart_fit`, `kit.chart_widths` take `mut v`).
-- `kit.split_layout`'s drag closure receives the distance from the drag start (ui's `DragEvent.dx` is cumulative).
+- `kit.split_layout_events`'s drag closure receives the distance from the drag start (ui's `DragEvent.dx` is cumulative).
 
 ## Prose and fonts
 
