@@ -1,0 +1,77 @@
+// The pictures of descriptions and comments. A file of this repository is read through the API, so that a private
+// repository works and the token goes only there. Every other picture of GitHub is read without a token.
+namespace github
+
+priv const GH_PICTURE_REDIRECTS: u32 = 5
+
+/// A file of a repository, as a picture address names it.
+priv struct GhFile {
+    priv repo: str
+    priv at: str
+    priv path: str
+}
+
+/// The parts of `raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` and `github.com/<owner>/<repo>/blob|raw/<ref>/<path>`.
+/// A ref is read as one part, so a branch with a slash in its name is not found here.
+priv fn gh_file_of(url: str) -> Option<GhFile> {
+    let .Ok(u) = try std.url.parse(url) else { return .None }
+    let parts = std.text.split(u.path, "/")
+    let host = u.host.lower()
+    let from: u64 = if host == "raw.githubusercontent.com" {
+        if parts.len() > 5 && parts[3] == "refs" && parts[4] == "heads" { 5 } else { 3 }
+    } else if host == "github.com" && parts.len() > 5 && (parts[3] == "blob" || parts[3] == "raw") {
+        4
+    } else {
+        return .None
+    }
+    if parts.len() < from + 2 { return .None }
+    let rest = parts.slice(from + 1, parts.len())
+    // A dot part would lead to another address of the API.
+    for part in rest {
+        let low = part.lower().replace("%2e", ".")
+        if low.is_empty() || low == "." || low == ".." { return .None }
+    }
+    .Some(GhFile { repo: "${parts[1]}/${parts[2]}", at: parts[from].clone(), path: std.text.join(rest, "/") })
+}
+
+/// The address without a token gives the file itself, not the page around it.
+priv fn gh_plain_address(url: str) -> str {
+    let .Some(file) = gh_file_of(url) else { return url.clone() }
+    if !url.starts_with("https://github.com/") { return url.clone() }
+    "https://raw.githubusercontent.com/${file.repo}/${file.at}/${file.path}"
+}
+
+priv fn gh_open_picture(url: str, max_bytes: u64) -> Option<Vec<u8>> needs { core.Web } {
+    let request = core.HttpRequest {
+        method: .Get,
+        url: gh_plain_address(url),
+        headers: [core.Header { name: "User-Agent", value: core.AGENT }].to_vec(),
+        body: .None,
+        max_bytes,
+        redirects: GH_PICTURE_REDIRECTS,
+    }
+    let .Ok(reply) = try core.Web.send(request) else { return .None }
+    if reply.status < 200 || reply.status >= 300 || reply.too_large { return .None }
+    .Some(reply.body.clone())
+}
+
+priv fn gh_own_picture(hub: Hub, file: GhFile, max_bytes: u64) -> Option<Vec<u8>> needs { core.Web } {
+    let raw = core.RestClient.with_header(hub.client.clone(), "Accept", "application/vnd.github.raw+json")
+    let got: Result<Option<Vec<u8>>, core.AdoError> = try raw.bytes(hub.at("/contents/${file.path}?ref=${file.at}"), max_bytes, "read a picture")
+    match got {
+        .Ok(found) => found.clone(),
+        .Err(_) => .None,
+    }
+}
+
+/// The bytes of a picture that GitHub keeps.
+pub fn gh_load_picture(found: core.Import, place: core.Project, url: str, max_bytes: u64) -> Vec<u8> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    if !core.github_picture(url) { fail core.problem("This picture is not kept by GitHub.") }
+    // Only a file of this repository needs an account.
+    if gh_file_of(url) is .Some(file) && core.same_text(core.bare(place.org), file.repo) {
+        let hubs = gh_readers(found, place)?
+        if gh_own_picture(hubs[0].clone(), file, max_bytes) is .Some(bytes) { return bytes }
+    }
+    let .Some(bytes) = gh_open_picture(url, max_bytes) else { fail core.problem("GitHub did not give this picture.") }
+    bytes
+}
