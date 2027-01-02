@@ -259,7 +259,10 @@ brew install prek   # or: cargo install --locked prek
 prek install --allow-missing-config
 ```
 
-`git commit` then runs the checks in `prek.toml`: format, lint, type check, unused dependencies, file names and file length. If the formatter changes a file, stage the file and commit again.
+`git commit` then runs the checks in `prek.toml`. If the formatter changes a file, stage the file and commit again.
+
+- **Rust files:** format, lint, type check, unused dependencies, file names and file length.
+- **Files of `packages/` (Blood):** type check, lint, dead code, copied code, file names and file length, then the builds and all tests. This takes 2 to 4 minutes; a wrong type or a copied part stops it in the first seconds.
 
 A tag such as `v0.1.0` publishes a release from GitHub Actions.
 
