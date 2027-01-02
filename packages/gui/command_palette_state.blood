@@ -75,6 +75,10 @@ pub struct Palette {
     pub found: core.Matches = core.Matches {}
     pub answered: Option<str> = .None
     pub notes: Vec<str> = []
+    /// The time in milliseconds when a typed ID or address is looked up without Enter.
+    pub look: Option<i64> = .None
+    /// The user pressed Enter: a single answer opens at once. Without it the answer is only shown.
+    pub opens: bool = false
 }
 
 /// The screens that the palette offers, with their names.
@@ -126,17 +130,17 @@ priv fn palette_fresh(move p: Palette) -> Palette {
 
 /// The palette with its selection moved to `at`.
 priv fn palette_at(move p: Palette, at: u64) -> Palette {
-    Palette { text: p.text, at, waiting: p.waiting, found: p.found, answered: p.answered, notes: p.notes }
+    Palette { at, ..p }
 }
 
-/// The palette that waits for the answer, or not.
-priv fn palette_waiting(move p: Palette, waiting: bool) -> Palette {
-    Palette { text: p.text, at: p.at, waiting, found: p.found, answered: p.answered, notes: p.notes }
+/// The palette that waits for the answer. `opens`: a single answer opens at once.
+priv fn palette_waiting(move p: Palette, opens: bool) -> Palette {
+    Palette { waiting: true, look: .None, opens, ..p }
 }
 
 /// The palette after an answer for `typed`.
 priv fn palette_answered(move p: Palette, move typed: str, move found: core.Matches, move notes: Vec<str>) -> Palette {
-    Palette { text: p.text, at: 0, waiting: false, found, answered: .Some(typed), notes }
+    Palette { text: p.text, at: 0, waiting: false, found, answered: .Some(typed), notes, opens: p.opens }
 }
 
 pub fn App.open_palette(mut s: App, mut tx: Tx) {
@@ -308,6 +312,40 @@ pub fn App.palette_typed(mut s: App, mut tx: Tx) {
             .None => {},
         }
     }
+    s.tick_palette(mut tx)
+}
+
+/// How long the typing rests before a typed ID or address is looked up.
+pub const LOOK_UP_MS: i64 = 400
+
+/// The link to look up: an ID or an address that is not in a list here, and that has no answer yet.
+priv fn palette_wanted(s: App, now: i64) -> Option<(str, core.Link)> {
+    if s.mode != .Live || !s.library.reader || s.is_slowed(now) { return .None }
+    let p = s.palette.clone()?
+    if p.waiting || p.answered.is_some() { return .None }
+    let typed = p.text.value.trim().clone()
+    let link = any_link(typed)?
+    for (hit, _, _) in s.palette_hits() {
+        if hit is Hit.Item(_) || hit is Hit.Pr(_) { return .None }
+    }
+    .Some((typed, link))
+}
+
+/// Looks up what was typed when the typing rests. The answer shows as a row; only Enter opens it.
+pub fn App.tick_palette(mut s: App, mut tx: Tx) {
+    let Some(p) = s.palette.clone() else { return }
+    let Some((typed, link)) = palette_wanted(s, tx.now) else {
+        if p.look.is_some() { s.palette = .Some(Palette { look: .None, ..p }) }
+        return
+    }
+    let Some(due) = p.look else {
+        s.palette = .Some(Palette { look: .Some(tx.now + LOOK_UP_MS), ..p })
+        tx.after(LOOK_UP_MS.to_u64(), .Tick)
+        return
+    }
+    if tx.now < due { return }
+    s.set_palette_waiting(false)
+    s.want(Want.Open(typed), core.Read.Any(link), mut tx)
 }
 
 /// The keys of the palette: the arrows move the selection, Enter runs the row.
@@ -369,9 +407,9 @@ pub fn App.run_hit(mut s: App, at: u64, mut tx: Tx) {
     }
 }
 
-priv fn App.set_palette_waiting(mut s: App, waiting: bool) {
+priv fn App.set_palette_waiting(mut s: App, opens: bool) {
     match move s.palette.take() {
-        .Some(p) => s.palette = .Some(palette_waiting(p, waiting)),
+        .Some(p) => s.palette = .Some(palette_waiting(p, opens)),
         .None => {},
     }
 }
@@ -483,11 +521,11 @@ pub fn App.found_words(mut s: App, typed: str, move result: Result<core.ItemSet,
     s.found_any(typed, mapped, mut tx)
 }
 
-/// When the answer is one item or pull request for a link, the palette runs it at once.
+/// When the user pressed Enter and the answer is one item or pull request for a link, the palette runs it at once.
 pub fn App.settle_palette(mut s: App, mut tx: Tx) {
     let single = false
     if s.palette is .Some(p) {
-        single = p.answered.is_some() && any_link(p.text.value.clone()).is_some() && p.found.items.len() + p.found.prs.len() == 1
+        single = p.opens && p.answered.is_some() && any_link(p.text.value.clone()).is_some() && p.found.items.len() + p.found.prs.len() == 1
     }
     if single { s.run_hit(0, mut tx) }
 }
