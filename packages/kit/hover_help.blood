@@ -5,10 +5,8 @@
 /// in that frame, so it fades in. Nothing is drawn again while the pointer waits. The text is also the description of
 /// the help node (View.describe), so it stays the accessible help of the control.
 ///
-/// Limits: the bubble is laid out right after the control in its own container (an overlay, so it paints
-/// on top and never takes a hit); it is not clamped to the window edge, so keep help on controls that
-/// are not at the right or bottom edge, or pass the caller's own layout. It is drawn only while the
-/// pointer rests on the control.
+/// The control only leaves its words in the frame. `help_target_of` finds them after the frame, with the place of the
+/// control, and the window then draws `help_bubble` over everything else. So a parent that clips or is small does not change it.
 namespace kit
 
 /// The rest time before help shows, in milliseconds (rune's 450 ms).
@@ -56,8 +54,54 @@ pub fn help<Msg>(mut v: ui.View<Msg>, key: str, text: str, theme: kit.Theme) {
     let wrap = v.style(ui.Style { overlay: false, blocks_input: false })
     v.row(key, ui.Box { style: wrap, w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } }) { mut v =>
         v.describe(0u8, text)
-        if shown { kit.help_bubble(mut v, text, theme) }
+        if shown { help_words(mut v, HELP_BESIDE, text) }
     }
+}
+
+/// The help of a control that is the element around this call: a text, or a button that is off. `text` shows while `shown`.
+pub fn help_here<Msg>(mut v: ui.View<Msg>, text: str, shown: bool) {
+    v.describe(0u8, text)
+    if shown && text.len() > 0 { help_words(mut v, HELP_HERE, text) }
+}
+
+/// The key of the words that `help` leaves beside its control, and of those that `help_here` leaves in it.
+const HELP_BESIDE: str = "help-beside"
+const HELP_HERE: str = "help-here"
+
+/// Words that the frame holds and nobody sees.
+fn help_words<Msg>(mut v: ui.View<Msg>, key: str, text: str) {
+    let none = v.style(ui.Style { font: kit.body_small_font(), color: .Some(ui.Color.clear()) })
+    v.text_box(key, text, .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 }, none)
+}
+
+/// The help that must show: its words, and the place of its control in the window.
+pub struct HelpTip { pub text: str, pub at: ui.Rect }
+
+/// The help whose words the last frame holds.
+pub fn help_target_of<Msg>(scene: ui.Scene<Msg>) -> Option<kit.HelpTip> {
+    let d = scene.slab.v.decl
+    for i in 0..d.id.len() {
+        let up = d.parent[i]
+        if up == ui.NO_NODE { continue }
+        let here = d.id[up.to_u64()]
+        let beside = here.child(HELP_BESIDE) == d.id[i]
+        if !beside && here.child(HELP_HERE) != d.id[i] { continue }
+        let owner = if beside { help_neighbour(d, up.to_u64()) } else { up.to_u64() }
+        let rect = scene.rect_of(d.id[owner])?
+        let (from, len) = (d.text_at[i].to_u64(), d.text_len[i].to_u64())
+        return .Some(kit.HelpTip { text: std.text.from_utf8_lossy(d.bytes.view_of()[from..from + len]), at: rect })
+    }
+    .None
+}
+
+/// The element before `i` in the same parent: the control that the help belongs to.
+fn help_neighbour(d: ui.engine.Decl, i: u64) -> u64 {
+    let at = i
+    while at > 0 {
+        at -= 1
+        if d.parent[at] == d.parent[i] { return at }
+    }
+    i
 }
 
 /// The widest line of a bubble, in points.
@@ -93,16 +137,31 @@ fn help_lines<Msg>(mut v: ui.View<Msg>, text: str) -> Vec<str> {
     out
 }
 
-/// The bubble: an overlay that takes no input, inverted like the app's tooltips. It has a size of its own, because the
-/// node around it has none and would squeeze the text to nothing. With `end` it ends just right of where it stands.
-pub fn help_bubble<Msg>(mut v: ui.View<Msg>, text: str, theme: kit.Theme, end: bool = false) {
+/// The space between a control and its bubble, and the least space between a bubble and the edge of the window, as in Rune.
+const HELP_GAP: f32 = 6.0
+const HELP_EDGE: f32 = 4.0
+
+/// Where a bubble of the size `w` by `h` stands in a window: centred under its control, or over it when there is no room.
+pub fn help_place(at: ui.Rect, w: f32, h: f32, window: ui.Size) -> (f32, f32) {
+    let below = at.y + at.h + HELP_GAP
+    let over = at.y - HELP_GAP - h
+    let y = if below + h > window.h - HELP_EDGE && over >= HELP_EDGE { over } else { below }
+    (
+        std.f32.clamp(at.x + (at.w - w) / 2.0, HELP_EDGE, std.f32.max(window.w - w - HELP_EDGE, HELP_EDGE)),
+        std.f32.clamp(y, HELP_EDGE, std.f32.max(window.h - h - HELP_EDGE, HELP_EDGE)),
+    )
+}
+
+/// The bubble of a help, over the whole window: inverted like the tooltips of the Rust app, and it takes no input.
+pub fn help_bubble<Msg>(mut v: ui.View<Msg>, tip: kit.HelpTip, theme: kit.Theme) {
     let t = theme.tone
-    let lines = help_lines(mut v, text)
+    let lines = help_lines(mut v, tip.text)
     let widest: f32 = 0.0
     for line in lines { widest = std.f32.max(widest, v.measure_text(line.clone(), kit.body_small_font())) }
-    let width = widest + 20.0
+    let (w, h) = (widest + 20.0, lines.len().to_f32() * HELP_LINE_H + 8.0)
+    let (x, y) = help_place(tip.at, w, h, v.vp())
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
     let st = v.style(ui.Style {
-        overlay: true
         blocks_input: false
         bg: .Some(t.ink)
         border_w: 1.0
@@ -116,9 +175,10 @@ pub fn help_bubble<Msg>(mut v: ui.View<Msg>, text: str, theme: kit.Theme, end: b
         fade_enter: true
     })
     let label = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.canvas) })
-    v.col("bubble", ui.Box { style: st, w: .Fixed { pt: width }, h: .Fixed { pt: lines.len().to_f32() * HELP_LINE_H + 8.0 } }) { mut v =>
+    v.col("help-layer", ui.Box { style: over, w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
         v.decorative()
-        for i in 0..lines.len() { v.text_box("line-${i}", lines[i].clone(), .Fill, .Fixed { pt: HELP_LINE_H }, label) }
+        v.col("help-bubble", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            for i in 0..lines.len() { v.text_box("line-${i}", lines[i].clone(), .Fill, .Fixed { pt: HELP_LINE_H }, label) }
+        }
     }
-    if end { v.margin_x(std.f32.min(0.0, 40.0 - width), 0.0) }
 }
