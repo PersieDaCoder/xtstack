@@ -1,0 +1,107 @@
+# Builds and tests the Blood app (packages/) on Windows. It does not release anything.
+name: blood-windows
+
+on:
+  push:
+    branches: [feat/blood-rewrite]
+    paths: ["packages/**", "workspace.blood", "package.lock", ".github/workflows/blood-windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.30"
+  BLOOD_SHA256: cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep the line ends of the repository
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $url = "https://github.com/anomalyco/blood/releases/download/v$($env:BLOOD_VERSION)/blood-$($env:BLOOD_VERSION)-windows-x86_64.zip"
+          curl.exe --fail --location --silent --show-error --retry 3 -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw 'download failed' }
+          $sum = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sum -ne $env:BLOOD_SHA256) { throw "wrong checksum: $sum" }
+          $root = Join-Path $env:RUNNER_TEMP 'blood'
+          Expand-Archive $zip $root
+          Join-Path $root 'bin' | Out-File $env:GITHUB_PATH -Append
+          New-Item -ItemType Directory -Force out | Out-Null
+      - name: Versions
+        run: |
+          blood --version
+          clang --version
+          (Get-Command lld-link.exe).Source
+      - name: Check
+        run: blood check
+      - name: Build the app and the CLI
+        if: ${{ !cancelled() }}
+        run: |
+          blood build app.main -o out\xtstack-gui.exe
+          if ($LASTEXITCODE -ne 0) { throw 'the app did not build' }
+          blood build xtcli.main -o out\xtstack.exe
+          if ($LASTEXITCODE -ne 0) { throw 'the CLI did not build' }
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: |
+          blood test --timeout 500 2>&1 | Tee-Object out\test.log
+          exit $LASTEXITCODE
+      - name: Run the CLI
+        if: ${{ !cancelled() }}
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'cli'
+          New-Item -ItemType Directory -Force "$d\config", "$d\data" | Out-Null
+          foreach ($line in @('--version', '--json paths', 'config show', 'auth list', 'completions powershell')) {
+            $words = $line -split ' '
+            .\out\xtstack.exe --config-dir "$d\config" --data-dir "$d\data" @words | Select-Object -First 12
+            if ($LASTEXITCODE -ne 0) { throw "'$line' ended with $LASTEXITCODE" }
+          }
+      - name: Open the demo window
+        if: ${{ !cancelled() }}
+        run: |
+          $run = Start-Process .\out\xtstack-gui.exe -ArgumentList '--demo' -PassThru -RedirectStandardError out\demo.err -RedirectStandardOutput out\demo.out
+          try {
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Date) -lt $deadline) {
+              $run.Refresh()
+              if ($run.HasExited) { Get-Content out\demo.err, out\demo.out; throw "the app stopped with $($run.ExitCode)" }
+              if ($run.MainWindowHandle -ne 0) { break }
+              Start-Sleep 1
+            }
+            if ($run.MainWindowHandle -eq 0) { throw 'no window' }
+            Start-Sleep 10
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $shot = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $shot.Save((Join-Path (Get-Location) 'out\demo.png'))
+            if ($run.HasExited) { throw "the app stopped with $($run.ExitCode)" }
+            "window: $($run.MainWindowTitle)"
+          } finally {
+            if (-not $run.HasExited) { Stop-Process -Id $run.Id -Force }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xtstack-blood-windows
+          path: out/
+          retention-days: 7
+          if-no-files-found: warn
