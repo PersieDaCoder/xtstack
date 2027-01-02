@@ -20,11 +20,23 @@ pub fn record_audit(path: str, value: std.json.Value) needs { std.sys.Fs } fails
     add_line(path, value)?
 }
 
+/// Adds the line while it holds the lock of the file, so that of two writers at once neither loses a line and the file
+/// moves aside once. A file that cannot be locked is written all the same.
 pub fn add_line(path: str, value: std.json.Value) needs { std.sys.Fs } fails { Problem } {
     let folder = std.path.parent_in(std.path.host_flavor(), path) catch { NotFound { .. } => "" }
     if !folder.is_empty() {
         std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail store_cannot("write", path, kind) }
     }
+    let turn: Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path(path)
+    let written: Result<(), Problem> = try log_append(path, value)
+    match move turn {
+        .Ok(lock) => std.sys.Fs.Lock.release(move lock),
+        .Err(_) => {},
+    }
+    written?
+}
+
+priv fn log_append(path: str, value: std.json.Value) needs { std.sys.Fs } fails { Problem } {
     if log_over_limit(path) {
         std.sys.Fs.rename(path, swap_extension(path, "old.jsonl")) catch { std.sys.IoError { kind, .. } => fail store_cannot("write", path, kind) }
     }
@@ -126,5 +138,27 @@ priv fn log_result_text(result: std.json.Value) -> str {
         }
         return std.text.join(names, ", ")
     }
-    std.json.Value.encode(result)
+    log_sorted(result)
+}
+
+/// The JSON of a value with the keys of every object in order, as the Rust program writes it.
+priv fn log_sorted(value: std.json.Value) -> str {
+    match value {
+        .Object { keys, values: _ } => {
+            let order: Vec<str> = []
+            for i in 0..keys.len() { order.push(keys[i].clone()) }
+            order.sort()
+            let members: Vec<str> = []
+            for key in order {
+                if value.get_view(key) is .Some(inner) { members.push("${std.json.encode(key)}:${log_sorted(inner.to_owned())}") }
+            }
+            "{${std.text.join(members, ",")}}"
+        },
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(log_sorted(items[i].clone())) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        _ => value.encode(),
+    }
 }

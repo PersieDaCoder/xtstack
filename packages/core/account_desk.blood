@@ -134,14 +134,16 @@ priv fn desk_run_locked(paths: DeskPaths, cache: std.sync.Mutex<DeskCache>, move
         return desk_verify_order(move order)?
     }
     desk_ensure_folder(paths.clone())?
-    let taken: Result<std.sys.Fs.Lock, std.sys.IoError> = try std.sys.Fs.lock_path(paths.file)
-    let lock = match taken {
-        .Ok(l) => l,
-        .Err(e) => fail Trouble.new("cannot lock ${paths.file}: ${e.kind}", "Check that the folder is writable, then try again."),
-    }
-    let result: Result<Done, Trouble> = try desk_run_book(paths.clone(), cache, move order)
-    std.sys.Fs.Lock.release(move lock)
-    result?
+    // The Rust app locks this file too, so that of both only one changes the book at a time.
+    let lock = std.sys.Fs.open(std.path.join(paths.folder, "accounts.lock"), .ReadWriteCreate) catch { e => fail desk_no_lock(paths.clone(), e) }
+    // Closing the file gives up its lock.
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive) catch { e => fail desk_no_lock(paths.clone(), e) }
+    desk_run_book(paths.clone(), cache, move order)?
+}
+
+priv fn desk_no_lock(paths: DeskPaths, e: std.sys.IoError) -> Trouble {
+    Trouble.new("cannot lock ${paths.file}: ${e.kind}", "Check that the folder is writable, then try again.")
 }
 
 /// The folder of the book is made before the lock, as the app always did.
@@ -149,7 +151,7 @@ priv fn desk_ensure_folder(paths: DeskPaths) needs { std.sys.Fs } fails { Troubl
     let attempt: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(paths.folder)
     match attempt {
         .Ok(_) => {},
-        .Err(e) => fail Trouble.new("cannot lock ${paths.file}: ${e.kind}", "Check that the folder is writable, then try again."),
+        .Err(e) => fail desk_no_lock(paths.clone(), e),
     }
 }
 
@@ -479,9 +481,12 @@ priv fn desk_import(paths: DeskPaths, cache: std.sync.Mutex<DeskCache>, move boo
         } else {
             verdict.clone()
         }
-        taken.push(name.clone())
         let kept: Result<(), Trouble> = try desk_keep(name, connection.token.clone())
-        if kept is .Err(_) { return .Err(Trouble.new("The vault did not keep the token.", "Unlock the vault and try again.")) }
+        if kept is .Err(trouble) {
+            for saved in taken { forget_token(saved) }
+            return .Err(trouble)
+        }
+        taken.push(name.clone())
         let holder = Holder { org: connection.org.clone(), account: checked.account.clone(), enabled: true }
         holder.take(checked, desk_now())
         book.put(holder, [])
@@ -634,14 +639,8 @@ pub fn audit_write(folder: str, write: Write, result: Result<Receipt, WriteError
         let row = "{\"org\":${json_text(p.org)},\"project\":${json_text(p.project)},\"account\":${json_text(p.account)}}"
         if !places.contains(row.clone()) { places.push(row) }
     }
-    let line = "{\"at\":${json_text(at)},\"places\":${json_list(places)},\"target\":${json_text(target)},\"what\":${json_list(what_list)},\"result\":${audit_outcome(result)}}\n"
-    let path = std.path.join(folder, "audit.jsonl")
-    let attempt: Result<(), std.sys.IoError> = try append_text(path, line)
-    let _ = attempt
-}
-
-priv fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let bytes: Vec<u8> = if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] }
-    for b in std.bytes.of_str(text) { bytes.push(b) }
-    std.sys.Fs.write_atomic(path, bytes)?
+    let line = "{\"at\":${json_text(at)},\"places\":${json_list(places)},\"target\":${json_text(target)},\"what\":${json_list(what_list)},\"result\":${audit_outcome(result)}}"
+    let value: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(value) = value else { return }
+    let _ = try add_line(std.path.join(folder, "audit.jsonl"), value)
 }

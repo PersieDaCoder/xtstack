@@ -387,7 +387,7 @@ priv fn adm_method_name(m: core.Method) -> str {
 
 /// A JSON text as a value; a text that is not JSON is a problem of the command.
 priv fn adm_parse(text: str) -> std.json.Value fails { core.Problem } {
-    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail core.Problem { text: "body is not valid JSON" } }
+    std.json.Value.parse(text) catch { e => fail core.Problem { text: "body is not valid JSON: ${json_reason(std.bytes.of_str(text), e)}" } }
 }
 
 /// The JSON body as text of a value that the command built itself.
@@ -455,7 +455,7 @@ priv fn adm_emit_value(c: Context, value: std.json.Value) -> () needs { std.sys.
     if c.format.json {
         Format.value_text(c.format, value.encode())?
     } else if !c.format.quiet {
-        let pretty: str = std.json.format_pretty(value.encode())?
+        let pretty: str = pretty_value(value)?
         std.sys.Stdio.write_out("${pretty}\n")?
     }
 }
@@ -500,7 +500,7 @@ priv fn adm_project(c: Context) -> str needs { core.Desk, core.Connector } fails
 /// The text of a file as JSON: its errors name the file.
 priv fn adm_json_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { core.Problem } {
     let bytes: Vec<u8> = std.sys.Fs.read(path.clone()) catch { std.sys.IoError { kind, .. } => fail core.Problem { text: "cannot read ${path}: ${file_reason(kind)}" } }
-    std.json.Value.parse_bytes(bytes.view_of()) catch { std.json.Bad { .. } => fail core.Problem { text: "${path} is not valid JSON" } }
+    std.json.Value.parse_bytes(bytes.view_of()) catch { e => fail core.Problem { text: "${path} is not valid JSON: ${json_reason(bytes.view_of(), e)}" } }
 }
 
 /// The name of a head without its `refs/heads/` prefix.
@@ -510,6 +510,25 @@ priv fn adm_strip_heads(text: str) -> str {
     } else {
         text
     }
+}
+
+/// The body of `project update`: the new name and description take the place of the ones in the object.
+priv fn adm_project_body(base: std.json.Value, name: Option<str>, description: Option<str>) -> std.json.Value fails { core.Problem } {
+    if name is .None && description is .None { return base.clone() }
+    let members: Vec<str> = []
+    match base {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let replaced: bool = (keys[i] == "name" && name.is_some()) || (keys[i] == "description" && description.is_some())
+                if !replaced { members.push("${std.json.encode(keys[i])}:${values[i].encode()}") }
+            }
+        },
+        .Null => {},
+        _ => fail core.Problem { text: "body is not a JSON object" },
+    }
+    if name is .Some(n) { members.push("\"name\":${adm_json(n)}") }
+    if description is .Some(d) { members.push("\"description\":${adm_json(d)}") }
+    adm_parse("{${std.text.join(members, ",")}}")?
 }
 
 /// `project`: the Azure DevOps projects.
@@ -543,25 +562,14 @@ pub fn run_project(command: ProjectCmd, c: Context) -> () needs { core.Desk, cor
             }
         },
         ProjectCmd.Update { name, description, body, body_file } => {
-            let base: str = if body_file is .Some(file) {
-                adm_json_file(file.display_safe())?.encode()
+            let base: std.json.Value = if body_file is .Some(file) {
+                adm_json_file(file.display_safe())?
             } else if body is .Some(text) {
-                adm_parse(text)?.encode()
+                adm_parse(text)?
             } else {
-                "{}"
+                adm_parse("{}")?
             }
-            // The object gets the new name and description at its end: a key given again later wins, as in the reply.
-            let extra: Vec<str> = []
-            if name is .Some(n) { extra.push("\"name\":${adm_json(n)}") }
-            if description is .Some(d) { extra.push("\"description\":${adm_json(d)}") }
-            let merged: str = if extra.len() == 0 {
-                base
-            } else if base.trim() == "{}" {
-                "{${std.text.join(extra, ",")}}"
-            } else {
-                "${base.trim()[0..base.trim().len() - 1]},${std.text.join(extra, ",")}}"
-            }
-            let value: std.json.Value = adm_parse(merged)?
+            let value: std.json.Value = adm_project_body(base, name, description)?
             let project: str = adm_project(c)?
             match adm_call_write(c, core.Method.Patch, "/_apis/projects/${core.segment(project)}", .Some(value), "Update project")? {
                 .Some(result) => adm_emit_value(c, result)?,
@@ -816,4 +824,19 @@ pub fn run_search(command: SearchCmd, c: Context) -> () needs { core.Desk, core.
     }
     let value = adm_call(c, core.Method.Post, path, .Some(body))?
     adm_emit_value(c, value)?
+}
+
+test "project update replaces the name and the description of the body" {
+    let base: std.json.Value = adm_parse("{\"name\":\"old\",\"visibility\":\"private\",\"description\":\"was\"}")?
+    assert adm_project_body(base, .Some("new"), .Some("is"))?.encode() == "{\"visibility\":\"private\",\"name\":\"new\",\"description\":\"is\"}"
+}
+
+test "a body that is not JSON says where and why" {
+    let said: str = try {
+        let _ = adm_parse("{\"a\":\n nope}")?
+        ""
+    } catch {
+        core.Problem { text } => text,
+    }
+    assert said.starts_with("body is not valid JSON: expected ") && said.ends_with(" at line 2 column 2")
 }

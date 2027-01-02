@@ -407,3 +407,48 @@ test "what an issue does not have is refused before the write, as a whole" {
         assert wr_sent(GhAsked.asked()).is_empty()
     }
 }
+
+test "a lost new issue is not one that this run made or found" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let now = core.iso_at(core.now_ms())
+        let twin = fx_issue(31, "Land", [("body", fx_s("Do **it**")), ("created_at", fx_s(now)), ("user", fx_q("{'login': 'ana'}"))])
+        let next = fx_issue(32, "Land", [("body", fx_s("Do **it**"))])
+        let routes: Vec<GhRoute> = []
+        routes.push(fx_get("/issues", fx_list([twin.clone()])))
+        routes.push(GhRoute { method: core.Method.Post, part: "/issues", replies: [GhReply { body: twin.clone() }, GhReply { broken: true }, GhReply { body: next }] })
+        provide { core.Web.GhFake(routes, false) } {
+            let items = [wr_new("Issue", []), wr_new("Issue", [])]
+            let first = gh_create(fx_found(), fx_place(), items.clone(), [])?
+            let .Items(rows) = first else { assert false; return }
+            assert rows[0] is .Done(_) && rows[1] is .Unsure(_)
+            let second = gh_create(fx_found(), fx_place(), items, rows)?
+            let .Items(rows2) = second else { assert false; return }
+            assert core.Row.done(rows2[1].clone()).map({ move i => i.id }) == .Some(32)
+            assert wr_sent(GhAsked.asked()).len() == 3
+        }
+    }
+}
+
+test "labels that github gives back in another order are the same labels" {
+    let saved = fx_issue(7, "Fly", [("labels", fx_q("[{'name': 'bug'}, {'name': 'new'}, {'name': 'urgent'}]"))])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    routes.push(fx_on(core.Method.Patch, "/issues/7", saved, 200))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.tags(["urgent", "new", "bug"])]
+        let receipt = gh_update(fx_found(), wr_patch(edits, []))?
+        let .Item { notes, .. } = receipt else { assert false; return }
+        assert notes.is_empty()
+    }
+}
+
+test "the error of a reply without the issue has only words for the user" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    routes.push(fx_on(core.Method.Patch, "/issues/7", "{}", 200))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let got = try gh_update(fx_found(), wr_patch([core.FieldEdit.text(core.FIELD_TITLE, "Soar")], []))
+        let .Err(core.WriteError.Ado(error)) = got else { assert false; return }
+        assert error.hint == "saved, but the reply has no issue. Read it again"
+    }
+}

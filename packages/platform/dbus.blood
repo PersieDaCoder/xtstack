@@ -236,6 +236,9 @@ pub struct Message {
     pub serial: u32
     pub reply_serial: u32
     pub error_name: str
+    /// The object and the name of a signal.
+    pub path: str
+    pub member: str
     pub body: Vec<DVal>
 }
 
@@ -264,14 +267,15 @@ pub fn parse_message(move data: Vec<u8>) -> Message fails { DbusError } {
     let body_len = u32_at(data.view_of(), 4)
     let r = Reader { data: data.clone(), at: 12 }
     let fields = dec(mut r, "a(yv)")?
-    let out = Message { kind: kind, serial: serial, reply_serial: 0, error_name: "".clone(), body: [] }
+    let out = Message { kind: kind, serial: serial, reply_serial: 0, error_name: "".clone(), path: "".clone(), member: "".clone(), body: [] }
     let signature = "".clone()
     match fields {
         .Array(_, items) => {
             for f in items {
                 let (code, value) = field_of(f)
                 match value {
-                    .Text(s) => { if code == 4 { out.error_name = s } },
+                    .Text(s) => { if code == 4 { out.error_name = s } else if code == 3 { out.member = s } },
+                    .Path(p) => { if code == 1 { out.path = p } },
                     .Uint32(u) => { if code == 5 { out.reply_serial = u } },
                     .Signature(s) => { if code == 8 { signature = s } },
                     _ => {},
@@ -363,25 +367,56 @@ fn bus_sign_in(fd: std.os.Fd, uid: str) -> () needs { std.sys.Fs } fails { DbusE
     let _ = bus_call(fd, mut serial, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", [])?
 }
 
-/// Sends one method call and waits for its reply. `serial` counts the calls of one connection.
-pub fn bus_call(fd: std.os.Fd, mut serial: u32, dest: str, path: str, iface: str, member: str, body: [DVal]) -> Vec<DVal> needs { std.sys.Fs } fails { DbusError } {
+/// Sends one method call. `serial` counts the calls of one connection.
+fn bus_send(fd: std.os.Fd, mut serial: u32, dest: str, path: str, iface: str, member: str, body: [DVal]) -> () needs { std.sys.Fs } fails { DbusError } {
     serial += 1
     let bytes = method_call_bytes(serial, dest, path, iface, member, body)
     std.sys.Fs.write_all(fd, bytes) catch { e => fail DbusError { text: "the session bus did not take the call: $e" } }
+}
+
+/// Reads the next message from the bus.
+fn bus_next(fd: std.os.Fd) -> Message needs { std.sys.Fs } fails { DbusError } {
+    let head = read_exact(fd, 16)?
+    let fields_len = u32_at(head.view_of(), 12)
+    let pad = (8 - (16 + fields_len) % 8) % 8
+    let body_len = u32_at(head.view_of(), 4)
+    let rest = read_exact(fd, fields_len + pad + body_len)?
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(head.view_of())
+    data.push_bytes(rest.view_of())
+    parse_message(data.into_vec())?
+}
+
+/// Sends one method call and waits for its reply.
+pub fn bus_call(fd: std.os.Fd, mut serial: u32, dest: str, path: str, iface: str, member: str, body: [DVal]) -> Vec<DVal> needs { std.sys.Fs } fails { DbusError } {
+    bus_send(fd, mut serial, dest, path, iface, member, body)?
     loop {
-        let head = read_exact(fd, 16)?
-        let fields_len = u32_at(head.view_of(), 12)
-        let pad = (8 - (16 + fields_len) % 8) % 8
-        let body_len = u32_at(head.view_of(), 4)
-        let rest = read_exact(fd, fields_len + pad + body_len)?
-        let data = std.bytes.Bytes.new()
-        data.push_bytes(head.view_of())
-        data.push_bytes(rest.view_of())
-        let message = parse_message(data.into_vec())?
+        let message = bus_next(fd)?
         if message.kind == 3 && message.reply_serial == serial {
             fail DbusError { text: error_text(message.error_name, message.body) }
         }
         if message.kind == 2 && message.reply_serial == serial { return message.body }
+    }
+}
+
+/// Shows the window of a Secret Service prompt and waits until it ends. `false`: the user closed it without an answer.
+pub fn bus_prompt(fd: std.os.Fd, mut serial: u32, dest: str, prompt: str) -> bool needs { std.sys.Fs } fails { DbusError } {
+    let iface = "org.freedesktop.Secret.Prompt"
+    let rule = "type='signal',interface='$iface',member='Completed',path='$prompt'"
+    let _ = bus_call(fd, mut serial, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", [DVal.Text(rule)])?
+    // The end of the window can come before the reply to this call, so one loop reads both.
+    bus_send(fd, mut serial, dest, prompt, iface, "Prompt", [DVal.Text("".clone())])?
+    loop {
+        let message = bus_next(fd)?
+        if message.kind == 3 && message.reply_serial == serial {
+            fail DbusError { text: error_text(message.error_name, message.body) }
+        }
+        if message.kind == 4 && message.path == prompt && message.member == "Completed" {
+            return match message.body[0].clone() {
+                .Boolean(dismissed) => !dismissed,
+                _ => false,
+            }
+        }
     }
 }
 

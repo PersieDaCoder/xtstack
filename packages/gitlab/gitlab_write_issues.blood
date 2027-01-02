@@ -669,14 +669,14 @@ pub fn gl_check_new(new: core.NewItem) fails { core.WriteError } {
 }
 
 /// An issue made a short time ago with the same title and type, which is not one of those made already.
-pub fn gl_find_made(pen: Desk, new: core.NewItem, body: std.json.Value, made: Vec<u32>) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+pub fn gl_find_made(pen: Desk, new: core.NewItem, body: std.json.Value, made: [std.cell.Cell<u32>]) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
     let title = new.title.trim()
     let path = "/issues?scope=all&state=all&author_id=${pen.me.id}&created_after=${core.segment(gl_since_days(1))}&in=title&search=${core.segment(title)}"
     let found = gl_w(try pen.list(path, "look for the new issue"))?
     let kind = core.text_at(body.clone(), "/issue_type")
     for v in found {
         let id = core.number_at(v.clone(), "/iid") ?? 0
-        if core.text_at(v.clone(), "/title") == title && core.text_at(v.clone(), "/issue_type") == kind && !made.contains(id) {
+        if core.text_at(v.clone(), "/title") == title && core.text_at(v.clone(), "/issue_type") == kind && !core.was_made(made, id) {
             return gl_work_item(pen.clone(), v)
         }
     }
@@ -720,27 +720,23 @@ pub fn gl_create(pen: Desk, items: Vec<core.NewItem>, before: Vec<core.Row<core.
         let body = gl_new_body(pen.clone(), n.clone())?
         work.push((n.clone(), body))
     }
-    let made: Vec<u32> = []
-    for r in before.clone() {
-        match core.Row.done(r) {
-            .Some(i) => made.push(i.id),
-            .None => {}
-        }
-    }
-    let rows = core.each(work.clone(), before.clone(), { w => try gl_create_lost(pen.clone(), w.0.clone(), w.1.clone(), made.clone()) }, { w => try gl_create_send(pen.clone(), w.0.clone(), w.1.clone()) })?
+    let made = core.made_ids(work.len(), before)
+    let rows = core.each(work.clone(), before.clone(), { w => try gl_create_lost(pen.clone(), w.0.clone(), w.1.clone(), made) }, { w => try gl_create_send(pen.clone(), w.0.clone(), w.1.clone(), made) })?
     core.Receipt.Items(rows)
 }
 
 /// The lost-row check of a new issue: the issue made recently, when it is there.
-/// The send of a new issue.
-/// The lost-row check of a new issue: the issue made recently, when it is there.
-pub fn gl_create_lost(pen: Desk, new: core.NewItem, body: std.json.Value, made: Vec<u32>) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
-    gl_find_made(pen, new, body, made)?
+pub fn gl_create_lost(pen: Desk, new: core.NewItem, body: std.json.Value, made: [std.cell.Cell<u32>]) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    let found = gl_find_made(pen, new, body, made)?
+    if found is .Some(item) { core.note_made(made, item.id) }
+    found
 }
 
 /// The send of a new issue.
-pub fn gl_create_send(pen: Desk, new: core.NewItem, body: std.json.Value) -> core.WorkItem needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
-    gl_create_one(pen, new, body.clone())?
+pub fn gl_create_send(pen: Desk, new: core.NewItem, body: std.json.Value, made: [std.cell.Cell<u32>]) -> core.WorkItem needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let item = gl_create_one(pen, new, body.clone())?
+    core.note_made(made, item.id)
+    item
 }
 
 /// A comment on an issue, from the text of the editor.
@@ -821,16 +817,19 @@ pub fn gl_upload(pen: Desk, file: core.Upload) -> core.FileRef needs { core.Web 
 pub fn gl_attach(pen: Desk, spot: core.Spot, rev: u32, move files: Vec<core.Upload>) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
     if files.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
     for f in files.clone() { gl_plan_unit(try core.check_file(f))? }
-    let done: Vec<core.Upload> = []
-    for f in files.clone() {
-        let saved = match try gl_upload(pen.clone(), f.clone()) {
+    // Each file that was sent gets its address. A failure gives back all files, so none is lost.
+    let list = files.clone()
+    let at: u64 = 0
+    while at < list.len() {
+        let saved = match try gl_upload(pen.clone(), list[at].clone()) {
             .Ok(s) => s,
-            .Err(cause) => fail core.WriteError.NotAttached { files: done.clone(), cause: cause },
+            .Err(cause) => fail core.WriteError.NotAttached { files: list.clone(), cause: cause },
         }
-        done.push(core.Upload { name: f.name.clone(), bytes: f.bytes.clone(), url: Option.Some(saved.url.clone()) })
+        list[at] = core.Upload { name: list[at].name.clone(), bytes: list[at].bytes.clone(), url: Option.Some(saved.url.clone()) }
+        at += 1
     }
     let links: Vec<core.LinkEdit> = []
-    for f in done.clone() {
+    for f in list.clone() {
         match f.url.clone() {
             .Some(u) => links.push(core.LinkEdit.File { url: u, name: f.name.clone() }),
             .None => {}
@@ -839,6 +838,6 @@ pub fn gl_attach(pen: Desk, spot: core.Spot, rev: u32, move files: Vec<core.Uplo
     let patch = core.ItemPatch { place: spot.place.clone(), id: spot.id, rev: rev, edits: [], links: links }
     match try gl_update(pen, patch) {
         .Ok(r) => r,
-        .Err(cause) => fail core.WriteError.NotAttached { files: done, cause: cause },
+        .Err(cause) => fail core.WriteError.NotAttached { files: list, cause: cause },
     }
 }

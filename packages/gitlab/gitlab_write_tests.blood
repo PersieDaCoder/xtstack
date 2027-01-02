@@ -346,3 +346,42 @@ test "an issue is never deleted for good" {
         assert core.FakeWeb.asked().is_empty()
     }
 }
+
+test "a failed upload keeps every file, with the address of those that were sent" {
+    let bytes: Vec<u8> = [80]
+    let files: Vec<core.Upload> = [core.Upload { name: "a.png", bytes: bytes.clone(), url: .None }, core.Upload { name: "b.png", bytes: bytes.clone(), url: .None }, core.Upload { name: "c.png", bytes: bytes.clone(), url: .None }]
+    let replies: Vec<core.FakeReply> = [gl_t_ok("{\"url\": \"/uploads/abc/a.png\"}"), gl_t_status(500)]
+    provide { core.Web.Fake(replies, gl_t_signed()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let failed: Result<core.Receipt, core.WriteError> = gl_mr_write(core.Write.AttachFiles { spot: gl_w_spot(5), rev: GL_T_REV, files: files })
+        let .Err(.NotAttached { files: kept, .. }) = failed else { assert false; return }
+        assert kept.len() == 3
+        assert kept[0].url == .Some("https://git.example.org/team/apps/web/uploads/abc/a.png")
+        assert kept[1].name == "b.png" && kept[1].url is .None && kept[2].name == "c.png"
+    }
+}
+
+test "a lost new issue is not one that this run made or found" {
+    let items: Vec<core.NewItem> = [gl_w_new_item("One"), gl_w_new_item("One")]
+    let found = gl_t_with(gl_t_issue(40), "\"title\": \"One\", \"issue_type\": \"incident\"")
+    // The first row was refused before, the second one got no answer: the first is made now.
+    let failed: core.Row<core.WorkItem> = core.Row.Failed(core.WriteError.Setup("no"))
+    let unsure: core.Row<core.WorkItem> = core.Row.Unsure(core.WriteError.Setup("lost"))
+    let replies: Vec<core.FakeReply> = [gl_t_ok(found.clone()), gl_t_ok(gl_t_with(gl_t_issue(41), "\"title\": \"One\""))]
+    let listed = gl_t_signed()
+    listed.push(gl_t_route("/issues?scope=all&state=all&author_id=7", "[${found}]"))
+    provide { core.Web.Fake(replies, listed.clone()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let got = gl_mr_write(core.Write.Create { place: gl_t_place(), items: items.clone(), before: [failed, unsure.clone()] })?
+        let .Items(rows) = got else { assert false; return }
+        assert core.Row.done(rows[1].clone()).map({ move i => i.id }) == .Some(41)
+        assert gl_mr_sent().len() == 2
+    }
+    // Two lost rows: one issue answers only one of them.
+    let second: Vec<core.FakeReply> = [gl_t_ok(gl_t_with(gl_t_issue(41), "\"title\": \"One\""))]
+    provide { core.Web.Fake(second, listed), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let got = gl_mr_write(core.Write.Create { place: gl_t_place(), items: items, before: [unsure.clone(), unsure.clone()] })?
+        let .Items(rows) = got else { assert false; return }
+        assert core.Row.done(rows[0].clone()).map({ move i => i.id }) == .Some(40)
+        assert core.Row.done(rows[1].clone()).map({ move i => i.id }) == .Some(41)
+        assert gl_mr_sent().len() == 1
+    }
+}

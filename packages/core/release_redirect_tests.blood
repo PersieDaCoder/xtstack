@@ -1,0 +1,88 @@
+/// The two requests of a release follow the redirects of GitHub. The stub client answers; nothing is sent.
+namespace core
+
+priv const REDIRECT_ASSET: str = "https://github.com/PersieDaCoder/xtstack/releases/download/v9.0.0/SHA256SUMS"
+priv const REDIRECT_HOST: str = "https://objects.example.test/file"
+
+priv fn redirect_to(from: str, to: str) -> http.StubRoute {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", to) ?? ()
+    http.StubRoute.ok(.Get, http.StubMatch.Url { url: from.clone() }, 302u16, move headers, [])
+}
+
+priv fn redirect_reply(url: str, body: str) -> http.StubRoute {
+    http.StubRoute.text(.Get, http.StubMatch.Url { url: url.clone() }, 200u16, body)
+}
+
+priv fn redirect_sums() -> Result<str, Problem> needs { Web } {
+    try fetch_checksums(Asset { name: "SHA256SUMS", url: REDIRECT_ASSET, size: 10 })
+}
+
+test "the checksums are read behind a redirect, with no token" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.SystemFs,
+        http.Client.Stub(http.ClientStubConfig.empty()), Web.Live,
+    } {
+        http.ClientStubCtrl.add_route(redirect_to(REDIRECT_ASSET, REDIRECT_HOST))
+        http.ClientStubCtrl.add_route(redirect_reply(REDIRECT_HOST, "the sums"))
+        assert redirect_sums().ok() == .Some("the sums")
+        let asked = http.ClientStubCtrl.requests()
+        assert asked.len() == 2
+        for one in asked { assert !one.headers.contains("Authorization") }
+    }
+}
+
+test "the update package is downloaded behind a redirect" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.SystemFs,
+        http.Client.Stub(http.ClientStubConfig.empty()), Web.Live,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-redirect")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dest = std.path.join(dir.path(), "xtstack.zip")
+        http.ClientStubCtrl.add_route(redirect_to("https://example.test/xtstack.zip", REDIRECT_HOST))
+        http.ClientStubCtrl.add_route(redirect_reply(REDIRECT_HOST, "the package"))
+        let done = try download_verified("https://example.test/xtstack.zip", sha256_hex(std.bytes.of_str("the package")), dest, 1000000u64)
+        assert done.is_ok()
+        assert std.sys.Fs.read_text(dest)? == "the package"
+        // The package is large, so its download has ten minutes.
+        assert http.ClientStubCtrl.requests()[0].timeout.total_ms == 600000
+    }
+}
+
+test "a release request follows ten redirects and no more" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.SystemFs,
+        http.Client.Stub(http.ClientStubConfig.empty()), Web.Live,
+    } {
+        let from = REDIRECT_ASSET.clone()
+        for i in 0..10 {
+            let next = "https://objects.example.test/hop$i"
+            http.ClientStubCtrl.add_route(redirect_to(from, next))
+            from = next.clone()
+        }
+        http.ClientStubCtrl.add_route(redirect_reply(from, "the sums"))
+        assert redirect_sums().ok() == .Some("the sums")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.add_route(redirect_to(REDIRECT_ASSET, REDIRECT_ASSET))
+        let .Err(problem) = redirect_sums() else { assert false; return }
+        assert problem.text.starts_with("could not read the release checksums (")
+        assert http.ClientStubCtrl.request_count() == 11
+    }
+}
+
+test "a redirect to a plain address is refused, and other requests follow none" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.SystemFs,
+        http.Client.Stub(http.ClientStubConfig.empty()), Web.Live,
+    } {
+        http.ClientStubCtrl.add_route(redirect_to(REDIRECT_ASSET, "http://objects.example.test/file"))
+        assert redirect_sums().is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_requests()
+        let reply = Web.send(HttpRequest { method: .Get, url: REDIRECT_ASSET, headers: [], max_bytes: 100 })?
+        assert reply.status == 302
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

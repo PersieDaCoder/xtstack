@@ -287,32 +287,19 @@ priv fn gui_bundle_of(app: str) -> Option<str> {
     .None
 }
 
-/// A text as one PowerShell string: in single quotes, with each quote doubled.
-priv fn gui_ps_quote(text: str) -> str {
-    "'${text.replace("'", "''")}'"
-}
-
-/// Starts a program without waiting for it, with no input and no output, and it goes on after this command ends. Like
-/// the helper of the updater: the shell returns at once, and on Windows PowerShell starts the program hidden.
+/// Starts a program without waiting for it, as the Rust program does: with no input and no output, and on its own,
+/// so it is not in the process group (on Windows, the console) of this command and goes on after it ends.
 priv fn gui_spawn(program: str, args: Vec<str>) -> () needs { std.sys.Process } fails { core.Problem } {
-    let cmd = std.sys.command(if std.os.target() is .Windows { "powershell.exe" } else { "/bin/sh" })
-    if std.os.target() is .Windows {
-        let quoted: Vec<str> = []
-        for a in args {
-            quoted.push(gui_ps_quote(a))
-        }
-        cmd.args = ["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath ${gui_ps_quote(program)} -ArgumentList @(${std.text.join(quoted, ",")}) -WindowStyle Hidden"].to_vec()
-    } else {
-        let words: Vec<str> = ["-c", "\"$0\" \"$@\" >/dev/null 2>&1 </dev/null &", program.clone()].to_vec()
-        words.append_move(args.clone())
-        cmd.args = words
-    }
-    let out = std.sys.Process.run_status(cmd) catch { e => fail core.Problem { text: "XTStack did not start: ${e}" } }
-    if !(match out.status {
-        .Code { code } => code == 0,
-        _ => false,
-    }) {
-        fail core.Problem { text: "XTStack did not start." }
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let alone = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: false, detached: true }
+    let child = std.sys.spawn_io(cmd, alone) catch { std.sys.IoError { kind, .. } => fail core.Problem { text: "XTStack did not start: ${file_reason(kind)}" } }
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => {},
+        .Err(std.sys.IoDetachError { child: left, error: _ }) => {
+            std.sys.IoChild.abort(move left)
+            fail core.Problem { text: "XTStack did not start." }
+        },
     }
 }
 
@@ -425,4 +412,36 @@ test "the summary of a work view names the screen, the rows and the sort" {
 
 test "a sort act keeps its column and direction" {
     assert gui_act(GuiCmd.Sort { column: "changed", desc: true })? == core.GuiAct.Sort { column: "changed", down: true }
+}
+
+test "a started program is on its own, in a process group that it leads" {
+    // Windows has no process groups and no /bin/sh.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gui-spawn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let out: str = std.path.join(dir.path(), "ids")
+        gui_spawn("/bin/sh", ["-c", "echo text; ps -o pgid= -p $$$$ > \"$0.part\"; echo $$$$ >> \"$0.part\"; mv \"$0.part\" \"$0\"", out.clone()].to_vec())?
+        let timer = std.time.Timer.start()
+        while !std.sys.Fs.exists(out.clone())? && timer.elapsed_ms() < 10000 {
+            std.time.sleep(std.time.millis(20))
+        }
+        let ids: str = std.sys.Fs.read_text(out)?
+        let lines: Vec<str> = ids.trim().lines()
+        assert lines.len() == 2 && lines[0].trim() == lines[1].trim()
+    }
+}
+
+test "a program that is not there is told to the user" {
+    // Windows words this error in its own way.
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let said: str = try {
+            gui_spawn("/no/such/xtstack-gui", Vec.new<str>())?
+            ""
+        } catch {
+            core.Problem { text } => text,
+        }
+        assert said == "XTStack did not start: No such file or directory (os error 2)"
+    }
 }

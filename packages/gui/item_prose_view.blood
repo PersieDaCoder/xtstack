@@ -64,7 +64,7 @@ pub fn item_blocks(s: App, cx: Cx, mut v: ui.View<Msg>, key: str, source: str) {
                 },
                 .Image { src, alt } => {
                     if s.picture(src) is .Some(p) {
-                        item_picture(mut v, name, p, 640.0, 420.0, alt, cx.theme)
+                        item_picture(s, mut v, name, src, p, 640.0, 420.0, alt, cx.theme)
                     } else {
                         kit.note(mut v, name, "Picture: ${alt}", cx.theme)
                     }
@@ -87,12 +87,22 @@ pub fn item_blocks(s: App, cx: Cx, mut v: ui.View<Msg>, key: str, source: str) {
     })
 }
 
-/// A run of text with one look.
+/// A run of text with one look, or a picture: `shot` is then its id, and `w` by `h` its size.
 priv struct ItemRun {
     priv text: str
     priv bold: bool
     priv code: bool
     priv link: bool
+    priv shot: str = ""
+    priv w: f32 = 0.0
+    priv h: f32 = 0.0
+}
+
+/// The height of a row of runs: the line, or the highest picture in it.
+priv fn item_row_height(row: [ItemRun], line: f32) -> f32 {
+    let height = line
+    for run in row { height = std.f32.max(height, run.h) }
+    height
 }
 
 priv fn item_run_font(size: f32, line: f32, bold: bool, code: bool) -> ui.Font {
@@ -101,12 +111,18 @@ priv fn item_run_font(size: f32, line: f32, bold: bool, code: bool) -> ui.Font {
 }
 
 /// Splits the cells of one block into the rows that fit `width`, each row a list of runs.
-priv fn item_block_rows(mut v: ui.View<Msg>, block: kit.RichBlock, size: f32, line: f32, heading: bool, width: f32) -> Vec<Vec<ItemRun>> {
+priv fn item_block_rows(s: App, mut v: ui.View<Msg>, block: kit.RichBlock, size: f32, line: f32, heading: bool, width: f32) -> Vec<Vec<ItemRun>> {
     // Words, each with its look; a space stays with the word before it.
     let words: Vec<ItemRun> = []
     let open = false
     for cell in block.cells.clone() {
         let atom = kit.rich_is_atom(cell.clone())
+        if atom && s.picture(cell.pill) is .Some(p) {
+            let (w, h) = picture_size(p, std.f32.min(320.0, width), 200.0)
+            words.push(ItemRun { text: cell.label.clone(), bold: false, code: false, link: false, shot: cell.pill.clone(), w, h })
+            open = false
+            continue
+        }
         let piece = if atom { cell.label.clone() } else { cell.ch.clone() }
         let bold = heading || cell.marks.bold
         let code = cell.marks.code
@@ -128,8 +144,9 @@ priv fn item_block_rows(mut v: ui.View<Msg>, block: kit.RichBlock, size: f32, li
     let used: f32 = 0.0
     for word in words {
         let font = item_run_font(size, line, word.bold, word.code)
-        let wide = kit.measure(mut v, word.text.clone(), font)
-        let bare = kit.measure(mut v, word.text.trim().clone(), font)
+        let pictured = !word.shot.is_empty()
+        let wide = if pictured { word.w } else { kit.measure(mut v, word.text.clone(), font) }
+        let bare = if pictured { word.w } else { kit.measure(mut v, word.text.trim().clone(), font) }
         if used > 0.0 && used + bare > width {
             rows.push(row.clone())
             row = []
@@ -137,7 +154,7 @@ priv fn item_block_rows(mut v: ui.View<Msg>, block: kit.RichBlock, size: f32, li
         }
         used += wide
         let n = row.len()
-        if n > 0 && row[n - 1].bold == word.bold && row[n - 1].code == word.code && row[n - 1].link == word.link {
+        if n > 0 && !pictured && row[n - 1].shot.is_empty() && row[n - 1].bold == word.bold && row[n - 1].code == word.code && row[n - 1].link == word.link {
             let last = row[n - 1].clone()
             let text = last.text.clone()
             text.push(word.text.clone())
@@ -162,7 +179,7 @@ pub fn item_has_formats(d: kit.RichDoc) -> bool {
 }
 
 /// The text of a document with its formats, as the editor of the Rust app draws it.
-priv fn item_rich_lines(cx: Cx, mut v: ui.View<Msg>, doc: kit.RichDoc, width: f32) {
+priv fn item_rich_lines(s: App, cx: Cx, mut v: ui.View<Msg>, doc: kit.RichDoc, width: f32) {
     let t = cx.theme.tone
     let number: u64 = 0
     for b in 0..doc.blocks.len() {
@@ -190,10 +207,10 @@ priv fn item_rich_lines(cx: Cx, mut v: ui.View<Msg>, doc: kit.RichDoc, width: f3
         }
         if numbered { number += 1 } else { number = 0 }
         let line = 22.0 * size / 14.0
-        let rows = item_block_rows(mut v, block.clone(), size, line, heading, width - indent)
+        let rows = item_block_rows(s, mut v, block.clone(), size, line, heading, width - indent)
         v.col("line-${b}", ui.Box { w: .Fill, h: .Hug }, |mut v| {
             for r in 0..rows.len() {
-                v.row("row-${r}", ui.Box { w: .Fill, h: .Fixed { pt: line }, align: .Center }, |mut v| {
+                v.row("row-${r}", ui.Box { w: .Fill, h: .Fixed { pt: item_row_height(rows[r], line) }, align: .Center }, |mut v| {
                     if indent > 0.0 {
                         v.row("indent", ui.Box { w: .Fixed { pt: indent }, h: .Fill, align: .Center, justify: .End }, |mut v| {
                             if bullet && r == 0 && !block.soft {
@@ -208,6 +225,10 @@ priv fn item_rich_lines(cx: Cx, mut v: ui.View<Msg>, doc: kit.RichDoc, width: f3
                     }
                     for i in 0..rows[r].len() {
                         let run = rows[r][i].clone()
+                        if s.picture(run.shot) is .Some(p) {
+                            item_picture(s, mut v, "run-${i}", run.shot, p, run.w, run.h, run.text, cx.theme)
+                            continue
+                        }
                         item_word(mut v, "run-${i}", run.text.clone(), item_run_font(size, line, run.bold, run.code), if run.link { t.marker } else { t.ink })
                     }
                 })
@@ -217,7 +238,7 @@ priv fn item_rich_lines(cx: Cx, mut v: ui.View<Msg>, doc: kit.RichDoc, width: f3
 }
 
 /// The height of the drawn lines of a document.
-priv fn item_rich_height(mut v: ui.View<Msg>, doc: kit.RichDoc, width: f32) -> f32 {
+priv fn item_rich_height(s: App, mut v: ui.View<Msg>, doc: kit.RichDoc, width: f32) -> f32 {
     let height: f32 = 0.0
     for block in doc.blocks.clone() {
         let size: f32 = match block.kind {
@@ -232,7 +253,7 @@ priv fn item_rich_height(mut v: ui.View<Msg>, doc: kit.RichDoc, width: f32) -> f
         }
         let heading = if block.kind is .Heading(_) { true } else { false }
         let line = 22.0 * size / 14.0
-        height += item_block_rows(mut v, block.clone(), size, line, heading, width - indent).len().to_f32() * line
+        for row in item_block_rows(s, mut v, block.clone(), size, line, heading, width - indent) { height += item_row_height(row, line) }
     }
     height
 }
@@ -272,7 +293,7 @@ pub fn item_pad(s: App, cx: Cx, mut v: ui.View<Msg>, pad: Pad, key: str, name: s
         let drawn = !focused && item_has_formats(doc.clone())
         let lines = std.num.clamp(item_wrapped_rows(mut v, text.clone(), font, inner), 1u64, max)
         let shown: f32 = if drawn {
-            std.f32.max(item_rich_height(mut v, doc.clone(), inner), min.to_f32() * 22.0)
+            std.f32.max(item_rich_height(s, mut v, doc.clone(), inner), min.to_f32() * 22.0)
         } else {
             std.num.max(lines, min).to_f32() * 22.0
         }
@@ -280,7 +301,7 @@ pub fn item_pad(s: App, cx: Cx, mut v: ui.View<Msg>, pad: Pad, key: str, name: s
         if drawn {
             v.stack("${key}-box", ui.Box { w: .Fill, h: .Fixed { pt: shown + 20.0 } }, |mut v| {
                 v.col("drawn", ui.Box { style: box, w: .Fill, h: .Fill, pad: ui.Insets.all(10.0) }, |mut v| {
-                    item_rich_lines(cx, mut v, doc.clone(), inner)
+                    item_rich_lines(s, cx, mut v, doc.clone(), inner)
                 })
                 let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW })
                 v.button_box(key, "", .Fill, .Fill, press, item_msg(.PadOpen(pad)))
@@ -454,16 +475,6 @@ pub fn item_body(s: App, cx: Cx, mut v: ui.View<Msg>, which: Body, key: str, sou
 /// The picture of a Markdown text, at its own size up to the width of the text. False when the app does not have it.
 pub fn prose_picture(s: App, cx: Cx, mut v: ui.View<Msg>, key: str, src: str, alt: str, width: f32) -> bool {
     let .Some(p) = s.picture(src) else { return false }
-    item_picture(mut v, key, p, width, 100000.0, alt, cx.theme)
+    item_picture(s, mut v, key, src, p, width, 100000.0, alt, cx.theme)
     true
-}
-
-/// A picture that fits in `width` by `height`, never larger than it is.
-pub fn item_picture(mut v: ui.View<Msg>, key: str, p: Picture, width: f32, height: f32, name: str, theme: kit.Theme) {
-    let w = std.f32.max(p.w.to_f32(), 1.0)
-    let h = std.f32.max(p.h.to_f32(), 1.0)
-    let scale = std.f32.min(std.f32.min(width / w, height / h), 1.0)
-    let st = v.style(ui.Style { bg: .Some(theme.tone.panel) })
-    v.rect(key, ui.Box { style: st, w: .Fixed { pt: std.f32.max(w * scale, 1.0) }, h: .Fixed { pt: std.f32.max(h * scale, 1.0) } })
-    v.describe_label(if name.is_empty() { "Picture" } else { name })
 }

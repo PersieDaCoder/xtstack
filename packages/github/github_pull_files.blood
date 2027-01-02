@@ -1,6 +1,5 @@
 // The changed files of a pull request of GitHub, with the text before and after.
-// Ported from `github_pull_files.rs`. The file reads run one after the other, in the order of the list:
-// the Rust code reads them in parallel with a shared byte counter, and this keeps the same limit.
+// Ported from `github_pull_files.rs`. The files are read at the same time and share one byte counter.
 namespace github
 
 /// GitHub compares at most so many files.
@@ -12,43 +11,49 @@ priv enum GhContent {
 }
 
 /// One side of a file. A picture and a file that is too large have no text. `total` is the bytes read so far.
-priv fn gh_content(hub: Hub, path: str, commit: str, limits: core.Limits, total: u64) -> (GhContent, u64) needs { core.Web } {
-    if total >= limits.max_total_bytes {
-        return (GhContent.Not("total size limit reached, not loaded"), total)
+priv fn gh_content(hub: Hub, path: str, commit: str, limits: core.Limits, total: std.sync.Atomic<u64>) -> GhContent needs { core.Web } {
+    if total.load(.Relaxed) >= limits.max_total_bytes {
+        return GhContent.Not("total size limit reached, not loaded")
     }
     let client = core.RestClient.with_header(hub.client.clone(), "Accept", "application/vnd.github.raw+json")
     let address = Hub.at(hub.clone(), "/contents/${gh_branch_path(path)}?ref=${core.segment(commit)}")
     let got: Result<Option<Vec<u8>>, core.AdoError> = try core.RestClient.bytes(client, address, limits.max_file_bytes, "read file content")
     match got {
         .Ok(found) => match found {
-            .None => (GhContent.Not("larger than ${limits.max_file_bytes / 1024} KB, not shown"), total),
+            .None => GhContent.Not("larger than ${limits.max_file_bytes / 1024} KB, not shown"),
             .Some(bytes) => {
-                let grown = total + bytes.len()
+                let _ = total.fetch_add(bytes.len(), .Relaxed)
                 let has_nul = bytes.any({ b => b == 0 })
                 let words: Option<str> = if has_nul { .None } else { try std.text.from_utf8_slice(bytes) }
                 match words {
-                    .Some(text) => (GhContent.Text(text), grown),
-                    .None => (GhContent.Not("binary file, not shown"), grown),
+                    .Some(text) => GhContent.Text(text),
+                    .None => GhContent.Not("binary file, not shown"),
                 }
             }
         },
-        .Err(error) => (GhContent.Not(core.AdoError.text(error)), total),
+        .Err(error) => GhContent.Not(core.AdoError.text(error)),
     }
 }
 
+/// The two sides of one changed file, with its path.
+priv fn gh_sides(hub: Hub, row: std.json.Value, base: str, new: str, limits: core.Limits, total: std.sync.Atomic<u64>) -> (str, GhContent, GhContent) needs { core.Web } {
+    let path = core.text_at(row.clone(), "/filename")
+    let status = core.text_at(row.clone(), "/status")
+    let previous = core.text_at(row.clone(), "/previous_filename")
+    let before = if previous.is_empty() { path.clone() } else { previous }
+    let left = if status == "added" { GhContent.Text("") } else { gh_content(hub.clone(), before, base, limits.clone(), total) }
+    let right = if status == "removed" { GhContent.Text("") } else { gh_content(hub.clone(), path.clone(), new, limits.clone(), total) }
+    (path, left, right)
+}
+
 /// The changed files between two commits. Ported from `files`.
-priv fn gh_files(hub: Hub, rows: [std.json.Value], base: str, new: str, limits: core.Limits, move notes: Vec<str>) -> (Vec<core.ChangedFile>, Vec<str>) needs { core.Web } {
+priv fn gh_files(hub: Hub, rows: [std.json.Value], base: str, new: str, limits: core.Limits, move notes: Vec<str>) -> (Vec<core.ChangedFile>, Vec<str>) needs { core.Web, std.tasks.Tasks } {
+    let total = std.sync.Atomic.new(0u64)
+    let read = std.tasks.for_n_bounded(rows.len(), core.WIDTH) { i => gh_sides(hub.clone(), rows[i].clone(), base, new, limits.clone(), total) }
     let out: Vec<core.ChangedFile> = []
-    let total: u64 = 0
     let extra_notes: Vec<str> = []
-    for row in rows {
-        let path = core.text_at(row.clone(), "/filename")
-        let status = core.text_at(row.clone(), "/status")
-        let previous = core.text_at(row.clone(), "/previous_filename")
-        let before = if previous.is_empty() { path.clone() } else { previous }
-        let (left, after_left) = if status == "added" { (GhContent.Text(""), total) } else { gh_content(hub.clone(), before, base, limits.clone(), total) }
-        let (right, after_right) = if status == "removed" { (GhContent.Text(""), after_left) } else { gh_content(hub.clone(), path.clone(), new, limits.clone(), after_left) }
-        total = after_right
+    for i in 0..read.len() {
+        let (path, left, right) = read[i].clone()
         match (left, right) {
             (GhContent.Text(old_text), GhContent.Text(new_text)) => out.push(core.ChangedFile { path: path, old_text: old_text, new_text: new_text }),
             (GhContent.Not(why), _) => {
@@ -72,7 +77,7 @@ priv fn gh_commit_at(hub: Hub, now: GhNow, id: u32) -> str fails { core.AdoError
     for p in now.pushes.clone() {
         if p.id == id { return p.commit.clone() }
     }
-    fail core.RestClient.error(hub.client.clone(), core.ErrorKind.NotFound, "compare pushes", "this push is gone after a force push. core.Read all changes again")
+    fail core.RestClient.error(hub.client.clone(), core.ErrorKind.NotFound, "compare pushes", "this push is gone after a force push. Read all changes again")
 }
 
 /// The changes of the pull request, or of two of its pushes. Ported from `detail`.

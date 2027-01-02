@@ -488,15 +488,63 @@ test "a check of a PAT always reaches the server" {
 test "a run takes the file lock of the book, and works again once it is released" {
     provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
         std.sys.Fs.make_dir_all("/app")?
-        let held = std.sys.Fs.lock_path(DESK_FILE)?
+        // The file that the Rust app locks, so that the two wait for each other.
+        let held = std.sys.Fs.open("/app/accounts.lock", .ReadWriteCreate)?
+        assert (try std.sys.Fs.lock(held, .Exclusive)) is .Ok(_)
         let refused: Result<Done, Trouble> = try Desk.run(Order.Load)
         if refused is .Err(t) {
             assert t.cause.contains("cannot lock")
         } else {
             assert false
         }
-        std.sys.Fs.Lock.release(held)
+        std.sys.Fs.close(held)?
         let ok: Result<Done, Trouble> = try Desk.run(Order.Load)
         assert ok is .Ok(_)
     }
+}
+
+/// What the vault with room for one token still holds.
+pub shareable service OneVault {
+    fn kept() -> Vec<str>
+}
+
+/// A vault with room for one token: it refuses to save a second name.
+pub layer Vault.One: Vault, OneVault {
+    let state: std.sync.Mutex<VaultState> = std.sync.Mutex.new(VaultState { kept: [], locked: false })
+
+    fn read_secret(name: str) -> Option<Secret> fails { VaultError } { .None }
+
+    fn write_secret(name: str, secret: Secret) fails { VaultError } {
+        if (state.with { mut s => !s.kept.is_empty() }) { fail VaultError { reason: "the store is full" } }
+        state.with { mut s => s.kept.push(Kept { name: name.clone(), token: secret.clone() }) }
+    }
+
+    fn delete_secret(name: str) fails { VaultError } { state.with { mut s => s.kept.retain { k => k.name != name } } }
+
+    fn kept() -> Vec<str> {
+        let out: Vec<str> = []
+        state.with { mut s => for k in s.kept { out.push(k.name.clone()) } }
+        out
+    }
+}
+
+test "an import that cannot save a token takes back the ones it saved" {
+    provide { Web.Scripted(azure_routes()), Vault.One, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .Some("/old.json")) } {
+        std.sys.Fs.write("/old.json", std.bytes.of_str(OLD_TENANTS))?
+        let refused: Result<Done, Trouble> = try Desk.run(Order.Import)
+        if refused is .Err(t) {
+            assert t.cause == "The $STORE did not save the PAT: the store is full"
+            assert t.fix == "Unlock the $STORE and try again."
+        } else {
+            assert false
+        }
+        assert OneVault.kept().is_empty()
+    }
+}
+
+test "the credential store is named as the system names it" {
+    assert store_name(.MacOs) == "credential file"
+    assert store_name(.Windows) == "Windows Credential Manager"
+    assert store_name(.Linux) == "system keyring"
+    assert STORE == store_name(std.os.target())
 }

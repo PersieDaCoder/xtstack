@@ -19,6 +19,8 @@ pub struct HttpRequest {
     pub headers: Vec<Header>
     pub body: Option<Vec<u8>> = .None
     pub max_bytes: u64
+    /// How many redirects `Web.Live` follows. It never goes from https to http. A request with redirects carries no token.
+    pub redirects: u32 = 0
 }
 
 /// The value of the first header with this name.
@@ -119,6 +121,8 @@ priv struct LiveState { memos: Vec<Memo> = [], waits: Vec<AskedWait> = [] }
 /// A body that grows by 64 KiB each second is the slowest one that is still good.
 priv const SLOWEST_UPLOAD: u64 = 65536
 
+priv const DOWNLOAD_MS: u64 = 600000
+
 priv fn reason_of(e: http.ClientError) -> str { e.describe() }
 
 priv fn to_http(m: Method) -> http.Method {
@@ -164,6 +168,11 @@ priv fn send_live(request: HttpRequest) -> HttpResponse needs { http.Client } fa
     }
 }
 
+priv fn send_following(request: HttpRequest) -> HttpResponse needs { http.Client } fails { SendError } {
+    if request.redirects == 0 { return send_live(request)? }
+    provide { http.Client.Redirects(http.RedirectConfig { max_redirects: request.redirects }) } { send_live(request)? }
+}
+
 /// Writes the body to `dest` as it comes, and hashes it. A body over `max_bytes` stops the copy with `too_large` set.
 priv fn stream_to_file(mut handle: http.BodyHandle, dest: str, status: u16, max_bytes: u64) -> DownloadReply needs { http.Client, std.sys.Fs } fails { SendError } {
     let fd = std.sys.Fs.open(dest, std.sys.OpenHow.Truncate) catch {
@@ -194,11 +203,10 @@ priv fn stream_to_file(mut handle: http.BodyHandle, dest: str, status: u16, max_
     }
 }
 
-/// A download with the limits of `send_live`. The file is removed when the body is too large.
+/// A download may take ten minutes. The file is removed when the body is too large.
 priv fn download_live(request: HttpRequest, dest: str, max_bytes: u64) -> DownloadReply needs { http.Client, std.sys.Fs } fails { SendError } {
     try {
-        let size = if request.body is .Some(b) { b.len() } else { 0 }
-        let total = (60 + size / SLOWEST_UPLOAD) * 1000
+        let total = DOWNLOAD_MS
         let r = http.ClientRequest.new(to_http(request.method), request.url)
             .with_timeout(http.ClientTimeout { total_ms: total, headers_ms: total })
             .with_max_response_bytes(max_bytes + 1)
@@ -233,14 +241,19 @@ priv fn download_live(request: HttpRequest, dest: str, max_bytes: u64) -> Downlo
     }
 }
 
+priv fn download_following(request: HttpRequest, dest: str, max_bytes: u64) -> DownloadReply needs { http.Client, std.sys.Fs } fails { SendError } {
+    if request.redirects == 0 { return download_live(request, dest, max_bytes)? }
+    provide { http.Client.Redirects(http.RedirectConfig { max_redirects: request.redirects }) } { download_live(request, dest, max_bytes)? }
+}
+
 priv fn live_state() -> std.sync.Mutex<LiveState> { std.sync.Mutex.new(LiveState {}) }
 
 pub layer Web.Live: Web needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let state: std.sync.Mutex<LiveState> = live_state()
 
-    fn send(request: HttpRequest) -> HttpResponse fails { SendError } { send_live(request)? }
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } { send_following(request)? }
 
-    fn download(request: HttpRequest, dest: str, max_bytes: u64) -> DownloadReply fails { SendError } { download_live(request, dest, max_bytes)? }
+    fn download(request: HttpRequest, dest: str, max_bytes: u64) -> DownloadReply fails { SendError } { download_following(request, dest, max_bytes)? }
 
     fn pause(seconds: u64) { std.time.sleep(std.time.seconds(seconds.to_i64())) }
 
