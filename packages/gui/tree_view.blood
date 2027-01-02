@@ -138,48 +138,105 @@ const TREE_PAD: f32 = 10.0
 const TREE_INDENT: f32 = 14.0
 const TREE_GAP: f32 = 4.0
 
-/// The tree as a list: each row is indented by its depth, with a guide line for each level above it; a branch has a chevron that opens and closes it.
-pub fn tree_view<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, lines: [TreeLine], row_h: f32, viewport_h: f32, top: f32, theme: kit.Theme, send: |TreeAct| -> Msg) {
+/// Where an arrow key takes the row that has the keyboard, among the rows that show. `page` is the rows of a page.
+pub enum TreeKeyMove {
+    /// The chosen row goes to this one, and the keyboard with it.
+    Go(u64),
+    /// The branch opens or closes.
+    Toggle,
+    Stay,
+}
+
+/// What a key does on the row at `at`, as the Rust tree does it: Right opens a closed branch and then goes to its first
+/// child, and Left closes an open branch and otherwise goes to the parent.
+pub fn tree_key_move(lines: [TreeLine], at: u64, key: ui.KeyIn, page: u64) -> TreeKeyMove {
+    let last = lines.len() - 1
+    let line = lines[at].clone()
+    match key {
+        .Up => if at > 0 { .Go(at - 1) } else { .Stay },
+        .Down => if at < last { .Go(at + 1) } else { .Stay },
+        .Home => .Go(0),
+        .End => .Go(last),
+        .PageUp => .Go(if at > page { at - page } else { 0 }),
+        .PageDown => .Go(std.num.min(at + page, last)),
+        .Right => if line.branch && !line.open {
+            .Toggle
+        } else if line.branch && at < last && lines[at + 1].depth > line.depth {
+            .Go(at + 1)
+        } else {
+            .Stay
+        },
+        .Left => if line.branch && line.open {
+            .Toggle
+        } else {
+            let up = at
+            while up > 0 && lines[up].depth >= line.depth { up -= 1 }
+            if lines[up].depth < line.depth { .Go(up) } else { .Stay }
+        },
+        _ => .Stay,
+    }
+}
+
+/// The key of the row at this index: the button that takes the keyboard.
+pub fn tree_row_key(key: str, i: u64) -> str { "${key}-row-${i}" }
+
+/// The tree as a list that scrolls: each row is indented by its depth, with a guide line for each level above it; a branch
+/// has a chevron that opens and closes it. The arrows, Home, End and the page keys move from row to row, Enter opens a
+/// file or opens and closes a branch. `walk` tells the owner which row a key moved to; it does not open it.
+pub fn tree_view<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, lines: [TreeLine], row_h: f32, viewport_h: f32, theme: kit.Theme, send: |TreeAct| -> Msg, walk: |str| -> Msg) {
     let t = theme.tone
     let guide_st = v.style(ui.Style { bg: .Some(t.hairline) })
     let clear_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
-    let (first, end) = table_window(top, row_h, viewport_h, lines.len())
-    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - top, sticky: .None, count: lines.len() }
-    v.list(key, ui.Box { w: .Fill, h: .Fixed { pt: viewport_h } }, at, |mut v| {
-        let i = first
-        while i < end {
+    let fit = std.num.max(viewport_h / row_h, 2.0).to_u64()
+    let page = fit - 1
+    v.scroll(key, ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 0.0 }, |mut v| {
+        for i in 0..lines.len() {
             let line = lines[i].clone()
             let ink = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
             let row_st = v.style(ui.Style { bg: if line.chosen { .Some(t.chosen) } else { .None }, radius: kit.CORNER_ROW })
-            v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, align: .Center, style: row_st }, |mut v| {
-                v.spacer("${key}-pad-${i}", ui.Sizing.Fixed { pt: TREE_PAD }, ui.Sizing.Fixed { pt: row_h })
-                let level: u64 = 0
-                while level < line.depth.to_u64() {
-                    v.spacer("${key}-lift-${i}-${level}", ui.Sizing.Fixed { pt: 7.5 }, ui.Sizing.Fixed { pt: row_h })
-                    v.rect("${key}-guide-${i}-${level}", ui.Box { style: guide_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: row_h } })
-                    v.spacer("${key}-drop-${i}-${level}", ui.Sizing.Fixed { pt: TREE_INDENT - 8.5 }, ui.Sizing.Fixed { pt: row_h })
-                    level += 1
+            v.stack("${key}-box-${i}", ui.Box { w: .Fill, h: .Fixed { pt: row_h } }, |mut v| {
+                v.button_box(tree_row_key(key, i), "", .Fill, .Fill, row_st, send(TreeAct.Select { id: line.id.clone() }))
+                v.describe_label(line.name.clone())
+                for press in [ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Home, ui.KeyIn.End, ui.KeyIn.PageUp, ui.KeyIn.PageDown, ui.KeyIn.Left, ui.KeyIn.Right] {
+                    match tree_key_move(lines, i, press, page) {
+                        .Go(to) => v.on_key(press, ui.Mods {}, walk(lines[to].id.clone())),
+                        .Toggle => v.on_key(press, ui.Mods {}, send(TreeAct.Toggle { id: line.id.clone() })),
+                        .Stay => {},
+                    }
                 }
+                // Enter and Space press the button, which opens a file. A branch opens and closes.
                 if line.branch {
-                    let glyph_col = pora_color(if line.chosen { t.ink } else { t.second })
-                    v.stack("${key}-lane-${i}", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: row_h } }, |mut v| {
-                        v.row("${key}-chev-${i}", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
-                            if line.open {
-                                poraui.pora_icon(mut v, "${key}-chevron-${i}", .ChevronDown, 12.0, glyph_col, "")
-                            } else {
-                                poraui.pora_icon(mut v, "${key}-chevron-${i}", .ChevronRight, 12.0, glyph_col, "")
-                            }
-                        })
-                        v.button_box("${key}-toggle-${i}", "", .Fill, .Fill, clear_st, send(TreeAct.Toggle { id: line.id.clone() }))
-                    })
-                } else {
-                    v.spacer("${key}-leaf-${i}", ui.Sizing.Fixed { pt: 16.0 }, ui.Sizing.Fixed { pt: row_h })
+                    v.on_key(.Enter, ui.Mods {}, send(TreeAct.Toggle { id: line.id.clone() }))
+                    v.on_key(.Space, ui.Mods {}, send(TreeAct.Toggle { id: line.id.clone() }))
                 }
-                v.spacer("${key}-gap-${i}", ui.Sizing.Fixed { pt: TREE_GAP }, ui.Sizing.Fixed { pt: row_h })
-                v.text("${key}-name-${i}", line.name.clone(), ink)
-                v.on_click(send(TreeAct.Select { id: line.id.clone() }))
+                v.row("${key}-line-${i}", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center }, |mut v| {
+                    v.spacer("${key}-pad-${i}", ui.Sizing.Fixed { pt: TREE_PAD }, ui.Sizing.Fixed { pt: row_h })
+                    let level: u64 = 0
+                    while level < line.depth.to_u64() {
+                        v.spacer("${key}-lift-${i}-${level}", ui.Sizing.Fixed { pt: 7.5 }, ui.Sizing.Fixed { pt: row_h })
+                        v.rect("${key}-guide-${i}-${level}", ui.Box { style: guide_st, w: .Fixed { pt: 1.0 }, h: .Fixed { pt: row_h } })
+                        v.spacer("${key}-drop-${i}-${level}", ui.Sizing.Fixed { pt: TREE_INDENT - 8.5 }, ui.Sizing.Fixed { pt: row_h })
+                        level += 1
+                    }
+                    if line.branch {
+                        let glyph_col = pora_color(if line.chosen { t.ink } else { t.second })
+                        v.stack("${key}-lane-${i}", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: row_h } }, |mut v| {
+                            v.row("${key}-chev-${i}", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                                if line.open {
+                                    poraui.pora_icon(mut v, "${key}-chevron-${i}", .ChevronDown, 12.0, glyph_col, "")
+                                } else {
+                                    poraui.pora_icon(mut v, "${key}-chevron-${i}", .ChevronRight, 12.0, glyph_col, "")
+                                }
+                            })
+                            v.button_box("${key}-toggle-${i}", "", .Fill, .Fill, clear_st, send(TreeAct.Toggle { id: line.id.clone() }))
+                        })
+                    } else {
+                        v.spacer("${key}-leaf-${i}", ui.Sizing.Fixed { pt: 16.0 }, ui.Sizing.Fixed { pt: row_h })
+                    }
+                    v.spacer("${key}-gap-${i}", ui.Sizing.Fixed { pt: TREE_GAP }, ui.Sizing.Fixed { pt: row_h })
+                    v.text("${key}-name-${i}", line.name.clone(), ink)
+                })
             })
-            i += 1
         }
     })
 }

@@ -34,14 +34,27 @@ fn start_helper(script: str) -> () needs { std.sys.Process } fails { UpdateError
     if !(match out.status { .Code { code } => code == 0, _ => false }) { fail UpdateError { text: "could not start the update helper" } }
 }
 
+/// Writes the helper script and starts it. A helper that did not start leaves no script behind.
+fn run_helper(script: str, body: str) -> () needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let started: Result<(), UpdateError> = try {
+        write_helper_script(script.clone(), body)?
+        start_helper(script.clone())?
+    }
+    if started is .Err(e) {
+        let _ = try std.sys.Fs.remove(script)
+        fail e
+    }
+}
+
 /// The unpacked app in `work`: `XTStack.app`, or the only `.app` there.
 pub fn find_unpacked_app(work: str) -> str needs { std.sys.Fs } fails { UpdateError } {
     let expected = std.path.join(work.clone(), "XTStack.app")
-    if std.sys.Fs.exists(expected.clone()) catch { _ => false } { return expected }
+    // When it cannot be seen, the list below finds the app or reports that there is none.
+    if std.sys.Fs.exists(expected) catch { std.sys.IoError { .. } => false } { return expected }
     let entries = std.sys.Fs.list(work.clone()) catch { _ => fail UpdateError { text: "The downloaded update does not contain the XTStack app." } }
     let found: Vec<str> = []
     for entry in entries {
-        if entry.name.ends_with(".app") && entry.kind is .Dir { found.push(std.path.join(work.clone(), entry.name.clone())) }
+        if entry.name.ends_with(".app") && entry.kind is .Dir { found.push(std.path.join(work, entry.name.clone())) }
     }
     if found.len() == 1 { found[0].clone() } else { fail UpdateError { text: "The downloaded update does not contain the XTStack app." } }
 }
@@ -63,16 +76,17 @@ pub fn validate_bundle_version(new_app: str, version: str) -> () needs { std.sys
 /// Makes a file in `dir` and removes it: true when the folder lets this user write.
 pub fn directory_is_writable(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let probe = std.path.join(dir, ".xtstack-update-probe-${std.sys.Process.pid()}")
+    let path = std.path.OsPath.from_str(probe.clone())
     let made = false
     for attempt in 0..2 {
-        match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(probe.clone()), std.sys.OpenHow.ReadWriteCreateNew, 384) {
+        match try std.sys.Fs.open_mode_os(path, std.sys.OpenHow.ReadWriteCreateNew, 384) {
             .Ok(fd) => {
                 let _ = try std.sys.Fs.close(move fd)
                 made = true
                 break
             },
             .Err(_) => {
-                if attempt == 0 { let _ = try std.sys.Fs.remove(probe.clone()) }
+                if attempt == 0 { let _ = try std.sys.Fs.remove(probe) }
             },
         }
     }
@@ -88,7 +102,8 @@ fn mac_prepare(bundle: str, staged: str, version: str, work: str) -> str needs {
     if !(match out.status { .Code { code } => code == 0, _ => false }) { fail UpdateError { text: "The downloaded update could not be unpacked." } }
     let new_app = find_unpacked_app(work.clone())?
     validate_bundle_version(new_app.clone(), version)?
-    let parent = std.path.parent_in(std.path.host_flavor(), bundle.clone()) catch { _ => ".".clone() }
+    // A bare name is in the current folder, as in the Rust app. So for the paths of `restart`.
+    let parent = std.path.parent_in(std.path.host_flavor(), bundle) catch { NotFound { .. } => "." }
     if !directory_is_writable(parent) { fail UpdateError { text: "This copy of XTStack cannot replace its app bundle. Download the update from the release page." } }
     new_app
 }
@@ -98,6 +113,16 @@ fn remove_work(work: str) -> () needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(work)
 }
 
+/// Removes what an earlier try left at `work`, so that the package is not unpacked over old files.
+fn clear_work(work: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let old = std.sys.Fs.lstat(work) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail UpdateError { text: "could not clear the previous update staging folder ($e)" },
+    }
+    let cleared: Result<(), std.sys.IoError> = if old.kind is .Dir { try std.sys.Fs.remove_tree(work) } else { try std.sys.Fs.remove(work) }
+    if cleared is .Err(e) { fail UpdateError { text: "could not clear the previous update staging folder ($e)" } }
+}
+
 /// Applies the staged update: validates it, then starts the helper that swaps the copy once this process exits.
 pub fn restart(target: Target, staged: str, version: str) -> () needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
     let staged_stat = std.sys.Fs.stat(staged.clone()) catch { _ => fail UpdateError { text: "The update download is missing. Download the update again from the release page." } }
@@ -105,18 +130,17 @@ pub fn restart(target: Target, staged: str, version: str) -> () needs { std.sys.
     let pid = std.sys.Process.pid()
     match target {
         .MacApp(bundle) => {
-            let bundle_is_dir = std.sys.Fs.exists(bundle.clone()) catch { _ => false }
+            // A bundle that cannot be seen cannot be replaced: the text below says so.
+            let bundle_is_dir = std.sys.Fs.exists(bundle) catch { std.sys.IoError { .. } => false }
             if !bundle_is_dir { fail UpdateError { text: "This copy of XTStack cannot replace its app bundle. Download the update from the release page." } }
-            let parent = std.path.parent_in(std.path.host_flavor(), staged.clone()) catch { _ => ".".clone() }
+            let parent = std.path.parent_in(std.path.host_flavor(), staged) catch { NotFound { .. } => "." }
             let work = std.path.join(parent, "xtstack-$version-unpacked")
-            remove_work(work.clone())
+            clear_work(work)?
             let new_app = mac_prepare(bundle.clone(), staged.clone(), version.clone(), work.clone()) catch { e => { remove_work(work.clone())
                 fail e } }
             let script = std.path.join(work.clone(), "xtstack-update.sh")
             let body = mac_update_script(pid, bundle, new_app, work.clone(), staged, script.clone())
-            write_helper_script(script.clone(), body) catch { e => { remove_work(work.clone())
-                fail e } }
-            start_helper(script) catch { e => { remove_work(work.clone())
+            run_helper(script, body) catch { e => { remove_work(work.clone())
                 fail e } }
         },
         .WindowsInstaller(_, exe) => {
@@ -124,15 +148,13 @@ pub fn restart(target: Target, staged: str, version: str) -> () needs { std.sys.
             let updates = std.path.parent_in(std.path.host_flavor(), staged.clone()) catch { NotFound { .. } => fail UpdateError { text: "the update download has no folder" } }
             let script = std.path.join(updates.clone(), "xtstack-update-$pid.ps1")
             let body = windows_update_script(pid, staged, exe, updates, script.clone())
-            write_helper_script(script.clone(), body)?
-            start_helper(script)?
+            run_helper(script, body)?
         },
         .LinuxAppImage(appimage) => {
-            let folder = std.path.parent_in(std.path.host_flavor(), appimage.clone()) catch { _ => ".".clone() }
+            let folder = std.path.parent_in(std.path.host_flavor(), appimage) catch { NotFound { .. } => "." }
             let script = std.path.join(folder, ".xtstack-update-$pid.sh")
             let body = linux_update_script(pid, appimage, staged, script.clone())
-            write_helper_script(script.clone(), body)?
-            start_helper(script)?
+            run_helper(script, body)?
         },
     }
 }

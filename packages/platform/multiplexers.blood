@@ -48,15 +48,15 @@ pub fn find_program(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } 
         folders.push(std.path.join(home.clone(), ".local/bin"))
         folders.push(std.path.join(home, ".volta/bin"))
     }
-    folders.push("/opt/homebrew/bin".clone())
-    folders.push("/usr/local/bin".clone())
+    folders.push("/opt/homebrew/bin")
+    folders.push("/usr/local/bin")
     first_program_in(folders, file)
 }
 
 /// The first of `folders` that holds `file` as a file. A link counts when it leads to a file; a link to a file that is gone does not.
 pub fn first_program_in(folders: Vec<str>, file: str) -> Option<str> needs { std.sys.Fs } {
     for folder in folders {
-        let candidate = std.path.join(folder, file.clone())
+        let candidate = std.path.join(folder, file)
         // A link counts only when it leads to a file: resolve follows it, and a link to a file that is gone fails.
         match try std.sys.Fs.resolve(candidate.clone()) {
             .Ok(target) => match try std.sys.Fs.stat(target) {
@@ -92,12 +92,13 @@ pub fn run_quiet(program: str, move args: Vec<str>) -> bool needs { std.sys.Env,
     cmd.args = args
     cmd.stdout = std.sys.Stream.Null
     cmd.stderr = std.sys.Stream.Null
-    match std.sys.Process.run_status(cmd) catch { _ => return false } {
-        out => match out.status {
-            .Code { code } => code == 0,
-            _ => false,
-        },
-    }
+    ended_well(cmd)
+}
+
+/// Runs a command to its end. A program that did not start did not end well: the caller says what that means.
+priv fn ended_well(move cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0 }
 }
 
 /// Starts a program in the background and does not wait for it: a shell backgrounds it and returns at once.
@@ -105,12 +106,7 @@ pub fn run_quiet_background(move program: str, move args: Vec<str>) -> bool need
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", "\"$$1\" >/dev/null 2>&1 </dev/null &", "sh", program].to_vec()
     for a in args { cmd.args.push(a.clone()) }
-    match std.sys.Process.run_status(cmd) catch { _ => return false } {
-        out => match out.status {
-            .Code { code } => code == 0,
-            _ => false,
-        },
-    }
+    ended_well(cmd)
 }
 
 /// The launch of a job in a folder, with its program.
@@ -206,7 +202,7 @@ fn folders_for(places: Vec<core.RunPlace>, multiplexer: core.Multiplexer, agent:
     }
     let found = clones(home.clone())
     let out: Vec<Result<str, str>> = []
-    for place in places { out.push(folder_for(place, home.clone(), found.clone())) }
+    for place in places { out.push(folder_for(place, home, found)) }
     .Ok(out)
 }
 
@@ -243,7 +239,7 @@ fn start_all(jobs: Vec<core.Job>, data: str) -> core.RunReply needs { std.sys.En
         .Some(h) => h,
         .None => {
             let none: Vec<core.Run> = []
-            return core.RunReply.Started(none, .Some("The home folder is not known.".clone()))
+            return core.RunReply.Started(none, .Some("The home folder is not known."))
         },
     }
     let found = clones(home.clone())
@@ -252,20 +248,21 @@ fn start_all(jobs: Vec<core.Job>, data: str) -> core.RunReply needs { std.sys.En
 
 /// The newest step that xt-build wrote for the item, in the marks folder of the temp folder.
 fn step_of_item(id: u32, since: i64) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let temp = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp".clone()
+    let temp = std.sys.Env.var("TMPDIR") ?? std.sys.Env.var("TEMP") ?? "/tmp"
     let folder = std.path.join(temp, "xt-rules-marks")
-    let entries = std.sys.Fs.list(folder.clone()) catch { _ => return .None }
+    // The step is extra: without readable marks the run shows none, as in the Rust app. So for the reads below.
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .None }
     let best: Option<(i64, str)> = .None
     for entry in entries {
         if !core.is_step_file(entry.name.clone(), id) { continue }
-        let path = std.path.join(folder.clone(), entry.name.clone())
-        let st = std.sys.Fs.stat(path.clone()) catch { _ => continue }
+        let path = std.path.join(folder, entry.name.clone())
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
         let newer = match best.clone() { .Some((at, _)) => st.modified.ns > at, .None => true }
         if newer { best = .Some((st.modified.ns, path)) }
     }
     let (_, path) = best ?? return .None
-    let text = std.sys.Fs.read_text(path) catch { _ => return .None }
-    let marks = std.json.Value.parse(text) catch { _ => return .None }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let marks = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
     core.step_of(marks, since)
 }
 
@@ -281,14 +278,20 @@ fn holder_sights(holder: core.Multiplexer, runs: Vec<core.Run>, data: str) -> Re
     .Ok(out)
 }
 
+/// The runs that `holder` holds.
+fn runs_of(runs: [core.Run], holder: core.Multiplexer) -> Vec<core.Run> {
+    let mine: Vec<core.Run> = []
+    for run in runs { if run.holder == holder { mine.push(run.clone()) } }
+    mine
+}
+
 /// One look at all holders that have runs. The trouble of one holder does not hide the others.
 fn look_all(runs: Vec<core.Run>, data: str) -> Vec<core.Looked> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let out: Vec<core.Looked> = []
     for holder in core.Multiplexer.all() {
-        let mine: Vec<core.Run> = []
-        for run in runs.clone() { if run.holder == holder { mine.push(run.clone()) } }
+        let mine = runs_of(runs, holder)
         if mine.len() == 0 { continue }
-        out.push(core.Looked { holder: holder.clone(), sights: holder_sights(holder.clone(), mine, data.clone()) })
+        out.push(core.Looked { holder: holder, sights: holder_sights(holder, mine, data) })
     }
     out
 }
@@ -297,8 +300,7 @@ fn look_all(runs: Vec<core.Run>, data: str) -> Vec<core.Looked> needs { std.sys.
 fn look_together(runs: Vec<core.Run>, data: str) -> Vec<core.Looked> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let held: Vec<Vec<core.Run>> = []
     for holder in core.Multiplexer.all() {
-        let mine: Vec<core.Run> = []
-        for run in runs.clone() { if run.holder == holder { mine.push(run.clone()) } }
+        let mine = runs_of(runs, holder)
         if mine.len() > 0 { held.push(mine) }
     }
     // A task cannot ask the system for the environment, so it gets a copy.

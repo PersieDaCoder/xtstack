@@ -4,7 +4,8 @@ namespace platform
 
 /// The Windows target of an executable: an installed copy has an uninstaller next to it; a portable copy cannot update.
 pub fn windows_target_for(exe: str, installed: bool) -> Target fails { UpdateError } {
-    let dir = std.path.parent_in(.Windows, exe.clone()) catch { _ => ".".clone() }
+    // A bare file name is in the current folder, as in the Rust app.
+    let dir = std.path.parent_in(.Windows, exe) catch { NotFound { .. } => "." }
     if !installed { fail UpdateError { text: "This copy of XTStack is a portable copy and cannot update itself. Download the update from the release page and replace this folder yourself." } }
     Target.WindowsInstaller(dir, exe.clone())
 }
@@ -34,8 +35,8 @@ pub fn Target.package(t: Target) -> core.Package needs { std.sys.Env } {
 /// The processor name of AppImage assets on this computer.
 pub fn host_arch_name() -> str needs { std.sys.Env } {
     match std.os.uname_arch() {
-        .Some(.Aarch64) => "aarch64".clone(),
-        _ => "x86_64".clone(),
+        .Some(.Aarch64) => "aarch64",
+        _ => "x86_64",
     }
 }
 
@@ -50,7 +51,7 @@ pub fn mac_bundle_from_exe(exe: str) -> Option<str> {
         at -= 1
         if !parts[at].ends_with(".app") { continue }
         if at + 3 < parts.len() && parts[at + 1] == "Contents" && parts[at + 2] == "MacOS" {
-            let bundle = "".clone()
+            let bundle = ""
             for i in 0..at + 1 {
                 if parts[i] == "" { continue }
                 bundle = "$bundle/${parts[i]}"
@@ -65,7 +66,8 @@ pub fn mac_bundle_from_exe(exe: str) -> Option<str> {
 /// The update target of this copy: the bundle on macOS, the uninstaller's folder on Windows, the AppImage on Linux.
 pub fn Target.detect() -> Target needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { UpdateError } {
     let exe = std.sys.Process.self_path() catch { _ => fail UpdateError { text: cannot_update() } }
-    let resolved = std.sys.Fs.resolve(exe.clone()) catch { _ => exe.clone() }
+    // A path that does not resolve is used as the system gave it, as in the Rust app.
+    let resolved = std.sys.Fs.resolve(exe) catch { std.sys.IoError { .. } => exe.clone() }
     if std.os.target() is .MacOs {
         return match mac_bundle_from_exe(resolved) {
             .Some(bundle) => Target.MacApp(bundle),
@@ -73,12 +75,15 @@ pub fn Target.detect() -> Target needs { std.sys.Process, std.sys.Fs, std.sys.En
         }
     }
     if std.os.target() is .Windows {
-        let uninstaller = under(.Windows, std.path.parent_in(.Windows, resolved.clone()) catch { _ => ".".clone() }, "Uninstall.exe")
-        let installed = std.sys.Fs.exists(uninstaller) catch { _ => false }
+        // A bare file name is in the current folder.
+        let uninstaller = under(.Windows, std.path.parent_in(.Windows, resolved) catch { NotFound { .. } => "." }, "Uninstall.exe")
+        // An uninstaller that cannot be seen makes this a portable copy, as in the Rust app.
+        let installed = std.sys.Fs.exists(uninstaller) catch { std.sys.IoError { .. } => false }
         return windows_target_for(resolved, installed)?
     }
-    let appimage = std.sys.Env.var("APPIMAGE") ?? "".clone()
-    if appimage == "" || !(std.sys.Fs.exists(appimage.clone()) catch { _ => false }) {
+    let appimage = std.sys.Env.var("APPIMAGE") ?? ""
+    // An AppImage that cannot be seen cannot be replaced: the text below says what to do.
+    if appimage == "" || !(std.sys.Fs.exists(appimage) catch { std.sys.IoError { .. } => false }) {
         fail UpdateError { text: "This copy of XTStack was installed as a package. Update it with your package manager or the release page." }
     }
     let _ = linux_arch(host_arch_name())?
@@ -91,10 +96,17 @@ pub fn staging_destination(target: Target, data_dir: str, version: str, name: st
         .MacApp(_) => std.path.join(std.path.join(data_dir, "updates"), name),
         .WindowsInstaller(_, _) => under(.Windows, under(.Windows, data_dir, "updates"), name),
         .LinuxAppImage(appimage) => {
-            let folder = std.path.parent_in(std.path.host_flavor(), appimage) catch { _ => ".".clone() }
+            // A bare file name is in the current folder.
+            let folder = std.path.parent_in(std.path.host_flavor(), appimage) catch { NotFound { .. } => "." }
             std.path.join(folder, staging_name(version, name))
         },
     }
+}
+
+/// Removes what an earlier download left at `dest`. Nothing there is not an error.
+pub fn clear_download(dest: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(dest)
+    if removed is .Err(e) && !(e.kind is .NotFound) { fail UpdateError { text: "could not replace the previous update download ($e)" } }
 }
 
 /// Downloads the release package for the running copy and checks it against `SHA256SUMS` (both through `core`). Returns
@@ -109,9 +121,7 @@ pub fn stage_download(data_dir: str, version: str, assets: [core.Asset]) -> str 
     let digest = core.checksum_for(sums, name.clone()) ?? fail UpdateError { text: "The release checksums do not list $name." }
     if asset.size > core.MAX_DOWNLOAD_BYTES { fail UpdateError { text: "The update package $name is too large to download." } }
     let dest = staging_destination(target, data_dir.clone(), version.clone(), name.clone())
-    if std.sys.Fs.exists(dest.clone()) catch { _ => false } {
-        std.sys.Fs.remove(dest.clone()) catch { e => fail UpdateError { text: "could not replace the previous update download ($e)" } }
-    }
+    clear_download(dest)?
     core.download_asset(asset.url.clone(), digest, dest.clone(), core.MAX_DOWNLOAD_BYTES) catch { p => fail UpdateError { text: p.text.clone() } }
     dest
 }

@@ -119,7 +119,7 @@ pub fn is_alive(pid: i64, block: str) -> Result<bool, str> needs { std.sys.Proce
 /// Deletes the files of a run, and its folder when it is empty.
 pub fn delete_run_files(files: str) -> () needs { std.sys.Fs } {
     for name in ["start.command", "tty", "pid", "exit"] {
-        let _ = try std.sys.Fs.remove(std.path.join(files.clone(), name))
+        let _ = try std.sys.Fs.remove(std.path.join(files, name))
     }
     let _ = try std.sys.Fs.remove(files)
 }
@@ -159,7 +159,7 @@ fn open_window(file: str) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, st
     // Ctrl+C in the terminal that started XTStack does not reach the window: the window is in the background.
     let args: Vec<str> = ["-c", "\"$$@\" >/dev/null 2>&1 </dev/null &", "sh", program].to_vec()
     for b in before { args.push(b.clone()) }
-    args.push("/bin/sh".clone())
+    args.push("/bin/sh")
     args.push(file.clone())
     let cmd = std.sys.command("/bin/sh")
     cmd.args = args
@@ -208,7 +208,8 @@ pub fn terminal_state(terminal: Terminal, run: core.Run) -> Result<core.RunState
     // starts for a window that was closed.
     let pid = number_in(std.path.join(files.clone(), "pid"))
     if pid is .Some(n) && is_alive(n, run.block.clone())? { return .Ok(.Running) }
-    let has_files = std.sys.Fs.exists(files.clone()) catch { _ => false }
+    // A folder that cannot be looked at counts as gone, as `exists` in the Rust app.
+    let has_files = std.sys.Fs.exists(files) catch { std.sys.IoError { .. } => false }
     if pid.is_none() && core.now_ms() - run.started <= TERMINAL_OPEN_TIME && has_files { return .Ok(.Starting) }
     // It can end between the two questions. Else its window was closed, or never came.
     if number_in(std.path.join(files.clone(), "exit")) is .Some(n2) {
@@ -229,15 +230,17 @@ fn terminal_is_open(terminal: Terminal, block: str) -> Result<bool, str> needs {
 
 /// Deletes what is left of runs that the user removed from the list, after a week.
 pub fn terminal_sweep(terminal: Terminal) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let entries = std.sys.Fs.list(terminal.root.clone()) catch { _ => return }
+    // The sweep is a tidy up: no folder of runs means nothing to delete.
+    let entries = std.sys.Fs.list(terminal.root) catch { std.sys.IoError { .. } => return }
     for entry in entries {
         if !is_block(entry.name.clone()) { continue }
-        let files = std.path.join(terminal.root.clone(), entry.name.clone())
-        let open = match terminal_is_open(terminal.clone(), entry.name.clone()) {
+        let files = std.path.join(terminal.root, entry.name.clone())
+        let open = match terminal_is_open(terminal, entry.name.clone()) {
             .Ok(v) => v,
             .Err(_) => true,
         }
-        let age = std.sys.Fs.stat(files.clone()) catch { _ => continue }
+        // A folder that went away while this looked needs no delete.
+        let age = std.sys.Fs.stat(files) catch { std.sys.IoError { .. } => continue }
         let old = (core.now_ms() - age.modified.ns / 1000000) > TERMINAL_KEEP_SECONDS * 1000
         if !open && old { delete_run_files(files) }
     }
@@ -298,11 +301,16 @@ pub fn terminal_show(terminal: Terminal, asked: core.Run) -> Result<(), str> nee
     if !(std.os.target() is .MacOs) { return .Err("XTStack cannot bring a terminal to the front on this system. $find") }
     // The device of a window that is closed can belong to another window now.
     let open = is_block(asked.block.clone()) && (match terminal_is_open(terminal.clone(), asked.block.clone()) { .Ok(v) => v, .Err(_) => false })
-    let device = std.sys.Fs.read_text(std.path.join(std.path.join(terminal.root.clone(), asked.block.clone()), "tty")) catch { _ => "".clone() }
-    let raised = open && raise_device(device.trim())
-    let cmd = std.sys.command("/usr/bin/open")
-    cmd.args = ["-a", "Terminal"].to_vec()
-    let out = std.sys.Process.run_status(cmd) catch { _ => return .Err("Terminal did not start.") }
+    // Without the note of the device no window is raised, and the answer below says so.
+    let note: Option<str> = try std.sys.Fs.read_text(std.path.join(std.path.join(terminal.root, asked.block), "tty"))
+    let raised = open && note is .Some(device) && raise_device(device.trim())
+    terminal_front("/usr/bin/open", raised, find)
+}
+
+/// Brings Terminal to the front with `program`, which is `open`. What `open` wrote about its error is the answer.
+pub fn terminal_front(program: str, raised: bool, find: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    let none: Vec<str> = []
+    if run_without(program, ["-a", "Terminal"].to_vec(), none, "Terminal") is .Err(said) { return .Err(said) }
     if raised { .Ok(()) } else { .Err("Terminal is in front, but not the window of this run. $find") }
 }
 
@@ -310,6 +318,6 @@ pub fn terminal_show(terminal: Terminal, asked: core.Run) -> Result<(), str> nee
 /// The runs of this holder: one state for each, in order.
 pub fn terminal_look(terminal: Terminal, runs: [core.Run]) -> Result<Vec<core.RunState>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let out: Vec<core.RunState> = []
-    for run in runs { out.push(terminal_state(terminal.clone(), run)?) }
+    for run in runs { out.push(terminal_state(terminal, run)?) }
     .Ok(out)
 }
