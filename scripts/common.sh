@@ -9,4 +9,9 @@ mkdir -p "$build_dir" "$dist"
 export BLOOD_CPU=${BLOOD_CPU:-generic}
 
 # release_build ENTRY OUT [TARGET]
-release_build() { blood build "$1" --release -o "$2" ${3:+--target "$3"}; }
+release_build() {
+  local path=$PATH
+  # Blood unpacks zip files with the tar of Windows. Git Bash has its own tar first, which cannot read them.
+  if [ "${OS:-}" = Windows_NT ]; then path="$(cygpath -u "$SYSTEMROOT")/System32:$PATH"; fi
+  PATH=$path blood build "$1" --release -o "$2" ${3:+--target "$3"}
+}
