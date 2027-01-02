@@ -27,6 +27,10 @@ name="blood-$version-$file"
 curl --fail --location --silent --show-error --retry 3 -o "$dest/$name" "https://github.com/anomalyco/blood/releases/download/v$version/$name"
 if command -v sha256sum >/dev/null; then got=$(sha256sum "$dest/$name"); else got=$(shasum -a 256 "$dest/$name"); fi
 [ "${got%% *}" = "$sum" ] || { echo "wrong checksum of $name: ${got%% *}" >&2; exit 1; }
-case "$file" in *.zip) unzip -q "$dest/$name" -d "$dest";; *) tar -xzf "$dest/$name" -C "$dest";; esac
+case "$file" in
+  # Git Bash can have no unzip, and its own tar does not read zip files. The tar of Windows does.
+  *.zip) "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$dest/$name")" -C "$(cygpath -w "$dest")";;
+  *) tar -xzf "$dest/$name" -C "$dest";;
+esac
 rm "$dest/$name"
 if [ -d "$dest/bin" ]; then echo "$dest/bin"; else echo "$dest"; fi
