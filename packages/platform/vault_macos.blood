@@ -77,26 +77,65 @@ pub fn strip_line_ends(text: str) -> str {
     text[0..end].clone()
 }
 
-/// The login keychain of older installs, read with `security`. `.None` when it has no such item.
-pub fn mac_legacy_read(service: str, name: str) -> Option<core.Secret> needs { std.sys.Process } fails { core.VaultError } {
+/// What the login keychain of older installs says of an item. `.Unknown`: it is locked, or `security` did not run.
+pub enum OldItem { Found(core.Secret), NotThere, Unknown }
+
+/// The login keychain of older installs, read with `security`.
+pub fn mac_legacy_read(service: str, name: str) -> OldItem needs { std.sys.Process } fails { core.VaultError } {
     let cmd = std.sys.command("/usr/bin/security")
     cmd.args = ["find-generic-password", "-s", service.clone(), "-a", name.clone(), "-w"].to_vec()
     // No `security` program: there is no old item to move.
-    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .Unknown }
     match out.status {
-        .Code { code } if code == 0 => .Some(secret_text(std.bytes.of_str(strip_line_ends(out.stdout.clone())))?),
-        _ => .None,
+        .Code { code } if code == 0 => .Found(secret_text(std.bytes.of_str(strip_line_ends(out.stdout.clone())))?),
+        // errSecItemNotFound, as `security` gives it. A locked keychain has another code.
+        .Code { code } if code == 44 => .NotThere,
+        _ => .Unknown,
     }
 }
+
+/// How long the answer that the old keychain has no such item is used again, in milliseconds.
+priv const GONE_MS: i64 = 60000
+
+/// A name that the old keychain did not have, and until when that is not asked again.
+pub struct GoneItem { pub name: str, pub until: i64 }
 
 /// The PAT of this user on macOS: the file first; an old keychain item is moved into a file once.
 pub fn mac_read_entry(place: VaultPlace, service: str, name: str) -> Option<core.Secret> needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.VaultError } {
     if place.config == "" { fail core.VaultError { reason: "the home folder is not known" } }
     if mac_file_read(place.config.clone(), service, name)? is .Some(secret) { return .Some(secret) }
-    let .Some(secret) = mac_legacy_read(service, name)? else { return .None }
-    let copy = core.Secret.new(secret.expose())
-    let _ = try mac_file_write(place.config.clone(), service, name, copy)
+    let .Found(secret) = mac_legacy_move(place, service, name)? else { return .None }
     .Some(secret)
+}
+
+/// The same read for a caller that asks often. The file is read each time, so a PAT that is saved counts at once. Only
+/// the start of `security` is left out, while `gone` has the name.
+pub fn mac_read_again(place: VaultPlace, service: str, name: str, gone: std.sync.Mutex<Vec<GoneItem>>) -> Option<core.Secret> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } fails { core.VaultError } {
+    if place.config == "" { fail core.VaultError { reason: "the home folder is not known" } }
+    if mac_file_read(place.config.clone(), service, name)? is .Some(secret) { return .Some(secret) }
+    let now = core.now_ms()
+    if (gone.with { mut g => g.any { i => i.name == name && now < i.until } }) { return .None }
+    match mac_legacy_move(place, service, name)? {
+        .Found(secret) => .Some(secret.clone()),
+        .NotThere => {
+            gone.with { mut g =>
+                g.retain { i => i.name != name }
+                g.push(GoneItem { name: name.clone(), until: now + GONE_MS })
+            }
+            .None
+        },
+        .Unknown => .None,
+    }
+}
+
+/// The item of the old keychain. One that is found is moved into a file.
+priv fn mac_legacy_move(place: VaultPlace, service: str, name: str) -> OldItem needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.VaultError } {
+    let old = mac_legacy_read(service, name)?
+    if old is .Found(secret) {
+        let copy = core.Secret.new(secret.expose())
+        let _ = try mac_file_write(place.config.clone(), service, name, copy)
+    }
+    old
 }
 
 pub fn mac_write_entry(place: VaultPlace, service: str, name: str, secret: core.Secret) -> () needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.VaultError } {

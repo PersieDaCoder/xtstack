@@ -465,16 +465,21 @@ pub fn reviewers(value: std.json.Value, mine: [str]) -> Vec<Reviewer> {
     out
 }
 
-/// The work items of a pull request, in the order of the links. An item that cannot be read is kept with its id only.
-pub fn linked_items(readers: Readers, pr: PullRequest, ids: [u32], mut problems: Vec<str>) -> Vec<ItemRef> needs { Web } {
-    if ids.is_empty() { return [] }
-    let found: Map<u32, ItemRef> = match readers.first({ s => try references(s, ids) }) {
-        .Ok((m, _)) => m,
-        .Err(failed) => {
-            problems.append_move(notes(failed))
-            Map.new()
-        },
+/// The work items linked to a pull request: their ids, in the order of the links, and what was read of them.
+priv struct PrLinked { ids: Vec<u32>, found: Map<u32, ItemRef> = Map.new(), notes: Vec<str> = [] }
+
+/// Reads the ids with the session of the pull request, then the items with the first reader that can.
+priv fn read_linked(session: Session, readers: Readers, root: str) -> PrLinked needs { Web } fails { AdoError } {
+    let ids = work_item_ids(session, root)?
+    if ids.is_empty() { return PrLinked { ids } }
+    match readers.first({ s => try references(s, ids) }) {
+        .Ok((found, _)) => PrLinked { ids, found },
+        .Err(failed) => PrLinked { ids, notes: notes(failed) },
     }
+}
+
+/// The work items of a pull request, in the order of the links. An item that cannot be read is kept with its id only.
+priv fn linked_items(pr: PullRequest, ids: [u32], found: Map<u32, ItemRef>) -> Vec<ItemRef> {
     let out: Vec<ItemRef> = []
     for id in ids {
         match found.lookup(id) {
@@ -501,7 +506,7 @@ priv enum OverviewPart {
     Statuses(Result<Vec<Check>, AdoError>),
     Commits(Result<Vec<CommitInfo>, AdoError>),
     Turns(Result<Vec<Iteration>, AdoError>),
-    Items(Result<Vec<u32>, AdoError>),
+    Items(Result<PrLinked, AdoError>),
     Merge(Result<Vec<MergeStrategy>, AdoError>),
     Talk(Result<Talk, AdoError>),
     Conflicts(Result<PrConflicts, AdoError>),
@@ -515,47 +520,107 @@ priv fn pr_keep<T: std.Portable + std.Clone>(move r: Result<T, AdoError>, move f
     }
 }
 
+/// How many parts need only the address of the pull request, and how many need its reply.
+priv const ROOT_PARTS: u64 = 5
+priv const REPLY_PARTS: u64 = 3
+
+/// A part that needs only the address of the pull request, so it can start before the reply of the pull request.
+priv fn root_part(session: Session, readers: Readers, root: str, mine: [str], which: u64) -> OverviewPart needs { Web } {
+    match which {
+        0 => OverviewPart.Statuses(try statuses(session, root)),
+        1 => OverviewPart.Commits(try commits(session, root)),
+        2 => OverviewPart.Turns(try iterations(session, root)),
+        3 => OverviewPart.Items(try read_linked(session, readers, root)),
+        _ => OverviewPart.Talk(try pr_threads_of(session, root, mine)),
+    }
+}
+
+/// A part that needs the reply of the pull request.
+priv fn reply_part(session: Session, value: std.json.Value, id: u32, which: u64) -> OverviewPart needs { Web } {
+    match which {
+        0 => OverviewPart.Policies(try checks(session, text_at(value, "repository/project/id"), id)),
+        1 => OverviewPart.Merge(try strategies(session, value)),
+        _ => OverviewPart.Conflicts(if text_at(value, "mergeStatus") == "conflicts" {
+            try conflicts_of(session.client, "${pr_root(session.connection.org, value)}/conflicts?api-version=7.1")
+        } else {
+            .Ok(PrConflicts {})
+        }),
+    }
+}
+
+/// The reply of a pull request, the session that read it, and the parts that were read after it.
+/// `early`: the parts that were started before the reply are of the same pull request and PAT, so they count.
+priv struct PrRead { value: std.json.Value, session: Session, early: bool, parts: Vec<OverviewPart> }
+
+/// What starts when the overview opens: the pull request itself, and the parts that do not wait for it.
+priv enum PrStart { Pr(Result<PrRead, Vec<AdoError>>), Part(OverviewPart) }
+
+/// The pull request, from the first reader that can, then the parts that are not read yet.
+priv fn read_pr_first(readers: Readers, key: PrKey, mine: [str], started: bool) -> Result<PrRead, Vec<AdoError>> needs { Web, std.tasks.Tasks } {
+    let (value, session) = match readers.first({ s => try raw_pr(s, key.id) }) {
+        .Ok(found) => found,
+        .Err(failed) => return .Err(failed),
+    }
+    let early = started
+        && same_pat_of(session.connection, readers.sessions[0].connection)
+        && same_text(text_at(value, "repository/name"), key.repo)
+        && same_text(text_at(value, "repository/project/name"), key.place.project)
+    let root = pr_root(session.connection.org, value)
+    let parts = std.tasks.for_n_bounded(if early { REPLY_PARTS } else { REPLY_PARTS + ROOT_PARTS }, 8) { i =>
+        if i < REPLY_PARTS {
+            reply_part(session.clone(), value, key.id, i)
+        } else {
+            root_part(session.clone(), readers, root, mine, i - REPLY_PARTS)
+        }
+    }
+    .Ok(PrRead { value, session, early, parts })
+}
+
 /// The overview of a pull request: its details, policies, commits, pushes, items, threads and conflicts.
 pub fn load_overview(found: Import, key: PrKey) -> PrOverview needs { Web, std.tasks.Tasks } fails { Problem } {
     let readers = Readers.open(found, key.place.clone())?
-    let (value, session) = match readers.first({ s => try raw_pr(s, key.id) }) {
-        .Ok(found_pr) => found_pr,
-        .Err(failed) => fail problem(notes_text(failed)),
-    }
     let mine: Vec<str> = []
     for s in readers.sessions { mine.push(s.identity.id.clone()) }
+    // Another account can be refused, so there every part waits for the pull request.
+    let first = readers.sessions[0].clone()
+    let started = same_text(first.identity.sign_in_name, key.place.account)
+    // The same address as the files of the pull request use, so that both share the read of the iterations.
+    let early_root = "${pr_url(first.connection.org, key.place.project, key.repo)}/pullRequests/${key.id}"
+    let starts = std.tasks.for_n_bounded(if started { 1 + ROOT_PARTS } else { 1 }, 8) { i =>
+        if i == 0 {
+            PrStart.Pr(read_pr_first(readers, key, mine, started))
+        } else {
+            PrStart.Part(root_part(first.clone(), readers, early_root, mine, i - 1))
+        }
+    }
+    let read: Option<PrRead> = .None
+    let parts: Vec<OverviewPart> = []
+    for s in move starts {
+        match move s {
+            PrStart.Pr(.Ok(r)) => read = .Some(r),
+            PrStart.Pr(.Err(failed)) => fail problem(notes_text(failed)),
+            PrStart.Part(p) => parts.push(p),
+        }
+    }
+    let .Some(got) = read else { fail problem("the reply has no pull request ${key.id}") }
+    if !got.early { parts.clear() }
+    let value = got.value
+    let session = got.session
+    parts.append_move(got.parts)
     let Some(pr0) = pull_request(value, readers.sessions, session.clone()) else {
         fail problem("the reply has no pull request ${key.id}")
     }
     let pr = pr0
-    let org = session.connection.org.clone()
-    let root = pr_root(org, value)
-    let project_id = text_at(value, "repository/project/id")
-    let has_conflicts = text_at(value, "mergeStatus") == "conflicts"
-    let conflicts_url = "${BASE}/$org/_apis/git/repositories/${segment(text_at(value, "repository/id"))}/pullRequests/${key.id}/conflicts?api-version=7.1"
-    let client = session.client.clone()
-    let parts = std.tasks.for_n_bounded(8, 8) { i =>
-        match i {
-            0 => OverviewPart.Policies(try checks(session.clone(), project_id.clone(), key.id)),
-            1 => OverviewPart.Statuses(try statuses(session.clone(), root.clone())),
-            2 => OverviewPart.Commits(try commits(session.clone(), root.clone())),
-            3 => OverviewPart.Turns(try iterations(session.clone(), root.clone())),
-            4 => OverviewPart.Items(try work_item_ids(session.clone(), root.clone())),
-            5 => OverviewPart.Merge(try strategies(session.clone(), value.clone())),
-            6 => OverviewPart.Talk(try pr_threads_of(session.clone(), root.clone(), mine.clone())),
-            _ => OverviewPart.Conflicts(if has_conflicts { try conflicts_of(client.clone(), conflicts_url.clone()) } else { .Ok(PrConflicts {}) }),
-        }
-    }
     let none_checks: Vec<Check> = []
     let none_commits: Vec<CommitInfo> = []
     let none_turns: Vec<Iteration> = []
-    let none_ids: Vec<u32> = []
+    let none_linked = PrLinked { ids: [] }
     let none_strategies: Vec<MergeStrategy> = []
     let policies_r: Result<Vec<Check>, AdoError> = .Ok(none_checks.clone())
     let status_r: Result<Vec<Check>, AdoError> = .Ok(none_checks.clone())
     let changes_r: Result<Vec<CommitInfo>, AdoError> = .Ok(none_commits.clone())
     let turns_r: Result<Vec<Iteration>, AdoError> = .Ok(none_turns.clone())
-    let items_r: Result<Vec<u32>, AdoError> = .Ok(none_ids.clone())
+    let items_r: Result<PrLinked, AdoError> = .Ok(none_linked.clone())
     let merge_r: Result<Vec<MergeStrategy>, AdoError> = .Ok(none_strategies.clone())
     let talk_r: Result<Talk, AdoError> = .Ok(Talk {})
     let conflicts_r: Result<PrConflicts, AdoError> = .Ok(PrConflicts {})
@@ -593,9 +658,10 @@ pub fn load_overview(found: Import, key: PrKey) -> PrOverview needs { Web, std.t
     if e_status is .Some(e) { problems.push(e) }
     let checks_all = policies
     checks_all.append_move(status_checks)
-    let (ids, e_items) = pr_keep(items_r, none_ids.clone())
+    let (links, e_items) = pr_keep(items_r, none_linked.clone())
     if e_items is .Some(e) { problems.push(e) }
-    let linked = linked_items(readers, pr.clone(), ids, mut problems)
+    problems.append_move(links.notes.clone())
+    let linked = linked_items(pr.clone(), links.ids, links.found)
     pr.open_threads = open_pr_threads_of(talk.threads)
     pr.threads_loaded = threads_loaded
     let last: Option<i64> = match talk.my_last {
@@ -636,7 +702,7 @@ pub fn load_overview(found: Import, key: PrKey) -> PrOverview needs { Web, std.t
         creator,
         url,
         repo_id: text_at(value, "repository/id"),
-        project_id,
+        project_id: text_at(value, "repository/project/id"),
         head: text_at(value, "lastMergeSourceCommit/commitId"),
         merge: text_at(value, "mergeStatus"),
         auto_complete,

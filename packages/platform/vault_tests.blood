@@ -98,3 +98,57 @@ test "a folder of secrets that others could read is closed at a write" {
         result?
     }
 }
+
+/// What a test asks the made-up `security` after the work.
+pub shareable service OldKeychain {
+    fn starts() -> u64
+}
+
+/// A `security` that ends with this exit code. It starts nothing.
+pub layer std.sys.Process.OldKeychain(move code: u8): std.sys.Process, OldKeychain {
+    let started: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        started.with { mut n => n += 1 }
+        std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+    fn starts() -> u64 { started.with { mut n => n } }
+}
+
+/// Two reads of a PAT that is not saved, a save, a read, a delete, and a read after the answer got old. Gives how many
+/// times `security` had started after each part.
+fn missing_case() -> Vec<u64> needs { core.Vault, OldKeychain, std.sys.Clock.TestControl } fails { core.VaultError } {
+    let starts: Vec<u64> = []
+    assert core.Vault.read_secret("contoso")? is .None
+    assert core.Vault.read_secret("contoso")? is .None
+    starts.push(OldKeychain.starts())
+    core.Vault.write_secret("contoso", core.Secret.new("made-up"))?
+    let .Some(saved) = core.Vault.read_secret("contoso")? else { assert false; return starts }
+    assert saved.expose() == "made-up"
+    core.Vault.delete_secret("contoso")?
+    starts.push(OldKeychain.starts())
+    std.sys.Clock.Test.advance(std.time.seconds(61))
+    assert core.Vault.read_secret("contoso")? is .None
+    starts.push(OldKeychain.starts())
+    starts
+}
+
+@target(os: "macos")
+test "a PAT that is not saved starts the old keychain once a minute, and a saved one counts at once" {
+    provide { std.sys.Host, std.os.Libc, XtCred } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-gone")?
+        let place = VaultPlace { config: dir.path(), bus: "", uid: "" }
+        let not_there = provide { std.sys.Clock.Test, std.sys.Process.OldKeychain(44), Keychain(place.clone()) } { try missing_case() }
+        // A locked keychain is not an answer, so it is asked at each read.
+        let locked = provide { std.sys.Clock.Test, std.sys.Process.OldKeychain(36), Keychain(place) } { try missing_case() }
+        std.r#test.TempDir.close(dir)?
+        assert not_there? == [1, 1, 2]
+        assert locked? == [2, 2, 3]
+    }
+}

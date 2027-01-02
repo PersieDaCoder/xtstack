@@ -180,6 +180,15 @@ priv enum DetailRead {
     Past(Vec<HistoryEntry>),
 }
 
+/// The item as Azure DevOps sends it, with the parts that were read after it.
+priv struct ItemRead { value: std.json.Value, item: WorkItem, parts: Vec<Result<DetailRead, AdoError>> }
+
+/// What starts when an item opens: the item itself, and the parts that do not wait for it.
+priv enum ItemStart {
+    Item(Result<ItemRead, AdoError>),
+    Part(Result<DetailRead, AdoError>),
+}
+
 /// The comments of an item, newest first, with the pictures of the work item attachments.
 pub fn read_comments(session: Session, base: str, project: str) -> Vec<Comment> needs { Web } fails { AdoError } {
     let url = "${base}/comments?$$top=${DETAIL_COMMENTS}&$$expand=renderedText&order=desc&api-version=7.1-preview.4"
@@ -200,7 +209,8 @@ pub fn read_comments(session: Session, base: str, project: str) -> Vec<Comment> 
 }
 
 /// The detail of one reference of an item: the references, the comments and the history, read at the same time.
-priv fn detail_part(session: Session, ids: Vec<u32>, base: str, project: str, which: u64) -> DetailRead needs { Web } fails { AdoError } {
+priv fn detail_part(session: Session, ids: Vec<u32>, id: u32, project: str, which: u64) -> DetailRead needs { Web } fails { AdoError } {
+    let base = "${BASE}/${session.connection.org}/${segment(project)}/_apis/wit/workItems/${id}"
     if which == 0 { return DetailRead.Refs(references(session, ids)?) }
     if which == 1 { return DetailRead.Notes(read_comments(session, base, project)?) }
     DetailRead.Past(read_history(session, base)?)
@@ -213,26 +223,50 @@ priv fn reference_of(refs: Map<u32, ItemRef>, id: u32, move org: str, move proje
     ItemRef { org, project, account, id, kind: "", title: "", state: "", assigned_to: "", remaining: .None }
 }
 
-/// The detail of the work item as one session reads it: the item, its family, its links, comments and history.
-pub fn item_detail(session: Session, id: u32) -> ItemDetail needs { Web, std.tasks.Tasks } fails { AdoError } {
-    let org = session.connection.org.clone()
-    let url = "${BASE}/${org}/_apis/wit/workitems/${id}?$$expand=all&api-version=7.1"
+/// The item, then its references. Its comments and history are read here too when the item is not in `expected`.
+priv fn item_read(session: Session, id: u32, expected: str) -> ItemRead needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let url = "${BASE}/${session.connection.org}/_apis/wit/workitems/${id}?$$expand=all&api-version=7.1"
     let value = session.client.get_json(url, "read work item", WORK)?
     let .Some(item) = work_item(session, value) else {
         fail session.client.error(.Unexpected, "read work item", "the reply has no work item")
     }
-    let relations = list_at(value, "relations")
     let ids: Vec<u32> = []
-    for r in relations {
+    for r in list_at(value, "relations") {
         if linked_item(r) is .Some(rid) { ids.push(rid) }
     }
     ids.sort()
     ids.dedup()
-    let base = "${BASE}/${org}/${segment(item.project)}/_apis/wit/workItems/${id}"
     let project = item.project.clone()
-    let parts: Vec<Result<DetailRead, AdoError>> = std.tasks.for_n_bounded(3, WIDTH) { i =>
-        try detail_part(session.clone(), ids.clone(), base.clone(), project.clone(), i)
+    let parts: Vec<Result<DetailRead, AdoError>> = std.tasks.for_n_bounded(if project == expected { 1 } else { 3 }, WIDTH) { i =>
+        try detail_part(session.clone(), ids.clone(), id, project.clone(), i)
     }
+    ItemRead { value, item, parts }
+}
+
+/// The detail of the work item as one session reads it: the item, its family, its links, comments and history.
+/// The comments and the history start with the item when its project is `expected`. Empty: they wait for the item.
+pub fn item_detail(session: Session, id: u32, expected: str) -> ItemDetail needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let org = session.connection.org.clone()
+    let started = std.tasks.for_n_bounded(if expected.is_empty() { 1 } else { 3 }, WIDTH) { i =>
+        if i == 0 {
+            ItemStart.Item(try item_read(session.clone(), id, expected))
+        } else {
+            ItemStart.Part(try detail_part(session.clone(), [], id, expected, i))
+        }
+    }
+    let found: Option<ItemRead> = .None
+    let early: Vec<Result<DetailRead, AdoError>> = []
+    for s in move started {
+        match move s {
+            ItemStart.Item(r) => found = .Some(r?),
+            ItemStart.Part(p) => early.push(p),
+        }
+    }
+    let .Some(read) = found else { fail session.client.error(.Unexpected, "read work item", "the reply has no work item") }
+    let item = read.item.clone()
+    let relations = list_at(read.value, "relations")
+    let parts = read.parts
+    if item.project == expected { parts.append_move(early) }
     let errors: Vec<str> = []
     let refs: Map<u32, ItemRef> = Map.new()
     let comments: Vec<Comment> = []
@@ -282,7 +316,9 @@ pub fn load_item_detail_with(found: Import, wanted: ItemRef) -> ItemDetail needs
     all.sort_by_key { s => !same_text(s.identity.sign_in_name, wanted.account) }
     let kept = one_per_pat(all)
     for session in kept {
-        let attempt: Result<ItemDetail, AdoError> = try item_detail(session.clone(), wanted.id)
+        // Another account can be refused, so there the other reads wait for the item.
+        let mine = same_text(session.identity.sign_in_name, wanted.account)
+        let attempt: Result<ItemDetail, AdoError> = try item_detail(session, wanted.id, if mine { wanted.project } else { "" })
         match attempt {
             .Ok(loaded) => {
                 let out = loaded.clone()
