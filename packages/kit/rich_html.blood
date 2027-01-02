@@ -1,0 +1,575 @@
+/// The HTML of a rich text, both ways: the import of an editable part (core.html_tokens, then the lines,
+/// marks and atoms of RichDoc) and the export the Rust app wrote (the shapes of rune's serializer:
+/// <p>, <h1>..<h6>, <ul>/<ol> with <li>, <blockquote>, <pre><code>, <hr>, <br> for a soft break,
+/// <strong> <em> <u> <s> <code>, <span style="color:#hex">, <a href>, and pictures as <img src alt>).
+/// A mention is a link in the service's HTML (data-vss-mention) and a picture in the editor (`mention:ID`).
+namespace kit
+
+/// The import state of one HTML text.
+struct RichImport {
+    blocks: Vec<kit.RichBlock>
+    cells: Vec<kit.RichCell>
+    open: bool
+    soft: bool
+    pending: bool
+    space: kit.RichMarks
+    kind: kit.RichKind
+    kinds: Vec<kit.RichKind>
+    lists: Vec<bool>
+    marks: kit.RichMarks
+    mark_names: Vec<str>
+    mark_saved: Vec<kit.RichMarks>
+    pre: bool
+}
+
+/// The label of a picture without alt text (the rune editor's fallback).
+fn rich_fallback_label() -> str { std.text.from_scalar(65532) }
+
+/// The value of attribute `name` in `attrs` (names in lower case), or "".
+fn rich_attr(attrs: Vec<(str, str)>, name: str) -> str {
+    for i in 0..attrs.len() {
+        if attrs[i].0.lower() == name { return attrs[i].1.clone() }
+    }
+    ""
+}
+
+/// The `#rrggbb` form (lower case) of a CSS hex colour (`#rgb` or `#rrggbb`), or "".
+fn rich_hex_color(value: str) -> str {
+    let v = value.trim().lower()
+    if !v.starts_with("#") { return "" }
+    let digits = v[1..v.len()]
+    let i: u64 = 0
+    while i < digits.len() {
+        let c = digits.byte(i)
+        let hex = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !hex { return "" }
+        i = i + 1
+    }
+    if digits.len() == 3 {
+        let r = digits[0..1] // allow byte_cut: the loop above found only ASCII digits
+        let g = digits[1..2]
+        let b = digits[2..3]
+        return "#$r$r$g$g$b$b"
+    }
+    if digits.len() == 6 { return "#$digits" }
+    ""
+}
+
+/// Whether a link's href is safe to keep: http, https, mailto and tel, or a URL without a scheme.
+fn rich_href_ok(url: str) -> bool {
+    let u = url.trim()
+    let i: u64 = 0
+    while i < u.len() {
+        let c = u.byte(i)
+        if c == 58u8 {
+            let scheme = u[0..i].lower()
+            return scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel"
+        }
+        if c == 47u8 || c == 63u8 || c == 35u8 { return true }
+        i = i + 1
+    }
+    u.len() > 0
+}
+
+/// Applies the formats of a style attribute to the import marks: colour, weight, style and decoration.
+fn rich_apply_style(mut st: RichImport, style: str) {
+    for decl in style.split(";") {
+        let i: u64 = 0
+        let cut = decl.len()
+        while i < decl.len() {
+            if decl.byte(i) == 58u8 {
+                cut = i
+                break
+            }
+            i = i + 1
+        }
+        if cut >= decl.len() { continue }
+        let prop = decl[0..cut].trim().lower()
+        let value = decl[cut + 1..decl.len()].trim().lower()
+        if prop == "color" {
+            let hex = rich_hex_color(value)
+            if hex.len() > 0 { st.marks.color = hex }
+        } else if prop == "font-weight" {
+            let word = value.split(" ")[0]
+            if word == "bold" || word == "bolder" || word == "600" || word == "700" || word == "800" || word == "900" { st.marks.bold = true }
+            if word == "normal" || word == "lighter" || word == "400" { st.marks.bold = false }
+        } else if prop == "font-style" {
+            if value.starts_with("italic") || value.starts_with("oblique") { st.marks.italic = true }
+            if value.starts_with("normal") { st.marks.italic = false }
+        } else if prop == "text-decoration" || prop == "text-decoration-line" {
+            if value.contains("underline") { st.marks.underline = true }
+            if value.contains("line-through") { st.marks.strike = true }
+        }
+    }
+}
+
+/// Ends the open line: it becomes a line of the block kind, when it holds text or a picture.
+fn rich_import_flush(mut st: RichImport) {
+    if st.open {
+        st.blocks.push(kit.rich_line(st.kind.clone(), st.soft, st.cells.clone()))
+    }
+    st.cells = Vec.new()
+    st.open = false
+    st.soft = false
+    st.pending = false
+}
+
+/// A block starts: an open line with text is ended, and the block kind is saved until the block ends.
+fn rich_import_enter(mut st: RichImport, kind: kit.RichKind) {
+    if st.cells.len() > 0 { rich_import_flush(mut st) }
+    st.kinds.push(st.kind.clone())
+    st.kind = kind.clone()
+    st.open = true
+}
+
+/// A block ends: its line is ended and the kind it had before is restored.
+fn rich_import_leave(mut st: RichImport) {
+    rich_import_flush(mut st)
+    let saved = st.kinds.try_pop()
+    if saved is .Some(k) { st.kind = k }
+}
+
+/// The kind of a list item at the current nesting.
+fn rich_import_item_kind(st: RichImport) -> kit.RichKind {
+    let n = st.lists.len()
+    if n == 0 { return kit.RichKind.Paragraph }
+    let level: u8 = if n > 4 { 3 } else { (n - 1).to_u8() }
+    if st.lists[n - 1] { kit.RichKind.Bullet(level) } else { kit.RichKind.Numbered(level) }
+}
+
+/// An opening tag of the HTML import.
+fn rich_import_start(mut st: RichImport, name: str, attrs: Vec<(str, str)>) {
+    if name == "img" {
+        let src = rich_attr(attrs.clone(), "src")
+        if src.len() > 0 {
+            if st.pending {
+                st.cells.push(kit.rich_char(" ", st.space.clone()))
+                st.pending = false
+            }
+            let alt = rich_attr(attrs.clone(), "alt")
+            let label = if alt.trim().len() == 0 { rich_fallback_label() } else { alt.clone() }
+            st.cells.push(kit.rich_atom(src.clone(), label))
+            st.open = true
+        }
+        return
+    }
+    if name == "br" {
+        rich_import_flush(mut st)
+        st.soft = true
+        st.open = true
+        return
+    }
+    if name == "hr" {
+        rich_import_flush(mut st)
+        st.blocks.push(kit.rich_line(kit.RichKind.Rule, false, Vec.new()))
+        return
+    }
+    if name == "p" || name == "div" {
+        rich_import_enter(mut st, st.kind.clone())
+        return
+    }
+    if name == "ul" || name == "ol" {
+        rich_import_flush(mut st)
+        st.lists.push(name == "ul")
+        return
+    }
+    if name == "li" {
+        rich_import_enter(mut st, rich_import_item_kind(st.clone()))
+        return
+    }
+    if name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" {
+        let level: u8 = name.byte(1) - 48u8
+        rich_import_enter(mut st, kit.RichKind.Heading(level))
+        return
+    }
+    if name == "blockquote" {
+        rich_import_enter(mut st, kit.RichKind.Quote)
+        return
+    }
+    if name == "pre" {
+        rich_import_enter(mut st, kit.RichKind.Code)
+        st.pre = true
+        return
+    }
+    let known = name == "b" || name == "strong" || name == "i" || name == "em" || name == "u" || name == "ins" || name == "s" || name == "del" || name == "strike" || name == "code" || name == "a" || name == "span" || name == "font"
+    if !known { return }
+    st.mark_saved.push(st.marks.clone())
+    st.mark_names.push(name.clone())
+    if name == "b" || name == "strong" { st.marks.bold = true }
+    if name == "i" || name == "em" { st.marks.italic = true }
+    if name == "u" || name == "ins" { st.marks.underline = true }
+    if name == "s" || name == "del" || name == "strike" { st.marks.strike = true }
+    if name == "code" { st.marks.code = true }
+    if name == "a" {
+        let href = rich_attr(attrs.clone(), "href").trim()
+        if href.len() > 0 && rich_href_ok(href.clone()) { st.marks.link = href }
+    }
+    if name == "span" { rich_apply_style(mut st, rich_attr(attrs.clone(), "style")) }
+    if name == "font" {
+        let hex = rich_hex_color(rich_attr(attrs.clone(), "color"))
+        if hex.len() > 0 { st.marks.color = hex }
+    }
+}
+
+/// A closing tag of the HTML import.
+fn rich_import_end(mut st: RichImport, name: str) {
+    if name == "p" || name == "div" || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" || name == "blockquote" || name == "li" {
+        rich_import_leave(mut st)
+        return
+    }
+    if name == "pre" {
+        rich_import_leave(mut st)
+        st.pre = false
+        return
+    }
+    if name == "ul" || name == "ol" {
+        rich_import_flush(mut st)
+        let _ = st.lists.try_pop()
+        return
+    }
+    let j = st.mark_names.len()
+    while j > 0 {
+        j = j - 1
+        if st.mark_names[j] == name {
+            st.marks = st.mark_saved[j].clone()
+            st.mark_names.truncate(j)
+            st.mark_saved.truncate(j)
+            return
+        }
+    }
+}
+
+/// Text of the HTML import: white space collapses to one space between words (a code block keeps its text and
+/// each line feed starts a line). A character takes the marks of the text around it.
+fn rich_import_text(mut st: RichImport, text: str) {
+    if st.pre {
+        let parts = text.split("\n")
+        for k in 0..parts.len() {
+            if k > 0 {
+                rich_import_flush(mut st)
+                st.open = true
+            }
+            for c in parts[k].chars() {
+                let u: u32 = c
+                if u == 9 || u >= 32 {
+                    st.cells.push(kit.rich_char(std.text.from_scalar(u), kit.rich_marks_none()))
+                    st.open = true
+                }
+            }
+        }
+        return
+    }
+    for c in text.chars() {
+        let u: u32 = c
+        if u == 32 || u == 9 || u == 10 || u == 12 || u == 13 {
+            if st.cells.len() > 0 {
+                st.pending = true
+                st.space = st.marks.clone()
+            }
+        } else {
+            if st.pending {
+                st.cells.push(kit.rich_char(" ", st.space.clone()))
+                st.pending = false
+            }
+            st.cells.push(kit.rich_char(std.text.from_scalar(u), st.marks.clone()))
+            st.open = true
+        }
+    }
+}
+
+/// The lines of an HTML text (its editable part, with pictures of mentions already made: see rich_mentions_in).
+pub fn rich_html_blocks(html: str) -> Vec<kit.RichBlock> {
+    let st = RichImport {
+        blocks: Vec.new(),
+        cells: Vec.new(),
+        open: false,
+        soft: false,
+        pending: false,
+        space: kit.rich_marks_none(),
+        kind: kit.RichKind.Paragraph,
+        kinds: Vec.new(),
+        lists: Vec.new(),
+        marks: kit.rich_marks_none(),
+        mark_names: Vec.new(),
+        mark_saved: Vec.new(),
+        pre: false,
+    }
+    for tok in core.html_tokens(html) {
+        match tok {
+            .Start(name, attrs) => rich_import_start(mut st, name, attrs),
+            .End(name) => rich_import_end(mut st, name),
+            .Text(text) => rich_import_text(mut st, text),
+        }
+    }
+    rich_import_flush(mut st)
+    st.blocks
+}
+
+/// The opening tags of the marks of a cell, outermost first, with their closing tags (the rune order).
+fn rich_html_tags(m: kit.RichMarks, mut open: Vec<str>, mut close: Vec<str>) {
+    if m.link.len() > 0 {
+        let href = kit.html_escape(m.link.clone()).replace("\"", "&quot;")
+        open.push("<a href=\"$href\">")
+        close.push("</a>")
+    }
+    if m.color.len() > 0 {
+        open.push("<span style=\"color:${m.color}\">")
+        close.push("</span>")
+    }
+    if m.bold {
+        open.push("<strong>")
+        close.push("</strong>")
+    }
+    if m.italic {
+        open.push("<em>")
+        close.push("</em>")
+    }
+    if m.underline {
+        open.push("<u>")
+        close.push("</u>")
+    }
+    if m.strike {
+        open.push("<s>")
+        close.push("</s>")
+    }
+    if m.code {
+        open.push("<code>")
+        close.push("</code>")
+    }
+}
+
+/// Closes the open tags down to the first `keep` ones.
+fn rich_html_close_to(mut out: str, mut open: Vec<str>, mut close: Vec<str>, keep: u64) {
+    while open.len() > keep {
+        let last = open.len() - 1
+        out.push(close[last].clone())
+        open.truncate(last)
+        close.truncate(last)
+    }
+}
+
+/// The text of a character in HTML.
+fn rich_html_text(ch: str) -> str {
+    if ch == "\"" { return "&quot;" }
+    kit.html_escape(ch)
+}
+
+/// A picture or a mention in HTML. A mention is the service's own link; other pictures are <img src alt>.
+fn rich_html_atom(pill: str, label: str) -> str {
+    if pill.starts_with("mention:") {
+        let id = pill[8..pill.len()].clone()
+        let name = if label.starts_with("@") { label[1..label.len()].clone() } else { label.clone() }
+        return core.html_mention(id, name)
+    }
+    let src = kit.html_escape(pill).replace("\"", "&quot;")
+    if label.len() == 0 || label == rich_fallback_label() { return "<img src=\"$src\">" }
+    let alt = kit.html_escape(label).replace("\"", "&quot;")
+    "<img src=\"$src\" alt=\"$alt\">"
+}
+
+/// The inline HTML of one line: the marks open and close around the runs of cells that have them.
+fn rich_html_line(line: kit.RichBlock, mut out: str) {
+    let open: Vec<str> = Vec.new()
+    let close: Vec<str> = Vec.new()
+    let code = line.kind == kit.RichKind.Code
+    for c in line.cells {
+        if kit.rich_is_atom(c.clone()) {
+            rich_html_close_to(mut out, mut open, mut close, 0)
+            out.push(rich_html_atom(c.pill.clone(), c.label.clone()))
+            continue
+        }
+        let want_open: Vec<str> = Vec.new()
+        let want_close: Vec<str> = Vec.new()
+        if !code { rich_html_tags(c.marks.clone(), mut want_open, mut want_close) }
+        let keep: u64 = 0
+        while keep < open.len() && keep < want_open.len() && open[keep] == want_open[keep] { keep = keep + 1 }
+        rich_html_close_to(mut out, mut open, mut close, keep)
+        let m = keep
+        while m < want_open.len() {
+            out.push(want_open[m].clone())
+            open.push(want_open[m].clone())
+            close.push(want_close[m].clone())
+            m = m + 1
+        }
+        out.push(rich_html_text(c.ch.clone()))
+    }
+    rich_html_close_to(mut out, mut open, mut close, 0)
+}
+
+/// Opens and closes lists so that `lists` has `target` levels. A new level takes `bullet` when it is the
+/// innermost one, else the kind of the level above it.
+fn rich_html_levels(mut out: str, mut lists: Vec<bool>, target: u64, bullet: bool) {
+    while lists.len() > target {
+        let top = lists.try_pop()
+        if top is .Some(b) { out.push(if b { "</ul>" } else { "</ol>" }) }
+    }
+    if lists.len() == target && lists.len() > 0 && lists[lists.len() - 1] != bullet {
+        let top = lists.try_pop()
+        if top is .Some(b) { out.push(if b { "</ul>" } else { "</ol>" }) }
+    }
+    while lists.len() < target {
+        let kind = bullet
+        if lists.len() + 1 != target && lists.len() > 0 { kind = lists[lists.len() - 1] }
+        out.push(if kind { "<ul>" } else { "<ol>" })
+        lists.push(kind)
+    }
+}
+
+/// Closes every open list.
+fn rich_html_close_lists(mut out: str, mut lists: Vec<bool>) {
+    rich_html_levels(mut out, mut lists, 0, true)
+}
+
+/// The lines i..j of a block, with a line break between them (the lines after the first are soft breaks).
+fn rich_html_group(d: kit.RichDoc, i: u64, j: u64, mut out: str) {
+    for k in i..j {
+        if k > i { out.push("<br>") }
+        rich_html_line(d.blocks[k].clone(), mut out)
+    }
+}
+
+/// The element of a block kind that is not a list, code or rule.
+fn rich_html_block_tag(kind: kit.RichKind) -> str {
+    match kind {
+        .Quote => "blockquote",
+        .Heading(l) => "h${l}",
+        _ => "p",
+    }
+}
+
+/// The HTML of a rich text document: the export of the Rust app. A document with no text and no picture is "".
+pub fn rich_to_html(d: kit.RichDoc) -> str {
+    if kit.rich_is_blank(d.clone()) { return "" }
+    let out: str = ""
+    let lists: Vec<bool> = Vec.new()
+    let n = d.blocks.len()
+    let i: u64 = 0
+    while i < n {
+        let kind = d.blocks[i].kind.clone()
+        if kit.rich_kind_is_list(kind.clone()) {
+            let level: u64 = 0
+            let lv = kit.rich_kind_level(kind.clone())
+            if lv is .Some(l) { level = l.to_u64() }
+            let bullet = kit.rich_kind_is_bullet(kind.clone())
+            rich_html_levels(mut out, mut lists, level + 1, bullet)
+            let j = i + 1
+            while j < n && d.blocks[j].soft && d.blocks[j].kind == kind { j = j + 1 }
+            out.push("<li>")
+            rich_html_group(d, i, j, mut out)
+            out.push("</li>")
+            i = j
+            continue
+        }
+        rich_html_close_lists(mut out, mut lists)
+        if kind == kit.RichKind.Rule {
+            out.push("<hr>")
+            i = i + 1
+            continue
+        }
+        if kind == kit.RichKind.Code {
+            let j = i
+            out.push("<pre><code>")
+            while j < n && d.blocks[j].kind == kit.RichKind.Code {
+                if j > i { out.push("\n") }
+                rich_html_line(d.blocks[j].clone(), mut out)
+                j = j + 1
+            }
+            out.push("</code></pre>")
+            i = j
+            continue
+        }
+        let j = i + 1
+        while j < n && d.blocks[j].soft && d.blocks[j].kind == kind { j = j + 1 }
+        let tag = rich_html_block_tag(kind.clone())
+        out.push("<${tag}>")
+        rich_html_group(d, i, j, mut out)
+        out.push("</${tag}>")
+        i = j
+    }
+    rich_html_close_lists(mut out, mut lists)
+    out
+}
+
+/// The HTML of a mention link of a person: the service's own form, for the id and the name.
+pub fn rich_mention(id: str, name: str) -> str {
+    let e_id = kit.html_escape(id).replace("\"", "&quot;")
+    let e_name = kit.html_escape(name).replace("\"", "&quot;")
+    "<a href=\"#\" data-vss-mention=\"version:2.0,$e_id\">@$e_name</a>"
+}
+
+/// The position of `needle` at or after `from`, or `.None`.
+fn rich_try_find(html: str, needle: str, from: u64) -> Option<u64> {
+    let hit: Option<u64> = try html.find_from(needle, from)
+    hit
+}
+
+/// The next tag that starts with `open` at or after `from`: where it starts and where its `>` is. Each one
+/// is the length of the text when there is none.
+priv fn rich_next_tag(html: str, open: str, from: u64) -> (u64, u64) {
+    let n = html.len()
+    let at = (rich_try_find(html, open, from)) ?? n
+    let gt = if at >= n { n } else { std.text.find_byte_from(html, at, |c: u8| -> bool { c == 62u8 }) ?? n }
+    (at, gt)
+}
+
+/// The HTML with every mention link turned into a picture, `<img src="mention:ID" alt="NAME">`.
+pub fn rich_mentions_in(html: str) -> str {
+    let out: str = ""
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let (at, gt) = rich_next_tag(html, "<a ", i)
+        if at >= n {
+            out.push(html[i..n])
+            break
+        }
+        let close_at: Option<u64> = try html.find_from("</a>", gt)
+        if gt >= n || close_at is .None {
+            out.push(html[i..at + 3])
+            i = at + 3
+            continue
+        }
+        let close = close_at ?? n
+        let tag = html[at + 1..gt]
+        let mention = kit.html_attribute(tag, "data-vss-mention") ?? ""
+        let parts = mention.split(",")
+        let id = if parts.len() > 0 { parts[parts.len() - 1].trim() } else { "" }
+        if id.len() > 0 {
+            let alt = kit.html_unescape(html[gt + 1..close])
+            out.push(html[i..at])
+            out.push("<img src=\"mention:$id\" alt=\"$alt\">")
+            i = close + 4
+        } else {
+            out.push(html[i..gt + 1])
+            i = gt + 1
+        }
+    }
+    out
+}
+
+/// The HTML with every picture of a mention turned back into its mention link.
+pub fn rich_mentions_out(html: str) -> str {
+    let out: str = ""
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let (at, gt) = rich_next_tag(html, "<img ", i)
+        if gt >= n {
+            out.push(html[i..n])
+            break
+        }
+        let tag = html[at + 1..gt]
+        out.push(html[i..at])
+        let src = kit.html_attribute(tag, "src") ?? ""
+        if src.starts_with("mention:") {
+            let id = src[8..src.len()].clone()
+            let alt = kit.html_attribute(tag, "alt") ?? ""
+            let name = if alt.starts_with("@") { alt[1..alt.len()].clone() } else { alt.clone() }
+            out.push(kit.rich_mention(id, name))
+        } else {
+            out.push(html[at..gt + 1])
+        }
+        i = gt + 1
+    }
+    out
+}

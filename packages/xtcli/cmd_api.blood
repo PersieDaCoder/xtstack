@@ -1,0 +1,153 @@
+namespace xtcli
+
+// `xtstack api`: any Azure DevOps REST endpoint, ported from `cmd_api.blood`.
+
+/// Call any Azure DevOps REST endpoint
+@derive(cli.Command)
+pub struct ApiCmd {
+    /// HTTP method: GET, POST, PATCH, PUT, or DELETE
+    @cli.Command(positional: true)
+    method: str,
+    /// Path relative to https://dev.azure.com/{org}/ or a full Azure DevOps URL
+    @cli.Command(positional: true)
+    path: str,
+    /// JSON request body
+    @cli.Command(long: "body")
+    body: Option<str>,
+    /// JSON or binary request body file
+    @cli.Command(long: "body-file")
+    body_file: Option<std.path.OsPath>,
+    /// Request content type (for example application/json or application/octet-stream)
+    @cli.Command(long: "content-type")
+    content_type: Option<str>,
+    /// API version added when the URL has no api-version parameter (empty disables)
+    @cli.Command(long: "api-version", default: "7.1")
+    api_version: str,
+    /// Print the raw response body instead of parsing JSON
+    raw: bool,
+}
+
+/// The name of a method as the audit line and the confirmation write it.
+priv fn api_method_name(m: core.Method) -> str {
+    match m {
+        core.Method.Get => "Get",
+        core.Method.Post => "Post",
+        core.Method.Patch => "Patch",
+        core.Method.Put => "Put",
+        core.Method.Delete => "Delete",
+    }
+}
+
+/// A request of the command line: with --project and --account, version 7.1 and a reply of at most 32 MB.
+priv fn api_request(c: Context, method: core.Method, org: str, path: str, move payload: core.Payload) -> core.ApiRequest {
+    core.ApiRequest {
+        method: method,
+        org: org.clone(),
+        project: c.options.project.clone(),
+        account: c.options.account.clone(),
+        path: path.clone(),
+        payload: payload,
+        content_type: .None,
+        api_version: .Some("7.1"),
+        max_bytes: 32 * 1024 * 1024,
+    }
+}
+
+/// Sends the request. When `audited`, its status or its failure is written to the audit file first.
+priv fn api_send(c: Context, move found: core.Import, move request: core.ApiRequest, audited: bool) -> core.ApiReply needs { core.Web, std.sys.Fs, std.sys.Clock } fails { core.Problem } {
+    let method: core.Method = request.method
+    let path: str = request.path.clone()
+    let result: Result<core.ApiReply, core.Problem> = try core.api_with(found, request)
+    if audited {
+        match result.clone() {
+            .Ok(reply) => c.audit_api(api_method_name(method), path.clone(), "HTTP ${reply.status}"),
+            .Err(error) => c.audit_api(api_method_name(method), path.clone(), "failed: ${error.text}"),
+        }
+    }
+    result?
+}
+
+/// The body of the request as a payload: JSON (a JSON patch for PATCH), or the bytes that are not JSON.
+priv fn api_payload(method: core.Method, move body: Option<Vec<u8>>, content_type: Option<str>) -> core.Payload fails { core.Problem } {
+    let raw: Vec<u8> = match body {
+        .Some(b) => b,
+        .None => return core.Payload.Nothing,
+    }
+    let looks_json: bool = match content_type.clone() {
+        .Some(t) => t.lower().contains("json"),
+        .None => true,
+    }
+    if !(looks_json || content_type.is_some()) {
+        return core.Payload.Bytes(raw)
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse_bytes(raw.view_of())
+    match parsed {
+        .Ok(value) => {
+            let patch_type: bool = match content_type.clone() {
+                .Some(t) => t.lower().contains("json-patch"),
+                .None => true,
+            }
+            if method == core.Method.Patch && patch_type { core.Payload.Patch(value) } else { core.Payload.Json(value) }
+        },
+        .Err(error) => {
+            let not_json: bool = match content_type.clone() {
+                .Some(t) => !t.lower().contains("json"),
+                .None => false,
+            }
+            if not_json { core.Payload.Bytes(raw) } else { fail core.Problem { text: "body is not valid JSON: ${json_reason(raw.view_of(), error)}" } }
+        },
+    }
+}
+
+/// `api`: sends one request to Azure DevOps. A write asks first, and is written to the audit file.
+pub fn run_api(command: ApiCmd, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let method: core.Method = match command.method.trim().upper() {
+        "GET" => core.Method.Get,
+        "POST" => core.Method.Post,
+        "PATCH" => core.Method.Patch,
+        "PUT" => core.Method.Put,
+        "DELETE" => core.Method.Delete,
+        other => fail core.Problem { text: "unsupported method ${other}" },
+    }
+    let org = c.azure_org()?
+    let path = expand_path(c, command.path.clone())?
+    let bytes: Option<Vec<u8>> = if command.body is .Some(text) {
+        .Some(std.bytes.of_str(text))
+    } else if command.body_file is .Some(file) {
+        .Some(read_bytes_file(file)?)
+    } else {
+        .None
+    }
+    let payload: core.Payload = api_payload(method, bytes, command.content_type.clone())?
+    if method != core.Method.Get && !c.confirm("Send ${api_method_name(method)} ${path}.")? {
+        return
+    }
+    let found = c.found()?
+    let request: core.ApiRequest = core.ApiRequest {
+        content_type: command.content_type.clone(),
+        api_version: if command.api_version.len() > 0 { .Some(command.api_version.clone()) } else { .None },
+        max_bytes: 64 * 1024 * 1024,
+        ..api_request(c, method, org, path.clone(), payload)
+    }
+    let reply: core.ApiReply = api_send(c, move found, move request, method != core.Method.Get)?
+    let text_type: bool = reply.content_type.lower().contains("json")
+    if command.raw || !text_type {
+        let text: str = reply.body.clone().into_str_lossy()
+        if c.format.json {
+            Format.value_text(c.format, "{\"body\":${std.json.encode(text)},\"content_type\":${std.json.encode(reply.content_type.clone())},\"status\":${reply.status}}")?
+        } else {
+            std.sys.Stdio.write_out(text.clone())?
+            if !text.ends_with("\n") {
+                std.sys.Stdio.write_out("\n")?
+            }
+        }
+        return
+    }
+    let value: std.json.Value = std.json.Value.parse_bytes(reply.body.view_of()) catch { std.json.Bad { .. } => fail core.Problem { text: "response is not JSON" } }
+    if c.format.json {
+        Format.value_text(c.format, "{\"content_type\":${std.json.encode(reply.content_type.clone())},\"data\":${value.encode()},\"status\":${reply.status}}")?
+    } else {
+        let pretty: str = pretty_value(value)?
+        std.sys.Stdio.write_out("${pretty}\n")?
+    }
+}

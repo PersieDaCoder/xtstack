@@ -1,0 +1,76 @@
+namespace core
+
+priv fn wp_client() -> Client { Client.new(Secret.new("tok-code"), "contoso", "code@example.com") }
+
+priv fn wp_session() -> Session {
+    Session {
+        connection: Connection { key: "main", org: "contoso", project: "Web App", token: Secret.new("tok-code"), account: .None },
+        identity: Identity { id: "id-code", sign_in_name: "code@example.com", display_name: "Code" },
+        client: wp_client(),
+    }
+}
+
+priv fn wp_key() -> PrKey {
+    PrKey { place: Project { org: "contoso", project: "Web App", account: "code@example.com" }, repo: "Web App", id: 7 }
+}
+
+test "a pull request of another repository is refused with both names" {
+    let body = "{\"pullRequestId\":7,\"repository\":{\"id\":\"repo-guid\",\"name\":\"Other\",\"project\":{\"name\":\"Other\"}}}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let r = try open_pr(wp_session(), wp_key())
+        assert r == .Err(WriteError.Setup("pull request 7 belongs to Other/Other, not to Web App/Web App."))
+    }
+}
+
+test "a thread takes the status that the server kept" {
+    let body = "{\"pullRequestId\":7,\"repository\":{\"id\":\"repo-guid\",\"name\":\"Web App\",\"project\":{\"name\":\"Web App\"}}}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }, FakeReply { body: "{\"status\":\"fixed\"}" }], []) } {
+        let got = send_thread(wp_session(), wp_key(), 9, .WontFix)?
+        assert got == Receipt.Thread(.Fixed)
+        let sent = FakeWeb.asked()[1]
+        assert sent.method == .Patch
+        assert sent.url == "https://dev.azure.com/contoso/_apis/git/repositories/repo-guid/pullRequests/7/threads/9?api-version=7.1"
+    }
+}
+
+test "a vote is sent once and the vote the server kept is shown" {
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body: "{\"vote\":5}" }], []) } {
+        let root = "https://dev.azure.com/contoso/_apis/git/repositories/repo-guid/pullRequests/7"
+        let got = pr_cast(wp_session(), root, .Approved)?
+        assert got == .ApprovedWithSuggestions
+        assert FakeWeb.asked()[0].method == .Put
+        assert FakeWeb.asked().len() == 1
+    }
+}
+
+test "a note needs text and a line range that starts at a line" {
+    let empty = Note { target: .Pr, text: "  " }
+    assert (try check_note(empty)) == .Err(PlanError.EmptyText)
+    let bad = Note { target: .Lines { path: "a.ts", side: .New, first: 0, last: 2, last_width: 1 }, text: "why" }
+    assert (try check_note(bad)) == .Err(PlanError.BadValue("the line range"))
+    let fine = Note { target: .File("/a.ts"), text: "why" }
+    assert (try check_note(fine)) == .Ok(())
+    assert note_path(fine) == .Some("a.ts")
+}
+
+test "merge options keep the names of Azure DevOps and leave out a blank message" {
+    let options = MergeOptions { strategy: .Squash, delete_source: true, close_items: false, message: .Some("  ") }
+    assert std.json.encode(merge_options(options)) == "{\"mergeStrategy\":\"squash\",\"deleteSourceBranch\":true,\"transitionWorkItems\":false}"
+    assert head_ref(" refs/heads/feature/x ") == "refs/heads/feature/x"
+}
+
+test "a reviewer already on the pull request is not added again" {
+    let body = "{\"pullRequestId\":7,\"status\":\"active\",\"reviewers\":[{\"id\":\"p1\"}],\"repository\":{\"id\":\"repo-guid\",\"name\":\"Web App\",\"project\":{\"name\":\"Web App\"}}}"
+    provide { std.tasks.PoolTasks, Web.Fake([FakeReply { body }], []) } {
+        let r = try add_reviewer(wp_session(), wp_key(), Person { id: "p1", name: "Ana", unique: "ana@x.com" }, true)
+        assert r == .Err(WriteError.Plan(PlanError.NoChanges))
+    }
+}
+
+test "a review with no notes and no vote writes nothing" {
+    provide { std.tasks.PoolTasks, Web.Fake([], []) } {
+        let r = try review(wp_session(), Review { pr: wp_key(), seen: 2, compared_from: .None, notes: [], vote: .None, before: .None })
+        assert r == .Err(WriteError.Plan(PlanError.NoChanges))
+        assert FakeWeb.asked().is_empty()
+    }
+}

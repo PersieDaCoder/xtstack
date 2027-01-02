@@ -1,0 +1,125 @@
+/// The restart into a staged update. The programs are a fake: nothing is started, only the helper script is written.
+namespace platform
+
+priv fn put(path: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let folder = std.path.parent_in(std.path.host_flavor(), path.clone()) catch { NotFound { .. } => "." }
+    std.sys.Fs.make_dir_all(folder) catch { e => fail UpdateError { text: "$e" } }
+    std.sys.Fs.write(path, std.bytes.of_str("DEMO")) catch { e => fail UpdateError { text: "$e" } }
+}
+
+priv fn read_back(path: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    std.sys.Fs.read_text(path) catch { _ => fail UpdateError { text: "no helper script" } }
+}
+
+priv fn windows_case(root: str) -> () needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let install = std.path.join(root.clone(), "Program Files")
+    let updates = std.path.join(std.path.join(root.clone(), "data"), "updates")
+    let exe = std.path.join(install.clone(), "XTStack.exe")
+    let staged = std.path.join(updates.clone(), "setup.exe")
+    put(exe.clone())?
+    put(staged.clone())?
+    restart(.WindowsInstaller(install.clone(), exe), staged, "9.0.0")?
+    let script = read_back(std.path.join(updates.clone(), "xtstack-update-${std.sys.Process.pid()}.ps1"))?
+    let removed: Vec<str> = []
+    for line in script.lines() { if line.contains("-Recurse") { removed.push(line.clone()) } }
+    assert removed == ["Remove-Item -LiteralPath ${ps_quote(updates)} -Recurse -Force -ErrorAction SilentlyContinue"]
+    assert !script.contains("-LiteralPath ${ps_quote(install.clone())}")
+    // Nothing is written into the folder of the app: a folder under Program Files may refuse it.
+    let beside = std.sys.Fs.list(install) catch { e => fail UpdateError { text: "$e" } }
+    assert beside.len() == 1
+}
+
+test "the Windows helper never removes the folder of the app, and is not written there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xr")?
+        let result = provide { std.sys.Process.Test } { try windows_case(dir.path()) }
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+priv fn appimage_case(root: str) -> () needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let appimage = std.path.join(root.clone(), "XTStack.AppImage")
+    let staged = std.path.join(root.clone(), staging_name("9.0.0", "xtstack.AppImage"))
+    put(appimage.clone())?
+    put(staged.clone())?
+    restart(.LinuxAppImage(appimage), staged, "9.0.0")?
+    let script = read_back(std.path.join(root.clone(), ".xtstack-update-${std.sys.Process.pid()}.sh"))?
+    assert !script.contains("rm -r")
+}
+
+@target(os: "linux", os: "macos")
+test "the AppImage helper removes no folder" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xr")?
+        let result = provide { std.sys.Process.Test } { try appimage_case(dir.path()) }
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+/// Sets the permissions of a folder.
+priv fn set_mode(path: str, mode: u32) -> () needs { std.os.Libc } fails { UpdateError } {
+    let fd = std.os.open(path, 0, 0) catch { e => fail UpdateError { text: "cannot open $path (errno ${e.code})" } }
+    let _ = try std.os.fchmod(fd.borrow().raw_fd(), mode)
+    let _ = try std.os.close(move fd)
+}
+
+/// An earlier try left a folder that cannot be cleared: the update must not unpack over it.
+priv fn stuck_work_case(root: str) -> () needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { UpdateError } {
+    let bundle = std.path.join(root.clone(), "XTStack.app")
+    let staged = std.path.join(std.path.join(root.clone(), "updates"), "xtstack.zip")
+    let stuck = std.path.join(std.path.join(std.path.join(root.clone(), "updates"), "xtstack-9.0.0-unpacked"), "stuck")
+    put(std.path.join(bundle.clone(), "old"))?
+    put(staged.clone())?
+    put(std.path.join(stuck.clone(), "file"))?
+    set_mode(stuck.clone(), 320)?
+    let got = try restart(.MacApp(bundle), staged, "9.0.0")
+    set_mode(stuck, 448)?
+    assert got is .Err(e) && e.text.starts_with("could not clear the previous update staging folder (")
+}
+
+@target(os: "linux", os: "macos")
+test "a staging folder that cannot be cleared stops the update" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xk")?
+        let result = provide { std.sys.Process.Test } { try stuck_work_case(dir.path()) }
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+priv fn old_download_case(root: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let file = std.path.join(root.clone(), "file")
+    put(file.clone())?
+    clear_download(std.path.join(root, "nothing"))?
+    let blocked = try clear_download(std.path.join(file.clone(), "below"))
+    assert blocked is .Err(e) && e.text.starts_with("could not replace the previous update download (")
+    clear_download(file.clone())?
+    assert !(std.sys.Fs.exists(file) catch { std.sys.IoError { .. } => true })
+}
+
+@target(os: "linux", os: "macos")
+test "an old download that cannot be replaced is told" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xd")?
+        let result = try old_download_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+test "the macOS helper removes the app only to put the old one back" {
+    let script = mac_update_script(7, "/Applications/XTStack.app", "/data/work/XTStack.app", "/data/work", "/data/updates/x.zip", "/data/work/u.sh")
+    let removed: Vec<str> = []
+    for line in script.lines() { if line.starts_with("rm -rf") { removed.push(line.clone()) } }
+    // `$$bundle` is removed only after it was moved to `$$old` (`moved_old`), right before the old one is moved back.
+    assert removed == ["rm -rf \"$$old\"", "rm -rf \"$$old\"", "rm -rf \"$$work\"", "rm -rf \"$$bundle\"", "rm -rf \"$$work\""]
+    assert script.contains("if [ \"$$moved_old\" = 1 ]; then\nrm -rf \"$$bundle\"\nmv \"$$old\" \"$$bundle\"")
+}
+
+test "the path of the Windows helper keeps its spaces in the start of PowerShell" {
+    let cmd = helper_command(true, "C:\\Users\\John O'Neil\\updates\\u.ps1")
+    assert cmd.program == "powershell.exe"
+    assert cmd.args[cmd.args.len() - 1].contains("'-File','\"C:\\Users\\John O''Neil\\updates\\u.ps1\"') -WindowStyle Hidden")
+}

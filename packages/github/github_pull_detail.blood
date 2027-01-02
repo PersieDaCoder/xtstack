@@ -1,0 +1,464 @@
+// One pull request of GitHub: its conversation, commits, checks and merge rules. GitHub has no numbered pushes. Each
+// commit counts as one, and a force push adds 1000, so that new commits are seen also when their number stays the same.
+namespace github
+
+/// The conversation of a pull request stands outside the files, and GitHub cannot resolve it. It shows
+/// as one closed thread with this number.
+pub fn gh_conversation_id() -> u32 { 1 }
+
+priv const GH_FORCED: u32 = 1000
+priv const GH_THREAD_PAGES: u64 = 5
+
+priv fn gh_talk_part() -> str {
+    "comments(last:100){nodes{fullDatabaseId body createdAt author{login}}} reviews(last:100){nodes{fullDatabaseId body state submittedAt author{login}}}"
+}
+
+priv fn gh_thread_part() -> str {
+    "pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line startLine diffSide comments(first:100){nodes{fullDatabaseId body createdAt state author{login} path}}}"
+}
+
+/// Where a thread is on the server.
+pub struct GhRoot {
+    pub thread: u32
+    /// The number of the first comment, for a reply.
+    pub comment: u64
+    /// The name in GraphQL, to resolve it.
+    pub node: str
+}
+
+pub struct GhTalk {
+    pub threads: Vec<core.PrThread> = []
+    pub roots: Vec<GhRoot> = []
+    pub my_last: Option<str> = .None
+}
+
+pub fn gh_talk_open(talk: GhTalk) -> u32 {
+    let n: u32 = 0
+    for t in talk.threads {
+        if core.PrThread.is_open(t) { n += 1 }
+    }
+    n
+}
+
+pub fn gh_talk_latest(talk: GhTalk) -> str {
+    let latest = ""
+    for t in talk.threads {
+        for c in t.comments {
+            latest = core.keep_later(latest, c.when.clone())
+        }
+    }
+    latest
+}
+
+priv fn gh_comment(hub: Hub, value: std.json.Value, when_path: str, parent: u32) -> core.PrComment {
+    let author = gh_login_of(gh_part(value.clone(), "/author"))
+    core.PrComment {
+        id: gh_fold(gh_whole(value.clone(), "/fullDatabaseId") ?? 0),
+        parent: parent,
+        mine: hub.is_me(author.clone()),
+        author: gh_person(author),
+        body: core.text_at(value.clone(), "/body"),
+        when: core.text_at(value, when_path),
+    }
+}
+
+/// One review thread with its sent comments. `None`: it has no comment that was sent.
+priv fn gh_thread(hub: Hub, value: std.json.Value) -> Option<(core.PrThread, GhRoot)> {
+    let nodes = match core.value_at(value.clone(), "/comments/nodes") {
+        .Some(found) => core.list_at(found.to_owned(), ""),
+        .None => return .None,
+    }
+    // Your review that is not sent yet is only on github.com.
+    let sent: Vec<std.json.Value> = []
+    for c in nodes {
+        if core.text_at(c.clone(), "/state") != "PENDING" { sent.push(c.clone()) }
+    }
+    if sent.is_empty() { return .None }
+    let comment_id = gh_whole(sent[0].clone(), "/fullDatabaseId")?
+    let id = gh_fold(comment_id)
+    let comments: Vec<core.PrComment> = []
+    let at: u64 = 0
+    while at < sent.len() {
+        let parent = if at == 0 { 0 } else { id }
+        comments.push(gh_comment(hub, sent[at].clone(), "/createdAt", parent))
+        at += 1
+    }
+    // The line of an old version says nothing about the new one.
+    let line = if core.bool_at(value.clone(), "/isOutdated") { Option<u32>.None } else { core.number_at(value.clone(), "/line") }
+    let first = match line {
+        .Some(l) => Option.Some(core.number_at(value.clone(), "/startLine") ?? l),
+        .None => Option<u32>.None,
+    }
+    let resolved = core.bool_at(value.clone(), "/isResolved")
+    let path = core.text_at(value.clone(), "/path")
+    let updated = if comments.is_empty() { "" } else { comments[comments.len() - 1].when.clone() }
+    let thread = core.PrThread {
+        id: id,
+        path: if path.is_empty() { .None } else { .Some(path) },
+        side: if core.text_at(value.clone(), "/diffSide") == "LEFT" { .Old } else { .New },
+        first: first,
+        last: line,
+        status: if resolved { .Fixed } else { .Active },
+        updated: updated,
+        comments: comments,
+    }
+    Option.Some((thread, GhRoot { thread: id, comment: comment_id, node: core.text_at(value, "/id") }))
+}
+
+/// All comments and review threads, and when you last said something.
+pub fn gh_talk_of(hub: Hub, id: u32) -> GhTalk needs { core.Web } fails { core.AdoError } {
+    let talk = GhTalk {}
+    let general: Vec<core.PrComment> = []
+    let acted = ""
+    let after = std.json.Value.Null
+    let page: u64 = 0
+    while page < GH_THREAD_PAGES {
+        let rest = if page == 0 { gh_talk_part() } else { "" }
+        let query = "query($$owner:String!,$$name:String!,$$number:Int!,$$after:String){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){reviewThreads(first:100,after:$$after){${gh_thread_part()}} ${rest}}}}"
+        let (data, said) = Hub.graph(hub, query, ["number", "after"], [std.json.Value.from_u64(id.to_u64()), after.clone()].to_vec(), "read pull request threads")?
+        let pull = gh_part(data, "/repository/pullRequest")
+        if !pull.is_object() {
+            fail gh_lost(hub.clone(), "read pull request threads", said)
+        }
+        for t in core.list_at(pull.clone(), "/reviewThreads/nodes") {
+            if gh_thread(hub, t) is .Some((thread, root)) {
+                talk.threads.push(thread.clone())
+                talk.roots.push(root.clone())
+            }
+        }
+        for c in core.list_at(pull.clone(), "/comments/nodes") {
+            general.push(gh_comment(hub, c, "/createdAt", 0))
+        }
+        for review in core.list_at(pull.clone(), "/reviews/nodes") {
+            if core.text_at(review.clone(), "/state") != "PENDING" {
+                let said_by = gh_comment(hub, review, "/submittedAt", 0)
+                if said_by.mine { acted = core.keep_later(acted, said_by.when.clone()) }
+                if !said_by.body.trim().is_empty() { general.push(said_by.clone()) }
+            }
+        }
+        if core.bool_at(pull.clone(), "/reviewThreads/pageInfo/hasNextPage") == false { break }
+        after = gh_part(pull, "/reviewThreads/pageInfo/endCursor")
+        page += 1
+    }
+    // A stable sort by time. A comment without a time comes first.
+    let sorted = general
+    sorted.sort_by_key({ c => core.millis(c.when.clone()) })
+    if !sorted.is_empty() {
+        let start = sorted[0].when.clone()
+        let merged: Vec<core.PrThread> = []
+        merged.push(core.PrThread {
+            id: gh_conversation_id(),
+            path: .None,
+            side: .New,
+            first: .None,
+            last: .None,
+            status: .Closed,
+            // A later time would say that somebody closed it after your comment.
+            updated: start,
+            comments: sorted,
+        })
+        for t in talk.threads.clone() { merged.push(t.clone()) }
+        talk.threads = merged
+    }
+    for t in talk.threads.clone() {
+        for c in t.comments {
+            if c.mine { acted = core.keep_later(acted, c.when.clone()) }
+        }
+    }
+    talk.my_last = if acted.is_empty() { .None } else { .Some(acted) }
+    talk
+}
+
+/// The error of a pull request that GitHub does not find.
+pub fn gh_lost(hub: Hub, operation: str, said: Vec<str>) -> core.AdoError {
+    let why = if said.is_empty() { "there is no pull request with this number" } else { "GitHub says: ${std.text.join(said, ". ")}" }
+    core.RestClient.error(hub.client.clone(), core.ErrorKind.NotFound, operation, why)
+}
+
+/// The iterations (pushes) of a pull request, numbered as GitHub counts them.
+pub fn gh_iterations(node: std.json.Value) -> Vec<core.Iteration> {
+    let all = gh_commits(node.clone())
+    let listed = core.number_at(node.clone(), "/commits/totalCount") ?? 0
+    let total = if listed.to_u64() > all.len() { listed } else { all.len().to_u32() }
+    let forced = core.number_at(node.clone(), "/timelineItems/filteredCount") ?? 0
+    let start = forced * GH_FORCED + total - all.len().to_u32()
+    let out: Vec<core.Iteration> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let commit = all[at].clone()
+        out.push(core.Iteration {
+            id: start + at.to_u32() + 1,
+            author: gh_person(commit.author.clone()),
+            when: commit.when.clone(),
+            commit: commit.sha.clone(),
+        })
+        at += 1
+    }
+    out
+}
+
+/// A pull request as it is now, for the page and before each write.
+pub struct GhNow {
+    pub pr: core.PullRequest
+    pub extra: GhExtra
+    pub pushes: Vec<core.Iteration>
+    /// The pull request in GraphQL.
+    pub node: std.json.Value
+    /// The repository in GraphQL.
+    pub repo: std.json.Value
+}
+
+pub fn gh_now_latest(now: GhNow) -> u32 {
+    if now.pushes.is_empty() { 0 } else { now.pushes[now.pushes.len() - 1].id }
+}
+
+/// Line ends as the app has them.
+pub fn gh_now_body(now: GhNow) -> str { core.text_at(now.node, "/body").replace("\r\n", "\n") }
+
+pub fn gh_now_strategies(now: GhNow) -> Vec<core.MergeStrategy> {
+    let out: Vec<core.MergeStrategy> = []
+    if core.bool_at(now.repo.clone(), "/mergeCommitAllowed") { out.push(.NoFastForward) }
+    if core.bool_at(now.repo.clone(), "/squashMergeAllowed") { out.push(.Squash) }
+    if core.bool_at(now.repo.clone(), "/rebaseMergeAllowed") { out.push(.Rebase) }
+    out
+}
+
+pub fn gh_now_merge(now: GhNow) -> str {
+    let state = core.text_at(now.node, "/mergeable")
+    if state == "CONFLICTING" { "conflicts" } else if state == "MERGEABLE" { "succeeded" } else { "" }
+}
+
+/// The pull request as it is now.
+pub fn gh_now_of(hub: Hub, id: u32) -> GhNow needs { core.Web } fails { core.AdoError } {
+    let rules = "databaseId mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed deleteBranchOnMerge nameWithOwner defaultBranchRef{name}"
+    let more = "id body baseRefOid reviewDecision mergeStateStatus headRepository{nameWithOwner} timelineItems(itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT],first:1){filteredCount} closingIssuesReferences(first:50){nodes{number title state stateReason issueType{name} repository{name nameWithOwner} assignees(first:1){nodes{login}}}}"
+    let query = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){${rules} pullRequest(number:$$number){${gh_fields(GhWith {})} ${more}${gh_commits_part()}}}}"
+    let (data, said) = Hub.graph(hub.clone(), query, ["number"], [std.json.Value.from_u64(id.to_u64())].to_vec(), "read pull request")?
+    let repo = gh_part(data, "/repository")
+    let node = gh_part(repo.clone(), "/pullRequest")
+    let .Some((pr, extra0)) = gh_pull(hub.clone(), node.clone()) else { fail gh_lost(hub.clone(), "read pull request", said) }
+    let repo_id = match gh_whole(repo.clone(), "/databaseId") {
+        .Some(n) => "${n}",
+        .None => "",
+    }
+    let extra = GhExtra { repo_id: repo_id, ..extra0 }
+    GhNow { pushes: gh_iterations(node.clone()), pr: pr, extra: extra, node: node, repo: repo }
+}
+
+/// One check of the last commit, as the checks screen shows it.
+priv fn gh_check(value: std.json.Value) -> Option<core.Check> {
+    let run = core.text_at(value.clone(), "/__typename") == "CheckRun"
+    let state: core.CheckState = if run {
+        let status = core.text_at(value.clone(), "/status")
+        let conclusion = core.text_at(value.clone(), "/conclusion")
+        if status == "COMPLETED" && conclusion == "SUCCESS" { .Approved }
+        else if status == "COMPLETED" && (conclusion == "NEUTRAL" || conclusion == "SKIPPED") { .NotApplicable }
+        else if status == "COMPLETED" && (conclusion == "CANCELLED" || conclusion == "STALE" || conclusion == "STARTUP_FAILURE") { .Broken }
+        else if status == "COMPLETED" { .Rejected }
+        else if status == "IN_PROGRESS" { .Running }
+        else { .Queued }
+    } else {
+        let state_text = core.text_at(value.clone(), "/state")
+        if state_text == "SUCCESS" { .Approved } else if state_text == "FAILURE" { .Rejected } else if state_text == "ERROR" { .Broken } else { .Queued }
+    }
+    let name = if run { core.text_at(value.clone(), "/name") } else { core.text_at(value.clone(), "/context") }
+    let group = core.text_at(value.clone(), "/checkSuite/workflowRun/workflow/name")
+    let url = if run { core.text_at(value.clone(), "/detailsUrl") } else { core.text_at(value.clone(), "/targetUrl") }
+    if name.is_empty() { return .None }
+    // The last number of the address is the build.
+    let build_number: u32 = 0
+    for part in std.text.split(url.clone(), "/") {
+        let parsed: Option<u64> = try std.text.parse_u64(part)
+        if parsed is .Some(n) { build_number = gh_fold(n) }
+    }
+    .Some(core.Check {
+        // The same for each run of a check, so that a second failure is no news.
+        id: "${group}/${name}",
+        name: if group.is_empty() { name.clone() } else { "${group} / ${name}" },
+        state: state,
+        blocking: core.bool_at(value, "/isRequired"),
+        build: Option.Some(build_number),
+        url: if url.starts_with("https://") { .Some(url) } else { .None },
+    })
+}
+
+/// The checks of the last commit, and the review that the branch rules ask for.
+pub fn gh_checks_of(hub: Hub, id: u32) -> (Vec<core.Check>, Vec<str>) needs { core.Web } fails { core.AdoError } {
+    let query = "query($$owner:String!,$$name:String!,$$number:Int!){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){reviewDecision mergeStateStatus commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion detailsUrl isRequired(pullRequestNumber:$$number) checkSuite{workflowRun{workflow{name}}}} ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:$$number)}}}}}}}}}}"
+    let (data, said) = Hub.graph(hub.clone(), query, ["number"], [std.json.Value.from_u64(id.to_u64())].to_vec(), "read checks")?
+    let pull = gh_part(data, "/repository/pullRequest")
+    if !pull.is_object() { fail gh_lost(hub.clone(), "read checks", said) }
+    let checks: Vec<core.Check> = []
+    for row in core.list_at(pull.clone(), "/commits/nodes/0/commit/statusCheckRollup/contexts/nodes") {
+        if gh_check(row) is .Some(check) {
+            let where_at: u64 = checks.len()
+            let k: u64 = 0
+            while k < checks.len() {
+                if checks[k].id == check.id && where_at == checks.len() { where_at = k }
+                k += 1
+            }
+            // A later run of the same check.
+            if where_at < checks.len() { checks[where_at] = check } else { checks.push(check.clone()) }
+        }
+    }
+    let decision = core.text_at(pull.clone(), "/reviewDecision")
+    if !decision.is_empty() {
+        checks.push(core.Check {
+            id: "review",
+            name: "Approving review",
+            state: if decision == "APPROVED" { .Approved } else { .Queued },
+            blocking: decision == "REVIEW_REQUIRED" || core.text_at(pull, "/mergeStateStatus") == "BLOCKED",
+            build: .None,
+            url: .None,
+        })
+    }
+    let notes: Vec<str> = []
+    for line in said { notes.push("GitHub does not show all checks to this token: ${line}".clone()) }
+    (checks, notes)
+}
+
+/// The issues that a merge closes.
+priv fn gh_linked(hub: Hub, node: std.json.Value) -> Vec<core.ItemRef> {
+    let out: Vec<core.ItemRef> = []
+    for issue in core.list_at(node, "/closingIssuesReferences/nodes") {
+        let place = core.text_at(issue.clone(), "/repository/nameWithOwner")
+        let org = "github:${place}"
+        let same = core.same_text(org.clone(), hub.connection.org) || place.is_empty()
+        let kind = core.text_at(issue.clone(), "/issueType/name")
+        let .Some(id) = core.number_at(issue.clone(), "/number") else { continue }
+        let state_text = core.text_at(issue.clone(), "/state")
+        let reason = core.text_at(issue.clone(), "/stateReason")
+        let state = if state_text == "CLOSED" && reason == "NOT_PLANNED" {
+            gh_not_planned()
+        } else if state_text == "CLOSED" && reason == "DUPLICATE" {
+            gh_duplicate()
+        } else if state_text == "CLOSED" {
+            gh_closed()
+        } else {
+            gh_open()
+        }
+        out.push(core.ItemRef {
+            org: if same { hub.connection.org.clone() } else { org },
+            project: if same { hub.connection.project.clone() } else { core.text_at(issue.clone(), "/repository/name") },
+            account: hub.login.clone(),
+            id: id,
+            kind: if kind.is_empty() { gh_issue() } else { kind },
+            title: core.text_at(issue.clone(), "/title"),
+            state: state,
+            assigned_to: core.text_at(issue, "/assignees/nodes/0/login"),
+            remaining: .None,
+        })
+    }
+    out
+}
+
+/// The names of the teams that were asked. REST shows them to every token.
+priv fn gh_teams(hub: Hub, id: u32) -> Vec<core.Person> needs { core.Web } fails { core.AdoError } {
+    let reply = core.RestClient.get(hub.client.clone(), Hub.at(hub.clone(), "/pulls/${id}/requested_reviewers"), "read requested teams")?
+    let out: Vec<core.Person> = []
+    for t in core.list_at(reply, "/teams") {
+        out.push(core.Person { id: core.text_at(t.clone(), "/slug"), name: core.text_at(t.clone(), "/name"), unique: "" })
+    }
+    out
+}
+
+priv fn gh_empty_checks() -> Vec<core.Check> { [] }
+
+priv fn gh_empty_texts() -> Vec<str> { [] }
+
+/// Whether a time is not after the last one of the user. Nothing that is not a time counts as before it.
+priv fn gh_not_after(when: Option<i64>, last: Option<i64>) -> bool {
+    match (when, last) {
+        (.Some(x), .Some(l)) => x <= l,
+        (.None, .Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// The page of a pull request.
+pub fn gh_load_overview(found: core.Import, key: core.PrKey) -> core.PrOverview needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, key.place.clone())?
+    let (now, hub) = gh_first(hubs, { hub => try gh_now_of(hub, key.id) })?
+    let id = key.id
+    let (talk_result, checks_result) = scope {
+        let talk_task = fork { gh_talk_of(hub.clone(), id)? }
+        let checks: Result<(Vec<core.Check>, Vec<str>), core.AdoError> = try gh_checks_of(hub.clone(), id)
+        let talk_joined = std.tasks.Task.join(move talk_task)
+        (talk_joined, checks)
+    }
+    let notes: Vec<str> = []
+    let talk_ok = talk_result.is_ok()
+    let talk = gh_or_note(talk_result, mut notes) ?? GhTalk {}
+    let (checks, hidden) = gh_or_note(checks_result, mut notes) ?? (gh_empty_checks(), gh_empty_texts())
+    for h in hidden { notes.push(h.clone()) }
+    let pr = now.pr.clone()
+    pr.threads_loaded = talk_ok
+    pr.open_threads = gh_talk_open(talk.clone())
+    let commits = gh_commits(now.node.clone())
+    pr = gh_contribute(pr, commits.clone())
+    let reviewers: Vec<core.Reviewer> = []
+    let names_result: Result<Vec<core.Person>, core.AdoError> = if now.extra.reviewers.any({ r => r.person.id == "team" }) {
+        try gh_teams(hub.clone(), id)
+    } else {
+        Result.Ok(gh_empty_people())
+    }
+    let names: Vec<core.Person> = match names_result {
+        .Ok(found_names) => found_names,
+        .Err(error) => {
+            if now.extra.reviewers.any({ r => r.person.id == "team" }) { notes = gh_noted(notes, core.AdoError.text(error)) }
+            gh_empty_people()
+        }
+    }
+    let k: u64 = 0
+    for r in now.extra.reviewers.clone() {
+        if r.person.id == "team" && k < names.len() {
+            reviewers.push(core.Reviewer { person: names[k].clone(), ..r })
+            k += 1
+        } else {
+            reviewers.push(r.clone())
+        }
+    }
+    if pr.conflicts { notes.push("GitHub does not say which files are in conflict.") }
+    if !hub.is_me(key.place.account.clone()) && !key.place.account.is_empty() {
+        notes.push("read with ${hub.login}; ${key.place.account} could not read it".clone())
+    }
+    let last: Option<i64> = match talk.my_last.clone() {
+        .Some(w) => core.millis(w),
+        .None => .None,
+    }
+    let reviewed: Option<u32> = .None
+    let has_last = talk.my_last.is_some()
+    for p in now.pushes.clone() {
+        if has_last && gh_not_after(core.millis(p.when.clone()), last) {
+            reviewed = match reviewed {
+                .Some(r) => if p.id > r { Option.Some(p.id) } else { Option.Some(r) },
+                .None => Option.Some(p.id),
+            }
+        }
+    }
+    core.PrOverview {
+        pr: pr.clone(),
+        status: pr.status,
+        description: gh_now_body(now.clone()),
+        creator: gh_person(now.extra.creator.clone()),
+        url: core.pull_page(pr.org.clone(), pr.project.clone(), pr.repo.clone(), pr.id),
+        repo_id: now.extra.repo_id.clone(),
+        project_id: now.extra.repo_id.clone(),
+        head: now.extra.head.clone(),
+        merge: gh_now_merge(now.clone()),
+        auto_complete: now.extra.auto.clone(),
+        reviewers: reviewers,
+        checks: checks,
+        commits: commits,
+        iterations: now.pushes.clone(),
+        items: gh_linked(hub.clone(), now.node.clone()),
+        strategies: gh_now_strategies(now.clone()),
+        threads: talk.threads.clone(),
+        my_last: talk.my_last.clone(),
+        reviewed: reviewed,
+        reader: hub.login.clone(),
+        notes: notes,
+    }
+}
+
+priv fn gh_empty_people() -> Vec<core.Person> { [] }

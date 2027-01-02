@@ -1,0 +1,101 @@
+/// The Windows store: the Credential Manager, with the target names and the blob that keyring 3.6 uses. The calls to
+/// advapi32 are in `windows/xtstack_cred.c`.
+namespace platform
+
+/// The Credential Manager calls, in `windows/xtstack_cred.c`.
+shareable extern service XtCred {
+    fn xt_cred_read(@ptr target: [u16], cred_type: u32, @ptr mut out: [u8], cap: u32, mut len: u32, mut err: u32) -> i32 = "xt_cred_read"
+    fn xt_cred_write(@ptr target: [u16], @ptr user: [u16], @ptr comment: [u16], cred_type: u32, @ptr blob: [u8], blob_len: u32, persist: u32, mut err: u32) -> i32 = "xt_cred_write"
+    fn xt_cred_delete(@ptr target: [u16], cred_type: u32, mut err: u32) -> i32 = "xt_cred_delete"
+}
+
+/// The credential type of a password (CRED_TYPE_GENERIC) and its persistence (CRED_PERSIST_ENTERPRISE).
+const WIN_CRED_GENERIC: u32 = 1
+const WIN_CRED_ENTERPRISE: u32 = 3
+/// The largest blob that the Credential Manager keeps (CRED_MAX_CREDENTIAL_BLOB_SIZE).
+const WIN_BLOB_MAX: u32 = 2560
+
+/// UTF-16 of the text, with the terminating zero, as the Windows calls take it.
+pub fn win_wide(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 65536 {
+            out.push(code.to_u16())
+        } else {
+            let v = code - 65536
+            out.push((55296 + v / 1024).to_u16())
+            out.push((56320 + v % 1024).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+/// The target name of keyring's item: `<user>.<service>`.
+pub fn win_target(service: str, name: str) -> str { "$name.$service" }
+
+/// The target name that Rune gave its items: a length-prefixed text, with a tag from BLAKE3 (its first 32 hex digits).
+pub fn win_legacy_target(service: str, name: str) -> str {
+    let h = std.hash.Blake3.new()
+    let hashed = std.bytes.Bytes.new()
+    hashed.push_str("rune:credentials:account:v1\0")
+    hashed.push_u64_le(service.len())
+    hashed.push_str(service)
+    hashed.push_u64_le(name.len())
+    hashed.push_str(name)
+    h.update(hashed.view_of())
+    let digest = std.enc.hex_str(h.finish())
+    "rune:acct:${service.len()}:$service:$name#${digest[0..32]}" // allow byte_cut: the digest is hex digits
+}
+
+/// The blob of a credential, or `.None` when there is no such credential.
+fn win_read_blob(target: str) -> Option<Vec<u8>> needs { XtCred } fails { core.VaultError } {
+    let out: Vec<u8> = Vec.filled(WIN_BLOB_MAX.to_u64(), 0)
+    let len: u32 = 0
+    let err: u32 = 0
+    let wide = win_wide(target)
+    let status = XtCred.xt_cred_read(wide, WIN_CRED_GENERIC, mut out, WIN_BLOB_MAX, mut len, mut err)
+    if status == 0 { return .None }
+    if status != 1 { fail core.VaultError { reason: "cannot read the saved PAT: Windows error $err (blob $len bytes)" } }
+    out.truncate(len.to_u64())
+    .Some(out)
+}
+
+/// Writes the blob of a credential.
+fn win_write_blob(target: str, user: str, value: str) -> () needs { XtCred } fails { core.VaultError } {
+    let bytes = std.bytes.of_str(value)
+    if bytes.len() > WIN_BLOB_MAX.to_u64() { fail core.VaultError { reason: "the PAT is too long for the Windows credential store" } }
+    let err: u32 = 0
+    let status = XtCred.xt_cred_write(win_wide(target), win_wide(user), win_wide("keyring v3.6.3"), WIN_CRED_GENERIC, bytes, bytes.len().to_u32(), WIN_CRED_ENTERPRISE, mut err)
+    if status != 1 { fail core.VaultError { reason: "cannot save the PAT: Windows error $err" } }
+}
+
+/// Deletes a credential. Nothing there is not an error; `.Err` holds the Windows error when it cannot go.
+fn win_delete_target(target: str) -> Result<(), u32> needs { XtCred } {
+    let err: u32 = 0
+    let status = XtCred.xt_cred_delete(win_wide(target), WIN_CRED_GENERIC, mut err)
+    if status == 1 { .Ok(()) } else { .Err(err) }
+}
+
+/// The PAT of this user on Windows: keyring's credential first, then the one that Rune wrote.
+pub fn windows_read_entry(place: VaultPlace, service: str, name: str) -> Option<core.Secret> needs { XtCred } fails { core.VaultError } {
+    let _ = place
+    if win_read_blob(win_target(service, name))? is .Some(bytes) { return .Some(secret_text(bytes)?) }
+    if win_read_blob(win_legacy_target(service, name))? is .Some(bytes) { return .Some(secret_text(bytes)?) }
+    .None
+}
+
+pub fn windows_write_entry(place: VaultPlace, service: str, name: str, secret: core.Secret) -> () needs { XtCred } fails { core.VaultError } {
+    let _ = place
+    win_write_blob(win_target(service, name), name, secret.expose())?
+}
+
+pub fn windows_delete_entry(place: VaultPlace, service: str, name: str) -> () needs { XtCred } fails { core.VaultError } {
+    let _ = place
+    match win_delete_target(win_target(service, name)) {
+        .Ok(_) => {},
+        .Err(err) => fail core.VaultError { reason: "cannot remove the saved PAT: Windows error $err" },
+    }
+    let _ = win_delete_target(win_legacy_target(service, name))
+}

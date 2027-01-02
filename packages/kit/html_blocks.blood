@@ -1,0 +1,348 @@
+/// HTML that the app shows as text: blocks of paragraphs, list items, table rows and pictures,
+/// with the entities and the attributes read by hand. No script runs and no frame loads.
+namespace kit
+
+/// One block of HTML as text.
+@derive(Eq, Show)
+pub enum HtmlBlock {
+    Heading { text: str }
+    Paragraph { text: str }
+    Bullet { text: str }
+    Row { cells: Vec<str> }
+    Image { src: str, alt: str }
+}
+
+/// What the app can do with an HTML text: edit it as plain text, show it formatted, or show a table.
+@derive(Eq, Show, Copy)
+pub enum HtmlFidelity { Editable, Formatted, Table }
+
+/// A picture of an HTML text: its source and its alternative text.
+@derive(Eq, Show)
+pub struct HtmlImage {
+    pub src: str
+    pub alt: str
+}
+
+/// The value of one hex or decimal digit, or `.None` when the byte is not a digit of `radix`.
+@budget(max_heap_allocs: 0)
+fn html_digit(c: u8, radix: u64) -> Option<u64> {
+    let v: u64 = if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_u64()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 87u8).to_u64()
+    } else if c >= 65u8 && c <= 70u8 {
+        (c - 55u8).to_u64()
+    } else {
+        99
+    }
+    if v < radix { .Some(v) } else { .None }
+}
+
+/// The number that `digits` spells in `radix`, or `.None` when it is empty or has another byte.
+fn html_number(digits: str, radix: u64) -> Option<u64> {
+    let n = digits.len()
+    if n == 0 { return .None }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        match html_digit(digits.byte(i), radix) {
+            .Some(d) => value = value * radix + d,
+            .None => return .None,
+        }
+        i = i + 1
+    }
+    if value > 1114111 { return .None }
+    .Some(value)
+}
+
+/// The code point of a named or numeric character reference (the name without the `&` and the `;`).
+pub fn html_entity(name: str) -> Option<u32> {
+    if name == "amp" { return .Some(38u32) }
+    if name == "lt" { return .Some(60u32) }
+    if name == "gt" { return .Some(62u32) }
+    if name == "quot" { return .Some(34u32) }
+    if name == "apos" { return .Some(39u32) }
+    if name == "nbsp" { return .Some(32u32) }
+    if !name.starts_with("#") { return .None }
+    let value = if name.starts_with("#x") || name.starts_with("#X") {
+        html_number(name[2..name.len()], 16)
+    } else {
+        html_number(name[1..name.len()], 10)
+    }
+    match value {
+        .Some(code) => {
+            if code >= 55296 && code <= 57343 { return .None }
+            .Some(code.to_u32())
+        }
+        .None => .None,
+    }
+}
+
+/// The text with the character references decoded. An unknown reference stays as it is.
+pub fn html_unescape(text: str) -> str {
+    let out: str = ""
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let k = i
+        while k < n && text.byte(k) != 38u8 { k = k + 1 }
+        if k > i { out.push(text[i..k]) }
+        if k >= n { break }
+        // A reference ends at a ';' within ten bytes of its '&'.
+        let end: u64 = 0
+        let j = k + 1
+        while j < n && j <= k + 10 {
+            if text.byte(j) == 59u8 {
+                end = j
+                break
+            }
+            j = j + 1
+        }
+        let decoded = false
+        if end > k + 1 {
+            match html_entity(text[k + 1..end]) {
+                .Some(code) => {
+                    out.push(std.text.from_scalar(code))
+                    decoded = true
+                }
+                .None => {}
+            }
+        }
+        if decoded {
+            i = end + 1
+        } else {
+            out.push("&")
+            i = k + 1
+        }
+    }
+    out
+}
+
+/// The text with `&`, `<` and `>` written as references.
+pub fn html_escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+/// Whether a byte is a space, a tab, a line end or a form feed.
+@budget(max_heap_allocs: 0)
+fn html_is_space(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 }
+
+/// The text with every run of white space turned into one space, and no space at either end.
+pub fn html_collapse(text: str) -> str {
+    let out: str = ""
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if html_is_space(text.byte(i)) {
+            i = std.text.skip_bytes(text, i, |c: u8| -> bool { html_is_space(c) })
+        } else {
+            let end = std.text.skip_bytes(text, i, |c: u8| -> bool { !html_is_space(c) })
+            if out.len() > 0 { out.push(" ") }
+            out.push(text[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+/// The first byte at or after `at` that is not white space.
+fn html_skip_spaces(text: str, at: u64) -> u64 {
+    std.text.skip_bytes(text, at, |c: u8| -> bool { html_is_space(c) })
+}
+
+/// The position just after `name=` in `low` (the lower-case tag), or `.None`. The name must come
+/// after a space and be followed by `=`, possibly with spaces between.
+fn html_attribute_at(low: str, name: str) -> Option<u64> {
+    let n = low.len()
+    let from: u64 = 0
+    while from < n {
+        let hit: Option<u64> = try low.find_from(name, from)
+        match hit {
+            .Some(pos) => {
+                let before = pos > 0 && html_is_space(low.byte(pos - 1))
+                let after = html_skip_spaces(low, pos + name.len())
+                if before && after < n && low.byte(after) == 61u8 { return .Some(after + 1) }
+                from = pos + 1
+            }
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// The value of attribute `name` in a tag (the text between `<` and `>`), or `.None`. A quoted
+/// value ends at its quote; any other value ends at a space.
+pub fn html_attribute(tag: str, name: str) -> Option<str> {
+    let low = tag.lower()
+    let n = tag.len()
+    let at = html_attribute_at(low, name)
+    if at is .None { return .None }
+    let s = at.unwrap_or(0)
+    while s < n && html_is_space(tag.byte(s)) { s = s + 1 }
+    if s >= n { return .Some("") }
+    let q = tag.byte(s)
+    if q == 34u8 || q == 39u8 {
+        let rest = tag[s + 1..n]
+        let close = std.text.find_byte_from(rest, 0, |c: u8| -> bool { c == q }) ?? rest.len()
+        return .Some(html_unescape(rest[0..close]))
+    }
+    let end = std.text.skip_bytes(tag, s, |c: u8| -> bool { !html_is_space(c) })
+    .Some(html_unescape(tag[s..end]))
+}
+
+/// Whether a byte is an ASCII letter or digit.
+@budget(max_heap_allocs: 0)
+fn html_is_alnum(c: u8) -> bool { (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) }
+
+/// Every picture of an HTML text, in order.
+pub fn html_images(html: str) -> Vec<kit.HtmlImage> {
+    let out: Vec<kit.HtmlImage> = Vec.new()
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let at = try_find_img(html, i)
+        if at >= n { break }
+        let gt = std.text.find_byte_from(html, at, |c: u8| -> bool { c == 62u8 }) ?? n
+        let tag = html[at + 1..gt]
+        if html_attribute(tag, "src") is .Some(src) {
+            let alt = html_attribute(tag, "alt") ?? ""
+            out.push(kit.HtmlImage { src: src.clone(), alt: alt.clone() })
+        }
+        i = gt + 1
+    }
+    out
+}
+
+/// The position of the next `<img` at or after `from`, or the length of the text when there is none.
+fn try_find_img(html: str, from: u64) -> u64 {
+    let hit: Option<u64> = try html.find_from("<img", from)
+    hit ?? html.len()
+}
+
+/// Adds the collapsed text of `buffer` as one block of `kind` (`h` heading, `l` bullet, `p` paragraph)
+/// and clears the buffer. Nothing is added for blank text.
+fn html_flush(mut out: Vec<kit.HtmlBlock>, mut buffer: str, kind: u8) {
+    let line = html_collapse(buffer)
+    buffer.clear()
+    if line.len() == 0 { return }
+    if kind == 104u8 {
+        out.push(kit.HtmlBlock.Heading { text: line })
+    } else if kind == 108u8 {
+        out.push(kit.HtmlBlock.Bullet { text: line })
+    } else {
+        out.push(kit.HtmlBlock.Paragraph { text: line })
+    }
+}
+
+/// The blocks of an HTML text. Paragraph, list, heading and table tags start new blocks; table cells
+/// make rows; script, style, iframe and object content is dropped; comments are skipped.
+pub fn html_blocks(html: str) -> Vec<kit.HtmlBlock> {
+    let out: Vec<kit.HtmlBlock> = Vec.new()
+    let buffer: str = ""
+    let cells: Vec<str> = Vec.new()
+    let in_row = false
+    let kind: u8 = 112u8
+    let skip: str = ""
+    let n = html.len()
+    let i: u64 = 0
+    while i < n {
+        let lt = std.text.find_byte_from(html, i, |c: u8| -> bool { c == 60u8 }) ?? n
+        if skip.len() == 0 { buffer.push(html_unescape(html[i..lt])) }
+        if lt >= n { break }
+        if html.matches_at(lt, "<!--") {
+            let e: Option<u64> = try html.find_from("-->", lt + 4)
+            i = (e ?? n) + 3
+            continue
+        }
+        let gt = std.text.find_byte_from(html, lt, |c: u8| -> bool { c == 62u8 })
+        if gt is .None { break }
+        let close = gt ?? n
+        let tag = html[lt + 1..close]
+        i = close + 1
+        let closing = tag.len() > 0 && tag.byte(0) == 47u8
+        let start: u64 = if closing { 1 } else { 0 }
+        let name_end = std.text.skip_bytes(tag, start, |c: u8| -> bool { html_is_alnum(c) })
+        let name = tag[start..name_end].lower()
+        if skip.len() > 0 {
+            if closing && name == skip { skip = "" }
+            continue
+        }
+        if name == "img" && !in_row {
+            html_flush(mut out, mut buffer, kind)
+            match html_attribute(tag, "src") {
+                .Some(src) => {
+                    let alt = html_attribute(tag, "alt") ?? ""
+                    out.push(kit.HtmlBlock.Image { src: src.clone(), alt: alt.clone() })
+                }
+                .None => {}
+            }
+        } else if !closing && (name == "script" || name == "style" || name == "iframe" || name == "object") {
+            skip = name.clone()
+        } else if name == "tr" && !closing {
+            html_flush(mut out, mut buffer, kind)
+            in_row = true
+            cells = Vec.new()
+        } else if name == "tr" {
+            if in_row { out.push(kit.HtmlBlock.Row { cells: cells }) }
+            cells = Vec.new()
+            in_row = false
+            buffer.clear()
+        } else if (name == "td" || name == "th") && !closing {
+            buffer.clear()
+        } else if name == "td" || name == "th" {
+            let cell = html_collapse(buffer)
+            buffer.clear()
+            if in_row { cells.push(cell) }
+        } else if !in_row && (name == "p" || name == "div" || name == "br" || name == "ul" || name == "ol" || name == "table" || name == "blockquote" || name == "pre") {
+            html_flush(mut out, mut buffer, kind)
+            kind = 112u8
+        } else if name == "li" {
+            html_flush(mut out, mut buffer, kind)
+            kind = if closing { 112u8 } else { 108u8 }
+        } else if name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6" {
+            html_flush(mut out, mut buffer, kind)
+            kind = if closing { 112u8 } else { 104u8 }
+        }
+    }
+    html_flush(mut out, mut buffer, kind)
+    out
+}
+
+/// The HTML of plain text: one paragraph for each line, with the text escaped.
+pub fn html_from_plain(text: str) -> str {
+    let out: str = ""
+    for line in text.split("\n") {
+        out.push("<p>")
+        out.push(html_escape(line))
+        out.push("</p>")
+    }
+    out
+}
+
+/// The plain text of an HTML text: one line for each block; a table row is its cells joined by " | ".
+pub fn html_to_plain(html: str) -> str {
+    let out: str = ""
+    let blocks = html_blocks(html)
+    for b in blocks {
+        let line: str = match b {
+            kit.HtmlBlock.Heading { text } => text,
+            kit.HtmlBlock.Paragraph { text } => text,
+            kit.HtmlBlock.Bullet { text } => text,
+            kit.HtmlBlock.Row { cells } => std.text.join(cells, " | "),
+            kit.HtmlBlock.Image { src, alt } => "",
+        }
+        if line.len() == 0 { continue }
+        if out.len() > 0 { out.push("\n") }
+        out.push(line)
+    }
+    out
+}
+
+/// What the app can do with an HTML text. `round_trip` is true when plain text and the HTML come
+/// back the same (core's `round_trip_safe`; it is passed in so that this package needs no core).
+pub fn html_fidelity(html: str, round_trip: bool) -> kit.HtmlFidelity {
+    if html.lower().contains("<table") { return kit.HtmlFidelity.Table }
+    if html.len() == 0 { return kit.HtmlFidelity.Editable }
+    if html_from_plain(html_to_plain(html)) == html && round_trip { return kit.HtmlFidelity.Editable }
+    kit.HtmlFidelity.Formatted
+}

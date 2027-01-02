@@ -1,0 +1,243 @@
+/// The test site of Jira: a layer of Web that answers by method and address, and the fixtures of the tests. Nothing is
+/// sent.
+namespace jira
+
+priv const JIRA_PLAIN: str = "com.atlassian.jira.plugin.system.customfieldtypes"
+
+/// The answers of one address: a method, the text that the address contains, and the replies in order.
+/// The last reply repeats; the others are taken once.
+pub struct JiraRoute {
+    pub method: core.Method
+    pub part: str
+    pub replies: Vec<core.FakeReply> = []
+}
+
+/// The state of the test site: its routes, what was asked, the pauses and the kept replies.
+priv struct JiraFakeState {
+    pub routes: Vec<JiraRoute> = []
+    pub asked: Vec<core.HttpRequest> = []
+    pub pauses: Vec<u64> = []
+    pub memo: Vec<(str, str)> = []
+}
+
+/// What a test asks the site after the work.
+pub shareable service JiraFakeWeb {
+    fn asked() -> Vec<core.HttpRequest>
+    fn pauses() -> Vec<u64>
+}
+
+/// The first route that fits answers. Its replies are taken in order, and the last one repeats.
+priv fn jira_pick(mut s: JiraFakeState, method: core.Method, url: str) -> core.FakeReply {
+    let found: i64 = -1
+    for i in 0..s.routes.len() {
+        if found < 0 && s.routes[i].method == method && url.contains(s.routes[i].part.clone()) { found = i.to_i64() }
+    }
+    if found < 0 { return core.FakeReply { status: 404, body: "{}" } }
+    let at = found.to_u64()
+    if s.routes[at].replies.len() > 1 {
+        let first = s.routes[at].replies[0].clone()
+        let rest: Vec<core.FakeReply> = []
+        for i in 1..s.routes[at].replies.len() { rest.push(s.routes[at].replies[i].clone()) }
+        s.routes[at].replies = rest
+        first
+    } else {
+        s.routes[at].replies[0].clone()
+    }
+}
+
+priv fn jira_fake_state(move routes: Vec<JiraRoute>) -> std.sync.Mutex<JiraFakeState> {
+    std.sync.Mutex.new(JiraFakeState { routes: move routes })
+}
+
+/// A layer of Web for tests: it answers from the routes, keeps what was asked, and sends nothing.
+pub layer core.Web.JiraFake(move routes: Vec<JiraRoute>): core.Web, JiraFakeWeb {
+    let state: std.sync.Mutex<JiraFakeState> = jira_fake_state(move routes)
+    fn send(request: core.HttpRequest) -> core.HttpResponse fails { core.SendError } {
+        let reply = state.with { mut s =>
+            s.asked.push(request.clone())
+            jira_pick(mut s, request.method.clone(), request.url.clone())
+        }
+        if reply.broken { fail core.SendError { reason: "connection reset" } }
+        core.HttpResponse { status: reply.status, content_type: reply.content_type.clone(), retry_after: reply.retry_after, body: std.bytes.of_str(reply.body.clone()) }
+    }
+    fn pause(seconds: u64) { state.with { mut s => s.pauses.push(seconds) } }
+    fn recall(topic: str, about: str, token: core.Secret) -> Option<str> {
+        let key = "${topic}|${about}"
+        state.with { mut s =>
+            for pair in s.memo.clone() {
+                if pair.0 == key { return .Some(pair.1.clone()) }
+            }
+            .None
+        }
+    }
+    fn remember(topic: str, about: str, token: core.Secret, keep_ms: i64, json: str) {
+        let key = "${topic}|${about}"
+        state.with { mut s =>
+            let kept: Vec<(str, str)> = []
+            for pair in s.memo.clone() { if pair.0 != key { kept.push(pair.clone()) } }
+            kept.push((key.clone(), json.clone()))
+            s.memo = kept
+        }
+    }
+    fn asked() -> Vec<core.HttpRequest> { state.with { mut s => s.asked.clone() } }
+    fn pauses() -> Vec<u64> { state.with { mut s => s.pauses.clone() } }
+}
+
+/// A reply with this body.
+pub fn jira_reply(body: std.json.Value) -> core.FakeReply {
+    core.FakeReply { status: 200, body: body.encode() }
+}
+
+/// A reply with this status and the empty object.
+pub fn jira_status(code: u16) -> core.FakeReply {
+    core.FakeReply { status: code, body: "{}" }
+}
+
+/// A route of one method for an address, with one reply.
+pub fn jira_on(method: core.Method, part: str, reply: core.FakeReply) -> JiraRoute {
+    JiraRoute { method: method, part: part.clone(), replies: [reply.clone()].to_vec() }
+}
+
+/// The routes with the same method and address as one route with all their replies, in order.
+pub fn jira_merge(routes: Vec<JiraRoute>) -> Vec<JiraRoute> {
+    let out: Vec<JiraRoute> = []
+    for r in routes {
+        let at: Option<u64> = .None
+        for i in 0..out.len() {
+            if at.is_none() && out[i].method == r.method && out[i].part == r.part { at = .Some(i) }
+        }
+        match at {
+            .Some(i) => {
+                let merged = out[i].replies.clone()
+                for x in r.replies.clone() { merged.push(x.clone()) }
+                out[i].replies = merged
+            },
+            .None => out.push(r.clone()),
+        }
+    }
+    out
+}
+
+/// The routes of a test, then the usual answers of the site. The first route that fits answers.
+pub fn jira_site(extra: Vec<JiraRoute>) -> Vec<JiraRoute> {
+    let all: Vec<JiraRoute> = []
+    for r in extra { all.push(r.clone()) }
+    for r in jira_site_defaults() { all.push(r.clone()) }
+    jira_merge(all)
+}
+
+priv fn jira_site_defaults() -> Vec<JiraRoute> {
+    let kinds = [jira_kind_value("10", "Story"), jira_kind_value("11", "Bug")].to_vec()
+    let priorities = jira_json("{'isLast': true, 'values': [{'id': 'p1', 'name': 'Highest'}, {'id': 'p2', 'name': 'High'}, {'id': 'p3', 'name': 'Medium'}]}")
+    [
+        jira_on(core.Method.Get, "/rest/api/3/myself", jira_reply(jira_test_person(JIRA_ME, "Ann"))),
+        jira_on(core.Method.Get, "/rest/api/3/field", jira_reply(jira_fields_value())),
+        jira_on(core.Method.Get, "/rest/api/3/priority/search", jira_reply(priorities)),
+        jira_on(core.Method.Get, "/rest/api/3/project/KEY/statuses", jira_reply(core.json_value_list(kinds))),
+        jira_on(core.Method.Get, "remotelink", jira_reply(jira_json("[]"))),
+        jira_on(core.Method.Get, "changelog?", jira_reply(jira_json("{'values': [], 'total': 0}"))),
+        jira_on(core.Method.Get, "comment?", jira_reply(jira_json("{'comments': [], 'total': 0}"))),
+        jira_on(core.Method.Post, "/rest/api/3/search/jql", jira_issues_reply(jira_json("[]"))),
+    ].to_vec()
+}
+
+/// The JSON of a fixture, written with single quotes. A fixture that is not JSON fails the test.
+priv fn jira_json(text: str) -> std.json.Value {
+    let v: Option<std.json.Value> = try std.json.Value.parse(text.replace("'", "\""))
+    assert v.is_some()
+    v ?? std.json.Value.Null
+}
+
+/// The JSON that a request carries; null for a request without a body, and for a body that is not JSON (a file).
+priv fn jira_sent_json(move body: Option<Vec<u8>>) -> std.json.Value {
+    let v: Option<std.json.Value> = try std.json.Value.parse(std.text.from_utf8_lossy(body ?? std.bytes.of_str("")))
+    v ?? std.json.Value.Null
+}
+
+/// A reply with these issues, and no more pages.
+pub fn jira_issues_reply(all: std.json.Value) -> core.FakeReply {
+    jira_reply(jira_obj([("issues", all.clone()), ("isLast", std.json.Value.Bool { value: true })].to_vec()))
+}
+
+pub const JIRA_ORG: str = "jira:example.atlassian.net/KEY"
+pub const JIRA_EMAIL: str = "ann@example.com"
+pub const JIRA_ME: str = "712020:ann"
+pub const JIRA_ROOT: str = "https://example.atlassian.net"
+/// 2026-01-05T02:12:11Z
+pub const JIRA_REV: u32 = 1767579131
+pub const JIRA_UPDATED: str = "2026-01-05T09:12:11.000+0700"
+
+/// The connection of the test site, with an invented token.
+pub fn jira_connection() -> core.Connection {
+    core.Connection { key: "jira:example.atlassian.net/ann@example.com", org: JIRA_ORG, project: "KEY", token: core.Secret.new("secret"), account: .Some(JIRA_EMAIL) }
+}
+
+pub fn jira_found() -> core.Import {
+    core.Import { connections: [jira_connection()].to_vec() }
+}
+
+pub fn jira_place() -> core.Project {
+    core.Project { org: JIRA_ORG, project: "KEY", account: JIRA_EMAIL }
+}
+
+/// The item of the test site with this number, named only.
+pub fn jira_reference(id: u32) -> core.ItemRef {
+    core.ItemRef { org: JIRA_ORG, project: "KEY", account: JIRA_EMAIL, id, kind: "", title: "", state: "", assigned_to: "", remaining: .None }
+}
+
+/// A person as Jira answers.
+pub fn jira_test_person(id: str, name: str) -> std.json.Value {
+    jira_json("{'accountId': '${id}', 'displayName': '${name}', 'active': true, 'accountType': 'atlassian'}")
+}
+
+/// A document of Jira with this content, given as JSON text of its list.
+pub fn jira_doc(content: std.json.Value) -> std.json.Value {
+    jira_obj([("type", jira_text_value("doc")), ("version", std.json.Value.from_u64(1)), ("content", content.clone())].to_vec())
+}
+
+/// A document with one paragraph of this text.
+pub fn jira_said(text: str) -> std.json.Value {
+    jira_doc(core.json_value_list([jira_json("{'type': 'paragraph', 'content': [{'type': 'text', 'text': '${text}'}]}")].to_vec()))
+}
+
+priv fn jira_kind_value(id: str, name: str) -> std.json.Value {
+    jira_obj([("id", jira_text_value(id)), ("name", jira_text_value(name)), ("statuses", core.json_value_list([jira_status_value("To Do"), jira_status_value("In Progress"), jira_status_value("Done")].to_vec()))].to_vec())
+}
+
+/// A state of Jira with its category.
+pub fn jira_status_value(name: str) -> std.json.Value {
+    let (id, key) = if name == "To Do" { ("1", "new") } else if name == "Done" { ("3", "done") } else { ("2", "indeterminate") }
+    jira_obj([("id", jira_text_value(id)), ("name", jira_text_value(name)), ("statusCategory", jira_obj([("key", jira_text_value(key))].to_vec()))].to_vec())
+}
+
+priv fn jira_field_value(id: str, name: str, kind: str, plugin: str, custom: str) -> std.json.Value {
+    jira_json("{'id': '${id}', 'name': '${name}', 'custom': true, 'schema': {'type': '${kind}', 'custom': '${plugin}:${custom}'}}")
+}
+
+priv fn jira_fields_value() -> std.json.Value {
+    core.json_value_list([
+        jira_json("{'id': 'summary', 'name': 'Summary', 'custom': false, 'schema': {'type': 'string', 'system': 'summary'}}"),
+        jira_field_value("customfield_10020", "Sprint", "array", "com.pyxis.greenhopper.jira", "gh-sprint"),
+        jira_field_value("customfield_10015", "Start date", "date", JIRA_PLAIN, "datepicker"),
+        jira_field_value("customfield_10016", "Story point estimate", "number", "com.pyxis.greenhopper.jira", "jsw-story-points"),
+        jira_field_value("customfield_10030", "Team", "option", JIRA_PLAIN, "select"),
+        jira_field_value("customfield_10031", "Notes", "string", JIRA_PLAIN, "textarea"),
+        jira_field_value("customfield_10019", "Rank", "any", "com.pyxis.greenhopper.jira", "gh-lexo-rank"),
+    ].to_vec())
+}
+
+/// An issue with the usual fields. more adds fields or changes them.
+pub fn jira_issue(id: u32, more: std.json.Value) -> std.json.Value {
+    let fields = jira_json("{'summary': 'Pay by card', 'status': {}, 'issuetype': {'id': '10', 'name': 'Story'}, 'assignee': {}, 'priority': {'id': 'p2', 'name': 'High'}, 'labels': ['web', 'pay'], 'components': [{'id': '70', 'name': 'Shop'}], 'created': '2026-01-01T08:00:00.000+0000', 'updated': '${JIRA_UPDATED}', 'description': {}, 'duedate': '2026-01-20', 'timeoriginalestimate': 28800, 'timeestimate': 5400, 'customfield_10015': '2026-01-02', 'customfield_10020': [{'id': 4, 'name': 'Sprint 4', 'state': 'closed', 'endDate': '2025-12-30T00:00:00.000Z'}, {'id': 5, 'name': 'Sprint 5', 'state': 'active'}], 'customfield_10016': 3.0}")
+    let with_status = text_with_member(fields, "status", jira_status_value("In Progress"))
+    let with_assignee = text_with_member(with_status, "assignee", jira_test_person(JIRA_ME, "Ann"))
+    let with_description = text_with_member(with_assignee, "description", jira_said("Old text"))
+    let merged = with_description
+    for pair in core.json_members(more) { merged = text_with_member(merged, pair.0.clone(), pair.1.clone()) }
+    jira_obj([("id", jira_text_value("${10000 + id}")), ("key", jira_text_value("KEY-${id}")), ("fields", merged)].to_vec())
+}
+
+/// A search answer with these issues.
+pub fn jira_issues(all: std.json.Value) -> core.FakeReply {
+    jira_issues_reply(all)
+}

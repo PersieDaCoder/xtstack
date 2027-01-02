@@ -1,0 +1,285 @@
+/// How much the main reads ask for on a fake Azure DevOps.
+/// The fake keeps its own list of requests (`SzServer.calls()`), so the bytes are counted from what was sent
+/// and what was answered.
+namespace core
+
+priv const SZ_PROJECTS: u64 = 3
+priv const SZ_ITEMS: u64 = 60
+priv const SZ_PRS: u64 = 8
+priv const SZ_SINCE: str = "2026-02-01T00:00:00Z"
+
+/// One request that the fake answered: its class, the bytes sent and the bytes received.
+pub struct SzCall { pub name: str, pub sent: u64, pub received: u64 }
+
+priv struct SzState {
+    revisions: Map<u32, u64> = Map.new()
+    gone: Vec<u32> = []
+    refuse: bool = false
+    calls: Vec<SzCall> = []
+    asked: Vec<HttpRequest> = []
+    memos: Vec<Memo> = []
+}
+
+/// What a test changes in the fake server, and what it asks of it.
+pub shareable service SzServer {
+    fn revise(id: u32, rev: u64)
+    fn delete(id: u32)
+    fn refuse(on: bool)
+    fn calls() -> Vec<SzCall>
+    fn asked() -> Vec<HttpRequest>
+    fn clear()
+}
+
+priv fn sz_state() -> std.sync.Mutex<SzState> { std.sync.Mutex.new(SzState {}) }
+
+/// Single quotes to double quotes, so that the replies can be written in a readable way.
+priv fn sz_quote(text: str) -> str { text.replace("'", "\"") }
+
+priv fn sz_rep(text: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(text) }
+    out
+}
+
+priv fn sz_body_text(r: HttpRequest) -> str {
+    match r.body {
+        .Some(b) => {
+            let got = try std.text.from_utf8_slice(b)
+            match got { .Ok(s) => s, .Err(_) => "" }
+        },
+        .None => "",
+    }
+}
+
+priv fn sz_sent(r: HttpRequest) -> u64 {
+    let body: u64 = match r.body { .Some(b) => b.len(), .None => 0 }
+    r.url.len() + body
+}
+
+/// Whether a field is sent back: every field when the request names none, else only the named ones.
+priv fn sz_keep(filtered: bool, body: str, name: str) -> bool { !filtered || body.contains("\"$name\"") }
+
+/// One work item as the fake answers it, with the fields that the request names.
+priv fn sz_item(id: u32, rev: u64, filtered: bool, body: str, relations: bool) -> str {
+    let parts: Vec<str> = []
+    if sz_keep(filtered, body, "System.Rev") { parts.push("'System.Rev': $rev") }
+    if sz_keep(filtered, body, "System.WorkItemType") { parts.push("'System.WorkItemType': 'Task'") }
+    if sz_keep(filtered, body, "System.Title") { parts.push("'System.Title': 'Item $id at revision $rev'") }
+    if sz_keep(filtered, body, "System.State") { parts.push("'System.State': 'Active'") }
+    if sz_keep(filtered, body, "System.TeamProject") { parts.push("'System.TeamProject': 'P0'") }
+    if sz_keep(filtered, body, "System.IterationPath") { parts.push("'System.IterationPath': 'P0\\\\Sprint 1'") }
+    if sz_keep(filtered, body, "System.AreaPath") { parts.push("'System.AreaPath': 'P0\\\\Team'") }
+    if sz_keep(filtered, body, "System.ChangedDate") { parts.push("'System.ChangedDate': '2026-02-01T00:00:00Z'") }
+    if sz_keep(filtered, body, "System.CreatedDate") { parts.push("'System.CreatedDate': '2026-01-01T00:00:00Z'") }
+    if sz_keep(filtered, body, "System.CommentCount") { parts.push("'System.CommentCount': 0") }
+    if sz_keep(filtered, body, "Microsoft.VSTS.Common.StateChangeDate") { parts.push("'Microsoft.VSTS.Common.StateChangeDate': '2026-01-02T00:00:00Z'") }
+    if sz_keep(filtered, body, "System.AssignedTo") { parts.push("'System.AssignedTo': {'displayName': 'Work', 'uniqueName': 'work@example.com'}") }
+    if sz_keep(filtered, body, "System.Description") { parts.push("'System.Description': '<div>${sz_rep("Some description text. ", 100)}</div>'") }
+    if sz_keep(filtered, body, "Microsoft.VSTS.Common.AcceptanceCriteria") { parts.push("'Microsoft.VSTS.Common.AcceptanceCriteria': '<div>${sz_rep("Given, when, then. ", 50)}</div>'") }
+    let fields = std.text.join(parts, ", ")
+    let links = if relations { ", 'relations': [{'rel': 'ArtifactLink', 'url': 'vstfs:///Git/PullRequestId/x%2Fy%2F${id.to_u64() % SZ_PRS + 1}', 'attributes': {'name': 'Pull Request'}}]" } else { "" }
+    "{'id': $id, 'rev': $rev, 'fields': {$fields}, 'url': 'https://dev.azure.com/contoso/_apis/wit/workItems/$id'$links}"
+}
+
+/// The batch read: the ids of the request, in order; a deleted item is null.
+priv fn sz_batch(body: str, revisions: Map<u32, u64>, gone: Vec<u32>) -> str {
+    let v = json_or_null(body)
+    let filtered = body.contains("\"fields\"")
+    let relations = body.contains("\"Relations\"")
+    let values: Vec<str> = []
+    let i: u64 = 0
+    let more = true
+    while more {
+        match number_at(v, "ids/$i") {
+            .Some(id) => {
+                if gone.contains(id) {
+                    values.push("null")
+                } else {
+                    values.push(sz_item(id, revisions.get_cloned(id) ?? 3, filtered, body, relations))
+                }
+                i += 1
+            },
+            .None => { more = false },
+        }
+    }
+    "{'value': [${std.text.join(values, ", ")}]}"
+}
+
+/// The reply of the fake for one request: its class, its status and its body (single quotes).
+priv fn sz_answer(revisions: Map<u32, u64>, gone: Vec<u32>, refuse: bool, request: HttpRequest) -> (str, u16, str) {
+    let url = request.url.clone()
+    let body = sz_body_text(request)
+    if url.contains("connectionData") {
+        return ("identity", 200, "{'authenticatedUser': {'id': 'id-work', 'providerDisplayName': 'Work', 'properties': {'Account': {'$$value': 'work@example.com'}}}}")
+    }
+    if url.contains("_apis/wit/wiql") {
+        let parts: Vec<str> = []
+        if !body.contains("@Today") {
+            for id in 1..=SZ_ITEMS { parts.push("{'id': $id}") }
+        }
+        if refuse { return ("wiql", 401, "{}") }
+        return ("wiql", 200, "{'workItems': [${std.text.join(parts, ", ")}]}")
+    }
+    if url.contains("_apis/wit/workitemsbatch") {
+        let name = if body.contains("\"Relations\"") { "batch-links" } else { "batch" }
+        return (name, 200, sz_batch(body, revisions, gone))
+    }
+    if url.contains("_apis/wit/workitemtypes") {
+        let kinds: Vec<str> = []
+        for name in ["Task", "Bug", "User Story", "Feature", "Epic", "Issue"] {
+            kinds.push("{'name': '$name', 'xmlForm': '${sz_rep("<f/>", 6000)}', 'states': [{'name': 'Active', 'category': 'InProgress'}]}")
+        }
+        return ("kinds", 200, "{'value': [${std.text.join(kinds, ", ")}]}")
+    }
+    if url.contains("teamsettings/iterations") { return ("sprint", 200, "{'value': []}") }
+    if url.contains("_apis/projects") {
+        let parts: Vec<str> = []
+        for p in 0..SZ_PROJECTS { parts.push("{'name': 'P$p'}") }
+        return ("projects", 200, "{'value': [${std.text.join(parts, ", ")}]}")
+    }
+    if url.contains("/threads") { return ("threads", 200, "{'value': []}") }
+    if url.contains("/commits") { return ("commits", 200, "{'value': [{'author': {'email': 'work@example.com'}}]}") }
+    if url.contains("/iterations") { return ("iterations", 200, "{'value': [{'id': 1, 'createdDate': '2026-02-01T00:00:00Z'}]}") }
+    if url.contains("policy/evaluations") { return ("policies", 200, "{'value': []}") }
+    if url.contains("_apis/git/pullrequests?") {
+        let mine = url.contains("creatorId") && url.contains("status=active")
+        let parts: Vec<str> = []
+        if mine {
+            for id in 1..=SZ_PRS {
+                parts.push("{'pullRequestId': $id, 'title': 'Change', 'status': 'active', 'createdBy': {'id': 'id-work'}, 'reviewers': [], 'repository': {'id': 'repo', 'name': 'web', 'project': {'id': 'p0', 'name': 'P0'}}, 'lastMergeSourceCommit': {'commitId': 'c1'}}")
+            }
+        }
+        return ("prs", 200, "{'value': [${std.text.join(parts, ", ")}]}")
+    }
+    ("other", 200, "{'value': []}")
+}
+
+priv fn sz_count(name: str) -> u64 needs { SzServer } {
+    let n: u64 = 0
+    for c in SzServer.calls() { if c.name == name { n += 1 } }
+    n
+}
+
+/// A fake Azure DevOps: it answers the requests of the reads, counts them, and remembers the identity like the app does.
+pub layer Web.SzFake: Web, SzServer {
+    let state: std.sync.Mutex<SzState> = sz_state()
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        let sent = sz_sent(request.clone())
+        let (revisions, gone, refuse) = state.with { mut s =>
+            s.asked.push(request.clone())
+            (s.revisions.clone(), s.gone.clone(), s.refuse)
+        }
+        let (name, status, text) = sz_answer(revisions, gone, refuse, request)
+        let bytes = std.bytes.of_str(sz_quote(text))
+        let received = bytes.len()
+        state.with { mut s => { s.calls.push(SzCall { name: name.clone(), sent, received }) } }
+        HttpResponse { status, content_type: "application/json", retry_after: .None, body: bytes, too_large: false }
+    }
+
+    fn recall(topic: str, about: str, token: Secret) -> Option<str> {
+        state.with { mut s =>
+            find_memo(s.memos, topic, about, token, 0)
+        }
+    }
+
+    fn remember(topic: str, about: str, token: Secret, _keep_ms: i64, json: str) {
+        state.with { mut s =>
+            // The kept texts of this fake do not end.
+            keep_memo(mut s.memos, Memo { topic: topic.clone(), about: about.clone(), token: token.clone(), until: std.i64.MAX, json: json.clone() }, 0)
+        }
+    }
+
+    fn disown(token: Secret) { state.with { mut s => s.memos.retain { m => !m.token.same(token) } } }
+
+    fn pause(_seconds: u64) {}
+
+    fn revise(id: u32, rev: u64) { state.with { mut s => { s.revisions.insert(id, rev) } } }
+
+    fn delete(id: u32) { state.with { mut s => s.gone.push(id) } }
+
+    fn refuse(on: bool) { state.with { mut s => { s.refuse = on } } }
+
+    fn calls() -> Vec<SzCall> { state.with { mut s => s.calls.clone() } }
+
+    fn asked() -> Vec<HttpRequest> { state.with { mut s => s.asked.clone() } }
+
+    fn clear() { state.with { mut s => { s.calls.clear(); s.asked.clear() } } }
+}
+
+priv fn sz_found() -> Import {
+    let connections: Vec<Connection> = []
+    connections.push(Connection { key: "k", org: "contoso", project: "P0", token: Secret.new("t"), account: .None })
+    let base = Import {}
+    Import { connections, ..base }
+}
+
+/// The title of one item in the Home read of the pull requests and work items (no since).
+priv fn sz_title(id: u32) -> Option<str> needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let base = HomeAsk {}
+    let load = load_home_with(sz_found(), HomeAsk { deep: false, ..base })
+    for i in load.data.items { if i.item.id == id { return .Some(i.item.title.clone()) } }
+    .None
+}
+
+/// One step of the measured reads, printed with its calls and bytes. Clears the list for the next step.
+priv fn sz_step(label: str) needs { SzServer } {
+    let calls = SzServer.calls()
+    let bytes: u64 = 0
+    for c in calls { bytes += c.sent + c.received }
+    dbg("$label: calls=${calls.len()} bytes=$bytes")
+    SzServer.clear()
+}
+
+test "the main reads of Home and the snapshot: calls and bytes per step" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, Web.SzFake } {
+        let base = HomeAsk {}
+        let ask = HomeAsk { deep: true, since: SZ_SINCE.clone(), ..base }
+        let first = load_home_with(sz_found(), ask.clone())
+        assert first.data.problems.is_empty()
+        assert first.data.items.len() == SZ_ITEMS
+        assert first.data.prs.len() == SZ_PRS
+        sz_step("home first load")
+        let again = HomeAsk { deep: false, before: .Some(first.data.clone()), ..ask.clone() }
+        let lists = load_home_with(sz_found(), again)
+        assert lists.data.items == first.data.items
+        sz_step("home lists poll (2 min)")
+        let deep_ask = HomeAsk { deep: true, before: .Some(lists.data.clone()), ..ask }
+        let deep = load_home_with(sz_found(), deep_ask)
+        assert deep.data.items == first.data.items
+        sz_step("home deep poll (5 min)")
+        let (_, _) = load_snapshot_with(sz_found())
+        sz_step("snapshot")
+        let (_, _) = load_snapshot_with(sz_found())
+        sz_step("snapshot again")
+    }
+}
+
+test "a moved revision is read again and a deleted item leaves" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, Web.SzFake } {
+        assert sz_title(1) == .Some("Item 1 at revision 3")
+        SzServer.revise(1, 4)
+        SzServer.delete(2)
+        SzServer.clear()
+        assert sz_title(1) == .Some("Item 1 at revision 4")
+        // One revision check, then one full read of the item that moved.
+        assert sz_count("batch") == 2
+        assert sz_count("batch-links") == 1
+        assert sz_title(2) == .None
+        assert sz_title(3) == .Some("Item 3 at revision 3")
+    }
+}
+
+test "a refused PAT is asked who it is again" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, Web.SzFake } {
+        let (_, _) = load_snapshot_with(sz_found())
+        SzServer.clear()
+        SzServer.refuse(true)
+        let (_, _) = load_snapshot_with(sz_found())
+        assert sz_count("identity") == 0
+        SzServer.refuse(false)
+        SzServer.clear()
+        let (_, _) = load_snapshot_with(sz_found())
+        assert sz_count("identity") == 1
+    }
+}

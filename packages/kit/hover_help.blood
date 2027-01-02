@@ -1,0 +1,193 @@
+/// Hover help: the text of a control shows after the pointer has rested on it for the delay rune
+/// uses (450 ms), in a bubble that takes no input. Call it right after the control.
+///
+/// How it works: the window sees that the pointer came to rest, and draws one frame with `note_rest`. The bubble is new
+/// in that frame, so it fades in. Nothing is drawn again while the pointer waits. The text is also the description of
+/// the help node (View.describe), so it stays the accessible help of the control.
+///
+/// The control only leaves its words in the frame. `help_target_of` finds them after the frame, with the place of the
+/// control, and the window then draws `help_bubble` over everything else. So a parent that clips or is small does not change it.
+namespace kit
+
+/// The rest time before help shows, in milliseconds (rune's 450 ms).
+pub const HELP_DELAY_MS: i64 = 450
+/// The fade-in after the delay, in seconds.
+pub const HELP_FADE_S: f32 = 0.12
+
+/// The face number of the style that says that the pointer rests. No text uses it.
+const REST_NOTE: u8 = 210
+
+/// Notes that the pointer has rested on its control for `HELP_DELAY_MS`, so that `kit.help` shows. Call it at the start
+/// of a draw, right after `note_faces`.
+pub fn note_rest<Msg>(mut v: ui.View<Msg>, rested: bool) {
+    if rested { let _ = v.style(ui.Style { font: ui.Font.sized(1.0, REST_NOTE) }) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn noted_rest(d: ui.engine.Decl) -> bool {
+    for i in 0..std.num.min<u64>(d.styles.len(), 4) {
+        if d.styles[i].font.face == REST_NOTE { return true }
+    }
+    false
+}
+
+/// The element that was drawn last in the scope of `v`, with all that is in it: a control can draw its label after its button.
+@budget(max_heap_allocs: 0)
+priv fn help_target<Msg>(v: ui.View<Msg>) -> ui.Id {
+    let last = v.last_id()
+    if last.is_none() { return last }
+    let scope = v.scope_id()
+    loop (i: u64 = v.decl.id.len() - 1) {
+        let up = v.decl.parent[i]
+        if up == ui.NO_NODE { break last }
+        if v.decl.id[up.to_u64()] == scope { break v.decl.id[i] }
+        continue(up.to_u64())
+    }
+}
+
+/// The help of the control that was drawn last in `v`. `key` names the help node; `text` is what it says.
+pub fn help<Msg>(mut v: ui.View<Msg>, key: str, text: str, theme: kit.Theme) {
+    let target = help_target(v)
+    // Ask about the hover first: a view that asks is drawn again when the pointer leaves.
+    let hovered = v.hover_within(target)
+    let shown = hovered && text.len() > 0 && noted_rest(v.decl)
+    let wrap = v.style(ui.Style { overlay: false, blocks_input: false })
+    v.row(key, ui.Box { style: wrap, w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } }) { mut v =>
+        v.describe(0u8, text)
+        if shown { help_words(mut v, HELP_BESIDE, text) }
+    }
+}
+
+/// A control with its help, as one element of its parent. Use it in a row or a column with a gap: an element of its own
+/// takes one more gap there, also when it has no size.
+pub fn helped<Msg>(mut v: ui.View<Msg>, key: str, text: str, theme: kit.Theme, control: |mut ui.View<Msg>| -> ()) {
+    v.row("${key}-box", ui.Box { w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+        control(mut v)
+        kit.help(mut v, key, text, theme)
+    }
+}
+
+/// The help of a control that is the element around this call: a text, or a button that is off. `text` shows while `shown`.
+pub fn help_here<Msg>(mut v: ui.View<Msg>, text: str, shown: bool) {
+    v.describe(0u8, text)
+    if shown && text.len() > 0 { help_words(mut v, HELP_HERE, text) }
+}
+
+/// The key of the words that `help` leaves beside its control, and of those that `help_here` leaves in it.
+const HELP_BESIDE: str = "help-beside"
+const HELP_HERE: str = "help-here"
+
+/// Words that the frame holds and nobody sees.
+fn help_words<Msg>(mut v: ui.View<Msg>, key: str, text: str) {
+    let none = v.style(ui.Style { font: kit.body_small_font(), color: .Some(ui.Color.clear()) })
+    v.text_box(key, text, .Fixed { pt: 0.0 }, .Fixed { pt: 0.0 }, none)
+}
+
+/// The help that must show: its words, and the place of its control in the window.
+pub struct HelpTip { pub text: str, pub at: ui.Rect }
+
+/// The help whose words the last frame holds.
+pub fn help_target_of<Msg>(scene: ui.Scene<Msg>) -> Option<kit.HelpTip> {
+    let d = scene.slab.v.decl
+    for i in 0..d.id.len() {
+        let up = d.parent[i]
+        if up == ui.NO_NODE { continue }
+        let here = d.id[up.to_u64()]
+        let beside = here.child(HELP_BESIDE) == d.id[i]
+        if !beside && here.child(HELP_HERE) != d.id[i] { continue }
+        let owner = if beside { help_neighbour(d, up.to_u64()) } else { up.to_u64() }
+        let rect = scene.rect_of(d.id[owner])?
+        let (from, len) = (d.text_at[i].to_u64(), d.text_len[i].to_u64())
+        return .Some(kit.HelpTip { text: std.text.from_utf8_lossy(d.bytes.view_of()[from..from + len]), at: rect })
+    }
+    .None
+}
+
+/// The element before `i` in the same parent: the control that the help belongs to.
+fn help_neighbour(d: ui.engine.Decl, i: u64) -> u64 {
+    let at = i
+    while at > 0 {
+        at -= 1
+        if d.parent[at] == d.parent[i] { return at }
+    }
+    i
+}
+
+/// The widest line of a bubble, in points.
+const HELP_MOST_W: f32 = 240.0
+/// The height of a line of a bubble, in points.
+const HELP_LINE_H: f32 = 18.0
+
+/// The text of a bubble in lines that fit: it breaks between words, and a word that is wider than a line, such as a
+/// path, between characters.
+fn help_lines<Msg>(mut v: ui.View<Msg>, text: str) -> Vec<str> {
+    let font = kit.body_small_font()
+    let out: Vec<str> = []
+    for part in text.split("\n") {
+        let line = ""
+        for word in part.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "${line} ${word}" }
+            if v.measure_text(longer.clone(), font) <= HELP_MOST_W {
+                line = longer
+                continue
+            }
+            if !line.is_empty() { out.push(line.clone()) }
+            let rest = word.clone()
+            while v.measure_text(rest.clone(), font) > HELP_MOST_W {
+                let n = rest.len()
+                while n > 1 && v.measure_text(rest[0..n].clone(), font) > HELP_MOST_W { n = rest.floor_char_boundary(n - 1) }
+                out.push(rest[0..n].clone())
+                rest = rest[n..rest.len()].clone()
+            }
+            line = rest
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// The space between a control and its bubble, and the least space between a bubble and the edge of the window, as in Rune.
+const HELP_GAP: f32 = 6.0
+const HELP_EDGE: f32 = 4.0
+
+/// Where a bubble of the size `w` by `h` stands in a window: centred under its control, or over it when there is no room.
+pub fn help_place(at: ui.Rect, w: f32, h: f32, window: ui.Size) -> (f32, f32) {
+    let below = at.y + at.h + HELP_GAP
+    let over = at.y - HELP_GAP - h
+    let y = if below + h > window.h - HELP_EDGE && over >= HELP_EDGE { over } else { below }
+    (
+        std.f32.clamp(at.x + (at.w - w) / 2.0, HELP_EDGE, std.f32.max(window.w - w - HELP_EDGE, HELP_EDGE)),
+        std.f32.clamp(y, HELP_EDGE, std.f32.max(window.h - h - HELP_EDGE, HELP_EDGE)),
+    )
+}
+
+/// The bubble of a help, over the whole window: inverted like the tooltips of the Rust app, and it takes no input.
+pub fn help_bubble<Msg>(mut v: ui.View<Msg>, tip: kit.HelpTip, theme: kit.Theme) {
+    let t = theme.tone
+    let lines = help_lines(mut v, tip.text)
+    let widest: f32 = 0.0
+    for line in lines { widest = std.f32.max(widest, v.measure_text(line.clone(), kit.body_small_font())) }
+    let (w, h) = (widest + 20.0, lines.len().to_f32() * HELP_LINE_H + 8.0)
+    let (x, y) = help_place(tip.at, w, h, v.vp())
+    let over = v.style(ui.Style { overlay: true, blocks_input: false })
+    let st = v.style(ui.Style {
+        blocks_input: false
+        bg: .Some(t.ink)
+        border_w: 1.0
+        border: .Some(t.veil(t.outline, 0.5))
+        radius: kit.CORNER_ROW
+        pad: ui.Insets.xy(8.0, 4.0)
+        shadow_blur: 8.0
+        shadow_dy: 2.0
+        shadow_alpha: 0.22
+        transition: .Curve(motion.Spring { duration: kit.HELP_FADE_S, bounce: 0.0 })
+        fade_enter: true
+    })
+    let label = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.canvas) })
+    v.col("help-layer", ui.Box { style: over, w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.decorative()
+        v.col("help-bubble", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+            for i in 0..lines.len() { v.text_box("line-${i}", lines[i].clone(), .Fill, .Fixed { pt: HELP_LINE_H }, label) }
+        }
+    }
+}

@@ -1,0 +1,743 @@
+namespace gui
+
+pub const COMPOSE_KEY: str = "compose-body"
+
+@derive(Eq)
+pub enum Target {
+    Pr,
+    Lines(LineRange),
+    Reply(u32),
+}
+
+pub struct Compose {
+    pub target: Target
+    pub body: ui.TextField = ui.TextField {}
+    pub editing: Option<DraftComment> = .None
+}
+
+@derive(Eq)
+pub struct DraftComment {
+    pub id: u32 = 0
+    pub target: Target
+    pub path: str = ""
+    pub line: Option<u32> = .None
+    pub body: str = ""
+    pub quote: str = ""
+    pub lost: bool = false
+}
+
+@derive(Eq)
+pub enum Submit {
+    Confirm,
+    NewPush(Vec<u64>),
+    Behind { seen: u32, latest: u32 },
+}
+
+@derive(Copy)
+pub struct FileMark {
+    pub index: u64 = 0
+    pub added: u64 = 0
+    pub removed: u64 = 0
+}
+
+pub struct ParkedReview {
+    pub drafts: Vec<DraftComment> = []
+    pub compose: Option<Compose> = .None
+    pub compose_path: Option<str> = .None
+    pub vote: Option<core.Vote> = .None
+    pub read: std.BTreeSet<str> = std.BTreeSet.new()
+    pub pushed: std.BTreeSet<str> = std.BTreeSet.new()
+    /// The title and the description that the user writes.
+    pub words: Option<(ui.TextField, ui.TextField)> = .None
+}
+
+
+/// The number of lines of unsent work in a parked review.
+pub fn ParkedReview.unsent(p: ParkedReview) -> u64 {
+    let n: u64 = p.drafts.len()
+    if p.compose.is_some() { n += 1 }
+    if p.vote.is_some() { n += 1 }
+    if p.words.is_some() { n += 1 }
+    n
+}
+
+/// True when nothing is unsent and nothing is read.
+pub fn ParkedReview.is_empty(p: ParkedReview) -> bool {
+    ParkedReview.unsent(p) == 0 && p.read.len() == 0
+}
+
+/// The key of a pull request in the lists: org, repo and id.
+priv fn pr_index_of_key(s: App, key: str) -> Option<u64> {
+    for i in 0..s.prs.len() {
+        if pr_key_text(s.prs[i].clone()) == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The file index of a path in the open pull request, or none.
+pub fn App.file_index_of(s: App, path: str) -> Option<u64> {
+    if s.detail is .Some(d) {
+        for i in 0..d.files.len() {
+            if d.files[i].path == path { return .Some(i) }
+        }
+    }
+    .None
+}
+
+pub fn App.pr_news(s: App, pr: core.PullRequest) -> Option<str> {
+    s.dash.news.get_cloned(pr_key_text(pr))
+}
+
+pub fn App.check_state(s: App, pr: core.PullRequest) -> Option<str> {
+    s.dash.checks.get_cloned(pr_key_text(pr))
+}
+
+/// Reads the news, the checks and the mine flags of the watched pull requests again.
+pub fn App.relook_prs(mut s: App, mut tx: Tx) {
+    let contributors = s.sync_contributors(mut tx)
+    let news: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let checks: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let holds: std.BTreeSet<str> = std.BTreeSet.new()
+    if s.dash.data is .Some(d) {
+        for w in d.prs {
+            let key = pr_key_text(w.pr.clone())
+            if w.follow_up() is .Some(text) { news.insert(key.clone(), text.clone()) }
+            if w.check_state() is .Some(text) { checks.insert(key.clone(), text.clone()) }
+            if w.mine { holds.insert(key.clone()) }
+        }
+    }
+    s.dash.checks = checks
+    if contributors || s.dash.news != news || s.dash.holds != holds {
+        s.dash.news = news
+        s.dash.holds = holds
+        s.refilter_prs(mut tx)
+    }
+}
+
+/// Searches for the pull requests that the search words name and the list does not have yet.
+pub fn App.seek_prs(mut s: App, mut tx: Tx) {
+    s.refilter_prs(mut tx)
+    let typed = s.pr_search.value.clone()
+    let spaced = typed.replace(",", " ").replace(";", " ").replace("\n", " ").replace("\t", " ")
+    for word in spaced.split(" ") {
+        if word.is_empty() { continue }
+        if Wanted.parse(word.clone()) is .Some(want) {
+            let name = Wanted.name(want.clone())
+            if want.org is .Some(org) && s.pr_missing.contains(name.clone()) {
+                s.need_queued(name.clone(), core.Link.Pr { org: org.clone(), id: want.id }, mut tx)
+            }
+        }
+    }
+}
+
+/// Puts the cursor of the list on the picked pull request, or on the one that took its place.
+pub fn App.pr_selection(mut s: App, move old: Vec<str>, move picked: Option<str>, mut tx: Tx) {
+    s.pr_table.cursor = .None
+    if picked is .Some(key) {
+        let now: Vec<str> = []
+        for i in s.pr_visible.clone() {
+            now.push(s.pr_key(i))
+        }
+        let near: Option<str> = .None
+        if now.contains(key.clone()) {
+            near = .Some(key.clone())
+        } else {
+            let before: u64 = 0
+            let passed = false
+            for k in old {
+                if k == key { passed = true }
+                if !passed && now.contains(k.clone()) { before += 1 }
+            }
+            if before < now.len() { near = .Some(now[before].clone()) } else if now.len() > 0 { near = .Some(now[now.len() - 1].clone()) }
+        }
+        if near is .Some(k) {
+            if pr_index_of_key(s, k.clone()) is .Some(_) {
+                for at in 0..s.pr_visible.len() {
+                    if pr_key_text(s.prs[s.pr_visible[at]].clone()) == k { s.pr_table.cursor = .Some(at) }
+                }
+            }
+        }
+    }
+}
+
+/// The pull request under the cursor of the list, as its key.
+pub fn App.picked_pr(s: App) -> Option<str> {
+    if s.pr_table.cursor is .Some(at) {
+        if at < s.pr_visible.len() { return .Some(s.pr_key(s.pr_visible[at])) }
+    }
+    .None
+}
+
+pub fn App.pr_key(s: App, index: u64) -> str { pr_key_text(s.prs[index].clone()) }
+
+pub fn App.open_key(s: App) -> Option<str> {
+    if s.open_pr is .Some(pr) { return .Some(pr_key_text(pr.clone())) }
+    .None
+}
+
+/// What is not sent in the open pull request (drafts, the comment being written, the vote and the words), or in a parked one.
+pub fn App.unsent_in(s: App, key: str) -> u64 {
+    if s.open_key() is .Some(open) && open == key {
+        let n: u64 = s.drafts.len()
+        if s.compose is .Some(c) && !c.body.value.trim().is_empty() { n += 1 }
+        if s.vote != s.old_vote() { n += 1 }
+        if s.pulls.words.is_some() { n += 1 }
+        n
+    } else {
+        if s.reviews.get_view(key) is .Some(r) { ParkedReview.unsent(r.clone()) } else { 0 }
+    }
+}
+
+/// The number of pull requests with something unsent.
+pub fn App.unsent_reviews(s: App) -> u64 {
+    let open: u64 = 0
+    if s.open_key() is .Some(key) { open = s.unsent_in(key) }
+    let n: u64 = if open > 0 { 1 } else { 0 }
+    for k in s.reviews.keys_view() {
+        if s.reviews.get_view(k) is .Some(r) {
+            if ParkedReview.unsent(r.clone()) > 0 { n += 1 }
+        }
+    }
+    n
+}
+
+pub fn App.path_at(s: App, file: u64) -> Option<str> {
+    if s.detail is .Some(d) {
+        if file < d.files.len() { return .Some(d.files[file].path.clone()) }
+    }
+    .None
+}
+
+/// Parks the open pull request: what is not sent stays in `reviews`.
+priv fn App.park_review(mut s: App) {
+    if s.open_key() is .None { return }
+    let key = s.open_key() ?? ""
+    let read: std.BTreeSet<str> = std.BTreeSet.new()
+    let pushed: std.BTreeSet<str> = std.BTreeSet.new()
+    for f in s.reviewed.to_vec_cloned() {
+        if s.path_at(f) is .Some(p) { let _ = read.insert(p.clone()) }
+    }
+    for f in s.pushed.clone() {
+        if s.path_at(f) is .Some(p) { let _ = pushed.insert(p.clone()) }
+    }
+    for p in s.waiting_read.to_vec_cloned() { let _ = read.insert(p.clone()) }
+    for p in s.waiting_pushed.to_vec_cloned() { let _ = pushed.insert(p.clone()) }
+    let vote: Option<core.Vote> = if s.vote != s.old_vote() { Option.Some(s.vote) } else { Option.None }
+    let compose: Option<Compose> = Option.None
+    let compose_path: Option<str> = s.compose_path.clone()
+    let open_compose = s.compose.clone()
+    if open_compose is .Some(c) {
+        if !c.body.value.trim().is_empty() || c.editing.is_some() {
+            compose = Option.Some(c.clone())
+            if c.target is .Lines(range) {
+                if s.path_at(s.file_index_of(range.path.clone()) ?? 0) is .Some(p) { compose_path = Option.Some(p) }
+            }
+        }
+    }
+    let parked = ParkedReview {
+        drafts: s.drafts.clone(),
+        compose,
+        compose_path,
+        vote,
+        read,
+        pushed,
+        words: s.pulls.words.clone(),
+    }
+    s.drafts = []
+    s.compose = Option.None
+    s.pulls.words = Option.None
+    if !ParkedReview.is_empty(parked.clone()) {
+        s.reviews.insert(key, parked)
+    }
+}
+
+/// Closes the open pull request. What is not sent stays in `reviews`.
+pub fn App.forget_review(mut s: App, mut tx: Tx) {
+    s.park_review()
+    s.clear_review()
+    s.open_pr = .None
+    s.pr_loading = false
+    let keep_new = s.pulls.new.clone()
+    s.pulls = Pulls { new: keep_new, open: s.pulls.open }
+}
+
+priv fn App.clear_review(mut s: App) {
+    s.submitted = .None
+    s.open_thread = .None
+    s.thread_at = .None
+    s.detail = .None
+    s.pr_error = .None
+    s.reviewed.clear()
+    s.pushed.clear()
+    s.since.clear()
+    s.read_upto = 0
+    s.threads.clear()
+}
+
+/// Opens a pull request of the list, keeps the one that was open, and asks for the detail.
+pub fn App.open_pr_key(mut s: App, key: str, mut tx: Tx) {
+    let index = pr_index_of_key(s, key.clone()) ?? return
+    let pr = s.prs[index].clone()
+    s.screen = .PrReview
+    s.from_home = false
+    s.open_menu = .None
+    if s.pr_visible.contains(index) {
+        s.queue = []
+        for i in s.pr_visible.clone() { s.queue.push(s.pr_key(i)) }
+        s.pr_table.cursor = .None
+        for at in 0..s.pr_visible.len() {
+            if s.pr_key(s.pr_visible[at]) == key { s.pr_table.cursor = .Some(at) }
+        }
+    } else if !s.queue.contains(key.clone()) {
+        s.queue = [key.clone()]
+    }
+    if s.open_key() == .Some(key.clone()) && (s.detail.is_some() || s.pr_loading) { return }
+    s.park_review()
+    s.notice = .None
+    s.clear_review()
+    let parked = s.reviews.remove(key.clone()) ?? ParkedReview {}
+    s.vote = parked.vote ?? pr.my_vote ?? core.Vote.NoVote
+    s.drafts = parked.drafts
+    s.compose = parked.compose
+    s.compose_path = parked.compose_path
+    s.waiting_read = parked.read
+    s.waiting_pushed = parked.pushed
+    s.open_pr = .Some(pr.clone())
+    let keep_new = s.pulls.new.clone()
+    s.pulls = Pulls { new: keep_new, page: .Overview, open: s.pulls.open, words: parked.words }
+    if pr_kept_index(s, key.clone()) is .Some(at) {
+        let (_, kept) = s.kept_details[at].clone()
+        s.receive_detail(key.clone(), .Ok(kept), mut tx)
+    }
+    s.load_pr(pr, mut tx)
+    s.need_overview(mut tx)
+    s.saw_pr(mut tx)
+}
+
+/// Asks for the detail of a pull request, or shows the one that the demo has.
+pub fn App.load_pr(mut s: App, move pr: core.PullRequest, mut tx: Tx) {
+    s.pr_error = .None
+    if s.loader {
+        s.pr_loading = true
+        tx.run(.Detail(pr))
+    } else if s.mode == .Demo {
+        let key = pr_key_text(pr.clone())
+        s.receive_detail(key, .Ok(pr_demo_detail_of(pr)), mut tx)
+    } else {
+        s.pr_error = .Some("No loader for pull requests.")
+    }
+}
+
+pub fn App.retry_pr(mut s: App, mut tx: Tx) {
+    if s.open_pr is .Some(pr) { s.load_pr(pr.clone(), mut tx) }
+}
+
+/// Takes the detail of the open pull request. An error stays on the screen until the next read.
+pub fn App.receive_detail(mut s: App, key: str, move detail: Result<core.PrDetail, str>, mut tx: Tx) {
+    if s.open_key() != .Some(key.clone()) { return }
+    s.pr_loading = false
+    let detail = match detail {
+        .Ok(d) => d,
+        .Err(error) => {
+            s.pr_error = .Some(error)
+            return
+        },
+    }
+    s.pr_error = .None
+    let at: Option<u64> = .None
+    for i in 0..s.kept_details.len() {
+        if s.kept_details[i].0 == key { at = .Some(i) }
+    }
+    let same = at is .Some(i) && s.kept_details[i].1 == detail
+    if same && s.detail.is_some() {
+        s.settle_approve(mut tx)
+        return
+    }
+    if !same {
+        if at is .Some(i) { s.kept_details = pr_drop_at(s.kept_details.clone(), i) }
+        if s.kept_details.len() >= 12 { s.kept_details = pr_drop_at(s.kept_details.clone(), 0) }
+        s.kept_details.push((key.clone(), detail.clone()))
+    }
+    let files = detail.files.clone()
+    files.sort_by_key { f => f.path.clone() }
+    detail.files = files.clone()
+    // A new detail starts the diff again: no selection, no scroll, unified, every file open.
+    s.diff = DiffState { files: files.clone() }
+    s.diff_nav = DiffNav { blocks: diff_blocks(files.clone()) }
+    s.tree = pr_tree_of(files.clone(), s.diff_nav.blocks.clone(), std.BTreeSet.new())
+    let threads = detail.threads.clone()
+    threads.sort_by_key { t => pr_rank_open(t.status) }
+    s.threads = threads
+    s.detail = .Some(detail.clone())
+    let fresh = detail.pr.clone()
+    for i in 0..s.prs.len() {
+        let p = s.prs[i].clone()
+        if p.id == fresh.id && p.org == fresh.org && p.repo == fresh.repo {
+            let changed = p.clone()
+            changed.open_threads = fresh.open_threads
+            changed.threads_loaded = fresh.threads_loaded
+            if !fresh.updated.is_empty() { changed.updated = fresh.updated.clone() }
+            s.prs[i] = changed
+        }
+    }
+    if s.open_pr is .Some(open) {
+        if open.id == fresh.id && open.org == fresh.org && open.repo == fresh.repo {
+            let changed = open.clone()
+            changed.open_threads = fresh.open_threads
+            changed.threads_loaded = fresh.threads_loaded
+            if !fresh.updated.is_empty() { changed.updated = fresh.updated.clone() }
+            s.open_pr = .Some(changed)
+        }
+    }
+    s.place_drafts(mut tx)
+    s.filter_files(mut tx)
+    s.need_prose_pictures(mut tx)
+    s.need_avatars(mut tx)
+    s.settle_approve(mut tx)
+}
+
+/// Compares the pull request from a chosen iteration to the latest one.
+pub fn App.compare_since(mut s: App, choice: u64, mut tx: Tx) {
+    let latest: u32 = s.latest_iteration()
+    let from: u32 = 0
+    let seen: Vec<u32> = [0]
+    for it in s.iterations() {
+        if it.id < latest { seen.push(it.id) }
+    }
+    if choice < seen.len() { from = seen[choice] }
+    s.compare(from, latest, mut tx)
+}
+
+/// Compares the pull request up to a chosen iteration, from the one that is shown.
+pub fn App.compare_until(mut s: App, choice: u64, mut tx: Tx) {
+    let from: u32 = if s.detail is .Some(d) { d.from } else { 0 }
+    let later: Vec<u32> = []
+    for it in s.iterations() {
+        if it.id > from { later.push(it.id) }
+    }
+    if choice >= later.len() { return }
+    s.compare(from, later[choice], mut tx)
+}
+
+/// The seen and latest iterations, when the author pushed after the review was read.
+pub fn App.is_behind(s: App) -> Option<(u32, u32)> {
+    match s.submit {
+        .Some(Submit.Behind { seen, latest }) => .Some((seen, latest)),
+        _ => .None,
+    }
+}
+
+pub fn App.read_new_push(mut s: App, mut tx: Tx) {
+    if s.is_behind() is .Some((seen, latest)) {
+        s.submit = .None
+        s.compare(seen, latest, mut tx)
+    }
+}
+
+/// The pull request before or after the open one in the queue, by its index in the list.
+pub fn App.near_pr(s: App, forward: bool) -> Option<u64> {
+    let at: Option<u64> = .None
+    let open = s.open_key() ?? ""
+    for i in 0..s.queue.len() {
+        if s.queue[i] == open { at = .Some(i) }
+    }
+    let here = at?
+    if forward {
+        for j in here + 1..s.queue.len() {
+            if pr_index_of_key(s, s.queue[j].clone()) is .Some(found) { return .Some(found) }
+        }
+    } else {
+        let j = here
+        while j > 0 {
+            j -= 1
+            if pr_index_of_key(s, s.queue[j].clone()) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+pub fn App.step_pr(mut s: App, forward: bool, mut tx: Tx) {
+    if s.near_pr(forward) is .Some(index) {
+        let key = s.pr_key(index)
+        let queue = s.queue.clone()
+        s.open_pr_key(key, mut tx)
+        s.queue = queue
+        s.focus_screen(mut tx)
+    } else {
+        s.notice = .Some(if forward { "This is the last pull request of the list." } else { "This is the first pull request of the list." })
+    }
+}
+
+/// Shows the files that the author pushed since the review, and opens them.
+pub fn App.show_changed(mut s: App, mut tx: Tx) {
+    s.submit = .None
+    s.since = s.pushed.clone()
+    s.pushed.clear()
+    for file in 0..s.diff.files.len() {
+        let is_new = s.since.contains(file)
+        if is_new { let _ = s.reviewed.remove(file) }
+        let path = s.diff.files[file].path.clone()
+        if is_new { let _ = s.diff.collapsed.remove(path.clone()) } else { let _ = s.diff.collapsed.insert(path.clone()) }
+    }
+    s.filter_files(mut tx)
+    if s.since.len() > 0 {
+        if s.path_at(s.since[0]) is .Some(path) { s.show_file(path.clone()) }
+    }
+    s.focus_screen(mut tx)
+}
+
+/// Shows every file again, or compares the whole pull request when the view is a comparison.
+pub fn App.show_every_file(mut s: App, mut tx: Tx) {
+    if s.detail is .Some(d) && d.from > 0 {
+        s.compare(0, s.latest_iteration(), mut tx)
+        return
+    }
+    s.since.clear()
+    for file in 0..s.diff.files.len() {
+        let _ = s.diff.collapsed.remove(s.diff.files[file].path.clone())
+    }
+    s.filter_files(mut tx)
+}
+
+pub fn App.toggle_reviewed(mut s: App, file: u64, mut tx: Tx) {
+    if s.reviewed.remove(file) { } else { let _ = s.reviewed.insert(file) }
+    s.filter_files(mut tx)
+}
+
+/// Marks the file as read, and shows the next file that is not read.
+pub fn App.read_on(mut s: App, file: u64, mut tx: Tx) {
+    let _ = s.reviewed.insert(file)
+    s.filter_files(mut tx)
+    let count = s.diff.files.len()
+    let changed = s.since.len() > 0
+    let found: Option<u64> = .None
+    for step in 1..count {
+        let next = (file + step) % count
+        if found.is_none() && !s.reviewed.contains(next) && (!changed || s.since.contains(next)) { found = .Some(next) }
+    }
+    if found is .Some(next) {
+        if s.path_at(next) is .Some(path) { s.show_file(path.clone()) }
+    } else {
+        s.notice = .Some(if changed { "All changed files are read." } else { "All files are read." })
+    }
+}
+
+/// Takes the diff and the tree to the header of a file.
+priv fn App.show_file(mut s: App, move path: str) {
+    s.diff = diff_reveal(s.diff.clone(), path, .None)
+    s.tree_follow()
+    s.diff.tree_follow = true
+}
+
+pub fn App.set_unread_only(mut s: App, on: bool, mut tx: Tx) {
+    s.unread_only = on
+    s.filter_files(mut tx)
+}
+
+/// The tree shows the files that are not read, or the changed ones, as chosen.
+priv fn App.filter_files(mut s: App, mut tx: Tx) {
+    let filter_text = ""
+    if s.unread_only || s.since.len() > 0 {
+        let shown: std.BTreeSet<str> = std.BTreeSet.new()
+        for i in 0..s.diff.files.len() {
+            let read = s.unread_only && s.reviewed.contains(i)
+            let listed = s.since.len() == 0 || s.since.contains(i)
+            if !read && listed { shown.insert(s.diff.files[i].path.clone()) }
+        }
+        s.tree.filter = filter_text
+        s.tree.nodes = pr_tree_of(s.diff.files.clone(), s.diff_nav.blocks.clone(), s.diff.collapsed.clone()).nodes
+        s.tree.nodes = pr_keep_nodes(s.tree.nodes.clone(), shown)
+    } else {
+        s.tree.filter = filter_text
+        s.tree.nodes = pr_tree_of(s.diff.files.clone(), s.diff_nav.blocks.clone(), s.diff.collapsed.clone()).nodes
+    }
+}
+
+pub fn App.set_split(mut s: App, split: bool, mut tx: Tx) {
+    s.diff.mode = if split { DiffMode.Split } else { DiffMode.Unified }
+}
+
+/// The keys that the review uses when no field has the keyboard: v, f, t, n and p.
+pub fn App.on_review_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    if ev.mods.cmd || ev.mods.opt || ev.mods.ctrl || tx.typing { return false }
+    let ch: u64 = match ev.key {
+        ui.KeyIn.Char { ch } => ch.to_u64(),
+        _ => return false,
+    }
+    let lower = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+    match lower {
+        118 => {
+            let file = s.visible_file_index()
+            if ev.mods.shift || ch == 86 {
+                let _ = s.reviewed.remove(file)
+                s.filter_files(mut tx)
+            } else {
+                s.read_on(file, mut tx)
+            }
+        },
+        102 => s.toggle_pane(.Files, mut tx),
+        116 => s.next_thread(mut tx),
+        110 => s.step_pr(true, mut tx),
+        112 => s.step_pr(false, mut tx),
+        _ => return false,
+    }
+    true
+}
+
+/// The index of the file at the top of the diff, or 0.
+priv fn App.visible_file_index(s: App) -> u64 {
+    if s.diff.visible is .Some(path) {
+        if s.file_index_of(path.clone()) is .Some(i) { return i }
+    }
+    0
+}
+
+/// The tree of the changed files, one node for each file, with the counts of its changes.
+/// The folders of a path, from the top: `a`, `a/b` for `a/b/c.ts`. The file itself is not one of them.
+fn pr_folder_keys(path: str) -> Vec<str> {
+    let parts = pr_strip_slashes(path).split("/")
+    let out: Vec<str> = []
+    let key: str = ""
+    for k in 0..parts.len() - 1 {
+        key = if k == 0 { parts[0].clone() } else { "${key}/${parts[k]}" }
+        out.push(key.clone())
+    }
+    out
+}
+
+/// Whether the pair (parent, child) is in the list of the tree's edges.
+fn pr_has_edge(edges: [(str, str)], parent: str, child: str) -> bool {
+    for e in edges {
+        if e.0 == parent && e.1 == child { return true }
+    }
+    false
+}
+
+/// How many children a folder has in the tree's edges.
+fn pr_children(edges: [(str, str)], parent: str) -> u64 {
+    let n: u64 = 0
+    for e in edges {
+        if e.0 == parent { n += 1 }
+    }
+    n
+}
+
+/// The tree of the changed files: a folder per level, except that a folder whose only child is a folder is shown
+/// with it (`agent/tools`). The files keep the order they have, with their added and removed lines.
+priv fn pr_tree_of(files: Vec<core.ChangedFile>, blocks: Vec<DiffBlock>, move collapsed: std.BTreeSet<str>) -> TreeModel<FileNode<FileMark>> {
+    let nodes: Vec<TreeNodeOf<FileNode<FileMark>>> = []
+    let edges: Vec<(str, str)> = []
+    for f in files.clone() {
+        let keys = pr_folder_keys(f.path.clone())
+        let parent: str = ""
+        for k in 0..keys.len() {
+            if !pr_has_edge(edges, parent.clone(), keys[k].clone()) { edges.push((parent.clone(), keys[k].clone())) }
+            parent = keys[k].clone()
+        }
+        let leaf = pr_strip_slashes(f.path.clone())
+        if !pr_has_edge(edges, parent.clone(), leaf.clone()) { edges.push((parent.clone(), leaf)) }
+    }
+    let emitted: Vec<str> = []
+    let ends: Vec<(str, u32)> = []
+    for i in 0..files.len() {
+        let path = pr_strip_slashes(files[i].path.clone())
+        let parts = path.split("/")
+        let keys = pr_folder_keys(path.clone())
+        let level: u32 = 0
+        let k: u64 = 0
+        while k < keys.len() {
+            if !emitted.contains(keys[k].clone()) {
+                let end = k
+                while end + 1 < keys.len() && pr_children(edges, keys[end].clone()) == 1 { end += 1 }
+                for j in k..end + 1 { emitted.push(keys[j].clone()) }
+                let name = parts[k].clone()
+                for j in k + 1..end + 1 { name = "${name}/${parts[j]}" }
+                nodes.push(TreeNodeOf { id: keys[end].clone(), depth: level, branch: true, data: FileNode { name: name.clone(), path: keys[end].clone(), mark: .None } })
+                ends.push((keys[end].clone(), level))
+                level += 1
+                k = end + 1
+            } else {
+                for e in ends.clone() {
+                    if e.0 == keys[k] { level = e.1 + 1 }
+                }
+                k += 1
+            }
+        }
+        let (added, removed) = pr_changes(blocks[i].rows)
+        let mark = FileMark { index: i, added, removed }
+        nodes.push(TreeNodeOf { id: path.clone(), depth: level, branch: false, data: FileNode { name: parts[parts.len() - 1].clone(), path: path.clone(), mark: .Some(mark) } })
+    }
+    TreeModel { nodes, closed: collapsed }
+}
+
+/// The lines added and removed by a change of a file.
+fn pr_changes(rows: [DiffRow]) -> (u64, u64) {
+    let added: u64 = 0
+    let removed: u64 = 0
+    for r in rows {
+        if r.kind == .Added { added += 1 }
+        if r.kind == .Removed { removed += 1 }
+    }
+    (added, removed)
+}
+
+/// The nodes that are kept: the ones whose path is in the set.
+priv fn pr_keep_nodes(nodes: Vec<TreeNodeOf<FileNode<FileMark>>>, shown: std.BTreeSet<str>) -> Vec<TreeNodeOf<FileNode<FileMark>>> {
+    // As the filter of the Rust tree, a folder stays while a file under it shows.
+    let keep: Vec<bool> = Vec.filled(nodes.len(), false)
+    for i in 0..nodes.len() {
+        if !shown.contains(nodes[i].data.path.clone()) { continue }
+        keep[i] = true
+        let need = nodes[i].depth
+        let up = i
+        while up > 0 && need > 0 {
+            up -= 1
+            if nodes[up].depth < need {
+                keep[up] = true
+                need = nodes[up].depth
+            }
+        }
+    }
+    let kept: Vec<TreeNodeOf<FileNode<FileMark>>> = []
+    for i in 0..nodes.len() {
+        if keep[i] { kept.push(nodes[i].clone()) }
+    }
+    kept
+}
+
+/// The view of a pull request that the demo shows. The demo has one.
+priv fn pr_demo_detail_of(move pr: core.PullRequest) -> core.PrDetail {
+    detail(pr)
+}
+
+/// The index of the kept detail of a pull request, or none.
+priv fn pr_kept_index(s: App, key: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0..s.kept_details.len() {
+        if s.kept_details[i].0 == key { at = .Some(i) }
+    }
+    at
+}
+
+/// The list without the item at the index.
+priv fn pr_drop_at(items: Vec<(str, core.PrDetail)>, at: u64) -> Vec<(str, core.PrDetail)> {
+    let kept: Vec<(str, core.PrDetail)> = []
+    for i in 0..items.len() {
+        if i != at { kept.push(items[i].clone()) }
+    }
+    kept
+}
+
+/// The rank of a thread in the list: open threads first.
+priv fn pr_rank_open(status: core.ThreadStatus) -> u64 {
+    if is_open(status) { 0 } else { 1 }
+}
+
+/// A path without the slashes at its start.
+priv fn pr_strip_slashes(path: str) -> str {
+    let out = path.clone()
+    while out.starts_with("/") {
+        out = out[1..out.len()].clone()
+    }
+    out
+}

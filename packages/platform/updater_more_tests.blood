@@ -1,0 +1,91 @@
+namespace platform
+
+test "the app bundle is found around an executable under Contents/MacOS" {
+    assert mac_bundle_from_exe("/Applications/XTStack.app/Contents/MacOS/xtstack-gui") == .Some("/Applications/XTStack.app")
+    assert mac_bundle_from_exe("/Applications/My Apps/XTStack Pro.app/Contents/MacOS/xtstack-gui") == .Some("/Applications/My Apps/XTStack Pro.app")
+    assert mac_bundle_from_exe("/usr/local/bin/xtstack") is .None
+    assert mac_bundle_from_exe("/Applications/XTStack.app/xtstack") is .None
+    assert mac_bundle_from_exe("/Applications/XTStack.app/Contents/Resources/xtstack") is .None
+    assert mac_bundle_from_exe("/Applications/XTStack.app/Contents/MacOS") is .None
+    assert mac_bundle_from_exe("/Applications/Outer.app/Contents/MacOS/Inner.app/Contents/MacOS/xtstack-gui") == .Some("/Applications/Outer.app/Contents/MacOS/Inner.app")
+}
+
+test "the staging folder of each target" {
+    let data = "/home/u/.local/share/xtstack"
+    assert staging_destination(.MacApp("/Applications/XTStack.app"), data, "0.2.0", "xtstack-0.2.0-macos-universal.zip") == "/home/u/.local/share/xtstack/updates/xtstack-0.2.0-macos-universal.zip"
+    assert staging_destination(.LinuxAppImage("/home/u/Apps/XTStack.AppImage"), data, "0.2.0", "xtstack-0.2.0-linux-x86_64.AppImage") == "/home/u/Apps/.xtstack-update-0.2.0-xtstack-0.2.0-linux-x86_64.AppImage"
+}
+
+/// A folder of the test with one app in it, then the checks of the unpacked app.
+fn unpacked_case(root: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let none = try find_unpacked_app(root.clone())
+    assert none is .Err(_)
+    std.sys.Fs.make_dir_all(std.path.join(root.clone(), "XTStack.app")) catch { e => fail UpdateError { text: "$e" } }
+    std.sys.Fs.make_dir_all(std.path.join(root.clone(), "Something Else.app")) catch { e => fail UpdateError { text: "$e" } }
+    assert find_unpacked_app(root.clone())? == std.path.join(root.clone(), "XTStack.app")
+}
+
+test "the unpacked app is XTStack.app, or the one app that is there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xu")?
+        let result = try unpacked_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn writable_case(root: str) -> () needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    assert directory_is_writable(root.clone())
+    let left = std.sys.Fs.list(root.clone()) catch { e => fail UpdateError { text: "$e" } }
+    assert left.len() == 0
+    assert !directory_is_writable(std.path.join(root.clone(), "missing"))
+}
+
+test "the writable check leaves no probe file behind" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xw")?
+        let result = try writable_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn helper_mode_case(root: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    let path = std.path.join(root.clone(), "helper.sh")
+    write_helper_script(path.clone(), "#!/bin/sh\nexit 0\n")?
+    let st = std.sys.Fs.stat(path.clone()) catch { _ => fail UpdateError { text: "no helper" } }
+    assert st.mode & 0o777 == 0o700
+    let text = std.sys.Fs.read_text(path) catch { _ => fail UpdateError { text: "no text" } }
+    assert text == "#!/bin/sh\nexit 0\n"
+}
+
+@target(os: "linux", os: "macos")
+test "the helper script is written for this user only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xh")?
+        let result = try helper_mode_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+test "the bundle version must match the release" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xb")?
+        let result = try bundle_version_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn bundle_version_case(root: str) -> () needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let app = std.path.join(root.clone(), "XTStack.app")
+    std.sys.Fs.make_dir_all(std.path.join(app.clone(), "Contents")) catch { e => fail UpdateError { text: "$e" } }
+    let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n    <key>CFBundleShortVersionString</key>\n    <string>0.2.0</string>\n</dict>\n</plist>\n"
+    std.sys.Fs.write(std.path.join(std.path.join(app.clone(), "Contents"), "Info.plist"), std.bytes.of_str(plist)) catch { e => fail UpdateError { text: "$e" } }
+    if std.os.target() is .MacOs {
+        validate_bundle_version(app.clone(), "0.2.0")?
+        let wrong = try validate_bundle_version(app, "0.3.0")
+        assert wrong is .Err(_)
+    }
+}

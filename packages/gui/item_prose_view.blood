@@ -1,0 +1,455 @@
+namespace gui
+
+/// A hairline of one point under what came before.
+pub fn item_line_rule(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+}
+
+/// How many lines a text takes in `width` when it wraps between words.
+pub fn item_wrapped_rows(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    let rows: u64 = 0
+    let space = kit.measure(mut v, " ", font)
+    for line in text.split("\n") {
+        rows += 1
+        let used: f32 = 0.0
+        for word in line.split(" ") {
+            let wide = kit.measure(mut v, word.clone(), font)
+            if used > 0.0 && used + space + wide > width {
+                rows += 1
+                used = wide
+            } else {
+                used = if used > 0.0 { used + space + wide } else { wide }
+            }
+            while used > width && width > 0.0 {
+                rows += 1
+                used -= width
+            }
+        }
+    }
+    rows
+}
+
+/// The blocks of a text that is only read.
+pub fn item_blocks(s: App, cx: Cx, mut v: ui.View<Msg>, key: str, source: str) {
+    let t = cx.theme.tone
+    let blocks = kit.html_blocks(source)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG }, |mut v| {
+        for i in 0..blocks.len() {
+            let name = "block-${i}"
+            match blocks[i].clone() {
+                .Heading { text } => form_text(mut v, name, text, kit.section_title_font(), t.ink),
+                .Paragraph { text } => form_text(mut v, name, text, kit.body_long_font(), t.ink),
+                .Bullet { text } => {
+                    v.row(name, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Start }, |mut v| {
+                        v.row("mark", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 22.0 }, align: .Center }, |mut v| {
+                            let dot = v.style(ui.Style { bg: .Some(t.second), radius: 2.0 })
+                            v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 } })
+                        })
+                        form_text(mut v, "text", text, kit.body_long_font(), t.ink)
+                    })
+                },
+                .Image { src, alt } => {
+                    if s.picture(src) is .Some(p) {
+                        item_picture(s, mut v, name, src, p, 640.0, 420.0, alt, cx.theme)
+                    } else {
+                        kit.note(mut v, name, "Picture: ${alt}", cx.theme)
+                    }
+                },
+                .Row { cells } => {
+                    v.col(name, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        // The rule is drawn inside the row's bottom padding.
+                        v.row("cells", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .Start, pad: ui.Insets { left: 0.0, top: kit.SPACE_SM, right: 0.0, bottom: kit.SPACE_SM - 1.0 } }, |mut v| {
+                            for c in 0..cells.len() {
+                                v.col("cell-${c}", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                                    form_text(mut v, "text", cells[c].clone(), kit.body_font(), t.ink)
+                                })
+                            }
+                        })
+                        item_line_rule(mut v, "rule", t.hairline)
+                    })
+                },
+            }
+        }
+    })
+}
+
+/// A run of text with one look, or a picture: `shot` is then its id, and `w` by `h` its size.
+priv struct ItemRun {
+    priv text: str
+    priv bold: bool
+    priv code: bool
+    priv link: bool
+    priv shot: str = ""
+    priv w: f32 = 0.0
+    priv h: f32 = 0.0
+}
+
+/// The height of a row of runs: the line, or the highest picture in it.
+priv fn item_row_height(row: [ItemRun], line: f32) -> f32 {
+    let height = line
+    for run in row { height = std.f32.max(height, run.h) }
+    height
+}
+
+priv fn item_run_font(size: f32, line: f32, bold: bool, code: bool) -> ui.Font {
+    if code { return kit.type_font(size - 1.0, kit.FACE_CODE, line, 0.0) }
+    kit.type_font(size, if bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, line, 0.0)
+}
+
+/// Splits the cells of one block into the rows that fit `width`, each row a list of runs.
+priv fn item_block_rows(s: App, mut v: ui.View<Msg>, block: kit.RichBlock, size: f32, line: f32, heading: bool, width: f32) -> Vec<Vec<ItemRun>> {
+    // Words, each with its look; a space stays with the word before it.
+    let words: Vec<ItemRun> = []
+    let open = false
+    for cell in block.cells.clone() {
+        let atom = kit.rich_is_atom(cell.clone())
+        if atom && s.picture(cell.pill) is .Some(p) {
+            let (w, h) = picture_size(p, std.f32.min(320.0, width), 200.0)
+            words.push(ItemRun { text: cell.label.clone(), bold: false, code: false, link: false, shot: cell.pill.clone(), w, h })
+            open = false
+            continue
+        }
+        let piece = if atom { cell.label.clone() } else { cell.ch.clone() }
+        let bold = heading || cell.marks.bold
+        let code = cell.marks.code
+        let link = !cell.marks.link.is_empty() || atom
+        let n = words.len()
+        let joins = open && n > 0 && words[n - 1].bold == bold && words[n - 1].code == code && words[n - 1].link == link
+        if joins {
+            let last = words[n - 1].clone()
+            let text = last.text.clone()
+            text.push(piece.clone())
+            words[n - 1] = ItemRun { text, bold, code, link }
+        } else {
+            words.push(ItemRun { text: piece.clone(), bold, code, link })
+        }
+        open = piece != " "
+    }
+    let rows: Vec<Vec<ItemRun>> = []
+    let row: Vec<ItemRun> = []
+    let used: f32 = 0.0
+    for word in words {
+        let font = item_run_font(size, line, word.bold, word.code)
+        let pictured = !word.shot.is_empty()
+        let wide = if pictured { word.w } else { kit.measure(mut v, word.text.clone(), font) }
+        let bare = if pictured { word.w } else { kit.measure(mut v, word.text.trim().clone(), font) }
+        if used > 0.0 && used + bare > width {
+            rows.push(row.clone())
+            row = []
+            used = 0.0
+        }
+        used += wide
+        let n = row.len()
+        if n > 0 && !pictured && row[n - 1].shot.is_empty() && row[n - 1].bold == word.bold && row[n - 1].code == word.code && row[n - 1].link == word.link {
+            let last = row[n - 1].clone()
+            let text = last.text.clone()
+            text.push(word.text.clone())
+            row[n - 1] = ItemRun { text, bold: word.bold, code: word.code, link: word.link }
+        } else {
+            row.push(word.clone())
+        }
+    }
+    rows.push(row)
+    rows
+}
+
+/// Whether a document has a format that the plain field cannot show.
+pub fn item_has_formats(d: kit.RichDoc) -> bool {
+    for block in d.blocks.clone() {
+        if block.kind != kit.RichKind.Paragraph { return true }
+        for cell in block.cells.clone() {
+            if kit.rich_is_atom(cell.clone()) || cell.marks != kit.rich_marks_none() { return true }
+        }
+    }
+    false
+}
+
+/// The text of a document with its formats, as the editor of the Rust app draws it.
+priv fn item_rich_lines(s: App, cx: Cx, mut v: ui.View<Msg>, doc: kit.RichDoc, width: f32) {
+    let t = cx.theme.tone
+    let number: u64 = 0
+    for b in 0..doc.blocks.len() {
+        let block = doc.blocks[b].clone()
+        let size: f32 = 14.0
+        let heading = false
+        let indent: f32 = 0.0
+        let bullet = false
+        let numbered = false
+        match block.kind {
+            .Heading(level) => {
+                heading = true
+                size = if level == 1u8 { 21.0 } else if level == 2u8 { 18.0 } else if level == 3u8 { 16.0 } else if level == 4u8 { 15.0 } else { 14.0 }
+            },
+            .Bullet(level) => {
+                bullet = true
+                indent = 20.0 * (level.to_f32() + 1.0)
+            },
+            .Numbered(level) => {
+                numbered = true
+                indent = 20.0 * (level.to_f32() + 1.0)
+            },
+            .Quote => indent = 15.0,
+            _ => {},
+        }
+        if numbered { number += 1 } else { number = 0 }
+        let line = 22.0 * size / 14.0
+        let rows = item_block_rows(s, mut v, block.clone(), size, line, heading, width - indent)
+        v.col("line-${b}", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            for r in 0..rows.len() {
+                v.row("row-${r}", ui.Box { w: .Fill, h: .Fixed { pt: item_row_height(rows[r], line) }, align: .Center }, |mut v| {
+                    if indent > 0.0 {
+                        v.row("indent", ui.Box { w: .Fixed { pt: indent }, h: .Fill, align: .Center, justify: .End }, |mut v| {
+                            if bullet && r == 0 && !block.soft {
+                                let dot = v.style(ui.Style { bg: .Some(t.second), radius: 2.0 })
+                                v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 } })
+                                v.rect("gap", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fill })
+                            }
+                            if numbered && r == 0 {
+                                form_word(mut v, "number", "${number}. ", kit.body_long_font(), t.second)
+                            }
+                        })
+                    }
+                    for i in 0..rows[r].len() {
+                        let run = rows[r][i].clone()
+                        if s.picture(run.shot) is .Some(p) {
+                            item_picture(s, mut v, "run-${i}", run.shot, p, run.w, run.h, run.text, cx.theme)
+                            continue
+                        }
+                        form_word(mut v, "run-${i}", run.text.clone(), item_run_font(size, line, run.bold, run.code), if run.link { t.marker } else { t.ink })
+                    }
+                })
+            }
+        })
+    }
+}
+
+/// The height of the drawn lines of a document.
+priv fn item_rich_height(s: App, mut v: ui.View<Msg>, doc: kit.RichDoc, width: f32) -> f32 {
+    let height: f32 = 0.0
+    for block in doc.blocks.clone() {
+        let size: f32 = match block.kind {
+            .Heading(level) => if level == 1u8 { 21.0 } else if level == 2u8 { 18.0 } else if level == 3u8 { 16.0 } else if level == 4u8 { 15.0 } else { 14.0 },
+            _ => 14.0,
+        }
+        let indent: f32 = match block.kind {
+            .Bullet(level) => 20.0 * (level.to_f32() + 1.0),
+            .Numbered(level) => 20.0 * (level.to_f32() + 1.0),
+            .Quote => 15.0,
+            _ => 0.0,
+        }
+        let heading = if block.kind is .Heading(_) { true } else { false }
+        let line = 22.0 * size / 14.0
+        for row in item_block_rows(s, mut v, block.clone(), size, line, heading, width - indent) { height += item_row_height(row, line) }
+    }
+    height
+}
+
+/// The box of a text field: rounded, with the marker edge while it has the keyboard.
+priv fn item_field_box(mut v: ui.View<Msg>, cx: Cx, focused: bool) -> ui.StyleId {
+    let t = cx.theme.tone
+    v.style(ui.Style { bg: .Some(t.canvas), border_w: if focused { 2.0 } else { 1.0 }, border: .Some(if focused { t.marker } else { t.outline }), radius: kit.CORNER_ROW })
+}
+
+/// The copy, cut and paste keys of a pad, its focus, and its typing.
+priv fn item_pad_input(pad: Pad, text: str, state: poraui.TextAreaState, move e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Focus { return .Send(item_msg(.PadFocus(pad))) }
+    if e.kind is .Blur { return .Send(item_msg(.PadBlur(pad))) }
+    if e.kind is .Key { key, .. } {
+        let edit = ui.edit_key(key, e.mods)
+        if edit is .Copy | .Cut | .Paste { return .Send(item_msg(.PadClip(pad, edit))) }
+    }
+    let .Some(change) = pad_change(text, state, move e) else { return .Pass }
+    .Send(item_msg(.PadText(pad, move change)))
+}
+
+/// The field of many lines of a pad, from `min` to `max` rows of 22 pt, with its toolbar while it is used.
+pub fn item_pad(s: App, cx: Cx, mut v: ui.View<Msg>, pad: Pad, key: str, name: str, hint: str, min: u64, max: u64, width: f32) {
+    let t = cx.theme.tone
+    let tag = Pad.tag(pad)
+    let focused = s.editing == .Some(tag.clone())
+    let linking = if s.linking is .Some(l) { l.0 == pad } else { false }
+    let open = focused || linking || s.open_menu == .Some(Slot.key(.Mention(pad)))
+    let font = kit.body_long_font()
+    v.col(item_pad_group(pad), ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+        if open { item_tools(s, cx, mut v, pad, key) }
+        let state = item_area(s, pad)
+        let text: str = state.value().to_owned()
+        let doc = item_doc(s, pad)
+        let inner = width - 20.0
+        let drawn = !focused && item_has_formats(doc.clone())
+        let lines = std.num.clamp(item_wrapped_rows(mut v, text.clone(), font, inner), 1u64, max)
+        let shown: f32 = if drawn {
+            std.f32.max(item_rich_height(s, mut v, doc.clone(), inner), min.to_f32() * 22.0)
+        } else {
+            std.num.max(lines, min).to_f32() * 22.0
+        }
+        let box = item_field_box(mut v, cx, focused)
+        if drawn {
+            v.stack("${key}-box", ui.Box { w: .Fill, h: .Fixed { pt: shown + 20.0 } }, |mut v| {
+                v.col("drawn", ui.Box { style: box, w: .Fill, h: .Fill, pad: ui.Insets.all(10.0) }, |mut v| {
+                    item_rich_lines(s, cx, mut v, doc.clone(), inner)
+                })
+                let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW })
+                v.button_box(key, "", .Fill, .Fill, press, item_msg(.PadOpen(pad)))
+                v.describe_label(name)
+            })
+        } else {
+            // The host centres the lines in a field that is taller than they are, so the field is as high as its lines.
+            // The rest of the box gives it the keyboard.
+            v.stack("${key}-box", ui.Box { w: .Fill, h: .Fixed { pt: shown + 20.0 } }, |mut v| {
+            let blank = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius: kit.CORNER_ROW })
+            v.button_box("${key}-blank", "", .Fill, .Fill, blank, item_msg(.PadOpen(pad)))
+            v.describe_label(name)
+            v.col("${key}-shell", ui.Box { style: box, w: .Fill, h: .Fill, pad: kit.area_pad() }, |mut v| {
+                let st = v.style(ui.Style {
+                    font
+                    color: .Some(if text.is_empty() { t.third } else { t.ink })
+                    caret_ink: .Some(t.ink)
+                    bg: .Some(ui.Color.clear())
+                    clip_children: true
+                    pad: ui.Insets.xy(0.0, 0.0)
+                })
+                v.platform_field_with_hint(key, name, hint, text.clone(), state.range(), state.revision(), true, ui.FieldSpec { h: .Fixed { pt: lines.to_f32() * 22.0 }, style: st })
+                v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> { item_pad_input(pad, text, state, move e) })
+                cmd_enter_to_app(mut v)
+            })
+            })
+        }
+    })
+}
+
+/// The toolbar of a pad, and the field for the address of a link.
+priv fn item_tools(s: App, cx: Cx, mut v: ui.View<Msg>, pad: Pad, key: str) {
+    let linking = if s.linking is .Some(l) { l.0 == pad } else { false }
+    v.col("${key}-tools-box", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+        v.row("${key}-tools", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XXS, align: .Center }, |mut v| {
+            kit.format_tool(mut v, "${key}-bold", "B", "Bold", item_marked(s, pad, 0), cx.theme, item_msg(.Format(pad, 0)))
+            kit.format_tool(mut v, "${key}-italic", "I", "Italic", item_marked(s, pad, 1), cx.theme, item_msg(.Format(pad, 1)))
+            kit.format_tool(mut v, "${key}-code", "Code", "Code", item_marked(s, pad, 2), cx.theme, item_msg(.Format(pad, 2)))
+            kit.format_tool(mut v, "${key}-heading", "Heading", "Heading", false, cx.theme, item_msg(.Format(pad, 3)))
+            let listed = item_doc(s, pad)
+            let here = if listed.blocks[listed.focus.block].kind is .Bullet(_) { true } else { false }
+            kit.format_tool(mut v, "${key}-list", "List", "Bullet list", here, cx.theme, item_msg(.Format(pad, 4)))
+            kit.format_tool(mut v, "${key}-numbers", "1. 2.", "Numbered list", false, cx.theme, item_msg(.Format(pad, 5)))
+            kit.format_tool(mut v, "${key}-link", "Link", "Link the selected text", linking, cx.theme, item_msg(.LinkOpen(pad)))
+            let mention = Slot.key(.Mention(pad))
+            kit.format_tool(mut v, mention.clone(), "@", "Mention a person", false, cx.theme, Msg.Menu(.Open(mention.clone())))
+        })
+        if linking {
+            let url = if s.linking is .Some(l) { l.1.clone() } else { field_of("") }
+            v.row("${key}-link-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                v.col("${key}-link-part", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                    item_input(mut v, cx, "link-url", "Address of the link", "https://", url.clone(), false, |move c: ui.FieldChange| -> Msg { item_msg(.LinkUrl(c)) }, .Some(item_msg(.LinkSet(pad))), .None, .None, .None)
+                })
+                kit.pill(mut v, "link-set", "Set link", .Outline, cx.theme, item_msg(.LinkSet(pad)))
+            })
+        }
+    })
+}
+
+/// A field of one line, 30 pt high, with the messages of its keys and of its focus.
+pub fn item_input(mut v: ui.View<Msg>, cx: Cx, key: str, name: str, hint: str, f: ui.TextField, invalid: bool, send: |move ui.FieldChange| -> Msg, move enter: Option<Msg>, move escape: Option<Msg>, move watch: Option<(Msg, Msg)>, move tab: Option<Msg>) {
+    let t = cx.theme.tone
+    v.col("${key}-field", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 } }, |mut v| {
+        let ink = if f.value.is_empty() { t.third } else if invalid { t.danger } else { t.ink }
+        let st = kit.field_style(mut v, key, kit.field_font(), ink, cx.theme)
+        v.text_field(key, hint, f, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }, send)
+        if watch.clone() is .Some(pair) {
+            v.on_input(|move e: ui.InputEvent| -> ui.Reply<Msg> {
+                if e.kind is .Focus { return .Send(pair.0.clone()) }
+                if e.kind is .Blur { return .Send(pair.1.clone()) }
+                .Pass
+            })
+        }
+        if enter.clone() is .Some(m) { v.on_key(.Enter, ui.Mods {}, m) }
+        if escape.clone() is .Some(m) { v.on_key(.Escape, ui.Mods {}, m) }
+        if tab.clone() is .Some(m) { v.on_key(.Tab, ui.Mods {}, m) }
+        cmd_enter_to_app(mut v)
+        v.describe_label(name)
+    })
+}
+
+/// The head of a body: its name, and a chip that says why it cannot be changed.
+priv fn item_body_head(cx: Cx, mut v: ui.View<Msg>, key: str, name: str, chip: str) {
+    v.row("${key}-head", ui.Box { w: .Fill, h: .Hug, min_h: 28.0, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+        form_word(mut v, "title", name.clone(), kit.section_title_font(), cx.theme.tone.ink)
+        v.row("fill", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } }, |mut _v| {})
+        if !chip.is_empty() { kit.chip(mut v, "${key}-chip", chip.clone(), cx.theme) }
+    })
+}
+
+/// A body of the item: its head, and the text as fields, as blocks or as Markdown.
+pub fn item_body(s: App, cx: Cx, mut v: ui.View<Msg>, which: Body, key: str, source: str, rows: u64, width: f32) {
+    let t = cx.theme.tone
+    let markdown = if s.selected_index() is .Some(i) {
+        if s.form_of(i) is .Some(f) { f.is_markdown(Body.field(which)) } else { false }
+    } else {
+        false
+    }
+    let rich: Option<kit.Rich> = if s.can_write() && !markdown {
+        if s.draft is .Some(d) { d.body(which) } else { .None }
+    } else {
+        .None
+    }
+    let empty = source.trim().is_empty() || (!markdown && kit.html_blocks(source).is_empty())
+    let name = Body.name(which)
+    let Some(text) = rich else {
+        if empty {
+            v.col(key, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.row("line", ui.Box { w: .Fill, h: .Fixed { pt: 27.0 }, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                    form_word(mut v, "title", name.clone(), kit.section_title_font(), t.ink)
+                    form_word(mut v, "empty", "No text.", kit.body_font(), t.second)
+                })
+                item_line_rule(mut v, "rule", t.hairline)
+            })
+            return
+        }
+        v.col(key, ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_DENSE }, |mut v| {
+            item_body_head(cx, mut v, key, name, if markdown { "Read-only" } else { "" })
+            if markdown { kit.note(mut v, "${key}-note", "This text is stored as Markdown. Edit it in the browser.", cx.theme) }
+            v.col("${key}-lined", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                if markdown {
+                    kit.prose(mut v, "${key}-prose", s.name_mentions(source), width, cx.theme, |url: str| -> Msg { item_msg(.Browse(url.clone())) }, |mut v: ui.View<Msg>, move at: str, move src: str, move alt: str| -> bool { prose_picture(s, cx, mut v, at, src, alt, width) })
+                } else {
+                    item_blocks(s, cx, mut v, "${key}-blocks", source)
+                }
+                v.rect("gap", ui.Box { w: .Fill, h: .Fixed { pt: kit.SPACE_CARD - 1.0 } })
+                item_line_rule(mut v, "rule", t.hairline)
+            })
+        })
+        return
+    }
+    let locked = text.is_locked()
+    let blank = true
+    for p in text.pieces.clone() {
+        if p.editable && !kit.rich_is_blank(p.doc.clone()) { blank = false }
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: if blank { kit.SPACE_XXS } else { kit.SPACE_DENSE } }, |mut v| {
+        item_body_head(cx, mut v, key, name, if locked { "Part read-only" } else { "" })
+        if locked {
+            kit.note(mut v, "${key}-locked-note", "The marked parts have formatting that this app cannot keep, so they stay as they are. You can edit the text around them.", cx.theme)
+        }
+        let first = true
+        for i in 0..text.pieces.len() {
+            let piece = text.pieces[i].clone()
+            if piece.editable {
+                let field = if first { "${key}-edit" } else { "${key}-edit-${i}" }
+                first = false
+                item_pad(s, cx, mut v, .Body(which, i), field, name.clone(), "No text", if blank { 1 } else { 2 }, rows, width)
+            } else if !core.html_is_blank(piece.html.clone()) {
+                let card = v.style(ui.Style { bg: .Some(t.panel), border_w: 1.0, border: .Some(t.hairline), radius: kit.CORNER_CARD })
+                v.col("${key}-locked-${i}", ui.Box { style: card, w: .Fill, h: .Hug, pad: ui.Insets.xy(kit.SPACE_MD, kit.SPACE_SM) }, |mut v| {
+                    item_blocks(s, cx, mut v, "${key}-locked-blocks-${i}", piece.html.clone())
+                })
+            }
+        }
+    })
+}
+
+/// The picture of a Markdown text, at its own size up to the width of the text. False when the app does not have it.
+pub fn prose_picture(s: App, cx: Cx, mut v: ui.View<Msg>, key: str, src: str, alt: str, width: f32) -> bool {
+    let .Some(p) = s.picture(src) else { return false }
+    item_picture(s, mut v, key, src, p, width, 100000.0, alt, cx.theme)
+    true
+}

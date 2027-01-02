@@ -1,0 +1,738 @@
+/// What every chart shares: the surface it draws on, its axes, its legend and its colours. A chart
+/// has a fixed size in points. Its marks are triangles on canvases, and its words and hover areas
+/// are View nodes placed with pads (Blood has no absolute positioning).
+namespace kit
+
+/// A point of a chart, in points.
+@derive(Copy)
+pub struct ChartPt { pub x: f32, pub y: f32 }
+
+pub fn chart_pt(x: f32, y: f32) -> kit.ChartPt { kit.ChartPt { x, y } }
+
+/// Left, top, width and height.
+@derive(Copy)
+pub struct ChartRect { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn chart_rect(x: f32, y: f32, w: f32, h: f32) -> kit.ChartRect { kit.ChartRect { x, y, w, h } }
+
+/// A name and its value.
+pub struct ChartItem { pub name: str, pub value: f32 }
+
+pub fn chart_item(name: str, value: f32) -> kit.ChartItem { kit.ChartItem { name: name.clone(), value } }
+
+/// A name and its values.
+pub struct ChartSeries { pub name: str, pub values: Vec<f32> }
+
+pub fn chart_series(name: str, values: [f32]) -> kit.ChartSeries {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..values.len() { out.push(values[i]) }
+    kit.ChartSeries { name: name.clone(), values: out }
+}
+
+/// The height of one row of names, and the room of the names below the horizontal axis.
+pub const CHART_LINE_H: f32 = 18.0
+pub const CHART_FOOT: f32 = 22.0
+
+/// The order of the hues. Neighbours differ in lightness too, and red comes last because the app
+/// uses it for errors.
+pub fn chart_hue_role(i: u64) -> kit.Role {
+    match i % 8 {
+        0 => kit.Role.Blue,
+        1 => kit.Role.Orange,
+        2 => kit.Role.Teal,
+        3 => kit.Role.Pink,
+        4 => kit.Role.Purple,
+        5 => kit.Role.Green,
+        6 => kit.Role.Brown,
+        _ => kit.Role.Red,
+    }
+}
+
+/// Which part of a text sits on its point.
+@derive(Copy)
+pub enum ChartAt { Start, Middle, End }
+
+/// The width of a text in points: the measure of the host for the text in the font, and one point
+/// more. Draw code calls it on every draw, because a miss in the measure cache is resolved by a redraw.
+pub fn chart_width<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font) -> f32 {
+    std.f32.ceil(kit.measure(mut v, text, font)) + 1.0
+}
+
+/// The text, cut with an ellipsis when it is wider than the room.
+pub fn chart_fit<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if kit.chart_width(mut v, text, font) <= room { return text.clone() }
+    let kept = text.clone()
+    while kept.len() > 0 {
+        let cut = kept.floor_char_boundary(kept.len() - 1)
+        kept = kept[0..cut].clone()
+        let short = "${kept.trim()}…"
+        if kept.len() > 0 && kit.chart_width(mut v, short, font) <= room { return short }
+    }
+    ""
+}
+
+/// A whole number with two or one decimal places, as text.
+fn chart_fixed(v: f32, places: u64) -> str {
+    let factor: f32 = if places == 2 { 100.0 } else { 10.0 }
+    let n = std.f32.round_ties_even(v.abs() * factor).to_u64()
+    let div = if places == 2 { 100u64 } else { 10u64 }
+    let whole = n / div
+    let frac = n % div
+    let sign = if v < 0.0 && n != 0u64 { "-" } else { "" }
+    if places == 2 {
+        let pad = if frac < 10u64 { "0" } else { "" }
+        "$sign$whole.$pad$frac"
+    } else {
+        "$sign$whole.$frac"
+    }
+}
+
+/// A value as short text: 1.2M, 12k, 48, 3.5.
+pub fn chart_short(v: f32) -> str {
+    let a = v.abs()
+    let (value, unit) = if a >= 1000000.0 { (v / 1000000.0, "M") } else if a >= 10000.0 { (v / 1000.0, "k") } else { (v, "") }
+    let places: u64 = if value.abs() < 1.0 { 2 } else { 1 }
+    let text = chart_fixed(value, places)
+    while text.ends_with("0") && text.len() > 0 { text = text[0..text.len() - 1].clone() }
+    while text.ends_with(".") { text = text[0..text.len() - 1].clone() }
+    let shown = if text == "-0" || text == "" { "0" } else { text }
+    "$shown$unit"
+}
+
+/// The largest finite value, and zero when there is none.
+pub fn chart_most(values: [f32]) -> f32 {
+    let out: f32 = 0.0
+    for i in 0..values.len() {
+        if std.f32.is_finite(values[i]) { out = std.f32.max(out, values[i]) }
+    }
+    out
+}
+
+/// The sum of the finite values.
+pub fn chart_sum(values: [f32]) -> f32 {
+    let out: f32 = 0.0
+    for i in 0..values.len() {
+        if std.f32.is_finite(values[i]) { out = out + values[i] }
+    }
+    out
+}
+
+/// The widths of the texts in a font.
+pub fn chart_widths<Msg>(mut v: ui.View<Msg>, texts: [str], font: ui.Font) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..texts.len() { out.push(kit.chart_width(mut v, texts[i], font)) }
+    out
+}
+
+/// A value axis with round ends and round steps.
+pub struct ChartScale { pub lo: f32, pub hi: f32, pub ticks: Vec<f32> }
+
+/// The scale of the values. Bars and areas need `zero`: their length is the value.
+pub fn chart_scale(values: [f32], zero: bool) -> kit.ChartScale { kit.chart_scale_steps(values, zero, 4) }
+
+/// A scale with about `count` steps.
+pub fn chart_scale_steps(values: [f32], zero: bool, count: u64) -> kit.ChartScale {
+    let lo = if zero { 0.0 } else { std.f32.INFINITY }
+    let hi = if zero { 0.0 } else { std.f32.NEG_INFINITY }
+    for i in 0..values.len() {
+        if std.f32.is_finite(values[i]) {
+            lo = std.f32.min(lo, values[i])
+            hi = std.f32.max(hi, values[i])
+        }
+    }
+    if lo > hi {
+        lo = 0.0
+        hi = 1.0
+    }
+    if std.f32.abs(hi - lo) < std.f32.EPSILON { hi = lo + 1.0 }
+    let raw = (hi - lo) / std.num.max(count, 1).to_f32()
+    let power = std.f32.pow(10.0, std.f32.floor(std.f32.log10(raw)))
+    let unit = raw / power
+    let s = if unit <= 1.0 + 0.0001 { 1.0 } else if unit <= 2.0 + 0.0001 { 2.0 } else if unit <= 5.0 + 0.0001 { 5.0 } else { 10.0 }
+    let step = power * s
+    let first = std.f32.floor(lo / step + 0.0001)
+    let last = std.f32.ceil(hi / step - 0.0001)
+    let n = std.f32.max(last - first, 0.0).to_u64()
+    let ticks: Vec<f32> = Vec.new()
+    for i in 0..=n { ticks.push((first + i.to_f32()) * step) }
+    kit.ChartScale { lo: first * step, hi: last * step, ticks }
+}
+
+/// The place of a value: 0 at the low end and 1 at the high end.
+pub fn chart_part(scale: kit.ChartScale, v: f32) -> f32 {
+    std.f32.clamp((v - scale.lo) / (scale.hi - scale.lo), 0.0, 1.0)
+}
+
+/// The field inside the axes.
+pub struct ChartField { pub area: ui.Rect, pub scale: kit.ChartScale }
+
+pub fn ChartField.y(f: kit.ChartField, v: f32) -> f32 {
+    f.area.y + (1.0 - kit.chart_part(f.scale, v)) * f.area.h
+}
+
+/// The middle of band `i` of `n`.
+pub fn ChartField.x(f: kit.ChartField, i: u64, n: u64) -> f32 {
+    f.area.x + (i.to_f32() + 0.5) * f.band(n)
+}
+
+pub fn ChartField.band(f: kit.ChartField, n: u64) -> f32 {
+    f.area.w / std.num.max(n, 1).to_f32()
+}
+
+pub fn ChartField.foot(f: kit.ChartField) -> f32 { f.area.y + f.area.h }
+
+/// A filled triangle of the plot, in the colour `ink`. `sharp` marks the sides that it shares with another
+/// triangle of the same shape (`ui.engine.TRI_SHARP_*`), which get no soft edge.
+@derive(Copy)
+pub struct ChartTri { pub a: kit.ChartPt, pub b: kit.ChartPt, pub c: kit.ChartPt, pub ink: ui.Color, pub sharp: u32 }
+
+/// A word, a cell or a hover area, placed at a point of the plot.
+pub enum ChartTop {
+    Word { x: f32, y: f32, text: str, font: ui.Font, ink: ui.Color },
+    Cell { x: f32, y: f32, w: f32, h: f32, ground: ui.Color, edge: ui.Color, edged: bool, word: str, font: ui.Font, ink: ui.Color },
+    Hot { x: f32, y: f32, w: f32, h: f32, says: str },
+}
+
+/// The drawing of one chart. The marks are triangles; the words are tops.
+pub struct ChartPlot {
+    pub w: f32
+    pub h: f32
+    pub theme: kit.Theme
+    pub t: kit.Tone
+    pub tris: Vec<kit.ChartTri>
+    pub tops: Vec<kit.ChartTop>
+}
+
+pub fn ChartPlot.new(size: ui.Size, theme: kit.Theme) -> kit.ChartPlot {
+    kit.ChartPlot { w: size.w, h: size.h, theme, t: theme.tone, tris: Vec.new(), tops: Vec.new() }
+}
+
+/// The hue `i` of the chart: its solid, tint, stroke and label colours.
+pub fn ChartPlot.hue(p: kit.ChartPlot, i: u64) -> kit.RoleTone {
+    kit.Role.tone(kit.chart_hue_role(i), p.theme)
+}
+
+/// One hue from pale to full, for a value between 0 and 1.
+pub fn ChartPlot.ramp(p: kit.ChartPlot, part: f32) -> ui.Color {
+    let base = p.hue(0).solid
+    kit.over(ui.Color.with_alpha(base, 0.08 + 0.88 * std.f32.clamp(part, 0.0, 1.0)), p.t.panel)
+}
+
+/// Black or white, which reads better on this ground.
+pub fn ChartPlot.on(p: kit.ChartPlot, ground: ui.Color) -> ui.Color {
+    let black = kit.hex(0x000000)
+    let white = kit.hex(0xFFFFFF)
+    if kit.contrast(black, ground) >= kit.contrast(white, ground) { black } else { white }
+}
+
+/// One triangle of a shape, with the sides that it shares with the next ones.
+pub fn chart_tri_in(mut p: kit.ChartPlot, a: kit.ChartPt, b: kit.ChartPt, c: kit.ChartPt, ink: ui.Color, sharp: u32) {
+    p.tris.push(kit.ChartTri { a, b, c, ink, sharp })
+}
+
+/// A straight line of width `thick` between two points, as a flat quad.
+pub fn ChartPlot.line(mut p: kit.ChartPlot, a: kit.ChartPt, b: kit.ChartPt, thick: f32, ink: ui.Color) {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = dx.hypot(dy)
+    if len <= 0.0 { return }
+    let nx = -dy / len * thick / 2.0
+    let ny = dx / len * thick / 2.0
+    let a1 = kit.chart_pt(a.x + nx, a.y + ny)
+    let a2 = kit.chart_pt(a.x - nx, a.y - ny)
+    let b1 = kit.chart_pt(b.x + nx, b.y + ny)
+    let b2 = kit.chart_pt(b.x - nx, b.y - ny)
+    kit.chart_tri_in(mut p, a1, b1, b2, ink, ui.engine.TRI_SHARP_CA)
+    kit.chart_tri_in(mut p, a1, b2, a2, ink, ui.engine.TRI_SHARP_AB)
+}
+
+/// A line through the points, when there are two or more.
+pub fn ChartPlot.path(mut p: kit.ChartPlot, points: [kit.ChartPt], thick: f32, ink: ui.Color) {
+    if points.len() < 2 { return }
+    for i in 0..points.len() - 1 { p.line(points[i], points[i + 1], thick, ink) }
+}
+
+/// A dashed line through the points: 5 points of dash, then 4 of gap, as the connectors.
+pub fn ChartPlot.dashed(mut p: kit.ChartPlot, points: [kit.ChartPt], thick: f32, ink: ui.Color) {
+    if points.len() < 2 { return }
+    let at: f32 = 0.0
+    for i in 0..points.len() - 1 {
+        let a = points[i]
+        let b = points[i + 1]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        kit.connector_dashes(dx.hypot(dy), mut at, |f: f32, g: f32| {
+            p.line(kit.chart_pt(a.x + dx * f, a.y + dy * f), kit.chart_pt(a.x + dx * g, a.y + dy * g), thick, ink)
+        })
+    }
+}
+
+/// The triangles of a simple polygon, by ear clipping. A polygon that cannot be clipped is fanned.
+pub fn ChartPlot.fill(mut p: kit.ChartPlot, pts: [kit.ChartPt], ink: ui.Color) {
+    let n = pts.len()
+    if n < 3 { return }
+    let area: f32 = 0.0
+    for i in 0..n {
+        let j = (i + 1) % n
+        area = area + pts[i].x * pts[j].y - pts[j].x * pts[i].y
+    }
+    let sign: f32 = if area >= 0.0 { 1.0 } else { -1.0 }
+    let rest: Vec<u64> = Vec.new()
+    for i in 0..n { rest.push(i) }
+    let stuck = false
+    while rest.len() > 3 && !stuck {
+        let found = false
+        let m = rest.len()
+        let k: u64 = 0
+        while k < m && !found {
+            let i0 = rest[(k + m - 1) % m]
+            let i1 = rest[k]
+            let i2 = rest[(k + 1) % m]
+            let a = pts[i0]
+            let b = pts[i1]
+            let c = pts[i2]
+            if kit.chart_cross(a, b, c) * sign > 0.0 && !kit.chart_any_inside(pts, rest, i0, i1, i2) {
+                kit.chart_tri_in(mut p, a, b, c, ink, kit.chart_inner_sides(n, i0, i1, i2))
+                rest = kit.chart_without(rest, k)
+                found = true
+            }
+            k = k + 1
+        }
+        if !found { stuck = true }
+    }
+    if rest.len() >= 3 {
+        for j in 1..rest.len() - 1 { kit.chart_tri_in(mut p, pts[rest[0]], pts[rest[j]], pts[rest[j + 1]], ink, kit.chart_inner_sides(n, rest[0], rest[j], rest[j + 1])) }
+    }
+}
+
+/// The sides of the triangle of the corners `i0`, `i1`, `i2` of a polygon of `n` corners that are
+/// not sides of the polygon.
+pub fn chart_inner_sides(n: u64, i0: u64, i1: u64, i2: u64) -> u32 {
+    let out: u32 = 0u32
+    if !kit.chart_next_to(n, i0, i1) { out = out | ui.engine.TRI_SHARP_AB }
+    if !kit.chart_next_to(n, i1, i2) { out = out | ui.engine.TRI_SHARP_BC }
+    if !kit.chart_next_to(n, i2, i0) { out = out | ui.engine.TRI_SHARP_CA }
+    out
+}
+
+pub fn chart_next_to(n: u64, a: u64, b: u64) -> bool { (a + 1) % n == b || (b + 1) % n == a }
+
+/// The turn of three points: positive when the corner goes left.
+pub fn chart_cross(o: kit.ChartPt, a: kit.ChartPt, b: kit.ChartPt) -> f32 {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+/// Whether a point lies in or on the triangle `a`, `b`, `c`.
+pub fn chart_in_tri(q: kit.ChartPt, a: kit.ChartPt, b: kit.ChartPt, c: kit.ChartPt) -> bool {
+    let d1 = kit.chart_cross(a, b, q)
+    let d2 = kit.chart_cross(b, c, q)
+    let d3 = kit.chart_cross(c, a, q)
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0
+    !(neg && pos)
+}
+
+/// Whether a point of the polygon left in `rest` lies in the ear `i0`, `i1`, `i2`.
+pub fn chart_any_inside(pts: [kit.ChartPt], rest: [u64], i0: u64, i1: u64, i2: u64) -> bool {
+    for j in 0..rest.len() {
+        let at = rest[j]
+        if at == i0 || at == i1 || at == i2 { continue }
+        if kit.chart_in_tri(pts[at], pts[i0], pts[i1], pts[i2]) { return true }
+    }
+    false
+}
+
+/// The list without its item `at`.
+pub fn chart_without(list: [u64], at: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for j in 0..list.len() {
+        if j != at { out.push(list[j]) }
+    }
+    out
+}
+
+/// A rectangle with its corners rounded by `tl`, `tr`, `br` and `bl` points of radius. It is
+/// convex, so it is fanned from its middle.
+pub fn ChartPlot.round_rect(mut p: kit.ChartPlot, rect: kit.ChartRect, tl: f32, tr: f32, br: f32, bl: f32, ink: ui.Color) {
+    let outline: Vec<kit.ChartPt> = Vec.new()
+    let pi = std.f32.PI
+    kit.chart_corner(mut outline, rect.x + tl, rect.y + tl, tl, pi, 1.5 * pi)
+    kit.chart_corner(mut outline, rect.x + rect.w - tr, rect.y + tr, tr, 1.5 * pi, 2.0 * pi)
+    kit.chart_corner(mut outline, rect.x + rect.w - br, rect.y + rect.h - br, br, 0.0, 0.5 * pi)
+    kit.chart_corner(mut outline, rect.x + bl, rect.y + rect.h - bl, bl, 0.5 * pi, pi)
+    let mid = kit.chart_pt(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    for i in 0..outline.len() {
+        let j = (i + 1) % outline.len()
+        kit.chart_tri_in(mut p, mid, outline[i], outline[j], ink, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+    }
+}
+
+/// The points of one rounded corner, from the angle `from` to `to`, in radians.
+pub fn chart_corner(mut out: Vec<kit.ChartPt>, cx: f32, cy: f32, r: f32, from: f32, to: f32) {
+    for i in 0..=6 {
+        let a = from + (to - from) * i.to_f32() / 6.0
+        out.push(kit.chart_pt(cx + r * a.cos(), cy + r * a.sin()))
+    }
+}
+
+/// A filled rectangle with round corners of `radius`, limited to half of its sides.
+pub fn ChartPlot.block(mut p: kit.ChartPlot, rect: kit.ChartRect, radius: f32, ink: ui.Color) {
+    if rect.w > 0.0 && rect.h > 0.0 {
+        let r = std.f32.min(radius, std.f32.min(rect.w / 2.0, rect.h / 2.0))
+        p.round_rect(rect, r, r, r, r, ink)
+    }
+}
+
+/// A dot of radius `r` at `at`.
+pub fn ChartPlot.disc(mut p: kit.ChartPlot, at: kit.ChartPt, r: f32, ink: ui.Color) {
+    p.block(kit.chart_rect(at.x - r, at.y - r, 2.0 * r, 2.0 * r), r, ink)
+}
+
+/// A dot with an edge in the colour of the ground, so that it shows on a line or on a dot.
+pub fn ChartPlot.mark(mut p: kit.ChartPlot, at: kit.ChartPt, r: f32, ink: ui.Color) {
+    let panel = p.t.panel
+    p.disc(at, r + 1.5, panel)
+    p.disc(at, r, ink)
+}
+
+/// A bar from the base to a value. Only the end at the value is round.
+pub fn ChartPlot.bar(mut p: kit.ChartPlot, x: f32, wide: f32, base: f32, end: f32, ink: ui.Color) {
+    let r = std.f32.min(kit.CORNER_MARK, std.f32.min(wide / 2.0, (base - end).abs()))
+    let high = (base - end).abs()
+    if end <= base {
+        p.round_rect(kit.chart_rect(x, end, wide, high), r, r, 0.0, 0.0, ink)
+    } else {
+        p.round_rect(kit.chart_rect(x, base, wide, high), 0.0, 0.0, r, r, ink)
+    }
+}
+
+/// A bar that lies down, from `x` to the right.
+pub fn ChartPlot.lying(mut p: kit.ChartPlot, rect: kit.ChartRect, ink: ui.Color) {
+    let r = std.f32.min(kit.CORNER_MARK, std.f32.min(rect.h / 2.0, rect.w))
+    p.round_rect(rect, 0.0, r, r, 0.0, ink)
+}
+
+/// A filled area of the plot: one slice of a ring, for instance, with a thin edge in the ground.
+pub fn ChartPlot.slice(mut p: kit.ChartPlot, points: [kit.ChartPt], ink: ui.Color) {
+    if points.len() > 2 {
+        p.fill(points, ink)
+        let edge = p.t.panel
+        let closed: Vec<kit.ChartPt> = Vec.new()
+        for i in 0..points.len() { closed.push(points[i]) }
+        closed.push(points[0])
+        p.path(closed, 1.5, edge)
+    }
+}
+
+/// A word in any text style. `at` is the middle of its line.
+pub fn ChartPlot.put<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, at: kit.ChartPt, side: kit.ChartAt, text: str, font: ui.Font, ink: ui.Color) {
+    if text.is_empty() { return }
+    let wide = kit.chart_width(mut v, text, font)
+    let x0 = match side {
+        kit.ChartAt.Start => at.x,
+        kit.ChartAt.Middle => at.x - wide / 2.0,
+        kit.ChartAt.End => at.x - wide,
+    }
+    let x = std.f32.max(std.f32.min(x0, p.w - wide), 0.0)
+    p.tops.push(kit.ChartTop.Word { x, y: at.y - font.line_height / 2.0, text: text.clone(), font, ink })
+}
+
+/// A word in the body text style.
+pub fn ChartPlot.text<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, at: kit.ChartPt, side: kit.ChartAt, text: str, ink: ui.Color) {
+    p.put(mut v, at, side, text, kit.body_small_font(), ink)
+}
+
+/// A word that is cut when it is wider than the room.
+pub fn ChartPlot.text_in<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, at: kit.ChartPt, side: kit.ChartAt, text: str, room: f32, ink: ui.Color) {
+    let shown = kit.chart_fit(mut v, text, kit.body_small_font(), room)
+    p.put(mut v, at, side, shown, kit.body_small_font(), ink)
+}
+
+/// A word in the middle of a mark: a cell that is as big as the word, filled with the mark.
+pub fn ChartPlot.on_mark<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, at: kit.ChartPt, text: str, font: ui.Font, ground: ui.Color) {
+    let wide = kit.chart_width(mut v, text, font)
+    let high = font.line_height
+    let ink = p.on(ground)
+    let edge = ground
+    p.tops.push(kit.ChartTop.Cell { x: at.x - wide / 2.0, y: at.y - high / 2.0, w: wide, h: high, ground, edge, edged: false, word: text.clone(), font, ink })
+}
+
+/// A value, in the font of the numbers.
+pub fn ChartPlot.number<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, at: kit.ChartPt, side: kit.ChartAt, text: str, ink: ui.Color) {
+    p.put(mut v, at, side, text, kit.data_font(), ink)
+}
+
+/// A hover area that says its value: it has no paint.
+pub fn ChartPlot.hot(mut p: kit.ChartPlot, rect: kit.ChartRect, says: str) {
+    p.tops.push(kit.ChartTop.Hot { x: rect.x, y: rect.y, w: std.f32.max(rect.w, 1.0), h: std.f32.max(rect.h, 1.0), says: says.clone() })
+}
+
+/// A hover area over the whole height of band `i` of `n`.
+fn ChartPlot.band_hot(mut p: kit.ChartPlot, field: kit.ChartField, i: u64, n: u64, says: str) {
+    p.hot(kit.chart_rect(field.x(i, n) - field.band(n) / 2.0, field.area.y, field.band(n), field.area.h), says)
+}
+
+/// A box with a word in its middle, or with nothing in it.
+pub fn ChartPlot.cell(mut p: kit.ChartPlot, rect: kit.ChartRect, ground: ui.Color, edge: ui.Color, edged: bool, word: str, font: ui.Font, ink: ui.Color) {
+    p.tops.push(kit.ChartTop.Cell { x: rect.x, y: rect.y, w: rect.w, h: rect.h, ground, edge, edged, word: word.clone(), font, ink })
+}
+
+/// The names of the series, in rows. Returns the height that they take.
+pub fn ChartPlot.legend<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, names: [str], colors: [ui.Color]) -> f32 {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let second = p.t.second
+    for i in 0..names.len() {
+        let wide = 14.0 + kit.chart_width(mut v, names[i], kit.body_small_font())
+        if x > 0.0 && x + wide > p.w {
+            x = 0.0
+            y = y + kit.CHART_LINE_H
+        }
+        p.block(kit.chart_rect(x, y + 4.0, 10.0, 10.0), kit.CORNER_MARK, colors[i])
+        p.text(mut v, kit.chart_pt(x + 14.0, y + kit.CHART_LINE_H / 2.0), kit.ChartAt.Start, names[i], second)
+        x = x + wide + kit.SPACE_LG
+    }
+    y + kit.CHART_LINE_H + kit.SPACE_SM
+}
+
+/// A legend where name `i` has the hue `i`. Returns the height that it takes.
+fn ChartPlot.hue_legend<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, names: [str]) -> f32 {
+    let hues: Vec<ui.Color> = Vec.new()
+    for i in 0..names.len() { hues.push(p.hue(i).solid) }
+    p.legend(mut v, names, hues)
+}
+
+/// The names of the parts below each other, each with its value, beside a round chart.
+pub fn ChartPlot.key_column<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, x: f32, items: [kit.ChartItem], says: |f32| -> str) {
+    let n = std.num.max(items.len(), 1).to_f32()
+    let step = std.f32.min(p.h / n, 24.0)
+    let start = (p.h - step * items.len().to_f32()) / 2.0
+    for i in 0..items.len() {
+        let y = start + step * (i.to_f32() + 0.5)
+        let shown = says(items[i].value)
+        let room = p.w - x - 16.0 - kit.chart_width(mut v, shown, kit.data_font()) - kit.SPACE_SM
+        let hue = p.hue(i).solid
+        let ink = p.t.ink
+        let second = p.t.second
+        p.block(kit.chart_rect(x, y - 5.0, 10.0, 10.0), kit.CORNER_MARK, hue)
+        p.text_in(mut v, kit.chart_pt(x + 16.0, y), kit.ChartAt.Start, items[i].name, room, ink)
+        p.number(mut v, kit.chart_pt(p.w, y), kit.ChartAt.End, shown, second)
+    }
+}
+
+/// The value axis with its lines. `top` is the height of the legend.
+pub fn ChartPlot.field<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, top: f32, scale: kit.ChartScale) -> kit.ChartField {
+    let shorts: Vec<str> = Vec.new()
+    for i in 0..scale.ticks.len() { shorts.push(kit.chart_short(scale.ticks[i])) }
+    let gutter = kit.chart_most(kit.chart_widths(mut v, shorts, kit.data_font())) + kit.SPACE_MD
+    let area = kit.chart_rect(gutter, top + kit.SPACE_MD, p.w - gutter, p.h - top - kit.SPACE_MD - kit.CHART_FOOT)
+    let field = kit.ChartField { area: ui.Rect.new(area.x, area.y, area.w, area.h), scale: scale.clone() }
+    let outline = p.t.outline
+    let hairline = p.t.hairline
+    let second = p.t.second
+    for i in 0..field.scale.ticks.len() {
+        let tick = field.scale.ticks[i]
+        let y = kit.ChartField.y(field, tick)
+        let ink = if tick == 0.0 { outline } else { hairline }
+        p.line(kit.chart_pt(gutter, y), kit.chart_pt(p.w, y), 1.0, ink)
+        p.number(mut v, kit.chart_pt(gutter - kit.SPACE_MD, y), kit.ChartAt.End, shorts[i], second)
+    }
+    field
+}
+
+/// The names of the bands below the field. A name that is a little too wide is cut. When the
+/// bands are narrow, only every second or third name shows.
+pub fn ChartPlot.bands<Msg>(mut p: kit.ChartPlot, mut v: ui.View<Msg>, field: kit.ChartField, names: [str]) {
+    let widest = kit.chart_most(kit.chart_widths(mut v, names, kit.body_small_font())) + kit.SPACE_XS
+    let n = names.len()
+    let band = kit.ChartField.band(field, n)
+    let stride: u64 = if band >= 40.0 { 1 } else { std.f32.max(std.f32.ceil(widest / band), 1.0).to_u64() }
+    let room = band * stride.to_f32() - kit.SPACE_XXS
+    let second = p.t.second
+    let i: u64 = 0
+    while i < n {
+        p.text_in(mut v, kit.chart_pt(kit.ChartField.x(field, i, n), kit.ChartField.foot(field) + 13.0), kit.ChartAt.Middle, names[i], room, second)
+        i = i + stride
+    }
+}
+
+/// The finished picture: the triangles on canvases of at most 120 triangles, the words on top, and
+/// `name. reads` as the label of the picture.
+pub fn chart_done<Msg>(move p: kit.ChartPlot, mut v: ui.View<Msg>, key: str, name: str, reads: str) {
+    let label = "$name. $reads"
+    let n = p.tris.len()
+    let chunks = if n == 0 { 1 } else { (n + 119) / 120 }
+    let size = ui.Size.new(p.w, p.h)
+    v.stack(key, ui.Box { w: .Fixed { pt: p.w }, h: .Fixed { pt: p.h } }, |mut v| {
+        for ci in 0..chunks {
+            let lo = ci * 120
+            let hi = std.num.min(lo + 120, n)
+            v.canvas("$key-paint-$ci", size, |mut c: ui.canvas.Ctx, _t: ui.Time| {
+                for i in lo..hi {
+                    let t = p.tris[i]
+                    ui.canvas.Ctx.tri_solid(mut c, ui.canvas.Pt.new(t.a.x, t.a.y), ui.canvas.Pt.new(t.b.x, t.b.y), ui.canvas.Pt.new(t.c.x, t.c.y), t.ink, t.sharp)
+                }
+            })
+            if ci == 0 { v.describe_image(label) }
+        }
+        for i in 0..p.tops.len() {
+            let top = p.tops[i].clone()
+            match top {
+                kit.ChartTop.Word { x, y, text, font, ink } => {
+                    v.row("word-$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }, |mut v| {
+                        let st = v.style(ui.Style { font: font, color: .Some(ink) })
+                        v.text_box("wordtext-$i", text, .Hug, .Hug, st)
+                    })
+                }
+                kit.ChartTop.Cell { x, y, w, h, ground, edge, edged, word, font, ink } => {
+                    v.row("cell-$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }, |mut v| {
+                        let border = if edged { 1.0 } else { 0.0 }
+                        let st = v.style(ui.Style { bg: .Some(ground), radius: kit.CORNER_MARK, clip_children: true, border_w: border, border: .Some(edge) })
+                        v.row("cellbox-$i", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: ui.Align.Center, justify: ui.Justify.Center }, |mut v| {
+                            if word.len() > 0 {
+                                let wst = v.style(ui.Style { font: font, color: .Some(ink) })
+                                v.text_box("cellword-$i", word, .Hug, .Hug, wst)
+                            }
+                        })
+                    })
+                }
+                kit.ChartTop.Hot { x, y, w, h, says } => {
+                    v.row("hot-$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }, |mut v| {
+                        v.rect("hotbox-$i", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } })
+                        v.describe_label(says)
+                    })
+                }
+            }
+        }
+    })
+}
+
+/// The names of a chart with one thing in each band, and all the values that its axis must hold.
+struct ChartNamed { labels: Vec<str> = [], all: Vec<f32> = [] }
+
+fn ChartNamed.add(mut n: kit.ChartNamed, label: str, values: [f32]) {
+    n.labels.push(label.clone())
+    for i in 0..values.len() { n.all.push(values[i]) }
+}
+
+/// The names of the bands and the finished picture, which reads the sentences of the bands.
+fn chart_done_bands<Msg>(move p: kit.ChartPlot, mut v: ui.View<Msg>, key: str, name: str, field: kit.ChartField, labels: [str], says: [str]) {
+    let plot = p
+    plot.bands(mut v, field, labels)
+    kit.chart_done(move plot, mut v, key, name, std.text.join(says.to_vec(), "; "))
+}
+
+/// A point on a circle. `turn` goes from 0 at the top, clockwise, to 1.
+pub fn chart_around(c: kit.ChartPt, r: f32, turn: f32) -> kit.ChartPt {
+    let angle = (turn - 0.25) * std.f32.TAU
+    kit.chart_pt(c.x + r * angle.cos(), c.y + r * angle.sin())
+}
+
+/// The points of an arc, a few for each part of the turn.
+pub fn chart_arc(c: kit.ChartPt, r: f32, from: f32, to: f32) -> Vec<kit.ChartPt> {
+    let steps = std.num.max(std.f32.ceil((to - from).abs() * 96.0).to_u64(), 1)
+    let out: Vec<kit.ChartPt> = Vec.new()
+    for i in 0..=steps {
+        out.push(kit.chart_around(c, r, from + (to - from) * i.to_f32() / steps.to_f32()))
+    }
+    out
+}
+
+/// A slice of a ring, or of a full circle when the inner radius is 0.
+pub fn chart_sector(c: kit.ChartPt, inner: f32, outer: f32, from: f32, to: f32) -> Vec<kit.ChartPt> {
+    // A closed ring has no start and no end, so it keeps a gap too small to see.
+    let end = std.f32.min(to, from + 0.9999)
+    let points = kit.chart_arc(c, outer, from, end)
+    if inner <= 0.0 {
+        points.push(c)
+    } else {
+        let back = kit.chart_arc(c, inner, end, from)
+        for i in 0..back.len() { points.push(back[i]) }
+    }
+    points
+}
+
+/// The values of a list of items.
+pub fn chart_item_values(items: [kit.ChartItem]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.new()
+    for i in 0..items.len() { out.push(items[i].value) }
+    out
+}
+
+/// The names of a list of items.
+pub fn chart_item_names(items: [kit.ChartItem]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..items.len() { out.push(items[i].name.clone()) }
+    out
+}
+
+/// The items as words: `name value`, separated by commas.
+pub fn chart_read_items(items: [kit.ChartItem]) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0..items.len() { parts.push("${items[i].name} ${kit.chart_short(items[i].value)}") }
+    std.text.join(parts, ", ")
+}
+
+/// A rounded value as whole text: 50, -3, 12000.
+pub fn chart_int(v: f32) -> str {
+    let n = std.f32.round(v).to_i64()
+    std.text.show(n)
+}
+
+/// The order of the indices of the values, from the lowest value to the highest.
+pub fn chart_order(values: [f32]) -> Vec<u64> {
+    let order: Vec<u64> = Vec.new()
+    for i in 0..values.len() {
+        let out: Vec<u64> = Vec.new()
+        let placed = false
+        for k in 0..order.len() {
+            if !placed && values[i] < values[order[k]] {
+                out.push(i)
+                placed = true
+            }
+            out.push(order[k])
+        }
+        if !placed { out.push(i) }
+        order = out
+    }
+    order
+}
+
+/// The space between two cells.
+pub const CHART_GAP: f32 = 2.0
+
+/// The canvas point of a chart point.
+pub fn chart_canvas_pt(p: kit.ChartPt) -> ui.canvas.Pt { ui.canvas.Pt.new(p.x, p.y) }
+
+/// The chart point of a canvas point.
+pub fn chart_from_canvas(p: ui.canvas.Pt) -> kit.ChartPt { kit.chart_pt(p.x, p.y) }
+
+/// A line through the corners with round elbows of `radius`, as the connectors draw it.
+pub fn chart_elbow(corners: [kit.ChartPt], radius: f32) -> Vec<kit.ChartPt> {
+    let canvas: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..corners.len() { canvas.push(kit.chart_canvas_pt(corners[i])) }
+    let line = kit.connector_elbow(canvas, radius)
+    let out: Vec<kit.ChartPt> = Vec.new()
+    for i in 0..line.len() { out.push(kit.chart_from_canvas(line[i])) }
+    out
+}
+
+/// A cubic curve from `a` to `b`, as the connectors draw it.
+pub fn chart_curve(a: kit.ChartPt, b: kit.ChartPt) -> Vec<kit.ChartPt> {
+    let line = kit.connector_curve(kit.chart_canvas_pt(a), kit.chart_canvas_pt(b))
+    let out: Vec<kit.ChartPt> = Vec.new()
+    for i in 0..line.len() { out.push(kit.chart_from_canvas(line[i])) }
+    out
+}
+
+/// A line with an arrowhead at its last point, in the connector width.
+pub fn ChartPlot.arrow(mut p: kit.ChartPlot, points: [kit.ChartPt], ink: ui.Color) {
+    p.path(points, kit.CONNECTOR_WIDTH, ink)
+    if points.len() < 2 { return }
+    let canvas: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..points.len() { canvas.push(kit.chart_canvas_pt(points[i])) }
+    if kit.connector_barbs(canvas) is .Some((a, b)) {
+        let tip = points[points.len() - 1]
+        p.path([kit.chart_from_canvas(a), tip, kit.chart_from_canvas(b)], kit.CONNECTOR_WIDTH, ink)
+    }
+}

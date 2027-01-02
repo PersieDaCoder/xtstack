@@ -1,0 +1,468 @@
+/// The flowchart parser (a port of `graph/flowchart.rs`) and the reading of the lines of a state diagram.
+namespace kit
+
+/// The shape of a flowchart or state node. `Start` and `End` are the `[*]` marks of a state diagram.
+@derive(Copy, std.Eq)
+pub enum MmdShape { Box, Round, Stadium, Diamond, Circle, Cylinder, Subroutine, DoubleCircle, Asymmetric, Hexagon, LeanRight, LeanLeft, TrapBottom, TrapTop, SmallCircle, FilledCircle, FramedCircle, CrossedCircle, Bang, Cloud, Card, Hourglass, Bolt, BraceLeft, BraceRight, Braces, Delay, HCylinder, LinedCylinder, CurvedTrapezoid, DividedRect, Document, LinedDocument, Documents, TaggedDocument, Triangle, FlippedTriangle, Fork, WindowPane, LinedRect, NotchedPentagon, SlopedRect, StackedRect, Flag, BowRect, TaggedRect, Text, Start, End, Bar, Note }
+
+/// A node: its id, label and shape, the subgraph that holds it and its colours. `explicit`: a shape was written.
+pub struct MmdNode {
+    pub id: str
+    pub label: str
+    pub shape: kit.MmdShape
+    pub cluster: Option<u64> = .None
+    pub style: kit.MmdNodeStyle
+    pub explicit: bool = false
+}
+
+/// An edge between two nodes. `line`: 0 solid, 1 dotted, 2 thick, 3 invisible. `start` and `end` are the head
+/// codes of `MmdWire`. `on_from` and `on_to`: the subgraph on whose border that end stops.
+pub struct MmdEdge {
+    pub from: u64
+    pub to: u64
+    pub label: str
+    pub line: u8
+    pub start: u8
+    pub end: u8
+    pub minlen: u64
+    pub on_from: Option<u64> = .None
+    pub on_to: Option<u64> = .None
+    pub style: kit.MmdEdgeStyle
+}
+
+pub fn mmd_edge(from: u64, to: u64, label: str, line: u8, start: u8, end: u8, minlen: u64) -> kit.MmdEdge {
+    kit.MmdEdge { from, to, label: label.clone(), line, start, end, minlen, style: kit.MmdEdgeStyle {} }
+}
+
+/// A subgraph: its id ("" without one), its title and the subgraph around it.
+pub struct MmdGroup {
+    pub id: str
+    pub title: str
+    pub parent: Option<u64>
+}
+
+/// A flowchart or a state diagram: the direction (vertical or horizontal, reversed or not), the nodes in order
+/// of first appearance, the edges in order of appearance, the subgraphs and the title.
+pub struct MmdGraph {
+    pub vertical: bool
+    pub reverse: bool
+    pub nodes: Vec<kit.MmdNode>
+    pub edges: Vec<kit.MmdEdge>
+    pub groups: Vec<kit.MmdGroup>
+    pub title: str = ""
+}
+
+/// The index of the node with this id, or none.
+pub fn mmd_find_node(g: kit.MmdGraph, id: str) -> Option<u64> {
+    for k in 0..g.nodes.len() {
+        if g.nodes[k].id == id { return .Some(k) }
+    }
+    .None
+}
+
+/// The direction words of a flowchart header: (vertical, reversed).
+pub fn mmd_direction(word: str) -> Option<(bool, bool)> {
+    match word {
+        "" | "TD" | "TB" => .Some((true, false)),
+        "BT" => .Some((true, true)),
+        "LR" => .Some((false, false)),
+        "RL" => .Some((false, true)),
+        _ => .None,
+    }
+}
+
+/// The lines of a diagram without comments and front matter, and the title of the front matter.
+pub fn mmd_body(source: str) -> (Vec<str>, str) {
+    let lines = kit.mmd_lines(source)
+    let title = ""
+    if lines.len() == 0 || lines[0] != "---" { return (lines, title) }
+    let out: Vec<str> = Vec.new()
+    let front = true
+    for k in 1..lines.len() {
+        let line = lines[k].clone()
+        if front {
+            if line == "---" {
+                front = false
+            } else if line.starts_with("title:") {
+                title = kit.mmd_clean_quoted(line[6..line.len()].clone())
+            }
+            continue
+        }
+        out.push(line)
+    }
+    (out, title)
+}
+
+/// The most nodes, edges and subgraphs, and the deepest nesting, that are drawn.
+const MMD_ITEMS: u64 = 400
+const MMD_DEPTH: u64 = 8
+
+priv struct MmdParser {
+    g: kit.MmdGraph
+    stack: Vec<u64>
+    sheet: kit.MmdSheet
+    all_edges: kit.MmdEdgeStyle
+    edge_at: Vec<u64>
+    edge_styles: Vec<kit.MmdEdgeStyle>
+    edge_ids: Vec<str>
+    full: bool
+}
+
+/// Whether one more node, edge or subgraph fits.
+priv fn mmd_budget(mut p: MmdParser) -> bool {
+    if p.g.nodes.len() + p.g.edges.len() + p.g.groups.len() >= MMD_ITEMS { p.full = true }
+    !p.full
+}
+
+/// The index of the node of a reference, adding it when it is new.
+priv fn mmd_flow_node(mut p: MmdParser, r: kit.MmdRef) -> Option<u64> {
+    p.sheet.add_class(r.id.clone(), r.class.clone())
+    let cluster: Option<u64> = if p.stack.len() > 0 { .Some(p.stack[p.stack.len() - 1]) } else { .None }
+    let found = kit.mmd_find_node(p.g, r.id.clone())
+    let i: u64 = 0
+    if found is .Some(k) {
+        i = k
+    } else {
+        if !mmd_budget(mut p) { return .None }
+        p.g.nodes.push(kit.MmdNode { id: r.id.clone(), label: r.id.clone(), shape: kit.MmdShape.Box, cluster, style: kit.MmdNodeStyle {} })
+        i = p.g.nodes.len() - 1
+    }
+    if !p.g.nodes[i].cluster.is_some() { p.g.nodes[i].cluster = cluster }
+    if r.shaped {
+        if r.label is .Some(l) { p.g.nodes[i].label = l.clone() }
+        p.g.nodes[i].shape = r.shape
+        p.g.nodes[i].explicit = true
+    }
+    .Some(i)
+}
+
+/// A node, or a chain of node groups joined by links.
+priv fn mmd_chain(mut p: MmdParser, s: str) -> bool {
+    let c = kit.mmd_cur(s)
+    let at: Option<u64> = try s.find_from("@{", 0)
+    if at is .Some(k) {
+        let id = s[0..k].trim()
+        for i in 0..p.edge_ids.len() { if p.edge_ids[i] == id { return true } }
+    }
+    let first = kit.mmd_ref_group(mut c)
+    if !first.is_some() { return false }
+    let groups: Vec<Vec<kit.MmdRef>> = Vec.new()
+    if first is .Some(refs) { groups.push(mmd_copy_refs(refs)) }
+    let links: Vec<kit.MmdLinkText> = Vec.new()
+    c.space()
+    while !c.done() {
+        let link = kit.mmd_link(mut c)
+        if !link.is_some() { return false }
+        if link is .Some(l) { links.push(mmd_copy_link(l)) }
+        c.space()
+        let next = kit.mmd_ref_group(mut c)
+        if !next.is_some() { return false }
+        if next is .Some(refs) { groups.push(mmd_copy_refs(refs)) }
+        c.space()
+    }
+    let ids: Vec<Vec<u64>> = Vec.new()
+    for g in 0..groups.len() {
+        let row: Vec<u64> = Vec.new()
+        for k in 0..groups[g].len() {
+            let node = mmd_flow_node(mut p, groups[g][k])
+            if !node.is_some() { return false }
+            row.push(node ?? 0)
+        }
+        ids.push(row)
+    }
+    for i in 0..links.len() { if links[i].id.len() > 0 { p.edge_ids.push(links[i].id.clone()) } }
+    for i in 0..links.len() {
+        for a in 0..ids[i].len() {
+            for b in 0..ids[i + 1].len() {
+                if !mmd_budget(mut p) { return false }
+                p.g.edges.push(kit.mmd_edge(ids[i][a], ids[i + 1][b], links[i].label, links[i].line, links[i].start, links[i].end, links[i].minlen))
+            }
+        }
+    }
+    true
+}
+
+priv fn mmd_copy_refs(refs: [kit.MmdRef]) -> Vec<kit.MmdRef> {
+    let out: Vec<kit.MmdRef> = Vec.new()
+    for i in 0..refs.len() {
+        out.push(kit.MmdRef { id: refs[i].id.clone(), label: refs[i].label.clone(), shape: refs[i].shape, shaped: refs[i].shaped, class: refs[i].class.clone() })
+    }
+    out
+}
+
+priv fn mmd_copy_link(l: kit.MmdLinkText) -> kit.MmdLinkText {
+    kit.MmdLinkText { line: l.line, start: l.start, end: l.end, minlen: l.minlen, label: l.label.clone(), id: l.id.clone() }
+}
+
+/// The first word of a statement and what follows it.
+fn mmd_head_word(s: str) -> (str, str) {
+    let word = kit.mmd_keyword(s)
+    (word.clone(), s[word.len()..s.len()].trim().clone())
+}
+
+/// A `title` statement: an empty title keeps the one before it.
+fn mmd_take_title(mut title: str, rest: str) {
+    let t = kit.mmd_clean_quoted(rest)
+    if t.len() > 0 { title = t }
+}
+
+/// The statements of the lines of a diagram, without the header word of `head` bytes on the first line.
+fn mmd_body_statements(lines: [str], head: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for k in 0..lines.len() {
+        let line = if k == 0 { lines[0][head..lines[0].len()].trim().clone() } else { lines[k].clone() }
+        for s in kit.mmd_statements(line) { out.push(s.clone()) }
+    }
+    out
+}
+
+/// Whether `s` stands in a block that is skipped because its head did not read. `depth` counts the open braces.
+fn mmd_skipped(mut depth: u64, s: str) -> bool {
+    if depth == 0 { return false }
+    if s == "}" { depth -= 1 } else if s.ends_with("{") { depth += 1 }
+    true
+}
+
+/// The first word of a statement, split at a space or `:`.
+pub fn mmd_keyword(s: str) -> str {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if kit.mmd_is_space(b) || b == 58u8 { return s[0..i].clone() }
+    }
+    s.clone()
+}
+
+/// `subgraph id[Title]`, `subgraph Title` or `subgraph "Title"`.
+priv fn mmd_open_group(mut p: MmdParser, rest: str) -> bool {
+    let id = ""
+    let title = ""
+    let hit: Option<u64> = try rest.find_from("[", 0)
+    if hit.is_some() && rest.ends_with("]") {
+        let i = hit ?? 0
+        id = rest[0..i].trim().clone()
+        title = kit.mmd_clean_quoted(rest[i + 1..rest.len() - 1].clone())
+    } else {
+        if !rest.starts_with("\"") && !rest.contains(" ") && !rest.contains("\t") { id = rest.clone() }
+        title = kit.mmd_clean_quoted(rest)
+    }
+    if !mmd_budget(mut p) { return false }
+    if p.stack.len() >= MMD_DEPTH {
+        p.full = true
+        return false
+    }
+    let parent: Option<u64> = if p.stack.len() > 0 { .Some(p.stack[p.stack.len() - 1]) } else { .None }
+    p.g.groups.push(kit.MmdGroup { id, title, parent })
+    p.stack.push(p.g.groups.len() - 1)
+    true
+}
+
+/// Reads one statement; false when it does not read and is skipped.
+priv fn mmd_flow_statement(mut p: MmdParser, s: str) -> bool {
+    let (word, rest) = kit.mmd_head_word(s)
+    if word == "subgraph" { return mmd_open_group(mut p, rest) }
+    if word == "end" && s == "end" {
+        if p.stack.len() == 0 { return false }
+        let _closed = p.stack.pop() ?? 0
+        return true
+    }
+    if word == "title" {
+        kit.mmd_take_title(mut p.g.title, rest)
+        return true
+    }
+    if word == "direction" {
+        if p.stack.len() == 0 && p.g.edges.len() == 0 {
+            if kit.mmd_direction(rest) is .Some(d) {
+                p.g.vertical = d.0
+                p.g.reverse = d.1
+            }
+        }
+        return true
+    }
+    if p.sheet.statement(word, rest) { return true }
+    if word == "linkStyle" {
+        if kit.mmd_split_word(rest) is .Some(parts) {
+            let style = kit.mmd_edge_style_props(parts.1.clone())
+            for raw in parts.0.split(",") {
+                let tok = raw.trim()
+                if tok == "default" {
+                    p.all_edges = kit.mmd_merge_edge(p.all_edges, style)
+                } else {
+                    let n: Option<u64> = try std.num.parse_u64(tok)
+                    if n is .Some(idx) {
+                        p.edge_at.push(idx)
+                        p.edge_styles.push(style)
+                    }
+                }
+            }
+        }
+        return true
+    }
+    if word == "click" || word == "accTitle" || word == "accDescr" { return true }
+    mmd_chain(mut p, s)
+}
+
+/// Whether the node is in the subgraph `target` or in one inside it.
+priv fn mmd_in_group(g: kit.MmdGraph, node: u64, target: u64) -> bool {
+    let cur = g.nodes[node].cluster
+    for _step in 0..=g.groups.len() {
+        if !cur.is_some() { return false }
+        let c = cur ?? 0
+        if c == target { return true }
+        cur = g.groups[c].parent
+    }
+    false
+}
+
+/// Widens the first and last node of the subgraph `start` and of those around it.
+priv fn mmd_widen(g: kit.MmdGraph, start: Option<u64>, lo: u64, hi: u64, mut first: Vec<Option<u64>>, mut last: Vec<u64>) {
+    let cur = start
+    for _step in 0..=g.groups.len() {
+        if !cur.is_some() { return }
+        let c = cur ?? 0
+        if first[c] is .Some(f) {
+            first[c] = .Some(std.num.min(f, lo))
+            last[c] = std.num.max(last[c], hi)
+        } else {
+            first[c] = .Some(lo)
+            last[c] = hi
+        }
+        cur = g.groups[c].parent
+    }
+}
+
+/// An edge to the id of a subgraph goes to the border of that subgraph, and the node of that name goes away.
+priv fn mmd_group_ends(mut g: kit.MmdGraph) {
+    let cand_group: Vec<u64> = Vec.new()
+    let cand_node: Vec<u64> = Vec.new()
+    for s in 0..g.groups.len() {
+        if g.groups[s].id.len() == 0 { continue }
+        if kit.mmd_find_node(g, g.groups[s].id.clone()) is .Some(n) {
+            if !g.nodes[n].explicit {
+                cand_group.push(s)
+                cand_node.push(n)
+            }
+        }
+    }
+    if cand_group.len() == 0 { return }
+    let gone: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    for i in 0..cand_node.len() { gone[cand_node[i]] = true }
+    let first: Vec<Option<u64>> = Vec.new()
+    let last: Vec<u64> = Vec.filled(g.groups.len(), 0)
+    for _s in 0..g.groups.len() { first.push(.None) }
+    for i in 0..g.nodes.len() {
+        if gone[i] { continue }
+        if g.nodes[i].cluster is .Some(c) {
+            if first[c].is_some() { last[c] = i } else {
+                first[c] = .Some(i)
+                last[c] = i
+            }
+        }
+    }
+    for s in 0..g.groups.len() {
+        if first[s] is .Some(f) { mmd_widen(g, g.groups[s].parent, f, last[s], mut first, mut last) }
+    }
+    let revived: Vec<u64> = Vec.new()
+    for i in 0..cand_group.len() {
+        if gone[cand_node[i]] && !first[cand_group[i]].is_some() {
+            gone[cand_node[i]] = false
+            revived.push(cand_node[i])
+        }
+    }
+    for i in 0..revived.len() { mmd_widen(g, g.nodes[revived[i]].cluster, revived[i], revived[i], mut first, mut last) }
+    // For each node that goes away: its subgraph.
+    let to_group: Vec<Option<u64>> = Vec.new()
+    for _v in 0..g.nodes.len() { to_group.push(.None) }
+    let many: u64 = 0
+    for i in 0..cand_group.len() {
+        if gone[cand_node[i]] && first[cand_group[i]].is_some() {
+            to_group[cand_node[i]] = .Some(cand_group[i])
+            many = many + 1
+        }
+    }
+    if many == 0 { return }
+    for e in 0..g.edges.len() {
+        let from = g.edges[e].from
+        let to = g.edges[e].to
+        if to_group[from] is .Some(sg) {
+            g.edges[e].from = last[sg]
+            g.edges[e].on_from = if mmd_end_inside(g, to, sg, to_group) { .None } else { .Some(sg) }
+        }
+        if to_group[to] is .Some(sg) {
+            g.edges[e].to = first[sg] ?? 0
+            g.edges[e].on_to = if mmd_end_inside(g, from, sg, to_group) { .None } else { .Some(sg) }
+        }
+    }
+    let remap: Vec<u64> = Vec.filled(g.nodes.len(), 0)
+    let kept: u64 = 0
+    for v in 0..g.nodes.len() {
+        if !gone[v] {
+            remap[v] = kept
+            kept = kept + 1
+        }
+    }
+    for e in 0..g.edges.len() {
+        g.edges[e].from = remap[g.edges[e].from]
+        g.edges[e].to = remap[g.edges[e].to]
+    }
+    let rest: Vec<kit.MmdNode> = Vec.new()
+    for v in 0..g.nodes.len() {
+        if gone[v] { continue }
+        let n = g.nodes[v]
+        rest.push(kit.MmdNode { id: n.id.clone(), label: n.label.clone(), shape: n.shape, cluster: n.cluster, style: n.style, explicit: n.explicit })
+    }
+    g.nodes = rest
+}
+
+priv fn mmd_end_inside(g: kit.MmdGraph, v: u64, sg: u64, to_group: [Option<u64>]) -> bool {
+    if to_group[v] is .Some(own) {
+        let cur: Option<u64> = .Some(own)
+        for _step in 0..=g.groups.len() {
+            if !cur.is_some() { return false }
+            let c = cur ?? 0
+            if c == sg { return true }
+            cur = g.groups[c].parent
+        }
+        return false
+    }
+    mmd_in_group(g, v, sg)
+}
+
+/// The graph of a `flowchart` or `graph` text, or none when it names no node or is too large. A statement that
+/// does not read is skipped.
+priv fn mmd_parse_flow(source: str) -> Option<kit.MmdGraph> {
+    let body = kit.mmd_body(source)
+    if body.0.len() == 0 { return .None }
+    let header = body.0[0].clone()
+    let c = kit.mmd_cur(header)
+    let kind = kit.mmd_ident(mut c)
+    if kind != "flowchart" && kind != "graph" { return .None }
+    c.space()
+    let start = c.i
+    while c.i < header.len() && !kit.mmd_is_space(header.byte(c.i)) && header.byte(c.i) != 59u8 { c.i = c.i + 1 }
+    let dir = kit.mmd_direction(header[start..c.i].clone()) ?? (true, false)
+    let rest = if c.i < header.len() { header[c.i + 1..header.len()].clone() } else { "" }
+    let g = kit.MmdGraph { vertical: dir.0, reverse: dir.1, nodes: Vec.new(), edges: Vec.new(), groups: Vec.new(), title: body.1.clone() }
+    let p = MmdParser { g, stack: Vec.new(), sheet: kit.mmd_sheet(), all_edges: kit.MmdEdgeStyle {}, edge_at: Vec.new(), edge_styles: Vec.new(), edge_ids: Vec.new(), full: false }
+    for k in 0..body.0.len() {
+        let line = if k == 0 { rest } else { body.0[k].clone() }
+        let stmts = kit.mmd_statements(line)
+        for i in 0..stmts.len() {
+            if !mmd_flow_statement(mut p, stmts[i].clone()) && p.full { return .None }
+        }
+    }
+    for i in 0..p.g.nodes.len() { p.g.nodes[i].style = p.sheet.get(p.g.nodes[i].id.clone()) }
+    for i in 0..p.g.edges.len() {
+        let style = p.all_edges
+        for k in 0..p.edge_at.len() { if p.edge_at[k] == i { style = kit.mmd_merge_edge(style, p.edge_styles[k]) } }
+        p.g.edges[i].style = style
+    }
+    let done = p.g
+    mmd_group_ends(mut done)
+    if done.nodes.len() == 0 { return .None }
+    .Some(done)
+}
+
+/// The graph of a flowchart (`flowchart` or `graph`) or a state diagram.
+pub fn mmd_parse_graph(source: str, state: bool) -> Option<kit.MmdGraph> {
+    if state { kit.mmd_parse_state(source) } else { mmd_parse_flow(source) }
+}

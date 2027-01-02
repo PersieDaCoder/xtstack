@@ -1,0 +1,427 @@
+/// The drawing of a sequence diagram: a port of `sequence/draw.rs`: the participants across the top, the events
+/// down the page.
+namespace kit
+
+const MMD_ACT: f32 = 10.0
+
+priv struct MmdFrameBlock {
+    /// The word of the frame ("" for a `rect` band).
+    word: str
+    label: str
+    fill: Option<ui.Color>
+    top: f32
+    divider_y: Vec<f32>
+    divider: Vec<str>
+    x0: f32
+    x1: f32
+}
+
+/// The layers, in paint order.
+priv struct MmdSeqLayers {
+    groups: kit.MmdCanvas
+    back: kit.MmdCanvas
+    lifelines: kit.MmdCanvas
+    bars: kit.MmdCanvas
+    tabs: kit.MmdCanvas
+    front: kit.MmdCanvas
+    tops: kit.MmdCanvas
+}
+
+/// The width and height of a participant's head.
+priv fn mmd_seq_head_size(look: u8, t: kit.MmdText) -> ui.canvas.Pt {
+    if look == 1u8 { return kit.mmd_pt(std.f32.max(t.w, 40.0), 40.0 + t.h) }
+    if look >= 2u8 && look <= 4u8 { return kit.mmd_pt(std.f32.max(t.w, 44.0), 36.0 + t.h) }
+    // A database is a cylinder, a collection a stack and a queue a cylinder on its side.
+    if look == 5u8 { return kit.mmd_node_size(kit.mmd_shape_code(kit.MmdShape.Cylinder), t) }
+    if look == 6u8 { return kit.mmd_node_size(kit.mmd_shape_code(kit.MmdShape.StackedRect), t) }
+    if look == 7u8 { return kit.mmd_node_size(kit.mmd_shape_code(kit.MmdShape.HCylinder), t) }
+    kit.mmd_pt(std.f32.max(t.w + 24.0, 72.0), t.h + 16.0)
+}
+
+priv fn mmd_actor_figure(mut c: kit.MmdCanvas, x: f32, y: f32, style: kit.MmdStyle) {
+    c.shape(kit.mmd_ellipse(kit.mmd_pt(x, y + 7.0), 7.0, 7.0), style.node_fill, style.line, 1.25)
+    c.line(kit.mmd_pt(x, y + 14.0), kit.mmd_pt(x, y + 26.0), 1.25, style.line)
+    c.line(kit.mmd_pt(x - 10.0, y + 18.0), kit.mmd_pt(x + 10.0, y + 18.0), 1.25, style.line)
+    c.stroke([kit.mmd_pt(x - 8.0, y + 36.0), kit.mmd_pt(x, y + 26.0), kit.mmd_pt(x + 8.0, y + 36.0)], false, 1.25, style.line)
+}
+
+/// A participant's head, its top centre at (`x`, `y`).
+priv fn mmd_seq_head(mut c: kit.MmdCanvas, look: u8, label: kit.MmdText, x: f32, y: f32, size: ui.canvas.Pt, style: kit.MmdStyle) {
+    let font = kit.mmd_base_font()
+    let w = size.x
+    let h = size.y
+    if look == 0u8 {
+        c.shape(kit.mmd_rounded_rect(x - w / 2.0, y, x + w / 2.0, y + h, 4.0), style.node_fill, style.node_border, 1.0)
+        c.label(label, kit.mmd_pt(x, y + h / 2.0), font, style.text, 1u8)
+        return
+    }
+    if look >= 5u8 {
+        let shape = if look == 5u8 { kit.MmdShape.Cylinder } else if look == 6u8 { kit.MmdShape.StackedRect } else { kit.MmdShape.HCylinder }
+        let node = kit.mmd_node_blank(0u8, kit.mmd_shape_code(shape), w, h, style)
+        node.label = kit.mmd_copy(label)
+        kit.mmd_draw_node(mut c, node, kit.mmd_pt(x, y + h / 2.0), style, 4.0)
+        return
+    }
+    let glyph: f32 = if look == 1u8 { 40.0 } else { 36.0 }
+    if look == 1u8 {
+        mmd_actor_figure(mut c, x, y, style)
+    } else if look == 2u8 {
+        c.shape(kit.mmd_ellipse(kit.mmd_pt(x + 5.0, y + 15.0), 11.0, 11.0), style.node_fill, style.line, 1.25)
+        c.line(kit.mmd_pt(x - 14.0, y + 4.0), kit.mmd_pt(x - 14.0, y + 26.0), 1.25, style.line)
+        c.line(kit.mmd_pt(x - 14.0, y + 15.0), kit.mmd_pt(x - 6.0, y + 15.0), 1.25, style.line)
+    } else if look == 3u8 {
+        c.shape(kit.mmd_ellipse(kit.mmd_pt(x, y + 17.0), 12.0, 12.0), style.node_fill, style.line, 1.25)
+        c.stroke([kit.mmd_pt(x + 4.0, y + 1.0), kit.mmd_pt(x - 1.0, y + 5.0), kit.mmd_pt(x + 4.0, y + 9.0)], false, 1.25, style.line)
+    } else {
+        c.shape(kit.mmd_ellipse(kit.mmd_pt(x, y + 14.0), 12.0, 12.0), style.node_fill, style.line, 1.25)
+        c.line(kit.mmd_pt(x - 12.0, y + 29.0), kit.mmd_pt(x + 12.0, y + 29.0), 1.25, style.line)
+    }
+    let high = label.h
+    c.label(label, kit.mmd_pt(x, y + glyph + high / 2.0), font, style.text, 1u8)
+}
+
+/// The X that ends a destroyed participant's lifeline.
+priv fn mmd_seq_cross(mut c: kit.MmdCanvas, x: f32, y: f32, style: kit.MmdStyle) {
+    c.line(kit.mmd_pt(x - 7.0, y - 7.0), kit.mmd_pt(x + 7.0, y + 7.0), 2.0, style.line)
+    c.line(kit.mmd_pt(x - 7.0, y + 7.0), kit.mmd_pt(x + 7.0, y - 7.0), 2.0, style.line)
+}
+
+priv fn mmd_tip_len(tip: u8) -> f32 { if tip == 1u8 { 8.0 } else { 0.0 } }
+
+/// The head of a message at (`x`, `y`), pointing `dir` along the row.
+priv fn mmd_seq_tip(mut c: kit.MmdCanvas, tip: u8, x: f32, y: f32, dir: f32, style: kit.MmdStyle) {
+    if tip == 1u8 {
+        c.fill(kit.mmd_arrowhead(kit.mmd_pt(x, y), kit.mmd_pt(dir, 0.0), 9.0, 8.0), style.line)
+    } else if tip == 2u8 {
+        c.stroke([kit.mmd_pt(x - dir * 8.0, y + dir * 4.5), kit.mmd_pt(x, y), kit.mmd_pt(x - dir * 8.0, y - dir * 4.5)], false, 1.25, style.line)
+    } else if tip == 3u8 {
+        c.line(kit.mmd_pt(x - dir * 9.0, y + dir * 4.0), kit.mmd_pt(x - dir * 1.0, y - dir * 4.0), 1.5, style.line)
+        c.line(kit.mmd_pt(x - dir * 9.0, y - dir * 4.0), kit.mmd_pt(x - dir * 1.0, y + dir * 4.0), 1.5, style.line)
+    }
+}
+
+priv fn mmd_seq_stroke(mut c: kit.MmdCanvas, pts: [ui.canvas.Pt], dotted: bool, style: kit.MmdStyle) {
+    if dotted { c.dashed(pts, 1.25, style.line, 4.0, 3.0) } else { c.stroke(pts, false, 1.25, style.line) }
+}
+
+priv fn mmd_seq_append(mut c: kit.MmdCanvas, layer: kit.MmdCanvas) {
+    for i in 0..layer.ops.len() { c.ops.push(layer.ops[i].clone()) }
+    for i in 0..layer.labels.len() { c.labels.push(layer.labels[i].clone()) }
+}
+
+/// Widens every open frame to take in `x0..x1`.
+priv fn mmd_seq_touch(mut frames: Vec<MmdFrameBlock>, x0: f32, x1: f32) {
+    for f in 0..frames.len() {
+        frames[f].x0 = std.f32.min(frames[f].x0, x0)
+        frames[f].x1 = std.f32.max(frames[f].x1, x1)
+    }
+}
+
+/// Ends the innermost activation bar of participant `i`, whose lifeline is at `x`, at `y`.
+priv fn mmd_seq_close_bar(mut bars: kit.MmdCanvas, mut active: Vec<Vec<f32>>, i: u64, x: f32, y: f32, style: kit.MmdStyle) {
+    let d = active[i].len()
+    if d == 0 { return }
+    let top = active[i].pop() ?? 0.0
+    let at = x + (d - 1).to_f32() * 4.0
+    bars.shape(kit.mmd_rounded_rect(at - MMD_ACT / 2.0, top, at + MMD_ACT / 2.0, std.f32.max(y, top + 8.0), 1.0), style.node_fill, style.node_border, 1.0)
+}
+
+/// Where a message leaves or reaches a lifeline: beside its innermost activation bar.
+priv fn mmd_seq_edge_x(active: Vec<Vec<f32>>, i: u64, x: f32, right: bool) -> f32 {
+    let d = active[i].len()
+    if d == 0 { return x }
+    x + (d - 1).to_f32() * 4.0 + (if right { MMD_ACT / 2.0 } else { -MMD_ACT / 2.0 })
+}
+
+pub fn mmd_sequence_scene(q: kit.MmdSeq, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let font = kit.mmd_base_font()
+    let small = kit.mmd_small_font()
+    let bold = kit.mmd_bold(small)
+    let num_font = kit.MmdFont { size: 10.0, line: 12.0, bold: true }
+    let n = q.actors.len()
+    if n == 0 { return .None }
+    let sizes: Vec<ui.canvas.Pt> = Vec.new()
+    let max_head: f32 = 0.0
+    for i in 0..n {
+        let size = mmd_seq_head_size(q.actors[i].look, kit.mmd_measure(q.actors[i].label.clone(), font, measure))
+        sizes.push(size)
+        max_head = std.f32.max(max_head, size.y)
+    }
+    let title_h: f32 = 0.0
+    for b in 0..q.boxes.len() { title_h = std.f32.max(title_h, kit.mmd_measure(q.boxes[b].title.clone(), bold, measure).h) }
+    let box_lead: f32 = if q.boxes.len() == 0 { 0.0 } else if title_h > 0.0 { title_h + 18.0 } else { 10.0 }
+    let top_h = box_lead + max_head
+    // The text of each row, as it is drawn.
+    let texts: Vec<str> = Vec.new()
+    for i in 0..q.rows.len() {
+        let kind = q.rows[i].kind
+        let text = q.rows[i].text.clone()
+        texts.push(if kind == 1 && text.len() > 0 { "[$text]" } else { text })
+    }
+    // How far apart two lifelines have to be, for the messages and notes between them.
+    let need_a: Vec<u64> = Vec.new()
+    let need_b: Vec<u64> = Vec.new()
+    let need_d: Vec<f32> = Vec.new()
+    let number: f32 = if q.autonumber { 20.0 } else { 0.0 }
+    for i in 0..q.rows.len() {
+        let kind = q.rows[i].kind
+        if kind != 0 && kind != 3 { continue }
+        let from = q.rows[i].from
+        let to = q.rows[i].to
+        let width = kit.mmd_measure(texts[i].clone(), small, measure).w
+        if kind == 0 {
+            if from != to {
+                need_a.push(std.num.min(from, to))
+                need_b.push(std.num.max(from, to))
+                need_d.push(width + 32.0 + number)
+            } else if from + 1 < n {
+                need_a.push(from)
+                need_b.push(from + 1)
+                need_d.push(width + 48.0 + number)
+            }
+        } else if q.rows[i].place == 1u8 {
+            if from + 1 < n { need_a.push(from); need_b.push(from + 1); need_d.push(width + 40.0) }
+        } else if q.rows[i].place == 0u8 {
+            if from > 0 { need_a.push(from - 1); need_b.push(from); need_d.push(width + 40.0) }
+        } else if from < to {
+            need_a.push(from)
+            need_b.push(to)
+            need_d.push(std.f32.max(width - 20.0, 0.0))
+        } else {
+            let half = width / 2.0 + 22.0
+            if from > 0 { need_a.push(from - 1); need_b.push(from); need_d.push(half + sizes[from - 1].x / 2.0) }
+            if from + 1 < n { need_a.push(from); need_b.push(from + 1); need_d.push(half + sizes[from + 1].x / 2.0) }
+        }
+    }
+    let cx: Vec<f32> = Vec.new()
+    cx.push(sizes[0].x / 2.0 + (if q.actors[0].group is .Some(_) { 10.0 } else { 0.0 }))
+    for j in 1..n {
+        let before = q.actors[j - 1].group ?? 999999
+        let here = q.actors[j].group ?? 999999
+        let gap: f32 = if before != here { 20.0 } else { 0.0 }
+        let at = cx[j - 1] + (sizes[j - 1].x + sizes[j].x) / 2.0 + 24.0 + gap
+        for k in 0..need_b.len() {
+            if need_b[k] == j { at = std.f32.max(at, cx[need_a[k]] + need_d[k]) }
+        }
+        cx.push(at)
+    }
+    let l = MmdSeqLayers { groups: kit.mmd_canvas(), back: kit.mmd_canvas(), lifelines: kit.mmd_canvas(), bars: kit.mmd_canvas(), tabs: kit.mmd_canvas(), front: kit.mmd_canvas(), tops: kit.mmd_canvas() }
+    // The open activations of each participant, as the y where each one starts.
+    let active: Vec<Vec<f32>> = Vec.new()
+    // Where each lifeline starts and ends (negative: at the bottom), and who goes at their next message.
+    let starts: Vec<f32> = Vec.new()
+    let ends: Vec<f32> = Vec.new()
+    let doomed: Vec<bool> = Vec.new()
+    let created: Vec<bool> = Vec.new()
+    for _i in 0..n {
+        active.push(Vec.new())
+        starts.push(top_h)
+        ends.push(-1.0)
+        doomed.push(false)
+        created.push(false)
+    }
+    let frames: Vec<MmdFrameBlock> = Vec.new()
+    let y = top_h + 20.0
+    let counting = false
+    let count: u64 = 1
+    let step: u64 = 1
+    for i in 0..q.rows.len() {
+        let kind = q.rows[i].kind
+        let from = q.rows[i].from
+        let to = q.rows[i].to
+        if kind == 0 {
+            let t = kit.mmd_measure(texts[i].clone(), small, measure)
+            let tw = t.w
+            let th = t.h
+            let tip = q.rows[i].tip
+            let dotted = q.rows[i].dashed
+            if q.rows[i].activate { active[to].push(y + th + 6.0) }
+            let sx: f32 = 0.0
+            let line_y: f32 = 0.0
+            if from == to {
+                let x = mmd_seq_edge_x(active, from, cx[from], true)
+                l.front.label_at(t, kit.mmd_pt(x + 8.0, y), small, style.muted, 0u8)
+                line_y = y + th + 6.0
+                mmd_seq_stroke(mut l.front, [kit.mmd_pt(x, line_y), kit.mmd_pt(x + 30.0, line_y), kit.mmd_pt(x + 30.0, line_y + 18.0), kit.mmd_pt(x + 2.0 + mmd_tip_len(tip), line_y + 18.0)], dotted, style)
+                mmd_seq_tip(mut l.front, tip, x, line_y + 18.0, -1.0, style)
+                mmd_seq_touch(mut frames, cx[from] - MMD_ACT, std.f32.max(x + 30.0, x + 8.0 + tw))
+                y = line_y + 18.0 + 16.0
+                sx = x
+            } else {
+                let right = to > from
+                sx = mmd_seq_edge_x(active, from, cx[from], right)
+                let ex = mmd_seq_edge_x(active, to, cx[to], !right)
+                let dir: f32 = if right { 1.0 } else { -1.0 }
+                let mid = (sx + ex) / 2.0
+                l.front.label(t, kit.mmd_pt(mid, y + th / 2.0), small, style.muted, 1u8)
+                line_y = y + (if texts[i].len() > 0 { th + 6.0 } else { 4.0 })
+                let a = if q.rows[i].both { sx + dir * mmd_tip_len(tip) } else { sx }
+                mmd_seq_stroke(mut l.front, [kit.mmd_pt(a, line_y), kit.mmd_pt(ex - dir * mmd_tip_len(tip), line_y)], dotted, style)
+                mmd_seq_tip(mut l.front, tip, ex, line_y, dir, style)
+                if q.rows[i].both { mmd_seq_tip(mut l.front, tip, sx, line_y, -dir, style) }
+                let lo = std.f32.min(cx[from], cx[to]) - MMD_ACT
+                let hi = std.f32.max(cx[from], cx[to]) + MMD_ACT
+                mmd_seq_touch(mut frames, std.f32.min(lo, mid - tw / 2.0), std.f32.max(hi, mid + tw / 2.0))
+                y = line_y + 16.0
+            }
+            if counting {
+                let m = kit.mmd_measure("$count", num_font, measure)
+                let half = std.f32.max(m.w / 2.0 + 4.0, 8.0)
+                l.front.shape(kit.mmd_rounded_rect(sx - half, line_y - 8.0, sx + half, line_y + 8.0, 8.0), style.line, style.line, 1.0)
+                l.front.label(m, kit.mmd_pt(sx, line_y), num_font, style.surface, 1u8)
+                count = count + step
+            }
+            if q.rows[i].deactivate { mmd_seq_close_bar(mut l.bars, mut active, from, cx[from], line_y, style) }
+            let end_y = if from == to { line_y + 18.0 } else { line_y }
+            for d in 0..n {
+                if doomed[d] && (d == from || d == to) {
+                    doomed[d] = false
+                    ends[d] = end_y + 14.0
+                    mmd_seq_cross(mut l.front, cx[d], end_y + 14.0, style)
+                    y = std.f32.max(y, end_y + 30.0)
+                }
+            }
+        } else if kind == 6 {
+            let size = sizes[from]
+            let top = y
+            created[from] = true
+            mmd_seq_head(mut l.tops, q.actors[from].look, kit.mmd_measure(q.actors[from].label.clone(), font, measure), cx[from], top, size, style)
+            starts[from] = top + size.y
+            mmd_seq_touch(mut frames, cx[from] - size.x / 2.0, cx[from] + size.x / 2.0)
+            y = top + size.y + 14.0
+        } else if kind == 7 {
+            doomed[from] = true
+        } else if kind == 8 {
+            counting = q.rows[i].on
+            count = q.rows[i].start
+            step = q.rows[i].step
+        } else if kind == 3 {
+            let t = kit.mmd_measure(texts[i].clone(), small, measure)
+            let w = t.w + 20.0
+            let high = t.h + 14.0
+            let x0 = cx[from] - 12.0 - w
+            let x1 = cx[from] - 12.0
+            if q.rows[i].place == 1u8 {
+                x0 = cx[from] + 12.0
+                x1 = cx[from] + 12.0 + w
+            } else if q.rows[i].place == 2u8 {
+                let span = std.f32.max(cx[to] - cx[from] + 40.0, w)
+                let mid = (cx[from] + cx[to]) / 2.0
+                x0 = mid - span / 2.0
+                x1 = mid + span / 2.0
+            }
+            y = y + 2.0
+            l.front.shape(kit.mmd_rounded_rect(x0, y, x1, y + high, 2.0), style.note_fill, style.note_border, 1.0)
+            l.front.label(t, kit.mmd_pt((x0 + x1) / 2.0, y + high / 2.0), small, style.text, 1u8)
+            mmd_seq_touch(mut frames, x0, x1)
+            y = y + high + 14.0
+        } else if kind == 4 {
+            active[from].push(y - 8.0)
+        } else if kind == 5 {
+            mmd_seq_close_bar(mut l.bars, mut active, from, cx[from], y - 8.0, style)
+        } else if kind == 9 || (kind == 1 && q.rows[i].word != "else") {
+            let word = q.rows[i].word.clone()
+            let label = texts[i].clone()
+            let fill = q.rows[i].fill
+            let high: f32 = if fill is .Some(_) { 8.0 } else { 0.0 }
+            if kind == 1 { high = std.f32.max(kit.mmd_measure(word.clone(), bold, measure).h, kit.mmd_measure(label.clone(), small, measure).h) + 14.0 }
+            frames.push(MmdFrameBlock { word, label, fill, top: y, divider_y: Vec.new(), divider: Vec.new(), x0: 1000000000.0, x1: -1000000000.0 })
+            y = y + high
+        } else if kind == 1 {
+            let label = texts[i].clone()
+            let high = kit.mmd_measure(label.clone(), small, measure).h + 14.0
+            if frames.len() > 0 {
+                let last = frames.len() - 1
+                frames[last].divider_y.push(y)
+                frames[last].divider.push(label)
+            }
+            y = y + high
+        } else if frames.len() > 0 {
+            let last = frames.len() - 1
+            let word = frames[last].word.clone()
+            let kind_text = kit.mmd_measure(word.clone(), bold, measure)
+            let label = kit.mmd_measure(frames[last].label.clone(), small, measure)
+            let fill = frames[last].fill
+            let fx0 = frames[last].x0
+            let fx1 = frames[last].x1
+            if fx0 > fx1 {
+                fx0 = cx[0]
+                fx1 = cx[n - 1]
+            }
+            let top = frames[last].top
+            let x0 = fx0 - 12.0
+            let tab_w: f32 = if word.len() > 0 { kind_text.w + 18.0 } else { 0.0 }
+            let x1 = std.f32.max(fx1 + 12.0, x0 + tab_w + label.w + 20.0)
+            let bottom = y - 4.0
+            if word.len() > 0 {
+                let tab_h = std.f32.max(kind_text.h, label.h) + 6.0
+                l.back.stroke([kit.mmd_pt(x0, top), kit.mmd_pt(x1, top), kit.mmd_pt(x1, bottom), kit.mmd_pt(x0, bottom)], true, 1.0, style.node_border)
+                l.tabs.shape([kit.mmd_pt(x0, top), kit.mmd_pt(x0 + tab_w, top), kit.mmd_pt(x0 + tab_w, top + tab_h - 6.0), kit.mmd_pt(x0 + tab_w - 6.0, top + tab_h), kit.mmd_pt(x0, top + tab_h)], style.node_fill, style.node_border, 1.0)
+                l.tabs.label_at(kind_text, kit.mmd_pt(x0 + 9.0, top + 3.0), bold, style.text, 0u8)
+                l.tabs.label_at(label, kit.mmd_pt(x0 + tab_w + 8.0, top + 3.0), small, style.muted, 0u8)
+                for d in 0..frames[last].divider_y.len() {
+                    let dy = frames[last].divider_y[d]
+                    l.back.dashed([kit.mmd_pt(x0, dy), kit.mmd_pt(x1, dy)], 1.0, style.node_border, 4.0, 3.0)
+                    l.tabs.label_at(kit.mmd_measure(frames[last].divider[d].clone(), small, measure), kit.mmd_pt(x0 + 9.0, dy + 4.0), small, style.muted, 0u8)
+                }
+            } else if fill is .Some(col) {
+                let band = kit.mmd_alpha(kit.mmd_adapt_by(style.surface, col, 0.04, 0.03), 0.55)
+                l.back.fill(kit.mmd_rounded_rect(x0, top - 2.0, x1, bottom, 4.0), band)
+            }
+            let kept: Vec<MmdFrameBlock> = Vec.new()
+            for f in 0..last { kept.push(frames[f].clone()) }
+            frames = kept
+            mmd_seq_touch(mut frames, x0, x1)
+            y = bottom + 16.0
+        }
+    }
+    let end = y + 4.0
+    for a in 0..n {
+        while active[a].len() > 0 { mmd_seq_close_bar(mut l.bars, mut active, a, cx[a], end - 8.0, style) }
+    }
+    // The columns of each `box`, behind everything else.
+    let border = kit.mmd_alpha(style.node_border, style.node_border.a * 0.7)
+    for b in 0..q.boxes.len() {
+        let first = n
+        let last: u64 = 0
+        for i in 0..n {
+            if (q.actors[i].group ?? 999999) == b {
+                if first == n { first = i }
+                last = i
+            }
+        }
+        if first == n { continue }
+        let title = kit.mmd_measure(q.boxes[b].title.clone(), bold, measure)
+        let tw = title.w
+        let th = title.h
+        let x0 = cx[first] - sizes[first].x / 2.0 - 10.0
+        let x1 = cx[last] + sizes[last].x / 2.0 + 10.0
+        if x1 - x0 < tw + 20.0 {
+            let mid = (x0 + x1) / 2.0
+            x0 = mid - tw / 2.0 - 10.0
+            x1 = mid + tw / 2.0 + 10.0
+        }
+        let color = q.boxes[b].color
+        let fill = if color is .Some(col) { kit.mmd_adapt_by(style.surface, col, 0.035, 0.03) } else { style.cluster_fill }
+        l.groups.shape(kit.mmd_rounded_rect(x0, 0.0, x1, end + max_head + 10.0, 6.0), fill, border, 1.0)
+        l.groups.label(title, kit.mmd_pt((x0 + x1) / 2.0, 7.0 + th / 2.0), bold, style.muted, 1u8)
+    }
+    for i in 0..n {
+        let size = sizes[i]
+        let stop = if ends[i] < 0.0 { end } else { ends[i] }
+        l.lifelines.line(kit.mmd_pt(cx[i], starts[i]), kit.mmd_pt(cx[i], stop), 1.0, style.node_border)
+        if !created[i] { mmd_seq_head(mut l.tops, q.actors[i].look, kit.mmd_measure(q.actors[i].label.clone(), font, measure), cx[i], top_h - size.y, size, style) }
+        if ends[i] < 0.0 { mmd_seq_head(mut l.tops, q.actors[i].look, kit.mmd_measure(q.actors[i].label.clone(), font, measure), cx[i], end, size, style) }
+    }
+    let c = kit.mmd_canvas()
+    mmd_seq_append(mut c, l.groups)
+    mmd_seq_append(mut c, l.back)
+    mmd_seq_append(mut c, l.lifelines)
+    mmd_seq_append(mut c, l.bars)
+    mmd_seq_append(mut c, l.tabs)
+    mmd_seq_append(mut c, l.front)
+    mmd_seq_append(mut c, l.tops)
+    let scene = c.finish_fit(style)
+    if scene is .Some(s) { return .Some(kit.mmd_titled(s, q.title.clone(), measure)) }
+    .None
+}

@@ -1,0 +1,130 @@
+/// Saves a picture of a demo scene, drawn by the real window but not shown.
+/// Use: `shots SCENE FILE.png FONTS_FOLDER [dark|light] [WIDTHxHEIGHT] [KEY]`. KEY is an element to press first.
+/// A list of the texts and boxes of the picture goes next to it, as FILE.png.tsv: see shots_tree.blood.
+namespace shots
+
+priv struct Sitter { app: gui.App, tx: gui.Tx, fonts: str, wish: Option<ui.Id> = .None }
+
+priv fn sitter_draw(s: Sitter, mut v: ui.View<gui.Msg>) { gui.draw_app(s.app, mut v) }
+
+priv fn sitter_on(mut s: Sitter, move msg: gui.Msg, move cmds: ui.Cmds<gui.Msg>) -> ui.Cmds<gui.Msg> {
+    gui.on_msg(mut s.app, msg, mut s.tx)
+    let out = move cmds
+    if s.wish is .Some(id) {
+        s.wish = .None
+        out.focus(id)
+    }
+    out
+}
+
+/// Gives the keyboard to the element that the state asked for, and sets the picked fonts, as the real window does.
+priv fn sitter_acts(mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, mut s: Sitter) needs { ui.WindowHost } {
+    let acts = std.mem.take(mut s.tx.window)
+    for act in move acts {
+        if act is .Focus(key) {
+            if gui.find_key(scene.slab.v.decl, key) is .Some(at) {
+                s.wish = .Some(scene.slab.v.decl.id[at])
+                ui.dispatch_with(mut scene, mut s, .Nothing, sitter_draw, sitter_on)
+            }
+        }
+        if act is .Fonts { text, data } { s.app.faces = kit.apply_fonts(mut sh, s.fonts, text, data) }
+    }
+}
+
+priv fn sitter_steps(mut sh: ui.Window, mut scene: ui.Scene<gui.Msg>, mut s: Sitter) needs { ui.WindowHost } {
+    for _ in 0..8 {
+        scene.invalidate()
+        gui.load_pictures(mut s.app, mut sh)
+        let kind = scene.step_host_with(s, mut sh, sitter_draw)
+        let _ = sh.present_offscreen(mut scene, kind, false)
+        gui.want_pictures(mut s.app, scene, mut s.tx)
+        let asked = std.mem.take(mut s.tx.effects)
+        for job in asked {
+            if job is .ReadPicture { id, bytes } { s.app.receive_rasters(id.clone(), gui.read_rasters(bytes)) }
+        }
+        // As in the real window: a list that the frame placed is drawn before the keyboard goes to it.
+        if gui.after_frame(mut s.app, scene) {
+            for (slot, family) in s.app.take_samples() { kit.give_sample(mut sh, s.fonts, slot, family) }
+            continue
+        }
+        sitter_acts(mut sh, mut scene, mut s)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc } {
+        let args: Vec<str> = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("shots SCENE FILE.png FONTS_FOLDER [dark|light] [WIDTHxHEIGHT] [KEY,KEY] [hover|press]")
+            return 2
+        }
+        let dark = args.len() < 4 || args[3] != "light"
+        let (w, h) = if args.len() > 4 { size_of(args[4]) } else { (gui.WINDOW_W, gui.WINDOW_H) }
+        let tx = gui.Tx { now: core.now_ms() }
+        let app = gui.App.demo_at(gui.read_zone(tx.now) ?? gui.Zone {})
+        tx.offset = app.zone.offset_at(tx.now) * 1000
+        app.theme = .Some(dark)
+        app.window = w
+        if std.os.macos() { app.lights_w = gui.LIGHTS_W }
+        if !gui.scene_apply(args[0], mut app, mut tx) {
+            std.sys.Stdio.eprintln("no scene has the name ${args[0]}")
+            return 2
+        }
+        // The Rust app shows the families of this computer in its demo too, so the picture of this scene needs them.
+        if args[0] == "settings-font-list" {
+            app.fonts_found = []
+            for f in platform.installed_font_families() { app.fonts_found.push(gui.FontChoice { name: f.name.clone(), mono: f.mono, included: false }) }
+        }
+        app.sync_runtime_font(mut tx)
+        let sh = ui.Window.open(w, h, "XTStack", if dark { .Dark } else { .Light }, .Headless { scale: .Retina2x })
+        if !sh.is_open() {
+            std.sys.Stdio.eprintln("the window did not open")
+            return 1
+        }
+        defer sh.close()
+        if !kit.register_fonts(mut sh, args[2]) { std.sys.Stdio.eprintln("a font was refused") }
+        let scene = ui.Scene.open<gui.Msg>(2048, w, h)
+        defer scene.close()
+        scene.prefer(.Instant)
+        scene.set_pixel_scale(2.0)
+        let s = Sitter { app: move app, tx: move tx, fonts: args[2].clone() }
+        sitter_steps(mut sh, mut scene, mut s)
+        if args.len() > 5 {
+            for key in args[5].split(",") {
+                let .Some(at) = gui.find_key(scene.slab.v.decl, key) else {
+                    std.sys.Stdio.eprintln("no element has the key $key")
+                    return 2
+                }
+                let id = scene.slab.v.decl.id[at]
+                if args.len() > 6 {
+                    let r = scene.rect_of(id) ?? ui.Rect.zero()
+                    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+                    scene.input_with(mut s, .Move { x, y }, sitter_draw, sitter_on)
+                    // A pointer that stays shows the hover help.
+                    s.app.rested = args[6] == "hover"
+                    if args[6] == "press" {
+                        scene.input_with(mut s, .Down { x, y }, sitter_draw, sitter_on)
+                        scene.input_with(mut s, .Up { x, y }, sitter_draw, sitter_on)
+                    }
+                } else {
+                    scene.input_with(mut s, .Activate { id }, sitter_draw, sitter_on)
+                }
+                sitter_steps(mut sh, mut scene, mut s)
+            }
+        }
+        std.sys.write_text("${args[1]}.tsv", scene_lines(scene)) catch { _ => std.sys.Stdio.eprintln("the list was not saved") }
+        if !sh.screenshot(args[1]) {
+            std.sys.Stdio.eprintln("the picture was not saved")
+            return 1
+        }
+        0
+    }
+}
+
+priv fn size_of(text: str) -> (f32, f32) {
+    let parts = text.split("x")
+    if parts.len() != 2 { return (gui.WINDOW_W, gui.WINDOW_H) }
+    let w: Option<u64> = try std.num.parse_u64(parts[0])
+    let h: Option<u64> = try std.num.parse_u64(parts[1])
+    ((w ?? 1440).to_f32(), (h ?? 900).to_f32())
+}

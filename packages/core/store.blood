@@ -1,0 +1,317 @@
+///
+/// The files of the app: `settings.json`, `drafts.json`, `marks.json`, `notifications.json`,
+/// `task-runs.json`, `cache.json` and `home.json`, all in one folder. Each write goes to a `.part`
+/// file first and then replaces the old one, so a crash leaves the old file.
+namespace core
+
+@derive(std.Json, Eq)
+pub struct LocalQuery {
+    pub org: str
+    pub project: str
+    pub name: str
+    pub wiql: str
+}
+
+/// The file of saved queries: `{"queries": [...]}`.
+@derive(std.Json)
+priv struct QueriesFile {
+    pub queries: Vec<LocalQuery> = []
+}
+
+@derive(Eq)
+pub enum Draft {
+    Review { pr: PrKey, seen: u32, compared_from: Option<u32>, notes: Vec<Note>, vote: Option<Vote> },
+    Item(ItemPatch),
+    New { place: Project, items: Vec<NewItem> },
+    NewPr(NewPr),
+    Comment { place: Project, id: u32, html: str },
+}
+
+@derive(std.Json, Eq)
+pub struct SavedSnapshot {
+    pub at: str
+    pub snapshot: Snapshot
+}
+
+@derive(std.Json, Eq)
+pub struct SavedHome {
+    pub at: str
+    pub data: HomeData
+}
+
+pub struct Shelf {
+    pub folder: str
+}
+
+/// The name of a file with its extension replaced.
+pub fn swap_extension(path: str, ext: str) -> str {
+    let start: u64 = 0
+    let dot: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' {
+            start = i + 1
+            dot = .None
+        } else if b == '.' && i > start {
+            dot = .Some(i)
+        }
+    }
+    match dot {
+        .Some(i) => "${path[0..i]}.$ext",
+        .None => "$path.$ext",
+    }
+}
+
+/// Why a file could not be read, written or removed, in the words of the app.
+priv fn store_cannot(action: str, path: str, kind: std.sys.IoKind) -> Problem {
+    problem("cannot $action $path: ${std.sys.IoKind.message(kind)}")
+}
+
+/// The text of a file, or nothing when the file is not there.
+priv fn store_read_or_missing(path: str) -> Option<str> needs { std.sys.Fs } fails { Problem } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { kind, .. } => fail store_cannot("read", path, kind),
+        std.Malformed { .. } => fail problem("cannot read $path: invalid data"),
+    }
+    .Some(text)
+}
+
+/// Makes the folder that holds `path`, when the path names one.
+priv fn make_folder_of(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: Result<str, NotFound> = try std.path.parent_in(std.path.host_flavor(), path)
+    if parent is .Ok(folder) && !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+}
+
+/// Writes `text` to `path` through `path` with the extension `.part`, then renames it over `path`.
+pub fn write_whole(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    make_folder_of(path) catch { std.sys.IoError { kind, .. } => fail store_cannot("write", path, kind) }
+    let part = swap_extension(path, "part")
+    std.sys.Fs.write(part, std.bytes.of_str(text)) catch { std.sys.IoError { kind, .. } => fail store_cannot("write", path, kind) }
+    std.sys.Fs.rename(part, path) catch { std.sys.IoError { kind, .. } => fail store_cannot("write", path, kind) }
+}
+
+/// Writes `value` to `path` as pretty JSON, the way the app always has.
+priv fn store_write_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { Problem } {
+    let text = std.json.format_pretty(std.json.encode(value)) catch { std.json.Bad { .. } => fail problem("cannot write $path: the JSON is not valid") }
+    write_whole(path, text)?
+}
+
+/// Reads the saved file `name` of the folder: `.None` when it is not there.
+priv fn store_read_saved<T: std.Json>(folder: str, name: str) -> Option<T> needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(folder, name)
+    let .Some(text) = store_read_or_missing(path)? else { return .None }
+    let value: T = std.json.decode<T>(text) catch { std.json.Bad { .. } => fail problem("$path is not valid") }
+    .Some(value)
+}
+
+priv fn store_put_saved<T: std.Json>(folder: str, name: str, value: T) needs { std.sys.Fs } fails { Problem } {
+    store_write_json(std.path.join(folder, name), value)?
+}
+
+/// The saved queries of the app. A missing file is no queries.
+pub fn load_queries(path: str) -> Vec<LocalQuery> needs { std.sys.Fs } fails { Problem } {
+    let .Some(text) = store_read_or_missing(path)? else { return [] }
+    let value = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail problem("$path is not valid JSON") }
+    let .Some(entries) = value.get_view("queries") else { fail problem("$path has no query list") }
+    if !entries.is_array() {
+        fail problem("$path has no query list")
+    }
+    let out: Vec<LocalQuery> = []
+    for entry in list_at(value, "queries") {
+        if store_query_of(entry) is .Some(q) {
+            out.push(q)
+        }
+    }
+    out
+}
+
+/// An entry of the list that has all four texts. Other entries are skipped.
+priv fn store_query_of(entry: std.json.Value) -> Option<LocalQuery> {
+    let .Some(org) = store_text_field(entry, "org") else { return .None }
+    let .Some(project) = store_text_field(entry, "project") else { return .None }
+    let .Some(name) = store_text_field(entry, "name") else { return .None }
+    let .Some(wiql) = store_text_field(entry, "wiql") else { return .None }
+    .Some(LocalQuery { org, project, name, wiql })
+}
+
+/// The text of a field of an object, or nothing when the field is missing or not text.
+priv fn store_text_field(entry: std.json.Value, name: str) -> Option<str> {
+    let .Some(found) = value_at(entry, name) else { return .None }
+    found.as_str()
+}
+
+pub fn save_queries(path: str, queries: [LocalQuery]) needs { std.sys.Fs } fails { Problem } {
+    store_write_json(path, QueriesFile { queries: queries.to_vec() })?
+}
+
+
+/// The key that keeps one draft of a subject: a newer draft of the same key replaces the old one.
+pub fn Draft.key(d: Draft) -> str {
+    match d {
+        .Review { pr, .. } => "review/${pr.place.org}/${pr.id}".lower(),
+        .Item(patch) => "item/${patch.place.org}/${patch.id}".lower(),
+        .New { place, .. } => "new/${place.org}/${place.project}".lower(),
+        .NewPr(new) => "pr/${new.place.org}/${new.repo}/${new.source}".lower(),
+        .Comment { place, id, .. } => "comment/${place.org}/${id}".lower(),
+    }
+}
+
+pub fn Shelf.new(folder: str) -> Shelf {
+    Shelf { folder: folder.clone() }
+}
+
+pub fn Shelf.marks(s: Shelf) -> Marks needs { std.sys.Fs } fails { Problem } {
+    store_read_saved<Marks>(s.folder, "marks.json")?.unwrap_or(Marks {})
+}
+
+pub fn Shelf.save_marks(s: Shelf, marks: Marks) needs { std.sys.Fs } fails { Problem } {
+    store_put_saved(s.folder, "marks.json", marks)?
+}
+
+pub fn Shelf.told(s: Shelf) -> Vec<Told> needs { std.sys.Fs } fails { Problem } {
+    store_read_saved<Vec<Told>>(s.folder, "notifications.json")?.unwrap_or([])
+}
+
+pub fn Shelf.save_told(s: Shelf, told: [Told]) needs { std.sys.Fs } fails { Problem } {
+    store_put_saved(s.folder, "notifications.json", told.to_vec())?
+}
+
+pub fn Shelf.settings(s: Shelf) -> Settings needs { std.sys.Fs } fails { Problem } {
+    store_read_saved<Settings>(s.folder, "settings.json")?.unwrap_or(Settings {})
+}
+
+pub fn Shelf.save_settings(s: Shelf, settings: Settings) needs { std.sys.Fs } fails { Problem } {
+    store_put_saved(s.folder, "settings.json", settings)?
+}
+
+pub fn Shelf.runs(s: Shelf) -> Vec<Run> needs { std.sys.Fs } fails { Problem } {
+    store_read_saved<Vec<Run>>(s.folder, "task-runs.json")?.unwrap_or([])
+}
+
+pub fn Shelf.save_runs(s: Shelf, runs: [Run]) needs { std.sys.Fs } fails { Problem } {
+    store_put_saved(s.folder, "task-runs.json", runs.to_vec())?
+}
+
+pub fn Shelf.drafts(s: Shelf) -> Vec<Draft> needs { std.sys.Fs } fails { Problem } {
+    store_read_saved<Vec<Draft>>(s.folder, "drafts.json")?.unwrap_or([])
+}
+
+/// Keeps `draft` in place of any draft with the same key.
+pub fn Shelf.keep_draft(s: Shelf, draft: Draft) needs { std.sys.Fs } fails { Problem } {
+    let all = Shelf.drafts(s)?
+    let key = Draft.key(draft)
+    all.retain { d => Draft.key(d) != key }
+    all.push(draft.clone())
+    store_put_saved(s.folder, "drafts.json", all)?
+}
+
+pub fn Shelf.drop_draft(s: Shelf, key: str) needs { std.sys.Fs } fails { Problem } {
+    let all = Shelf.drafts(s)?
+    all.retain { d => Draft.key(d) != key }
+    store_put_saved(s.folder, "drafts.json", all)?
+}
+
+pub fn Shelf.snapshot(s: Shelf) -> Option<SavedSnapshot> needs { std.sys.Fs } fails { Problem } {
+    store_read_saved<SavedSnapshot>(s.folder, "cache.json")?
+}
+
+pub fn Shelf.save_snapshot(s: Shelf, snapshot: Snapshot, at: str) needs { std.sys.Fs } fails { Problem } {
+    store_put_saved(s.folder, "cache.json", SavedSnapshot { at: at.clone(), snapshot: snapshot.clone() })?
+}
+
+pub fn Shelf.home(s: Shelf) -> Option<SavedHome> needs { std.sys.Fs } fails { Problem } {
+    store_read_saved<SavedHome>(s.folder, "home.json")?
+}
+
+/// The home data without the text of comments and descriptions: those are read again when needed.
+pub fn Shelf.save_home(s: Shelf, move data: HomeData, at: str) needs { std.sys.Fs } fails { Problem } {
+    let blanked = store_blank_home(move data)
+    store_put_saved(s.folder, "home.json", SavedHome { at: at.clone(), data: blanked })?
+}
+
+priv fn store_blank_home(move data: HomeData) -> HomeData {
+    let out = data
+    for p in mut out.prs {
+        p.threads = store_blank_threads(p.threads.clone())
+    }
+    for w in mut out.items {
+        store_blank_item(mut w)
+    }
+    for w in mut out.mentions {
+        store_blank_item(mut w)
+    }
+    out
+}
+
+priv fn store_blank_item(mut w: ItemWatch) {
+    w.item.description_html = ""
+    w.item.acceptance_html = ""
+}
+
+priv fn store_blank_threads(threads: Option<Vec<PrThread>>) -> Option<Vec<PrThread>> {
+    if threads is .Some(list) {
+        let out: Vec<PrThread> = []
+        for t in list {
+            out.push(PrThread {
+                id: t.id,
+                path: t.path.clone(),
+                side: t.side,
+                first: t.first,
+                last: t.last,
+                status: t.status,
+                updated: t.updated.clone(),
+                comments: store_blank_comments(t.comments.clone()),
+            })
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn store_blank_comments(list: Vec<PrComment>) -> Vec<PrComment> {
+    let out: Vec<PrComment> = []
+    for c in list {
+        out.push(PrComment { id: c.id, parent: c.parent, author: c.author.clone(), body: "", when: c.when.clone(), mine: c.mine })
+    }
+    out
+}
+
+/// True when the reader of an entry is the account of the org that is forgotten.
+priv fn store_is_gone(org: str, account: str, gone_org: str, gone_account: str) -> bool {
+    same_text(org, gone_org) && same_text(account, gone_account)
+}
+
+/// The org and account that read a notification.
+priv fn store_reader_gone(t: Told, gone_org: str, gone_account: str) -> bool {
+    match t.event.target {
+        .Pr(key) => store_is_gone(key.place.org, key.place.account, gone_org, gone_account),
+        .Item(item) => store_is_gone(item.org, item.account, gone_org, gone_account),
+    }
+}
+
+/// Removes what was read with one account of one organization, from every saved file that keeps it.
+pub fn Shelf.forget(s: Shelf, org: str, account: str) needs { std.sys.Fs } fails { Problem } {
+    let sync = std.path.join(s.folder, "sync.json")
+    let removed: Result<(), std.sys.IoError> = try std.sys.Fs.remove(sync)
+    if removed is .Err(e) && e.kind != .NotFound { fail problem("cannot remove sync.json: ${std.sys.IoKind.message(e.kind)}") }
+    let told = Shelf.told(s)?
+    let count = told.len()
+    told.retain { t => !store_reader_gone(t.clone(), org, account) }
+    if told.len() < count {
+        Shelf.save_told(s, told)?
+    }
+    if Shelf.home(s)? is .Some(cached) {
+        cached.data.prs.retain { p => !store_is_gone(p.pr.org, p.pr.account, org, account) }
+        cached.data.items.retain { i => !store_is_gone(i.item.org, i.item.account, org, account) }
+        cached.data.mentions.retain { i => !store_is_gone(i.item.org, i.item.account, org, account) }
+        cached.data.me.retain { m => !store_is_gone(m.org, m.account, org, account) }
+        store_put_saved(s.folder, "home.json", cached)?
+    }
+    if Shelf.snapshot(s)? is .Some(cached) {
+        cached.snapshot.work_items.retain { w => !store_is_gone(w.org, w.account, org, account) }
+        cached.snapshot.pull_requests.retain { p => !store_is_gone(p.org, p.account, org, account) }
+        cached.snapshot.projects.retain { p => !store_is_gone(p.org, p.account, org, account) }
+        store_put_saved(s.folder, "cache.json", cached)?
+    }
+}

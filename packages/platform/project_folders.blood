@@ -1,0 +1,118 @@
+/// Where the agents of a project start: the clones in the usual folders, the settings, and the SXP workspace.
+namespace platform
+
+/// A git clone in a folder, with the address of its `origin` (as `core.origin_in` reads it).
+/// Folders in the home folder that hold projects. The home folder itself is not searched: macOS asks the user before an
+/// app may read some folders in it.
+pub const PARENTS: [str; 8] = ["coding", "code", "dev", "projects", "Projects", "src", "repos", "Developer"]
+
+pub struct GitClone {
+    pub folder: str
+    pub origin: str
+}
+
+/// A path below `folder`, written as this system writes it. `path` has `/` between its parts.
+pub fn below(folder: str, path: str) -> str {
+    let out = folder.clone()
+    for part in path.split("/") { if part != "" { out = under(std.os.target(), out, part) } }
+    out
+}
+
+/// The git clones in one folder, in name order, each with its origin.
+pub fn clones_in(parent: str) -> Vec<GitClone> needs { std.sys.Fs } {
+    let out: Vec<GitClone> = []
+    // Most of the usual folders are not there: they hold no clones.
+    let entries = std.sys.Fs.list(parent) catch { std.sys.IoError { .. } => return [] }
+    let folders: Vec<str> = []
+    for entry in entries { folders.push(below(parent, entry.name.clone())) }
+    folders.sort()
+    for folder in folders {
+        let config: Option<str> = try std.sys.Fs.read_text(below(folder.clone(), ".git/config"))
+        if config is .Some(text) {
+            if core.origin_in(text) is .Some(origin) { out.push(GitClone { folder: folder.clone(), origin: origin }) }
+        }
+    }
+    out
+}
+
+/// The clones of the usual folders of `home`: each folder that exists once, sorted. The path is the one that the disk
+/// has: on macOS and Windows, `projects` and `Projects` are one folder.
+pub fn clones(home: str) -> Vec<GitClone> needs { std.sys.Fs, std.os.Libc } {
+    let parents: Vec<str> = []
+    for name in PARENTS {
+        let real: Result<str, std.os.Errno> = try std.os.physical_path(below(home, name))
+        match real {
+            .Ok(resolved) => {
+                if !parents.contains(resolved.clone()) { parents.push(resolved.clone()) }
+            },
+            .Err(_) => {},
+        }
+    }
+    parents.sort()
+    let out: Vec<GitClone> = []
+    for parent in parents {
+        for c in clones_in(parent) { out.push(c.clone()) }
+    }
+    out
+}
+
+fn is_workspace(folder: str) -> bool needs { std.sys.Fs } {
+    let apps = below(folder, "apps/TMRW-XP-POC")
+    match try std.sys.Fs.stat(apps) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+/// The SXP workspace holds its clones in `apps`. It serves the projects of its organization. When no clone tells its
+/// organization, it serves each Azure DevOps project.
+fn workspace(place: core.RunPlace, home: str) -> Option<str> needs { std.sys.Fs } {
+    if core.Provider.of(place.org.clone()) != .AzureDevOps { return .None }
+    let parents = ["", "coding", "code", "dev", "projects", "Projects"]
+    let found: Option<str> = .None
+    for name in parents {
+        // `below` skips the empty part, so the first one is in the home folder itself.
+        let candidate = below(home, "$name/SXP")
+        if found is .None && is_workspace(candidate.clone()) { found = .Some(candidate) }
+    }
+    let .Some(folder) = found else { return .None }
+    let apps = clones_in(below(folder.clone(), "apps"))
+    let serves = apps.len() == 0
+    for app in apps {
+        if core.is_origin_of_org(app.origin.clone(), place.org) { serves = true }
+    }
+    if serves { .Some(folder) } else { .None }
+}
+
+/// A folder that the user typed. `.None` when nothing was typed; `~/` is the home folder.
+fn typed(text: str, home: str) -> Option<Result<str, str>> needs { std.sys.Fs } {
+    let trimmed = text.trim()
+    if trimmed == "" { return .None }
+    let folder = if trimmed.starts_with("~/") { below(home.clone(), trimmed[2..trimmed.len()].clone()) } else { trimmed.clone() }
+    let is_dir = match try std.sys.Fs.stat(folder.clone()) {
+        .Ok(st) => st.kind is .Dir,
+        .Err(_) => false,
+    }
+    if is_dir { .Some(.Ok(folder)) } else { .Some(.Err("$trimmed is not a folder.")) }
+}
+
+/// The folder where the agents of `place` start. `.Err` says what to set.
+pub fn folder_for(place: core.RunPlace, home: str, clones: [GitClone]) -> Result<str, str> needs { std.sys.Fs } {
+    if typed(place.folder.clone(), home) is .Some(own) { return own }
+    let other = typed(place.other_folder.clone(), home)
+    let name = core.place_name(place.org.clone(), place.project.clone())
+    let found: Vec<str> = []
+    for c in clones {
+        if core.is_origin(c.origin.clone(), place) { found.push(c.folder.clone()) }
+    }
+    if found.len() == 1 { return .Ok(found[0].clone()) }
+    if other is .Some(o) { return o }
+    if found.len() == 0 {
+        return match workspace(place.clone(), home) {
+            .Some(folder) => .Ok(folder),
+            .None => .Err("The folder of $name was not found. Set it in Settings, Tasks."),
+        }
+    }
+    let names = std.text.join(found, ", ")
+    .Err("$name is in more than one folder: $names. Set one in Settings, Tasks.")
+}

@@ -1,0 +1,375 @@
+/// Markdown as reading text. The window host draws a text in one look, so a line with more than one look is laid out
+/// here: its words are measured, put in rows that fit the width, and each look of a row is a text of its own.
+namespace kit
+
+priv struct ProseLook {
+    priv font: ui.Font
+    priv theme: kit.Theme
+    priv width: f32
+}
+
+/// A piece of a row: text with one look.
+priv struct ProsePiece {
+    priv run: kit.MdRun
+    priv text: str
+}
+
+const PROSE_INDENT: f32 = 20.0
+const PROSE_CODE_PAD: f32 = 3.5
+
+/// Markdown as reading text, in the body style: 13 pt on lines of 20 pt. `width` is the width that the page gives it, and
+/// a press of a link sends what `open` makes of its address. `picture` gets a key, an address and the words of a
+/// picture: it draws the picture and answers true, or answers false when there is none.
+pub fn prose<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, source: str, width: f32, theme: kit.Theme, open: |str| -> Msg, picture: |mut ui.View<Msg>, move str, move str, move str| -> bool) {
+    prose_in(mut v, key, source, ProseLook { font: kit.body_font(), theme, width }, open, picture)
+}
+
+/// The same text in the long reading style, 14 pt on lines of 22 pt: a description or a comment.
+pub fn prose_long<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, source: str, width: f32, theme: kit.Theme, open: |str| -> Msg, picture: |mut ui.View<Msg>, move str, move str, move str| -> bool) {
+    prose_in(mut v, key, source, ProseLook { font: kit.body_long_font(), theme, width }, open, picture)
+}
+
+priv fn prose_in<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, source: str, look: ProseLook, open: |str| -> Msg, picture: |mut ui.View<Msg>, move str, move str, move str| -> bool) {
+    let blocks = kit.markdown_blocks(source)
+    v.col(key, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+        prose_blocks(mut v, blocks, look, look.theme.tone.ink, look.width, false, open, picture)
+    })
+}
+
+priv fn prose_blocks<Msg: std.Storable>(mut v: ui.View<Msg>, blocks: [kit.MdBlock], look: ProseLook, ink: ui.Color, width: f32, in_item: bool, open: |str| -> Msg, picture: |mut ui.View<Msg>, move str, move str, move str| -> bool) {
+    let t = look.theme.tone
+    let line = look.font.line_height
+    for i in 0..blocks.len() {
+        let gap = kit.markdown_gap(blocks, i, in_item)
+        if gap > 0.0 { v.spacer("gap-$i", .Fill, .Fixed { pt: gap }) }
+        match blocks[i] {
+            .Heading { level, runs } => {
+                let font = if level <= 3 { kit.section_title_font() } else { kit.body_semibold_font() }
+                v.col("b$i", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    prose_runs(mut v, "text", runs, font, t.ink, width, look.theme, open)
+                    v.describe_heading()
+                    if level <= 3 {
+                        let rule = v.style(ui.Style { bg: .Some(t.hairline) })
+                        v.spacer("room", .Fill, .Fixed { pt: 6.0 })
+                        v.rect("rule", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+                    }
+                })
+            },
+            .Paragraph { runs } => prose_runs(mut v, "b$i", runs, look.font, ink, width, look.theme, open),
+            .Picture { src, alt } => {
+                if !picture(mut v, "b$i".clone(), src.clone(), alt.clone()) && !alt.trim().is_empty() {
+                    let st = v.style(ui.Style { font: look.font, color: .Some(ink) })
+                    v.text_box("b$i", alt, .Fill, .Hug, st)
+                }
+            },
+            .Quote { blocks: held } => {
+                let bar = v.style(ui.Style { bg: .Some(t.hairline), radius: 1.0 })
+                v.row("b$i", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    v.rect("bar", ui.Box { style: bar, w: .Fixed { pt: 2.0 }, h: .Fill })
+                    v.spacer("room", .Fixed { pt: 10.0 }, .Hug)
+                    v.col("text", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        prose_blocks(mut v, held, look, t.second, width - 12.0, false, open, picture)
+                    })
+                })
+            },
+            .List { start, items } => {
+                // A wide number makes the column of the numbers wider.
+                let space = kit.measure(mut v, " ", look.font)
+                let last = (start ?? 0) + items.len() - 1
+                let indent = if start.is_some() { std.f32.max(PROSE_INDENT, (kit.measure(mut v, "$last.", look.font) + space).ceil()) } else { PROSE_INDENT }
+                v.col("b$i", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    for k in 0..items.len() {
+                        let room = kit.markdown_item_gap(items, k)
+                        if room > 0.0 { v.spacer("gap-$k", .Fill, .Fixed { pt: room }) }
+                        v.row("i$k", ui.Box { w: .Fill, h: .Hug, align: .Start }, |mut v| {
+                            let number: Option<u64> = if start is .Some(first) { .Some(first + k) } else { .None }
+                            prose_marker(mut v, items[k].task, number, indent, line, look)
+                            v.col("text", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                                prose_blocks(mut v, items[k].blocks, look, ink, width - indent, true, open, picture)
+                            })
+                        })
+                    }
+                })
+            },
+            .Table { aligns, rows } => prose_table(mut v, "b$i", aligns, rows, look, ink, width, open),
+            .Code { text } => {
+                let box = v.style(ui.Style { bg: .Some(t.panel), border_w: 1.0, border: .Some(t.hairline), radius: kit.CORNER_ROW, pad: ui.Insets.xy(10.0, 8.0) })
+                let st = v.style(ui.Style { font: kit.code_font(), color: .Some(t.ink) })
+                v.row("b$i", ui.Box { style: box, w: .Fill, h: .Hug }, |mut v| { v.text_box("code", text, .Fill, .Hug, st) })
+            },
+            .Rule => {
+                let rule = v.style(ui.Style { bg: .Some(t.hairline) })
+                v.rect("b$i", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+            },
+        }
+    }
+}
+
+/// What stands before an item: a dot, its number, or the box of a task.
+priv fn prose_marker<Msg: std.Storable>(mut v: ui.View<Msg>, task: kit.MdTask, number: Option<u64>, indent: f32, line: f32, look: ProseLook) {
+    let t = look.theme.tone
+    if task != kit.MdTask.None {
+        let done = task == kit.MdTask.Done
+        let box = v.style(ui.Style { bg: if done { .Some(t.fill) } else { .None }, border_w: 1.0, border: .Some(if done { t.fill } else { t.outline }), radius: 3.0 })
+        v.row("mark", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: line }, align: .Center }, |mut v| {
+            v.stack("box", ui.Box { style: box, w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } }, |mut v| {
+                if done { kit.icon(mut v, "tick", .Check, 10.0, t.on_fill) }
+            })
+            v.describe_label(if done { "Done" } else { "Not done" })
+        })
+        return
+    }
+    if number is .Some(n) {
+        let st = v.style(ui.Style { font: look.font, color: .Some(t.second) })
+        let space = kit.measure(mut v, " ", look.font)
+        v.row("mark", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: line }, align: .Center, justify: .End }, |mut v| {
+            v.text_box("number", "$n.", .Hug, .Fixed { pt: line }, st)
+            v.spacer("room", .Fixed { pt: space }, .Hug)
+        })
+        return
+    }
+    let dot = v.style(ui.Style { bg: .Some(t.second), radius: kit.CORNER_PILL })
+    v.row("mark", ui.Box { w: .Fixed { pt: indent }, h: .Fixed { pt: line }, align: .Center }, |mut v| {
+        v.spacer("lead", .Fixed { pt: 8.5 }, .Hug)
+        v.rect("dot", ui.Box { style: dot, w: .Fixed { pt: 4.0 }, h: .Fixed { pt: 4.0 } })
+    })
+}
+
+/// The font of a run in a text of `font`. The host has no italic face, so an emphasis keeps the upright one.
+priv fn prose_font(font: ui.Font, run: kit.MdRun) -> ui.Font {
+    if run.code { return ui.Font { face: kit.FACE_CODE, size_pt: font.effective_pt() * 0.9, letter_spacing: 0.0, ..font } }
+    if run.strong && font.face == ui.FACE_REGULAR { return ui.Font { face: ui.FACE_SEMIBOLD, ..font } }
+    font
+}
+
+/// The width of a piece as it is drawn.
+priv fn prose_wide<Msg: std.Storable>(mut v: ui.View<Msg>, text: str, run: kit.MdRun, font: ui.Font) -> f32 {
+    kit.measure(mut v, text, prose_font(font, run))
+}
+
+/// Splits runs into rows that fit `width`. A row breaks after a space, at a line break of the text, and inside a word
+/// only when the word alone is wider than a row.
+priv fn prose_rows<Msg: std.Storable>(mut v: ui.View<Msg>, runs: [kit.MdRun], font: ui.Font, width: f32) -> Vec<Vec<ProsePiece>> {
+    let rows: Vec<Vec<ProsePiece>> = []
+    let row: Vec<ProsePiece> = []
+    let used: f32 = 0.0
+    // The pieces since the last place where a row may break.
+    let word: Vec<ProsePiece> = []
+    let wide: f32 = 0.0
+    let bare: f32 = 0.0
+    for r in 0..runs.len() {
+        let run = runs[r].clone()
+        let pad = if run.code { 2.0 * PROSE_CODE_PAD } else { 0.0 }
+        let lines = run.text.split("\n")
+        for l in 0..lines.len() {
+            if l > 0 {
+                if used > 0.0 && used + bare > width { rows.push(std.mem.take(mut row)) }
+                prose_join(mut row, word)
+                rows.push(std.mem.take(mut row))
+                word = []
+                used = 0.0
+                wide = 0.0
+                bare = 0.0
+            }
+            let text = lines[l]
+            let at: u64 = 0
+            while at < text.len() {
+                let space = std.bytes.find_byte(text, at, text.len(), 32u8)
+                let end = if space < text.len() { space + 1 } else { text.len() }
+                let part = text[at..end].clone()
+                let edge = if at == 0 { pad } else { 0.0 }
+                let all = prose_wide(mut v, part, run, font) + edge
+                let inked = prose_wide(mut v, part.trim_end(), run, font) + edge
+                if used == 0.0 && wide + inked > width {
+                    // The word is wider than a row: it breaks where the row ends.
+                    let cut = prose_cut(mut v, part, run, font, width - wide - edge)
+                    if cut > 0 && cut < part.len() {
+                        word.push(ProsePiece { run: run.clone(), text: part[0..cut].clone() })
+                        rows.push(std.mem.take(mut word))
+                        wide = 0.0
+                        bare = 0.0
+                        at = at + cut
+                        continue
+                    }
+                }
+                if used > 0.0 && used + wide + inked > width {
+                    rows.push(std.mem.take(mut row))
+                    used = 0.0
+                    if wide + inked > width { continue }
+                }
+                word.push(ProsePiece { run: run.clone(), text: part.clone() })
+                bare = wide + inked
+                wide = wide + all
+                if part.ends_with(" ") {
+                    prose_join(mut row, word)
+                    used = used + wide
+                    word = []
+                    wide = 0.0
+                    bare = 0.0
+                }
+                at = end
+            }
+        }
+    }
+    prose_join(mut row, word)
+    if !row.is_empty() || rows.is_empty() { rows.push(row) }
+    rows
+}
+
+/// Adds the pieces to a row. Neighbours with one look become one text.
+priv fn prose_join(mut row: Vec<ProsePiece>, pieces: [ProsePiece]) {
+    for piece in pieces {
+        let n = row.len()
+        if n > 0 && row[n - 1].run == piece.run {
+            let text = row[n - 1].text.clone()
+            text.push(piece.text)
+            row[n - 1] = ProsePiece { run: piece.run.clone(), text }
+        } else {
+            row.push(ProsePiece { run: piece.run.clone(), text: piece.text.clone() })
+        }
+    }
+}
+
+/// How many bytes of a word fit in `room`: at least one character.
+priv fn prose_cut<Msg: std.Storable>(mut v: ui.View<Msg>, text: str, run: kit.MdRun, font: ui.Font, room: f32) -> u64 {
+    // The places where the word can end, the longest first. A shorter head is never wider.
+    let ends: Vec<u64> = []
+    let end = text.len()
+    while end > 0 {
+        ends.push(end)
+        end = text.floor_char_boundary(end - 1)
+    }
+    let low: u64 = 0
+    let high = ends.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if prose_wide(mut v, text[0..ends[mid]], run, font) <= room { high = mid } else { low = mid + 1 }
+    }
+    if low == ends.len() { ends[low - 1] } else { ends[low] }
+}
+
+/// Whether the whole text has the plain look, so that the host can wrap it itself.
+priv fn prose_is_plain(runs: [kit.MdRun]) -> bool {
+    for run in runs {
+        if run.strong || run.strike || run.code || !run.link.is_empty() { return false }
+    }
+    true
+}
+
+/// A paragraph, a heading or a cell.
+priv fn prose_runs<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, runs: [kit.MdRun], font: ui.Font, ink: ui.Color, width: f32, theme: kit.Theme, open: |str| -> Msg) {
+    if prose_is_plain(runs) {
+        let st = v.style(ui.Style { font, color: .Some(ink) })
+        v.text_box(key, kit.markdown_plain(runs), .Fill, .Hug, st)
+        return
+    }
+    let rows = prose_rows(mut v, runs, font, width)
+    v.col(key, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+        for r in 0..rows.len() { prose_row(mut v, "r$r", rows[r], font, ink, theme, open) }
+    })
+}
+
+priv fn prose_row<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, row: [ProsePiece], font: ui.Font, ink: ui.Color, theme: kit.Theme, open: |str| -> Msg) {
+    let t = theme.tone
+    let line = font.line_height
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: line }, align: .Start }, |mut v| {
+        for i in 0..row.len() {
+            let run = row[i].run.clone()
+            let text = row[i].text.clone()
+            let linked = !run.link.is_empty()
+            let color = if linked { t.active } else if run.code { t.code } else { ink }
+            let st = v.style(ui.Style { font: prose_font(font, run), color: .Some(color) })
+            if !linked && !run.code && !run.strike {
+                v.text_box("t$i", text, .Hug, .Fixed { pt: line }, st)
+                continue
+            }
+            v.stack("t$i", ui.Box { w: .Hug, h: .Fixed { pt: line } }, |mut v| {
+                if run.code && !linked {
+                    let ground = v.style(ui.Style { bg: .Some(t.panel), radius: 3.0 })
+                    v.col("ground", ui.Box { w: .Fill, h: .Fill, justify: .Center }, |mut v| {
+                        v.rect("fill", ui.Box { style: ground, w: .Fill, h: .Fixed { pt: line - 4.0 } })
+                    })
+                }
+                if linked {
+                    let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.active, 0.10)), radius: 3.0 })
+                    v.button_box("press", "", .Fill, .Fill, press, open(run.link))
+                    v.describe_label(text.trim())
+                }
+                let pad = if run.code && !linked { PROSE_CODE_PAD } else { 0.0 }
+                v.row("words", ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(pad, 0.0) }, |mut v| {
+                    v.text_box("text", text, .Hug, .Fixed { pt: line }, st)
+                })
+                // The line of a link stands 1.5 pt under the letters, and the line of an old text goes through them.
+                if linked { prose_line(mut v, "under", line / 2.0 + font.effective_pt() * 0.385 + 1.5, t.veil(t.active, 0.4)) }
+                if run.strike { prose_line(mut v, "through", line / 2.0 + font.effective_pt() * 0.12, color) }
+            })
+        }
+    })
+}
+
+/// A line of one point over the whole width, `down` points under the top.
+priv fn prose_line<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, down: f32, color: ui.Color) {
+    let st = v.style(ui.Style { bg: .Some(color), blocks_input: false })
+    v.col(key, ui.Box { w: .Fill, h: .Fill }, |mut v| {
+        v.spacer("down", .Fill, .Fixed { pt: down })
+        v.rect("line", ui.Box { style: st, w: .Fill, h: .Fixed { pt: 1.0 } })
+    })
+}
+
+/// A table: its head on a tint, hairlines between the rows, and each column as wide as its widest cell. Columns that do
+/// not fit get narrower in step, and their cells wrap.
+priv fn prose_table<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, aligns: [kit.MdAlign], rows: [Vec<Vec<kit.MdRun>>], look: ProseLook, ink: ui.Color, width: f32, open: |str| -> Msg) {
+    let t = look.theme.tone
+    let head_font = ui.Font { face: ui.FACE_SEMIBOLD, ..look.font }
+    let n = aligns.len()
+    let wides: Vec<f32> = []
+    let total: f32 = 0.0
+    for c in 0..n {
+        let widest: f32 = 0.0
+        for r in 0..rows.len() {
+            let font = if r == 0 { head_font } else { look.font }
+            for row in prose_rows(mut v, rows[r][c], font, 100000.0) {
+                let wide: f32 = 0.0
+                for piece in row { wide = wide + prose_wide(mut v, piece.text, piece.run, font) + if piece.run.code { 2.0 * PROSE_CODE_PAD } else { 0.0 } }
+                widest = std.f32.max(widest, wide)
+            }
+        }
+        wides.push(widest + 20.0)
+        total = total + widest + 20.0
+    }
+    if total > width - 1.0 && total > 0.0 {
+        for c in 0..n { wides[c] = std.f32.max(40.0, (wides[c] * (width - 1.0) / total).floor()) }
+    }
+    let frame = v.style(ui.Style { border_w: 0.5, border: .Some(t.hairline), radius: kit.CORNER_ROW, clip_children: true, pad: ui.Insets.all(0.5) })
+    let head = v.style(ui.Style { bg: .Some(t.panel) })
+    let rule = v.style(ui.Style { bg: .Some(t.hairline) })
+    v.col(key, ui.Box { style: frame, w: .Hug, h: .Hug }, |mut v| {
+        for r in 0..rows.len() {
+            if r > 0 { v.rect("s$r", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 0.5 } }) }
+            let font = if r == 0 { head_font } else { look.font }
+            if r == 0 {
+                v.row("th", ui.Box { style: head, w: .Hug, h: .Hug, align: .Start }, |mut v| { prose_cells(mut v, rows[r], aligns, wides, font, ink, look.theme, open) })
+            } else {
+                v.row("r$r", ui.Box { w: .Hug, h: .Hug, align: .Start }, |mut v| { prose_cells(mut v, rows[r], aligns, wides, font, ink, look.theme, open) })
+            }
+        }
+    })
+}
+
+/// The cells of a row of a table. `wides` are the widths of the columns.
+priv fn prose_cells<Msg: std.Storable>(mut v: ui.View<Msg>, cells: [Vec<kit.MdRun>], aligns: [kit.MdAlign], wides: [f32], font: ui.Font, ink: ui.Color, theme: kit.Theme, open: |str| -> Msg) {
+    for c in 0..cells.len() {
+        let lines = prose_rows(mut v, cells[c], font, wides[c] - 19.5)
+        let side: ui.Align = match aligns[c] { .Start => .Start, .Center => .Center, .End => .End }
+        v.col("c$c", ui.Box { w: .Fixed { pt: wides[c] }, h: .Hug, pad: ui.Insets.xy(10.0, 6.0) }, |mut v| {
+            for k in 0..lines.len() {
+                v.col("l$k", ui.Box { w: .Fill, h: .Hug, align: side }, |mut v| { prose_cell_row(mut v, lines[k], font, ink, theme, open) })
+            }
+        })
+    }
+}
+
+/// A row of a cell, as wide as its words, so that the cell can put it on its side.
+priv fn prose_cell_row<Msg: std.Storable>(mut v: ui.View<Msg>, row: [ProsePiece], font: ui.Font, ink: ui.Color, theme: kit.Theme, open: |str| -> Msg) {
+    v.row("words", ui.Box { w: .Hug, h: .Hug }, |mut v| { prose_row(mut v, "row", row, font, ink, theme, open) })
+}

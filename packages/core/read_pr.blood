@@ -1,0 +1,699 @@
+namespace core
+
+pub struct Talk {
+    pub threads: Vec<PrThread> = []
+    pub my_last: Option<str> = .None
+}
+
+/// Most commits read for one pull request.
+priv const PR_COMMITS_KEPT: u64 = 1000
+
+/// Most conflicting files kept for one pull request.
+priv const PR_CONFLICTS_KEPT: u64 = 500
+
+/// The policy that makes a merge strategy needed.
+priv const PR_MERGE_POLICY: str = "fa4e907d-c16b-4a4c-9dfa-4916e5d171ab"
+
+pub fn status_name(status: ThreadStatus) -> str {
+    match status {
+        .Active => "active",
+        .Fixed => "fixed",
+        .WontFix => "wontFix",
+        .Closed => "closed",
+        .ByDesign => "byDesign",
+        .Pending => "pending",
+    }
+}
+
+pub fn pr_status(value: std.json.Value) -> PrStatus {
+    match text_at(value, "status") {
+        "completed" => .Completed,
+        "abandoned" => .Abandoned,
+        _ => .Active,
+    }
+}
+
+/// The address of a pull request, with its organization.
+pub fn pr_root(org: str, value: std.json.Value) -> str {
+    "${BASE}/$org/_apis/git/repositories/${segment(text_at(value, "repository/id"))}/pullRequests/${number_at(value, "pullRequestId") ?? 0}"
+}
+
+/// The text of a path, as a number that is a text or a number; `false` when the value is missing.
+priv fn pr_bool_or(value: std.json.Value, path: str, fallback: bool) -> bool {
+    let .Some(found) = value_at(value, path) else { return fallback }
+    found.as_bool() ?? fallback
+}
+
+/// The reply of one pull request, for the session that can read it. Fails when the reply is another pull request.
+pub fn raw_pr(session: Session, id: u32) -> std.json.Value needs { Web } fails { AdoError } {
+    let url = "${BASE}/${session.connection.org}/_apis/git/pullrequests/${id}?api-version=7.1"
+    let value = session.client.get_json(url, "read pull request", CODE)?
+    if number_at(value, "pullRequestId") != .Some(id) {
+        fail session.client.error(.Unexpected, "read pull request", "the reply has no pull request")
+    }
+    value
+}
+
+/// A path is blank when it has nothing but slashes.
+priv fn pr_blank_path(text: str) -> bool { pr_strip_slashes(text).is_empty() }
+
+/// One conflicting file: the first path that is not blank, without the slashes at its start.
+priv fn pr_conflict_of(value: std.json.Value) -> Option<PrConflict> {
+    let first = text_at(value, "conflictPath")
+    let path = if pr_blank_path(first) { text_at(value, "originalPath") } else { first }
+    if pr_blank_path(path) { return .None }
+    .Some(PrConflict { path: pr_strip_slashes(path), kind: text_at(value, "conflictType") })
+}
+
+/// The conflicting files of a pull request, sorted by path, without repeats, and the count that Azure DevOps gives.
+pub fn conflicts_of(client: Client, url: str) -> PrConflicts needs { Web } fails { AdoError } {
+    let reply = client.get_json(url, "read pull request conflicts", CODE)?
+    let files: Vec<PrConflict> = []
+    let seen: Set<str> = Set.new()
+    for value in list_at(reply, "value") {
+        if pr_conflict_of(value) is .Some(c) {
+            if seen.insert(c.path.clone()) { files.push(c) }
+        }
+    }
+    files.sort_by { a, b => if a.path < b.path { .Less } else if a.path == b.path { .Equal } else { .Greater } }
+    files.truncate(PR_CONFLICTS_KEPT)
+    let n = files.len().to_u32()
+    let count = number_at(reply, "count") ?? n
+    PrConflicts { total: std.num.max(count, n), files }
+}
+
+/// One policy check, or `.None` when it is off or deleted.
+priv fn pr_check_of(value: std.json.Value, org: str, project: str) -> Option<Check> {
+    if !pr_bool_or(value, "configuration/isEnabled", true) || pr_bool_or(value, "configuration/isDeleted", false) { return .None }
+    let named = text_at(value, "configuration/settings/displayName")
+    let name = if named.is_empty() { text_at(value, "configuration/type/displayName") } else { named }
+    let build = number_at(value, "context/buildId")
+    let word = text_at(value, "status")
+    let state = match word {
+        "approved" => CheckState.Approved,
+        "running" => CheckState.Running,
+        "rejected" => CheckState.Rejected,
+        "broken" => CheckState.Broken,
+        "notApplicable" => CheckState.NotApplicable,
+        _ => CheckState.Queued,
+    }
+    let url: Option<str> = .None
+    if build is .Some(id) { url = .Some("${BASE}/$org/${segment(project)}/_build/results?buildId=$id") }
+    .Some(Check {
+        id: text_at(value, "evaluationId"),
+        name,
+        state,
+        blocking: pr_bool_or(value, "configuration/isBlocking", false),
+        build,
+        url,
+    })
+}
+
+/// The policy checks of a pull request. With `skip_merge`, the merge strategy policy is left out.
+priv fn pr_evaluations(session: Session, project_id: str, id: u32, skip_merge: bool) -> Vec<Check> needs { Web } fails { AdoError } {
+    let org = session.connection.org.clone()
+    let artifact = segment("vstfs:///CodeReview/CodeReviewId/$project_id/$id")
+    let url = "${BASE}/$org/${segment(project_id)}/_apis/policy/evaluations?artifactId=$artifact&$$top=200&api-version=7.1-preview.1"
+    let reply = session.client.get_json(url, "read branch policies", CODE)?
+    let out: Vec<Check> = []
+    for v in list_at(reply, "value") {
+        if skip_merge && text_at(v, "configuration/type/id") == PR_MERGE_POLICY { continue }
+        if pr_check_of(v, org, project_id) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+/// Every policy check of a pull request.
+pub fn checks(session: Session, project_id: str, id: u32) -> Vec<Check> needs { Web } fails { AdoError } {
+    pr_evaluations(session, project_id, id, false)?
+}
+
+/// The policy checks of an open pull request. Azure DevOps rejects the merge strategy policy until a merge type is chosen, so an open pull request has not failed it.
+pub fn open_checks(session: Session, project_id: str, id: u32) -> Vec<Check> needs { Web } fails { AdoError } {
+    pr_evaluations(session, project_id, id, true)?
+}
+
+/// Order of two optional numbers, where nothing comes before a number.
+priv fn pr_opt_le(a: Option<u32>, b: Option<u32>) -> bool {
+    match (a, b) {
+        (.None, _) => true,
+        (.Some(_), .None) => false,
+        (.Some(x), .Some(y)) => x <= y,
+    }
+}
+
+/// The latest status of each genre and name of a pull request, sorted by key.
+pub fn statuses(session: Session, root: str) -> Vec<Check> needs { Web } fails { AdoError } {
+    let reply = session.client.get_json("$root/statuses?api-version=7.1", "read pull request statuses", CODE)?
+    let entries: Vec<(str, std.json.Value)> = []
+    for value in list_at(reply, "value") {
+        let key = "${text_at(value, "context/genre")}/${text_at(value, "context/name")}"
+        match entries.find_index({ e => e.0 == key }) {
+            .Some(i) => if pr_opt_le(number_at(entries[i].1, "id"), number_at(value, "id")) { entries[i] = (key, value.clone()) },
+            .None => entries.push((key, value.clone())),
+        }
+    }
+    entries.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater } }
+    let out: Vec<Check> = []
+    for (key, value) in entries {
+        let word = text_at(value, "state")
+        let state = match word {
+            "succeeded" => CheckState.Approved,
+            "failed" => CheckState.Rejected,
+            "error" => CheckState.Broken,
+            "notApplicable" => CheckState.NotApplicable,
+            _ => CheckState.Queued,
+        }
+        let target = text_at(value, "targetUrl")
+        out.push(Check {
+            id: "status:$key",
+            name: text_at(value, "context/name"),
+            state,
+            blocking: false,
+            build: .None,
+            url: if target.starts_with("https://") { .Some(target) } else { .None },
+        })
+    }
+    out
+}
+
+/// The merge strategy that a rule names.
+priv fn pr_strategy_key(s: MergeStrategy) -> str {
+    match s {
+        .NoFastForward => "settings/allowNoFastForward",
+        .Squash => "settings/allowSquash",
+        .Rebase => "settings/allowRebase",
+        .RebaseMerge => "settings/allowRebaseMerge",
+    }
+}
+
+/// The merge strategies that a pull request may use, after the merge policies of its target branch.
+pub fn strategies(session: Session, value: std.json.Value) -> Vec<MergeStrategy> needs { Web } fails { AdoError } {
+    let url = "${BASE}/${session.connection.org}/${segment(text_at(value, "repository/project/id"))}/_apis/git/policy/configurations?repositoryId=${segment(text_at(value, "repository/id"))}&refName=${segment(text_at(value, "targetRefName"))}&api-version=7.1"
+    let reply = session.client.get_json(url, "read merge rules", CODE)?
+    let allowed: Vec<MergeStrategy> = []
+    allowed.push(.NoFastForward)
+    allowed.push(.Squash)
+    allowed.push(.Rebase)
+    allowed.push(.RebaseMerge)
+    for rule in list_at(reply, "value") {
+        if text_at(rule, "type/id") != PR_MERGE_POLICY || !bool_at(rule, "isEnabled") || !bool_at(rule, "isBlocking") || bool_at(rule, "isDeleted") { continue }
+        if value_at(rule, "settings/useSquashMerge") is .Some(_) {
+            let squash = bool_at(rule, "settings/useSquashMerge")
+            allowed.retain { s => (s is .Squash) == squash }
+            continue
+        }
+        allowed.retain { s => bool_at(rule, pr_strategy_key(s)) }
+    }
+    allowed
+}
+
+/// The commits of a pull request, the first ones only.
+pub fn commits(session: Session, root: str) -> Vec<CommitInfo> needs { Web } fails { AdoError } {
+    let reply = session.client.get_json("$root/commits?$$top=${PR_COMMITS_KEPT}&api-version=7.1", "read pull request commits", CODE)?
+    let out: Vec<CommitInfo> = []
+    for c in list_at(reply, "value") {
+        out.push(CommitInfo {
+            sha: text_at(c, "commitId"),
+            author: text_at(c, "author/name"),
+            email: text_at(c, "author/email").lower(),
+            message: text_at(c, "comment"),
+            when: text_at(c, "author/date"),
+        })
+    }
+    out
+}
+
+/// The id of a work item of a reply: a text that reads as a number, or a number.
+priv fn pr_id_of(w: std.json.Value) -> Option<u32> {
+    let parsed: Option<u64> = try std.num.parse_u64(text_at(w, "id"))
+    match parsed {
+        .Some(n) => if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None },
+        .None => number_at(w, "id"),
+    }
+}
+
+/// The ids of the work items linked to a pull request.
+pub fn work_item_ids(session: Session, root: str) -> Vec<u32> needs { Web } fails { AdoError } {
+    let reply = session.client.get_json("$root/workitems?$$top=200&api-version=7.1", "read linked work items", CODE)?
+    let out: Vec<u32> = []
+    for w in list_at(reply, "value") {
+        if pr_id_of(w) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+/// One read of a place: the first reader that can make it answers. The failures become one problem.
+pub fn read_code<T: std.Portable + std.Clone>(found: Import, place: Project, read: (Session) -> Result<T, AdoError> from {}) -> T needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, place)?
+    match readers.first(read) {
+        .Ok((value, _)) => value,
+        .Err(failed) => fail problem(notes_text(failed)),
+    }
+}
+
+/// The repositories of a project that are not disabled, by name.
+priv fn repos_of(s: Session, url: str) -> Vec<Repo> needs { Web } fails { AdoError } {
+    let reply = s.client.get_json(url, "list repositories", CODE)?
+    let out: Vec<Repo> = []
+    for r in list_at(reply, "value") {
+        if bool_at(r, "isDisabled") { continue }
+        out.push(Repo {
+            id: text_at(r, "id"),
+            name: text_at(r, "name"),
+            project_id: text_at(r, "project/id"),
+            default_branch: pr_drop_prefix(text_at(r, "defaultBranch"), "refs/heads/"),
+        })
+    }
+    out
+}
+
+/// Removes the prefix as many times as it is there, as `trim_start_matches` does.
+pub fn pr_drop_prefix(text: str, prefix: str) -> str {
+    let rest = text.clone()
+    while rest.starts_with(prefix) { rest = rest[prefix.len()..].clone() }
+    rest
+}
+
+/// The repositories of a project, by name.
+pub fn load_repos(found: Import, place: Project) -> Vec<Repo> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let url = "${base(place, .None)}/_apis/git/repositories?api-version=7.1"
+    let repos = read_code(found, place.clone(), { s => try repos_of(s, url.clone()) })?
+    repos.sort_by_key { r => r.name.lower() }
+    repos
+}
+
+/// The branches of a repository whose name contains `wanted`.
+pub fn load_branches(found: Import, place: Project, repo: str, wanted: str) -> Vec<Branch> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let only = if wanted.trim().is_empty() { "" } else { "&filterContains=${segment(wanted.trim())}" }
+    let url = "${pr_url(place.org, place.project, repo)}/refs?filter=heads/$only&$$top=1000&api-version=7.1"
+    read_code(found, place, { s => try branches_of(s, url.clone()) })?
+}
+
+priv fn branches_of(s: Session, url: str) -> Vec<Branch> needs { Web } fails { AdoError } {
+    let reply = s.client.get_json(url, "list branches", CODE)?
+    let out: Vec<Branch> = []
+    for r in list_at(reply, "value") {
+        out.push(Branch { name: pr_drop_prefix(text_at(r, "name"), "refs/heads/"), commit: text_at(r, "objectId") })
+    }
+    out
+}
+
+priv const PR_BUILD_READ: str = "Build (read)"
+
+priv fn builds_of(s: Session, url: str, place: Project) -> Vec<BuildInfo> needs { Web } fails { AdoError } {
+    let reply = s.client.get_json(url, "read builds", PR_BUILD_READ)?
+    let out: Vec<BuildInfo> = []
+    for b in list_at(reply, "value") {
+        if number_at(b, "id") is .Some(id) {
+            out.push(BuildInfo {
+                id,
+                name: text_at(b, "definition/name"),
+                number: text_at(b, "buildNumber"),
+                status: text_at(b, "status"),
+                result: text_at(b, "result"),
+                finished: text_at(b, "finishTime"),
+                url: "${base(place, .None)}/_build/results?buildId=$id",
+            })
+        }
+    }
+    out
+}
+
+/// The builds of a pull request, the last twenty.
+pub fn load_builds(found: Import, key: PrKey) -> Vec<BuildInfo> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let url = "${base(key.place, .None)}/_apis/build/builds?branchName=refs/pull/${key.id}/merge&$$top=20&api-version=7.1"
+    read_code(found, key.place.clone(), { s => try builds_of(s, url.clone(), key.place.clone()) })?
+}
+
+/// The main contributor of one pull request. A failed read says why.
+priv fn contributor_read(found: Import, key: PrKey) -> Option<Contributor> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, key.place.clone())?
+    let root = "${pr_url(key.place.org.clone(), key.place.project.clone(), key.repo.clone())}/pullRequests/${key.id}"
+    match readers.first({ s => try commits(s, root.clone()) }) {
+        .Ok((all, _)) => main_contributor(all),
+        .Err(failed) => fail problem(notes_text(failed)),
+    }
+}
+
+priv fn contributor_of(found: Import, key: PrKey) -> ContributorReply needs { Web, std.tasks.Tasks } {
+    let mine = key.clone()
+    let who: Result<Option<Contributor>, str> = match try contributor_read(found, key.clone()) {
+        .Ok(v) => .Ok(v),
+        .Err(p) => .Err(p.text.clone()),
+    }
+    ContributorReply { pr: mine, who }
+}
+
+/// The main contributor of each pull request. Each one is read on its own: one failed read leaves only that pull request unloaded.
+pub fn load_contributors(found: Import, keys: [PrKey]) -> Vec<ContributorReply> needs { Web, std.tasks.Tasks } {
+    std.tasks.for_n_bounded(keys.len(), WIDTH) { i => contributor_of(found.clone(), keys[i].clone()) }
+}
+
+/// The iterations of a pull request (the pushes), in order.
+pub fn iterations(session: Session, root: str) -> Vec<Iteration> needs { Web } fails { AdoError } {
+    let reply = session.client.get_json("$root/iterations?api-version=7.1", "read pull request iterations", CODE)?
+    let all: Vec<Iteration> = []
+    for i in list_at(reply, "value") {
+        if number_at(i, "id") is .Some(id) {
+            let author = match value_at(i, "author") {
+                .Some(a) => person(a),
+                .None => Person {},
+            }
+            all.push(Iteration { id, author, when: text_at(i, "createdDate"), commit: text_at(i, "sourceRefCommit/commitId") })
+        }
+    }
+    all.sort_by_key { it => it.id }
+    all
+}
+
+/// Whether an id is one of the accounts in `mine`.
+priv fn pr_is_mine(mine: [str], id: str) -> bool { mine.any { m => same_text(m, id) } }
+
+/// The threads of a pull request, with their comments, and the time of the last act of the accounts in `mine`.
+pub fn pr_threads_of(session: Session, root: str, mine: [str]) -> Talk needs { Web } fails { AdoError } {
+    let reply = session.client.get_json("$root/threads?api-version=7.1", "read pull request threads", CODE)?
+    let talk = Talk {}
+    let threads: Vec<PrThread> = []
+    for value in list_at(reply, "value") {
+        let all = list_at(value, "comments")
+        if text_at(value, "properties/CodeReviewThreadType/$$value") == "VoteUpdate" {
+            let voter_key = match value_at(value, "properties/CodeReviewVotedByIdentity/$$value") {
+                .Some(v) => plain(v),
+                .None => "",
+            }
+            let voter: Person = match value_at(value, "identities/$voter_key") {
+                .Some(p) => person(p),
+                .None => match all.get_view(0) {
+                    .Some(c) => match value_at(c, "author") {
+                        .Some(a) => person(a),
+                        .None => Person {},
+                    },
+                    .None => Person {},
+                },
+            }
+            if pr_is_mine(mine, voter.id) {
+                let when = text_at(value, "publishedDate")
+                // A missing time is earlier than any time.
+                if millis(when) > millis(talk.my_last ?? "") { talk.my_last = .Some(when) }
+            }
+            continue
+        }
+        let comments: Vec<PrComment> = []
+        for c in all {
+            if bool_at(c, "isDeleted") || text_at(c, "commentType") == "system" { continue }
+            let author = match value_at(c, "author") {
+                .Some(a) => person(a),
+                .None => Person {},
+            }
+            let mine_now = pr_is_mine(mine, author.id)
+            comments.push(PrComment {
+                id: number_at(c, "id") ?? 0,
+                parent: number_at(c, "parentCommentId") ?? 0,
+                mine: mine_now,
+                author,
+                body: text_at(c, "content"),
+                when: text_at(c, "publishedDate"),
+            })
+        }
+        for c in comments {
+            if c.mine && millis(c.when) > millis(talk.my_last ?? "") { talk.my_last = .Some(c.when.clone()) }
+        }
+        if bool_at(value, "isDeleted") || comments.is_empty() { continue }
+        let .Some(id) = number_at(value, "id") else { continue }
+        let right_start = number_at(value, "threadContext/rightFileStart/line")
+        let left_start = number_at(value, "threadContext/leftFileStart/line")
+        let old = right_start.is_none() && left_start.is_some()
+        let (first, last) = if old {
+            (left_start, number_at(value, "threadContext/leftFileEnd/line"))
+        } else {
+            (right_start, number_at(value, "threadContext/rightFileEnd/line"))
+        }
+        let path: Option<str> = .None
+        if value_at(value, "threadContext/filePath") is .Some(p) {
+            if p.as_str() is .Some(s) { path = .Some(pr_strip_slashes(s)) }
+        }
+        threads.push(PrThread {
+            id,
+            path,
+            side: if old { .Old } else { .New },
+            first,
+            last: if last is .Some(_) { last } else { first },
+            status: status(text_at(value, "status")),
+            updated: text_at(value, "lastUpdatedDate"),
+            comments,
+        })
+    }
+    talk.threads = threads
+    talk
+}
+
+/// The reviewers of a pull request, with their votes, and which of them is one of the accounts in `mine`.
+pub fn reviewers(value: std.json.Value, mine: [str]) -> Vec<Reviewer> {
+    let out: Vec<Reviewer> = []
+    for r in list_at(value, "reviewers") {
+        let p = person(r)
+        let me = mine.any { m => same_text(m, p.id) }
+        out.push(Reviewer {
+            me,
+            person: p,
+            vote: vote(pr_i64_at(r, "vote")),
+            required: bool_at(r, "isRequired"),
+            declined: bool_at(r, "hasDeclined"),
+        })
+    }
+    out
+}
+
+/// The work items of a pull request, in the order of the links. An item that cannot be read is kept with its id only.
+pub fn linked_items(readers: Readers, pr: PullRequest, ids: [u32], mut problems: Vec<str>) -> Vec<ItemRef> needs { Web } {
+    if ids.is_empty() { return [] }
+    let found: Map<u32, ItemRef> = match readers.first({ s => try references(s, ids) }) {
+        .Ok((m, _)) => m,
+        .Err(failed) => {
+            problems.append_move(notes(failed))
+            Map.new()
+        },
+    }
+    let out: Vec<ItemRef> = []
+    for id in ids {
+        match found.lookup(id) {
+            .Some(item) => out.push(item),
+            .None => out.push(ItemRef {
+                org: pr.org.clone(),
+                project: pr.project.clone(),
+                account: pr.account.clone(),
+                id,
+                kind: "",
+                title: "",
+                state: "",
+                assigned_to: "",
+                remaining: .None,
+            }),
+        }
+    }
+    out
+}
+
+/// One of the reads that make a pull request overview. They run at the same time.
+priv enum OverviewPart {
+    Policies(Result<Vec<Check>, AdoError>),
+    Statuses(Result<Vec<Check>, AdoError>),
+    Commits(Result<Vec<CommitInfo>, AdoError>),
+    Turns(Result<Vec<Iteration>, AdoError>),
+    Items(Result<Vec<u32>, AdoError>),
+    Merge(Result<Vec<MergeStrategy>, AdoError>),
+    Talk(Result<Talk, AdoError>),
+    Conflicts(Result<PrConflicts, AdoError>),
+}
+
+/// A read that failed gives its fallback and its text. One that worked gives its value.
+priv fn pr_keep<T: std.Portable + std.Clone>(move r: Result<T, AdoError>, move fallback: T) -> (T, Option<str>) {
+    match move r {
+        .Ok(v) => (v.clone(), .None),
+        .Err(e) => (fallback, .Some(e.text())),
+    }
+}
+
+/// The overview of a pull request: its details, policies, commits, pushes, items, threads and conflicts.
+pub fn load_overview(found: Import, key: PrKey) -> PrOverview needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, key.place.clone())?
+    let (value, session) = match readers.first({ s => try raw_pr(s, key.id) }) {
+        .Ok(found_pr) => found_pr,
+        .Err(failed) => fail problem(notes_text(failed)),
+    }
+    let mine: Vec<str> = []
+    for s in readers.sessions { mine.push(s.identity.id.clone()) }
+    let Some(pr0) = pull_request(value, readers.sessions, session.clone()) else {
+        fail problem("the reply has no pull request ${key.id}")
+    }
+    let pr = pr0
+    let org = session.connection.org.clone()
+    let root = pr_root(org, value)
+    let project_id = text_at(value, "repository/project/id")
+    let has_conflicts = text_at(value, "mergeStatus") == "conflicts"
+    let conflicts_url = "${BASE}/$org/_apis/git/repositories/${segment(text_at(value, "repository/id"))}/pullRequests/${key.id}/conflicts?api-version=7.1"
+    let client = session.client.clone()
+    let parts = std.tasks.for_n_bounded(8, 8) { i =>
+        match i {
+            0 => OverviewPart.Policies(try checks(session.clone(), project_id.clone(), key.id)),
+            1 => OverviewPart.Statuses(try statuses(session.clone(), root.clone())),
+            2 => OverviewPart.Commits(try commits(session.clone(), root.clone())),
+            3 => OverviewPart.Turns(try iterations(session.clone(), root.clone())),
+            4 => OverviewPart.Items(try work_item_ids(session.clone(), root.clone())),
+            5 => OverviewPart.Merge(try strategies(session.clone(), value.clone())),
+            6 => OverviewPart.Talk(try pr_threads_of(session.clone(), root.clone(), mine.clone())),
+            _ => OverviewPart.Conflicts(if has_conflicts { try conflicts_of(client.clone(), conflicts_url.clone()) } else { .Ok(PrConflicts {}) }),
+        }
+    }
+    let none_checks: Vec<Check> = []
+    let none_commits: Vec<CommitInfo> = []
+    let none_turns: Vec<Iteration> = []
+    let none_ids: Vec<u32> = []
+    let none_strategies: Vec<MergeStrategy> = []
+    let policies_r: Result<Vec<Check>, AdoError> = .Ok(none_checks.clone())
+    let status_r: Result<Vec<Check>, AdoError> = .Ok(none_checks.clone())
+    let changes_r: Result<Vec<CommitInfo>, AdoError> = .Ok(none_commits.clone())
+    let turns_r: Result<Vec<Iteration>, AdoError> = .Ok(none_turns.clone())
+    let items_r: Result<Vec<u32>, AdoError> = .Ok(none_ids.clone())
+    let merge_r: Result<Vec<MergeStrategy>, AdoError> = .Ok(none_strategies.clone())
+    let talk_r: Result<Talk, AdoError> = .Ok(Talk {})
+    let conflicts_r: Result<PrConflicts, AdoError> = .Ok(PrConflicts {})
+    for p in move parts {
+        match move p {
+            OverviewPart.Policies(r) => policies_r = r,
+            OverviewPart.Statuses(r) => status_r = r,
+            OverviewPart.Commits(r) => changes_r = r,
+            OverviewPart.Turns(r) => turns_r = r,
+            OverviewPart.Items(r) => items_r = r,
+            OverviewPart.Merge(r) => merge_r = r,
+            OverviewPart.Talk(r) => talk_r = r,
+            OverviewPart.Conflicts(r) => conflicts_r = r,
+        }
+    }
+    let problems: Vec<str> = []
+    let threads_loaded = talk_r.is_ok()
+    let (talk, e_talk) = pr_keep(talk_r, Talk {})
+    if e_talk is .Some(e) { problems.push(e) }
+    let (turns, e_turns) = pr_keep(turns_r, none_turns.clone())
+    if e_turns is .Some(e) { problems.push(e) }
+    let contributors_loaded = changes_r.is_ok()
+    let (all_commits, e_changes) = pr_keep(changes_r, none_commits.clone())
+    if e_changes is .Some(e) { problems.push(e) }
+    if contributors_loaded {
+        pr.contributors_loaded = true
+        if main_contributor(all_commits) is .Some(c) {
+            pr.main_contributor = c.name.clone()
+            pr.main_contributor_commits = c.commits
+        }
+    }
+    let (policies, e_policies) = pr_keep(policies_r, none_checks.clone())
+    if e_policies is .Some(e) { problems.push(e) }
+    let (status_checks, e_status) = pr_keep(status_r, none_checks.clone())
+    if e_status is .Some(e) { problems.push(e) }
+    let checks_all = policies
+    checks_all.append_move(status_checks)
+    let (ids, e_items) = pr_keep(items_r, none_ids.clone())
+    if e_items is .Some(e) { problems.push(e) }
+    let linked = linked_items(readers, pr.clone(), ids, mut problems)
+    pr.open_threads = open_pr_threads_of(talk.threads)
+    pr.threads_loaded = threads_loaded
+    let last: Option<i64> = match talk.my_last {
+        .Some(t) => millis(t),
+        .None => .None,
+    }
+    let reviewed: Option<u32> = .None
+    if last is .Some(l) {
+        for t in turns {
+            if millis(t.when) is .Some(at) && at <= l {
+                reviewed = match reviewed {
+                    .Some(m) => .Some(if t.id > m { t.id } else { m }),
+                    .None => .Some(t.id),
+                }
+            }
+        }
+    }
+    if !same_text(session.identity.sign_in_name, key.place.account) {
+        problems.push("read with ${session.identity.sign_in_name}; ${key.place.account} could not read it")
+    }
+    let (merge, e_merge) = pr_keep(merge_r, none_strategies.clone())
+    if e_merge is .Some(e) { problems.push(e) }
+    let (conflicts, e_conflicts) = pr_keep(conflicts_r, PrConflicts {})
+    if e_conflicts is .Some(e) { problems.push(e) }
+    let creator = match value_at(value, "createdBy") {
+        .Some(v) => person(v),
+        .None => Person {},
+    }
+    let auto_complete: Option<Person> = .None
+    if value_at(value, "autoCompleteSetBy") is .Some(v) {
+        if v.is_object() { auto_complete = .Some(person(v)) }
+    }
+    let url = pull_page_of(pr.key())
+    PrOverview {
+        pr,
+        status: pr_status(value),
+        description: text_at(value, "description"),
+        creator,
+        url,
+        repo_id: text_at(value, "repository/id"),
+        project_id,
+        head: text_at(value, "lastMergeSourceCommit/commitId"),
+        merge: text_at(value, "mergeStatus"),
+        auto_complete,
+        reviewers: reviewers(value, mine),
+        checks: checks_all,
+        commits: all_commits,
+        iterations: turns,
+        items: linked,
+        strategies: merge,
+        threads: talk.threads,
+        conflicts,
+        my_last: talk.my_last,
+        reviewed,
+        reader: session.identity.sign_in_name.clone(),
+        notes: problems,
+    }
+}
+
+/// Threads that are still open.
+priv fn open_pr_threads_of(threads: Vec<PrThread>) -> u32 {
+    let n: u32 = 0
+    for t in threads { if t.is_open() { n += 1 } }
+    n
+}
+
+/// The detail of a pull request between two iterations, from an older one on the left to a newer one.
+pub fn load_compare(found: Import, pr: PullRequest, from: u32, to: u32, limits: Limits) -> PrDetail needs { Web, std.tasks.Tasks } fails { Problem } {
+    if from >= to { fail problem("Choose an older iteration on the left.") }
+    pr_detail(found, pr, .Some((from, to)), limits)?
+}
+
+/// The overview of one pull request. Same as `load_overview`, named for the dispatch.
+pub fn load_overview_with(found: Import, key: PrKey) -> PrOverview needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_overview(found, key)?
+}
+
+/// The changes between two iterations of a pull request. Same as `load_compare`, named for the dispatch.
+pub fn load_compare_with(found: Import, pr: PullRequest, from: u32, to: u32, limits: Limits) -> PrDetail needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_compare(found, pr, from, to, limits)?
+}
+
+/// The contributors of each pull request. Same as `load_contributors`, named for the dispatch.
+pub fn load_contributors_with(found: Import, keys: [PrKey]) -> Vec<ContributorReply> needs { Web, std.tasks.Tasks } {
+    load_contributors(found, keys)
+}
+
+/// The repositories of a project. Same as `load_repos`, named for the dispatch.
+pub fn load_repos_with(found: Import, place: Project) -> Vec<Repo> needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_repos(found, place)?
+}
+
+/// The branches of one repository. Same as `load_branches`, named for the dispatch.
+pub fn load_branches_with(found: Import, place: Project, repo: str, wanted: str) -> Vec<Branch> needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_branches(found, place, repo, wanted)?
+}
+
+/// The builds of a pull request. Same as `load_builds`, named for the dispatch.
+pub fn load_builds_with(found: Import, key: PrKey) -> Vec<BuildInfo> needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_builds(found, key)?
+}

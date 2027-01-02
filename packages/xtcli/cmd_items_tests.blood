@@ -1,0 +1,428 @@
+namespace xtcli
+
+// Tests of the `item` commands, in process: each command runs with a fake web, a desk of one connection and
+// folders in a temporary folder, so no real account, token or server is used. The Rust cases without a network
+// are here too (`cli_services_tests.blood`: item list, item show, the Azure DevOps only commands).
+
+/// The desk of a test: it holds the connections and routes that it is given, and sends the writes with the
+/// connector, as the real desk does once it has signed in. It keeps no book.
+pub layer ItemsTestDesk(move found: core.Import): core.Desk needs { core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } {
+    fn connections() -> core.Import fails { core.Problem } {
+        found.clone()
+    }
+    fn writer(org: str, project: str, code: bool) -> Option<core.Acting> {
+        found.writer(org, project, code)
+    }
+    fn read(read: core.Read) -> core.Data fails { core.Problem } {
+        core.Connector.read(found.clone(), read)?
+    }
+    fn write(write: core.Write, reviewed: i64) -> core.Receipt fails { core.WriteError } {
+        core.Connector.write(found.clone(), write, reviewed)?
+    }
+    fn run(move order: core.Order) -> core.Done fails { core.Trouble } {
+        fail core.Trouble.new("the test desk keeps no book", "")
+    }
+}
+
+/// One PAT of contoso/Alpha for a work account, and one for the code account, with the route that names them.
+priv fn ict_found() -> core.Import {
+    let list: Vec<core.Connection> = []
+    list.push(core.Connection { key: "a-ann", org: "contoso", project: "Alpha", token: core.Secret.new("tok-a"), account: .Some("a@x.com") })
+    list.push(core.Connection { key: "b-bob", org: "contoso", project: "Alpha", token: core.Secret.new("tok-b"), account: .Some("b@x.com") })
+    let routes: Vec<core.Place> = [core.Place { org: "contoso", project: "Alpha", work: .Some("a@x.com"), code: .Some("b@x.com"), confirmed: true }]
+    core.Import { connections: list, problems: [], routes: routes }
+}
+
+/// The JSON of a test text: its single quotes become double quotes.
+priv fn ict_json(text: str) -> str {
+    text.replace("'", "\"")
+}
+
+/// The sign-in of the two PATs of contoso.
+priv fn ict_identity_routes() -> Vec<core.FakeRoute> {
+    let out: Vec<core.FakeRoute> = []
+    out.push(core.FakeRoute { part: "connectionData as tok-a", reply: core.FakeReply { body: ict_json("{'authenticatedUser': {'id': 'id-a', 'providerDisplayName': 'Ann', 'properties': {'Account': {'$$value': 'a@x.com'}}}}") } })
+    out.push(core.FakeRoute { part: "connectionData as tok-b", reply: core.FakeReply { body: ict_json("{'authenticatedUser': {'id': 'id-b', 'providerDisplayName': 'Bob', 'properties': {'Account': {'$$value': 'b@x.com'}}}}") } })
+    out
+}
+
+/// A work item as Azure DevOps sends it (the fields that the lists and the forms read).
+priv fn ict_item(id: u32, kind: str, title: str, state: str, rev: u32) -> str {
+    ict_json("{'id': ${id}, 'rev': ${rev}, 'fields': {'System.TeamProject': 'Alpha', 'System.WorkItemType': '${kind}', 'System.Title': '${title}', 'System.State': '${state}', 'System.AssignedTo': {'displayName': 'Ann Lee', 'uniqueName': 'a@x.com'}}}")
+}
+
+/// The ID list of a query: one item, number 7.
+priv fn ict_wiql() -> str {
+    ict_json("{'workItems': [{'id': 7}]}")
+}
+
+/// The batch read of the item 7 that the query finds.
+priv fn ict_batch() -> str {
+    ict_json("{'value': [${ict_item(7, "Task", "Seven", "New", 3)}]}")
+}
+
+/// The comments of item 7, and the history of its changes.
+priv fn ict_comments() -> str {
+    ict_json("{'comments': [{'id': 1, 'version': 2, 'text': '<p>hi</p>', 'renderedText': '<p>hi</p>', 'format': 'html', 'createdBy': {'id': 'id-a', 'displayName': 'Ann Lee'}, 'createdDate': '2026-02-02T00:00:00Z'}]}")
+}
+
+priv fn ict_updates() -> str {
+    ict_json("{'value': [{'id': 1, 'revisedBy': {'displayName': 'Ann Lee'}, 'revisedDate': '2026-02-01T00:00:00Z', 'fields': {'System.State': {'oldValue': 'New', 'newValue': 'Active'}, 'System.ChangedDate': {'newValue': '2026-02-01T00:00:00Z'}}}]}")
+}
+
+/// The reads of one item: the item, its comments, its history, and the batch of the query.
+priv fn ict_read_routes() -> Vec<core.FakeRoute> {
+    let out: Vec<core.FakeRoute> = []
+    for route in ict_identity_routes() { out.push(route.clone()) }
+    out.push(core.FakeRoute { part: "workitems/7?", reply: core.FakeReply { body: ict_item(7, "Task", "Seven", "Active", 4) } })
+    out.push(core.FakeRoute { part: "workItems/7/comments", reply: core.FakeReply { body: ict_comments() } })
+    out.push(core.FakeRoute { part: "workitems/7/comments", reply: core.FakeReply { body: ict_comments() } })
+    out.push(core.FakeRoute { part: "workItems/7/updates", reply: core.FakeReply { body: ict_updates() } })
+    out.push(core.FakeRoute { part: "workitemsbatch", reply: core.FakeReply { body: ict_batch() } })
+    out.push(core.FakeRoute { part: "_apis/wit/wiql", reply: core.FakeReply { body: ict_wiql() } })
+    out
+}
+
+/// The routes of a test on one item: the given ones first, then the query and the batch that find the item, then
+/// the sign-in of the two PATs.
+priv fn ict_routes(id: u32, extra: [core.FakeRoute]) -> Vec<core.FakeRoute> {
+    let out: Vec<core.FakeRoute> = []
+    out.push(core.FakeRoute { part: "comments/1", reply: core.FakeReply { body: ict_json("{'id': 1, 'version': 2, 'text': '<p>hi</p>', 'createdBy': {'id': 'id-a'}}") } })
+    for r in extra { out.push(r.clone()) }
+    out.push(core.FakeRoute { part: "_apis/wit/wiql", reply: core.FakeReply { body: ict_json("{'workItems': [{'id': ${id}}]}") } })
+    out.push(core.FakeRoute { part: "workitemsbatch", reply: core.FakeReply { body: ict_json("{'value': [${ict_item(id, "Task", "Item", "New", 3)}]}") } })
+    for r in ict_identity_routes() { out.push(r.clone()) }
+    out
+}
+
+/// One `item` command with the desk of the two PATs of contoso/Alpha, and the work account as --account.
+priv fn ict_run(config: str, move routes: Vec<core.FakeRoute>, json: bool, dry: bool, move command: ItemCmd) -> TestRun needs { platform.XtPipe, std.sys.Process, std.os.Libc, platform.XtCred, std.sys.Env, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Problem, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Capture, core.Web.Fake([], move routes), core.Connector.Route, ItemsTestDesk(ict_found()), core.Vault.Fixed(.None) } {
+        let options: Options = Options { org: .Some("contoso"), project: .Some("Alpha"), account: .Some("a@x.com"), json: json, yes: true, dry_run: dry, ..xt_options(config) }
+        let outcome: str = xt_outcome(Context.new(move options)?, Command.Item(move command))?
+        TestRun { outcome: outcome, out: std.sys.Stdio.Capture.stdout_text()?, asked: core.FakeWeb.asked() }
+    }
+}
+
+/// The bodies of the requests with this method, one after another.
+priv fn ict_bodies(asked: [core.HttpRequest], method: core.Method) -> str {
+    let bodies: str = ""
+    for r in asked {
+        if r.method == method {
+            bodies.push((r.body.clone() ?? []).into_str_lossy())
+        }
+    }
+    bodies
+}
+
+/// The number of requests that change something: not a GET, and neither of the reads that are sent with a POST.
+priv fn ict_write_count(asked: [core.HttpRequest]) -> u64 {
+    let count: u64 = 0
+    for r in asked {
+        if !(r.method is .Get) && !r.url.contains("wiql") && !r.url.contains("workitemsbatch") {
+            count += 1
+        }
+    }
+    count
+}
+
+/// `item list` with only a query and a limit.
+priv fn ict_list(move query: Option<str>, top: Option<u64>) -> ItemCmd {
+    ItemCmd.List { query: query, search: .None, mine: false, all: false, open: false, state: [], kind: [], assignee: [], iteration: [], tags: [], top: top }
+}
+
+test "item show prints the item, its fields, comments and notes" {
+    provide { services.Host } {
+        let config = xt_temp("items-show")?
+        let ran = ict_run(config.clone(), ict_read_routes(), false, false, ItemCmd.Show { id: "7" })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Task 7 [Active] Seven")
+        assert ran.out.contains("  org/project: contoso/Alpha")
+        assert ran.out.contains("  assignee: Ann Lee")
+        assert ran.out.contains("comments:")
+        assert ran.out.contains("hi")
+    }
+}
+
+test "item show with --json prints the detail and the form" {
+    provide { services.Host } {
+        let config = xt_temp("items-showjson")?
+        let ran = ict_run(config.clone(), ict_read_routes(), true, false, ItemCmd.Show { id: "7" })?
+        let value = xt_ok(ran)?
+        let data = value.get("data")?
+        assert (data.get("item")?.get("id")?.as_u64() ?? 0) == 7
+        assert (data.get("item")?.get("state")?.as_str() ?? "") == "Active"
+        assert (data.get("fields")?.get("System.Title")?.as_str() ?? "") == "Seven"
+    }
+}
+
+test "item history prints each change with its time and author" {
+    provide { services.Host } {
+        let config = xt_temp("items-history")?
+        let ran = ict_run(config.clone(), ict_read_routes(), false, false, ItemCmd.History { id: "7" })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Ann Lee")
+        assert ran.out.contains("  State: New -> Active")
+    }
+}
+
+test "item history with --json prints the data list of changes" {
+    provide { services.Host } {
+        let config = xt_temp("items-historyjson")?
+        let ran = ict_run(config.clone(), ict_read_routes(), true, false, ItemCmd.History { id: "7" })?
+        assert ran.outcome == ""
+        let value = std.json.Value.parse(ran.out)?
+        assert (value.get("data")?.at(0)?.get("author")?.as_str() ?? "") == "Ann Lee"
+    }
+}
+
+test "item list prints the table of my items" {
+    provide { services.Host } {
+        let config = xt_temp("items-list")?
+        let ran = ict_run(config.clone(), ict_read_routes(), false, false, ict_list(.None, .None))?
+        assert ran.outcome == ""
+        assert ran.out.starts_with("ORG")
+        assert ran.out.contains("Ann Lee")
+        assert ran.out.contains("Seven")
+    }
+}
+
+test "item list with --json prints the item set" {
+    provide { services.Host } {
+        let config = xt_temp("items-listjson")?
+        let ran = ict_run(config.clone(), ict_read_routes(), true, false, ict_list(.None, .Some(1)))?
+        assert ran.outcome == ""
+        let value = std.json.Value.parse(ran.out)?
+        assert value.get("data")?.get("items")?.len() == 1
+        assert (value.get("data")?.get("items")?.at(0)?.get("title")?.as_str() ?? "") == "Seven"
+    }
+}
+
+test "item search prints the items that the words find" {
+    provide { services.Host } {
+        let config = xt_temp("items-search")?
+        let ran = ict_run(config.clone(), ict_read_routes(), false, false, ItemCmd.Search { words: "seven", top: .None })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Seven")
+    }
+}
+
+test "item search with --json prints the data with its rows" {
+    provide { services.Host } {
+        let config = xt_temp("items-searchjson")?
+        let ran = ict_run(config.clone(), ict_read_routes(), true, false, ItemCmd.Search { words: "seven", top: .None })?
+        let value = xt_ok(ran)?
+        assert (value.get("data")?.get("rows")?.at(0)?.at(0)?.as_u64() ?? 0) == 7
+    }
+}
+
+test "item create sends the title and prints the saved item" {
+    provide { services.Host } {
+        let config = xt_temp("items-create")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/$$Task", reply: core.FakeReply { body: ict_json("{'id': 50, 'rev': 1, 'fields': {'System.TeamProject': 'Alpha', 'System.Title': 'New one'}}") } }, core.FakeRoute { part: "workitems/50", reply: core.FakeReply { body: ict_json("{'id': 50, 'rev': 1, 'fields': {'System.TeamProject': 'Alpha', 'System.Title': 'New one'}}") } }]), false, false, ItemCmd.Create { kind: "Task", title: "New one", description: .Some("<p>why</p>"), description_from: NewDescriptionFile { description_file: .None }, parent: .None, assignee: .None, acceptance: .None, estimate: .None, field: [], hyperlink: [] })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Creating Task \"New one\" in contoso/Alpha as a@x.com")
+        let bodies: str = ict_bodies(ran.asked, core.Method.Post)
+        assert bodies.contains("\"path\":\"/fields/System.Title\"")
+        assert bodies.contains("\"value\":\"New one\"")
+    }
+}
+
+test "item create with --dry-run and --json prints the item and sends nothing" {
+    provide { services.Host } {
+        let config = xt_temp("items-createdry")?
+        let ran = ict_run(config.clone(), ict_read_routes(), true, true, ItemCmd.Create { kind: "Task", title: "New one", description: .Some("why"), description_from: NewDescriptionFile { description_file: .None }, parent: .None, assignee: .None, acceptance: .None, estimate: .None, field: [], hyperlink: [] })?
+        assert ran.outcome == ""
+        let value = std.json.Value.parse(ran.out)?
+        assert value.get("data")?.get("dry_run")?.as_bool() ?? false
+        assert (value.get("data")?.get("writing_as")?.as_str() ?? "") == "a@x.com"
+        assert ict_write_count(ran.asked) == 0
+    }
+}
+
+test "item update sends the new state and prints the receipt" {
+    provide { services.Host } {
+        let config = xt_temp("items-update")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }]), false, false, ItemCmd.Update { id: "5", title: .None, state: .Some("Active"), assignee: .None, field: [], parent: .None, no_parent: false, hyperlink: [], link: [] })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Writing as a@x.com to contoso")
+        assert ran.out.contains("  System.State: New -> Active")
+        let bodies: str = ict_bodies(ran.asked, core.Method.Patch)
+        assert bodies.contains("\"path\":\"/fields/System.State\"")
+        assert bodies.contains("\"value\":\"Active\"")
+    }
+}
+
+test "item update with --dry-run and --json prints the review and sends nothing" {
+    provide { services.Host } {
+        let config = xt_temp("items-updatedry")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }]), true, true, ItemCmd.Update { id: "5", title: .Some("Six"), state: .None, assignee: .None, field: [], parent: .None, no_parent: false, hyperlink: [], link: [] })?
+        assert ran.outcome == ""
+        let value = std.json.Value.parse(ran.out)?
+        assert (value.get("data")?.get("review")?.at(0)?.get("new")?.as_str() ?? "") == "Six"
+        assert ict_write_count(ran.asked) == 0
+    }
+}
+
+test "item comment posts the text as a paragraph" {
+    provide { services.Host } {
+        let config = xt_temp("items-comment")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }, core.FakeRoute { part: "/comments", reply: core.FakeReply { body: ict_json("{'id': 8, 'version': 1, 'text': '<p>hi there</p>', 'createdBy': {'id': 'id-a'}}") } }]), false, false, ItemCmd.Comment { id: "5", text: .Some("hi there"), text_from: CommentTextFile { text_file: .None }, html: false })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Comment on item 5 as a@x.com to contoso")
+        assert ran.out.contains("Saved comment 8")
+        let bodies: str = ict_bodies(ran.asked, core.Method.Post)
+        assert bodies.contains("<p>hi there</p>")
+    }
+}
+
+test "item comment with --dry-run sends nothing" {
+    provide { services.Host } {
+        let config = xt_temp("items-commentdry")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }]), false, true, ItemCmd.Comment { id: "5", text: .Some("hi"), text_from: CommentTextFile { text_file: .None }, html: false })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Dry run: Post this comment.")
+        assert ict_write_count(ran.asked) == 0
+    }
+}
+
+test "item edit-comment puts the new text of the comment" {
+    provide { services.Host } {
+        let config = xt_temp("items-editcomment")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }, core.FakeRoute { part: "/comments", reply: core.FakeReply { body: ict_comments() } }]), false, false, ItemCmd.EditComment { id: "5", comment: 1, text: .Some("new words"), text_file: .None })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Edit comment 1 on item 5 as a@x.com")
+        let bodies: str = ict_bodies(ran.asked, core.Method.Patch)
+        assert bodies.contains("new words")
+    }
+}
+
+test "item delete-comment sends a delete for the comment" {
+    provide { services.Host } {
+        let config = xt_temp("items-deletecomment")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }]), false, false, ItemCmd.DeleteComment { id: "5", comment: 1 })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Delete comment 1 on item 5 as a@x.com")
+        assert ran.asked.filter { r => r.method is .Delete }.len() == 1
+    }
+}
+
+test "item delete needs the confirm ID, and a dry run sends nothing" {
+    provide { services.Host } {
+        let config = xt_temp("items-deleteitem")?
+        let routes: Vec<core.FakeRoute> = ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }])
+        let refused = ict_run(config.clone(), routes.clone(), false, false, ItemCmd.Delete { id: "5", confirm: .None })?
+        assert refused.outcome == "deletion needs --confirm 5"
+        let ran = ict_run(config.clone(), routes, false, true, ItemCmd.Delete { id: "5", confirm: .Some(5) })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Delete item 5 \"Item\" from contoso/Alpha to the Recycle Bin as a@x.com")
+        assert ict_write_count(refused.asked) + ict_write_count(ran.asked) == 0
+    }
+}
+
+test "item delete with --confirm sends the delete" {
+    provide { services.Host } {
+        let config = xt_temp("items-deleteyes")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }]), false, false, ItemCmd.Delete { id: "5", confirm: .Some(5) })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Deleted item 5 to the Recycle Bin")
+        assert ran.asked.filter { r => r.method is .Delete }.len() == 1
+    }
+}
+
+test "item restore sends the restore and a dry run sends nothing" {
+    provide { services.Host } {
+        let config = xt_temp("items-restore")?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }]), false, true, ItemCmd.Restore { id: "5" })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Restore item 5 in contoso/Alpha as a@x.com")
+        assert ict_write_count(ran.asked) == 0
+    }
+}
+
+test "item attach uploads the file and links it to the item" {
+    provide { services.Host } {
+        let config = xt_temp("items-attach")?
+        let file = std.path.join(config.clone(), "a.png")
+        std.sys.Fs.write_atomic(file.clone(), [112u8, 110u8, 103u8])?
+        let ran = ict_run(config.clone(), ict_routes(5, [core.FakeRoute { part: "workitems/5?", reply: core.FakeReply { body: ict_item(5, "Task", "Five", "New", 3) } }, core.FakeRoute { part: "attachments?", reply: core.FakeReply { body: ict_json("{'url': 'https://dev.azure.com/contoso/Alpha/_apis/wit/attachments/9'}") } }]), false, false, ItemCmd.Attach { id: "5", file: [std.path.OsPath.from_str(file.clone())] })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Attach a.png (3 bytes)")
+        assert ran.out.contains("Attaching to item 5 as a@x.com")
+        let uploads: u64 = 0
+        for r in ran.asked {
+            if r.method is .Post && r.url.contains("fileName=a.png") {
+                uploads += 1
+                assert (r.body.clone() ?? []).len() == 3
+            }
+        }
+        assert uploads == 1
+    }
+}
+
+test "item download writes the attachment to the file" {
+    provide { services.Host } {
+        let config = xt_temp("items-download")?
+        let out = std.path.join(config.clone(), "out.png")
+        let ran = ict_run(config.clone(), ict_routes(7, [core.FakeRoute { part: "workitems/7?", reply: core.FakeReply { body: ict_json("{'id': 7, 'rev': 4, 'fields': {'System.TeamProject': 'Alpha', 'System.WorkItemType': 'Task', 'System.Title': 'Seven', 'System.State': 'Active'}, 'relations': [{'rel': 'AttachedFile', 'url': 'https://dev.azure.com/contoso/_apis/wit/attachments/0f0f0f0f-0000-1111-2222-333333333333', 'attributes': {'name': 'a.png', 'resourceSize': 3}}]}") } }, core.FakeRoute { part: "attachments/0f0f0f0f", reply: core.FakeReply { body: "png" } }]), false, false, ItemCmd.Download { id: "7", name: .None, out: .Some(std.path.OsPath.from_str(out.clone())) })?
+        assert ran.outcome == ""
+        assert ran.out.contains("Downloaded a.png to ${out}")
+        assert std.sys.Fs.read(out)? == std.bytes.of_str("png")
+    }
+}
+
+test "item download with --json prints the bytes as base64" {
+    provide { services.Host } {
+        let config = xt_temp("items-downloadjson")?
+        let ran = ict_run(config.clone(), ict_routes(7, [core.FakeRoute { part: "workitems/7?", reply: core.FakeReply { body: ict_json("{'id': 7, 'rev': 4, 'fields': {'System.TeamProject': 'Alpha', 'System.WorkItemType': 'Task', 'System.Title': 'Seven', 'System.State': 'Active'}, 'relations': [{'rel': 'AttachedFile', 'url': 'https://dev.azure.com/contoso/_apis/wit/attachments/0f0f0f0f-0000-1111-2222-333333333333', 'attributes': {'name': 'a.png', 'resourceSize': 3}}]}") } }, core.FakeRoute { part: "attachments/0f0f0f0f", reply: core.FakeReply { body: "png" } }]), true, false, ItemCmd.Download { id: "7", name: .Some("A.PNG"), out: .None })?
+        assert ran.outcome == ""
+        let value = std.json.Value.parse(ran.out)?
+        assert (value.get("data")?.get("content_base64")?.as_str() ?? "") == "cG5n"
+        assert (value.get("data")?.get("name")?.as_str() ?? "") == "a.png"
+    }
+}
+
+test "item list without an account of the organization says so" {
+    provide { services.Host } {
+        let config = xt_temp("items-noaccount")?
+        let options: Options = Options { org: .Some("github:octo/web"), project: .None, ..xt_options(config.clone()) }
+        let ran = xt_run(config, [], .None, options, Command.Item(ict_list(.None, .None)))?
+        assert ran.outcome == "no account has a token for github:octo/web"
+    }
+}
+
+test "item list for contoso without an account names the project" {
+    provide { services.Host } {
+        let config = xt_temp("items-nopat")?
+        let options: Options = Options { org: .Some("contoso"), project: .Some("Alpha"), ..xt_options(config.clone()) }
+        let ran = xt_run(config, [], .None, options, Command.Item(ict_list(.None, .None)))?
+        assert ran.outcome == "no account has a PAT for contoso/Alpha"
+    }
+}
+
+test "item list with --query on GitHub says that Azure DevOps only" {
+    provide { services.Host } {
+        let config = xt_temp("items-azureonly")?
+        let options: Options = Options { org: .Some("github:octo/web"), project: .None, ..xt_options(config.clone()) }
+        let ran = xt_run(config, [], .None, options, Command.Item(ict_list(.Some("SELECT [System.Id] FROM WorkItems"), .None)))?
+        assert ran.outcome == "this command works with Azure DevOps only, and octo/web is on GitHub"
+    }
+}
+
+test "item show names what it cannot find" {
+    provide { services.Host } {
+        let config = xt_temp("items-wrongid")?
+        let options: Options = Options { org: .Some("contoso"), project: .Some("Alpha"), account: .Some("a@x.com"), yes: true, ..xt_options(config.clone()) }
+        let ran = xt_run(config, [], .None, options, Command.Item(ItemCmd.Show { id: "words" }))?
+        assert ran.outcome == "words is not a work item ID or URL"
+    }
+}
+
+test "a wrong --org address is refused before any command runs" {
+    provide { services.Host } {
+        let config = xt_temp("items-wrongorg")?
+        let base: Options = Options { org: .Some("github:octo"), ..xt_options(config) }
+        let message: str = try { let made = Context.new(base)?; Context.close(move made); "" } catch { core.Problem { text } => text }
+        assert message.starts_with("--org: Use owner/repository")
+    }
+}

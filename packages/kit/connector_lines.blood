@@ -1,0 +1,165 @@
+/// The lines of a board: curves, rounded elbows, dashes and arrowheads. The geometry is plain points;
+/// `draw_*` paints them on a `ui.canvas.Ctx` as line segments of `CONNECTOR_WIDTH`.
+namespace kit
+
+/// The stroke of a connector in points.
+pub const CONNECTOR_WIDTH: f32 = 1.5
+/// The length of an arrowhead barb in points.
+pub const CONNECTOR_HEAD: f32 = 6.0
+/// The dash and the gap of a dashed connector in points.
+pub const CONNECTOR_DASH_ON: f32 = 5.0
+pub const CONNECTOR_DASH_OFF: f32 = 4.0
+
+/// Whether a connector ends in an arrowhead.
+@derive(Eq, Show, Copy)
+pub enum ConnectorEnd { Plain, Arrow }
+
+/// The distance between two points.
+@budget(max_heap_allocs: 0)
+pub fn connector_gap(a: ui.canvas.Pt, b: ui.canvas.Pt) -> f32 {
+    ui.canvas.Pt.dist(a, b)
+}
+
+/// The point a fraction `t` of the way from `a` to `b`.
+@budget(max_heap_allocs: 0)
+pub fn connector_mix(a: ui.canvas.Pt, b: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+/// A cubic curve that leaves `a` and reaches `b` horizontally, in 25 points.
+pub fn connector_curve(a: ui.canvas.Pt, b: ui.canvas.Pt) -> Vec<ui.canvas.Pt> {
+    let reach = (b.x - a.x) * 0.5
+    let c = ui.canvas.Pt.new(a.x + reach, a.y)
+    let d = ui.canvas.Pt.new(b.x - reach, b.y)
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..=24 {
+        let t = i.to_f32() / 24.0
+        let p = connector_mix(a, c, t)
+        let q = connector_mix(c, d, t)
+        let r = connector_mix(d, b, t)
+        out.push(connector_mix(connector_mix(p, q, t), connector_mix(q, r, t), t))
+    }
+    out
+}
+
+/// A line through `corners` with round elbows of `radius`, limited to half of each side.
+pub fn connector_elbow(corners: [ui.canvas.Pt], radius: f32) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    if corners.len() == 0 { return out }
+    out.push(corners[0])
+    let n = corners.len()
+    let i: u64 = 0
+    while i + 2 < n {
+        let a = corners[i]
+        let b = corners[i + 1]
+        let c = corners[i + 2]
+        let before = connector_gap(a, b)
+        let after = connector_gap(b, c)
+        if before > std.f32.EPSILON && after > std.f32.EPSILON {
+            let r = std.f32.min(radius, std.f32.min(before / 2.0, after / 2.0))
+            let from = connector_mix(b, a, r / before)
+            let to = connector_mix(b, c, r / after)
+            for k in 0..=8 {
+                let t = k.to_f32() / 8.0
+                out.push(connector_mix(connector_mix(from, b, t), connector_mix(b, to, t), t))
+            }
+        }
+        i = i + 1
+    }
+    if n > 1 { out.push(corners[n - 1]) }
+    out
+}
+
+/// The two barbs of an arrowhead at the tip of `line`, 35 degrees to each side of the last
+/// direction. `.None` for a line without a direction.
+pub fn connector_barbs(line: [ui.canvas.Pt]) -> Option<(ui.canvas.Pt, ui.canvas.Pt)> {
+    let n = line.len()
+    if n < 2 { return .None }
+    let tip = line[n - 1]
+    let k: u64 = n
+    let found = false
+    let b = tip
+    while k > 0 && !found {
+        k = k - 1
+        if connector_gap(line[k], tip) > 0.5 {
+            b = line[k]
+            found = true
+        }
+    }
+    if !found { return .None }
+    let angle = std.f64.atan2((tip.y - b.y).to_f64(), (tip.x - b.x).to_f64()).to_f32()
+    let a = ui.canvas.Pt.new(tip.x - kit.CONNECTOR_HEAD * (angle + 0.61).cos(), tip.y - kit.CONNECTOR_HEAD * (angle + 0.61).sin())
+    let c = ui.canvas.Pt.new(tip.x - kit.CONNECTOR_HEAD * (angle - 0.61).cos(), tip.y - kit.CONNECTOR_HEAD * (angle - 0.61).sin())
+    .Some((a, c))
+}
+
+/// The stroke of every connector: 1.5 points with round ends, so that the segments of a bend join.
+pub fn connector_stroke(ink: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width: kit.CONNECTOR_WIDTH, ink, caps: ui.CAP_ROUND }
+}
+
+/// Paints a polyline as segments in `ink`.
+pub fn connector_polyline(mut c: ui.canvas.Ctx, line: [ui.canvas.Pt], ink: ui.Color) {
+    let n = line.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        ui.canvas.Ctx.line(mut c, line[i], line[i + 1], kit.connector_stroke(ink))
+        i = i + 1
+    }
+}
+
+/// Paints a connector: its line and, for an arrow, the barbs at the tip.
+pub fn connector_solid(mut c: ui.canvas.Ctx, line: [ui.canvas.Pt], end: kit.ConnectorEnd, ink: ui.Color) {
+    kit.connector_polyline(mut c, line, ink)
+    if end == kit.ConnectorEnd.Arrow {
+        if kit.connector_barbs(line) is .Some((a, b)) {
+            let tip = line[line.len() - 1]
+            kit.connector_polyline(mut c, [a, tip, b], ink)
+        }
+    }
+}
+
+/// The drawn parts of one segment of a dashed line, as fractions of its `length`. `at` is the length of
+/// the line before the segment, and it moves past the segment.
+fn connector_dashes(length: f32, mut at: f32, draw: |f32, f32| -> ()) {
+    let period = kit.CONNECTOR_DASH_ON + kit.CONNECTOR_DASH_OFF
+    let done: f32 = 0.0
+    while done < length {
+        let phase = std.f32.rem_euclid(at, period)
+        let drawn = phase < kit.CONNECTOR_DASH_ON
+        let left = if drawn { kit.CONNECTOR_DASH_ON - phase } else { period - phase }
+        let step = std.f32.min(std.f32.max(left, 0.01), length - done)
+        if drawn { draw(done / length, (done + step) / length) }
+        done = done + step
+        at = at + step
+    }
+}
+
+/// Paints a dashed connector with an arrowhead: the way back in a loop.
+pub fn connector_dashed(mut c: ui.canvas.Ctx, line: [ui.canvas.Pt], ink: ui.Color) {
+    let n = line.len()
+    let at: f32 = 0.0
+    let i: u64 = 0
+    while i + 1 < n {
+        let a = line[i]
+        let b = line[i + 1]
+        kit.connector_dashes(kit.connector_gap(a, b), mut at, |from: f32, to: f32| {
+            ui.canvas.Ctx.line(mut c, kit.connector_mix(a, b, from), kit.connector_mix(a, b, to), kit.connector_stroke(ink))
+        })
+        i = i + 1
+    }
+    if kit.connector_barbs(line) is .Some((a, b)) {
+        let tip = line[n - 1]
+        kit.connector_polyline(mut c, [a, tip, b], ink)
+    }
+}
+
+/// The anchor points of a rectangle `x, y, w, h`: left, right, top and foot (bottom) middles.
+@budget(max_heap_allocs: 0)
+pub fn connector_left(x: f32, y: f32, w: f32, h: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y + h / 2.0) }
+@budget(max_heap_allocs: 0)
+pub fn connector_right(x: f32, y: f32, w: f32, h: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x + w, y + h / 2.0) }
+@budget(max_heap_allocs: 0)
+pub fn connector_top(x: f32, y: f32, w: f32, h: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x + w / 2.0, y) }
+@budget(max_heap_allocs: 0)
+pub fn connector_foot(x: f32, y: f32, w: f32, h: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x + w / 2.0, y + h) }

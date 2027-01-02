@@ -1,0 +1,512 @@
+/// Shows what others change in Azure DevOps a few seconds after they do it, without a sync by hand.
+namespace gui
+
+/// While you look at the window. A look at the work items is one small request for each PAT.
+priv const LIVE_NEAR: i64 = 2_000
+
+/// Another window has the focus. This one may still be in view, beside the browser.
+priv const LIVE_BESIDE: i64 = 5_000
+
+priv const LIVE_BESIDE_FOR: i64 = 600_000
+
+/// Not used for some time: only for notifications.
+priv const LIVE_FAR: i64 = 30_000
+
+/// The pull request lists are larger, so they are read less often.
+priv const LIVE_PRS_EVERY: i64 = 8_000
+
+/// Azure DevOps lists pull requests without their comments. Each look reads the threads of some of them.
+priv const LIVE_TALKS: u64 = 12
+
+priv const LIVE_AFTER_ERROR: i64 = 10_000
+priv const LIVE_LIST_AGAIN: i64 = 30_000
+priv const LIVE_LONGEST_WAIT: i64 = 3_600_000
+priv const LIVE_AFTER_REFUSAL: i64 = 300_000
+
+/// A change that was saved while the last look ran can carry a slightly older time.
+priv const LIVE_OVERLAP: i64 = 10_000
+
+priv const LIVE_FIRST_LOOK: i64 = 300_000
+
+/// One PAT on one organization. Each has its own clock and its own trouble.
+@derive(Copy)
+pub struct Reader {
+    /// The newest change that was seen, by the clock of the server.
+    pub since: Option<i64> = .None
+    /// Not asked before this time.
+    pub hold: i64 = 0
+    /// The part of `hold` that a return to the window does not end: a refusal, or a request to wait.
+    pub firm: i64 = 0
+    /// The server asked to wait until then.
+    pub slow: i64 = 0
+    pub items_hold: i64 = 0
+}
+
+pub struct Live {
+    /// A host does this work. Off in the demo.
+    pub loader: bool = false
+    /// Reads the work item lists, without the pull requests.
+    /// A host does this work. Off in the demo.
+    pub lister: bool = false
+    pub asked: bool = false
+    pub asked_at: i64 = 0
+    /// Since when another window has the focus.
+    pub away: Option<i64> = .None
+    pub next: i64 = 0
+    pub prs_next: i64 = 0
+    pub readers: Map<str, Reader> = Map.new()
+    pub items: Map<str, u32> = Map.new()
+    /// State and person of changed items that are not in the lists.
+    pub strangers: Map<str, (str, str)> = Map.new()
+    /// Items that are read once more, because the reply was old.
+    pub again: Set<str> = Set.new()
+    /// The marks of the pull requests of each organization.
+    pub prs: Map<str, Map<str, u64>> = Map.new()
+    pub talks: Map<str, u64> = Map.new()
+    pub turn: u64 = 0
+    pub relist: bool = false
+    pub relist_items: bool = false
+    pub listing: bool = false
+    pub list_after: i64 = 0
+    /// The open pull request changed and is not read again yet.
+    pub reread: bool = false
+    pub home: Option<Vec<(str, u32)>> = .None
+    /// The time of the last timer, so that each look gets one timer and not one for each tick.
+    pub wake: i64 = 0
+}
+
+priv fn same_live_pr(pr: core.PullRequest, org: str, id: u32) -> bool { pr.id == id && core.same_text(pr.org, org) }
+
+priv fn live_pr_name(key: core.PrKey) -> str { core.mark_key(key.place.org, key.id) }
+
+/// The vote that the server has for the open pull request.
+priv fn live_sent_vote(s: App) -> core.Vote {
+    match s.open_pr {
+        .Some(pr) => pr.my_vote ?? .NoVote,
+        .None => .NoVote,
+    }
+}
+
+/// Looks at once when you come back to the window.
+pub fn App.look_live(mut s: App, focused: bool, mut tx: Tx) {
+    s.live.away = if focused { .None } else { .Some(tx.now) }
+    if !focused { return }
+    s.live.next = 0
+    s.live.prs_next = 0
+    s.live.readers.for_each_mut { _name, mut r => r.hold = r.firm }
+    // You can come back from the settings of the system.
+    if s.dash.notifier { tx.run(.CheckBanners) }
+}
+
+/// Another window has the focus.
+pub fn App.is_away(s: App) -> bool { s.live.away.is_some() }
+
+/// After a change of the accounts, each PAT gets a new try.
+pub fn App.forget_readers(mut s: App, mut _tx: Tx) {
+    s.live.readers.clear()
+    s.live.prs.clear()
+}
+
+/// Azure DevOps asked one of the readers to wait. Large reads that nobody asked for wait too. `now` is `tx.now`.
+pub fn App.is_slowed(s: App, now: i64) -> bool {
+    for r in s.live.readers.values_view() { if now < r.slow { return true } }
+    false
+}
+
+priv fn live_held(s: App, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    s.live.readers.for_each { name, r => if now < r.hold { out.push(name.clone()) } }
+    out
+}
+
+priv fn live_pace(s: App, now: i64) -> i64 {
+    match s.live.away {
+        .None => LIVE_NEAR,
+        .Some(at) => if now - at < LIVE_BESIDE_FOR { LIVE_BESIDE } else { LIVE_FAR },
+    }
+}
+
+pub fn App.tick_live(mut s: App, mut tx: Tx) {
+    if !s.live.loader || !s.keyring.loaded || s.keyring.book.holders.is_empty() || s.loading { return }
+    settle_live(mut s, mut tx)
+    if s.live.asked { return }
+    let now = tx.now
+    if now < s.live.next {
+        if s.live.wake != s.live.next {
+            s.live.wake = s.live.next
+            tx.after((s.live.next - now).to_u64(), .Tick)
+        }
+        return
+    }
+    let ask = live_ask(mut s, now)
+    s.live.asked = true
+    s.live.asked_at = now
+    tx.run(.Pulse(ask))
+}
+
+/// The time when the last reader that waits can be asked for its list. A refused one is not asked.
+priv fn live_wait_end(s: App, now: i64) -> Option<i64> {
+    let end: Option<i64> = .None
+    for r in s.live.readers.values_view() {
+        if now < r.hold && (now < r.slow || now >= r.firm) { end = .Some(std.num.max(end ?? r.hold, r.hold)) }
+    }
+    end
+}
+
+/// Reads that had to wait for another read or for an open dialog.
+priv fn settle_live(mut s: App, mut tx: Tx) {
+    let free = !s.refreshing && !s.live.listing && !s.has_dialog() && !s.is_sending()
+    let now = tx.now
+    let slowed = s.is_slowed(now)
+    if free && s.live.relist && !slowed {
+        s.live.relist = false
+        s.live.relist_items = false
+        drop_live_kept(s, mut tx)
+        s.read_quietly(mut tx)
+    } else if free && s.live.relist_items && now >= s.live.list_after {
+        s.live.relist_items = false
+        drop_live_kept(s, mut tx)
+        if s.live.lister {
+            // A reader that waits is asked for its list when the wait ends.
+            if live_wait_end(s, now) is .Some(end) {
+                s.live.relist_items = true
+                s.live.list_after = std.num.max(end, now + LIVE_LIST_AGAIN)
+            }
+            s.live.listing = true
+            tx.run(.Lists(live_held(s, now)))
+        } else {
+            s.read_quietly(mut tx)
+        }
+    }
+    // An overview that was asked for before the change does not count.
+    if s.live.reread && !s.pr_loading && !is_overview_asked(s) {
+        s.live.reread = false
+        if s.screen == .PrReview { s.need_overview(mut tx) }
+    }
+    if s.live.home.is_some() && !s.is_reading_home() && !s.is_home_held() && !slowed {
+        let changed = std.mem.replace(mut s.live.home, .None) ?? []
+        s.ask_home_about(changed, mut tx)
+    }
+}
+
+priv fn is_overview_asked(s: App) -> bool {
+    let .Some(key) = s.open_key() else { return false }
+    s.library.is_reading(.Overview(key))
+}
+
+priv fn live_ask(mut s: App, now: i64) -> core.PulseAsk {
+    let prs = now >= s.live.prs_next
+    let threads: Vec<core.PrKey> = []
+    if s.screen == .PrReview {
+        if s.open_pr is .Some(pr) { threads.push(pr.key()) }
+    }
+    if prs {
+        s.live.prs_next = now + std.num.max(live_pace(s, now), LIVE_PRS_EVERY)
+        let watched: Vec<core.PrKey> = []
+        if s.dash.data is .Some(data) {
+            for w in data.prs {
+                if w.status is .Active && (w.mine || w.reviewers.any { r => r.me }) { watched.push(w.pr.key()) }
+            }
+        }
+        let from = s.live.turn
+        for step in 0..std.num.min(LIVE_TALKS, watched.len()) {
+            let key = watched[(from + step) % watched.len()].clone()
+            let name = live_pr_name(key)
+            if !(threads.any { t => live_pr_name(t) == name }) { threads.push(key) }
+        }
+        s.live.turn = if watched.is_empty() { 0 } else { (from + LIVE_TALKS) % watched.len() }
+    }
+    let sprint: Option<(str, str)> = .None
+    if s.screen == .Sprint {
+        if s.board.place is .Some(place) {
+            if s.board.sprint is .Some(at) {
+                if s.board.plan.sprints.get_view(at) is .Some(open) { sprint = .Some((place.org.clone(), open.path.clone())) }
+            }
+        }
+    }
+    let since_by: Map<str, str> = Map.new()
+    let skip_items: Vec<str> = []
+    s.live.readers.for_each { name, r =>
+        if r.since is .Some(since) { since_by.insert(name.clone(), core.iso_at(since - LIVE_OVERLAP)) }
+        if now < r.items_hold { skip_items.push(name.clone()) }
+    }
+    let items: Vec<(str, u32)> = []
+    for i in s.items { items.push((i.org.clone(), i.id)) }
+    core.PulseAsk {
+        since: core.iso_at(now - LIVE_FIRST_LOOK)
+        since_by
+        skip: live_held(s, now)
+        skip_items
+        items
+        sprint
+        prs
+        threads
+    }
+}
+
+pub fn App.receive_pulse(mut s: App, move got: Result<core.Pulse, str>, mut tx: Tx) {
+    s.live.asked = false
+    let now = tx.now
+    let pulse = match move got {
+        .Ok(pulse) => pulse,
+        .Err(_) => core.Pulse { failed: true },
+    }
+    s.live.next = now + if pulse.failed { LIVE_AFTER_ERROR } else { live_pace(s, now) }
+    mind_readers(mut s, pulse, now)
+    let items = new_live_items(mut s, pulse.items)
+    let moved: Vec<core.PullRequest> = match pulse.prs {
+        .Some(prs) => new_live_prs(mut s, prs, pulse.whole),
+        .None => [],
+    }
+    let talks = new_live_talks(mut s, pulse.threads)
+    if items.is_empty() && moved.is_empty() && talks.is_empty() {
+        settle_live(mut s, mut tx)
+        return
+    }
+    drop_live_kept(s, mut tx)
+    show_live_items(mut s, items, mut tx)
+    show_live_prs(mut s, moved, talks, mut tx)
+    let changed: Vec<(str, u32)> = []
+    for pr in moved { changed.push((pr.org.clone(), pr.id)) }
+    for t in talks { changed.push((t.key.place.org.clone(), t.key.id)) }
+    if s.live.home is .Some(before) { changed.append_cloned(before) }
+    s.live.home = .Some(changed)
+    settle_live(mut s, mut tx)
+}
+
+/// The reads that follow must not get a reply from before the change.
+priv fn drop_live_kept(s: App, mut tx: Tx) {
+    if s.freshen { tx.run(.Forget) }
+}
+
+priv fn mind_readers(mut s: App, pulse: core.Pulse, now: i64) {
+    // Until a change is seen the start stays where it was, so nothing is skipped after a sleep.
+    let start = s.live.asked_at - LIVE_FIRST_LOOK + LIVE_OVERLAP
+    for (name, newest) in pulse.looked {
+        let reader = s.live.readers.lookup(name) ?? Reader {}
+        let seen = reader.since ?? start
+        reader.since = .Some(std.num.max(newest ?? seen, seen))
+        s.live.readers.insert(name.clone(), reader)
+    }
+    for trouble in pulse.trouble {
+        let asked: i64 = match trouble.retry_after {
+            .Some(wait) => std.num.min(wait.to_i64() * 1000, LIVE_LONGEST_WAIT),
+            .None => 0,
+        }
+        let until = now + std.num.max(asked, if trouble.refused { LIVE_AFTER_REFUSAL } else { LIVE_AFTER_ERROR })
+        let reader = s.live.readers.lookup(trouble.reader) ?? Reader {}
+        if asked > 0 { reader.slow = std.num.max(reader.slow, until) }
+        if trouble.items_only {
+            reader.items_hold = std.num.max(reader.items_hold, until)
+        } else {
+            reader.hold = std.num.max(reader.hold, until)
+            if trouble.refused || asked > 0 { reader.firm = std.num.max(reader.firm, until) }
+        }
+        s.live.readers.insert(trouble.reader.clone(), reader)
+    }
+}
+
+/// The work item lists, read after a change. Everything else stays as it is, also the filter.
+pub fn App.receive_items(mut s: App, move got: Result<core.ItemLists, str>, mut tx: Tx) {
+    s.live.listing = false
+    let lists = match move got {
+        .Ok(lists) => lists,
+        .Err(_) => core.ItemLists { again: true },
+    }
+    if lists.again {
+        s.live.relist_items = true
+        s.live.list_after = std.num.max(s.live.list_after, tx.now + LIVE_LIST_AGAIN)
+    }
+    if lists.items.is_empty() && (lists.again || !lists.missing.is_empty()) { return }
+    let items = lists.items.clone()
+    let here: Set<str> = Set.new()
+    for i in items { let _ = here.insert(core.mark_key(i.org, i.id)) }
+    for at in 0..s.listed {
+        let i = s.items[at].clone()
+        if is_list_missing(lists.missing, i) && !here.contains(core.mark_key(i.org, i.id)) { items.push(i) }
+    }
+    items.sort_by { a, b => b.changed.cmp(a.changed) }
+    let edited = s.edited_keys()
+    s.take_items(items, edited, mut tx)
+    s.show_taken_items(mut tx)
+    s.place_kept(mut tx)
+}
+
+/// The list that this item comes from did not arrive.
+priv fn is_list_missing(missing: [(str, str)], i: core.WorkItem) -> bool {
+    for (org, project) in missing {
+        if core.same_text(org, i.org) && (project.is_empty() || core.same_text(project, i.project)) { return true }
+    }
+    false
+}
+
+/// The items that are newer than what the app has.
+priv fn new_live_items(mut s: App, items: [core.WorkItem]) -> Vec<core.WorkItem> {
+    let out: Vec<core.WorkItem> = []
+    for item in items {
+        let key = core.mark_key(item.org, item.id)
+        let newer = match s.index_of(key) {
+            .Some(at) => s.items[at].rev < item.rev,
+            .None => true,
+        }
+        let seen = s.live.items.replace(key, item.rev)
+        if seen != .Some(item.rev) && newer { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn show_live_items(mut s: App, items: [core.WorkItem], mut tx: Tx) {
+    if items.is_empty() { return }
+    let board = false
+    let lists = false
+    for item in items {
+        let key = core.mark_key(item.org, item.id)
+        let .Some(at) = s.index_of(key) else {
+            // It can only have come into the lists with a new state or a new person.
+            let now = (item.state.clone(), item.assigned_to.clone())
+            if s.live.strangers.lookup(key) != .Some(now.clone()) { lists = true }
+            s.live.strangers.insert(key, now)
+            if s.screen == .Sprint { board = true }
+            continue
+        }
+        // The lists of the server decide which items are yours.
+        if at < s.listed && (s.items[at].assigned_to != item.assigned_to || s.items[at].state != item.state) { lists = true }
+        if s.screen == .Sprint && s.items[at].iteration != item.iteration { board = true }
+        let _ = s.adopt(item.clone(), mut tx)
+        s.reload_open_item(key, mut tx)
+    }
+    if lists {
+        // Another list that waits does not hold this one back.
+        s.live.relist_items = true
+        s.live.list_after = 0
+    }
+    s.refilter(mut tx)
+    s.rebuild_board(mut tx)
+    s.rebuild_results(mut tx)
+    if board && !s.board.loading { s.reload_board(mut tx) }
+}
+
+/// The pull requests that changed. One that is new or gone asks for the lists. `whole` names the
+/// organizations whose list is complete.
+priv fn new_live_prs(mut s: App, prs: [(core.PullRequest, u64)], whole: [str]) -> Vec<core.PullRequest> {
+    let here: Map<str, Map<str, u64>> = Map.new()
+    for org in whole { here.insert(org.clone(), Map.new()) }
+    let moved = false
+    let out: Vec<core.PullRequest> = []
+    for (pr, mark) in prs {
+        let org = pr.org.lower()
+        let name = core.mark_key(pr.org, pr.id)
+        let marks: Map<str, u64> = here.lookup(org) ?? Map.new()
+        marks.insert(name.clone(), mark)
+        here.insert(org.clone(), marks)
+        // The first look at an organization only learns.
+        let .Some(old) = s.live.prs.get_view(org) else { continue }
+        match old.lookup(name) {
+            .Some(was) => if was != mark { out.push(pr.clone()) },
+            .None => moved = true,
+        }
+    }
+    for org in here.keys() {
+        let marks: Map<str, u64> = here.lookup(org) ?? Map.new()
+        let old: Map<str, u64> = s.live.prs.lookup(org) ?? Map.new()
+        if (whole.any { o => o == org }) {
+            for key in old.keys_view() { if !marks.contains(key) { moved = true } }
+            s.live.prs.insert(org.clone(), marks)
+        } else {
+            marks.for_each { key, mark => old.insert(key.clone(), mark) }
+            s.live.prs.insert(org.clone(), old)
+        }
+    }
+    if moved {
+        // Once for each change, also when the lists have to wait.
+        s.live.relist = true
+        if s.live.home.is_none() { s.live.home = .Some([]) }
+    }
+    out
+}
+
+/// The first look at a pull request is compared with what the app shows.
+priv fn new_live_talks(mut s: App, talks: [core.Talked]) -> Vec<core.Talked> {
+    let out: Vec<core.Talked> = []
+    for talk in talks {
+        let moved = match s.live.talks.replace(live_pr_name(talk.key), talk.mark) {
+            .Some(old) => old != talk.mark,
+            .None => is_talk_new(s, talk),
+        }
+        if moved { out.push(talk.clone()) }
+    }
+    out
+}
+
+priv fn is_talk_new(s: App, talk: core.Talked) -> bool {
+    let (org, id) = (talk.key.place.org.clone(), talk.key.id)
+    if s.open_pr is .Some(pr) {
+        if same_live_pr(pr, org, id) { return shows_less(pr, talk) }
+    }
+    for pr in s.prs { if same_live_pr(pr, org, id) { return shows_less(pr, talk) } }
+    false
+}
+
+/// The app shows this pull request with other open threads, or from before the last comment.
+priv fn shows_less(pr: core.PullRequest, talk: core.Talked) -> bool {
+    pr.threads_loaded && (pr.open_threads != talk.open || is_talk_later(talk, pr))
+}
+
+/// A time that cannot be read is before all others.
+priv fn is_talk_later(talk: core.Talked, pr: core.PullRequest) -> bool {
+    let .Some(latest) = core.millis(talk.latest) else { return false }
+    match core.millis(pr.updated) {
+        .Some(shown) => latest > shown,
+        .None => true,
+    }
+}
+
+priv fn take_live_pr(mut pr: core.PullRequest, fresh: core.PullRequest) {
+    pr.title = fresh.title.clone()
+    pr.target_branch = fresh.target_branch.clone()
+    pr.status = fresh.status
+    pr.draft = fresh.draft
+    pr.auto_complete = fresh.auto_complete
+    pr.my_vote = fresh.my_vote
+    pr.required = fresh.required
+    pr.conflicts = fresh.conflicts
+}
+
+priv fn take_live_talk(mut pr: core.PullRequest, talk: core.Talked) {
+    pr.open_threads = talk.open
+    pr.threads_loaded = true
+    if is_talk_later(talk, pr) { pr.updated = talk.latest.clone() }
+}
+
+priv fn show_live_prs(mut s: App, moved: [core.PullRequest], talks: [core.Talked], mut tx: Tx) {
+    if moved.is_empty() && talks.is_empty() { return }
+    let open_moved = false
+    for fresh in moved {
+        let sent = live_sent_vote(s)
+        if s.open_pr is .Some(open) {
+            if same_live_pr(open, fresh.org, fresh.id) {
+                open_moved = true
+                // A vote that you chose and did not send stays.
+                if s.vote == sent { s.vote = fresh.my_vote ?? .NoVote }
+                let next = open.clone()
+                take_live_pr(mut next, fresh)
+                s.open_pr = .Some(next)
+            }
+        }
+        for at in 0..s.prs.len() { if same_live_pr(s.prs[at], fresh.org, fresh.id) { take_live_pr(mut s.prs[at], fresh) } }
+    }
+    for talk in talks {
+        let (org, id) = (talk.key.place.org.clone(), talk.key.id)
+        if s.open_pr is .Some(open) {
+            if same_live_pr(open, org, id) {
+                open_moved = true
+                let next = open.clone()
+                take_live_talk(mut next, talk)
+                s.open_pr = .Some(next)
+            }
+        }
+        for at in 0..s.prs.len() { if same_live_pr(s.prs[at], org, id) { take_live_talk(mut s.prs[at], talk) } }
+    }
+    s.refilter_prs(mut tx)
+    if open_moved && s.screen == .PrReview { s.live.reread = true }
+}

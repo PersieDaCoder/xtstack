@@ -1,0 +1,590 @@
+// What Home and the notifications need: your pull requests with threads and checks, your issues, the issues where
+// somebody named you, and the current milestones. The notes of the Rust code sit behind a mutex; here every read
+// returns its notes, and they are merged in order.
+namespace github
+
+priv const GH_MENTION_DAYS: i64 = 7
+priv const GH_LINKED_CHUNK: u64 = 50
+
+/// The lines for the user and the longest retry that a refusal asked for.
+pub struct GhNotes {
+    pub lines: Vec<str> = []
+    pub retry: Option<u64> = .None
+}
+
+pub fn gh_note_add(move notes: GhNotes, error: core.AdoError, quiet: bool) -> GhNotes {
+    let out = notes
+    if error.retry_after is .Some(r) {
+        out.retry = match out.retry.clone() {
+            .Some(old) => if r > old { Option.Some(r) } else { Option.Some(old) },
+            .None => Option.Some(r),
+        }
+    }
+    let line = core.AdoError.text(error)
+    if !quiet && !out.lines.contains(line.clone()) { out.lines.push(line.clone()) }
+    out
+}
+
+/// The notes of one read, added after the notes of the reads before it.
+pub fn gh_notes_merge(move notes: GhNotes, other: GhNotes) -> GhNotes {
+    let out = notes
+    for line in other.lines.clone() {
+        if !out.lines.contains(line.clone()) { out.lines.push(line.clone()) }
+    }
+    out.retry = match (out.retry.clone(), other.retry) {
+        (.Some(a), .Some(b)) => if a > b { Option.Some(a) } else { Option.Some(b) },
+        (.None, b) => b,
+        (a, .None) => a,
+    }
+    out
+}
+
+/// A repository and the accounts that can sign in for it.
+pub struct GhHome {
+    pub org: str
+    pub hubs: Vec<Hub> = []
+}
+
+/// The work items, mentions and sprints of one repository.
+pub struct GhWork {
+    pub items: Vec<core.ItemWatch> = []
+    pub mentions: Vec<core.ItemWatch> = []
+    pub sprints: Vec<core.CurrentSprint> = []
+}
+
+/// What one repository read for Home.
+pub struct GhHomeRead {
+    pub prs: Vec<core.PrWatch> = []
+    pub state: core.SourceState = .Ok
+    pub work: GhWork = GhWork {}
+    pub notes: GhNotes = GhNotes {}
+}
+
+/// Home: the reads of every organization, with the notes of all of them.
+pub fn gh_load_home(found: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let notes = GhNotes { lines: found.problems.clone(), retry: .None }
+    let (hubs, refused) = gh_sign_in_all(found.connections.clone())
+    for pair in refused.clone() {
+        notes = gh_note_add(notes, pair.1.clone(), false)
+    }
+    let homes: Vec<GhHome> = []
+    for connection in found.connections.clone() {
+        if !homes.any({ h => core.same_text(h.org.clone(), connection.org.clone()) }) {
+            homes.push(GhHome { org: connection.org.clone(), hubs: [] })
+        }
+    }
+    for hub in hubs {
+        let k: u64 = 0
+        while k < homes.len() {
+            if core.same_text(homes[k].org.clone(), hub.connection.org) { break }
+            k += 1
+        }
+        if k < homes.len() && !homes[k].hubs.any({ h => h.is_me(hub.login.clone()) }) {
+            homes[k].hubs.push(hub.clone())
+        }
+    }
+    let me: Vec<core.Me> = []
+    for home in homes.clone() {
+        for hub in home.hubs.clone() {
+            let emails: Vec<str> = []
+            for pair in ask.emails {
+                if hub.is_me(pair.0.clone()) {
+                    let e = pair.1.trim().lower()
+                    if !e.is_empty() { emails.push(e.clone()) }
+                }
+            }
+            if emails.is_empty() { emails.push(hub.login.lower()) }
+            me.push(core.Me { org: home.org.clone(), account: hub.login.clone(), id: hub.login.clone(), emails: emails }.clone())
+        }
+    }
+    let reads: Vec<GhHomeRead> = std.tasks.for_n_bounded(homes.len(), core.WIDTH) { i => gh_home_read(homes[i].clone(), found.clone(), ask.clone(), me.clone()) }
+    let data = core.HomeData { me: me, ..core.HomeData {} }
+    let k: u64 = 0
+    while k < homes.len() {
+        let home = homes[k].clone()
+        let read = reads[k].clone()
+        k += 1
+        let lost: Option<core.SourceState> = .None
+        for pair in refused {
+            if core.same_text(pair.0.org.clone(), home.org) && lost.is_none() {
+                lost = Option.Some(core.SourceState.Failed(core.AdoError.text(pair.1.clone())))
+            }
+        }
+        notes = gh_notes_merge(notes, read.notes.clone())
+        for p in read.prs.clone() { data.prs.push(p.clone()) }
+        for i in read.work.items.clone() { data.items.push(i.clone()) }
+        for m in read.work.mentions.clone() { data.mentions.push(m.clone()) }
+        for s in read.work.sprints.clone() { data.sprints.push(s.clone()) }
+        let accounts: Vec<str> = []
+        for h in home.hubs.clone() { accounts.push(h.login.clone()) }
+        let state = if home.hubs.is_empty() {
+            match lost {
+                .Some(l) => l,
+                .None => core.SourceState.Failed("not signed in"),
+            }
+        } else {
+            read.state.clone()
+        }
+        data.sources.push(core.Source { org: home.org.clone(), accounts: accounts, state: state }.clone())
+    }
+    data.problems = notes.lines.clone()
+    core.HomeLoad { data: data, retry_after: match notes.retry.clone() {
+        .Some(r) => Option.Some(r.to_u32()),
+        .None => Option<u32>.None,
+    } }
+}
+
+priv fn gh_home_read(home: GhHome, found: core.Import, ask: core.HomeAsk, me: Vec<core.Me>) -> GhHomeRead needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let (prs, state, pr_notes) = gh_pulls_of(home.clone(), found.clone(), ask.clone(), me, GhNotes {})
+    let (work, work_notes) = gh_work_of(home.clone(), found, ask, GhNotes {})
+    GhHomeRead { prs: prs, state: state, work: work, notes: gh_notes_merge(pr_notes, work_notes) }
+}
+
+/// The pull requests of one repository, with their marks.
+priv fn gh_pulls_of(home: GhHome, found: core.Import, ask: core.HomeAsk, me: Vec<core.Me>, move notes: GhNotes) -> (Vec<core.PrWatch>, core.SourceState, GhNotes) needs { core.Web, std.tasks.Tasks } {
+    // The accounts chosen for pull requests come first.
+    let hubs: Vec<Hub> = []
+    for h in home.hubs.clone() { if gh_is_chosen(found, h.clone(), true) { hubs.push(h.clone()) } }
+    for h in home.hubs.clone() { if !gh_is_chosen(found, h.clone(), true) { hubs.push(h.clone()) } }
+    let all: Vec<(core.PullRequest, GhExtra, Hub)> = []
+    let state = core.SourceState.Ok
+    let read = false
+    for hub in hubs.clone() {
+        let chosen = gh_is_chosen(found, hub.clone(), true)
+        let any_chosen = hubs.any({ h => gh_is_chosen(found.clone(), h.clone(), true) })
+        if !chosen && any_chosen { continue }
+        let searches = gh_my_open(hub.clone())
+        if ask.include_closed {
+            for s in gh_my_done(hub.clone(), false, "") { searches.push(s.clone()) }
+        } else if !ask.since.is_empty() {
+            for s in gh_my_done(hub.clone(), true, ask.since) { searches.push(s.clone()) }
+        }
+        let got: Result<Vec<(core.PullRequest, GhExtra)>, core.AdoError> = try gh_find(hub.clone(), searches, GhWith { threads: true, commits: false }, "list pull requests")
+        match got {
+            .Ok(pulls) => {
+                read = true
+                for pair in pulls {
+                    if !all.any({ a => a.0.id == pair.0.id }) { all.push((pair.0.clone(), pair.1.clone(), hub.clone())) }
+                }
+            }
+            .Err(error) => {
+                let quiet = core.is_expected(error.clone())
+                state = if quiet { core.SourceState.NoCode } else { core.SourceState.Failed(core.AdoError.text(error.clone())) }
+                notes = gh_note_add(notes, error, quiet)
+            }
+        }
+    }
+    let first_hub: Option<Hub> = if read && !hubs.is_empty() { Option.Some(hubs[0].clone()) } else { .None }
+    let hub = match first_hub {
+        .Some(h) => h,
+        .None => return (gh_no_watches(), state, notes),
+    }
+    if !ask.include_closed {
+        if core.millis(ask.since.clone()) is .Some(since) {
+            // The search takes a day, and the day starts at another moment here.
+            let kept: Vec<(core.PullRequest, GhExtra, Hub)> = []
+            for a in all {
+                let recent = match a.1.closed.clone() {
+                    .None => true,
+                    .Some(c) => match core.millis(c) {
+                        .None => true,
+                        .Some(at) => at >= since,
+                    },
+                }
+                if a.0.status == core.PrStatus.Active || recent { kept.push(a.clone()) }
+            }
+            all = kept
+        }
+    }
+    let here_org = home.org.clone()
+    let gone: Vec<u32> = []
+    for t in ask.marks.tracked() {
+        if core.same_text(t.0.clone(), here_org) && !all.any({ a => a.0.id == t.1 }) { gone.push(t.1) }
+    }
+    if !gone.is_empty() {
+        let got: Result<Vec<(core.PullRequest, GhExtra)>, core.AdoError> = try gh_by_number(hub.clone(), gone)
+        match got {
+            .Ok(pairs) => {
+                for pair in pairs { all.push((pair.0.clone(), pair.1.clone(), hub.clone())) }
+            }
+            .Err(error) => notes = gh_note_add(notes, error, false),
+        }
+    }
+    // Commits are read once for each push.
+    let fresh: Vec<u32> = []
+    for a in all.clone() {
+        let known = gh_old_of(ask, a.0.clone(), home.org) is .Some(o) && o.head == a.1.head && o.pr.contributors_loaded
+        if a.1.commits.is_none() && !known { fresh.push(a.0.id) }
+    }
+    if !fresh.is_empty() {
+        let got: Result<Vec<(u32, Vec<core.CommitInfo>)>, core.AdoError> = try gh_commit_lists(hub.clone(), fresh)
+        match got {
+            .Ok(lists) => {
+                for pair in lists {
+                    let k: u64 = 0
+                    while k < all.len() {
+                        if all[k].0.id == pair.0 {
+                            all[k] = (gh_contribute(all[k].0.clone(), pair.1.clone()), GhExtra { commits: Option.Some(pair.1.clone()), ..all[k].1.clone() }, all[k].2.clone())
+                            break
+                        }
+                        k += 1
+                    }
+                }
+            }
+            .Err(error) => notes = gh_note_add(notes, error, false),
+        }
+    }
+    let emails: Vec<str> = []
+    for m in me {
+        if core.same_text(m.org.clone(), here_org) {
+            for e in m.emails.clone() { emails.push(e.clone()) }
+        }
+    }
+    let watched: Vec<(core.PrWatch, GhNotes)> = std.tasks.for_n_bounded(all.len(), core.WIDTH) { i => gh_watch(all[i].2.clone(), all[i].0.clone(), all[i].1.clone(), gh_old_of(ask.clone(), all[i].0.clone(), home.org.clone()), ask.clone(), emails.clone(), GhNotes {}) }
+    let out: Vec<core.PrWatch> = []
+    for pair in watched {
+        out.push(pair.0.clone())
+        notes = gh_notes_merge(notes, pair.1.clone())
+    }
+    (out, core.SourceState.Ok, notes)
+}
+
+priv fn gh_no_watches() -> Vec<core.PrWatch> { [] }
+
+/// The earlier watch of a pull request in this organization, if Home kept one.
+priv fn gh_old_of(ask: core.HomeAsk, pr: core.PullRequest, org: str) -> Option<core.PrWatch> {
+    match ask.before.clone() {
+        .Some(b) => {
+            for w in b.prs.clone() {
+                if w.pr.id == pr.id && core.same_text(w.pr.org.clone(), org) { return Option.Some(w.clone()) }
+            }
+            .None
+        }
+        .None => Option<core.PrWatch>.None,
+    }
+}
+
+/// One pull request as Home shows it: the reviews, the threads and the checks when they are read.
+priv fn gh_watch(hub: Hub, pr0: core.PullRequest, extra: GhExtra, old: Option<core.PrWatch>, ask: core.HomeAsk, emails: Vec<str>, move notes0: GhNotes) -> (core.PrWatch, GhNotes) needs { core.Web } {
+    let notes = notes0
+    let pr = pr0.clone()
+    let mine = hub.is_me(extra.creator.clone())
+    let pushed: Option<str> = match old.clone() {
+        .Some(o) => o.pushed.clone(),
+        .None => Option<str>.None,
+    }
+    match (extra.commits.clone(), old.clone()) {
+        (.Some(commits), _) => {
+            for c in commits.clone() {
+                if hub.is_me(c.author.clone()) || emails.any({ e => e == c.email.clone() }) { mine = true }
+            }
+            let head_moved = match old.clone() {
+                .Some(o) => o.head != extra.head,
+                .None => false,
+            }
+            if commits.len() > 1 || head_moved { pushed = Option.Some(commits[commits.len() - 1].when.clone()) }
+        }
+        (.None, .Some(o)) => {
+            if o.mine { mine = true }
+            pr.main_contributor = o.pr.main_contributor.clone()
+            pr.main_contributor_commits = o.pr.main_contributor_commits
+            pr.contributors_loaded = o.pr.contributors_loaded && o.head == extra.head
+        }
+        (.None, .None) => {}
+    }
+    let watch = core.PrWatch {
+        status: pr.status,
+        creator: extra.creator.clone(),
+        repo_id: extra.repo_id.clone(),
+        project_id: extra.repo_id.clone(),
+        head: extra.head.clone(),
+        mine: mine,
+        auto_complete: pr.auto_complete,
+        reviewers: extra.reviewers.clone(),
+        checks: match old.clone() { .Some(o) => o.checks.clone(), .None => .None },
+        threads: match old.clone() { .Some(o) => o.threads.clone(), .None => .None },
+        my_last: match old.clone() { .Some(o) => o.my_last.clone(), .None => .None },
+        pushed: pushed,
+        closed: extra.closed.clone(),
+        pr: pr,
+    }
+    let reviewing = extra.reviewed || watch.reviewers.any({ r => r.me })
+    let changed = ask.changed.any({ c => c.1 == watch.pr.id && core.same_text(c.0.clone(), watch.pr.org.clone()) })
+    let read = ask.deep || old.is_none() || changed
+    if watch.status != core.PrStatus.Active || !read || !(mine || reviewing) {
+        return (watch, notes)
+    }
+    let id = watch.pr.id
+    let talk_got: Result<GhTalk, core.AdoError> = try gh_talk_of(hub.clone(), id)
+    match talk_got {
+        .Ok(talk) => {
+            watch.pr.open_threads = gh_talk_open(talk.clone())
+            watch.pr.threads_loaded = true
+            watch.threads = Option.Some(talk.threads.clone())
+            watch.my_last = talk.my_last.clone()
+        }
+        .Err(error) => notes = gh_note_add(notes, error, false),
+    }
+    // That a token may not see the checks is told on the page of the pull request.
+    let checks_got: Result<(Vec<core.Check>, Vec<str>), core.AdoError> = try gh_checks_of(hub.clone(), id)
+    match checks_got {
+        .Ok(pair) => watch.checks = Option.Some(pair.0.clone()),
+        .Err(error) => notes = gh_note_add(notes, error, false),
+    }
+    (watch, notes)
+}
+
+/// The work of one repository: the sprints, the items and the mentions.
+priv fn gh_work_of(home: GhHome, found: core.Import, ask: core.HomeAsk, move notes: GhNotes) -> (GhWork, GhNotes) needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let out = GhWork {}
+    let old_before: Option<core.HomeData> = if !ask.deep || ask.prs_only { ask.before.clone() } else { .None }
+    if old_before is .Some(before) {
+        for s in before.sprints {
+            if core.same_text(s.place.org.clone(), home.org) { out.sprints.push(s.clone()) }
+        }
+    }
+    let hubs: Vec<Hub> = []
+    for h in home.hubs.clone() {
+        if !ask.prs_only && gh_is_chosen(found, h.clone(), false) { hubs.push(h.clone()) }
+    }
+    if !hubs.is_empty() && old_before.is_none() {
+        let first = hubs[0].clone()
+        let got: Result<Vec<GhMilestone>, core.AdoError> = try gh_milestones(first.clone())
+        match got {
+            .Ok(all) => {
+                let today = core.Day.from_iso(core.iso_at(core.now_ms()))
+                let sprints: Vec<core.Sprint> = match today {
+                    .Some(day) => gh_current(all, day),
+                    .None => [],
+                }
+                for s in sprints {
+                    out.sprints.push(core.CurrentSprint { place: first.place(), sprint: s.clone() }.clone())
+                }
+            }
+            .Err(error) => {
+                let quiet = core.is_expected(error.clone())
+                notes = gh_note_add(notes, error, quiet)
+            }
+        }
+    }
+    let now_ms = core.now_ms()
+    let lists: Vec<(Vec<core.ItemWatch>, GhNotes, Result<Vec<std.json.Value>, core.AdoError>)> = std.tasks.for_n_bounded(hubs.len(), core.WIDTH) { i => gh_items_and_mentions(hubs[i].clone(), ask.clone(), now_ms) }
+    let seen: Vec<u32> = []
+    let k: u64 = 0
+    while k < hubs.len() {
+        let hub = hubs[k].clone()
+        let (items, item_notes, mentions) = lists[k].clone()
+        k += 1
+        notes = gh_notes_merge(notes, item_notes.clone())
+        for w in items {
+            if !seen.contains(w.item.id) {
+                seen.push(w.item.id)
+                out.items.push(w.clone())
+            }
+        }
+        // Only for notifications, so a failure makes no noise.
+        let rows: Vec<std.json.Value> = []
+        match mentions {
+            .Ok(list) => rows = list,
+            .Err(error) => notes = gh_note_add(notes, error, true),
+        }
+        let named: Vec<core.ItemWatch> = []
+        for issue in rows {
+            if gh_item_watch(hub, issue) is .Some(w) {
+                if !seen.contains(w.item.id) {
+                    seen.push(w.item.id)
+                    named.push(w.clone())
+                }
+            }
+        }
+        let with = gh_with_comments(hub.clone(), named, ask, GhNotes {})
+        notes = gh_notes_merge(notes, with.1.clone())
+        for w in with.0.clone() {
+            out.mentions.push(core.ItemWatch { category: "", ..w.clone() })
+        }
+    }
+    (out, notes)
+}
+
+/// The open and recently closed items of one reader, and the mentions of the last days.
+priv fn gh_items_and_mentions(hub: Hub, ask: core.HomeAsk, now_ms: i64) -> (Vec<core.ItemWatch>, GhNotes, Result<Vec<std.json.Value>, core.AdoError>) needs { core.Web, std.tasks.Tasks } {
+    let (items, notes) = gh_items_of(hub.clone(), ask.clone(), GhNotes {})
+    let mentions: Result<Vec<std.json.Value>, core.AdoError> = try gh_mentioning(hub.clone(), now_ms - GH_MENTION_DAYS * GH_DAY)
+    (items, notes, mentions)
+}
+
+priv fn gh_item_watch(hub: Hub, issue: std.json.Value) -> Option<core.ItemWatch> {
+    let item = gh_work_item(hub.clone(), issue.clone())?
+    .Some(core.ItemWatch {
+        category: gh_category(item.state.clone()),
+        comments: core.number_at(issue, "/comments") ?? 0,
+        others: .None,
+        prs: .None,
+        screenshot: .None,
+        done: .None,
+        // The lists of GitHub do not say who made the last change.
+        changed_by: .None,
+        item: item,
+    })
+}
+
+/// Your open issues, and those that you closed since the start of the day.
+priv fn gh_items_of(hub: Hub, ask: core.HomeAsk, move notes: GhNotes) -> (Vec<core.ItemWatch>, GhNotes) needs { core.Web, std.tasks.Tasks } {
+    let since = core.millis(ask.since.clone())
+    let since_text = match since {
+        .Some(at) => gh_second(at),
+        .None => "",
+    }
+    let (open, closed) = scope {
+        let closed_task = fork { if since.is_some() { gh_closed_issues(hub.clone(), since_text.clone())? } else { gh_no_issues() } }
+        let open: Result<Vec<std.json.Value>, core.AdoError> = try gh_my_open_issues(hub.clone())
+        let closed = std.tasks.Task.join(move closed_task)
+        (open, closed)
+    }
+    let out: Vec<core.ItemWatch> = []
+    match open {
+        .Ok(rows) => {
+            for issue in rows {
+                if gh_item_watch(hub, issue) is .Some(w) { out.push(w.clone()) }
+            }
+        }
+        .Err(error) => notes = gh_note_add(notes, error, false),
+    }
+    match closed {
+        .Ok(rows) => {
+            for issue in rows {
+                let when = core.text_at(issue.clone(), "/closed_at")
+                if gh_item_watch(hub, issue) is .Some(w) {
+                    if w.item.state == gh_closed() && gh_ge(core.millis(when.clone()), since) {
+                        out.push(core.ItemWatch { done: Option.Some(when), ..w }.clone())
+                    }
+                }
+            }
+        }
+        .Err(error) => notes = gh_note_add(notes, error, false),
+    }
+    let ids: Vec<u32> = []
+    for w in out.clone() { ids.push(w.item.id) }
+    for chunk in gh_chunks(ids.view_of(), GH_LINKED_CHUNK) {
+        let got: Result<Vec<(u32, Vec<core.LinkedPr>)>, core.AdoError> = try gh_home_links(hub, chunk.clone())
+        match got {
+            .Ok(links) => {
+                let m: u64 = 0
+                while m < out.len() {
+                    for pair in links {
+                        if pair.0 == out[m].item.id { out[m] = core.ItemWatch { prs: Option.Some(pair.1.clone()), ..out[m].clone() } }
+                    }
+                    m += 1
+                }
+            }
+            .Err(error) => notes = gh_note_add(notes, error, false),
+        }
+    }
+    let with = gh_with_comments(hub, out, ask, GhNotes {})
+    (with.0, gh_notes_merge(notes, with.1))
+}
+
+priv fn gh_no_issues() -> Vec<std.json.Value> { [] }
+
+/// The issues that you closed since a time.
+priv fn gh_closed_issues(hub: Hub, since: str) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let (owner, _) = Hub.names(hub.clone())
+    gh_issues(hub.clone(), "state=closed&assignee=${core.segment(hub.login.clone())}&since=${since}", "list issues that you closed")?
+}
+
+/// `a >= b` for times that may be missing: nothing is less than nothing, and a time is after nothing.
+priv fn gh_ge(a: Option<i64>, b: Option<i64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x >= y,
+        (.None, .Some(_)) => false,
+        _ => true,
+    }
+}
+
+/// The pull requests that close these issues.
+priv fn gh_home_links(hub: Hub, ids: Vec<u32>) -> Vec<(u32, Vec<core.LinkedPr>)> needs { core.Web } fails { core.AdoError } {
+    let prs = "closedByPullRequestsReferences(first:20,includeClosedPrs:true){nodes{number state closedAt repository{nameWithOwner}}}"
+    let parts = ""
+    for id in ids.clone() {
+        parts = "${parts} i${id}:issue(number:${id}){${prs}}"
+    }
+    let query = "query($$owner:String!,$$name:String!){repository(owner:$$owner,name:$$name){databaseId${parts}}}"
+    let (data, _) = Hub.graph(hub.clone(), query, [], [], "read linked pull requests")?
+    let out: Vec<(u32, Vec<core.LinkedPr>)> = []
+    for id in ids {
+        if core.value_at(data, "/repository/i${id}/closedByPullRequestsReferences/nodes") is .Some(found_nodes) {
+            let rows: Vec<core.LinkedPr> = []
+            for node in core.list_at(found_nodes.to_owned(), "") {
+                let org = "github:${core.text_at(node.clone(), "/repository/nameWithOwner")}"
+                if core.number_at(node.clone(), "/number") is .Some(n) {
+                    let closed = match core.value_at(node.clone(), "/closedAt") {
+                        .Some(c) => c.as_str(),
+                        .None => Option<str>.None,
+                    }
+                    rows.push(core.LinkedPr {
+                        org: if core.same_text(org.clone(), hub.connection.org) { hub.connection.org.clone() } else { org },
+                        id: n,
+                        status: Option.Some(gh_status(node.clone())),
+                        closed: closed,
+                    })
+                }
+            }
+            out.push((id, rows).clone())
+        }
+    }
+    out
+}
+
+/// Reads the comments of an issue only when there are more than before.
+priv fn gh_with_comments(hub: Hub, items: Vec<core.ItemWatch>, ask: core.HomeAsk, move notes: GhNotes) -> (Vec<core.ItemWatch>, GhNotes) needs { core.Web, std.tasks.Tasks } {
+    let before: Vec<core.ItemWatch> = []
+    if ask.before.clone() is .Some(b) {
+        for w in b.items.clone() { before.push(w.clone()) }
+        for w in b.mentions.clone() { before.push(w.clone()) }
+    }
+    let reads: Vec<(Option<Vec<core.Said>>, Option<core.AdoError>)> = std.tasks.for_n_bounded(items.len(), core.WIDTH) { i => gh_others_for(hub.clone(), ask.clone(), before.clone(), items[i].clone()) }
+    let out: Vec<core.ItemWatch> = []
+    let k: u64 = 0
+    while k < items.len() {
+        let pair = reads[k].clone()
+        match pair.1.clone() {
+            .Some(e) => notes = gh_note_add(notes, e, false),
+            .None => {}
+        }
+        out.push(core.ItemWatch { others: pair.0.clone(), ..items[k].clone() })
+        k += 1
+    }
+    (out, notes)
+}
+
+/// The comments of one item that Home reads, or nothing when the count did not grow.
+priv fn gh_others_for(hub: Hub, ask: core.HomeAsk, before: Vec<core.ItemWatch>, watch: core.ItemWatch) -> (Option<Vec<core.Said>>, Option<core.AdoError>) needs { core.Web } {
+    let org = watch.item.org.clone()
+    let id = watch.item.id
+    for old in before {
+        if old.item.id == id && core.same_text(old.item.org.clone(), org) {
+            if old.comments == watch.comments && old.others.is_some() { return (old.others.clone(), .None) }
+            break
+        }
+    }
+    // The first look at a repository only learns how many comments there are.
+    let known = core.Marks.comment_count(ask.marks.clone(), org.clone(), id)
+    let should = match known {
+        .Some(k) => watch.comments > k,
+        .None => watch.comments > 0 && core.Marks.knows(ask.marks.clone(), org.clone()),
+    }
+    if !should { return (.None, .None) }
+    let got: Result<Vec<core.ItemComment>, core.AdoError> = try gh_item_comments(hub.clone(), id, watch.comments)
+    match got {
+        .Ok(comments) => {
+            let said: Vec<core.Said> = []
+            for c in comments {
+                if !c.mine {
+                    said.push(core.Said { when: c.when.clone(), mentions_me: gh_mentions_me(hub, c.clone()), by: c.author.name.clone() })
+                }
+            }
+            (Option.Some(said), .None)
+        }
+        .Err(error) => (.None, Option.Some(error)),
+    }
+}

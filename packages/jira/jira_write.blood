@@ -1,0 +1,657 @@
+/// Changes in Jira. Each one reads the issue again first, and sends every request once. Jira has no single request for
+/// fields, state and sprint. The fields go first. When a later request fails, the error says what is saved already, and
+/// counts as not certain, so nobody sends it all again.
+namespace jira
+
+priv const JIRA_NOTHING: str = ". Nothing was written"
+priv const JIRA_LOOKED: u64 = 50
+
+/// The change of one issue in Jira, or the reason why it is refused.
+pub fn jira_write(found: core.Import, write: core.Write, reviewed: i64) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    if core.now_ms() - reviewed > core.REVIEW_LIFETIME_MS { fail core.WriteError.Expired }
+    match write {
+        core.Write.Update(patch) => {
+            core.plan_checked(try core.ItemPatch.check_shape(patch.clone()))?
+            let s = jira_pen(found.clone(), patch.place.clone())?
+            let sent = jira_send(s, patch.clone())?
+            core.Receipt.Item { item: sent.0, notes: sent.1 }
+        },
+        core.Write.UpdateMany { patches, before } => jira_update_many(found.clone(), patches.clone(), before.clone())?,
+        core.Write.Create { place, items, before } => {
+            let s = jira_pen(found.clone(), place.clone())?
+            jira_create(s, items.clone(), before.clone())?
+        },
+        core.Write.Comment { spot, html } => {
+            let s = jira_pen(found.clone(), spot.place.clone())?
+            jira_add_comment(s, spot.clone(), html.clone())?
+        },
+        core.Write.EditComment { spot, comment, version, html } => {
+            let s = jira_pen(found.clone(), spot.place.clone())?
+            jira_edit_comment(s, spot.clone(), comment, version, html.clone())?
+        },
+        core.Write.DeleteComment { spot, comment } => {
+            let s = jira_pen(found.clone(), spot.place.clone())?
+            jira_my_comment(s.clone(), spot.clone(), comment)?
+            let path = jira_comment_path(s.clone(), spot.clone(), comment)
+            jira_write_or_fail(s.clone(), core.Method.Delete, path, .None, "delete comment")?
+            core.Receipt.Gone(comment)
+        },
+        // The app promises that a deleted item can come back. In Jira it is gone for good.
+        core.Write.Delete { .. } => fail jira_setup("Jira has no Recycle Bin: a deleted issue cannot come back. Delete it in Jira if you are sure."),
+        core.Write.Restore(_) => fail jira_setup("Jira has no Recycle Bin: a deleted issue cannot come back. Delete it in Jira if you are sure."),
+        core.Write.UploadFile { .. } => fail jira_setup(core.has_no(provider(), "file upload")),
+        core.Write.AttachFiles { .. } => fail jira_setup(core.has_no(provider(), "file upload")),
+        _ => fail jira_setup(core.has_no(provider(), "pull requests")),
+    }
+}
+
+/// The site with the account of the place. No other account writes instead.
+priv fn jira_pen(found: core.Import, place: core.Project) -> Site needs { core.Web } fails { core.WriteError } {
+    match found.writer(place.org.clone(), place.project.clone(), false) {
+        .Some(acting) => {
+            if !acting.account.eq_ignore_ascii_case(place.account.clone()) {
+                fail core.WriteError.from_plan(core.PlanError.WrongAccount { project: place.project.clone(), account: acting.account.clone() })
+            }
+        },
+        .None => {},
+    }
+    let mine: Option<core.Connection> = .None
+    for c in found.connections.clone() {
+        let account_ok = match c.account.clone() {
+            .Some(a) => a.eq_ignore_ascii_case(place.account),
+            .None => false,
+        }
+        if mine.is_none() && c.org.eq_ignore_ascii_case(place.org) && account_ok { mine = .Some(c.clone()) }
+    }
+    let connection = match mine {
+        .Some(c) => c,
+        .None => {
+            let error = core.AdoError {
+                operation: "find the token",
+                hint: "this account has no token for this project. Add it in Accounts. Nothing was written",
+                org: core.org_name(place.org.clone()),
+                ..core.no_account(place.clone())
+            }
+            fail core.WriteError.from_ado(error)
+        },
+    }
+    match try site_open(connection) {
+        .Ok(s) => s,
+        .Err(e) => fail core.WriteError.from_ado(e),
+    }
+}
+
+/// The shape of the site, with its errors as write errors.
+priv fn jira_shape_of(s: Site) -> Shape needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    match try site_shape(s) {
+        .Ok(sh) => sh,
+        .Err(e) => fail core.WriteError.from_ado(e),
+    }
+}
+
+priv fn jira_unreadable(s: Site, operation: str, hint: str) -> core.WriteError {
+    core.WriteError.from_ado(s.client.error(core.ErrorKind.Unexpected, operation, hint))
+}
+
+/// The issue as it is now, with its work item. An issue that cannot be read is an error.
+priv fn jira_read_issue(s: Site, shape: Shape, id: u32) -> (std.json.Value, core.WorkItem) needs { core.Web } fails { core.WriteError } {
+    let issue = match try site_issue(s.clone(), id) {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.from_ado(e),
+    }
+    match jira_work_item(s.clone(), shape.clone(), issue.clone()) {
+        .Some(item) => (issue, item),
+        .None => fail jira_unreadable(s.clone(), "read issue", "the reply has no issue"),
+    }
+}
+
+/// The issue after a change. The change is there, so an error here is not a refusal.
+priv fn jira_reread(s: Site, shape: Shape, id: u32) -> (std.json.Value, core.WorkItem) needs { core.Web } fails { core.WriteError } {
+    let read: Result<(std.json.Value, core.WorkItem), core.WriteError> = try jira_read_issue(s.clone(), shape.clone(), id)
+    match read {
+        .Ok(v) => v,
+        .Err(core.WriteError.Ado(e)) => {
+            let hint = "saved, but the issue could not be read after it: ${e.hint}"
+            fail core.WriteError.from_ado(core.AdoError { hint, unsure: true, ..e })
+        },
+        .Err(other) => fail other,
+    }
+}
+
+/// One write request of the client, whose error is a write error.
+priv fn jira_write_or_fail(s: Site, method: core.Method, path: str, body: Option<std.json.Value>, operation: str) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    match try s.client.write(method, path, body, operation) {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.from_ado(e),
+    }
+}
+
+/// Sends the steps in their order. done names what is saved already.
+priv fn jira_run(s: Site, steps: Vec<JiraStep>, done: Vec<str>) needs { core.Web } fails { core.WriteError } {
+    let saved = done.clone()
+    for step in steps {
+        let sent = try s.client.write(step.method, step.path.clone(), step.body.clone(), "save issue")
+        match sent {
+            .Ok(_) => {
+                if !saved.contains(step.name.clone()) { saved.push(step.name.clone()) }
+            },
+            .Err(error) => fail jira_partly(error, saved.clone(), step.name.clone()),
+        }
+    }
+}
+
+/// The error of a write that stopped after some steps: what was saved is named, and the result is not certain.
+priv fn jira_partly(error: core.AdoError, done: Vec<str>, failed: str) -> core.WriteError {
+    if done.is_empty() { return core.WriteError.from_ado(error.clone()) }
+    let hint = if error.hint.ends_with(JIRA_NOTHING) { error.hint[0..error.hint.len() - JIRA_NOTHING.len()].clone() } else { error.hint.clone() }
+    let text = "Jira saved ${std.text.join(done, " and ")}, but not ${failed}: ${hint}. Read the issue again"
+    core.WriteError.from_ado(core.AdoError { hint: text, unsure: true, ..error.clone() })
+}
+
+/// Sends one patch of an issue: its fields, state, sprint and links, then reads it again.
+priv fn jira_send(s: Site, patch: core.ItemPatch) -> (core.WorkItem, Vec<str>) needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let shape = jira_shape_of(s.clone())?
+    let read = jira_read_issue(s.clone(), shape.clone(), patch.id)?
+    let issue = read.0.clone()
+    let item = read.1.clone()
+    if item.rev != patch.rev {
+        fail jira_stale(s.clone(), shape.clone(), issue.clone(), item.clone(), patch.rev, patch.edits.clone())
+    }
+    let before = JiraBefore { fields: jira_named_fields(shape.clone(), item.clone(), issue.clone()), issue: issue.clone() }
+    let plan = jira_plan_new(s.clone(), shape.clone(), before.clone(), patch.edits.clone(), patch.links.clone())?
+    if jira_plan_is_empty(plan.clone()) {
+        return (item, ["the issue already has these values"].to_vec())
+    }
+    let key = core.text_at(issue.clone(), "key")
+    let state_step: Option<str> = match plan.state.clone() {
+        .Some(state) => .Some(jira_step_to(s.clone(), issue.clone(), state)?),
+        .None => .None,
+    }
+    let path = "/rest/api/3/issue/${core.segment(key.clone())}"
+    let steps: Vec<JiraStep> = []
+    match jira_plan_body(plan.clone()) {
+        .Some(body) => steps.push(JiraStep { name: "the fields", method: core.Method.Put, path: path.clone(), body: .Some(body) }),
+        .None => {},
+    }
+    for st in jira_plan_rest(plan.clone(), s.clone(), key.clone(), state_step) { steps.push(st.clone()) }
+    let sent: Result<(), core.WriteError> = try jira_run(s.clone(), steps, jira_none_words())
+    match sent {
+        .Ok(_) => {},
+        .Err(error) => {
+            // Somebody can save between the read and the write.
+            let refused = match error.clone() {
+                core.WriteError.Ado(e) => !e.unsure && (e.kind == core.ErrorKind.Rejected || e.kind == core.ErrorKind.Conflict),
+                _ => false,
+            }
+            if refused {
+                let again: Result<(std.json.Value, core.WorkItem), core.WriteError> = try jira_read_issue(s.clone(), shape.clone(), patch.id)
+                match again {
+                    .Ok(now_read) => {
+                        if now_read.1.rev != patch.rev {
+                            fail jira_stale(s.clone(), shape.clone(), now_read.0.clone(), now_read.1.clone(), patch.rev, patch.edits.clone())
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+            fail error.clone()
+        },
+    }
+    let now_read = jira_reread(s.clone(), shape.clone(), patch.id)?
+    let now = now_read.0.clone()
+    let now_item = now_read.1.clone()
+    let after = JiraBefore { fields: jira_named_fields(shape.clone(), now_item.clone(), now.clone()), issue: now.clone() }
+    let notes: Vec<str> = []
+    for edit in patch.edits.clone() {
+        if !jira_kept(s, shape, before, after, edit.clone())? {
+            let shown = jira_shown_now(after, edit.field.clone())
+            notes.push("Jira saved another value for ${edit.field}: ${shown}")
+        }
+    }
+    (now_item, notes)
+}
+
+priv fn jira_none_words() -> Vec<str> {
+    let none: Vec<str> = []
+    none
+}
+
+/// The value of a field after the change, as the app shows it: plain words, at most 80 characters.
+priv fn jira_shown_now(after: JiraBefore, name: str) -> str {
+    let shown = core.html_to_text(jira_before_text(after, name))
+    let out = ""
+    let count: u64 = 0
+    for ch in shown.chars() {
+        if count == 80 { break }
+        count += 1
+        out.push_char(ch)
+    }
+    out
+}
+
+/// The parts that the app keeps as they are have their originals in the text from before the change.
+priv fn jira_kept(s: Site, shape: Shape, before: JiraBefore, after: JiraBefore, edit: core.FieldEdit) -> bool needs { core.Web } fails { core.WriteError } {
+    match edit.value.clone() {
+        .Some(core.FieldValue.Html(html)) => {
+            let name = if edit.field == core.FIELD_DESCRIPTION { "description" } else { edit.field.clone() }
+            let old_doc = match core.value_at(before.issue.clone(), "fields/${name}") {
+                .Some(v) => v.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            let new_doc = jira_document(html.clone(), old_doc)?
+            let now = match core.value_at(after.issue.clone(), "fields/${name}") {
+                .Some(v) => v.to_owned(),
+                .None => std.json.Value.Null,
+            }
+            (new_doc.is_null() && now.is_null()) || text_same(new_doc, now)
+        },
+        _ => jira_has(s, shape, after, edit),
+    }
+}
+
+/// The names of the history of Jira for the fields that the app can change, in the names of Azure DevOps.
+priv fn jira_moved_name(named: str) -> Option<str> {
+    match named.lower() {
+        "status" => .Some(core.FIELD_STATE),
+        "assignee" => .Some(core.FIELD_ASSIGNEE),
+        "summary" => .Some(core.FIELD_TITLE),
+        "sprint" => .Some(core.FIELD_ITERATION),
+        "component" => .Some(core.FIELD_AREA),
+        "labels" => .Some(core.FIELD_TAGS),
+        "priority" => .Some(core.FIELD_PRIORITY),
+        "timeestimate" => .Some(core.FIELD_REMAINING),
+        "timeoriginalestimate" => .Some(core.FIELD_ESTIMATE),
+        "duedate" => .Some(core.FIELD_FINISH),
+        "description" => .Some(core.FIELD_DESCRIPTION),
+        _ => .None,
+    }
+}
+
+/// The changes of the history after a revision, oldest first. A read that fails leaves none.
+priv fn jira_history_since(s: Site, id: u32, rev: u32) -> Vec<std.json.Value> needs { core.Web } {
+    let out: Vec<std.json.Value> = []
+    let read: Result<Vec<std.json.Value>, core.AdoError> = try jira_raw_history(s.clone(), id)
+    match read {
+        .Ok(all) => {
+            for entry in all {
+                if jira_revision(core.text_at(entry.clone(), "created")) > rev { out.push(entry.clone()) }
+            }
+        },
+        .Err(_) => {},
+    }
+    out.sort_by_key({ entry => jira_moment(core.text_at(entry.clone(), "created")) })
+    out
+}
+
+/// The text that the edits of this patch give for a field, for the change that is not theirs.
+priv fn jira_mine_of(edits: Vec<core.FieldEdit>, name: str) -> Option<str> {
+    for e in edits {
+        if e.field.eq_ignore_ascii_case(name) {
+            return .Some(match e.value.clone() {
+                .Some(core.FieldValue.Html(html)) => html,
+                _ => e.shown(),
+            })
+        }
+    }
+    .None
+}
+
+/// Adds a change of the server, once for each field.
+priv fn jira_add_change(move changes: Vec<core.ServerChange>, name: str, before: Option<str>, now: Vec<(str, str)>, edits: Vec<core.FieldEdit>) -> Vec<core.ServerChange> {
+    for c in changes.clone() {
+        if c.field == name { return changes }
+    }
+    let out = changes
+    out.push(core.ServerChange { field: name.clone(), before: before.clone(), now: jira_pair_text(now, name), mine: jira_mine_of(edits, name) })
+    out
+}
+
+/// What somebody saved after the user opened the issue. The history tells it, because Jira keeps no old versions.
+priv fn jira_stale(s: Site, shape: Shape, issue: std.json.Value, server: core.WorkItem, rev: u32, edits: Vec<core.FieldEdit>) -> core.WriteError needs { core.Web } {
+    let history = jira_history_since(s.clone(), server.id, rev)
+    let now = jira_named_fields(shape.clone(), server.clone(), issue.clone())
+    let changes: Vec<core.ServerChange> = []
+    for entry in history.clone() {
+        for change in core.list_at(entry.clone(), "items") {
+            let named = core.text_at(change.clone(), "field")
+            let id = core.text_at(change.clone(), "fieldId")
+            let old = core.text_at(change.clone(), "fromString")
+            let label: Option<str> = match jira_moved_name(named.clone()) {
+                .Some(n) => .Some(n),
+                .None => {
+                    if shape.start == .Some(id.clone()) {
+                        .Some(core.FIELD_START)
+                    } else if jira_custom(shape, id.clone()) is .Some(c) {
+                        .Some(c.id.clone())
+                    } else {
+                        .None
+                    }
+                },
+            }
+            if label is .Some(field_name) {
+                let from = core.text_at(change.clone(), "from")
+                let shown_before = if field_name == core.FIELD_REMAINING || field_name == core.FIELD_ESTIMATE {
+                    jira_seconds_hours(from.clone())
+                } else if field_name == core.FIELD_PRIORITY {
+                    let rank = jira_rank_text(shape, from.clone())
+                    rank ?? old.clone()
+                } else if field_name == core.FIELD_TAGS {
+                    std.text.join(old.split_whitespace(), "; ")
+                } else if field_name == core.FIELD_FINISH || field_name == core.FIELD_START {
+                    from.clone()
+                } else {
+                    old.clone()
+                }
+                changes = jira_add_change(changes.clone(), field_name.clone(), .Some(shown_before), now, edits)
+            }
+        }
+    }
+    for e in edits.clone() {
+        changes = jira_add_change(changes.clone(), e.field.clone(), .None, now, edits)
+    }
+    let by = match jira_last_entry(history.clone()) {
+        .Some(entry) => match core.value_at(entry.clone(), "author") {
+            .Some(author) => jira_person(author.to_owned()),
+            .None => core.Person { name: "Somebody", unique: "", id: "" },
+        },
+        .None => core.Person { name: "Somebody", unique: "", id: "" },
+    }
+    let assignee: Option<core.Person> = match core.value_at(issue.clone(), "fields/assignee") {
+        .Some(a) => if a.is_object() { .Some(jira_person(a.to_owned())) } else { .None },
+        .None => .None,
+    }
+    core.WriteError.Stale(core.Stale { server: server.clone(), assignee, by, when: server.changed.clone(), changes })
+}
+
+/// The value of a field of the issue by name, or nothing.
+priv fn jira_pair_text(now: Vec<(str, str)>, name: str) -> str {
+    for pair in now {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+/// Sends every patch of a list of issues, each one once.
+priv fn jira_update_many(found: core.Import, patches: Vec<core.ItemPatch>, before: Vec<core.Row<core.WorkItem>>) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if patches.is_empty() { fail core.WriteError.from_plan(core.PlanError.NoChanges) }
+    let sites: Vec<(core.Project, Site)> = []
+    for patch in patches.clone() {
+        core.plan_checked(try core.ItemPatch.check_shape(patch.clone()))?
+        if !sites.any({ pair => pair.0 == patch.place }) {
+            sites.push((patch.place.clone(), jira_pen(found, patch.place.clone())?))
+        }
+    }
+    core.Receipt.Items(core.each(patches, before.clone(), { patch => try jira_lost_patch(sites.clone(), patch) }, { patch => try jira_send_patch(sites.clone(), patch) })?)
+}
+
+/// The site of a patch, from the sites that were opened for the list.
+priv fn jira_site_of(sites: Vec<(core.Project, Site)>, place: core.Project) -> Option<Site> {
+    for pair in sites {
+        if pair.0 == place { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn jira_site_or_fail(sites: Vec<(core.Project, Site)>, place: core.Project) -> Site fails { core.WriteError } {
+    match jira_site_of(sites, place.clone()) {
+        .Some(s) => s,
+        .None => fail core.WriteError.from_ado(core.no_account(place)),
+    }
+}
+
+/// A patch that was sent before, and that Jira has now, is done without another request.
+priv fn jira_lost_patch(sites: Vec<(core.Project, Site)>, patch: core.ItemPatch) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let s = jira_site_or_fail(sites, patch.place.clone())?
+    let shape = jira_shape_of(s.clone())?
+    let read = jira_read_issue(s.clone(), shape.clone(), patch.id)?
+    let now = JiraBefore { fields: jira_named_fields(shape.clone(), read.1.clone(), read.0.clone()), issue: read.0.clone() }
+    let all_there = true
+    for e in patch.edits.clone() {
+        if !jira_has(s, shape, now, e.clone()) { all_there = false }
+    }
+    if read.1.rev != patch.rev && patch.links.is_empty() && all_there { .Some(read.1.clone()) } else { .None }
+}
+
+priv fn jira_send_patch(sites: Vec<(core.Project, Site)>, patch: core.ItemPatch) -> core.WorkItem needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let s = jira_site_or_fail(sites, patch.place.clone())?
+    jira_send(s, patch)?.0
+}
+
+/// The checks of a new issue that come before anything is sent.
+priv fn jira_check_new(shape: Shape, new: core.NewItem) fails { core.WriteError } {
+    if !core.html_can_write(new.description.clone()) {
+        fail jira_setup("the description holds formatting that Jira cannot save from XTStack.")
+    }
+    match try core.NewItem.check(new.clone()) {
+        .Ok(_) => {},
+        .Err(e) => fail core.WriteError.from_plan(e),
+    }
+    for edit in new.edits.clone() {
+        if !jira_takes_html(shape, edit.clone()) { fail core.WriteError.from_plan(core.PlanError.BadField(edit.field.clone())) }
+    }
+}
+
+/// Creates the new issues in order. An issue that was made before is looked for, not made twice.
+priv fn jira_create(s: Site, items: Vec<core.NewItem>, before: Vec<core.Row<core.WorkItem>>) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if items.is_empty() { fail core.WriteError.from_plan(core.PlanError.NoChanges) }
+    if !before.is_empty() && before.len() != items.len() { fail core.WriteError.from_plan(core.PlanError.Rows) }
+    let shape = jira_shape_of(s.clone())?
+    for new in items.clone() { jira_check_new(shape, new.clone())? }
+    let made: Vec<u32> = []
+    for row in before.clone() {
+        if core.Row.done(row.clone()) is .Some(item) { made.push(item.id) }
+    }
+    let rows: Vec<core.Row<core.WorkItem>> = []
+    let stopped = false
+    for i in 0..items.len() {
+        let old: core.Row<core.WorkItem> = if before.is_empty() { core.Row.NotSent } else { before[i].clone() }
+        if stopped || core.Row.done(old.clone()).is_some() {
+            rows.push(old.clone())
+            continue
+        }
+        if old is core.Row.Unsure(_) {
+            let looked: Result<Option<core.WorkItem>, core.WriteError> = try jira_find_made(s, shape, items[i].clone(), made.clone())
+            match looked {
+                .Ok(.Some(item)) => {
+                    made.push(item.id)
+                    rows.push(core.Row.Done(item))
+                    continue
+                },
+                .Ok(.None) => {},
+                .Err(e) => {
+                    stopped = e.stops()
+                    rows.push(core.Row.Unsure(e))
+                    continue
+                },
+            }
+        }
+        let made_now: Result<core.WorkItem, core.WriteError> = try jira_create_one(s, shape, items[i].clone())
+        match made_now {
+            .Ok(item) => {
+                made.push(item.id)
+                rows.push(core.Row.Done(item))
+            },
+            .Err(e) => {
+                stopped = e.stops()
+                if e.unsure() { rows.push(core.Row.Unsure(e)) } else { rows.push(core.Row.Failed(e)) }
+            },
+        }
+    }
+    core.Receipt.Items(rows)
+}
+
+/// One new issue: its fields, its links, its state, and the check that it is there.
+priv fn jira_create_one(s: Site, shape: Shape, new: core.NewItem) -> core.WorkItem needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let kinds = match try site_kinds(s.clone()) {
+        .Ok(k) => k,
+        .Err(e) => fail core.WriteError.from_ado(e),
+    }
+    let chosen: Option<Kind> = .None
+    for k in kinds.clone() {
+        if chosen.is_none() && k.name.eq_ignore_ascii_case(new.kind.trim()) { chosen = .Some(k.clone()) }
+    }
+    let kind = match chosen {
+        .Some(k) => k,
+        .None => {
+            let names: Vec<str> = []
+            for k in kinds { names.push(k.name.clone()) }
+            fail jira_setup("${s.key} has no issue type ${new.kind}. It has: ${std.text.join(names, ", ")}.")
+        },
+    }
+    let nothing = JiraBefore { issue: std.json.Value.Null, fields: jira_no_text_pairs() }
+    // The app gives the text of a bug as its steps. Jira has one description for all types.
+    let edits: Vec<core.FieldEdit> = []
+    for e in new.edits.clone() {
+        if e.field != core.FIELD_TITLE && e.field != core.FIELD_DESCRIPTION { edits.push(e.clone()) }
+    }
+    let links: Vec<core.LinkEdit> = []
+    if new.parent is .Some(pid) { links.push(core.LinkEdit.Parent(.Some(pid))) }
+    for l in new.links.clone() { links.push(l.clone()) }
+    let plan = jira_plan_new(s.clone(), shape.clone(), nothing, edits, links)?
+    let with_project = jira_put(plan.fields.clone(), "project", jira_obj([("key", jira_text_value(s.key.clone()))].to_vec()))
+    let with_type = jira_put(with_project, "issuetype", jira_obj([("id", jira_text_value(kind.id.clone()))].to_vec()))
+    let with_summary = jira_put(with_type, "summary", jira_text_value(new.title.trim()))
+    let description = jira_document(new.description.clone(), std.json.Value.Null)?
+    let fields = jira_put(with_summary, "description", description)
+    let planned = JiraPlan { fields, update: plan.update.clone(), state: plan.state.clone(), sprint: plan.sprint.clone(), links: plan.links.clone(), webs: plan.webs.clone(), gone: plan.gone.clone(), children: plan.children.clone() }
+    let saved = jira_write_or_fail(s.clone(), core.Method.Post, "/rest/api/3/issue", jira_plan_body(planned.clone()), "create issue")?
+    let key = core.text_at(saved, "key")
+    let dash: Option<u64> = try std.text.rfind(key.clone(), "-")
+    let parsed_id: Option<u32> = match dash {
+        .Some(dash) => {
+            let number: Option<u64> = try std.text.parse_u64(key[dash + 1..key.len()])
+            match number {
+                .Some(n) => if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+    let id = match parsed_id {
+        .Some(n) => n,
+        .None => fail core.WriteError.from_ado(core.AdoError { unsure: true, ..s.client.error(core.ErrorKind.Unexpected, "create issue", "the reply has no issue. Look for it before you send it again") }),
+    }
+    let made_line = "${key} is made. "
+    let step: Option<str> = match planned.state.clone() {
+        .Some(state) => {
+            let read = jira_reread(s.clone(), shape.clone(), id)?
+            if read.1.state.eq_ignore_ascii_case(state.clone()) {
+                .None
+            } else {
+                let moved: Result<str, core.WriteError> = try jira_step_to(s.clone(), read.0.clone(), state.clone())
+                match moved {
+                    .Ok(step_id) => .Some(step_id),
+                    .Err(e) => {
+                        let hint = "${made_line}${core.WriteError.text(e).replace("Nothing was written: ", "Its state is not changed: ")}"
+                        fail core.WriteError.from_ado(core.AdoError { unsure: true, ..s.client.error(core.ErrorKind.Rejected, "create issue", hint) })
+                    },
+                }
+            }
+        },
+        .None => .None,
+    }
+    jira_run(s.clone(), jira_plan_rest(planned.clone(), s.clone(), key.clone(), step), ["the new issue"].to_vec())?
+    jira_reread(s.clone(), shape.clone(), id)?.1
+}
+
+/// The last entry of a list, or none.
+priv fn jira_last_entry(items: Vec<std.json.Value>) -> Option<std.json.Value> {
+    let n = items.len()
+    if n == 0 { .None } else { .Some(items[n - 1].clone()) }
+}
+
+priv fn jira_no_text_pairs() -> Vec<(str, str)> {
+    let none: Vec<(str, str)> = []
+    none
+}
+
+/// A search whose answer is sure, with its errors as write errors.
+priv fn jira_sure_search(s: Site, jql: str, fields: Vec<str>, limit: u64, operation: str) -> Found needs { core.Web } fails { core.WriteError } {
+    let got: Result<Found, core.AdoError> = try site_search(s.clone(), jql.clone(), fields.clone(), limit, operation)
+    let found = match got {
+        .Ok(f) => f,
+        .Err(e) => fail core.WriteError.from_ado(e),
+    }
+    let sure: Result<Found, core.AdoError> = try site_sure(s.clone(), found)
+    match sure {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.from_ado(e),
+    }
+}
+
+/// The issue of a create whose answer got lost: the one of the last day that has this title, and is not made yet.
+priv fn jira_find_made(s: Site, shape: Shape, new: core.NewItem, made: Vec<u32>) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let title = jira_plain_words(new.title.clone())
+    let words = if title.is_empty() { "" } else { " AND summary ~ ${jira_quoted(title)}" }
+    let jql = "${site_in_project(s.clone())} AND reporter = currentUser() AND created >= -1d${words} ORDER BY created DESC"
+    let found = jira_sure_search(s.clone(), jql.clone(), jira_shape_fields(shape.clone(), []), JIRA_LOOKED, "look for the new issue")?
+    for issue in found.issues {
+        let same_parent = jira_parent_of(s, issue.clone()) == new.parent
+        let same_title = core.text_at(issue.clone(), "fields/summary") == new.title.trim()
+        let same_kind = core.text_at(issue.clone(), "fields/issuetype/name").eq_ignore_ascii_case(new.kind.trim())
+        if same_parent && same_title && same_kind {
+            if jira_work_item(s, shape, issue.clone()) is .Some(item) {
+                if !made.contains(item.id) { return .Some(item) }
+            }
+        }
+    }
+    .None
+}
+
+/// The path of one comment of an issue.
+priv fn jira_comment_path(s: Site, spot: core.Spot, id: u32) -> str {
+    "/rest/api/3/issue/${core.segment(site_issue_key(s, spot.id))}/comment/${id}"
+}
+
+/// A comment is written only when the app can save it as it is.
+priv fn jira_check_comment(html: str) fails { core.WriteError } {
+    if !core.html_can_write(html.clone()) {
+        fail jira_setup("the comment holds formatting that Jira cannot save from XTStack.")
+    }
+    match try core.check_text(html) {
+        .Ok(_) => {},
+        .Err(e) => fail core.WriteError.from_plan(e),
+    }
+}
+
+priv fn jira_add_comment(s: Site, spot: core.Spot, html: str) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    jira_check_comment(html.clone())?
+    let body = jira_obj([("body", jira_document(html.clone(), std.json.Value.Null)?)].to_vec())
+    let path = "/rest/api/3/issue/${core.segment(site_issue_key(s.clone(), spot.id))}/comment"
+    let saved = jira_write_or_fail(s.clone(), core.Method.Post, path, .Some(body), "add comment")?
+    core.Receipt.Comment(jira_comment(s, saved))
+}
+
+/// One of your comments, read again. Another person's comment is refused.
+priv fn jira_my_comment(s: Site, spot: core.Spot, id: u32) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let read: Result<std.json.Value, core.AdoError> = try s.client.get(jira_comment_path(s.clone(), spot.clone(), id), "read comment")
+    let value = match read {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.from_ado(e),
+    }
+    if jira_comment(s, value.clone()).mine { value } else { fail core.WriteError.from_plan(core.PlanError.NotYours) }
+}
+
+priv fn jira_edit_comment(s: Site, spot: core.Spot, id: u32, version: u32, html: str) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    jira_check_comment(html.clone())?
+    let value = jira_my_comment(s.clone(), spot.clone(), id)?
+    if jira_comment(s.clone(), value.clone()).version != version {
+        fail core.WriteError.from_plan(core.PlanError.Changed("comment"))
+    }
+    let previous = match core.value_at(value.clone(), "body") {
+        .Some(b) => b.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    let body = jira_obj([("body", jira_document(html.clone(), previous)?)].to_vec())
+    // Without this, a comment for one group would show to everybody. An answer has the group of its first comment.
+    let group: Option<std.json.Value> = match core.value_at(value.clone(), "visibility") {
+        .Some(g) => if g.is_object() && core.value_at(value.clone(), "parentId").is_none() { .Some(g.to_owned()) } else { .None },
+        .None => .None,
+    }
+    let with_group = match group {
+        .Some(g) => text_with_member(body, "visibility", g),
+        .None => body,
+    }
+    let saved = jira_write_or_fail(s.clone(), core.Method.Put, jira_comment_path(s.clone(), spot, id), .Some(with_group), "edit comment")?
+    core.Receipt.Comment(jira_comment(s, saved))
+}

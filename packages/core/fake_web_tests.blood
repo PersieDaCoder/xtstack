@@ -1,0 +1,72 @@
+/// A `Web` for tests. It gives the replies in order and keeps what was asked. It sends nothing.
+namespace core
+
+pub struct FakeReply { pub status: u16 = 200, pub body: str = "{}", pub content_type: str = "application/json", pub retry_after: Option<u64> = .None, pub broken: bool = false, pub too_large: bool = false, pub bytes: Option<Vec<u8>> = .None }
+
+/// A reply for each address that contains `part`. The first match counts. `part` may end with ` as <token>`:
+/// then the request must also carry the Basic header of that token, so two accounts of one organization get different replies.
+pub struct FakeRoute { pub part: str, pub reply: FakeReply }
+
+priv struct FakeState { queue: Vec<FakeReply>, routes: Vec<FakeRoute>, asked: Vec<HttpRequest> = [], pauses: Vec<u64> = [], waits: Vec<u64> = [], next: u64 = 0 }
+
+priv fn fake_state(move queue: Vec<FakeReply>, move routes: Vec<FakeRoute>) -> std.sync.Mutex<FakeState> { std.sync.Mutex.new(FakeState { queue: move queue, routes: move routes }) }
+
+/// Whether a route's `part` fits the request. The address must contain the part before ` as `; after it, the token must be the one signed in.
+priv fn route_fits(part: str, request: HttpRequest) -> bool {
+    match after(part, " as ") {
+        .None => request.url.contains(part),
+        .Some(token) => {
+            let needle = before(part, " as ")
+            let basic = "Basic ${std.enc.base64_str(std.bytes.of_str(":$token"), .Standard)}"
+            request.url.contains(needle) && (request.header("Authorization") ?? "") == basic
+        },
+    }
+}
+
+/// The reply the fake gives to a request: the first route that fits, else the next queued reply, else 404.
+priv fn fake_answer(state: view std.sync.Mutex<FakeState>, request: HttpRequest) -> HttpResponse fails { SendError } {
+    let reply = state.with { mut s =>
+        s.asked.push(request.clone())
+        let found: Option<FakeReply> = .None
+        for r in s.routes { if found is .None && route_fits(r.part, request) { found = .Some(r.reply.clone()) } }
+        if found is .None && s.next < s.queue.len() { found = .Some(s.queue[s.next].clone()); s.next += 1 }
+        found ?? FakeReply { status: 404, body: "{}" }
+    }
+    if reply.broken { fail SendError { reason: "connection reset" } }
+    HttpResponse { status: reply.status, content_type: reply.content_type.clone(), retry_after: reply.retry_after, too_large: reply.too_large, body: match reply.bytes { .Some(b) => b.clone(), .None => std.bytes.of_str(reply.body) } }
+}
+
+/// A download from the fake: the bytes are hashed as the live layer hashes them. Nothing is written to the file.
+priv fn fake_download(state: view std.sync.Mutex<FakeState>, request: HttpRequest, max_bytes: u64) -> DownloadReply fails { SendError } {
+    let response = fake_answer(state, request)?
+    let too_large = response.too_large || response.body.len() > max_bytes
+    if response.status < 200 || response.status > 299 || too_large {
+        DownloadReply { status: response.status, size: 0, sha256: "", too_large }
+    } else {
+        DownloadReply { status: response.status, size: response.body.len(), sha256: std.enc.hex_32(std.crypto.sha256(response.body.view_of())), too_large: false }
+    }
+}
+
+/// What a test asks the fake after the work.
+pub shareable service FakeWeb {
+    fn asked() -> Vec<HttpRequest>
+    fn pauses() -> Vec<u64>
+}
+
+pub layer Web.Fake(move queue: Vec<FakeReply>, move routes: Vec<FakeRoute>): Web, FakeWeb {
+    let state: std.sync.Mutex<FakeState> = fake_state(move queue, move routes)
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } { fake_answer(state, request)? }
+
+    fn download(request: HttpRequest, _dest: str, max_bytes: u64) -> DownloadReply fails { SendError } { fake_download(state, request, max_bytes)? }
+
+    fn pause(seconds: u64) { state.with { mut s => s.pauses.push(seconds) } }
+
+    fn note_wait(_who: str, seconds: u64) { state.with { mut s => s.waits.push(seconds) } }
+
+    fn take_wait(_who: str) -> Option<u64> { state.with { mut s => if s.waits.is_empty() { .None } else { let n = s.waits[0]; s.waits.clear(); .Some(n) } } }
+
+    fn asked() -> Vec<HttpRequest> { state.with { mut s => s.asked.clone() } }
+
+    fn pauses() -> Vec<u64> { state.with { mut s => s.pauses.clone() } }
+}

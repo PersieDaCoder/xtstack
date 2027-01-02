@@ -1,0 +1,148 @@
+namespace xtcli
+
+// Tests of the command line with the services and the folders, in process: the commands run on temporary folders that
+// are passed as --config-dir and --data-dir, with a fake web and an empty credential store, so no real account, token
+// or server is used.
+
+/// One command with the book in `config`, a silent web and an empty credential store.
+priv fn xs_run(config: str, move options: Options, command: Command) -> TestRun needs { platform.XtPipe, std.sys.Process, std.os.Libc, platform.XtCred, std.sys.Env, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Problem, std.sys.IoError, std.Malformed } {
+    xt_run(config, [], .None, move options, command)?
+}
+
+test "paths reports the shared folders as json" {
+    provide { services.Host } {
+        let config = xt_temp("paths")?
+        let ran = xs_run(config.clone(), Options { json: true, ..xt_options(config.clone()) }, Command.Paths)?
+        assert ran.outcome == ""
+        let value = std.json.Value.parse(ran.out)?
+        let shown: str = value.get("data")?.get("config")?.as_str() ?? ""
+        assert value.get("ok")?.as_bool() ?? false
+        assert shown == config
+    }
+}
+
+test "auth list is empty before login" {
+    provide { services.Host } {
+        let config = xt_temp("list")?
+        let ran = xs_run(config.clone(), Options { json: true, ..xt_options(config.clone()) }, Command.Auth(AuthCmd.List))?
+        assert ran.outcome == ""
+        let value = std.json.Value.parse(ran.out)?
+        let holders: u64 = value.get("data")?.get("holders")?.len()
+        assert value.get("ok")?.as_bool() ?? false
+        assert holders == 0
+    }
+}
+
+test "config emails round trip" {
+    provide { services.Host } {
+        let config = xt_temp("config")?
+        let options: Options = Options { json: true, ..xt_options(config.clone()) }
+        let set = xs_run(config.clone(), options.clone(), Command.Config(ConfigCmd.SetEmail { account: "alice@example.com", email: "a@example.com" }))?
+        assert set.outcome == ""
+        let show = xs_run(config.clone(), options.clone(), Command.Config(ConfigCmd.Show))?
+        assert show.outcome == ""
+        let value = std.json.Value.parse(show.out)?
+        let first = value.get("data")?.get("emails")?.at(0)?
+        let account: str = first.at(0)?.as_str() ?? ""
+        let email: str = first.at(1)?.as_str() ?? ""
+        assert account == "alice@example.com"
+        assert email == "a@example.com"
+    }
+}
+
+test "local commands never need a pat" {
+    provide { services.Host } {
+        let config = xt_temp("local")?
+        let ran = xs_run(config.clone(), Options { json: true, ..xt_options(config.clone()) }, Command.Log { count: 20 })?
+        assert ran.outcome == ""
+    }
+}
+
+test "the login of a service asks for what the service needs" {
+    provide { services.Host } {
+        let config = xt_temp("login")?
+        let base: Options = xt_options(config.clone())
+        let jira = xs_run(config.clone(), Options { org: .Some("jira:example.atlassian.net/KEY"), ..base.clone() }, Command.Auth(AuthCmd.Login { projects: [], pat_stdin: true, expires: .None }))?
+        assert jira.outcome.contains("pass --account with the email")
+        let github = xs_run(config.clone(), Options { org: .Some("github:octo/web"), ..base.clone() }, Command.Auth(AuthCmd.Login { projects: ["api"], pat_stdin: true, expires: .None }))?
+        assert github.outcome.contains("auth add-project")
+    }
+}
+
+test "commands for azure devops say so" {
+    provide { services.Host } {
+        let config = xt_temp("azure")?
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Fixed(.None) } {
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let ctx = Context.new(Options { org: .Some("github:octo/web"), ..xt_options(config.clone()) })?
+                let message: str = try { Context.azure_org(ctx)?; "" } catch { core.Problem { text } => text }
+                Context.close(move ctx)
+                assert message == "this command works with Azure DevOps only, and octo/web is on GitHub"
+            }
+        }
+    }
+}
+
+test "gui says that the app is not running when no channel answers" {
+    provide { services.Host } {
+        let config = xt_temp("gui")?
+        let args: GuiArgs = GuiArgs { focus: false, launch: false, no_wait: false, demo: false, command: GuiCmd.State }
+        let ran = xs_run(config.clone(), xt_options(config.clone()), Command.Gui(args))?
+        assert ran.outcome == "XTStack is not running. Start it, or add --launch."
+    }
+}
+
+/// An account book of two GitHub repositories (api and web) with one account, off.
+priv fn xs_github_book(config: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let read = "{'reach': 'reads', 'note': ''}"
+    let book = "{'accounts': [{'org': 'github:octo/api', 'account': 'octo', 'name': 'Octo', 'expires': null, 'enabled': false, 'checked': '', 'listing': ${read}, 'access': [{'project': 'api', 'work': ${read}, 'code': ${read}, 'build': ${read}}]}, {'org': 'github:octo/web', 'account': 'octo', 'name': 'Octo', 'expires': null, 'enabled': false, 'checked': '', 'listing': ${read}, 'access': [{'project': 'web', 'work': ${read}, 'code': ${read}, 'build': ${read}}]}], 'projects': [], 'imported': false}"
+    std.sys.write_text(std.path.join(config, "accounts.json"), book.replace("'", "\""))?
+}
+
+test "sprint list names the account that each way to name a project needs" {
+    provide { services.Host } {
+        let config = xt_temp("forms-sprint")?
+        let pairs: Vec<(str, str)> = [
+            ("github:octo/web", "github:octo/web"),
+            ("https://github.com/octo/web/issues", "github:octo/web"),
+            ("gitlab:gitlab.example.com/group/web", "gitlab:gitlab.example.com/group/web"),
+            ("https://gitlab.com/group/sub/web/-/issues", "gitlab:gitlab.com/group/sub/web"),
+            ("jira:example.atlassian.net/key", "jira:example.atlassian.net/KEY"),
+            ("https://example.atlassian.net/browse/KEY-3", "jira:example.atlassian.net/KEY"),
+        ]
+        for pair in pairs {
+            let ran = xs_run(config, Options { org: .Some(pair.0.clone()), ..xt_options(config) }, Command.Sprint(SprintCmd.List))?
+            assert ran.outcome.contains("no account has a token for ${pair.1}")
+        }
+        let alpha = xs_run(config.clone(), Options { org: .Some("contoso"), project: .Some("Alpha"), ..xt_options(config.clone()) }, Command.Sprint(SprintCmd.List))?
+        assert alpha.outcome.contains("no account has a PAT for contoso/Alpha")
+    }
+}
+
+test "query and backlog say that they work with Azure DevOps only" {
+    provide { services.Host } {
+        let config = xt_temp("azure-only-rest")?
+        let github: Options = Options { org: .Some("github:octo/web"), ..xt_options(config.clone()) }
+        let query = xs_run(config.clone(), github.clone(), Command.Query(QueryCmd.List))?
+        assert query.outcome == "this command works with Azure DevOps only, and octo/web is on GitHub"
+        let backlog = xs_run(config.clone(), Options { team: .Some("Web Team"), ..github }, Command.Backlog(BacklogCmd.List))?
+        assert backlog.outcome == "this command works with Azure DevOps only, and octo/web is on GitHub"
+    }
+}
+
+test "remove says that a shared token stays, and a token of one place is deleted" {
+    provide { services.Host } {
+        let config = xt_temp("remove")?
+        xs_github_book(config.clone())?
+        let base: Options = xt_options(config.clone())
+        let shared = xs_run(config.clone(), Options { org: .Some("https://github.com/octo/web"), account: .Some("octo"), dry_run: true, ..base.clone() }, Command.Auth(AuthCmd.Remove))?
+        assert shared.outcome == ""
+        assert shared.asked.len() == 0
+        assert shared.out.contains("Remove octo on github:octo/web but keep its token, because github:octo/api also uses it.")
+        let dropped = xs_run(config.clone(), Options { org: .Some("github:octo/web"), yes: true, ..base.clone() }, Command.Auth(AuthCmd.DropProject { name: .None }))?
+        assert dropped.outcome == ""
+        let last = xs_run(config.clone(), Options { org: .Some("github:octo/api"), account: .Some("octo"), dry_run: true, ..base.clone() }, Command.Auth(AuthCmd.Remove))?
+        assert last.outcome == ""
+        assert last.out.contains("Remove octo on github:octo/api and delete its stored token.")
+    }
+}

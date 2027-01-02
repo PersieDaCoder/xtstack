@@ -1,0 +1,260 @@
+namespace gui
+
+/// The text of a line of the file, on the side of the range. None when the line is not there.
+priv fn pr_line_text(s: App, path: str, side: core.Side, line: u32) -> Option<str> {
+    if line == 0 { return .None }
+    if s.file_index_of(path.clone()) is .Some(i) {
+        if s.detail is .Some(d) {
+            let text = if side == core.Side.Old { d.files[i].old_text.clone() } else { d.files[i].new_text.clone() }
+            let lines = text.lines()
+            let at = (line - 1).to_u64()
+            if at < lines.len() { return .Some(lines[at].clone()) }
+        }
+    }
+    .None
+}
+
+/// A draft whose lines moved: it is found again by its quote, the nearest line of the same text. Lost when it is not.
+priv fn pr_settle_draft(s: App, move draft: DraftComment) -> DraftComment {
+    let out = draft.clone()
+    if draft.target is .Lines(range) {
+        let file_found = s.file_index_of(draft.path.clone())
+        let file_index = file_found ?? 0
+        if file_found is .None {
+            out.lost = true
+            return out
+        }
+        if pr_line_text(s, draft.path.clone(), range.side, range.last) is .Some(now) {
+            if now == draft.quote {
+                out.lost = false
+                return out
+            }
+        }
+        if s.detail is .None { return out }
+        let changed = match s.detail.clone() {
+            .Some(d) => d,
+            .None => return out,
+        }
+        let text = if range.side == core.Side.Old { changed.files[file_index].old_text.clone() } else { changed.files[file_index].new_text.clone() }
+        let near: Option<u32> = .None
+        let gap: u32 = 0
+        let lines = text.lines()
+        for n in 0..lines.len() {
+            let line = lines[n].clone()
+            if line == draft.quote && !line.trim().is_empty() {
+                let number = (n + 1).to_u32()
+                let distance = if number > range.last { number - range.last } else { range.last - number }
+                if near is .None || distance < gap {
+                    near = .Some(number)
+                    gap = distance
+                }
+            }
+        }
+        match near {
+            .None => out.lost = true,
+            .Some(line) => {
+                let height = if range.last > range.first { range.last - range.first } else { 0 }
+                let first = if line > height { line - height } else { 1 }
+                if first < 1 { first = 1 }
+                out.target = Target.Lines(LineRange { path: range.path.clone(), side: range.side, first, last: line })
+                out.line = .Some(line)
+                out.lost = false
+            },
+        }
+    }
+    out
+}
+
+/// Settles the drafts on the lines of the changed files, and the read and pushed files again.
+pub fn App.place_drafts(mut s: App, mut tx: Tx) {
+    let drafts: Vec<DraftComment> = []
+    for d in s.drafts.clone() {
+        drafts.push(s.pr_settle_draft_of(d))
+    }
+    s.drafts = drafts
+    let still_away: std.BTreeSet<str> = std.BTreeSet.new()
+    let read: std.BTreeSet<u64> = std.BTreeSet.new()
+    for p in s.waiting_read.to_vec_cloned() {
+        if s.file_index_of(p.clone()) is .Some(i) { let _ = read.insert(i) } else { let _ = still_away.insert(p.clone()) }
+    }
+    s.reviewed = read
+    s.waiting_read = still_away
+    let pushed: std.BTreeSet<u64> = std.BTreeSet.new()
+    for p in s.waiting_pushed.to_vec_cloned() {
+        if s.file_index_of(p.clone()) is .Some(i) { let _ = pushed.insert(i) }
+    }
+    s.pushed = pushed.to_vec_cloned()
+    s.waiting_pushed.clear()
+    let from: u32 = 0
+    let seen: u32 = 0
+    let files: u64 = 0
+    if s.detail is .Some(d) {
+        from = d.from
+        seen = d.seen
+        files = d.files.len()
+    }
+    if from > 0 {
+        s.since = []
+        for i in 0..files { s.since.push(i) }
+        if s.read_upto > 0 && seen > s.read_upto {
+            s.reviewed.clear()
+        }
+    }
+    if seen > s.read_upto { s.read_upto = seen }
+}
+
+/// The drafts are settled against the changed files, by the same rules as above.
+priv fn App.pr_settle_draft_of(s: App, draft: DraftComment) -> DraftComment {
+    pr_settle_draft(s, draft.clone())
+}
+
+/// Starts a comment on a line, on the whole pull request, or on a thread.
+pub fn App.start_compose(mut s: App, move target: Target, mut tx: Tx) {
+    s.keep_compose(mut tx)
+    if s.pulls.page != .Overview {
+        s.pulls.page = .Overview
+        if s.pulls.overview.is_none() {
+            s.need_overview(mut tx)
+        }
+    }
+    s.compose = Option.Some(Compose { target, body: field_of(""), editing: Option.None })
+    tx.focus(COMPOSE_KEY)
+}
+
+/// Opens a kept draft to change it.
+pub fn App.edit_draft(mut s: App, id: u32, mut tx: Tx) {
+    s.keep_compose(mut tx)
+    let at: Option<u64> = .None
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].id == id { at = .Some(i) }
+    }
+    if at is .None { return }
+    let draft = s.drafts[at ?? 0].clone()
+    let rest: Vec<DraftComment> = []
+    for d in s.drafts.clone() {
+        if d.id != id { rest.push(d.clone()) }
+    }
+    s.drafts = rest
+    s.compose = Option.Some(Compose { target: draft.target.clone(), body: area_field(draft.body.clone()), editing: Option.Some(draft) })
+    tx.focus(COMPOSE_KEY)
+}
+
+/// A comment that is written is kept as a draft, or dropped when it is empty.
+pub fn App.keep_compose(mut s: App, mut tx: Tx) {
+    let current = s.compose.clone()
+    if current is .Some(c) {
+        if c.body.value.trim().is_empty() {
+            s.cancel_compose(mut tx)
+        } else {
+            s.add_to_draft(mut tx)
+            s.notice = .Some("The comment is kept as a draft. Nothing was sent.")
+        }
+    }
+}
+
+/// Closes the comment that is written. An edited draft goes back to the drafts.
+pub fn App.cancel_compose(mut s: App, mut tx: Tx) {
+    let current = s.compose.clone()
+    if current is .Some(c) {
+        if c.editing is .Some(draft) {
+            s.drafts.push(draft.clone())
+            s.drafts.sort_by_key { d => d.id }
+        }
+        s.compose = Option.None
+    }
+}
+
+/// Keeps the comment that is written as a draft.
+pub fn App.add_to_draft(mut s: App, mut tx: Tx) {
+    let current = s.compose.clone()
+    if current is .Some(c) {
+        let body = c.body.value.trim().clone()
+        if body.is_empty() { return }
+        let path = ""
+        let line: Option<u32> = .None
+        match c.target.clone() {
+            .Lines(range) => {
+                path = range.path.clone()
+                line = .Some(range.last)
+            },
+            .Reply(id) => {
+                let found: Option<core.Thread> = .None
+                for t in s.threads {
+                    if t.id == id { found = .Some(t.clone()) }
+                }
+                if found is .Some(t) {
+                    path = t.path ?? ""
+                    line = t.line
+                } else {
+                    return
+                }
+            },
+            .Pr => {},
+        }
+        let quote = ""
+        if c.target is .Lines(range) {
+            quote = pr_line_text(s, range.path.clone(), range.side, range.last) ?? ""
+        }
+        let id = if c.editing is .Some(d) { d.id } else { s.next_draft }
+        let target = c.target.clone()
+        s.drafts.push(DraftComment { id, target, path, line, body, quote, lost: false })
+        s.drafts.sort_by_key { d => d.id }
+        if c.editing.is_none() { s.next_draft += 1 }
+        s.compose = Option.None
+    }
+}
+
+/// Removes a draft.
+pub fn App.drop_draft(mut s: App, id: u32, mut tx: Tx) {
+    let rest: Vec<DraftComment> = []
+    for d in s.drafts.clone() {
+        if d.id != id { rest.push(d.clone()) }
+    }
+    s.drafts = rest
+}
+
+/// Shows a thread: its pull request page, and its place in view.
+pub fn App.show_thread(mut s: App, id: u32, mut tx: Tx) {
+    s.thread_at = .Some(id)
+    let known = false
+    for t in s.threads {
+        if t.id == id { known = true }
+    }
+    if !known { return }
+    if s.pulls.page != .Overview { s.pulls.page = .Overview }
+    if s.pulls.overview.is_none() { s.need_overview(mut tx) }
+    s.open_thread = .Some(id)
+    tx.reveal("thread-${id}")
+}
+
+/// Goes to the next open thread, and wraps to the first one.
+pub fn App.next_thread(mut s: App, mut tx: Tx) {
+    let open: Vec<u32> = []
+    for t in s.threads {
+        if is_open(t.status) { open.push(t.id) }
+    }
+    if open.len() == 0 {
+        s.notice = .Some("No open threads.")
+        return
+    }
+    let at: u64 = 0
+    if s.thread_at is .Some(id) {
+        for i in 0..open.len() {
+            if open[i] == id { at = (i + 1) % open.len() }
+        }
+    }
+    s.show_thread(open[at], mut tx)
+}
+
+/// Moves the files that were read or pushed, and the since-list, into the waiting lists. They are settled again by `place_drafts`.
+pub fn App.restage(mut s: App, mut tx: Tx) {
+    for f in s.reviewed.to_vec_cloned() {
+        if s.path_at(f) is .Some(p) { let _ = s.waiting_read.insert(p.clone()) }
+    }
+    for f in s.pushed.clone() {
+        if s.path_at(f) is .Some(p) { let _ = s.waiting_pushed.insert(p.clone()) }
+    }
+    s.reviewed.clear()
+    s.pushed.clear()
+    s.since.clear()
+}

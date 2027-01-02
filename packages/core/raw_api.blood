@@ -1,0 +1,128 @@
+/// Sends an arbitrary Azure DevOps REST request through the configured account. Used by the generic `xtstack api`
+/// bridge and thin admin commands.
+namespace core
+
+pub struct ApiRequest {
+    pub method: Method
+    pub org: str
+    pub project: Option<str>
+    pub account: Option<str>
+    pub path: str
+    pub payload: Payload
+    pub content_type: Option<str>
+    pub api_version: Option<str>
+    pub max_bytes: u64
+}
+
+pub struct ApiReply {
+    pub status: u16
+    pub content_type: str
+    pub body: Vec<u8>
+}
+
+/// The PAT scope and the area named in errors, for an arbitrary REST path.
+pub fn api_scope_and_operation(path: str) -> (str, str) {
+    let lower = path.lower()
+    if lower.contains("/_apis/connectiondata") { ("Identity (read)", "call the identity API") }
+    else if lower.contains("/_apis/git/") || lower.contains("/_apis/policy/") { ("Code (read)", "call the Git API") }
+    else if lower.contains("/_apis/build/") || lower.contains("/_apis/release/") { ("Build (read)", "call the Build API") }
+    else if lower.contains("/_apis/wiki/") { ("Wiki (read)", "call the Wiki API") }
+    else if lower.contains("/_apis/test/") { ("Test Management (read)", "call the Test API") }
+    else if lower.contains("/_apis/hooks/") { ("Service Hooks (read)", "call the Service Hooks API") }
+    else if lower.contains("/_apis/graph/") || lower.contains("vssps.dev.azure.com") || lower.contains("/_apis/identities") { ("Graph (read)", "call the identity API") }
+    else if lower.contains("/_apis/search/workitem") { ("Work Items (read)", "call the work item search API") }
+    else if lower.contains("/_apis/search/code") { ("Code (read)", "call the code search API") }
+    else if lower.contains("/_apis/search/") { ("Work Items (read)", "call the search API") }
+    else if lower.contains("/_apis/wit/") || lower.contains("/_apis/work/") || lower.contains("/_apis/process/") { ("Work Items (read)", "call the work item API") }
+    else if lower.contains("/_apis/projects") || lower.contains("/_apis/securitynamespaces") || lower.contains("/_apis/accesscontrol") || lower.contains("/teams") { ("Project and Team (read)", "call the project API") }
+    else { ("", "call the Azure DevOps API") }
+}
+
+/// The address of a request: a full https address as it is, or a path of the organization. `api-version` is added
+/// only when the address does not have one.
+pub fn build_url(org: str, path: str, api_version: Option<str>) -> str fails { Problem } {
+    let p = path.trim()
+    if p.is_empty() { fail problem("a path is required") }
+    let text = if p.starts_with("https://") || p.starts_with("http://") {
+        p.clone()
+    } else {
+        let k: u64 = 0
+        while k < p.len() && p.byte(k) == '/' { k += 1 }
+        let rel = p[k..].clone()
+        "https://dev.azure.com/$org/$rel"
+    }
+    let parsed: Option<std.url.Url> = try std.url.parse(text)
+    let .Some(u) = parsed else { fail problem("the path is not a valid URL") }
+    if u.scheme != "https" { fail problem("only https Azure DevOps addresses are allowed") }
+    let has = false
+    for pair in (u.query ?? "").split("&") {
+        if same_text(before(pair, "="), "api-version") { has = true }
+    }
+    let version = (api_version ?? "").trim()
+    let base = u.text.clone()
+    if has || version.is_empty() { return base }
+    let out = ""
+    std.url.push_with_query(mut out, base, "api-version", version)
+    out
+}
+
+/// The work account of the first route of this project, as `Import.writer` gives it.
+priv fn api_writer_account(found: Import, org: str, project: str) -> Option<str> {
+    for place in found.routes {
+        if same_text(place.org, org) && same_text(place.project, project) { return place.work.clone() }
+    }
+    .None
+}
+
+/// Sends an arbitrary Azure DevOps REST request through the configured account. The connection of the
+/// project is picked first, then the one that writes to it. Nothing else is tried.
+pub fn api_with(found: Import, request: ApiRequest) -> ApiReply needs { Web } fails { Problem } {
+    let org = request.org.trim()
+    if org.is_empty() { fail problem("an organization is required (--org)") }
+    let wanted = request.account.clone()
+    let candidates: Vec<u64> = []
+    for i in 0..found.connections.len() {
+        let c = found.connections.get_view(i) ?? continue
+        if !same_text(c.org, org) { continue }
+        let kept = match wanted { .None => true, .Some(who) => c.account.is_some() && same_text(c.account ?? "", who) }
+        if kept { candidates.push(i) }
+    }
+    if candidates.is_empty() {
+        match request.account {
+            .Some(account) => fail problem("no PAT for $account on $org"),
+            .None => fail problem("no PAT for organization $org"),
+        }
+    }
+    // The first candidate with the smallest key wins, as a stable sort would give.
+    let best = candidates[0]
+    let best_key: (bool, bool) = (true, true)
+    for i in candidates {
+        let c = found.connections.get_view(i) ?? continue
+        let project_ok = match request.project {
+            .None => true,
+            .Some(p) => same_text(c.project, p),
+        }
+        let writer_ok = match request.project {
+            .None => true,
+            .Some(p) => match api_writer_account(found, c.org, p) {
+                .None => true,
+                .Some(account) => c.account.is_some() && same_text(c.account ?? "", account),
+            },
+        }
+        let key = (!project_ok, !writer_ok)
+        if key < best_key {
+            best = i
+            best_key = key
+        }
+    }
+    let connection = found.connections.get_view(best) ?? fail problem("no PAT for organization $org")
+    let account: str = match connection.account { .Some(a) => a.clone(), .None => connection.key.clone() }
+    let client = Client { key: connection.key.clone(), ..Client.new(connection.token.clone(), connection.org.clone(), account) }
+    let url = build_url(connection.org, request.path, request.api_version)?
+    let (scope, operation) = api_scope_and_operation(request.path)
+    let sent = try client.raw(request.method, url, request.payload, request.content_type, operation, scope, request.max_bytes)
+    match sent {
+        .Ok(r) => ApiReply { status: r.status, content_type: r.content_type, body: r.body },
+        .Err(e) => fail problem(AdoError.text(e)),
+    }
+}

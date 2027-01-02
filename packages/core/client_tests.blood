@@ -1,0 +1,174 @@
+namespace core
+
+priv fn client() -> Client { Client { key: "main", ..Client.new(Secret.new("s3cret"), "contoso", "ana@x.com") } }
+
+priv const ITEM: str = "https://dev.azure.com/contoso/_apis/wit/workitems/7?api-version=7.1"
+
+test "a read sends the token as basic auth and never shows it" {
+    provide { Web.Fake([FakeReply { body: "{\"id\":7}" }], []) } {
+        let v = client().get_json(ITEM, "read item", "Work Items (read)")?
+        assert number_at(v, "id") == .Some(7)
+        let asked = FakeWeb.asked()
+        assert asked[0].header("authorization") == .Some("Basic OnMzY3JldA==")
+        assert !"${client().token}".contains("s3cret")
+    }
+}
+
+test "a read waits for a throttle and asks again" {
+    provide { Web.Fake([FakeReply { status: 429, retry_after: .Some(5) }, FakeReply { broken: true }, FakeReply {}], []) } {
+        let _ = client().get_json(ITEM, "read item", "Work Items (read)")?
+        assert FakeWeb.pauses() == [5, 4]
+        assert FakeWeb.asked().len() == 3
+    }
+}
+
+test "a fresh client does not wait" {
+    provide { Web.Fake([FakeReply { retry_after: .Some(9) }], []) } {
+        let c = Client { fresh: true, ..client() }
+        let _ = c.get_json(ITEM, "read item", "Work Items (read)")?
+        assert FakeWeb.pauses().is_empty()
+        assert c.asked_to_wait() == .Some(9)
+        assert c.asked_to_wait() is .None
+    }
+}
+
+priv fn read_kind(url: str) -> ErrorKind needs { Web } {
+    try { let _ = client().get_json(url, "read", "")?; .Unexpected } catch { e => e.kind }
+}
+
+test "another host, another organization and a sign-in in the address are refused" {
+    provide { Web.Fake([], []) } {
+        assert read_kind("https://evil.example/contoso/_apis/x") == .Blocked
+        assert read_kind("https://dev.azure.com/other/_apis/x") == .Blocked
+        assert read_kind("http://dev.azure.com/contoso/_apis/x") == .Blocked
+        assert read_kind("https://a:b@dev.azure.com/contoso/_apis/x") == .Blocked
+        assert read_kind("https://dev.azure.com:8443/contoso/_apis/x") == .Blocked
+        assert FakeWeb.asked().is_empty()
+    }
+}
+
+test "only the known routes can be written" {
+    let c = client()
+    let base = "https://dev.azure.com/contoso/P/_apis"
+    assert allowed_write(c, .Patch, "$base/wit/workitems/7?api-version=7.1")
+    assert allowed_write(c, .Post, "$base/wit/workitems/$$Task?api-version=7.1")
+    assert allowed_write(c, .Post, "$base/git/repositories/r/pullRequests/5/threads/8/comments")
+    assert allowed_write(c, .Put, "$base/git/repositories/r/pullrequests/5/reviewers/abc")
+    assert !allowed_write(c, .Delete, "$base/git/repositories/r/pullrequests/5")
+    assert !allowed_write(c, .Patch, "$base/wit/workitems/7?destroy=true")
+    assert !allowed_write(c, .Delete, "https://dev.azure.com/contoso/_apis/projects/7")
+    assert !allowed_write(c, .Patch, "https://dev.azure.com/other/P/_apis/wit/workitems/7")
+}
+
+priv fn write_error() -> AdoError needs { Web } {
+    try {
+        let _ = client().write(.Patch, ITEM, .Patch(.Null), "save item", "Work Items (write)")?
+        AdoError { kind: .Unexpected, operation: "", hint: "no error" }
+    } catch { e => e }
+}
+
+test "a write is sent once, and a broken connection is not sure" {
+    provide { Web.Fake([FakeReply { broken: true }], []) } {
+        let e = write_error()
+        assert e.unsure && e.kind == .Network
+        assert FakeWeb.asked().len() == 1
+    }
+    provide { Web.Fake([FakeReply { status: 412, body: "{\"message\":\"rev s3cret\"}" }], []) } {
+        let e = write_error()
+        assert !e.unsure && e.kind == .Conflict
+        assert e.text() == "ana@x.com on contoso (PAT `main`): save item failed: HTTP 412: it changed on the server after you read it. Nothing was written"
+    }
+}
+
+test "a sign-in page is not a reply" {
+    provide { Web.Fake([FakeReply { status: 203, body: "<html>", content_type: "text/html" }], []) } {
+        assert read_kind(ITEM) == .NotSignedIn
+    }
+}
+
+priv fn call_identity() -> std.json.Value needs { Web } fails { AdoError } {
+    client().get_json("https://dev.azure.com/contoso/_apis/connectionData", "read identity", "Identity (read)")?
+}
+
+test "post is limited to the two read-only endpoints" {
+    provide { Web.Fake([FakeReply { body: "{}" }], []) } {
+        let c = client()
+        let body = std.json.object().finish()
+        c.post_read("https://dev.azure.com/contoso/p/_apis/wit/wiql?api-version=7.1", body.clone(), "q", "s")?
+        let refused1: Result<std.json.Value, AdoError> = try c.post_read("https://dev.azure.com/contoso/p/_apis/wit/workitems/$$Task?api-version=7.1", body.clone(), "q", "s")
+        if refused1 is .Err(e) { assert e.kind == .Blocked } else { assert false }
+        let refused2: Result<std.json.Value, AdoError> = try c.post_read("https://dev.azure.com/contoso/p/_apis/git/repositories/r/pullRequests/1/threads?x=/_apis/wit/wiql", body.clone(), "q", "s")
+        if refused2 is .Err(e) { assert e.kind == .Blocked } else { assert false }
+        assert FakeWeb.asked().len() == 1
+    }
+}
+
+test "errors name the account, the organization and the cause" {
+    let cases: Vec<(u16, ErrorKind, str)> = [(401, .Unauthorized, "scope"), (403, .Forbidden, "permission"), (404, .NotFound, "hidden")]
+    for (code, kind, word) in cases {
+        provide { Web.Fake([FakeReply { status: code }], []) } {
+            let r: Result<std.json.Value, AdoError> = try call_identity()
+            if r is .Err(e) {
+                assert e.kind == kind
+                assert e.status == .Some(code)
+                let text = AdoError.text(e)
+                assert text.contains("ana@x.com") && text.contains("contoso") && text.contains("read identity") && text.contains(word)
+                assert !text.contains("s3cret")
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "gives up on a throttle with a long wait, and does not sleep for it" {
+    provide { Web.Fake([FakeReply { status: 429, retry_after: .Some(900) }], []) } {
+        let r: Result<std.json.Value, AdoError> = try call_identity()
+        if r is .Err(e) {
+            assert e.kind == .Throttled
+            assert AdoError.text(e).contains("900")
+        } else {
+            assert false
+        }
+        assert FakeWeb.pauses().is_empty()
+    }
+    provide { Web.Fake([FakeReply { status: 429 }, FakeReply { status: 429 }, FakeReply { status: 429 }], []) } {
+        let r: Result<std.json.Value, AdoError> = try call_identity()
+        if r is .Err(e) {
+            assert e.kind == .Throttled
+        } else {
+            assert false
+        }
+        assert FakeWeb.asked().len() == 3
+    }
+}
+
+test "a successful reply that asks for a wait makes the client pause" {
+    provide { Web.Fake([FakeReply { retry_after: .Some(2) }], []) } {
+        let _ = call_identity()?
+        assert FakeWeb.pauses() == [2]
+    }
+}
+
+test "never sends credentials outside Azure DevOps, even through a dotted host or a path jump" {
+    provide { Web.Fake([], []) } {
+        for url in ["https://example.com/contoso/_apis/x", "http://dev.azure.com/contoso/_apis/x", "https://dev.azure.com.example.com/contoso/_apis/x", "https://user@dev.azure.com/contoso/_apis/x", "https://dev.azure.com:8443/contoso/_apis/x", "https://dev.azure.com/otherorg/_apis/x", "https://dev.azure.com/contoso/../otherorg/_apis/x"] {
+            assert read_kind(url) == .Blocked
+        }
+        assert FakeWeb.asked().is_empty()
+    }
+}
+
+test "redirects, HTML and a disguised HTML reply mean not signed in" {
+    let replies: Vec<FakeReply> = [
+        FakeReply { status: 302 },
+        FakeReply { status: 203 },
+        FakeReply { status: 200, content_type: "text/html; charset=utf-8", body: "<html>" },
+        FakeReply { status: 200, body: "  <!DOCTYPE html>" },
+    ]
+    for reply in replies {
+        provide { Web.Fake([reply.clone()], []) } {
+            assert read_kind("https://dev.azure.com/contoso/_apis/connectionData") == .NotSignedIn
+        }
+    }
+}

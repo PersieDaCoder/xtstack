@@ -1,0 +1,840 @@
+namespace gitlab
+
+// Merge requests of GitLab as pull requests: the lists, the threads, the checks and the overview.
+
+/// The time that a vote of this app is kept for, in milliseconds.
+pub const GL_VOTES_KEPT: i64 = 600000
+/// The most merge requests that one list returns. A longer list is asked again for each role.
+pub const GL_LISTED: u64 = 500
+
+/// A vote kept for a merge request: the time of its last change, and the vote.
+@derive(std.Json, Eq)
+pub struct GlVoteKept {
+    pub stamp: str
+    pub vote: core.Vote
+}
+
+/// The prefixes that make a title a draft.
+pub fn gl_drafts() -> Vec<str> {
+    ["draft:", "[draft]", "(draft)"].to_vec()
+}
+
+/// The title without the word that makes it a draft.
+pub fn gl_bare_title(title: str) -> str {
+    let rest = title.trim()
+    let again = true
+    while again {
+        again = false
+        for d in gl_drafts() {
+            if !again && rest.len() >= d.len() && rest.is_char_boundary(d.len()) && rest[0..d.len()].lower() == d {
+                rest = rest[d.len()..].trim_start()
+                again = true
+            }
+        }
+    }
+    rest
+}
+
+/// The state of a merge request as a pull request.
+pub fn gl_status(value: std.json.Value) -> core.PrStatus {
+    let state = core.text_at(value, "/state")
+    if state == "merged" { core.PrStatus.Completed } else if state == "closed" { core.PrStatus.Abandoned } else { core.PrStatus.Active }
+}
+
+/// In the words of Azure DevOps, because the screens compare them.
+pub fn merge_state(value: std.json.Value) -> str {
+    let detail = core.text_at(value.clone(), "/detailed_merge_status")
+    if core.bool_at(value, "/has_conflicts") || detail == "conflict" { return "conflicts" }
+    if detail == "checking" || detail == "unchecked" || detail == "preparing" || detail == "approvals_syncing" { "queued" } else { "succeeded" }
+}
+
+/// Whether you review the merge request.
+pub fn gl_is_reviewer(d: Desk, value: std.json.Value) -> bool {
+    for r in core.list_at(value, "reviewers") {
+        if d.is_me(.Some(r.clone())) { return true }
+    }
+    false
+}
+
+/// Whether the merge request is yours: you wrote it or it is assigned to you.
+pub fn gl_is_mine(d: Desk, value: std.json.Value) -> bool {
+    if d.is_me(gl_sub(value.clone(), "author")) { return true }
+    for a in core.list_at(value, "assignees") {
+        if d.is_me(.Some(a.clone())) { return true }
+    }
+    false
+}
+
+/// One merge request as GitLab replies, checked to be the one asked for.
+pub fn gl_raw_merge_request(d: Desk, id: u32) -> std.json.Value needs { core.Web } fails { core.AdoError } {
+    let value = d.get("/merge_requests/${id}", "read the merge request")?
+    if core.number_at(value.clone(), "/iid") != Option.Some(id) {
+        fail d.rest.error(core.ErrorKind.Unexpected, "read the merge request", "the reply has no merge request")
+    }
+    value
+}
+
+/// The merge requests that you wrote, that are assigned to you or that you review. `more` narrows the list.
+pub fn gl_my_merge_requests(d: Desk, more: str) -> Vec<std.json.Value> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let operation = "list merge requests"
+    let all = d.list("/merge_requests?scope=all&order_by=updated_at&${more}", operation)?
+    if (all.len()) < GL_LISTED {
+        let kept: Vec<std.json.Value> = []
+        for v in all {
+            if gl_is_mine(d, v.clone()) || gl_is_reviewer(d, v.clone()) { kept.push(v.clone()) }
+        }
+        return kept
+    }
+    // One list for everybody is cut in a busy project, so ask for each role.
+    let asks = ["author_id", "assignee_id", "reviewer_id"]
+    let read = std.tasks.for_n_bounded(3, core.WIDTH) { i => try d.list("/merge_requests?scope=all&order_by=updated_at&${asks[i]}=${d.me.id}&${more}", operation) }
+    let out: Vec<std.json.Value> = []
+    for part in move read {
+        let rows = match part {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+        for value in rows {
+            let known = false
+            for v in out { if core.number_at(v.clone(), "/iid") == core.number_at(value, "/iid") { known = true } }
+            if !known { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+/// The vote of a review state, in the words of GitLab.
+pub fn gl_vote_of(state: str) -> core.Vote {
+    if state == "approved" { core.Vote.Approved } else if state == "requested_changes" { core.Vote.Waiting } else { core.Vote.NoVote }
+}
+
+/// The review states of a merge request, as GitLab replies.
+pub fn gl_review_states(d: Desk, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let reply = d.get("/merge_requests/${id}/reviewers", "read the reviewers")?
+    core.list_at(reply, "")
+}
+
+/// The cached vote of a merge request, if its stamp is still the same.
+pub fn gl_cached_vote(d: Desk, about: str) -> Option<GlVoteKept> needs { core.Web } {
+    match d.rest.recall("gitlab vote", about) {
+        .Some(json) => match try std.json.decode<GlVoteKept>(json) {
+            .Ok(kept) => Option.Some(kept),
+            .Err(_) => Option.None,
+        },
+        .None => Option.None,
+    }
+}
+
+/// Your vote when you are a reviewer. It is read again only when the merge request changed.
+pub fn my_vote(d: Desk, value: std.json.Value) -> Option<core.Vote> needs { core.Web } {
+    let number = core.number_at(value.clone(), "/iid")
+    let id = match number {
+        .Some(n) => if gl_is_reviewer(d.clone(), value.clone()) { n } else { return Option.None },
+        .None => return Option.None,
+    }
+    if gl_status(value.clone()) != core.PrStatus.Active { return Option.Some(core.Vote.NoVote) }
+    let about = "${id}"
+    let stamp = core.text_at(value.clone(), "/updated_at")
+    match gl_cached_vote(d.clone(), about.clone()) {
+        .Some(kept) => {
+            if kept.stamp == stamp { return Option.Some(kept.vote) }
+        }
+        .None => {}
+    }
+    let states = match try gl_review_states(d.clone(), id) {
+        .Ok(s) => s,
+        .Err(_) => return Option.None,
+    }
+    let vote = core.Vote.NoVote
+    let found = false
+    for r in states {
+        if !found && d.is_me(gl_sub(r.clone(), "user")) {
+            vote = gl_vote_of(core.text_at(r, "/state"))
+            found = true
+        }
+    }
+    d.rest.remember("gitlab vote", about, GL_VOTES_KEPT, std.json.encode(GlVoteKept { stamp: stamp, vote: vote }))
+    Option.Some(vote)
+}
+
+/// After a vote of this app, the next list reads the vote again.
+pub fn forget_vote(d: Desk, id: u32) needs { core.Web } {
+    d.rest.remember("gitlab vote", "${id}", 0, std.json.encode(GlVoteKept { stamp: "", vote: core.Vote.NoVote }))
+}
+
+/// A merge request of a reply as a pull request.
+pub fn pull_request(d: Desk, value: std.json.Value, my_vote: Option<core.Vote>) -> Option<core.PullRequest> {
+    let id = match core.number_at(value.clone(), "/iid") {
+        .Some(n) => n,
+        .None => return Option.None,
+    }
+    let status = gl_status(value.clone())
+    Option.Some(core.PullRequest {
+        org: d.org(),
+        project: d.project(),
+        repo: d.project(),
+        account: d.me.username.clone(),
+        id: id,
+        title: gl_bare_title(core.text_at(value.clone(), "/title")),
+        author: core.text_at(value.clone(), "/author/name"),
+        source_branch: core.text_at(value.clone(), "/source_branch"),
+        target_branch: core.text_at(value.clone(), "/target_branch"),
+        created: core.text_at(value.clone(), "/created_at"),
+        updated: core.text_at(value.clone(), "/updated_at"),
+        status: status,
+        draft: core.bool_at(value.clone(), "/draft") || core.bool_at(value.clone(), "/work_in_progress"),
+        auto_complete: core.bool_at(value.clone(), "/merge_when_pipeline_succeeds") && status == core.PrStatus.Active,
+        my_vote: my_vote,
+        // Approval rules count approvals. They do not ask for one person.
+        required: false,
+        conflicts: merge_state(value) == "conflicts",
+        open_threads: 0,
+        threads_loaded: false,
+        main_contributor: "",
+        main_contributor_commits: 0,
+        contributors_loaded: false,
+    })
+}
+
+/// Markdown names an uploaded file without the project. The app needs the whole address, and the server the short one.
+pub fn with_addresses(d: Desk, markdown: str) -> str {
+    markdown.replace("](/uploads/", "](${d.page()}/uploads/")
+}
+
+/// The reverse of `with_addresses`.
+pub fn without_addresses(d: Desk, markdown: str) -> str {
+    markdown.replace("](${d.page()}/uploads/", "](/uploads/")
+}
+
+/// The discussions of a merge request, as GitLab replies.
+pub fn raw_discussions(d: Desk, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    d.list("/merge_requests/${id}/discussions", "read the threads")?
+}
+
+/// The number of a thread is the number of its first comment, because the name of a GitLab thread is a long text.
+pub fn thread_id(discussion: std.json.Value) -> Option<u32> {
+    let notes = core.list_at(discussion, "notes")
+    if notes.is_empty() { return .None }
+    Option.Some(gl_short(gl_note_id(notes[0].clone())))
+}
+
+/// The side and the last line of a position: the new line first, then the old one.
+pub fn gl_line_of(place: std.json.Value) -> (core.Side, Option<u32>) {
+    match (core.number_at(place.clone(), "/new_line"), core.number_at(place, "/old_line")) {
+        (Option.Some(line), _) => (core.Side.New, Option.Some(line)),
+        (Option.None, Option.Some(line)) => (core.Side.Old, Option.Some(line)),
+        (Option.None, Option.None) => (core.Side.New, Option.None),
+    }
+}
+
+/// A discussion of a merge request as a thread of XTStack, or nothing when it has no comment of a person.
+pub fn pr_thread(d: Desk, discussion: std.json.Value) -> Option<core.PrThread> {
+    let said: Vec<std.json.Value> = []
+    for n in core.list_at(discussion.clone(), "notes") {
+        if !gl_is_system(n.clone()) { said.push(n.clone()) }
+    }
+    if said.is_empty() { return Option.None }
+    let id = gl_short(gl_note_id(said[0].clone()))
+    let place: Option<std.json.Value> = match gl_sub(said[0].clone(), "position") {
+        .Some(p) => if p.is_object() { Option.Some(p) } else { Option.None },
+        .None => Option.None,
+    }
+    let (side, last): (core.Side, Option<u32>) = match place.clone() {
+        .Some(p) => gl_line_of(p),
+        .None => (core.Side.New, Option.None),
+    }
+    let first: Option<u32> = Option.None
+    if place is .Some(p) {
+        if last is .Some(l) {
+            match gl_sub(p.clone(), "/line_range/start") {
+                .Some(start) => {
+                    let n = core.number_at(start, if side == core.Side.New { "/new_line" } else { "/old_line" })
+                    if n is .Some(v) && v <= l { first = Option.Some(v) }
+                }
+                .None => {}
+            }
+        }
+    }
+    let can_close: Vec<std.json.Value> = []
+    for n in said.clone() {
+        if core.bool_at(n.clone(), "resolvable") { can_close.push(n.clone()) }
+    }
+    let all_resolved = true
+    for n in can_close.clone() {
+        if !core.bool_at(n, "resolved") { all_resolved = false }
+    }
+    let status = if can_close.is_empty() || (core.bool_at(discussion.clone(), "individual_note") && !core.bool_at(said[0].clone(), "resolvable")) {
+        // A comment without a thread asks for nothing.
+        core.ThreadStatus.Closed
+    } else if all_resolved {
+        core.ThreadStatus.Fixed
+    } else {
+        core.ThreadStatus.Active
+    }
+    let updated = ""
+    for note in said.clone() {
+        updated = core.keep_later(updated.clone(), core.text_at(note.clone(), "/updated_at"))
+        updated = core.keep_later(updated.clone(), core.text_at(note, "/resolved_at"))
+    }
+    let comments: Vec<core.PrComment> = []
+    for n in said {
+        let nid = gl_short(gl_note_id(n.clone()))
+        let author = match gl_sub(n.clone(), "author") {
+            .Some(a) => gl_person(a),
+            .None => core.Person {},
+        }
+        comments.push(core.PrComment {
+            id: nid,
+            parent: if nid == id { 0 } else { id },
+            author: author,
+            body: with_addresses(d, core.text_at(n.clone(), "/body")),
+            when: core.text_at(n.clone(), "/created_at"),
+            mine: d.is_me(gl_sub(n, "author")),
+        })
+    }
+    let path: Option<str> = match place {
+        .Some(p) => {
+            let text = if side == core.Side.New { core.text_at(p.clone(), "/new_path") } else { core.text_at(p, "/old_path") }
+            if text.is_empty() { Option.None } else { Option.Some(text) }
+        }
+        .None => Option.None,
+    }
+    let fallback = if first is .Some(_) { first } else { last }
+    Option.Some(core.PrThread { id: id, path: path, side: side, first: fallback, last: last, status: status, updated: updated, comments: comments })
+}
+
+/// The threads of a merge request, in order.
+pub fn threads(d: Desk, id: u32) -> Vec<core.PrThread> needs { core.Web } fails { core.AdoError } {
+    let out: Vec<core.PrThread> = []
+    for disc in raw_discussions(d.clone(), id)? {
+        match pr_thread(d, disc) {
+            .Some(t) => out.push(t.clone()),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// How many threads are still open.
+pub fn open_count(threads: [core.PrThread]) -> u32 {
+    let n: u32 = 0
+    for t in threads { if t.is_open() { n += 1 } }
+    n
+}
+
+/// The time of the newest comment of the threads.
+pub fn last_said(threads: [core.PrThread]) -> str {
+    let latest = ""
+    for t in threads { latest = core.keep_later(latest.clone(), t.updated.clone()) }
+    latest
+}
+
+/// The time of your newest comment, if you commented.
+pub fn my_last(threads: [core.PrThread]) -> Option<str> {
+    let best: Option<str> = Option.None
+    let best_key: i64 = GL_NO_TIME
+    for t in threads {
+        for c in t.comments.clone() {
+            if c.mine {
+                let key = gl_time_key(c.when.clone())
+                if best is .None || key >= best_key {
+                    best = Option.Some(c.when.clone())
+                    best_key = key
+                }
+            }
+        }
+    }
+    best
+}
+
+/// A thread as the app shows it in the overview of a merge request.
+pub fn plain_thread(thread: core.PrThread) -> core.Thread {
+    let comments: Vec<core.Comment> = []
+    for c in thread.comments {
+        comments.push(core.Comment { author: c.author.name.clone(), body: c.body.clone(), when: c.when.clone() })
+    }
+    core.Thread { id: thread.id, path: thread.path.clone(), side: thread.side, line: thread.first, status: thread.status, comments: comments }
+}
+
+/// The commits of a merge request.
+pub fn commits(d: Desk, id: u32) -> Vec<core.CommitInfo> needs { core.Web } fails { core.AdoError } {
+    let all = d.list("/merge_requests/${id}/commits", "read the commits")?
+    let out: Vec<core.CommitInfo> = []
+    for c in all {
+        out.push(core.CommitInfo {
+            sha: core.text_at(c.clone(), "/id"),
+            author: core.text_at(c.clone(), "/author_name"),
+            email: core.text_at(c.clone(), "/author_email").lower(),
+            message: core.text_at(c.clone(), "/message"),
+            when: core.text_at(c, "/authored_date"),
+        })
+    }
+    out
+}
+
+/// The person who wrote most of the commits, with their number of commits.
+pub fn contributor(d: Desk, id: u32) -> Option<(str, u32)> needs { core.Web } fails { core.AdoError } {
+    match core.main_contributor(commits(d, id)?) {
+        .Some(c) => Option.Some((c.name.clone(), c.commits)),
+        .None => Option.None,
+    }
+}
+
+/// The check state of a pipeline of GitLab.
+pub fn gl_pipeline_state(status: str) -> core.CheckState {
+    if status == "success" { core.CheckState.Approved }
+    else if status == "failed" { core.CheckState.Rejected }
+    else if status == "canceled" || status == "canceling" { core.CheckState.Broken }
+    else if status == "running" { core.CheckState.Running }
+    else if status == "skipped" { core.CheckState.NotApplicable }
+    else { core.CheckState.Queued }
+}
+
+/// Reasons of GitLab that no other check names: the key of GitLab, and its name in XTStack.
+pub fn gl_reasons() -> Vec<(str, str)> {
+    [
+        ("not_approved", "Approvals"),
+        ("ci_must_pass", "Pipeline must succeed"),
+        ("ci_still_running", "Pipeline is running"),
+        ("discussions_not_resolved", "All threads resolved"),
+        ("requested_changes", "A reviewer asked for changes"),
+        ("need_rebase", "Rebase onto the target branch"),
+        ("merge_request_blocked", "Another merge request blocks this one"),
+        ("status_checks_must_pass", "External status checks"),
+        ("security_policy_violations", "Security policies"),
+        ("security_policy_pipeline_check", "Pipelines of the security policies"),
+        ("jira_association_missing", "Jira issue in the title or description"),
+        ("title_regex", "Pattern of the title"),
+        ("locked_paths", "Locked files"),
+        ("merge_time", "Date of the merge"),
+    ].to_vec()
+}
+
+/// The approvals of a merge request, as GitLab replies.
+pub fn approvals(d: Desk, id: u32) -> std.json.Value needs { core.Web } fails { core.AdoError } {
+    d.get("/merge_requests/${id}/approvals", "read the approvals")?
+}
+
+/// The checks of a merge request. `value` is one merge request, not a row of a list: only that has the pipeline.
+pub fn checks(value: std.json.Value, settings: std.json.Value, approvals: std.json.Value) -> Vec<core.Check> {
+    let out: Vec<core.Check> = []
+    let must_pass = core.bool_at(settings.clone(), "only_allow_merge_if_pipeline_succeeds")
+    match gl_sub(value.clone(), "head_pipeline") {
+        .Some(pipeline) => {
+            if pipeline.is_object() {
+                let build: Option<u32> = match core.u64_at(pipeline.clone(), "/id") {
+                    .Some(n) => Option.Some(gl_short(n)),
+                    .None => Option.None,
+                }
+                let url_text = core.text_at(pipeline.clone(), "/web_url")
+                let url: Option<str> = if url_text.is_empty() { Option.None } else { Option.Some(url_text) }
+                out.push(core.Check { id: "pipeline", name: "Pipeline", state: gl_pipeline_state(core.text_at(pipeline, "/status")), blocking: must_pass, build: build, url: url })
+            } else if must_pass {
+                out.push(core.Check { id: "pipeline", name: "Pipeline (none has run)", state: core.CheckState.Queued, blocking: true, build: Option.None, url: Option.None })
+            }
+        }
+        .None => {
+            if must_pass {
+                out.push(core.Check { id: "pipeline", name: "Pipeline (none has run)", state: core.CheckState.Queued, blocking: true, build: Option.None, url: Option.None })
+            }
+        }
+    }
+    let needed = core.number_at(approvals.clone(), "/approvals_required") ?? 0
+    let left_raw = core.number_at(approvals, "/approvals_left")
+    if needed > 0 {
+        let left = left_raw ?? 0
+        if left > needed { left = needed }
+        let state = if left == 0 { core.CheckState.Approved } else { core.CheckState.Queued }
+        out.push(core.Check { id: "approvals", name: "Approvals: ${needed - left} of ${needed}", state: state, blocking: true, build: Option.None, url: Option.None })
+    }
+    if core.bool_at(settings, "only_allow_merge_if_all_discussions_are_resolved") {
+        let done = match gl_sub(value.clone(), "blocking_discussions_resolved") {
+            .Some(v) => v.as_bool() ?? true,
+            .None => true,
+        }
+        let state = if done { core.CheckState.Approved } else { core.CheckState.Queued }
+        out.push(core.Check { id: "threads", name: "All threads resolved", state: state, blocking: true, build: Option.None, url: Option.None })
+    }
+    let detail = core.text_at(value, "/detailed_merge_status")
+    let hit: Option<(str, str)> = Option.None
+    for r in gl_reasons() {
+        if hit is .None && r.0 == detail { hit = Option.Some((r.0.clone(), r.1.clone())) }
+    }
+    if hit is .Some(reason) {
+        let twin = if reason.0 == "not_approved" { "approvals" }
+            else if reason.0 == "ci_must_pass" || reason.0 == "ci_still_running" { "pipeline" }
+            else if reason.0 == "discussions_not_resolved" { "threads" }
+            else { "" }
+        let covered = false
+        for c in out.clone() {
+            if c.id == twin && c.blocking && !c.passes() { covered = true }
+        }
+        if !covered {
+            out.push(core.Check { id: reason.0.clone(), name: reason.1.clone(), state: core.CheckState.Queued, blocking: true, build: Option.None, url: Option.None })
+        }
+    }
+    out
+}
+
+/// The merge strategies that the project allows, the first one is the default.
+pub fn strategies(settings: std.json.Value) -> Vec<core.MergeStrategy> {
+    let plain = if core.text_at(settings.clone(), "/merge_method") == "ff" { core.MergeStrategy.Rebase }
+        else if core.text_at(settings.clone(), "/merge_method") == "rebase_merge" { core.MergeStrategy.RebaseMerge }
+        else { core.MergeStrategy.NoFastForward }
+    let squash = core.text_at(settings, "/squash_option")
+    if squash == "never" { [plain].to_vec() }
+    else if squash == "always" { [core.MergeStrategy.Squash].to_vec() }
+    else if squash == "default_on" { [core.MergeStrategy.Squash, plain].to_vec() }
+    else { [plain, core.MergeStrategy.Squash].to_vec() }
+}
+
+/// Whether two users are the same, by id. Two missing ids are the same, as they were in the app.
+pub fn gl_same_id(a: std.json.Value, b: std.json.Value) -> bool {
+    let ia: Option<u64> = match gl_sub(a, "user") {
+        .Some(u) => core.u64_at(u, "/id"),
+        .None => Option.None,
+    }
+    let ib = core.u64_at(b, "/id")
+    ia == ib
+}
+
+/// The reviewers, and everybody else who approved.
+pub fn reviewers(d: Desk, value: std.json.Value, states: [std.json.Value], approvals: std.json.Value) -> Vec<core.Reviewer> {
+    let approved: Vec<std.json.Value> = []
+    for a in core.list_at(approvals, "approved_by") {
+        match gl_sub(a, "user") {
+            .Some(u) => approved.push(u.clone()),
+            .None => {}
+        }
+    }
+    let out: Vec<core.Reviewer> = []
+    for user in core.list_at(value, "reviewers") {
+        let state: Option<core.Vote> = Option.None
+        for s in states {
+            if state is .None && gl_same_id(s.clone(), user) { state = Option.Some(gl_vote_of(core.text_at(s.clone(), "/state"))) }
+        }
+        let has = false
+        for a in approved.clone() {
+            if core.u64_at(a, "/id") == core.u64_at(user, "/id") { has = true }
+        }
+        // Before GitLab 17 the state does not say who approved.
+        let vote = if has { core.Vote.Approved } else {
+            match state {
+                .Some(v) => if v != core.Vote.Approved { v } else { core.Vote.NoVote },
+                .None => core.Vote.NoVote,
+            }
+        }
+        out.push(gl_reviewer_row(d, user, vote))
+    }
+    let known: Vec<str> = []
+    for r in out.clone() { known.push(r.person.id.clone()) }
+    for a in approved {
+        let pid = gl_person(a.clone()).id
+        if !known.contains(pid) { out.push(gl_reviewer_row(d, a, core.Vote.Approved)) }
+    }
+    out
+}
+
+/// One reviewer row.
+pub fn gl_reviewer_row(d: Desk, user: std.json.Value, vote: core.Vote) -> core.Reviewer {
+    core.Reviewer { person: gl_person(user.clone()), vote: vote, required: false, declined: false, me: d.is_me(.Some(user.clone())) }
+}
+
+/// One part of the review of a merge request that is read at the same time.
+pub enum GlVotePart {
+    States(Result<Vec<std.json.Value>, core.AdoError>),
+    Approvals(Result<std.json.Value, core.AdoError>),
+}
+
+/// The review of one merge request: who, and the approvals. An older server has only a part of it.
+pub fn gl_votes(d: Desk, value: std.json.Value) -> (Vec<core.Reviewer>, std.json.Value, Vec<core.AdoError>) needs { core.Web, std.tasks.Tasks } {
+    let id = core.number_at(value.clone(), "/iid") ?? 0
+    let parts = std.tasks.for_n_bounded(2, core.WIDTH) { i => gl_vote_part(d.clone(), value.clone(), id, i) }
+    let failed: Vec<core.AdoError> = []
+    let states: Vec<std.json.Value> = []
+    match parts[0].clone() {
+        .States(r) => match r {
+            .Ok(s) => states = s,
+            .Err(e) => if !core.is_expected(e.clone()) { failed.push(e.clone()) },
+        },
+        _ => {}
+    }
+    let approvals: std.json.Value = std.json.Value.Null
+    match parts[1].clone() {
+        .Approvals(r) => match r {
+            .Ok(a) => approvals = a,
+            .Err(e) => if !core.is_expected(e.clone()) { failed.push(e.clone()) },
+        },
+        _ => {}
+    }
+    (reviewers(d, value, states, approvals.clone()), approvals, failed)
+}
+
+/// One part of the review: the states, or the approvals. A failure is kept for the caller.
+pub fn gl_vote_part(d: Desk, value: std.json.Value, id: u32, which: u64) -> GlVotePart needs { core.Web } {
+    if which == 0 {
+        if core.list_at(value, "reviewers").is_empty() { return GlVotePart.States(.Ok([])) }
+        return GlVotePart.States(try gl_review_states(d, id))
+    }
+    GlVotePart.Approvals(try approvals(d, id))
+}
+
+/// The issues that the merge closes, and those that it only names.
+pub fn linked_issues(d: Desk, id: u32) -> (Vec<core.ItemRef>, Vec<core.ItemRef>) needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let parts = std.tasks.for_n_bounded(2, core.WIDTH) { i => try d.list("/merge_requests/${id}/${gl_link_names()[i]}", "read the linked issues") }
+    let lists: Vec<Vec<core.ItemRef>> = []
+    for part in move parts {
+        let rows: Vec<std.json.Value> = []
+        match part {
+            .Ok(p) => rows = p,
+            .Err(e) => {
+                if !core.is_expected(e.clone()) { fail e }
+            }
+        }
+        // Issues of an external tracker have no number.
+        let refs: Vec<core.ItemRef> = []
+        for v in move rows {
+            match gl_work_item(d, v) {
+                .Some(w) => refs.push(w.reference()),
+                .None => {}
+            }
+        }
+        lists.push(refs.clone())
+    }
+    let closes = lists[0].clone()
+    let related: Vec<core.ItemRef> = []
+    for i in lists[1].clone() {
+        let known = false
+        for c in closes {
+            if c.id == i.id && c.org == i.org { known = true }
+        }
+        if !known { related.push(i.clone()) }
+    }
+    (closes, related)
+}
+
+/// The names of the two lists of linked issues of a merge request.
+pub fn gl_link_names() -> Vec<str> {
+    ["closes_issues", "related_issues"].to_vec()
+}
+
+/// One part of the overview of a merge request that is read at the same time.
+pub enum GlOverviewPart {
+    Settings(Result<std.json.Value, core.AdoError>),
+    Threads(Result<Vec<core.PrThread>, core.AdoError>),
+    Votes((Vec<core.Reviewer>, std.json.Value, Vec<core.AdoError>)),
+    Commits(Result<Vec<core.CommitInfo>, core.AdoError>),
+    Turns(Result<Vec<Version>, core.AdoError>),
+    Items(Result<(Vec<core.ItemRef>, Vec<core.ItemRef>), core.AdoError>),
+}
+
+/// Reads one part of the overview. A failure is kept for the caller.
+pub fn gl_overview_part(d: Desk, id: u32, value: std.json.Value, which: u64) -> GlOverviewPart needs { core.Web, std.tasks.Tasks } {
+    if which == 0 { return GlOverviewPart.Settings(try d.settings()) }
+    if which == 1 { return GlOverviewPart.Threads(try threads(d.clone(), id)) }
+    if which == 2 { return GlOverviewPart.Votes(gl_votes(d, value)) }
+    if which == 3 { return GlOverviewPart.Commits(try commits(d.clone(), id)) }
+    if which == 4 { return GlOverviewPart.Turns(try versions(d.clone(), id)) }
+    GlOverviewPart.Items(try linked_issues(d, id))
+}
+
+/// The overview of a merge request: its description, checks, reviewers, commits, threads and linked issues.
+pub fn overview(d: Desk, key: core.PrKey) -> core.PrOverview needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let value = gl_raw_merge_request(d.clone(), key.id)?
+    let id = key.id
+    let notes: Vec<str> = []
+    let parts = std.tasks.for_n_bounded(6, core.WIDTH) { i => gl_overview_part(d.clone(), id, value.clone(), i) }
+    let settings: Result<std.json.Value, core.AdoError> = .Ok(std.json.Value.Null)
+    match parts[0].clone() { .Settings(r) => settings = r, _ => {} }
+    let threads_r: Result<Vec<core.PrThread>, core.AdoError> = .Ok([])
+    match parts[1].clone() { .Threads(r) => threads_r = r, _ => {} }
+    let votes: (Vec<core.Reviewer>, std.json.Value, Vec<core.AdoError>) = ([], std.json.Value.Null, [])
+    match parts[2].clone() { .Votes(v) => votes = v, _ => {} }
+    let commits_r: Result<Vec<core.CommitInfo>, core.AdoError> = .Ok([])
+    match parts[3].clone() { .Commits(r) => commits_r = r, _ => {} }
+    let turns_r: Result<Vec<Version>, core.AdoError> = .Ok([])
+    match parts[4].clone() { .Turns(r) => turns_r = r, _ => {} }
+    let items_r: Result<(Vec<core.ItemRef>, Vec<core.ItemRef>), core.AdoError> = .Ok(([], []))
+    match parts[5].clone() { .Items(r) => items_r = r, _ => {} }
+    let (reviewers_list, approvals, failed) = votes
+    for f in failed { notes.push(core.AdoError.text(f)) }
+    let settings_v = match settings {
+        .Ok(s) => s,
+        .Err(e) => {
+            notes.push(core.AdoError.text(e))
+            std.json.Value.Null
+        }
+    }
+    let loaded = threads_r.is_ok()
+    let threads_v: Vec<core.PrThread> = match threads_r {
+        .Ok(t) => t,
+        .Err(e) => {
+            notes.push(core.AdoError.text(e))
+            []
+        }
+    }
+    let commits_v: Vec<core.CommitInfo> = match commits_r {
+        .Ok(c) => c,
+        .Err(e) => {
+            notes.push(core.AdoError.text(e))
+            []
+        }
+    }
+    let turns_v: Vec<Version> = match turns_r {
+        .Ok(t) => t,
+        .Err(e) => {
+            notes.push(core.AdoError.text(e))
+            []
+        }
+    }
+    let (closes, related): (Vec<core.ItemRef>, Vec<core.ItemRef>) = match items_r {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            notes.push(core.AdoError.text(e))
+            ([], [])
+        }
+    }
+    let mine: Option<core.Vote> = Option.None
+    for r in reviewers_list.clone() { if mine is .None && r.me { mine = Option.Some(r.vote) } }
+    let pr = match pull_request(d.clone(), value.clone(), mine) {
+        .Some(p) => p,
+        .None => fail d.rest.error(core.ErrorKind.Unexpected, "read the merge request", "the reply has no merge request"),
+    }
+    pr.open_threads = open_count(threads_v.clone())
+    pr.threads_loaded = loaded
+    pr.updated = core.keep_later(pr.updated.clone(), last_said(threads_v.clone()))
+    match core.main_contributor(commits_v.clone()) {
+        .Some(c) => {
+            pr.main_contributor = c.name.clone()
+            pr.main_contributor_commits = c.commits
+            pr.contributors_loaded = true
+        }
+        .None => {}
+    }
+    let creator = match gl_sub(value.clone(), "author") {
+        .Some(a) => gl_person(a),
+        .None => core.Person {},
+    }
+    let last = my_last(threads_v.clone())
+    let at: Option<i64> = match last.clone() {
+        .Some(t) => core.millis(t),
+        .None => Option.None,
+    }
+    let turns = iterations(turns_v, creator.clone())
+    let reviewed: Option<u32> = Option.None
+    if at is .Some(limit) {
+        for t in turns.clone() {
+            match core.millis(t.when.clone()) {
+                .Some(w) => {
+                    if w <= limit {
+                        reviewed = match reviewed {
+                            .Some(best) => if t.id > best { Option.Some(t.id) } else { Option.Some(best) },
+                            .None => Option.Some(t.id),
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let project = match core.u64_at(value.clone(), "/project_id") {
+        .Some(p) => "${p}",
+        .None => "",
+    }
+    let auto_complete: Option<core.Person> = if pr.auto_complete {
+        Option.Some(gl_merge_user(value.clone()))
+    } else { Option.None }
+    let all_items: Vec<core.ItemRef> = []
+    for c in closes { all_items.push(c.clone()) }
+    for r in related { all_items.push(r.clone()) }
+    core.PrOverview {
+        pr: pr.clone(),
+        status: pr.status,
+        description: with_addresses(d.clone(), core.text_at(value.clone(), "/description")),
+        creator: creator,
+        url: core.pull_page_of(key),
+        repo_id: project.clone(),
+        project_id: project,
+        head: core.text_at(value.clone(), "/sha"),
+        merge: merge_state(value.clone()),
+        auto_complete: auto_complete,
+        reviewers: reviewers_list,
+        checks: checks(value.clone(), settings_v.clone(), approvals.clone()),
+        commits: commits_v,
+        iterations: turns,
+        items: all_items,
+        strategies: strategies(settings_v),
+        threads: threads_v,
+        conflicts: core.PrConflicts {},
+        my_last: last,
+        reviewed: reviewed,
+        reader: d.me.username.clone(),
+        notes: notes,
+    }
+}
+
+/// The pipelines of a merge request as builds.
+pub fn builds(d: Desk, id: u32) -> Vec<core.BuildInfo> needs { core.Web } fails { core.AdoError } {
+    let reply = d.get("/merge_requests/${id}/pipelines", "read the pipelines")?
+    let out: Vec<core.BuildInfo> = []
+    for p in core.list_at(reply, "") {
+        match gl_build_row(p) {
+            .Some(b) => out.push(b.clone()),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// One pipeline as a build of XTStack.
+pub fn gl_build_row(p: std.json.Value) -> Option<core.BuildInfo> {
+    let state = core.text_at(p.clone(), "/status")
+    let (status, result) = if state == "success" { ("completed", "succeeded") }
+        else if state == "failed" { ("completed", "failed") }
+        else if state == "canceled" { ("completed", "canceled") }
+        else if state == "skipped" { ("completed", "skipped") }
+        else if state == "running" || state == "canceling" { ("inProgress", "") }
+        else { ("notStarted", "") }
+    let id = core.u64_at(p.clone(), "/id") ?? 0
+    if core.u64_at(p.clone(), "/id").is_none() { return Option.None }
+    let number = match core.number_at(p.clone(), "/iid") {
+        .Some(n) => "${n}",
+        .None => "${id}",
+    }
+    let finished = if status == "completed" { core.text_at(p.clone(), "/updated_at") } else { "" }
+    Option.Some(core.BuildInfo {
+        id: gl_short(id),
+        name: "Pipeline",
+        number: number,
+        status: status,
+        result: result,
+        finished: finished,
+        url: core.text_at(p, "/web_url"),
+    })
+}
+
+/// The repository of a project: its id, name and default branch.
+pub fn repo(d: Desk) -> core.Repo needs { core.Web } fails { core.AdoError } {
+    let value = d.settings()?
+    let id = "${core.u64_at(value.clone(), "/id") ?? 0}"
+    core.Repo { id: id.clone(), name: d.project(), project_id: id, default_branch: core.text_at(value, "/default_branch") }
+}
+
+/// The branches of the project that match the text.
+pub fn branches(d: Desk, wanted: str) -> Vec<core.Branch> needs { core.Web } fails { core.AdoError } {
+    let query = if wanted.trim().is_empty() { "" } else { "?search=${core.segment(wanted.trim())}" }
+    let all = d.list("/repository/branches${query}", "read the branches")?
+    let out: Vec<core.Branch> = []
+    for b in all {
+        out.push(core.Branch { name: core.text_at(b.clone(), "/name"), commit: core.text_at(b, "/commit/id") })
+    }
+    out
+}
+
+/// Who set the merge request to merge by itself.
+priv fn gl_merge_user(value: std.json.Value) -> core.Person {
+    match gl_sub(value, "merge_user") {
+        .Some(u) => if u.is_object() { gl_person(u) } else { core.Person {} },
+        .None => core.Person {},
+    }
+}

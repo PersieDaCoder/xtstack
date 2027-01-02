@@ -1,0 +1,164 @@
+namespace gui
+
+// Pull request list at the App and Tx level: tabs, filters, sorting and the count. No window.
+
+// Every visible pull request has the status.
+priv fn pulls_list_all_status(s: App, status: core.PrStatus) -> bool {
+    for i in s.pr_visible.clone() {
+        if s.prs[i].status != status { return false }
+    }
+    true
+}
+
+// Every visible pull request is one of mine.
+priv fn pulls_list_all_mine(s: App) -> bool {
+    for i in s.pr_visible.clone() {
+        if !s.holds_mine(s.prs[i].clone()) { return false }
+    }
+    true
+}
+
+// The date that the list sorts by: the last update, or the creation when there is none.
+priv fn pulls_list_last(pr: core.PullRequest) -> str {
+    if pr.updated.is_empty() { pr.created.clone() } else { pr.updated.clone() }
+}
+
+// The author of the first pull request of the repository in the Active tab.
+priv fn pulls_list_creator_of(s: App, repo: str) -> str {
+    for pr in s.prs.clone() {
+        if pr.repo == repo && s.in_tab(pr.clone(), .Active) { return pr.author.clone() }
+    }
+    ""
+}
+
+// Every visible pull request is in this repository.
+priv fn pulls_list_all_repo(s: App, repo: str) -> bool {
+    for i in s.pr_visible.clone() {
+        if s.prs[i].repo != repo { return false }
+    }
+    true
+}
+
+// Every visible pull request has a status of the filter that the word names.
+priv fn pulls_list_all_has(s: App, status: str) -> bool {
+    for i in s.pr_visible.clone() {
+        if !pr_has_status(s.prs[i].clone(), status) { return false }
+    }
+    true
+}
+
+// The first pull request that is required or has a conflict, in the visible list.
+priv fn pulls_list_flagged(s: App) -> u64 {
+    for i in s.pr_visible.clone() {
+        if s.prs[i].required || s.prs[i].conflicts { return i }
+    }
+    0
+}
+
+test "pull request list shows the tab's pull requests and has no abandoned tab" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        s.go(.PrList, mut tx)
+        s.set_tab(.Active, mut tx)
+        assert pulls_list_all_status(s, .Active)
+        s.set_tab(.Completed, mut tx)
+        assert s.pr_visible.len() > 0
+        assert pulls_list_all_status(s, .Completed)
+        s.set_tab(.Mine, mut tx)
+        assert pulls_list_all_mine(s)
+        let index = s.pr_visible[0]
+        let pr = s.prs[index].clone()
+        let key = s.pr_key(index)
+        assert key == pr_key_text(pr)
+    }
+}
+
+test "pull requests can be filtered by repository and creator" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        s.set_tab(.Active, mut tx)
+        let repos = s.pr_repo_choices()
+        assert repos.len() >= 2
+        let repo = repos[0].clone()
+        s.toggle_pr_repo(repo.clone(), mut tx)
+        assert s.pr_repos.contains(repo.clone())
+        assert s.pr_visible.len() > 0
+        assert pulls_list_all_repo(s, repo.clone())
+        let creator = pulls_list_creator_of(s, repo.clone())
+        assert creator != ""
+        s.toggle_pr_creator(creator.clone(), mut tx)
+        assert s.pr_creators.contains(creator.clone())
+        assert s.pr_visible.len() > 0
+        for i in s.pr_visible.clone() {
+            assert s.prs[i].repo == repo && s.prs[i].author == creator
+        }
+        s.pr_search.set("zzzz-no-such-pull-request")
+        s.refilter_prs(mut tx)
+        assert s.pr_visible.len() == 0
+        s.clear_pr_filters(mut tx)
+        assert s.pr_repos.len() == 0 && s.pr_creators.len() == 0 && !s.pr_filtered()
+    }
+}
+
+test "pull requests are sorted by latest update" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        s.set_tab(.Active, mut tx)
+        for k in 1..s.pr_visible.len() {
+            let a = pulls_list_last(s.prs[s.pr_visible[k - 1]].clone())
+            let b = pulls_list_last(s.prs[s.pr_visible[k]].clone())
+            assert a >= b
+        }
+        let at = pulls_list_flagged(s)
+        s.prs[at].created = "2026-12-01T09:00:00Z"
+        s.prs[at].updated = "2026-12-24T09:00:00Z"
+        s.refilter_prs(mut tx)
+        assert pulls_list_last(s.prs[at].clone()) == "2026-12-24T09:00:00Z"
+        for k in 1..s.pr_visible.len() {
+            let a = pulls_list_last(s.prs[s.pr_visible[k - 1]].clone())
+            let b = pulls_list_last(s.prs[s.pr_visible[k]].clone())
+            assert a >= b
+        }
+    }
+}
+
+test "the status filter names draft and conflict rows and clears on the other tab" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        s.set_tab(.Active, mut tx)
+        let draft_count = s.pr_status_count("Draft")
+        let conflict_count = s.pr_status_count("Merge conflicts")
+        assert draft_count > 0 && conflict_count > 0
+        s.toggle_pr_status("Draft", mut tx)
+        assert s.pr_statuses.contains("Draft")
+        assert s.pr_visible.len() == draft_count
+        assert pulls_list_all_has(s, "Draft")
+        s.toggle_pr_status("Merge conflicts", mut tx)
+        assert s.pr_statuses.contains("Draft") && s.pr_statuses.contains("Merge conflicts")
+        for i in s.pr_visible.clone() {
+            let pr = s.prs[i].clone()
+            assert pr_has_status(pr.clone(), "Draft") || pr_has_status(pr, "Merge conflicts")
+        }
+        s.set_tab(.Completed, mut tx)
+        assert s.tab == .Completed
+        assert s.pr_statuses.len() == 0
+        s.set_tab(.Active, mut tx)
+        assert s.pr_statuses.len() == 0
+    }
+}
+
+test "mine clears the creator filter, so a hidden creator does not keep filtering" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        s.set_tab(.Active, mut tx)
+        s.set_pr_creator(.Some("Sam Sample"), mut tx)
+        assert s.pr_creators.contains("Sam Sample")
+        s.set_tab(.Mine, mut tx)
+        assert s.pr_creators.len() == 0
+    }
+}

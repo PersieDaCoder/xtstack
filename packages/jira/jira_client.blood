@@ -1,0 +1,411 @@
+/// One Jira site with one token: who you are, how to search, and what this site calls its fields.
+namespace jira
+
+priv const JIRA_MYSELF: str = "/rest/api/3/myself"
+priv const JIRA_PAGES: u64 = 10
+
+/// Who signs in: the id of the account and its display name.
+@derive(std.Json, Eq)
+pub struct Me {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// A priority of the site, the most important first.
+@derive(std.Json, Eq)
+pub struct Priority {
+    pub id: str
+    pub name: str
+}
+
+/// The kinds of custom field that the app can change.
+@derive(std.Json, Eq, Copy)
+pub enum CustomKind {
+    Text,
+    Rich,
+    Number,
+    Day,
+    Choice,
+    Choices,
+    Labels,
+    Person,
+}
+
+@derive(std.Json, Eq)
+pub struct Custom {
+    /// customfield_10016
+    pub id: str
+    pub kind: CustomKind
+}
+
+/// What differs from site to site.
+@derive(std.Json, Eq)
+pub struct Shape {
+    pub sprint: Option<str> = .None
+    pub start: Option<str> = .None
+    /// Id and name, the most important first.
+    pub priorities: Vec<Priority> = []
+    pub customs: Vec<Custom> = []
+}
+
+/// A state of a type of issue: id, name and category as Azure DevOps names it.
+@derive(std.Json, Eq)
+pub struct KindState {
+    pub id: str
+    pub name: str
+    pub category: str
+}
+
+/// A type of issue with its states.
+@derive(std.Json, Eq)
+pub struct Kind {
+    pub id: str
+    pub name: str
+    pub states: Vec<KindState> = []
+}
+
+/// The issues of a query. Cut: there are more than the limit.
+pub struct Found {
+    pub issues: Vec<std.json.Value> = []
+    pub cut: bool = false
+}
+
+/// A Jira site for one connection. The client keeps the token; the fields say where and as whom.
+pub struct Site {
+    pub client: core.RestClient
+    /// The connection that this site was opened with.
+    pub connection: core.Connection
+    /// The organization of the connection, for example jira:example.atlassian.net/KEY.
+    pub org: str
+    pub host: str
+    /// The key of the project, as in KEY-12.
+    pub key: str
+    /// The email that signs in.
+    pub account: str
+    pub me: Me
+    /// The name of me was read some time ago (kept), not now.
+    pub known: bool
+}
+
+/// A JSON object of these members, in order.
+priv fn jira_obj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for pair in pairs {
+        keys.push(pair.0.clone())
+        values.push(pair.1.clone())
+    }
+    core.json_object_of(keys, values)
+}
+
+priv fn jira_text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+/// The site of a connection. The account may not be empty.
+pub fn site_open(connection: core.Connection) -> Site needs { core.Web } fails { core.AdoError } {
+    site_open_with(connection, false)?
+}
+
+/// Once: no request waits or is sent again.
+pub fn site_open_with(connection: core.Connection, once: bool) -> Site needs { core.Web } fails { core.AdoError } {
+    let (host, key) = core.host_and_path(connection.org.clone())
+    let org = connection.org.clone()
+    let account = (connection.account.clone() ?? "").trim().clone()
+    let keep = connection.clone()
+    let base = core.RestClient.new(connection.clone(), "https://${host}", core.Sign.Basic(account.clone()))
+    let client = if once { base.once() } else { base }
+    if account.is_empty() {
+        fail client.error(core.ErrorKind.NotSignedIn, "sign in", "Jira needs the email of the account. Add it in Accounts")
+    }
+    let kept = jira_kept_me(client.clone())
+    let known = kept is .Some(_)
+    let me = match kept {
+        .Some(m) => m,
+        .None => jira_myself(client.clone())?,
+    }
+    Site { client, connection: keep, org, host, key, account, me, known }
+}
+
+/// The id and name of the account that a kept reply named, or none.
+priv fn jira_kept_me(client: core.RestClient) -> Option<Me> needs { core.Web } {
+    let text = client.recall("jira myself", "")
+    match text {
+        .Some(t) => {
+            let decoded: Option<Me> = try std.json.decode<Me>(t)
+            decoded
+        },
+        .None => .None,
+    }
+}
+
+/// Who the token is. The reply must say it, and the answer is kept for a while.
+priv fn jira_myself(client: core.RestClient) -> Me needs { core.Web } fails { core.AdoError } {
+    let value = client.get(JIRA_MYSELF, "sign in")?
+    let me = Me { id: core.text_at(value.clone(), "/accountId"), name: core.text_at(value, "/displayName") }
+    if me.id.is_empty() {
+        fail client.error(core.ErrorKind.NotSignedIn, "sign in", "the reply does not say who you are. Check the address in Accounts")
+    }
+    client.remember("jira myself", "", core.PROJECTS_KEPT, std.json.encode(me.clone()))
+    me
+}
+
+/// The place of the site: the organization, the project and the account.
+pub fn site_place(s: Site) -> core.Project {
+    core.Project { org: s.org.clone(), project: s.key.clone(), account: s.account.clone() }
+}
+
+pub fn site_issue_key(s: Site, id: u32) -> str { "${s.key}-${id}" }
+
+/// The project in JQL.
+pub fn site_in_project(s: Site) -> str { "project = ${jira_quoted(s.key)}" }
+
+/// The issues for a query, page by page, up to the limit.
+pub fn site_search(s: Site, jql: str, fields: [str], limit: u64, operation: str) -> Found needs { core.Web } fails { core.AdoError } {
+    let issues: Vec<std.json.Value> = []
+    let token = ""
+    let names: Vec<std.json.Value> = []
+    for f in fields { names.push(jira_text_value(f.clone())) }
+    let done = false
+    let cut = false
+    while !done {
+        let want = core.PER_PAGE
+        if limit - issues.len() < want { want = limit - issues.len() }
+        let pairs: Vec<(str, std.json.Value)> = [("jql", jira_text_value(jql)), ("fields", core.json_value_list(names.clone())), ("maxResults", std.json.Value.from_u64(want))].to_vec()
+        if !token.is_empty() { pairs.push(("nextPageToken", jira_text_value(token.clone()))) }
+        let reply = s.client.ask("/rest/api/3/search/jql", jira_obj(pairs), operation)?
+        let next = core.text_at(reply.clone(), "nextPageToken")
+        let rows = core.list_at(reply.clone(), "issues")
+        let listed = match core.value_at(reply, "issues") {
+            .Some(p) => p.is_array(),
+            .None => false,
+        }
+        if !listed { fail s.client.error(core.ErrorKind.Unexpected, operation, "the reply has no issues") }
+        let empty = rows.is_empty()
+        for r in rows { issues.push(r.clone()) }
+        if next.is_empty() || next == token || empty {
+            done = true
+        } else if issues.len() >= limit {
+            done = true
+            cut = true
+        } else {
+            token = next
+        }
+    }
+    Found { issues, cut }
+}
+
+/// Jira can answer a token that expired as if nobody signed in: with an empty list and no error.
+/// So an empty list is only true when the token still works.
+pub fn site_sure(s: Site, found: Found) -> Found needs { core.Web } fails { core.AdoError } {
+    if found.issues.is_empty() && s.known {
+        jira_myself(s.client.clone())?
+    }
+    found.clone()
+}
+
+/// One issue with all its fields. An issue that moved to another project is not this issue any more.
+pub fn site_issue(s: Site, id: u32) -> std.json.Value needs { core.Web } fails { core.AdoError } {
+    let key = site_issue_key(s.clone(), id)
+    let value = s.client.get("/rest/api/3/issue/${core.segment(key.clone())}?fields=*all,-comment,-worklog", "read issue")?
+    let now = core.text_at(value.clone(), "key")
+    if now.eq_ignore_ascii_case(key.clone()) { return value }
+    let hint = if now.is_empty() { "the reply has no issue" } else { "${key} moved and is ${now} now" }
+    let kind = if now.is_empty() { core.ErrorKind.Unexpected } else { core.ErrorKind.NotFound }
+    fail s.client.error(kind, "read issue", hint)
+}
+
+/// All rows of a list with startAt. Name is where the rows are.
+pub fn site_rows(s: Site, path: str, name: str, operation: str) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let joint = if path.contains("?") { "&" } else { "?" }
+    let out: Vec<std.json.Value> = []
+    for _ in 0..JIRA_PAGES {
+        let reply = s.client.get("${path}${joint}startAt=${out.len()}&maxResults=${core.PER_PAGE}", operation)?
+        let listed = match core.value_at(reply.clone(), name) {
+            .Some(r) => r.is_array(),
+            .None => false,
+        }
+        if !listed { fail s.client.error(core.ErrorKind.Unexpected, operation, "the reply is not a list") }
+        let items = core.list_at(reply.clone(), name)
+        let empty = items.is_empty()
+        for i in items { out.push(i.clone()) }
+        let last = match reply.get_view("isLast") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => match core.number_at(reply.clone(), "total") {
+                .Some(t) => out.len() >= t.to_u64(),
+                .None => true,
+            },
+        }
+        if last || empty { break }
+    }
+    out
+}
+
+/// What the fields and the priorities of the site are. Kept for a few minutes.
+pub fn site_shape(s: Site) -> Shape needs { core.Web } fails { core.AdoError } {
+    s.client.remembered("jira fields", "", core.KINDS_KEPT, { => jira_read_shape(s.clone())? })?
+}
+
+priv fn jira_read_shape(s: Site) -> Shape needs { core.Web } fails { core.AdoError } {
+    let fields = s.client.get("/rest/api/3/field", "read the fields")?
+    let priorities = site_rows(s.clone(), "/rest/api/3/priority/search", "values", "read the priorities")?
+    let shape = Shape {}
+    for p in priorities {
+        shape.priorities.push(Priority { id: core.text_at(p.clone(), "id"), name: core.text_at(p, "name") })
+    }
+    for field in core.list_at(fields, "") {
+        let id = core.text_at(field.clone(), "id")
+        let name = core.text_at(field.clone(), "name")
+        let schema = match core.value_at(field, "schema") {
+            .Some(sc) => sc.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        if core.text_at(schema.clone(), "custom").ends_with(":gh-sprint") {
+            shape.sprint = .Some(id)
+        } else if jira_custom_kind(schema) is .Some(kind) {
+            if kind is .Day && name.eq_ignore_ascii_case("Start date") && shape.start.is_none() {
+                shape.start = .Some(id)
+            } else {
+                shape.customs.push(Custom { id, kind })
+            }
+        }
+    }
+    shape
+}
+
+/// The kind of a custom field from its schema, or none for a field the app cannot change.
+pub fn jira_custom_kind(schema: std.json.Value) -> Option<CustomKind> {
+    let custom = core.text_at(schema.clone(), "custom")
+    let parts = custom.split(":")
+    let word = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    if word == "textfield" || word == "url" { return .Some(CustomKind.Text) }
+    if word == "textarea" { return .Some(CustomKind.Rich) }
+    if word == "datepicker" { return .Some(CustomKind.Day) }
+    if word == "select" || word == "radiobuttons" { return .Some(CustomKind.Choice) }
+    if word == "multiselect" || word == "multicheckboxes" { return .Some(CustomKind.Choices) }
+    if word == "labels" { return .Some(CustomKind.Labels) }
+    if word == "userpicker" { return .Some(CustomKind.Person) }
+    if !custom.is_empty() && core.text_at(schema, "type") == "number" { return .Some(CustomKind.Number) }
+    .None
+}
+
+/// The types of issue in this project, with their states. Kept for a few minutes.
+pub fn site_kinds(s: Site) -> Vec<Kind> needs { core.Web } fails { core.AdoError } {
+    s.client.remembered("jira kinds", "", core.KINDS_KEPT, { => jira_read_kinds(s.clone())? })?
+}
+
+priv fn jira_read_kinds(s: Site) -> Vec<Kind> needs { core.Web } fails { core.AdoError } {
+    let reply = s.client.get("/rest/api/3/project/${core.segment(s.key.clone())}/statuses", "read issue types")?
+    let out: Vec<Kind> = []
+    for k in core.list_at(reply, "") {
+        let states: Vec<KindState> = []
+        for st in core.list_at(k.clone(), "statuses") {
+            states.push(KindState { id: core.text_at(st.clone(), "id"), name: core.text_at(st.clone(), "name"), category: jira_category(st) })
+        }
+        out.push(Kind { id: core.text_at(k.clone(), "id"), name: core.text_at(k.clone(), "name"), states })
+    }
+    out
+}
+
+/// The category of a state with the name that Azure DevOps uses.
+pub fn jira_category(status: std.json.Value) -> str {
+    let key = core.text_at(status, "statusCategory/key")
+    if key == "done" { "Completed" } else if key == "indeterminate" { "InProgress" } else { "Proposed" }
+}
+
+/// If the work of this place goes through this account.
+pub fn jira_is_routed(found: core.Import, connection: core.Connection) -> bool {
+    let routed = found.routes.clone().find_index({ p => p.same_as(connection.org.clone(), connection.project.clone()) })
+    let .Some(at) = routed else { return true }
+    let account = connection.account.clone() ?? ""
+    let place = found.routes[at].clone()
+    match place.work {
+        .Some(a) => a.eq_ignore_ascii_case(account),
+        .None => false,
+    }
+}
+
+/// A text for JQL, in quotes. Control characters are spaces; a quote and a backslash are escaped.
+pub fn jira_quoted(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code < 160) {
+            out.push(" ")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '"' {
+            out.push("\\\"")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    "\"${out}\""
+}
+
+/// The words for ~ in JQL. The signs of its search language are left out.
+pub fn jira_plain_words(text: str) -> str {
+    let clean = ""
+    for c in text.chars() {
+        let code: u32 = c
+        let word = std.text.is_alphanumeric(c) || code == 95 || code == 45 || code == 46 || code == 64 || code == 39
+        if word { std.text.push_char(mut clean, c) } else { clean.push(" ") }
+    }
+    let kept: Vec<str> = []
+    for w in clean.split(" ") {
+        let t = jira_trim_marks(w.clone())
+        if !t.is_empty() { kept.push(t) }
+    }
+    std.text.join(kept, " ")
+}
+
+/// A query for the changes since a moment. JQL reads a clock time in the time zone of the user, so this counts minutes back.
+pub fn jira_updated_since(since: str) -> str needs { std.sys.Clock } {
+    let back: i64 = 24 * 60
+    match core.millis(since) {
+        .Some(at) => {
+            let span = core.now_ms() - at
+            back = (if span > 0 { span } else { 0 }) / 60000 + 1
+        },
+        .None => {},
+    }
+    "updated >= -${back}m"
+}
+
+/// The time of Jira as the app keeps it: a day without a time stays a day.
+pub fn jira_moment(when: str) -> str {
+    if when.len() <= 10 || !when.is_ascii() { return when.clone() }
+    let n = when.len()
+    let zone = when[n - 5..n].clone()
+    let sign = zone.starts_with("+") || zone.starts_with("-")
+    let digits = true
+    for i in 1..5 {
+        let b = zone.byte(i)
+        if !(b >= '0' && b <= '9') { digits = false }
+    }
+    let full = if sign && digits { "${when[0..n - 2]}:${when[n - 2..n]}" } else { when.clone() }
+    match core.millis(full) {
+        .Some(at) => core.iso_at(at),
+        .None => when.clone(),
+    }
+}
+
+/// The revision of an issue or a comment: the second of its last change.
+pub fn jira_revision(when: str) -> u32 {
+    match core.millis(jira_moment(when)) {
+        .Some(at) => {
+            let secs = at / 1000
+            if secs >= 0 && secs <= std.u32.MAX.to_i64() { secs.to_u32() } else { 0 }
+        },
+        .None => 0,
+    }
+}
+
+/// A word without the dashes, dots and quotes at either end.
+priv fn jira_trim_marks(w: str) -> str {
+    let start = 0
+    let end = w.len()
+    while start < end && jira_is_mark(w.byte(start)) { start += 1 }
+    while end > start && jira_is_mark(w.byte(end - 1)) { end -= 1 }
+    w[start..end].clone()
+}
+
+priv fn jira_is_mark(b: u8) -> bool { b == '-' || b == '.' || b == '\'' }

@@ -1,0 +1,257 @@
+namespace gui
+
+// Pull request tests at the App and Tx level: no window, no Page.
+
+// The live app of the Rust tests: the snapshot, the book of accounts, and the pull request list.
+pub fn pulls_live() -> App needs { std.sys.Clock } {
+    let s = App.empty(.Live, today())
+    let tx = Tx {}
+    s.receive(snapshot(), mut tx)
+    s.keyring.book = book()
+    s.keyring.loaded = true
+    s.library.reader = true
+    s.screen = .PrList
+    s
+}
+
+// The index of the first pull request of the demo that fits the kind.
+pub fn pulls_index_of(s: App, kind: str) -> u64 {
+    for i in 0..s.prs.len() {
+        if pulls_fits(s.prs[i].clone(), kind) { return i }
+    }
+    dbg("no demo pull request of kind $kind")
+    0
+}
+
+// The kinds that the Rust tests look for.
+pub fn pulls_fits(pr: core.PullRequest, kind: str) -> bool {
+    match kind {
+        "calm" => !pr.draft && !pr.conflicts && !pr.auto_complete && pr.id % 3 != 0,
+        "conflict" => pr.conflicts,
+        "draft-conflict" => pr.conflicts && pr.draft,
+        "draft" => pr.status == .Active && pr.draft && !pr.conflicts,
+        "draft-plain" => pr.draft && !pr.conflicts && !pr.auto_complete,
+        "auto" => pr.status == .Active && pr.auto_complete && !pr.draft && !pr.conflicts,
+        "completed" => pr.status == .Completed,
+        "ordinary" => !pr.conflicts && !pr.draft,
+        _ => false,
+    }
+}
+
+// The demo reads: one read at a time.
+pub fn pulls_demo_read(s: App, request: core.Read) -> Result<core.Data, str> {
+    let data: Result<core.Data, core.Problem> = try read(s, request)
+    match data {
+        .Ok(d) => .Ok(d),
+        .Err(e) => .Err(e.text.clone()),
+    }
+}
+
+// The Read effects that a Tx holds, with their tickets. The Tx keeps them.
+/// Opens the first pull request of the list, and gives its key and what a read of it answers.
+pub fn pulls_open_first(mut app: App, mut tx: Tx) -> (str, core.PrDetail) needs { std.sys.Clock } {
+    app.go(.PrList, mut tx)
+    let at = app.pr_visible[0]
+    let key = app.pr_key(at)
+    app.open_pr_key(key.clone(), mut tx)
+    (key, pulls_detail_of(app, at))
+}
+
+pub fn pulls_reads(t: Tx) -> Vec<(u32, core.Read)> {
+    let out: Vec<(u32, core.Read)> = []
+    for e in t.effects.clone() {
+        match e {
+            .Read { ticket, read } => out.push((ticket, read.clone())),
+            _ => {},
+        }
+    }
+    out
+}
+
+// The Write effects that a Tx holds, in order.
+pub fn pulls_writes(t: Tx) -> Vec<core.Write> {
+    let out: Vec<core.Write> = []
+    for e in t.effects.clone() {
+        match e {
+            .Write { ticket, write, reviewed } => out.push(write.clone()),
+            _ => {},
+        }
+    }
+    out
+}
+
+// Whether a read asks for a pull request of this organization and id.
+pub fn pulls_is_pr_read(r: core.Read, org: str, id: u32) -> bool {
+    match r {
+        core.Read.Any(link) => match link {
+            core.Link.Pr { org: o, id: i } => o == org && i == id,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// Whether a compare of these two pushes was asked for.
+pub fn pulls_has_compare(t: Tx, from: u32, to: u32) -> bool {
+    for (ticket, read) in pulls_reads(t) {
+        match read {
+            core.Read.Compare { pr, from: f, to: u } => { if f == from && u == to { return true } },
+            _ => {},
+        }
+    }
+    false
+}
+
+// The visible list is exactly this one pull request.
+pub fn pulls_visible_is_only(s: App, id: u32) -> bool {
+    if s.pr_visible.len() != 1 { return false }
+    s.prs[s.pr_visible[0]].id == id
+}
+
+// Whether one of the texts holds this text.
+pub fn pulls_text_in(texts: Vec<str>, want: str) -> bool {
+    for t in texts {
+        if t == want { return true }
+    }
+    false
+}
+
+// The other pull request of the visible list than the key given.
+pub fn pulls_other_key(s: App, first: str) -> str {
+    for i in s.pr_visible.clone() {
+        let key = s.pr_key(i)
+        if key != first { return key }
+    }
+    ""
+}
+
+// The detail of the pull request that the key names, as the host answers a read of it.
+pub fn pulls_detail_of(s: App, index: u64) -> core.PrDetail {
+    detail(s.prs[index].clone())
+}
+
+// The overview of the pull request at this index, as the host answers its read.
+pub fn pulls_overview_of_index(s: App, index: u64) -> core.PrOverview {
+    overview(s, s.prs[index].clone())
+}
+
+test "opening a pull request starts on overview every time" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        s.go(.PrList, mut tx)
+        let first = s.pr_key(s.pr_visible[0])
+        s.open_pr_key(first.clone(), mut tx)
+        assert s.screen == .PrReview
+        assert s.pulls.page == .Overview
+        s.show_page(.Files, mut tx)
+        assert s.pulls.page == .Files
+        let second = pulls_other_key(s, first)
+        s.open_pr_key(second, mut tx)
+        assert s.screen == .PrReview
+        assert s.pulls.page == .Overview
+    }
+}
+
+test "pasted urls that are not loaded are read into the queue" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        let other = s.prs[0].clone()
+        other.id = 77001
+        s.pr_search.set("https://dev.azure.com/north-demo/Orchard/_git/api/pullrequest/77001 https://dev.azure.com/north-demo/Orchard/_git/api/pullrequest/77002")
+        s.seek_prs(mut tx)
+        s.seek_prs(mut tx)
+        let asked = pulls_reads(tx)
+        assert asked.len() == 2
+        assert pulls_is_pr_read(asked[0].1.clone(), "north-demo", 77001)
+        other.org = "north-demo"
+        other.repo = "api"
+        s.receive_read(asked[0].0, .Ok(core.Data.Any(core.Matches { prs: [other], notes: [], ..core.Matches {} })), mut tx)
+        s.receive_read(asked[1].0, .Ok(core.Data.Any(core.Matches { prs: [], notes: ["Not found."], ..core.Matches {} })), mut tx)
+        assert pulls_visible_is_only(s, 77001)
+        assert pulls_text_in(s.pr_missing.clone(), "north-demo/api 77002")
+        tx.effects = []
+        s.seek_prs(mut tx)
+        assert pulls_reads(tx).len() == 0
+    }
+}
+
+test "two pushes can be compared" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        s.go(.PrList, mut tx)
+        s.open_pr_key(s.pr_key(s.pr_visible[0]), mut tx)
+        let d = pulls_detail_of(s, s.pr_visible[0])
+        d.seen = 3
+        s.receive_detail(s.open_key() ?? "", .Ok(d), mut tx)
+        s.take_overview(s.open_key() ?? "", .Ok(pulls_overview_of_index(s, s.pr_visible[0])), mut tx)
+        s.show_page(.Files, mut tx)
+        s.compare(0, 2, mut tx)
+        assert pulls_has_compare(tx, 0, 2)
+    }
+}
+
+test "the list count is of the open tab until a search covers every tab" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        s.tab = .Completed
+        s.refilter_prs(mut tx)
+        let tab = s.tab_count(.Completed)
+        assert s.pr_visible.len() == tab
+        s.pr_search.set("add")
+        s.refilter_prs(mut tx)
+        let loaded = s.prs.len()
+        assert loaded > tab
+    }
+}
+
+test "completed pull request is read as completed with its controls unavailable" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        let at = pulls_index_of(s, "completed")
+        let key = s.pr_key(at)
+        s.open_pr_key(key.clone(), mut tx)
+        s.take_overview(key, .Ok(pulls_overview_of_index(s, at)), mut tx)
+        assert pulls_overview_status(s) == .Completed
+    }
+}
+
+test "draft pull request is read as a draft and auto complete needs publishing" {
+    provide { std.sys.Clock.Fixed } {
+        let s = pulls_live()
+        let tx = Tx {}
+        let at = pulls_index_of(s, "draft-plain")
+        let key = s.pr_key(at)
+        s.open_pr_key(key.clone(), mut tx)
+        s.take_overview(key, .Ok(pulls_overview_of_index(s, at)), mut tx)
+        assert pulls_open_id(s) == s.prs[at].id
+        assert pulls_overview_is_draft(s)
+        assert pulls_overview_auto_none(s)
+    }
+}
+
+// The open pull request id, or none.
+pub fn pulls_open_id(s: App) -> u32 {
+    if s.open_pr is .Some(p) { return p.id }
+    0
+}
+
+pub fn pulls_overview_status(s: App) -> core.PrStatus {
+    if s.pulls.overview is .Some(o) { return o.status }
+    .Active
+}
+
+pub fn pulls_overview_is_draft(s: App) -> bool {
+    if s.pulls.overview is .Some(o) { return o.pr.draft }
+    false
+}
+
+pub fn pulls_overview_auto_none(s: App) -> bool {
+    if s.pulls.overview is .Some(o) { return o.auto_complete.is_none() }
+    false
+}
+

@@ -1,0 +1,115 @@
+namespace platform
+
+fn subject(org: str, project: str, id: u32, move repo: Option<str>) -> core.Subject {
+    core.Subject { org: org.clone(), project: project.clone(), repo: repo, id: id, kind: "Bug", title: "Demo" }
+}
+
+fn job_of(kind: core.TaskKind, move subjects: Vec<core.Subject>, multiplexer: core.Multiplexer) -> core.Job {
+    core.Job { kind: kind, subjects: subjects, prompt: "Fix it", agent: .ClaudeCode, multiplexer: multiplexer, folder: "", other_folder: "" }
+}
+
+test "a link to a clone address is cleaned of its token; the SSH user stays" {
+    assert core.origin_in("[remote \"origin\"]\n\turl = https://contoso@dev.azure.com/contoso/Alpha/_git/web\n") == .Some("https://dev.azure.com/contoso/Alpha/_git/web")
+    assert core.origin_in("[remote \"origin\"]\n\turl = ssh://git@ssh.dev.azure.com:v3/contoso/Alpha/web\n") == .Some("ssh://git@ssh.dev.azure.com/contoso/Alpha/web")
+}
+
+test "the origin in a git config is read from its remote section" {
+    let config = "[core]\n\trepositorytest = 1\n[remote \"origin\"]\n\turl = git@github.com:octo/page.git\n"
+    assert core.origin_in(config) == .Some("git@github.com:octo/page.git")
+    assert core.origin_in("[remote \"upstream\"]\n\turl = x\n") is .None
+}
+
+test "a GitHub clone belongs to its project; a clone of another one does not" {
+    let place = core.RunPlace { org: "github:octo/page", project: "page", ..core.RunPlace {} }
+    assert core.is_origin("git@github.com:octo/page.git", place.clone())
+    assert !core.is_origin("https://github.com/octo/other", place)
+}
+
+test "a place that names a repository is only its clone" {
+    let place = core.RunPlace { org: "contoso", project: "Alpha", repo: .Some("web"), ..core.RunPlace {} }
+    assert core.is_origin("https://dev.azure.com/contoso/Alpha/_git/web", place.clone())
+    assert !core.is_origin("https://dev.azure.com/contoso/Alpha/_git/api", place)
+}
+
+test "a run of one work item has its name, and a run of three has the rest" {
+    let one = job_of(.FixBug, [subject("contoso", "Alpha", 12, .None)].to_vec(), .Terminal)
+    assert core.Job.label(one) == "fix-bug-12"
+    let three = job_of(.FixBug, [subject("contoso", "Alpha", 12, .None), subject("contoso", "Alpha", 13, .None), subject("contoso", "Alpha", 14, .None)].to_vec(), .Terminal)
+    assert core.Job.label(three) == "fix-bug-12-and-2-more"
+}
+
+test "an agent gets the prompt as one argument, and one that begins with a dash is not an option" {
+    assert core.RunAgent.arguments(.Dsh, "go") == ["headless", "go"]
+    assert core.RunAgent.arguments(.ClaudeCode, "-x") == [" -x"]
+    assert core.RunAgent.arguments(.Agy, "go") == ["--prompt-interactive", "go"]
+    assert !core.RunAgent.stays_open(.Dsh)
+    assert core.RunAgent.stays_open(.Codex)
+}
+
+test "a failed start in Rex stops the other jobs; in Terminal the others go on" {
+    let jobs_rex: Vec<core.Job> = [job_of(.FixBug, [subject("contoso", "Alpha", 1, .None)].to_vec(), .Rex), job_of(.FixBug, [subject("contoso", "Alpha", 2, .None)].to_vec(), .Rex)].to_vec()
+    let rex = start_each(jobs_rex, { _j => .Err("no") })
+    match rex {
+        .Started(runs, error) => {
+            assert runs.len() == 0
+            assert error == .Some("fix-bug-1: no")
+        },
+        _ => assert false,
+    }
+    let jobs_term: Vec<core.Job> = [job_of(.FixBug, [subject("contoso", "Alpha", 1, .None)].to_vec(), .Terminal), job_of(.FixBug, [subject("contoso", "Alpha", 2, .None)].to_vec(), .Terminal)].to_vec()
+    let term = start_each(jobs_term, { _j => .Err("no") })
+    match term {
+        .Started(_, error) => assert error == .Some("fix-bug-1: no\nfix-bug-2: no"),
+        _ => assert false,
+    }
+}
+
+test "a holder that is not usable says how to choose another one, except Terminal" {
+    assert core.Multiplexer.refusal(.Terminal, "why") == "why"
+    assert core.Multiplexer.refusal(.Rex, "why") == "why Choose Terminal in Settings, Tasks."
+}
+
+test "the Rex command keeps each argument and keeps the terminal only for an agent that exits" {
+    let launch = Launch { label: "fix-bug-1", folder: "/work", program: "/bin/agent", args: ["a b; c"].to_vec(), exits: true }
+    let args = rex_command(launch)
+    assert args.contains("--keep-open")
+    assert args[args.len() - 1] == "a b; c"
+    assert args[args.len() - 2] == "/bin/agent"
+    let stays = Launch { label: "x", folder: "/w", program: "/bin/agent", args: Vec.new() , exits: false }
+    assert !rex_command(stays).contains("--keep-open")
+}
+
+test "the hc command names the terminal, and the name is kept only when it is short" {
+    let launch = Launch { label: "fix-bug-1", folder: "/work", program: "/bin/agent", args: ["go"].to_vec(), exits: false }
+    let args = hc_command(launch.clone(), true)
+    assert args.contains("--name")
+    assert args.contains("xtstack=fix-bug-1")
+    assert args[args.len() - 1] == "go"
+    let long = Launch { label: "build-feature-1234567-and-12-more", ..launch }
+    assert !hc_command(long, true).contains("--name")
+}
+
+test "a Herdr address is t and letters or digits" {
+    assert is_hc_address("t7")
+    assert !is_hc_address("--help")
+    assert !is_hc_address("box/t7")
+}
+
+test "a Herdr error is read from its JSON, else from its first line" {
+    let json = hc_trouble_in("{\"error\":{\"kind\":\"not_found\",\"message\":\"no terminal t9\",\"hint\":\"x\"}}")
+    assert json.kind == "not_found"
+    assert json.message == "no terminal t9"
+    let plain = hc_trouble_in("error: cannot start core\nhint: none")
+    assert plain.kind == ""
+    assert plain.message == "cannot start core"
+}
+
+test "the quoting of a script word keeps a quote as it is" {
+    assert sh_word("it's") == "'it'\\''s'"
+    assert sh_word("x$$HOME") == "'x$$HOME'"
+}
+
+test "a Windows pipe name is stable for one folder and differs for the demo" {
+    assert win_pipe_name("C:\\\\X", "gui") == win_pipe_name("c:\\\\x", "gui")
+    assert win_pipe_name("C:\\\\X", "gui") != win_pipe_name("C:\\\\X", "gui-demo")
+}

@@ -1,0 +1,616 @@
+namespace core
+
+/// The scope that the write reads and writes under.
+pub const WORK_ITEM_WRITE: str = "Work Items (read & write)"
+
+/// The URL of one work item in a project.
+pub fn item_url(org: str, project: str, id: u32) -> str {
+    "${BASE}/${org}/${segment(project)}/_apis/wit/workitems/${id}?api-version=7.1"
+}
+
+/// The URL of one work item for a link (no project in it).
+pub fn link_url(org: str, id: u32) -> str {
+    "${BASE}/${org}/_apis/wit/workItems/${id}"
+}
+
+/// Fails when the work item is not in the project of the place. `value` is the work item as it is now.
+pub fn same_place(value: std.json.Value, place: Project, id: u32) fails { WriteError } {
+    let now = text_at(value, "fields/System.TeamProject")
+    if same_text(now, place.project) { return }
+    fail WriteError.Setup("item ${id} is in project ${now}, not in ${place.project}. Open it again.")
+}
+
+priv fn link_plain(url: str) -> str { url.lower().replace("%2f", "/") }
+
+/// Two link addresses that name the same place (case and the encoded slash do not count).
+pub fn same_link(a: str, b: str) -> bool { link_plain(a) == link_plain(b) }
+
+priv fn link_item_tail(url: str) -> Option<str> {
+    let parts = url.lower().split("/_apis/wit/workitems/")
+    if parts.len() < 2 { return .None }
+    .Some(parts[parts.len() - 1].clone())
+}
+
+/// Two links are the same when both name the same work item, else when the addresses are the same.
+pub fn linked(a: str, b: str) -> bool {
+    if link_item_tail(a) is .Some(x) && link_item_tail(b) is .Some(y) { return x == y }
+    same_link(a, b)
+}
+
+/// The fields that a new item is looked for by.
+priv fn find_made_fields() -> Vec<str> {
+    [
+        "System.WorkItemType",
+        "System.Title",
+        "System.State",
+        "System.TeamProject",
+        "System.AssignedTo",
+        "System.AreaPath",
+        "System.IterationPath",
+        "System.Tags",
+        "System.Parent",
+        "System.CreatedDate",
+        "System.ChangedDate",
+    ].to_vec()
+}
+
+/// The work item that a lost create made: the newest one of this type and title by me today, under the
+/// same parent, and not one of the `made` ids.
+pub fn find_made(pen: Session, place: Project, new: NewItem, made: Vec<u32>) -> Option<WorkItem> needs { Web } fails { WriteError } {
+    let kind_text = new.kind.replace("'", "''")
+    let title_text = new.title.trim().replace("'", "''")
+    let query = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.WorkItemType] = '${kind_text}' AND [System.Title] = '${title_text}' AND [System.CreatedBy] = @Me AND [System.CreatedDate] >= @Today - 1 ORDER BY [System.Id] DESC"
+    let url = "${BASE}/${pen.connection.org}/${segment(place.project)}/_apis/wit/wiql?$$top=20&api-version=7.1"
+    let reply = pen.client.post_read(url, json_object_of(["query"], [std.json.Value.Str { value: query }].to_vec()), "look for the new item", WORK) catch { e => fail WriteError.Ado(e) }
+    let ids: Vec<u64> = []
+    for w in list_at(reply, "workItems") {
+        if number_at(w, "id") is .Some(id) {
+            if !made.contains(id) { ids.push(id.to_u64()) }
+        }
+    }
+    if ids.is_empty() { return .None }
+    let values = batch(pen, ids, find_made_fields(), "look for the new item") catch { e => fail WriteError.Ado(e) }
+    let want: Option<u64> = if new.parent is .Some(p) { .Some(p.to_u64()) } else { .None }
+    for v in values {
+        if u64_at(v, "fields/System.Parent") == want {
+            return work_item(pen, v)
+        }
+    }
+    .None
+}
+
+/// Restores a work item from the Recycle Bin.
+pub fn restore(pen: Session, spot: Spot) -> Receipt needs { Web } fails { WriteError } {
+    let url = "${BASE}/${pen.connection.org}/${segment(spot.place.project)}/_apis/wit/recyclebin/${spot.id}?api-version=7.1"
+    let body = json_object_of(["isDeleted"], [std.json.Value.Bool { value: false }].to_vec())
+    let _ = pen.client.write(Method.Patch, url, Payload.Json(body), "restore work item", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
+    Receipt.Restored(spot.id)
+}
+
+/// The URL of the comments of a work item, or of one comment.
+priv fn work_comment_url(pen: Session, spot: Spot, comment: Option<u32>) -> str {
+    let tail = if comment is .Some(id) { "/${id}" } else { "" }
+    "${BASE}/${pen.connection.org}/${segment(spot.place.project)}/_apis/wit/workItems/${spot.id}/comments${tail}?api-version=7.1-preview.4"
+}
+
+/// True when the connection is the account of the place (the organization and the account match).
+pub fn pen_holds(pen: Session, place: Project) -> bool {
+    same_text(pen.connection.org, place.org) && same_text(pen.identity.sign_in_name, place.account)
+}
+
+/// A file that can be sent: a name without a path, and not larger than FILE_LIMIT.
+pub fn check_file(file: Upload) fails { PlanError } {
+    if file.name.trim().is_empty() || file.name.contains("/") || file.name.contains("\\") {
+        fail PlanError.BadValue("the file name")
+    }
+    if file.bytes.len() > FILE_LIMIT { fail PlanError.TooLarge(file.name.clone()) }
+}
+
+/// Uploads a file to the attachments of the project, unless it already has an address. Returns its reference.
+pub fn upload(pen: Session, place: Project, file: Upload) -> FileRef needs { Web } fails { WriteError } {
+    check_file(file) catch { e => fail WriteError.Plan(e) }
+    let size = file.bytes.len()
+    if file.url is .Some(u) {
+        return FileRef { url: u.clone(), name: file.name.clone(), size }
+    }
+    let url = "${BASE}/${pen.connection.org}/${segment(place.project)}/_apis/wit/attachments?fileName=${segment(file.name)}&api-version=7.1"
+    let saved = pen.client.write(Method.Post, url, Payload.Bytes(file.bytes.clone()), "upload attachment", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
+    FileRef { url: text_at(saved, "url"), name: file.name.clone(), size }
+}
+
+/// A text as a JSON string value.
+priv fn write_text(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+/// One link as Azure DevOps takes it in a patch. `.None` for a removal, which is found by its index instead.
+pub fn relation(org: str, link: LinkEdit) -> Option<std.json.Value> {
+    if link is .Parent(pid) {
+        let .Some(id) = pid else { return .None }
+        return .Some(json_object_of(["rel", "url"], [write_text("System.LinkTypes.Hierarchy-Reverse"), write_text(link_url(org, id))].to_vec()))
+    }
+    if link is .Item { rel, id } {
+        return .Some(json_object_of(["rel", "url"], [write_text(ItemRel.name(rel)), write_text(link_url(org, id))].to_vec()))
+    }
+    if link is .Web { url, comment } {
+        let attrs = json_object_of(["comment"], [write_text(comment)].to_vec())
+        return .Some(json_object_of(["rel", "url", "attributes"], [write_text("Hyperlink"), write_text(url), attrs].to_vec()))
+    }
+    if link is .File { url, name } {
+        let attrs = json_object_of(["name"], [write_text(name)].to_vec())
+        return .Some(json_object_of(["rel", "url", "attributes"], [write_text("AttachedFile"), write_text(url), attrs].to_vec()))
+    }
+    if link is .PullRequest { project_id, repo_id, id } {
+        let address = "vstfs:///Git/PullRequestId/${project_id}%2F${repo_id}%2F${id}"
+        let attrs = json_object_of(["name"], [write_text("Pull Request")].to_vec())
+        return .Some(json_object_of(["rel", "url", "attributes"], [write_text("ArtifactLink"), write_text(address), attrs].to_vec()))
+    }
+    .None
+}
+
+/// The patch operations that make the item have these links: the removals first, from the end, then the additions.
+pub fn link_ops(org: str, value: std.json.Value, links: [LinkEdit]) -> Vec<std.json.Value> fails { WriteError } {
+    let old = list_at(value, "relations")
+    let gone: Vec<u64> = []
+    let added: Vec<std.json.Value> = []
+    for link in links {
+        let new = relation(org, link.clone())
+        let there = false
+        if new is .Some(n) {
+            there = old.any { r => same_text(text_at(r, "rel"), text_at(n, "rel")) && linked(text_at(r, "url"), text_at(n, "url")) }
+        }
+        if link is .Parent(_) {
+            if there { continue }
+            for i in 0..old.len() {
+                if same_text(text_at(old[i], "rel"), "System.LinkTypes.Hierarchy-Reverse") { gone.push(i) }
+            }
+        } else if link is .Remove { rel, url } {
+            let at: Option<u64> = .None
+            for i in 0..old.len() {
+                if at is .None && text_at(old[i], "rel") == rel && same_link(text_at(old[i], "url"), url) { at = .Some(i) }
+            }
+            let .Some(index) = at else { fail WriteError.Setup("the link is not on the item any more. Open it again.") }
+            gone.push(index)
+        }
+        if !there {
+            if new is .Some(n) {
+                added.push(json_object_of(["op", "path", "value"], [write_text("add"), write_text("/relations/-"), n.clone()].to_vec()))
+            }
+        }
+    }
+    gone.sort()
+    gone.dedup()
+    let out: Vec<std.json.Value> = []
+    let at = gone.len()
+    while at > 0 {
+        at -= 1
+        out.push(json_object_of(["op", "path"], [write_text("remove"), write_text("/relations/${gone[at]}")].to_vec()))
+    }
+    for a in added { out.push(a.clone()) }
+    out
+}
+
+/// The first `n` characters of a text.
+priv fn write_take_chars(text: str, n: u64) -> str {
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 || b >= 192 {
+            if seen == n { return text[0..i].clone() }
+            seen += 1
+        }
+    }
+    text.clone()
+}
+
+/// The message for an edit that the server saved with another value.
+pub fn not_kept(saved: std.json.Value, edit: FieldEdit) -> str {
+    let now = plain(part_of(saved, "fields/${edit.field}"))
+    let shown = write_take_chars(html_to_text(now), 80)
+    "Azure DevOps saved another value for ${edit.field}: ${shown}"
+}
+
+/// Creates one item in the project and returns it. A reply without the item is unsure: the item may exist.
+pub fn create_one(pen: Session, place: Project, new: NewItem) -> WorkItem needs { Web } fails { WriteError } {
+    let org = pen.connection.org.clone()
+    let url = "${BASE}/${org}/${segment(place.project)}/_apis/wit/workitems/$$${segment(new.kind)}?api-version=7.1"
+    let ops: Vec<std.json.Value> = []
+    let body = new.body_field()
+    ops.push(json_object_of(["op", "path", "value"], [write_text("add"), write_text("/fields/${FIELD_TITLE}"), write_text(new.title.trim())].to_vec()))
+    ops.push(json_object_of(["op", "path", "value"], [write_text("add"), write_text("/fields/${body}"), write_text(new.description.clone())].to_vec()))
+    for edit in new.edits {
+        if edit.field == FIELD_TITLE || edit.field == body { continue }
+        let v = FieldEdit.json(edit.clone()) catch { e => fail WriteError.Plan(e) }
+        if v is .Some(value) {
+            ops.push(json_object_of(["op", "path", "value"], [write_text("add"), write_text("/fields/${edit.field}"), value].to_vec()))
+        }
+    }
+    let links: Vec<LinkEdit> = []
+    if new.parent is .Some(pid) { links.push(LinkEdit.Parent(.Some(pid))) }
+    for l in new.links { links.push(l.clone()) }
+    for link in links {
+        if relation(org, link) is .Some(value) {
+            ops.push(json_object_of(["op", "path", "value"], [write_text("add"), write_text("/relations/-"), value].to_vec()))
+        }
+    }
+    let saved = pen.client.write(Method.Post, url, Payload.Patch(json_list_of(ops)), "create work item", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
+    if work_item(pen.clone(), saved.clone()) is .Some(w) { return w }
+    let base = pen.client.error(.Unexpected, "create work item", "the reply has no work item. Look for it before you send it again")
+    fail WriteError.Ado(AdoError { unsure: true, ..base })
+}
+
+/// The comment of the item, when it is the signed-in account's own. Its JSON and its reading.
+pub fn my_comment(pen: Session, spot: Spot, id: u32) -> (std.json.Value, ItemComment) needs { Web } fails { WriteError } {
+    let value = pen.client.get_json(work_comment_url(pen.clone(), spot.clone(), .Some(id)), "read comment", WORK) catch { e => fail WriteError.Ado(e) }
+    let old = item_comment(value.clone(), pen.identity.id.clone(), pen.connection.org.clone(), spot.place.project.clone())
+    if !old.mine { fail WriteError.Plan(PlanError.NotYours) }
+    (value, old)
+}
+
+/// Deletes one of my comments.
+pub fn delete_comment(pen: Session, spot: Spot, id: u32) -> Receipt needs { Web } fails { WriteError } {
+    let _ = my_comment(pen.clone(), spot.clone(), id)?
+    let _ = pen.client.write(Method.Delete, work_comment_url(pen.clone(), spot.clone(), .Some(id)), Payload.Nothing, "delete comment", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
+    Receipt.Gone(id)
+}
+
+/// The fields that a revision comparison leaves out: the bookkeeping of the item.
+priv fn write_noise_fields() -> Vec<str> {
+    [
+        "System.Rev",
+        "System.ChangedDate",
+        "System.ChangedBy",
+        "System.AuthorizedDate",
+        "System.AuthorizedAs",
+        "System.RevisedDate",
+        "System.Watermark",
+        "System.PersonId",
+        "System.CommentCount",
+        "System.History",
+        "System.AreaId",
+        "System.IterationId",
+        "System.NodeName",
+        "System.Id",
+    ].to_vec()
+}
+
+/// The value of a member of an object, when it is there.
+priv fn write_entry(entries: Vec<(str, std.json.Value)>, name: str) -> Option<std.json.Value> {
+    for e in entries {
+        if e.0 == name { return .Some(e.1.clone()) }
+    }
+    .None
+}
+
+/// The text of a field as a member list shows it.
+priv fn write_shown(entries: Vec<(str, std.json.Value)>, name: str) -> str {
+    match write_entry(entries, name) {
+        .Some(v) => plain(v),
+        .None => "",
+    }
+}
+
+/// The error for a write that found the item changed: what the server has now, and what this app wanted.
+pub fn stale(pen: Session, value: std.json.Value, rev: u32, edits: [FieldEdit]) -> WriteError needs { Web } {
+    let id = number_at(value, "id") ?? 0
+    let url = "${BASE}/${pen.connection.org}/_apis/wit/workItems/${id}/revisions/${rev}?api-version=7.1"
+    let base_reply: Option<std.json.Value> = .None
+    let asked: Result<std.json.Value, AdoError> = try pen.client.get_json(url, "read the revision you opened", WORK)
+    if asked is .Ok(v) { base_reply = .Some(v.clone()) }
+    let now = json_entries(part_of(value.clone(), "fields"))
+    let before: Option<Vec<(str, std.json.Value)>> = if base_reply is .Some(b) { .Some(json_entries(part_of(b.clone(), "fields"))) } else { .None }
+    let names: Vec<str> = []
+    for e in now.clone() { names.push(e.0.clone()) }
+    if before is .Some(b) {
+        for e in b { names.push(e.0.clone()) }
+    }
+    for e in edits { names.push(e.field.clone()) }
+    names.sort()
+    names.dedup()
+    let noise = write_noise_fields()
+    let changes: Vec<ServerChange> = []
+    for name in names {
+        if (noise.any { n => n == name }) { continue }
+        let show_now = write_shown(now, name)
+        let show_old: Option<str> = match before {
+            .Some(b) => .Some(write_shown(b, name)),
+            .None => .None,
+        }
+        let mine_edit: Option<FieldEdit> = .None
+        for e in edits {
+            if same_text(e.field, name) && mine_edit.is_none() { mine_edit = .Some(e.clone()) }
+        }
+        let moved = match show_old.clone() { .Some(o) => o != show_now, .None => false }
+        if moved || mine_edit.is_some() {
+            let mine: Option<str> = match mine_edit {
+                .Some(e) => match e.value.clone() {
+                    .Some(FieldValue.Html(h)) => .Some(h.clone()),
+                    _ => .Some(FieldEdit.shown(e.clone())),
+                },
+                .None => .None,
+            }
+            changes.push(ServerChange { field: name.clone(), before: show_old.clone(), now: show_now, mine })
+        }
+    }
+    let server = work_item(pen.clone(), value.clone())
+    if server is .None {
+        return WriteError.Setup("the item could not be read again")
+    }
+    let assignee_json = part_of(value.clone(), "fields/System.AssignedTo")
+    let assignee: Option<Person> = if assignee_json.is_object() { .Some(person(assignee_json)) } else { .None }
+    WriteError.Stale(Stale {
+        server: server ?? WorkItem.blank("", "", "", 0),
+        assignee,
+        by: person(part_of(value.clone(), "fields/System.ChangedBy")),
+        when: text_at(value, "fields/System.ChangedDate"),
+        changes,
+    })
+}
+
+/// Whether the server already has the value of an edit (so the edit was kept).
+pub fn kept(saved: std.json.Value, edit: FieldEdit) -> bool {
+    let now = part_of(saved.clone(), "fields/${edit.field}")
+    let shown = plain(now.clone())
+    let v = edit.value.clone()
+    if v is .None { return shown.is_empty() }
+    if v is .Some(FieldValue.Person(p)) {
+        return now.is_str() || same_text(person(now.clone()).unique, p.unique)
+    }
+    if v is .Some(FieldValue.Date(day)) {
+        return write_prefix(shown, 10) == write_prefix(day, 10)
+    }
+    if v is .Some(FieldValue.Html(h)) {
+        return html_to_text(h).trim() == html_to_text(shown).trim()
+    }
+    if v is .Some(FieldValue.Tags(tags)) {
+        let want: Vec<str> = []
+        for t in tags {
+            let s = t.trim().lower()
+            if !s.is_empty() { want.push(s) }
+        }
+        let have: Vec<str> = []
+        for t in shown.split(";") {
+            let s = t.trim().lower()
+            if !s.is_empty() { have.push(s) }
+        }
+        want.sort()
+        want.dedup()
+        have.sort()
+        have.dedup()
+        return want == have
+    }
+    shown == FieldEdit.shown(edit.clone())
+}
+
+/// The first `n` bytes of a text, or the whole text when it is shorter.
+priv fn write_prefix(text: str, n: u64) -> str {
+    if text.len() <= n { text.clone() } else { text[0..n].clone() }
+}
+
+/// Sends one change to an item, once. It tests the revision first and sends only the edits that changed.
+pub fn send(pen: Session, patch: ItemPatch) -> (WorkItem, Vec<str>) needs { Web } fails { WriteError } {
+    let shape: Result<(), PlanError> = try ItemPatch.check_shape(patch.clone())
+    if shape is .Err(e) { fail WriteError.Plan(e.clone()) }
+    let value = raw_item(pen.clone(), patch.id) catch { e => fail WriteError.Ado(e) }
+    same_place(value.clone(), patch.place.clone(), patch.id)?
+    if number_at(value.clone(), "rev") != .Some(patch.rev) {
+        fail stale(pen.clone(), value.clone(), patch.rev, patch.edits.clone())
+    }
+    let markdown = stored_as_markdown(value.clone())
+    let rich = json_entries(part_of(value.clone(), "multilineFieldsFormat"))
+    let ops: Vec<std.json.Value> = [json_object_of(["op", "path", "value"], [write_text("test"), write_text("/rev"), std.json.Value.from_u64(patch.rev.to_u64())].to_vec())].to_vec()
+    for edit in patch.edits.clone() {
+        let before = part_of(value, "fields/${edit.field}")
+        let before_set = !before.is_null()
+        let before_text = if before_set { plain(before.clone()) } else { "" }
+        let is_markdown = markdown.any { m => m == edit.field }
+        check_rich(edit.clone(), before_text, is_markdown) catch { e => fail WriteError.Plan(e) }
+        let text_value = if edit.value is .Some(FieldValue.Text(_)) { true } else { false }
+        if text_value && write_entry(rich, edit.field).is_some() {
+            fail WriteError.Plan(PlanError.Lossy(edit.field.clone()))
+        }
+        let path = "/fields/${edit.field}"
+        let new_value = FieldEdit.json(edit.clone()) catch { e => fail WriteError.Plan(e) }
+        if new_value is .Some(nv) {
+            if before_set && same_text(edit.field, FIELD_TAGS) {
+                ops.push(json_object_of(["op", "path", "value"], [write_text("replace"), write_text(path), nv].to_vec()))
+            } else {
+                ops.push(json_object_of(["op", "path", "value"], [write_text("add"), write_text(path), nv].to_vec()))
+            }
+        } else if before_set {
+            ops.push(json_object_of(["op", "path"], [write_text("remove"), write_text(path)].to_vec()))
+        }
+    }
+    let lops = link_ops(pen.connection.org.clone(), value.clone(), patch.links.clone())?
+    for o in lops { ops.push(o.clone()) }
+    if ops.len() == 1 {
+        let same = work_item(pen.clone(), value.clone())
+        if same is .None { fail WriteError.Ado(pen.client.error(.Unexpected, "save work item", "saved, but the reply has no work item. Read it again")) }
+        return (same ?? WorkItem.blank("", "", "", 0), ["the item already has these values"].to_vec())
+    }
+    let url = item_url(pen.connection.org.clone(), patch.place.project.clone(), patch.id)
+    let sent: Result<std.json.Value, AdoError> = try pen.client.write(Method.Patch, url, Payload.Patch(json_list_of(ops)), "save work item", WORK_ITEM_WRITE)
+    let saved: std.json.Value = .Null
+    match sent {
+        .Ok(v) => saved = v.clone(),
+        .Err(error) => {
+            if error.kind is .Rejected || error.kind is .Conflict {
+                let now: Result<std.json.Value, AdoError> = try raw_item(pen.clone(), patch.id)
+                if now is .Ok(n) && number_at(n.clone(), "rev") != .Some(patch.rev) {
+                    fail stale(pen.clone(), n.clone(), patch.rev, patch.edits.clone())
+                }
+            }
+            fail WriteError.Ado(error.clone())
+        },
+    }
+    let got = work_item(pen.clone(), saved.clone())
+    if got is .None {
+        let base = pen.client.error(.Unexpected, "save work item", "saved, but the reply has no work item. Read it again")
+        fail WriteError.Ado(AdoError { unsure: true, ..base })
+    }
+    let notes: Vec<str> = []
+    for e in patch.edits.clone() {
+        if !kept(saved.clone(), e.clone()) { notes.push(not_kept(saved.clone(), e.clone())) }
+    }
+    // The blank item is never shown as real: `got` was checked above.
+    (got ?? WorkItem.blank("", "", "", 0), notes)
+}
+
+/// Updates one item with the receipt of the change.
+pub fn update(pen: Session, patch: ItemPatch) -> Receipt needs { Web } fails { WriteError } {
+    let (item, notes) = send(pen, patch)?
+    Receipt.Item { item, notes }
+}
+
+/// The session of the place among the sessions that write there, or a problem that names the account.
+priv fn pen_for(pens: [Session], place: Project) -> Session fails { WriteError } {
+    let found = pens.find_index({ p => pen_holds(p.clone(), place.clone()) })
+    let .Some(at) = found else { fail WriteError.Ado(no_account(place.clone())) }
+    pens[at].clone()
+}
+
+/// The item that a lost update of a patch found: when the item already has the change, it is read.
+priv fn lost_patch(pens: [Session], patch: ItemPatch) -> Option<WorkItem> needs { Web } fails { WriteError } {
+    let pen = pen_for(pens, patch.place.clone())?
+    let value: std.json.Value = raw_item(pen.clone(), patch.id) catch { e => fail WriteError.Ado(e) }
+    let done = number_at(value.clone(), "rev") != .Some(patch.rev) && patch.links.is_empty() && patch.edits.all { e => kept(value.clone(), e.clone()) }
+    if done { work_item(pen.clone(), value.clone()) } else { .None }
+}
+
+/// Sends one patch of a batch with the session of its place.
+priv fn send_patch(pens: [Session], patch: ItemPatch) -> WorkItem needs { Web } fails { WriteError } {
+    let pen = pen_for(pens, patch.place.clone())?
+    let (item, _) = send(pen.clone(), patch.clone())?
+    item
+}
+
+/// Updates several items, each with its own result. Items that were done before are not sent again.
+pub fn update_many(desk: Pens, patches: [ItemPatch], before: [Row<WorkItem>]) -> Receipt needs { Web } fails { WriteError } {
+    if patches.is_empty() { fail WriteError.Plan(PlanError.NoChanges) }
+    let pens: Vec<Session> = []
+    for patch in patches {
+        ItemPatch.check_shape(patch.clone()) catch { e => fail WriteError.Plan(e) }
+        desk.allowed(patch.place.clone(), false)?
+        let have = pens.any { p => pen_holds(p.clone(), patch.place.clone()) }
+        if !have { pens.push(desk.pen(patch.place.clone(), false)?) }
+    }
+    let rows = each(patches, before.to_vec(), { p => try lost_patch(pens.clone(), p.clone()) }, { p => try send_patch(pens.clone(), p.clone()) })?
+    Receipt.Items(rows)
+}
+
+/// Creates items in the project, each with its own result. A new item that was lost is looked for before it is sent again.
+pub fn create(pen: Session, place: Project, items: [NewItem], before: [Row<WorkItem>]) -> Receipt needs { Web } fails { WriteError } {
+    if items.is_empty() { fail WriteError.Plan(PlanError.NoChanges) }
+    for n in items {
+        NewItem.check(n.clone()) catch { e => fail WriteError.Plan(e) }
+    }
+    // The items made so far in this call, and those done before: a lost create never takes one of them for its own.
+    let made = made_ids(items.len(), before)
+    let rows = each(items, before.to_vec(),
+        { n => try find_new(pen.clone(), place.clone(), n.clone(), made) },
+        { n => try send_new(pen.clone(), place.clone(), n.clone(), made) })?
+    Receipt.Items(rows)
+}
+
+/// The item that a lost create made, which is then not taken for another row.
+priv fn find_new(pen: Session, place: Project, new: NewItem, made: [std.cell.Cell<u32>]) -> Option<WorkItem> needs { Web } fails { WriteError } {
+    let ids: Vec<u32> = []
+    for i in 0..made.len() { ids.push(made[i].get()) }
+    let found = find_made(pen, place, new, ids)?
+    if found is .Some(item) { note_made(made, item.id) }
+    found
+}
+
+/// Creates one item of a batch and notes it.
+priv fn send_new(pen: Session, place: Project, new: NewItem, made: [std.cell.Cell<u32>]) -> WorkItem needs { Web } fails { WriteError } {
+    let item = create_one(pen, place, new)?
+    note_made(made, item.id)
+    item
+}
+
+/// Deletes an item into the Recycle Bin, when the typed id and the revision are right.
+pub fn delete(pen: Session, spot: Spot, rev: u32, typed: u32) -> Receipt needs { Web } fails { WriteError } {
+    if typed != spot.id { fail WriteError.Plan(PlanError.WrongId) }
+    let value = raw_item(pen.clone(), spot.id) catch { e => fail WriteError.Ado(e) }
+    same_place(value.clone(), spot.place.clone(), spot.id)?
+    if number_at(value.clone(), "rev") != .Some(rev) {
+        fail stale(pen.clone(), value.clone(), rev, [])
+    }
+    let url = item_url(pen.connection.org.clone(), spot.place.project.clone(), spot.id)
+    let _ = pen.client.write(Method.Delete, url, Payload.Nothing, "delete work item to the Recycle Bin", WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
+    Receipt.Gone(spot.id)
+}
+
+/// Adds a comment to the item.
+pub fn comment(pen: Session, spot: Spot, html: str) -> Receipt needs { Web } fails { WriteError } {
+    check_text(html) catch { e => fail WriteError.Plan(e) }
+    send_comment(pen, spot, Method.Post, .None, html, "add comment")?
+}
+
+/// Edits one of my comments, when its version is the one that was read and the edit keeps the text.
+pub fn edit_comment(pen: Session, spot: Spot, id: u32, version: u32, html: str) -> Receipt needs { Web } fails { WriteError } {
+    check_text(html) catch { e => fail WriteError.Plan(e) }
+    let (value, old) = my_comment(pen.clone(), spot.clone(), id)?
+    if old.version != version { fail WriteError.Plan(PlanError.Changed("comment")) }
+    if same_text(text_at(value.clone(), "format"), "markdown") { fail WriteError.Plan(PlanError.Markdown("the comment")) }
+    if html_edit_loses(text_at(value.clone(), "text"), html) { fail WriteError.Plan(PlanError.Lossy("the comment")) }
+    send_comment(pen, spot, Method.Patch, .Some(id), html, "edit comment")?
+}
+
+/// Sends the text of a comment, new or changed, and reads the comment that Azure DevOps saved.
+priv fn send_comment(pen: Session, spot: Spot, method: Method, id: Option<u32>, html: str, operation: str) -> Receipt needs { Web } fails { WriteError } {
+    let body = json_object_of(["text"], [write_text(html)].to_vec())
+    let saved = pen.client.write(method, work_comment_url(pen.clone(), spot.clone(), id), Payload.Json(body), operation, WORK_ITEM_WRITE) catch { e => fail WriteError.Ado(e) }
+    Receipt.Comment(item_comment(saved, pen.identity.id.clone(), pen.connection.org.clone(), spot.place.project.clone()))
+}
+
+/// Attaches files to the item: each file is uploaded, then linked with one update.
+pub fn attach(pen: Session, spot: Spot, rev: u32, files: [Upload]) -> Receipt needs { Web } fails { WriteError } {
+    if files.is_empty() { fail WriteError.Plan(PlanError.NoChanges) }
+    for f in files {
+        check_file(f.clone()) catch { e => fail WriteError.Plan(e) }
+    }
+    let list: Vec<Upload> = []
+    for f in files { list.push(f.clone()) }
+    let at: u64 = 0
+    while at < list.len() {
+        let got: Result<FileRef, WriteError> = try upload(pen, spot.place, list[at].clone())
+        match got {
+            .Ok(saved) => list[at] = Upload { name: list[at].name.clone(), bytes: list[at].bytes.clone(), url: .Some(saved.url.clone()) },
+            .Err(cause) => fail WriteError.NotAttached { files: list.clone(), cause: cause.clone() },
+        }
+        at += 1
+    }
+    let links: Vec<LinkEdit> = []
+    for f in list.clone() {
+        if f.url is .Some(u) { links.push(LinkEdit.File { url: u.clone(), name: f.name.clone() }) }
+    }
+    let patch = ItemPatch { place: spot.place.clone(), id: spot.id, rev, edits: [], links }
+    let sent: Result<Receipt, WriteError> = try update(pen.clone(), patch)
+    match sent {
+        .Ok(r) => r,
+        .Err(cause) => fail WriteError.NotAttached { files: list.clone(), cause: cause.clone() },
+    }
+}
+
+/// Adds or removes one link of an item. Returns the id of the item.
+pub fn relink(pen: Session, spot: Spot, link: LinkEdit, add: bool) -> u32 needs { Web } fails { WriteError } {
+    let value = raw_item(pen.clone(), spot.id) catch { e => fail WriteError.Ado(e) }
+    let new = relation(pen.connection.org.clone(), link.clone())
+    let .Some(n) = new else { fail WriteError.Plan(PlanError.NoChanges) }
+    let rel = text_at(n.clone(), "rel")
+    let url = text_at(n.clone(), "url")
+    let old: Option<std.json.Value> = .None
+    for r in list_at(value.clone(), "relations") {
+        if old.is_none() && text_at(r.clone(), "rel") == rel && same_link(text_at(r.clone(), "url"), url) { old = .Some(r.clone()) }
+    }
+    let chosen: Option<LinkEdit> = .None
+    if old is .Some(o) {
+        if !add { chosen = .Some(LinkEdit.Remove { rel: rel.clone(), url: text_at(o.clone(), "url") }) }
+    } else if add {
+        chosen = .Some(link.clone())
+    }
+    let .Some(pick) = chosen else { return spot.id }
+    let rev = number_at(value.clone(), "rev") ?? 0
+    let patch = ItemPatch { place: spot.place.clone(), id: spot.id, rev, edits: [], links: [pick] }
+    let _ = send(pen.clone(), patch)?
+    spot.id
+}

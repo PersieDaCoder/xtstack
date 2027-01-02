@@ -1,0 +1,104 @@
+namespace checks
+
+// Finds code that stands in two places. A copy is a row of at least `COPY_TOKENS` equal tokens over at least
+// `COPY_LINES` lines. Spaces, line ends and comments do not count, so another layout does not hide a copy.
+
+pub const COPY_TOKENS: u64 = 50
+pub const COPY_LINES: u32 = 5
+
+/// The same code in two places.
+@derive(Eq, Show)
+pub struct Copy {
+    pub path: str
+    pub from: u32
+    pub to: u32
+    pub other: str
+    pub other_from: u32
+    pub tokens: u64
+}
+
+pub struct CopyReport {
+    pub copies: Vec<Copy> = []
+    pub tokens: u64 = 0
+    pub copied: u64 = 0
+}
+
+priv const HASH_STEP: u64 = 1099511628211
+
+/// The hash of the `COPY_TOKENS` tokens that start at each place of one file.
+@overflow(wrap)
+priv fn window_hashes(ids: [u32], out_factor: u64) -> Vec<u64> {
+    let hashes: Vec<u64> = []
+    let hash: u64 = 0
+    for i in 0..ids.len() {
+        if i >= COPY_TOKENS { hash = hash - (ids[i - COPY_TOKENS].to_u64() + 1) * out_factor }
+        hash = hash * HASH_STEP + ids[i].to_u64() + 1
+        if i + 1 >= COPY_TOKENS { hashes.push(hash) }
+    }
+    hashes
+}
+
+priv fn same_tokens(ids: [u32], a: u64, b: u64) -> bool {
+    for i in 0..COPY_TOKENS {
+        if ids[a + i] != ids[b + i] { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn hash_factor() -> u64 {
+    let factor: u64 = 1
+    for _ in 1..COPY_TOKENS { factor = factor * HASH_STEP }
+    factor
+}
+
+/// All copies in the files.
+pub fn find_copies(files: [Source]) -> CopyReport {
+    let row = tokens_of(files)
+    let factor = hash_factor()
+    // For each token: the place of its twin plus one, or 0 when the token has no twin.
+    let twins: Vec<u64> = Vec.filled<u64>(row.ids.len(), 0)
+    let first: Map<u64, u64> = Map.new<u64, u64>()
+    for f in 0..files.len() {
+        let (start, end) = (row.starts[f], row.starts[f + 1])
+        let hashes = window_hashes(row.ids.view_of()[start..end], factor)
+        for i in 0..hashes.len() {
+            let here = start + i
+            let .Some(there) = first.lookup(hashes[i]) else {
+                first.insert(hashes[i], here)
+                continue
+            }
+            // Two windows that overlap are one piece of code, such as a table of equal rows.
+            if here - there < COPY_TOKENS { continue }
+            if row.lines[here + COPY_TOKENS - 1] - row.lines[here] + 1 < COPY_LINES { continue }
+            if !same_tokens(row.ids, here, there) { continue }
+            for k in 0..COPY_TOKENS {
+                if twins[here + k] == 0 { twins[here + k] = there + k + 1 }
+                if twins[there + k] == 0 { twins[there + k] = here + k + 1 }
+            }
+        }
+    }
+    let report = CopyReport { tokens: row.ids.len() }
+    for f in 0..files.len() {
+        let at = row.starts[f]
+        while at < row.starts[f + 1] {
+            if twins[at] == 0 {
+                at += 1
+                continue
+            }
+            let begin = at
+            while at < row.starts[f + 1] && twins[at] != 0 { at += 1 }
+            let twin = twins[begin] - 1
+            report.copied += at - begin
+            report.copies.push(Copy {
+                path: files[f].path.clone(),
+                from: row.lines[begin],
+                to: row.lines[at - 1],
+                other: files[row.file_of(twin)].path.clone(),
+                other_from: row.lines[twin],
+                tokens: at - begin,
+            })
+        }
+    }
+    report
+}

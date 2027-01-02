@@ -1,0 +1,524 @@
+namespace xtcli
+
+// The state of one run: the options, the folders and how to print. The services (the desk of the accounts, the
+// connector of each service, the network) are effects that `main` provides: a command that reads the book names
+// `core.Desk`, one that asks a service names `core.Connector`.
+
+/// The options of one run: the global flags, with their environment values already read.
+pub struct Options {
+    pub org: Option<str>
+    pub project: Option<str>
+    pub account: Option<str>
+    pub team: Option<str>
+    pub config_dir: Option<std.path.OsPath>
+    pub data_dir: Option<std.path.OsPath>
+    pub json: bool
+    pub quiet: bool
+    pub yes: bool
+    pub dry_run: bool
+}
+
+/// What a command sees: its options, how it prints, the folders, and the PAT of the environment when there is one.
+/// The PAT of `XTSTACK_PAT` is checked once per run, so `env_import` keeps the answer (or the problem) of that check.
+pub struct Context {
+    pub options: Options
+    pub format: Format
+    pub folders: platform.Folders
+    pub env_pat: Option<str>
+    pub env_import: std.sync.Mutex<Option<Result<core.Import, core.Problem>>>
+}
+
+/// The options of a parsed command line.
+pub fn options_of(c: Cli) -> Options {
+    Options {
+        org: c.org.clone(),
+        project: c.project.clone(),
+        account: c.account.clone(),
+        team: c.team.clone(),
+        config_dir: c.config_dir.clone(),
+        data_dir: c.data_dir.clone(),
+        json: c.json,
+        quiet: c.quiet,
+        yes: c.yes,
+        dry_run: c.dry_run,
+    }
+}
+
+/// The options with XTSTACK_ORG, XTSTACK_PROJECT, XTSTACK_ACCOUNT and XTSTACK_TEAM in place of the ones that were not
+/// typed. An empty variable is a given value.
+pub fn env_options(move options: Options) -> Options needs { std.sys.Env } {
+    let out = options
+    if out.org is .None { out.org = std.sys.Env.var("XTSTACK_ORG") }
+    if out.project is .None { out.project = std.sys.Env.var("XTSTACK_PROJECT") }
+    if out.account is .None { out.account = std.sys.Env.var("XTSTACK_ACCOUNT") }
+    if out.team is .None { out.team = std.sys.Env.var("XTSTACK_TEAM") }
+    out
+}
+
+/// The organization of a typed address, as the services name it: an Azure DevOps name, or a GitHub, GitLab or
+/// Jira address with its host.
+pub fn normalise_org(text: str) -> str fails { core.Problem } {
+    let spot: core.TypedPlace = core.parse_any(text)?
+    spot.org
+}
+
+/// An organization as the user may type it, in its service's own name (the text itself when it is no address).
+pub fn typed_org_name(typed: str) -> str {
+    normalise_org(typed.clone()) catch { core.Problem { .. } => typed.clone() }
+}
+
+/// A place as the user types it: `contoso/Alpha`, or `github:owner/repo`.
+pub fn named(org: str, project: str) -> str {
+    if core.Provider.of(org) is core.Provider.AzureDevOps {
+        "${org}/${project}"
+    } else {
+        org.clone()
+    }
+}
+
+/// The options that name a place on the command line: `--org` and, for Azure DevOps, `--project`.
+pub fn flags(org: str, project: str) -> str {
+    if core.Provider.of(org) is core.Provider.AzureDevOps {
+        "--org ${org} --project \"${project}\""
+    } else {
+        "--org ${org}"
+    }
+}
+
+/// The text of a trouble: its cause, then its fix when there is one.
+pub fn trouble_text(trouble: core.Trouble) -> str {
+    if trouble.fix.len() == 0 {
+        trouble.cause.clone()
+    } else {
+        "${trouble.cause} ${trouble.fix}"
+    }
+}
+
+/// The context of a run from its options: the folders (with the overrides of the options), and the PAT of the
+/// environment. One address of GitHub, GitLab or Jira is one project, so it also sets the project.
+pub fn Context.new(move options: Options) -> Context needs { std.sys.Env } fails { core.Problem } {
+    let org_spot: Option<core.TypedPlace> = match options.org.clone() {
+        .Some(org) => ctx_spot_of_service(org)?,
+        .None => .None,
+    }
+    let options = options
+    if org_spot is .Some(spot) {
+        options.org = .Some(spot.org.clone())
+        options.project = .Some(spot.project.clone())
+    }
+    let home: platform.Folders = match platform.Folders.find() {
+        .Some(f) => f,
+        .None => fail core.Problem { text: "the home folder is not known" },
+    }
+    let folders = home
+    if options.config_dir is .Some(dir) {
+        folders.config = dir.display_safe()
+        if options.data_dir.is_none() {
+            folders.data = dir.display_safe()
+        }
+    }
+    if options.data_dir is .Some(dir) {
+        folders.data = dir.display_safe()
+    }
+    let format: Format = Format { json: options.json, quiet: options.quiet }
+    let env_pat: Option<str> = ctx_env_pat()
+    Context {
+        options: options,
+        format: format,
+        folders: folders,
+        env_pat: env_pat,
+        env_import: std.sync.Mutex.new(.None),
+    }
+}
+
+/// The typed address of a GitHub, GitLab or Jira organization; nothing for an Azure DevOps name.
+priv fn ctx_spot_of_service(org: str) -> Option<core.TypedPlace> fails { core.Problem } {
+    match core.guess(org) {
+        .Some(p) => if p == core.Provider.AzureDevOps { .None } else { .Some(core.parse_any(org) catch { core.Problem { text } => fail core.Problem { text: "--org: ${text}" } }) },
+        .None => .None,
+    }
+}
+
+/// The PAT of `XTSTACK_PAT`, when it is set and is not blank.
+priv fn ctx_env_pat() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("XTSTACK_PAT") {
+        .Some(pat) => if pat.trim().len() == 0 { .None } else { .Some(pat) },
+        .None => .None,
+    }
+}
+
+/// Ends the run: the cached answer of the environment PAT is dropped. Every context ends here, once.
+pub fn Context.close(move c: Context) {
+    let Context { env_import, .. } = c
+    let _ = std.sync.Mutex.into_inner(move env_import)
+}
+
+/// The connections of this run: the PAT of the environment, or the accounts of the book.
+pub fn Context.found(c: Context) -> core.Import needs { core.Desk, core.Connector } fails { core.Problem } {
+    match c.env_pat.clone() {
+        .Some(pat) => ctx_env_found(c, pat)?,
+        .None => core.Desk.connections()?,
+    }
+}
+
+/// The connections of the environment PAT, checked once: the answer of the first check is kept for the run.
+priv fn ctx_env_found(c: Context, pat: str) -> core.Import needs { core.Connector } fails { core.Problem } {
+    let cached: Option<Result<core.Import, core.Problem>> = c.env_import.with { s => s.clone() }
+    match cached {
+        .Some(done) => done?,
+        .None => {
+            let built: Result<core.Import, core.Problem> = try ctx_build_env_import(c, pat)
+            c.env_import.with { mut s => s = .Some(built.clone()) }
+            built?
+        },
+    }
+}
+
+/// Checks the environment PAT against its service, and makes the one connection of the run from it.
+priv fn ctx_build_env_import(c: Context, pat: str) -> core.Import needs { core.Connector } fails { core.Problem } {
+    let org: str = match c.options.org.clone() {
+        .Some(o) => normalise_org(o)?,
+        .None => fail core.Problem { text: "XTSTACK_PAT needs --org" },
+    }
+    let token: core.Secret = core.Secret.new(pat.trim().clone())
+    let service: core.Provider = core.Provider.of(org)
+    if service == core.Provider.Jira && c.options.account.is_none() {
+        fail core.Problem { text: "XTSTACK_PAT for Jira needs --account with the email of the Atlassian account" }
+    }
+    let projects: Vec<str> = []
+    if service != core.Provider.AzureDevOps {
+        if c.options.project is .Some(p) { projects.push(p.clone()) }
+    }
+    let asked: core.Asked = core.Asked { org: org.clone(), token: token.clone(), account: c.options.account.clone(), projects: projects }
+    let attempt: Result<core.Verdict, core.Trouble> = try core.Connector.verify(asked)
+    let verdict: core.Verdict = match attempt {
+        .Ok(v) => v,
+        .Err(trouble) => fail core.Problem { text: trouble_text(trouble) },
+    }
+    if c.options.account is .Some(expected) {
+        if !std.text.eq_ignore_ascii_case(expected, verdict.account) {
+            fail core.Problem { text: "XTSTACK_PAT belongs to ${verdict.account}, not to ${expected}" }
+        }
+    }
+    let project: str = c.options.project.clone() ?? ""
+    let connection: core.Connection = core.Connection {
+        key: "env",
+        org: org,
+        project: project,
+        token: token,
+        account: .Some(verdict.account.clone()),
+    }
+    core.Import { connections: [connection], problems: [], routes: [] }
+}
+
+/// The book of the accounts: its holders and places, the notes for the user, and whether an old file can be imported.
+pub fn Context.book(c: Context) -> (core.Book, Vec<str>, bool) needs { core.Desk } fails { core.Problem } {
+    let attempt: Result<core.Done, core.Trouble> = try core.Desk.run(core.Order.Load)
+    match attempt {
+        .Ok(core.Done.Book { book, notes, can_import }) => (book, notes, can_import),
+        .Ok(_) => fail core.Problem { text: "unexpected account reply" },
+        .Err(trouble) => fail core.Problem { text: trouble_text(trouble) },
+    }
+}
+
+/// One answer of the services to a request of a panel: the sprints, the items of a sprint, the queries, a run query or
+/// the filtered tasks. It is read through the connector of the organization of the request.
+pub fn Context.answer(c: Context, request: core.Request) -> core.Reply needs { core.Desk, core.Connector } fails { core.Problem } {
+    let found = c.found()?
+    core.Connector.answer(found, request)?
+}
+
+/// Reads the data of a service for this run's connections.
+pub fn Context.read(c: Context, read: core.Read) -> core.Data needs { core.Desk, core.Connector } fails { core.Problem } {
+    let found = c.found()?
+    core.Connector.read(found, read)?
+}
+
+/// Sends a write, and returns what it did. With the environment PAT the write uses that one connection, and its
+/// line goes to the audit file as the desk's own writes do.
+pub fn Context.write(c: Context, write: core.Write) -> core.Receipt needs { core.Desk, core.Connector, core.Web, std.sys.Clock, std.sys.Fs } fails { core.WriteError } {
+    let reviewed: i64 = std.time.wall_ns() / 1000000
+    if c.env_pat.is_some() {
+        let attempt: Result<core.Import, core.Problem> = try c.found()
+        let found = match attempt {
+            .Ok(f) => f,
+            .Err(p) => fail core.WriteError.Setup(p.text),
+        }
+        core.Web.forget()
+        let result: Result<core.Receipt, core.WriteError> = try core.Connector.write(found, write.clone(), reviewed)
+        core.audit_write(c.folders.config.clone(), write, result.clone(), core.utc(std.time.wall_ns() / 1000000))
+        result?
+    } else {
+        core.Desk.write(write, reviewed)?
+    }
+}
+
+/// The organization that the command works with: the option, or the one configured account organization.
+pub fn Context.org(c: Context) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    c.one_org(false)?
+}
+
+/// For the commands that call Azure DevOps itself. Another service gets a plain answer.
+pub fn Context.azure_org(c: Context) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    let org = c.one_org(true)?
+    match core.Provider.of(org) {
+        core.Provider.AzureDevOps => org,
+        service => fail core.Problem { text: "this command works with Azure DevOps only, and ${core.org_name(org)} is on ${service.name()}" },
+    }
+}
+
+/// The one organization of this run: the option, or the only one among the connections (Azure DevOps only when `azure_only`).
+priv fn Context.one_org(c: Context, azure_only: bool) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    if c.options.org is .Some(org) {
+        return normalise_org(org)?
+    }
+    let found = c.found()?
+    let orgs: Vec<str> = []
+    for conn in found.connections {
+        if azure_only && core.Provider.of(conn.org) != core.Provider.AzureDevOps { continue }
+        let known = orgs.any { o => std.text.eq_ignore_ascii_case(o, conn.org) }
+        if !known { orgs.push(conn.org.clone()) }
+    }
+    if orgs.len() == 1 {
+        orgs[0].clone()
+    } else if orgs.len() == 0 {
+        if found.connections.len() > 0 {
+            fail core.Problem { text: "this command works with Azure DevOps only, and no Azure DevOps organization is configured" }
+        }
+        fail core.Problem { text: "no organization is configured; pass --org and add a PAT with `xtstack auth login`" }
+    } else {
+        fail core.Problem { text: "several organizations are configured (${std.text.join(orgs, ", ")}); pass --org" }
+    }
+}
+
+/// The project of an organization: the option, the environment PAT's project, or the one project the book has for it.
+pub fn Context.project(c: Context, org: str) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    if core.Provider.of(org) != core.Provider.AzureDevOps {
+        let spot = core.parse_any(org)?
+        return spot.project.clone()
+    }
+    if c.options.project is .Some(project) {
+        return project.clone()
+    }
+    if c.env_pat.is_some() {
+        let found = c.found()?
+        let first: str = if found.connections.len() > 0 { found.connections[0].project.clone() } else { "" }
+        if first.len() > 0 {
+            return first
+        }
+        fail core.Problem { text: "pass --project" }
+    }
+    let (book, _, _) = c.book()?
+    let names: Vec<str> = []
+    for p in book.places {
+        if std.text.eq_ignore_ascii_case(p.org, org) { names.push(p.project.clone()) }
+    }
+    names.sort()
+    names.dedup()
+    if names.len() == 1 {
+        names[0].clone()
+    } else if names.len() == 0 {
+        fail core.Problem { text: "no project is configured for ${org}; pass --project and add it with `xtstack auth login`" }
+    } else {
+        fail core.Problem { text: "several projects are configured for ${org} (${std.text.join(names, ", ")}); pass --project" }
+    }
+}
+
+/// The place of the one organization of this run, for reads. `code` picks the code account.
+pub fn Context.place(c: Context, code: bool) -> core.Project needs { core.Desk, core.Connector } fails { core.Problem } {
+    let org = c.org()?
+    c.place_on(org, code)?
+}
+
+/// The place of the Azure DevOps organization of this run.
+pub fn Context.azure_place(c: Context) -> core.Project needs { core.Desk, core.Connector } fails { core.Problem } {
+    let org = c.azure_org()?
+    c.place_on(org, false)?
+}
+
+/// The item or the pull request that the user typed: a number, an address, or `KEY-12` of Jira.
+pub fn Context.link_of(c: Context, typed: str, pr: bool) -> Option<core.Link> needs { core.Desk, core.Connector } {
+    let org: Option<str> = match c.options.org.clone() {
+        .Some(o) => if core.Provider.of(o) != core.Provider.AzureDevOps { .Some(o) } else { .None },
+        .None => .None,
+    }
+    let t = typed.trim()
+    let parts = t.split("-")
+    if parts.len() >= 2 {
+        let id_text = parts[parts.len() - 1].clone()
+        let key = t[0..t.len() - id_text.len() - 1].clone()
+        // A last part that is no number is a part of an address, so the text is read as one below.
+        let number: Option<u32> = try std.num.parse_u32(id_text)
+        if number is .Some(id) && !key.contains("/") && !key.contains(":") {
+            let found = c.found() catch { core.Problem { .. } => return .None }
+            let candidates: Vec<str> = []
+            if org is .Some(o) { candidates.push(o.clone()) }
+            for conn in found.connections { candidates.push(conn.org.clone()) }
+            for candidate in candidates {
+                if core.Provider.of(candidate) == core.Provider.Jira && std.text.eq_ignore_ascii_case(core.org_name(candidate), key) {
+                    return .Some(core.Link.Item { org: candidate.clone(), id: id })
+                }
+            }
+            return .None
+        }
+    }
+    let link = match core.parse_link(typed) {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    match link {
+        core.Link.Bare(id) => match org {
+            .Some(o) => if pr { .Some(core.Link.Pr { org: o.clone(), id: id }) } else { .Some(core.Link.Item { org: o.clone(), id: id }) },
+            .None => .Some(core.Link.Bare(id)),
+        },
+        other => .Some(other),
+    }
+}
+
+/// The account and project that a read of this organization uses.
+priv fn Context.place_on(c: Context, org: str, code: bool) -> core.Project needs { core.Desk, core.Connector } fails { core.Problem } {
+    let project = c.project(org)?
+    let found = c.found()?
+    if c.options.account is .Some(account) {
+        return core.Project { org: org.clone(), project: project, account: account.clone() }
+    }
+    if c.env_pat.is_some() {
+        let first: Option<str> = if found.connections.len() > 0 { found.connections[0].account.clone() } else { .None }
+        let account = first ?? fail core.Problem { text: "cannot determine the account of XTSTACK_PAT" }
+        return core.Project { org: org.clone(), project: project, account: account }
+    }
+    let (book, _, _) = c.book()?
+    let routed: Option<str> = match book.place(org, project) {
+        .Some(p) => if code { p.code.clone() } else { p.work.clone() },
+        .None => .None,
+    }
+    if routed is .Some(account) {
+        return core.Project { org: org.clone(), project: project, account: account }
+    }
+    let found_account: Option<str> = .None
+    for conn in found.connections {
+        if std.text.eq_ignore_ascii_case(conn.org, org) && std.text.eq_ignore_ascii_case(conn.project, project) {
+            found_account = conn.account.clone()
+            break
+        }
+    }
+    if found_account.is_none() {
+        for conn in found.connections {
+            if std.text.eq_ignore_ascii_case(conn.org, org) {
+                found_account = conn.account.clone()
+                break
+            }
+        }
+    }
+    let account = match found_account {
+        .Some(a) => a,
+        .None => fail core.Problem { text: "no account has a ${core.Provider.of(org).token_name()} for ${named(org, project)}" },
+    }
+    core.Project { org: org.clone(), project: project, account: account }
+}
+
+/// The place that a write uses: the organization and project of this run, with the writing account.
+pub fn Context.write_place(c: Context, code: bool) -> core.Project needs { core.Desk, core.Connector } fails { core.Problem } {
+    let org = c.org()?
+    let project = c.project(org)?
+    c.write_place_for(org, project, code)?
+}
+
+/// The writing account of one place. The route of the book must be set and confirmed, and match `--account`.
+pub fn Context.write_place_for(c: Context, org: str, project: str, code: bool) -> core.Project needs { core.Desk, core.Connector } fails { core.Problem } {
+    let found = c.found()?
+    if c.env_pat.is_some() {
+        if c.options.account is .Some(account) {
+            return core.Project { org: org.clone(), project: project.clone(), account: account.clone() }
+        }
+        let first: Option<str> = if found.connections.len() > 0 { found.connections[0].account.clone() } else { .None }
+        let account = first ?? fail core.Problem { text: "cannot determine the account of XTSTACK_PAT" }
+        return core.Project { org: org.clone(), project: project.clone(), account: account }
+    }
+    let route = found.writer(org, project, code)
+    let suffix: str = if code { " --code <account>" } else { "" }
+    let acting: core.Acting = match route {
+        .Some(a) => a,
+        .None => fail core.Problem { text: "no writing account is set for ${named(org, project)}; run `xtstack auth route ${flags(org, project)} --work <account>`${suffix}" },
+    }
+    if !acting.confirmed {
+        fail core.Problem { text: "the route for ${named(org, project)} is not confirmed; run `xtstack auth route ${flags(org, project)}` to confirm it" }
+    }
+    if c.options.account is .Some(account) {
+        if !std.text.eq_ignore_ascii_case(acting.account, account) {
+            fail core.Problem { text: "${project} writes as ${acting.account}, not ${account}; change the route with `xtstack auth route`" }
+        }
+    }
+    core.Project { org: org.clone(), project: project.clone(), account: acting.account.clone() }
+}
+
+/// Appends one line about an API call to the audit file of the config folder. A line that cannot be written is ignored.
+pub fn Context.audit_api(c: Context, method: str, path: str, result: str) needs { std.sys.Fs, std.sys.Clock } {
+    let base = core.before(path, "?")
+    let org = c.options.org.clone() ?? ""
+    let project = c.options.project.clone() ?? ""
+    let account = c.options.account.clone() ?? ""
+    let line = "{\"at\":${ctx_json(core.utc(std.time.wall_ns() / 1000000))},\"places\":[{\"account\":${ctx_json(account)},\"org\":${ctx_json(org)},\"project\":${ctx_json(project)}}],\"result\":${ctx_json(result)},\"target\":${ctx_json("api ${base}")},\"what\":[\"api\",${ctx_json(method)}]}"
+    let value = std.json.Value.parse(line) catch { std.json.Bad { .. } => return }
+    // The audit line is best effort: a line that cannot be written is dropped.
+    let _: Option<()> = try core.record_audit(std.path.join(c.folders.config, "audit.jsonl"), value)
+}
+
+/// A text as a JSON string.
+priv fn ctx_json(text: str) -> str { std.json.encode(text) }
+
+/// Asks the user to confirm a write. A dry run prints what would be asked and says no; --yes says yes; without a
+/// terminal, and for an answer that is not y or yes, the command fails.
+pub fn Context.confirm(c: Context, what: str) -> bool needs { std.sys.Stdio } fails { core.Problem, std.sys.IoError } {
+    if c.options.dry_run {
+        if c.format.json {
+            let body: str = "{\"confirmation\":${ctx_json(what)},\"dry_run\":true}"
+            Format.value_text(c.format, body)?
+        } else {
+            Format.line_always(c.format, "Dry run: ${what}")?
+        }
+        return false
+    }
+    if c.options.yes {
+        return true
+    }
+    if !std.sys.Stdio.is_tty(0) {
+        fail core.Problem { text: "not a terminal: pass --yes to confirm, or --dry-run to preview" }
+    }
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str("${what}\nProceed? [y/N] "))?
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    // A line too long to keep is not "y", and bytes that are not text fail.
+    let line: str = try { reader.next_line()? ?? "" } catch {
+        std.io.TooLong { .. } => fail core.Problem { text: "cancelled" },
+        std.Malformed { .. } => fail core.Problem { text: "stream did not contain valid UTF-8" },
+        _ => ?,
+    }
+    confirm_answer(line)?
+}
+
+/// The typed answer to a question of a write: y or yes goes on, and any other text stops the command.
+pub fn confirm_answer(line: str) -> bool fails { core.Problem } {
+    let answer = line.trim().lower()
+    if answer == "y" || answer == "yes" {
+        return true
+    }
+    fail core.Problem { text: "cancelled" }
+}
+
+test "a place is named as the user types it" {
+    assert named("contoso", "Alpha B") == "contoso/Alpha B"
+    assert named("github:owner/repo", "") == "github:owner/repo"
+    assert flags("contoso", "Alpha B") == "--org contoso --project \"Alpha B\""
+    assert flags("github:owner/repo", "") == "--org github:owner/repo"
+}
+
+test "a trouble reads its cause and its fix" {
+    assert trouble_text(core.Trouble.new("The token expired.", "Add a new one.")) == "The token expired. Add a new one."
+    assert trouble_text(core.Trouble.new("No account.", "")) == "No account."
+}
+
+test "the organization of an address is the service's own name" {
+    assert normalise_org("github:octo/web")? == "github:octo/web"
+    assert normalise_org("https://github.com/octo/web/issues")? == "github:octo/web"
+    assert normalise_org("gitlab:gitlab.example.com/group/web")? == "gitlab:gitlab.example.com/group/web"
+}

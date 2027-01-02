@@ -1,0 +1,305 @@
+/// Sankey diagrams and user journeys: ports of `chart/sankey.rs` and `chart/journey.rs`.
+namespace kit
+
+pub struct MmdLink { pub from: u64, pub to: u64, pub value: f32 }
+pub struct MmdSankey { pub nodes: Vec<str>, pub links: Vec<kit.MmdLink> }
+
+const MMD_SANKEY_HIGH: f32 = 300.0
+const MMD_SANKEY_NODE: f32 = 10.0
+const MMD_SANKEY_PAD: f32 = 12.0
+
+/// Each node's column: its longest path from a source, with sinks pushed to the last column.
+priv fn mmd_columns(s: kit.MmdSankey) -> Vec<u64> {
+    let n = s.nodes.len()
+    let depth: Vec<u64> = Vec.filled(n, 0)
+    let leaves: Vec<bool> = Vec.filled(n, true)
+    for _round in 0..n {
+        for k in 0..s.links.len() {
+            let a = s.links[k].from
+            let b = s.links[k].to
+            leaves[a] = false
+            if depth[b] < depth[a] + 1 && depth[a] + 1 < n { depth[b] = depth[a] + 1 }
+        }
+    }
+    let last: u64 = 0
+    for i in 0..n { last = std.num.max(last, depth[i]) }
+    for i in 0..n { if leaves[i] { depth[i] = last } }
+    depth
+}
+
+pub fn mmd_sankey_scene(s: kit.MmdSankey, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let n = s.nodes.len()
+    let note = kit.mmd_small_font()
+    let col = mmd_columns(s)
+    let cols: u64 = 1
+    for i in 0..n { cols = std.num.max(cols, col[i] + 1) }
+    let value: Vec<f32> = Vec.filled(n, 0.0)
+    let ins: Vec<f32> = Vec.filled(n, 0.0)
+    let outs: Vec<f32> = Vec.filled(n, 0.0)
+    for k in 0..s.links.len() {
+        let a = s.links[k].from
+        let b = s.links[k].to
+        outs[a] = outs[a] + s.links[k].value
+        ins[b] = ins[b] + s.links[k].value
+    }
+    for i in 0..n { value[i] = std.f32.max(ins[i], outs[i]) }
+    let members: Vec<Vec<u64>> = Vec.new()
+    let max_rows: u64 = 1
+    for c in 0..cols {
+        let list: Vec<u64> = Vec.new()
+        for i in 0..n { if col[i] == c { list.push(i) } }
+        max_rows = std.num.max(max_rows, list.len())
+        members.push(list)
+    }
+    let height = std.f32.max(MMD_SANKEY_HIGH, max_rows.to_f32() * (MMD_SANKEY_PAD + 6.0))
+    let ky: f32 = 1000000000.0
+    for c in 0..cols {
+        let m = members[c].len()
+        if m == 0 { continue }
+        let sum: f32 = 0.0
+        for j in 0..m { sum = sum + value[members[c][j]] }
+        ky = std.f32.min(ky, (height - MMD_SANKEY_PAD * (m - 1).to_f32()) / std.f32.max(sum, 0.000001))
+    }
+    ky = std.f32.max(ky, 0.0)
+    let h: Vec<f32> = Vec.new()
+    for i in 0..n { h.push(std.f32.max(value[i] * ky, 1.0)) }
+    // Stack each column, ordered by where its nodes' neighbours sit, centred on the tallest.
+    let y: Vec<f32> = Vec.filled(n, 0.0)
+    for c in 0..cols { mmd_stack(mut y, members[c], h, height) }
+    for pass in 0..4 {
+        let forward = pass % 2 == 0
+        for at in 0..cols {
+            let c = if forward { at } else { cols - 1 - at }
+            let m = members[c].len()
+            if m <= 1 { continue }
+            let mids: Vec<f32> = Vec.new()
+            let order: Vec<u64> = Vec.new()
+            for j in 0..m {
+                let i = members[c][j]
+                let sum: f32 = 0.0
+                let w: f32 = 0.0
+                for k in 0..s.links.len() {
+                    let a = s.links[k].from
+                    let b = s.links[k].to
+                    let mine = if forward { b == i } else { a == i }
+                    if !mine { continue }
+                    let other = if forward { a } else { b }
+                    sum = sum + (y[other] + h[other] / 2.0) * s.links[k].value
+                    w = w + s.links[k].value
+                }
+                mids.push(if w > 0.0 { sum / w } else { y[i] + h[i] / 2.0 })
+                order.push(j)
+            }
+            // Insertion sort by middle, keeping the order of equals.
+            for j in 1..m {
+                let k = j
+                while k > 0 && mids[order[k]] < mids[order[k - 1]] {
+                    let t = order[k]
+                    order[k] = order[k - 1]
+                    order[k - 1] = t
+                    k = k - 1
+                }
+            }
+            let sorted: Vec<u64> = Vec.new()
+            for j in 0..m { sorted.push(members[c][order[j]]) }
+            mmd_stack(mut y, sorted, h, height)
+            members[c] = sorted
+        }
+    }
+    // Columns spread across the room.
+    let width = kit.mmd_chart_room(style, MMD_SANKEY_NODE + 80.0)
+    let apart = if cols == 1 { 0.0 } else { (width - MMD_SANKEY_NODE) / (cols - 1).to_f32() }
+    let c = kit.mmd_canvas()
+    let count = s.links.len()
+    let out_at: Vec<f32> = Vec.new()
+    let in_at: Vec<f32> = Vec.new()
+    for i in 0..n {
+        out_at.push(y[i])
+        in_at.push(y[i])
+    }
+    let starts: Vec<f32> = Vec.filled(count, 0.0)
+    let stops: Vec<f32> = Vec.filled(count, 0.0)
+    let done: Vec<bool> = Vec.filled(count, false)
+    // Links leave a node in the order of where they arrive.
+    for _step in 0..count {
+        let best: u64 = count
+        for k in 0..count {
+            if done[k] { continue }
+            if best == count || y[s.links[k].to] < y[s.links[best].to] { best = k }
+        }
+        done[best] = true
+        let a = s.links[best].from
+        starts[best] = out_at[a]
+        out_at[a] = out_at[a] + s.links[best].value * ky
+    }
+    let placed: Vec<bool> = Vec.filled(count, false)
+    for _step in 0..count {
+        let best: u64 = count
+        for k in 0..count {
+            if placed[k] { continue }
+            if best == count {
+                best = k
+            } else {
+                let a = y[s.links[k].from]
+                let b = y[s.links[best].from]
+                if a < b || (a == b && y[s.links[k].to] < y[s.links[best].to]) { best = k }
+            }
+        }
+        placed[best] = true
+        let b = s.links[best].to
+        stops[best] = in_at[b]
+        in_at[b] = in_at[b] + s.links[best].value * ky
+    }
+    for k in 0..count {
+        let a = s.links[k].from
+        let b = s.links[k].to
+        let t = std.f32.max(s.links[k].value * ky, 0.5)
+        let sx = col[a].to_f32() * apart + MMD_SANKEY_NODE
+        let tx = col[b].to_f32() * apart
+        let band = kit.mmd_s_curve(kit.mmd_pt(sx, starts[k]), kit.mmd_pt(tx, stops[k]), false)
+        let back = kit.mmd_s_curve(kit.mmd_pt(tx, stops[k] + t), kit.mmd_pt(sx, starts[k] + t), false)
+        for j in 0..back.len() { band.push(back[j]) }
+        c.fill(band, kit.mmd_alpha(kit.mmd_solid(style, kit.mmd_hue(a)), 0.42))
+    }
+    for i in 0..n {
+        let x = col[i].to_f32() * apart
+        c.fill([kit.mmd_pt(x, y[i]), kit.mmd_pt(x + MMD_SANKEY_NODE, y[i]), kit.mmd_pt(x + MMD_SANKEY_NODE, y[i] + h[i]), kit.mmd_pt(x, y[i] + h[i])], kit.mmd_solid(style, kit.mmd_hue(i)))
+        let m = kit.mmd_measure("${s.nodes[i]} ${kit.mmd_num_text(value[i])}", note, measure)
+        let mid = y[i] + h[i] / 2.0 - m.h / 2.0
+        let w = m.w
+        if col[i] + 1 == cols && cols > 1 {
+            c.label_at(m, kit.mmd_pt(x - 6.0 - w, mid), note, style.text, 2u8)
+        } else {
+            c.label_at(m, kit.mmd_pt(x + MMD_SANKEY_NODE + 6.0, mid), note, style.text, 0u8)
+        }
+    }
+    c.finish_fit(style)
+}
+
+priv fn mmd_stack(mut y: Vec<f32>, list: Vec<u64>, h: Vec<f32>, height: f32) {
+    let m = list.len()
+    if m == 0 { return }
+    let total: f32 = MMD_SANKEY_PAD * (m - 1).to_f32()
+    for j in 0..m { total = total + h[list[j]] }
+    let at = (height - total) / 2.0
+    for j in 0..m {
+        let i = list[j]
+        y[i] = at
+        at = at + h[i] + MMD_SANKEY_PAD
+    }
+}
+
+// ---- User journeys ----
+
+pub struct MmdTask { pub name: str, pub score: f32, pub actors: Vec<u64>, pub section: u64 }
+
+/// A journey. A task's `section` is its index plus one; 0 means no section.
+pub struct MmdJourney { pub title: str, pub sections: Vec<str>, pub actors: Vec<str>, pub tasks: Vec<kit.MmdTask> }
+
+const MMD_COL: f32 = 112.0
+const MMD_GAP: f32 = 10.0
+const MMD_STEP: f32 = 20.0
+const MMD_FACE: f32 = 11.0
+const MMD_DOT: f32 = 4.5
+
+/// One band per section behind the columns of that section, with its title over the run.
+pub fn mmd_section_bands(mut c: kit.MmdCanvas, titles: Vec<kit.MmdText>, section_of: Vec<u64>, pitch: f32, col_w: f32, y: f32, band_h: f32, style: kit.MmdStyle) {
+    let head = kit.mmd_bold(kit.mmd_base_font())
+    for s in 0..titles.len() {
+        let first: u64 = section_of.len()
+        let last: u64 = 0
+        for i in 0..section_of.len() {
+            if section_of[i] == s + 1 {
+                if first == section_of.len() { first = i }
+                last = i
+            }
+        }
+        if first == section_of.len() { continue }
+        let fill = kit.mmd_solid(style, kit.mmd_hue(s))
+        let left = first.to_f32() * pitch
+        let right = last.to_f32() * pitch + col_w
+        c.fill(kit.mmd_rounded_rect(left, y, right, y + band_h, 6.0), fill)
+        c.label(kit.mmd_copy(titles[s]), kit.mmd_pt((left + right) / 2.0, y + band_h / 2.0), head, kit.mmd_ink_on(fill), 1u8)
+    }
+}
+
+priv fn mmd_face(mut c: kit.MmdCanvas, at: ui.canvas.Pt, score: f32, style: kit.MmdStyle) {
+    let line = kit.mmd_oklch(0.25, 0.02, 60.0)
+    let hue = 25.0 + (score - 1.0) / 4.0 * 125.0
+    let mood = if style.dark { kit.mmd_oklch(0.7, 0.14, hue) } else { kit.mmd_oklch(0.8, 0.14, hue) }
+    c.shape(kit.mmd_ellipse(at, MMD_FACE, MMD_FACE), mood, kit.mmd_alpha(line, 0.6), 1.0)
+    c.fill(kit.mmd_ellipse(kit.mmd_pt(at.x - 3.8, at.y - 3.0), 1.4, 1.6), line)
+    c.fill(kit.mmd_ellipse(kit.mmd_pt(at.x + 3.8, at.y - 3.0), 1.4, 1.6), line)
+    let mouth: Vec<ui.canvas.Pt> = if score > 3.0 {
+        kit.mmd_arc(kit.mmd_pt(at.x, at.y + 1.0), 5.0, 4.0, 20.0, 160.0, 12)
+    } else if score < 3.0 {
+        kit.mmd_arc(kit.mmd_pt(at.x, at.y + 8.0), 5.0, 3.5, 200.0, 340.0, 12)
+    } else {
+        kit.mmd_points([kit.mmd_pt(at.x - 4.5, at.y + 4.5), kit.mmd_pt(at.x + 4.5, at.y + 4.5)])
+    }
+    c.stroke(mouth, false, 1.3, line)
+}
+
+pub fn mmd_journey_scene(j: kit.MmdJourney, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    let head = kit.mmd_bold(kit.mmd_base_font())
+    let note = kit.mmd_small_font()
+    let pitch = MMD_COL + MMD_GAP
+    let c = kit.mmd_canvas()
+    // The legend: one row of actors.
+    let y: f32 = 0.0
+    if j.actors.len() > 0 {
+        let x: f32 = 0.0
+        let h: f32 = 0.0
+        for i in 0..j.actors.len() { h = std.f32.max(h, kit.mmd_measure(j.actors[i].clone(), note, measure).h) }
+        for i in 0..j.actors.len() {
+            let m = kit.mmd_measure(j.actors[i].clone(), note, measure)
+            let w = m.w
+            c.fill(kit.mmd_ellipse(kit.mmd_pt(x + MMD_DOT + 1.0, h / 2.0), MMD_DOT + 1.0, MMD_DOT + 1.0), kit.mmd_solid(style, kit.mmd_hue(i + 6)))
+            c.label_at(m, kit.mmd_pt(x + 2.0 * MMD_DOT + 8.0, 0.0), note, style.muted, 0u8)
+            x = x + 2.0 * MMD_DOT + 8.0 + w + 16.0
+        }
+        y = h + 12.0
+    }
+    if j.sections.len() > 0 {
+        let titles: Vec<kit.MmdText> = Vec.new()
+        let band: f32 = 0.0
+        for i in 0..j.sections.len() {
+            let m = kit.mmd_measure_wrap(j.sections[i].clone(), head, 3.0 * MMD_COL, measure)
+            band = std.f32.max(band, m.h)
+            titles.push(m)
+        }
+        band = band + 14.0
+        let section_of: Vec<u64> = Vec.new()
+        for i in 0..j.tasks.len() { section_of.push(j.tasks[i].section) }
+        kit.mmd_section_bands(mut c, titles, section_of, pitch, MMD_COL, y, band, style)
+        y = y + band + 8.0
+    }
+    let base_font = kit.mmd_base_font()
+    let box_h: f32 = 0.0
+    for i in 0..j.tasks.len() { box_h = std.f32.max(box_h, kit.mmd_measure_wrap(j.tasks[i].name.clone(), base_font, MMD_COL - 16.0, measure).h) }
+    box_h = box_h + 20.0
+    let faces_top = y + box_h + 22.0 + MMD_FACE
+    let faces_bottom = faces_top + 4.0 * MMD_STEP
+    for i in 0..j.tasks.len() {
+        let x = i.to_f32() * pitch
+        let section = j.tasks[i].section
+        let score = j.tasks[i].score
+        let h = kit.mmd_hue(if section == 0 { 0 } else { section - 1 })
+        let mid = x + MMD_COL / 2.0
+        let face = kit.mmd_pt(mid, faces_top + (5.0 - score) * MMD_STEP)
+        c.dashed([kit.mmd_pt(mid, y + box_h), kit.mmd_pt(mid, faces_bottom + MMD_FACE + 8.0)], 1.0, kit.mmd_alpha(style.text, 0.25), 4.0, 3.0)
+        c.shape(kit.mmd_rounded_rect(x, y, x + MMD_COL, y + box_h, 6.0), kit.mmd_soft(style, h), kit.mmd_strong(style, h), 1.0)
+        c.label(kit.mmd_measure_wrap(j.tasks[i].name.clone(), base_font, MMD_COL - 16.0, measure), kit.mmd_pt(mid, y + box_h / 2.0 + 2.0), base_font, style.text, 1u8)
+        for k in 0..j.tasks[i].actors.len() {
+            let a = j.tasks[i].actors[k]
+            c.shape(kit.mmd_ellipse(kit.mmd_pt(x + 12.0 + k.to_f32() * (2.0 * MMD_DOT + 4.0), y), MMD_DOT, MMD_DOT), kit.mmd_solid(style, kit.mmd_hue(a + 6)), style.surface, 1.5)
+        }
+        mmd_face(mut c, face, score, style)
+    }
+    let base = faces_bottom + MMD_FACE + 8.0
+    let right = (j.tasks.len() - 1).to_f32() * pitch + MMD_COL + 12.0
+    c.line(kit.mmd_pt(-4.0, base), kit.mmd_pt(right - 8.0, base), 1.5, style.line)
+    c.fill(kit.mmd_arrowhead(kit.mmd_pt(right, base), kit.mmd_pt(1.0, 0.0), 9.0, 8.0), style.line)
+    if c.finish_fit(style) is .Some(s) { return .Some(kit.mmd_titled(s, j.title, measure)) }
+    .None
+}

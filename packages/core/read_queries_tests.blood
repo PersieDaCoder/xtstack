@@ -1,0 +1,197 @@
+namespace core
+
+priv fn rqt_place() -> Project { Project { org: "contoso", project: "Alpha One", account: "work@example.com" } }
+
+priv fn rqt_identity_route() -> FakeRoute {
+    FakeRoute { part: "connectionData", reply: FakeReply { body: items_json("{'authenticatedUser': {'id': 'id-work', 'providerDisplayName': 'Work', 'properties': {'Account': {'$$value': 'work@example.com'}}}}") } }
+}
+
+test "saved queries are read to the last folder" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [
+        rqt_identity_route(),
+        FakeRoute { part: "queries/f-2?", reply: FakeReply { body: items_json("{'id': 'f-2', 'name': 'Deep', 'isFolder': true, 'children': [{'id': 'q-2', 'name': 'Two', 'wiql': 'SELECT [System.Id] FROM workitems'}]}") } },
+        FakeRoute { part: "queries?", reply: FakeReply { body: items_json("{'value': [{'id': 'f-1', 'name': 'Shared Queries', 'isFolder': true, 'hasChildren': true, 'children': [{'id': 'f-2', 'name': 'Deep', 'isFolder': true, 'hasChildren': true}]}]}") } },
+    ]) } {
+        let tree = load_query_tree(work_found(), rqt_place())?
+        assert tree.roots[0].children[0].children[0].name == "Two"
+        let asked = FakeWeb.asked()
+        assert asked.all { r => r.method is .Get }
+    }
+}
+
+test "the WIQL of a filter quotes its words and splits tags on semicolons" {
+    let filter = TaskFilter { assignees: ["O'Brien"], tags: ["FE; urgent"] }
+    let text = filter_wiql("Alpha One", filter)
+    assert text.contains("[System.AssignedTo] CONTAINS 'O''Brien'")
+    assert text.contains("([System.Tags] CONTAINS 'FE' OR [System.Tags] CONTAINS 'urgent')")
+    assert !text.contains("FE; urgent")
+}
+
+test "the WIQL of a filter ORs the values of a category and ANDs the categories" {
+    let filter = TaskFilter {
+        assignees: ["Huy Ly", "Alex Demo"],
+        tags: ["sxp-int-graph-v2", "urgent"],
+        states: ["Testing", "Active"],
+        kinds: ["Task", "Bug"],
+        text: "Graph",
+    }
+    let expected = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = 'Alpha One' AND ([System.WorkItemType] CONTAINS 'Task' OR [System.WorkItemType] CONTAINS 'Bug') AND ([System.State] CONTAINS 'Testing' OR [System.State] CONTAINS 'Active') AND ([System.AssignedTo] CONTAINS 'Huy Ly' OR [System.AssignedTo] CONTAINS 'Alex Demo') AND ([System.Tags] CONTAINS 'sxp-int-graph-v2' OR [System.Tags] CONTAINS 'urgent') AND [System.Title] CONTAINS 'Graph' ORDER BY [System.ChangedDate] DESC"
+    assert filter_wiql("Alpha One", filter) == expected
+    let single = TaskFilter { assignees: ["Huy Ly"], tags: ["sxp-int-graph-v2"], states: ["Testing"], kinds: ["Task"], text: "Graph" }
+    let one = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = 'Alpha One' AND [System.WorkItemType] CONTAINS 'Task' AND [System.State] CONTAINS 'Testing' AND [System.AssignedTo] CONTAINS 'Huy Ly' AND [System.Tags] CONTAINS 'sxp-int-graph-v2' AND [System.Title] CONTAINS 'Graph' ORDER BY [System.ChangedDate] DESC"
+    assert filter_wiql("Alpha One", single) == one
+}
+
+priv fn rqt_work(id: u32, move kind: str, move state: str, move assignee: str, move tags: str, move title: str) -> WorkItem {
+    WorkItem { org: "contoso", project: "Alpha One", account: "work@example.com", id, rev: 1, kind, title, state, assigned_to: assignee, iteration: "", area: "", tags, priority: .None, created: "", changed: "", description_html: "", acceptance_html: "", remaining_work: .None, original_estimate: .None, start_date: .None, finish_date: .None }
+}
+
+test "the local filter ORs within categories and ANDs across them" {
+    let filter = TaskFilter {
+        assignees: ["Huy Ly", "Alex Demo"],
+        tags: ["FE; urgent"],
+        states: ["Active", "Testing"],
+        kinds: ["Task", "Bug"],
+        text: "",
+    }
+    assert filter.matches(rqt_work(1, "Bug", "Active", "Alex Demo", "FE; backend", "Graph"))
+    assert filter.matches(rqt_work(2, "Task", "Testing", "Huy Ly", "urgent", "Other"))
+    assert !filter.matches(rqt_work(3, "Bug", "Active", "Sam Sample", "FE", "Graph"))
+    assert !filter.matches(rqt_work(4, "Bug", "Active", "Alex Demo", "BE", "Graph"))
+    assert !filter.matches(rqt_work(5, "Bug", "New", "Alex Demo", "FE", "Graph"))
+    assert !filter.matches(rqt_work(6, "Story", "Active", "Alex Demo", "FE", "Graph"))
+    let blank = TaskFilter { assignees: ["  "], tags: [""], states: [], kinds: [], text: "   " }
+    assert blank.is_empty()
+    assert blank.matches(rqt_work(7, "Story", "New", "Sam Sample", "", "Anything"))
+    assert !TaskFilter { text: "Graph" }.is_empty()
+    assert !TaskFilter { tags: ["urgent"] }.is_empty()
+}
+
+priv fn rqt_identity_route2() -> FakeRoute {
+    FakeRoute { part: "connectionData", reply: FakeReply { body: items_json("{'authenticatedUser': {'id': 'id-work', 'providerDisplayName': 'Work', 'properties': {'Account': {'$$value': 'work@example.com'}}}}") } }
+}
+
+priv fn rqt_item_json(id: u32, parent: str) -> str {
+    let s: str = "{'id': ${id}, 'rev': 1, 'fields': {'System.TeamProject': 'Alpha One', 'System.Title': 'item ${id}', 'System.State': 'New', 'System.AssignedTo': {'displayName': 'Dev Person'}".clone()
+    if parent.len() > 0 { s.push(", 'System.Parent': ${parent}") }
+    s.push("}}")
+    s
+}
+
+priv fn rqt_one_json() -> str {
+    let s: str = "{'value': ["
+    s.push(rqt_item_json(7, ""))
+    s.push("]}")
+    s
+}
+
+priv fn rqt_batch_json() -> str {
+    let s: str = "{'value': ["
+    s.push(rqt_item_json(7, ""))
+    s.push(",")
+    s.push(rqt_item_json(8, "7"))
+    s.push("]}")
+    s
+}
+
+test "a query runs as a read and shows the reason when it fails" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [
+        rqt_identity_route2(),
+        FakeRoute { part: "/teams?", reply: FakeReply { body: items_json("{'value': [{'id': '2', 'name': 'Web Team'}]}") } },
+        FakeRoute { part: "Alpha%20One/Web%20Team/_apis/wit/wiql", reply: FakeReply { body: items_json("{'workItemRelations': [{'target': {'id': 7}}, {'source': {'id': 7}, 'target': {'id': 8}}]}") } },
+        FakeRoute { part: "workitemsbatch", reply: FakeReply { body: items_json(rqt_batch_json()) } },
+    ]) } {
+        let set = run_query(work_found(), rqt_place(), .None, "SELECT [System.Id] FROM workitems WHERE [System.IterationPath] = @CurrentIteration")?
+        assert set.rows.len() == 2
+        assert set.rows[0] == (7, .None)
+        assert set.rows[1] == (8, .Some(7))
+    }
+    provide { std.tasks.PoolTasks, Web.Fake([], [
+        rqt_identity_route2(),
+        FakeRoute { part: "_apis/wit/wiql", reply: FakeReply { status: 400, body: items_json("{'message': 'TF51005: The query references a field that does not exist.'}") } },
+    ]) } {
+        let r: Result<ItemSet, Problem> = try run_query(work_found(), rqt_place(), .None, "SELECT [Bad] FROM workitems")
+        assert r.is_err()
+        let text = (r.err() ?? problem("")).text
+        assert text.split("TF51005").len() == 2
+    }
+}
+
+/// The replies of a filter read that finds item 7.
+priv fn rqt_filter_routes() -> Vec<FakeRoute> {
+    [
+        rqt_identity_route2(),
+        FakeRoute { part: "_apis/wit/wiql", reply: FakeReply { body: items_json("{'workItems': [{'id': 7}]}") } },
+        FakeRoute { part: "workitemsbatch", reply: FakeReply { body: items_json(rqt_one_json()) } },
+    ].to_vec()
+}
+
+test "filtered tasks use the assignee, tag, state, type and title clauses" {
+    provide { std.tasks.PoolTasks, Web.Fake([], rqt_filter_routes()) } {
+        let filter = TaskFilter { assignees: ["Huy Ly"], tags: ["sxp-int-graph-v2"], states: ["Testing"], kinds: ["Task"], text: "Graph" }
+        let places: [Project] = [rqt_place(), rqt_place()]
+        let set = load_filter_tasks(work_found(), places, filter)?
+        assert set.rows.len() == 1 && set.rows[0] == (7, .None)
+        let sent = sent_text(FakeWeb.asked(), "wiql")
+        assert sent.contains("[System.TeamProject] = 'Alpha One'")
+        assert sent.contains("[System.WorkItemType] CONTAINS 'Task'")
+        assert sent.contains("[System.State] CONTAINS 'Testing'")
+        assert sent.contains("[System.AssignedTo] CONTAINS 'Huy Ly'")
+        assert sent.contains("[System.Tags] CONTAINS 'sxp-int-graph-v2'")
+        assert sent.contains("[System.Title] CONTAINS 'Graph'")
+        assert sent.contains("SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = 'Alpha One' AND [System.WorkItemType] CONTAINS 'Task' AND [System.State] CONTAINS 'Testing' AND [System.AssignedTo] CONTAINS 'Huy Ly' AND [System.Tags] CONTAINS 'sxp-int-graph-v2' AND [System.Title] CONTAINS 'Graph' ORDER BY [System.ChangedDate] DESC")
+        let asked = FakeWeb.asked()
+        assert asked.filter { r => r.url.contains("wiql") }.len() == 1
+        let empty = TaskFilter {}
+        let bad: Result<ItemSet, Problem> = try load_filter_tasks(work_found(), places, empty)
+        assert bad.is_err()
+    }
+}
+
+test "multiple filter values are ORed within a category and ANDed across categories" {
+    provide { std.tasks.PoolTasks, Web.Fake([], rqt_filter_routes()) } {
+        let filter = TaskFilter {
+            assignees: ["Huy Ly", "Alex Demo"],
+            tags: ["sxp-int-graph-v2", "urgent"],
+            states: ["Testing", "Active"],
+            kinds: ["Task", "Bug"],
+            text: "Graph",
+        }
+        let set = load_filter_tasks(work_found(), [rqt_place()], filter)?
+        assert set.rows.len() == 1 && set.rows[0] == (7, .None)
+        let sent = sent_text(FakeWeb.asked(), "wiql")
+        assert sent.contains("SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = 'Alpha One' AND ([System.WorkItemType] CONTAINS 'Task' OR [System.WorkItemType] CONTAINS 'Bug') AND ([System.State] CONTAINS 'Testing' OR [System.State] CONTAINS 'Active') AND ([System.AssignedTo] CONTAINS 'Huy Ly' OR [System.AssignedTo] CONTAINS 'Alex Demo') AND ([System.Tags] CONTAINS 'sxp-int-graph-v2' OR [System.Tags] CONTAINS 'urgent') AND [System.Title] CONTAINS 'Graph' ORDER BY [System.ChangedDate] DESC")
+    }
+}
+
+test "the WIQL sent for a filter quotes the words and splits the tags" {
+    provide { std.tasks.PoolTasks, Web.Fake([], rqt_filter_routes()) } {
+        let filter = TaskFilter { assignees: ["O'Brien"], tags: ["FE; urgent"], ..TaskFilter {} }
+        let set = load_filter_tasks(work_found(), [rqt_place()], filter)?
+        assert set.items.len() == 1
+        let sent = sent_text(FakeWeb.asked(), "wiql")
+        assert sent.contains("[System.AssignedTo] CONTAINS 'O''Brien'")
+        assert sent.contains("([System.Tags] CONTAINS 'FE' OR [System.Tags] CONTAINS 'urgent')")
+        assert !sent.contains("FE; urgent")
+    }
+}
+
+test "local queries survive a restart" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "deep/queries.json")
+        assert load_queries(path)?.is_empty()
+        let saved: Vec<LocalQuery> = [LocalQuery { org: "contoso", project: "Alpha", name: "My \"open\" bugs", wiql: "SELECT [System.Id]\nFROM workitems" }].to_vec()
+        save_queries(path, saved.clone())?
+        let back = load_queries(path)?
+        assert back.len() == 1
+        assert back[0].org == "contoso" && back[0].project == "Alpha"
+        assert back[0].name == "My \"open\" bugs"
+        assert back[0].wiql == "SELECT [System.Id]\nFROM workitems"
+        std.sys.write_text(path, "{")?
+        let bad: Result<Vec<LocalQuery>, Problem> = try load_queries(path)
+        assert bad.is_err()
+        assert (bad.err() ?? problem("")).text.contains("not valid JSON")
+    }
+}

@@ -1,0 +1,724 @@
+/// The text of the chart diagrams: ports of the readers in `chart/*.rs`. A line that does not read is skipped.
+/// None when nothing reads, or past the bounds of 400 items.
+namespace kit
+
+const MMD_CHART_ITEMS: u64 = 400
+
+/// The first line after its keyword, the lines after it, and the title of the front matter.
+pub struct MmdChartText { pub head: str, pub lines: Vec<str>, pub title: str }
+
+pub fn mmd_chart_text(source: str, keywords: [str]) -> Option<kit.MmdChartText> {
+    let (lines, title) = kit.mmd_body(source)
+    if lines.len() == 0 { return .None }
+    let first = lines[0].trim().clone()
+    let cut: u64 = 0
+    while cut < first.len() && !kit.mmd_is_space(first.byte(cut)) && first.byte(cut) != 59u8 { cut = cut + 1 }
+    let word = first[0..cut].clone()
+    let known = false
+    for k in keywords { if word == k { known = true } }
+    if !known { return .None }
+    let rest: Vec<str> = Vec.new()
+    for i in 1..lines.len() {
+        let line = lines[i].trim().clone()
+        if line.len() > 0 { rest.push(line) }
+    }
+    .Some(kit.MmdChartText { head: first[cut..first.len()].trim().clone(), lines: rest, title })
+}
+
+/// The statements of the first line and of the lines after it.
+pub fn mmd_chart_statements(t: kit.MmdChartText) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if t.head.len() > 0 { for s in kit.mmd_statements(t.head.clone()) { out.push(s.clone()) } }
+    for i in 0..t.lines.len() { for s in kit.mmd_statements(t.lines[i].clone()) { out.push(s.clone()) } }
+    out
+}
+
+/// A finite decimal number.
+priv fn mmd_finite(text: str) -> Option<f32> {
+    let parsed: Option<f64> = try std.num.parse_f64(text.trim())
+    if parsed is .Some(x) {
+        if x != x || x - x != 0.0 { return .None }
+        return .Some(std.f64.clamp(x, -340000000000000000000000000000000000000.0, 340000000000000000000000000000000000000.0).to_f32())
+    }
+    .None
+}
+
+priv fn mmd_last_at(s: str, b: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i = i - 1
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mmd_has_acc(s: str) -> bool { s.starts_with("accTitle") || s.starts_with("accDescr") }
+
+// ---- Pie ----
+
+pub fn mmd_parse_pie(source: str) -> Option<kit.MmdPie> {
+    let text = kit.mmd_chart_text(source, ["pie"])
+    if text is .Some(t) {
+        let p = kit.MmdPie { title: "", show: false, labels: Vec.new(), values: Vec.new() }
+        for stmt in kit.mmd_chart_statements(t) {
+            let s = stmt.clone()
+            if s.starts_with("showData") {
+                p.show = true
+                s = s[8..s.len()].trim().clone()
+            }
+            if kit.mmd_after_word(s, "title") is .Some(rest) {
+                p.title = kit.mmd_clean_quoted(rest)
+                continue
+            }
+            if s.len() == 0 || mmd_has_acc(s) { continue }
+            if mmd_last_at(s, 58u8) is .Some(at) {
+                if mmd_finite(s[at + 1..s.len()].clone()) is .Some(v) {
+                    if !(v > 0.0) { continue }
+                    if p.values.len() >= MMD_CHART_ITEMS { return .None }
+                    p.labels.push(kit.mmd_clean_quoted(s[0..at].clone()))
+                    p.values.push(v)
+                }
+            }
+        }
+        if p.values.len() == 0 { return .None }
+        if p.title.len() == 0 { p.title = t.title.clone() }
+        return .Some(p)
+    }
+    .None
+}
+
+// ---- XY charts ----
+
+/// The items of `[a, "b, c", d]`, trimmed, with their quotes.
+priv fn mmd_xy_list(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let s = text.trim().clone()
+    if !s.starts_with("[") { return out }
+    if mmd_last_at(s, 93u8) is .Some(end) {
+        let inner = s[1..end].clone()
+        if inner.trim().len() == 0 { return out }
+        let from: u64 = 0
+        let quoted = false
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if b == 34u8 { quoted = !quoted }
+            if b == 44u8 && !quoted {
+                out.push(inner[from..i].trim().clone())
+                from = i + 1
+            }
+        }
+        out.push(inner[from..inner.len()].trim().clone())
+    }
+    out
+}
+
+priv struct MmdAxis { title: str, bands: Vec<str>, ranged: bool, lo: f32, hi: f32 }
+
+/// `"Title" [a, b]`, `Title 0 --> 10`, or a title alone.
+priv fn mmd_xy_axis(rest: str) -> MmdAxis {
+    let open: Option<u64> = try rest.find_from("[", 0)
+    if open is .Some(at) {
+        let bands: Vec<str> = Vec.new()
+        for item in mmd_xy_list(rest[at..rest.len()].clone()) { bands.push(kit.mmd_clean_quoted(item.clone())) }
+        return MmdAxis { title: kit.mmd_clean_quoted(rest[0..at].clone()), bands, ranged: false, lo: 0.0, hi: 0.0 }
+    }
+    let arrow: Option<u64> = try rest.find_from("-->", 0)
+    if arrow is .Some(at) {
+        let left = rest[0..at].trim().clone()
+        let title = ""
+        let low = left.clone()
+        let i = left.len()
+        let cut = false
+        while i > 0 && !cut {
+            i = i - 1
+            if kit.mmd_is_space(left.byte(i)) {
+                cut = true
+                title = left[0..i].clone()
+                low = left[i + 1..left.len()].clone()
+            }
+        }
+        if mmd_finite(low) is .Some(a) {
+            if mmd_finite(rest[at + 3..rest.len()].clone()) is .Some(b) {
+                if a != b { return MmdAxis { title: kit.mmd_clean_quoted(title), bands: Vec.new(), ranged: true, lo: std.f32.min(a, b), hi: std.f32.max(a, b) } }
+            }
+        }
+    }
+    MmdAxis { title: kit.mmd_clean_quoted(rest), bands: Vec.new(), ranged: false, lo: 0.0, hi: 0.0 }
+}
+
+pub fn mmd_parse_xy(source: str) -> Option<kit.MmdXy> {
+    let text = kit.mmd_chart_text(source, ["xychart-beta", "xychart"])
+    if text is .Some(t) {
+        let x = kit.MmdXy { title: "", x_title: "", y_title: "", horizontal: t.head == "horizontal", cats: Vec.new(), ranged: false, ymin: 0.0, ymax: 0.0, series: Vec.new() }
+        let x_ranged = false
+        let x_lo: f32 = 0.0
+        let x_hi: f32 = 0.0
+        let items: u64 = 0
+        for i in 0..t.lines.len() {
+            let line = t.lines[i].clone()
+            if kit.mmd_after_word(line, "title") is .Some(rest) {
+                x.title = kit.mmd_clean_quoted(rest)
+            } else if kit.mmd_after_word(line, "x-axis") is .Some(rest) {
+                let axis = mmd_xy_axis(rest)
+                items = items + axis.bands.len()
+                x.x_title = axis.title.clone()
+                x_ranged = axis.ranged
+                x_lo = axis.lo
+                x_hi = axis.hi
+                let bands: Vec<str> = Vec.new()
+                for k in 0..axis.bands.len() { bands.push(axis.bands[k].clone()) }
+                x.cats = bands
+            } else if kit.mmd_after_word(line, "y-axis") is .Some(rest) {
+                let axis = mmd_xy_axis(rest)
+                x.y_title = axis.title.clone()
+                x.ranged = axis.ranged
+                x.ymin = axis.lo
+                x.ymax = axis.hi
+            } else {
+                let bar = kit.mmd_after_word(line, "bar")
+                let found = if bar is .Some(_) { bar } else { kit.mmd_after_word(line, "line") }
+                if found is .Some(rest) {
+                    let open: Option<u64> = try rest.find_from("[", 0)
+                    if open is .Some(at) {
+                        let words = mmd_xy_list(rest[at..rest.len()].clone())
+                        let values: Vec<f32> = Vec.new()
+                        let good = words.len() > 0
+                        for k in 0..words.len() {
+                            if mmd_finite(words[k].clone()) is .Some(v) { values.push(v) } else { good = false }
+                        }
+                        if good {
+                            items = items + values.len()
+                            x.series.push(kit.MmdSeries { bar: kit.mmd_after_word(line, "bar") is .Some(_), name: kit.mmd_clean_quoted(rest[0..at].clone()), values })
+                        }
+                    }
+                }
+            }
+            if items > MMD_CHART_ITEMS { return .None }
+        }
+        if x.series.len() == 0 { return .None }
+        // An x range names the bands by their places in it.
+        if x.cats.len() == 0 && x_ranged {
+            let n: u64 = 0
+            for k in 0..x.series.len() { n = std.num.max(n, x.series[k].values.len()) }
+            let parts = (std.num.max(n, 2) - 1).to_f32()
+            for k in 0..n { x.cats.push(kit.mmd_num_text(x_lo + (x_hi - x_lo) * k.to_f32() / parts)) }
+        }
+        if x.title.len() == 0 { x.title = t.title.clone() }
+        return .Some(x)
+    }
+    .None
+}
+
+// ---- Quadrant charts ----
+
+priv struct MmdLook { radius: Option<f32>, color: Option<ui.Color>, stroke: Option<ui.Color>, width: Option<f32> }
+
+priv struct MmdPending { name: str, x: f32, y: f32, look: MmdLook, class: str }
+
+priv fn mmd_no_look() -> MmdLook { MmdLook { radius: .None, color: .None, stroke: .None, width: .None } }
+
+priv fn mmd_point_px(v: str) -> Option<f32> {
+    let t = v.trim().clone()
+    if t.ends_with("px") { t = t[0..t.len() - 2].trim().clone() }
+    mmd_finite(t)
+}
+
+priv fn mmd_quad_look(props: str) -> MmdLook {
+    let out = mmd_no_look()
+    for part in props.split(",") {
+        let colon: Option<u64> = try part.find_from(":", 0)
+        if colon is .Some(c) {
+            let key = part[0..c].trim().clone()
+            let v = part[c + 1..part.len()].trim().clone()
+            if key == "radius" {
+                if mmd_point_px(v) is .Some(r) { out.radius = .Some(std.f32.clamp(r, 1.0, 30.0)) }
+            } else if key == "color" {
+                out.color = kit.mmd_color_spec(v)
+            } else if key == "stroke-color" {
+                out.stroke = kit.mmd_color_spec(v)
+            } else if key == "stroke-width" {
+                if mmd_point_px(v) is .Some(w) { out.width = .Some(std.f32.clamp(w, 0.0, 8.0)) }
+            }
+        }
+    }
+    out
+}
+
+/// `Name[:::class]: [x, y] props`.
+priv fn mmd_quad_point(line: str) -> Option<MmdPending> {
+    let open_at: Option<u64> = try line.find_from("[", 0)
+    if open_at is .Some(open) {
+        let close_at: Option<u64> = try line.find_from("]", open)
+        if close_at is .Some(close) {
+            let head = line[0..open].trim().clone()
+            if !head.ends_with(":") { return .None }
+            head = head[0..head.len() - 1].clone()
+            let class = ""
+            let colons: Option<u64> = try head.find_from(":::", 0)
+            if colons is .Some(at) {
+                class = head[at + 3..head.len()].trim().clone()
+                head = head[0..at].clone()
+            }
+            let inner = line[open + 1..close].clone()
+            let comma: Option<u64> = try inner.find_from(",", 0)
+            if comma is .Some(c) {
+                if mmd_finite(inner[0..c].clone()) is .Some(x) {
+                    if mmd_finite(inner[c + 1..inner.len()].clone()) is .Some(y) {
+                        let name = head.trim().clone()
+                        while name.starts_with("\"") { name = name[1..name.len()].clone() }
+                        while name.ends_with("\"") { name = name[0..name.len() - 1].clone() }
+                        return .Some(MmdPending { name: kit.mmd_clean(name), x: std.f32.clamp(x, 0.0, 1.0), y: std.f32.clamp(y, 0.0, 1.0), look: mmd_quad_look(line[close + 1..line.len()].clone()), class })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The two ends of an axis; an empty high end means one label for the whole axis.
+priv fn mmd_quad_axis(rest: str) -> (str, str) {
+    let arrow: Option<u64> = try rest.find_from("-->", 0)
+    if arrow is .Some(at) { return (kit.mmd_clean(rest[0..at].clone()), kit.mmd_clean(rest[at + 3..rest.len()].clone())) }
+    (kit.mmd_clean(rest), "")
+}
+
+pub fn mmd_parse_quad(source: str) -> Option<kit.MmdQuad> {
+    let text = kit.mmd_chart_text(source, ["quadrantChart"])
+    if text is .Some(t) {
+        let q = kit.MmdQuad { title: "", x_low: "", x_high: "", y_low: "", y_high: "", names: Vec.filled(4, ""), points: Vec.new() }
+        let class_names: Vec<str> = Vec.new()
+        let class_looks: Vec<MmdLook> = Vec.new()
+        let pending: Vec<MmdPending> = Vec.new()
+        let any = false
+        for i in 0..t.lines.len() {
+            let line = t.lines[i].clone()
+            if kit.mmd_after_word(line, "title") is .Some(rest) {
+                q.title = kit.mmd_clean(rest)
+            } else if kit.mmd_after_word(line, "x-axis") is .Some(rest) {
+                let ends = mmd_quad_axis(rest)
+                q.x_low = ends.0.clone()
+                q.x_high = ends.1.clone()
+                any = true
+            } else if kit.mmd_after_word(line, "y-axis") is .Some(rest) {
+                let ends = mmd_quad_axis(rest)
+                q.y_low = ends.0.clone()
+                q.y_high = ends.1.clone()
+                any = true
+            } else if line.starts_with("quadrant-") && line.len() > 10 && kit.mmd_is_space(line.byte(10)) {
+                let which = line.byte(9)
+                if which >= 49u8 && which <= 52u8 {
+                    q.names[(which - 49u8).to_u64()] = kit.mmd_clean(line[11..line.len()].clone())
+                    any = true
+                }
+            } else if kit.mmd_after_word(line, "classDef") is .Some(rest) {
+                let cut: u64 = 0
+                while cut < rest.len() && !kit.mmd_is_space(rest.byte(cut)) { cut = cut + 1 }
+                class_names.push(rest[0..cut].clone())
+                class_looks.push(mmd_quad_look(rest[cut..rest.len()].clone()))
+            } else if mmd_quad_point(line) is .Some(point) {
+                if pending.len() >= MMD_CHART_ITEMS { return .None }
+                pending.push(point)
+            }
+        }
+        for i in 0..pending.len() {
+            let look = pending[i].look
+            // The last definition of a class counts; it fills what the point does not say.
+            let base = mmd_no_look()
+            for k in 0..class_names.len() { if class_names[k] == pending[i].class { base = class_looks[k] } }
+            let radius = look.radius
+            let color = look.color
+            let stroke = look.stroke
+            let width = look.width
+            if radius is .None { radius = base.radius }
+            if color is .None { color = base.color }
+            if stroke is .None { stroke = base.stroke }
+            if width is .None { width = base.width }
+            q.points.push(kit.MmdQuadPoint { name: pending[i].name.clone(), x: pending[i].x, y: pending[i].y, radius, color, stroke, width })
+        }
+        if !any && q.points.len() == 0 { return .None }
+        if q.title.len() == 0 { q.title = t.title.clone() }
+        return .Some(q)
+    }
+    .None
+}
+
+// ---- Sankey ----
+
+/// One CSV row of three fields: commas divide outside `"…"`, and `""` inside quotes is a quote.
+priv fn mmd_csv(line: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new()
+    let cur = ""
+    let from: u64 = 0
+    let quoted = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34u8 {
+            cur = "${cur}${line[from..i]}"
+            if quoted && i + 1 < line.len() && line.byte(i + 1) == 34u8 {
+                cur = "${cur}\""
+                i = i + 1
+            } else {
+                quoted = !quoted
+            }
+            from = i + 1
+        } else if b == 44u8 && !quoted {
+            out.push("${cur}${line[from..i]}")
+            cur = ""
+            from = i + 1
+        }
+        i = i + 1
+    }
+    out.push("${cur}${line[from..line.len()]}")
+    if out.len() != 3 { return .None }
+    .Some(out)
+}
+
+pub fn mmd_parse_sankey(source: str) -> Option<kit.MmdSankey> {
+    let text = kit.mmd_chart_text(source, ["sankey-beta", "sankey"])
+    if text is .Some(t) {
+        let s = kit.MmdSankey { nodes: Vec.new(), links: Vec.new() }
+        for k in 0..t.lines.len() {
+            if mmd_csv(t.lines[k].clone()) is .Some(row) {
+                if mmd_finite(row[2].clone()) is .Some(v) {
+                    if v < 0.0 { continue }
+                    let a = kit.mmd_clean(row[0].clone())
+                    let b = kit.mmd_clean(row[1].clone())
+                    if a.len() == 0 || b.len() == 0 || a == b { continue }
+                    let from = mmd_sankey_node(mut s, a)
+                    let to = mmd_sankey_node(mut s, b)
+                    s.links.push(kit.MmdLink { from, to, value: v })
+                    if s.nodes.len() + s.links.len() > MMD_CHART_ITEMS { return .None }
+                }
+            }
+        }
+        if s.links.len() == 0 { return .None }
+        return .Some(s)
+    }
+    .None
+}
+
+priv fn mmd_sankey_node(mut s: kit.MmdSankey, name: str) -> u64 {
+    for i in 0..s.nodes.len() { if s.nodes[i] == name { return i } }
+    s.nodes.push(name.clone())
+    s.nodes.len() - 1
+}
+
+// ---- Journeys ----
+
+pub fn mmd_parse_journey(source: str) -> Option<kit.MmdJourney> {
+    let text = kit.mmd_chart_text(source, ["journey"])
+    if text is .Some(t) {
+        let j = kit.MmdJourney { title: "", sections: Vec.new(), actors: Vec.new(), tasks: Vec.new() }
+        for k in 0..t.lines.len() {
+            let line = t.lines[k].clone()
+            if kit.mmd_after_word(line, "title") is .Some(rest) {
+                j.title = kit.mmd_clean(rest)
+                continue
+            }
+            let held = j.tasks.len() + j.sections.len() + j.actors.len()
+            if kit.mmd_after_word(line, "section") is .Some(rest) {
+                if held >= MMD_CHART_ITEMS { return .None }
+                j.sections.push(kit.mmd_clean(rest))
+                continue
+            }
+            if mmd_has_acc(line) { continue }
+            let parts = line.split(":")
+            if parts.len() < 2 { continue }
+            if mmd_finite(parts[1].clone()) is .Some(score) {
+                if held >= MMD_CHART_ITEMS { return .None }
+                let rest = ""
+                for p in 2..parts.len() { rest = if p == 2 { parts[p].clone() } else { "${rest}:${parts[p]}" } }
+                let who: Vec<u64> = Vec.new()
+                for raw in rest.split(",") {
+                    let name = kit.mmd_clean(raw.clone())
+                    if name.len() == 0 { continue }
+                    let found: u64 = j.actors.len()
+                    for i in 0..j.actors.len() { if j.actors[i] == name { found = i } }
+                    if found == j.actors.len() {
+                        // One place is kept for the task itself.
+                        if j.tasks.len() + j.sections.len() + j.actors.len() + 1 >= MMD_CHART_ITEMS { return .None }
+                        j.actors.push(name)
+                    }
+                    let seen = false
+                    for i in 0..who.len() { if who[i] == found { seen = true } }
+                    if !seen { who.push(found) }
+                }
+                j.tasks.push(kit.MmdTask { name: kit.mmd_clean(parts[0].clone()), score: std.f32.clamp(score, 1.0, 5.0), actors: who, section: j.sections.len() })
+            }
+        }
+        if j.tasks.len() == 0 { return .None }
+        if j.title.len() == 0 { j.title = t.title.clone() }
+        return .Some(j)
+    }
+    .None
+}
+
+// ---- Timelines ----
+
+pub fn mmd_parse_timeline(source: str) -> Option<kit.MmdTimeline> {
+    let text = kit.mmd_chart_text(source, ["timeline"])
+    if text is .Some(t) {
+        let out = kit.MmdTimeline { title: "", sections: Vec.new(), periods: Vec.new(), down: t.head == "TD" || t.head == "TB" }
+        let items: u64 = 0
+        for k in 0..t.lines.len() {
+            let line = t.lines[k].clone()
+            if kit.mmd_after_word(line, "title") is .Some(rest) {
+                out.title = kit.mmd_clean(rest)
+                continue
+            }
+            if kit.mmd_after_word(line, "section") is .Some(rest) {
+                if items + 1 > MMD_CHART_ITEMS { return .None }
+                out.sections.push(kit.mmd_clean(rest))
+                items = items + 1
+                continue
+            }
+            if mmd_has_acc(line) { continue }
+            let parts = line.split(":")
+            let time = kit.mmd_clean(parts[0].clone())
+            let events: Vec<str> = Vec.new()
+            for i in 1..parts.len() {
+                let e = kit.mmd_clean(parts[i].clone())
+                if e.len() > 0 { events.push(e) }
+            }
+            items = items + events.len() + (if time.len() == 0 { 0 } else { 1 })
+            if items > MMD_CHART_ITEMS { return .None }
+            // `: event` on its own line adds to the period above.
+            if time.len() == 0 {
+                if out.periods.len() > 0 {
+                    let last = out.periods.len() - 1
+                    for i in 0..events.len() { out.periods[last].events.push(events[i].clone()) }
+                }
+                continue
+            }
+            out.periods.push(kit.MmdPeriod { time, events, section: out.sections.len() })
+        }
+        if out.periods.len() == 0 { return .None }
+        if out.title.len() == 0 { out.title = t.title.clone() }
+        return .Some(out)
+    }
+    .None
+}
+
+// ---- Mindmaps ----
+
+/// `id[text]`, `id((text))`, … or a bare line. An opener without its closer reads as written.
+priv fn mmd_idea(line: str) -> Option<(str, u64)> {
+    let l = line.clone()
+    let mark: Option<u64> = .None
+    let seek: u64 = 0
+    while seek + 3 <= l.len() {
+        if l.byte(seek) == 58u8 && l.byte(seek + 1) == 58u8 && l.byte(seek + 2) == 58u8 { mark = .Some(seek) }
+        seek = seek + 1
+    }
+    if mark is .Some(i) {
+        let tail = l[i..l.len()].clone()
+        if !tail.contains(")") && !tail.contains("]") && !tail.contains("}") { l = l[0..i].trim().clone() }
+    }
+    if l.len() == 0 { return .None }
+    let p = l.len()
+    for i in 0..l.len() {
+        let b = l.byte(i)
+        if p == l.len() && (b == 91u8 || b == 40u8 || b == 41u8 || b == 123u8) { p = i }
+    }
+    if p < l.len() {
+        let rest = l[p..l.len()].clone()
+        // The looks: 1 square, 2 rounded, 3 circle, 4 bang, 5 cloud, 6 hexagon.
+        let shapes: [(str, str, u64)] = [("((", "))", 3u64), ("))", "((", 4u64), ("{{", "}}", 6u64), (")", "(", 5u64), ("(", ")", 2u64), ("[", "]", 1u64), ("{", "}", 2u64)]
+        for shape in shapes {
+            let open = shape.0
+            let close = shape.1
+            if rest.len() > open.len() + close.len() && rest.starts_with(open) && rest.ends_with(close) {
+                return .Some((kit.mmd_clean_quoted(rest[open.len()..rest.len() - close.len()].clone()), shape.2))
+            }
+        }
+    }
+    .Some((kit.mmd_clean_quoted(l), 0u64))
+}
+
+pub fn mmd_parse_mind(source: str) -> Option<kit.MmdMind> {
+    let nodes: Vec<kit.MmdIdea> = Vec.new()
+    let indents: Vec<u64> = Vec.new()
+    let header = false
+    let front = false
+    let lines = kit.mmd_source_lines(source)
+    for k in 0..lines.len() {
+        let indent = lines[k].0
+        let trimmed = lines[k].1.clone()
+        if !header {
+            // Front matter stands before the header.
+            if trimmed == "---" {
+                front = !front
+                continue
+            }
+            if front { continue }
+            if trimmed != "mindmap" { return .None }
+            header = true
+            continue
+        }
+        if trimmed.starts_with("::icon(") || trimmed.starts_with(":::") || mmd_has_acc(trimmed) { continue }
+        if mmd_idea(trimmed) is .Some(idea) {
+            if nodes.len() >= MMD_CHART_ITEMS { return .None }
+            let parent: u64 = 0
+            let depth: u64 = 0
+            if nodes.len() > 0 {
+                // A line no deeper than the root still hangs off it: there is one root.
+                let at = nodes.len() - 1
+                while at > 0 && indents[at] >= indent { at = nodes[at].parent }
+                parent = at
+                depth = nodes[at].depth + 1
+                if depth > 8 { return .None }
+            }
+            nodes.push(kit.MmdIdea { text: idea.0.clone(), look: idea.1, depth, parent })
+            indents.push(indent)
+        }
+    }
+    if nodes.len() == 0 { return .None }
+    .Some(kit.MmdMind { nodes })
+}
+
+// ---- Git graphs ----
+
+/// The name at the start of `s`, quoted or up to a space, and what follows it.
+priv fn mmd_git_name(s: str) -> (str, str) {
+    let t = s.trim().clone()
+    if t.starts_with("\"") {
+        let close: Option<u64> = try t.find_from("\"", 1)
+        if close is .Some(q) { return (kit.mmd_clean(t[1..q].clone()), t[q + 1..t.len()].clone()) }
+    }
+    let end: u64 = 0
+    while end < t.len() && !kit.mmd_is_space(t.byte(end)) { end = end + 1 }
+    (kit.mmd_clean(t[0..end].clone()), t[end..t.len()].clone())
+}
+
+/// The value of `key` among the `key: value` pairs, quoted or bare; empty without it.
+priv fn mmd_git_attr(s: str, key: str) -> str {
+    let rest = s.trim().clone()
+    while rest.len() > 0 {
+        let colon: Option<u64> = try rest.find_from(":", 0)
+        if colon is .Some(c) {
+            let before = rest[0..c].trim().clone()
+            let cut = before.len()
+            while cut > 0 && !kit.mmd_is_space(before.byte(cut - 1)) { cut = cut - 1 }
+            let name = before[cut..before.len()].clone()
+            let after = rest[c + 1..rest.len()].trim().clone()
+            let value = ""
+            let next = ""
+            if after.starts_with("\"") {
+                let close: Option<u64> = try after.find_from("\"", 1)
+                if close is .Some(q) {
+                    value = after[1..q].clone()
+                    next = after[q + 1..after.len()].clone()
+                } else {
+                    value = after[1..after.len()].clone()
+                }
+            } else {
+                let end: u64 = 0
+                while end < after.len() && !kit.mmd_is_space(after.byte(end)) { end = end + 1 }
+                value = after[0..end].clone()
+                next = after[end..after.len()].clone()
+            }
+            if name == key { return kit.mmd_clean(value) }
+            rest = next.trim().clone()
+        } else {
+            rest = ""
+        }
+    }
+    ""
+}
+
+priv fn mmd_git_kind(s: str, other: u64) -> u64 {
+    let word = mmd_git_attr(s, "type")
+    if word == "REVERSE" { return 1 }
+    if word == "HIGHLIGHT" { return 2 }
+    if word == "NORMAL" { return 0 }
+    other
+}
+
+/// Whether `to` is `from` or one of its ancestors.
+priv fn mmd_git_reaches(commits: [kit.MmdCommit], from: u64, to: u64) -> bool {
+    let seen: Vec<bool> = Vec.filled(commits.len(), false)
+    let stack: Vec<u64> = Vec.new()
+    stack.push(from)
+    while stack.len() > 0 {
+        let c = stack.pop() ?? 0
+        if c == to { return true }
+        if seen[c] { continue }
+        seen[c] = true
+        if commits[c].first is .Some(p) { stack.push(p) }
+        if commits[c].second is .Some(p) { stack.push(p) }
+    }
+    false
+}
+
+priv fn mmd_git_find(g: kit.MmdGit, name: str) -> Option<u64> {
+    for i in 0..g.branches.len() { if g.branches[i] == name { return .Some(i) } }
+    .None
+}
+
+pub fn mmd_parse_git(source: str) -> Option<kit.MmdGit> {
+    let text = kit.mmd_chart_text(source, ["gitGraph", "gitGraph:"])
+    if text is .Some(t) {
+        let head = t.head.clone()
+        while head.ends_with(":") { head = head[0..head.len() - 1].trim().clone() }
+        let flow: u8 = if head == "TB" || head == "TD" { 1u8 } else if head == "BT" { 2u8 } else { 0u8 }
+        let g = kit.MmdGit { branches: Vec.new(), commits: Vec.new(), orders: Vec.new(), flow }
+        g.branches.push("main")
+        g.orders.push(.None)
+        let heads: Vec<Option<u64>> = Vec.new()
+        heads.push(.None)
+        let cur: u64 = 0
+        for k in 0..t.lines.len() {
+            for stmt in kit.mmd_statements(t.lines[k].clone()) {
+                let cut: u64 = 0
+                while cut < stmt.len() && !kit.mmd_is_space(stmt.byte(cut)) { cut = cut + 1 }
+                let cmd = stmt[0..cut].clone()
+                let rest = stmt[cut..stmt.len()].trim().clone()
+                if g.commits.len() + g.branches.len() > MMD_CHART_ITEMS { return .None }
+                if cmd == "commit" {
+                    g.commits.push(kit.MmdCommit { id: mmd_git_attr(rest, "id"), tag: mmd_git_attr(rest, "tag"), branch: cur, first: heads[cur], second: .None, kind: mmd_git_kind(rest, 0), picked: .None })
+                    heads[cur] = .Some(g.commits.len() - 1)
+                } else if cmd == "branch" {
+                    let named = mmd_git_name(rest)
+                    if named.0.len() == 0 || mmd_git_find(g, named.0.clone()) is .Some(_) { continue }
+                    g.orders.push(mmd_finite(mmd_git_attr(named.1.clone(), "order")))
+                    g.branches.push(named.0.clone())
+                    heads.push(heads[cur])
+                    cur = g.branches.len() - 1
+                } else if cmd == "checkout" || cmd == "switch" {
+                    let named = mmd_git_name(rest)
+                    if mmd_git_find(g, named.0.clone()) is .Some(b) { cur = b }
+                } else if cmd == "merge" {
+                    let named = mmd_git_name(rest)
+                    if mmd_git_find(g, named.0.clone()) is .Some(b) {
+                        if b == cur { continue }
+                        if heads[b] is .Some(theirs) {
+                            let ours = heads[cur]
+                            // Nothing to merge when ours already has theirs.
+                            if ours is .Some(o) { if mmd_git_reaches(g.commits, o, theirs) { continue } }
+                            let first = if ours is .Some(_) { ours } else { heads[b] }
+                            let second: Option<u64> = .None
+                            if ours is .Some(_) { second = .Some(theirs) }
+                            g.commits.push(kit.MmdCommit { id: mmd_git_attr(named.1.clone(), "id"), tag: mmd_git_attr(named.1.clone(), "tag"), branch: cur, first, second, kind: mmd_git_kind(named.1.clone(), 3), picked: .None })
+                            heads[cur] = .Some(g.commits.len() - 1)
+                        }
+                    }
+                } else if cmd == "cherry-pick" {
+                    let id = mmd_git_attr(rest, "id")
+                    if id.len() == 0 { continue }
+                    let src: Option<u64> = .None
+                    for i in 0..g.commits.len() { if src is .None && g.commits[i].id == id { src = .Some(i) } }
+                    if src is .Some(s) {
+                        if g.commits[s].branch == cur { continue }
+                        g.commits.push(kit.MmdCommit { id: "", tag: mmd_git_attr(rest, "tag"), branch: cur, first: heads[cur], second: .None, kind: 4, picked: .Some(s) })
+                        heads[cur] = .Some(g.commits.len() - 1)
+                    }
+                }
+            }
+        }
+        if g.commits.len() == 0 { return .None }
+        return .Some(g)
+    }
+    .None
+}

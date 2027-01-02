@@ -1,0 +1,380 @@
+/// The book of accounts, the verdicts, the item detail and the demo app, split from `demo.blood`.
+namespace gui
+
+/// The order of two items by the columns of a query: the first column that differs decides.
+priv fn demo_order_items(items: [core.WorkItem], order: [(str, bool)], a: u64, b: u64) -> Ordering {
+    let result: Ordering = .Equal
+    let k: u64 = 0
+    while k < order.len() && result is .Equal {
+        let next = core.wiql_compare(items[a], items[b], order[k].0.clone())
+        result = if order[k].1 {
+            match next {
+                .Less => .Greater,
+                .Greater => .Less,
+                .Equal => .Equal,
+            }
+        } else {
+            next
+        }
+        k += 1
+    }
+    result
+}
+
+/// The items of one project that a query finds, in the order of the query, with the rows of a tree when it asks for one.
+priv fn demo_run(items: [core.WorkItem], place: core.Project, today: core.Day, text: str) -> core.ItemSet fails { core.Problem } {
+    let query = core.WiqlQuery.parse(text) catch {
+        core.Problem { text: reason } => fail core.Problem { text: "DEMO: this query runs only in Azure DevOps. ${reason}" },
+    }
+    let current = ""
+    for sprint in demo_sprints(place.project.clone()) {
+        if sprint.name == ITERATION {
+            current = sprint.path.clone()
+        }
+    }
+    let about = core.WiqlContext { me: ["Alex Demo", WORK_ACCOUNT].to_vec(), project: place.project.clone(), iteration: current, today: today }
+    let found: Vec<u64> = []
+    for i in 0..items.len() {
+        if items[i].org == place.org && items[i].project == place.project && core.wiql_matches(query, items[i].clone(), about)? {
+            found.push(i)
+        }
+    }
+    let ordered_by = query.order.clone()
+    found.sort_by { a, b => demo_order_items(items, ordered_by.clone(), a, b) }
+    let order: Vec<u64> = found.clone()
+    let rows: Map<u64, Option<u32>> = Map.new()
+    if query.tree {
+        let tops: Set<u64> = Set.new()
+        for i in found.clone() {
+            tops.insert(i)
+        }
+        let left: Vec<u64> = []
+        for k in 0..found.len() {
+            left.push(found[found.len() - 1 - k])
+        }
+        order = []
+        while left.len() > 0 {
+            let top: Option<u64> = try left.pop()
+            let i = top ?? 0
+            if !rows.contains(i) {
+                let up: Option<u64> = match demo_parent_position(i) {
+                    .Some(p) => if rows.contains(p) || tops.contains(p) { .Some(p) } else { .None },
+                    .None => .None,
+                }
+                rows.insert(i, match up {
+                    .Some(p) => .Some(items[p].id),
+                    .None => .None,
+                })
+                order.push(i)
+                let kids = demo_child_positions(i)
+                for k in 0..kids.len() {
+                    left.push(kids[kids.len() - 1 - k])
+                }
+            }
+        }
+    }
+    let cut = order.len() > 1000
+    let shown: Vec<u64> = order.slice(0, if cut { 1000 } else { order.len() })
+    let set_rows: Vec<(u32, Option<u32>)> = []
+    let set_items: Vec<core.WorkItem> = []
+    for i in shown {
+        let parent: Option<u32> = match rows.lookup(i) {
+            .Some(v) => v,
+            .None => .None,
+        }
+        set_rows.push((items[i].id, parent))
+        set_items.push(items[i].clone())
+    }
+    core.ItemSet {
+        rows: set_rows,
+        items: set_items,
+        reader: WORK_ACCOUNT,
+        notes: if cut { ["showing only the first 1000 results"].to_vec() } else { [] },
+    }
+}
+
+/// The answer of the demo to a request of the app. The other services answer first.
+pub fn answer(items: [core.WorkItem], today: core.Day, request: core.Request) -> core.Reply fails { core.Problem } {
+    match services_answer(items, request) {
+        .Some(reply) => return reply,
+        .None => {},
+    }
+    match request {
+        .Sprints { place, team } => {
+            let teams = demo_teams(place.project.clone())
+            let first: Option<str> = if teams.len() > 0 { .Some(teams[0].name.clone()) } else { .None }
+            let chosen: Option<str> = match team {
+                .Some(t) => .Some(t.clone()),
+                .None => first,
+            }
+            return .Sprints(core.SprintPlan { team: chosen, teams: teams, sprints: demo_sprints(place.project.clone()), kinds: demo_kind_states(), reader: WORK_ACCOUNT, notes: [] })
+        }
+        .SprintItems { place, team, sprint } => {
+            let reports = match team {
+                .Some(t) => t == "Reports Team",
+                .None => false,
+            }
+            let org = demo_org_index(place.org.clone())
+            let split = demo_teams(place.project.clone()).len() > 1
+            let kept: Vec<u64> = []
+            for n in 0..FAMILIES {
+                let at = n * 3 + org
+                if at < items.len() && items[at].iteration == sprint.path && (!split || ((demo_root(n) % 8 > 3) == reports)) {
+                    kept.push(n)
+                }
+            }
+            return .Items(demo_family(items, place.clone(), kept))
+        }
+        .Queries { place: _ } => return .Queries(core.QueryTree { roots: demo_saved_queries(), reader: WORK_ACCOUNT, notes: [] }),
+        .Run { place, text, .. } => return .Items(demo_run(items, place.clone(), today, text.clone())?),
+        .FilterTasks { places, filter } => {
+            let picked: Vec<core.WorkItem> = []
+            for item in items {
+                let in_place = places.is_empty() || places.any { p => core.same_text(p.org.clone(), item.org.clone()) && core.same_text(p.project.clone(), item.project.clone()) }
+                if in_place && filter.matches(item.clone()) {
+                    picked.push(item.clone())
+                }
+            }
+            let rows: Vec<(u32, Option<u32>)> = []
+            for item in picked.clone() {
+                rows.push((item.id, .None))
+            }
+            return .Items(core.ItemSet { rows: rows, items: picked, reader: WORK_ACCOUNT, notes: [] })
+        }
+    }
+}
+
+/// The items of the sprint that the families in \`kept\` hold.
+priv fn demo_family(items: [core.WorkItem], place: core.Project, kept: Vec<u64>) -> core.ItemSet {
+    let org = demo_org_index(place.org.clone())
+    let rows: Vec<(u32, Option<u32>)> = []
+    let picked: Vec<core.WorkItem> = []
+    for n in kept {
+        let at = n * 3 + org
+        if at < items.len() {
+            let parent: Option<u32> = match demo_parent_position(at) {
+                .Some(p) => .Some(1000 + (p / 3).to_u32()),
+                .None => .None,
+            }
+            rows.push((items[at].id, parent))
+            picked.push(items[at].clone())
+        }
+    }
+    core.ItemSet { rows: rows, items: picked, reader: WORK_ACCOUNT, notes: [] }
+}
+
+/// The access of the demo to one project. Only the first organization has no code access for the work account.
+priv fn demo_access(org: str, project: str, account: str) -> core.Access {
+    let denied = "HTTP 401. The PAT signs in, so it probably has no scope Code (read). Edit the PAT on the token page, add the scope, then check again."
+    let work_only = account == WORK_ACCOUNT && org == "north-demo"
+    let code = if work_only { core.Finding { reach: .NoAccess, note: denied } } else { core.Finding.reads() }
+    core.Access { project: project.clone(), work: core.Finding.reads(), code: code, build: core.Finding.reads() }
+}
+
+/// The local time of day of an ISO time, as `HH:MM`, or 09:00 when the host has no zone.
+priv fn demo_time_of(iso: str) -> str needs { std.sys.Clock } {
+    let found: Option<Option<core.Local>> = try core.local(iso)
+    match found {
+        .Some(.Some(t)) => "${core.pad2(t.hour)}:${core.pad2(t.minute)}",
+        _ => "09:00",
+    }
+}
+
+/// The accounts of the demo, with their places: the three organizations, each with two accounts.
+pub fn book() -> core.Book needs { std.sys.Clock } {
+    let b = core.Book {}
+    let time = demo_time_of(core.iso_at(now()))
+    let none: Vec<core.Place> = []
+    for k in 0..3 {
+        let org = demo_org_name(k)
+        let project = demo_org_project(k)
+        let expires = today().plus((60 + 30 * k).to_i64()).iso()
+        for a in 0..2 {
+            let account = if a == 0 { WORK_ACCOUNT } else { CODE_ACCOUNT }
+            let name = if a == 0 { "Alex Demo" } else { "Robin Demo" }
+            b.put(core.Holder {
+                org: org.clone(),
+                account: account.clone(),
+                display_name: name,
+                expires: .Some(expires.clone()),
+                enabled: true,
+                checked: "${today().iso()}T${time}",
+                listing: core.Finding.reads(),
+                access: [demo_access(org, project, account)].to_vec(),
+            }, none.clone())
+        }
+        b.route(core.Place { org: org.clone(), project: project.clone(), work: .Some(WORK_ACCOUNT), code: .Some(CODE_ACCOUNT), confirmed: true })
+    }
+    b
+}
+
+/// What the app sees when it checks an account of an organization: the projects, and the access to each one.
+pub fn verdict(org: str, projects: [str], account: str) -> core.Verdict {
+    if !(core.Provider.of(org) is .AzureDevOps) {
+        return demo_place_verdict(org, account)
+    }
+    let listed: Vec<str> = []
+    for k in 0..3 {
+        if core.same_text(demo_org_name(k), org) {
+            listed.push(demo_org_project(k))
+        }
+    }
+    listed.push("Harbour")
+    listed.push("Meadow")
+    let access: Vec<core.Access> = []
+    for p in projects {
+        access.push(demo_access(org, p, account))
+    }
+    if access.is_empty() {
+        access.push(core.Access { build: core.Finding.reads(), ..demo_access(org, "", account) })
+    }
+    let display_name = if account == WORK_ACCOUNT {
+        "Alex Demo"
+    } else if account == CODE_ACCOUNT {
+        "Robin Demo"
+    } else {
+        "Sam Demo"
+    }
+    core.Verdict { id: "", org: org.clone(), account: account.clone(), display_name: display_name, listing: core.Finding.reads(), projects: listed, access: access }
+}
+
+/// Outside Azure DevOps one address is one project.
+priv fn demo_place_verdict(org: str, account: str) -> core.Verdict {
+    let parts = org.split("/")
+    let project = parts[parts.len() - 1].clone()
+    let is_jira = core.Provider.of(org) is .Jira
+    core.Verdict {
+        org: org.clone(),
+        account: if account == NEW_ACCOUNT && !is_jira { NEW_LOGIN } else { account.clone() },
+        display_name: "Sam Demo",
+        listing: core.Finding.reads(),
+        projects: [project.clone()].to_vec(),
+        access: [core.Access { project: project, work: core.Finding.reads(), code: core.Finding.reads(), build: core.Finding.reads() }].to_vec(),
+    }
+}
+
+/// The accounts order of the app, answered with the demo book.
+pub fn accounts(book: core.Book, order: core.Order, when: str) -> core.Done {
+    let b = book.clone()
+    match order {
+        .Verify { org, projects, expect, .. } => {
+            let who: str = match expect {
+                .Some(e) => e,
+                .None => NEW_ACCOUNT,
+            }
+            return .Verdict(verdict(org, projects, who))
+        }
+        .Load => {},
+        .Import => {},
+        .Save { holder, places, .. } => b.put(holder.clone(), places.clone()),
+        .Check { org, account } => {
+            let projects: Vec<str> = match b.holder(org, account) {
+                .Some(h) => h.projects(),
+                .None => [],
+            }
+            b.recheck(org, account, verdict(org, projects, account), when)
+        }
+        .Enable { org, account, on } => b.enable(org, account, on),
+        .Route(place) => b.route(place.clone()),
+        .Remove { org, account } => b.remove(org, account),
+        .DropProject { org, project } => b.drop_project(org, project),
+    }
+    .Book { book: b, notes: [], can_import: false }
+}
+
+/// The states that an item can move to from \`state\`.
+pub fn next_states(kind: str, state: str) -> Vec<str> {
+    if state == "New" {
+        ["New", "Active", "Removed"].to_vec()
+    } else if kind == "Task" && state == "Active" {
+        ["Active", "New", "Closed", "Removed"].to_vec()
+    } else if state == "Active" {
+        ["Active", "New", "Resolved", "Removed"].to_vec()
+    } else if state == "Resolved" {
+        ["Resolved", "Active", "Closed"].to_vec()
+    } else if state == "Closed" {
+        ["Closed", "Active"].to_vec()
+    } else {
+        ["Removed", "New"].to_vec()
+    }
+}
+
+/// The children of an item: none for the other services.
+pub fn child_count(item: core.WorkItem) -> u64 {
+    if services_is_here(item.org.clone()) {
+        return 0
+    }
+    demo_child_positions(demo_position(item)).len()
+}
+
+/// The position of the parent of an item in the demo: none for the other services.
+pub fn demo_parent_at(item: core.WorkItem) -> Option<u64> {
+    if services_is_here(item.org.clone()) { return .None }
+    demo_parent_position(demo_position(item))
+}
+
+/// The detail of an item: its comments, links and history, in the order of the demo.
+pub fn item_detail(items: [core.WorkItem], item: core.WorkItem) -> core.ItemDetail {
+    if services_is_here(item.org.clone()) {
+        return services_item_detail(item)
+    }
+    let i = demo_position(item.clone())
+    let n = i / 3
+    let comments: Vec<core.Comment> = [
+        core.Comment { author: "Kim Example", body: "<p>DEMO comment. I checked this with the school admins. They want the <b>newest</b> entry first.</p>", when: "2026-12-23T14:20:00Z" },
+        core.Comment { author: "Sam Sample", body: "<p>DEMO comment. Three steps are left:</p><ul><li>Update the filter</li><li>Test on a phone</li><li>Tell support</li></ul>", when: "2026-12-22T09:05:00Z" },
+        core.Comment { author: "Jo Placeholder", body: "<p>DEMO comment. Can this go into the current sprint?</p>", when: "2026-12-21T16:48:00Z" },
+    ].to_vec()
+    let shown: Vec<core.Comment> = comments.slice(0, n % 4)
+    let links: Vec<core.ItemLink> = []
+    if i + 21 < items.len() {
+        links.push(core.ItemLink { relation: "Related", target: .Item(items[i + 21].reference()) })
+    }
+    let pr: u32 = (500 + i % 3 + 3 * (n % 21)).to_u32()
+    links.push(core.ItemLink { relation: "Pull Request", target: .PullRequest { project: item.project.clone(), repo: "web-demo", id: pr } })
+    links.push(core.ItemLink { relation: "Fixed in Commit", target: .Commit { project: item.project.clone(), repo: "web-demo", sha: "${demo_hex(0xde0000 + i, 8)}${demo_hex(i, 32)}" } })
+    links.push(core.ItemLink { relation: "Hyperlink", target: .Address("https://example.com/demo/spec") })
+    let alex: Vec<core.FieldChange> = []
+    if item.state != "New" {
+        alex.push(core.FieldChange { field: "State", old: "New", new: item.state.clone() })
+    }
+    alex.push(core.FieldChange { field: "Description", old: "", new: "" })
+    let sam: Vec<core.FieldChange> = [
+        core.FieldChange { field: "Assignee", old: "", new: item.assigned_to.clone() },
+        core.FieldChange { field: "Sprint", old: item.project.clone(), new: item.iteration.clone() },
+    ].to_vec()
+    let kim: Vec<core.FieldChange> = [
+        core.FieldChange { field: "State", old: "", new: "New" },
+        core.FieldChange { field: "Links", old: "", new: "1 added" },
+    ].to_vec()
+    let history: Vec<core.HistoryEntry> = [
+        core.HistoryEntry { author: "Alex Demo", when: item.changed.clone(), changes: alex },
+        core.HistoryEntry { author: "Sam Sample", when: "2026-12-01T10:15:00Z", changes: sam },
+        core.HistoryEntry { author: "Kim Example", when: "2026-11-28T08:30:00Z", changes: kim },
+    ].to_vec()
+    let parent: Option<core.ItemRef> = match demo_parent_position(i) {
+        .Some(p) => if p < items.len() { .Some(items[p].reference()) } else { .None },
+        .None => .None,
+    }
+    let children: Vec<core.ItemRef> = []
+    for c in demo_child_positions(i) {
+        if c < items.len() {
+            children.push(items[c].reference())
+        }
+    }
+    core.ItemDetail { item: item.clone(), parent: parent, children: children, links: links, comments: shown, history: history, errors: [] }
+}
+
+/// The demo in the time zone of the user. The data has the clock times of Home, so the zone comes first.
+pub fn App.demo_at(zone: Zone) -> App needs { std.sys.Clock } {
+    let s = App.empty(.Demo, today())
+    s.zone = zone.clone()
+    let now = core.millis("2026-12-25T09:00:00Z") ?? 0
+    let tx = Tx { now: now, offset: zone.offset_at(now) * 1000 }
+    s.sync_clock(tx)
+    s.receive(snapshot(), mut tx)
+    s.keyring.book = book()
+    s.keyring.loaded = true
+    s.fonts_found = demo_installed_fonts()
+    s
+}

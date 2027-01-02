@@ -1,0 +1,220 @@
+/// The saved queries of a project, the WIQL of a filter, and the tasks that match a filter in several projects.
+/// `run_query` and `load_filter_tasks` wait for `read_items`.
+namespace core
+
+/// Most saved query folders that one read opens.
+pub const FOLDER_READS: u64 = 40
+
+/// A saved query from its JSON: its id, name, folder flag, WIQL text and children.
+pub fn saved_query_of(value: std.json.Value) -> SavedQuery {
+    let children: Vec<SavedQuery> = []
+    for c in list_at(value, "children") { children.push(saved_query_of(c)) }
+    SavedQuery {
+        id: text_at(value, "id"),
+        name: text_at(value, "name"),
+        folder: bool_at(value, "isFolder"),
+        wiql: text_at(value, "wiql"),
+        children,
+    }
+}
+
+/// The ids of the folders under a value that have children to read but no children yet.
+priv fn unread_folder_ids(value: std.json.Value, move out: Vec<str>) -> Vec<str> {
+    let folder = bool_at(value, "isFolder")
+    let has = bool_at(value, "hasChildren")
+    if folder && has && list_at(value, "children").is_empty() { out.push(text_at(value, "id")) }
+    for c in list_at(value, "children") { out = unread_folder_ids(c, move out) }
+    out
+}
+
+/// Puts the children of a read folder into the tree, where the folder is. Returns the tree and whether it was found.
+priv fn put_folder(roots: Vec<SavedQuery>, folder: SavedQuery) -> (Vec<SavedQuery>, bool) {
+    let out: Vec<SavedQuery> = []
+    let done = false
+    for node in roots {
+        if done {
+            out.push(node.clone())
+            continue
+        }
+        if node.id == folder.id {
+            out.push(SavedQuery { children: folder.children.clone(), ..node.clone() })
+            done = true
+        } else {
+            let (kids, hit) = put_folder(node.children.clone(), folder)
+            out.push(SavedQuery { children: kids, ..node.clone() })
+            done = hit
+        }
+    }
+    (out, done)
+}
+
+/// The saved queries of the project, the folders read to `FOLDER_READS` at most. The flag says that the read was cut.
+priv fn read_saved_queries(session: Session, place: Project) -> (Vec<SavedQuery>, bool) needs { Web } fails { AdoError } {
+    let root = "${base(place.clone(), .None)}/_apis/wit/queries"
+    let reply = session.client.get_json("${root}?$$depth=2&$$expand=wiql&api-version=7.1", "read saved queries", WORK)?
+    let roots: Vec<SavedQuery> = []
+    let left: Vec<str> = []
+    for v in list_at(reply, "value") {
+        roots.push(saved_query_of(v.clone()))
+        left = unread_folder_ids(v, move left)
+    }
+    let reads: u64 = 0
+    while left.len() > 0 {
+        if reads == FOLDER_READS { return (roots, true) }
+        reads += 1
+        let id = left.pop() ?? ""
+        let folder = session.client.get_json("${root}/${segment(id)}?$$depth=2&$$expand=wiql&api-version=7.1", "read saved queries", WORK)?
+        let (next, _) = put_folder(roots, saved_query_of(folder.clone()))
+        roots = next
+        for c in list_at(folder, "children") { left = unread_folder_ids(c, move left) }
+    }
+    (roots, false)
+}
+
+/// The saved query tree of a project, read with the first reader that can. The notes say what was not read.
+pub fn load_query_tree(found: Import, place: Project) -> QueryTree needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, place)?
+    let errors: Vec<AdoError> = readers.failures.clone()
+    let got = Readers.first(readers, { s => try read_saved_queries(s, place.clone()) })
+    if got is .Ok(((roots, cut), session)) {
+        let texts = notes(errors)
+        if cut { texts.push("only the first ${FOLDER_READS} query folders were read") }
+        return QueryTree { roots: roots.clone(), reader: session.identity.sign_in_name.clone(), notes: texts }
+    }
+    if got is .Err(failed) {
+        for e in failed { errors.push(e.clone()) }
+    }
+    fail problem(notes_text(errors))
+}
+
+/// The WIQL clauses of one category: the values are ORed inside it, and a category with one value has no group.
+priv fn filter_category(field: str, values: [str]) -> Vec<str> {
+    let parts: Vec<str> = []
+    for v in values {
+        let t = v.trim()
+        if !t.is_empty() { parts.push("[${field}] CONTAINS '${quoted(t)}'") }
+    }
+    if parts.len() == 0 { return [] }
+    if parts.len() == 1 { return parts }
+    ["(${std.text.join(parts, " OR ")})"].to_vec()
+}
+
+/// The WIQL of a task filter in one project. The categories are ANDed, and the values of each are ORed.
+pub fn filter_wiql(project: str, filter: TaskFilter) -> str {
+    let clauses: Vec<str> = ["[System.TeamProject] = '${quoted(project)}'"].to_vec()
+    let tags: Vec<str> = []
+    for t in filter.tags {
+        for part in t.split(";") { tags.push(part.clone()) }
+    }
+    for c in filter_category("System.WorkItemType", filter.kinds) { clauses.push(c.clone()) }
+    for c in filter_category("System.State", filter.states) { clauses.push(c.clone()) }
+    for c in filter_category("System.AssignedTo", filter.assignees) { clauses.push(c.clone()) }
+    for c in filter_category("System.Tags", tags) { clauses.push(c.clone()) }
+    for c in filter_category("System.Title", [filter.text.clone()]) { clauses.push(c.clone()) }
+    "SELECT [System.Id] FROM WorkItems WHERE ${std.text.join(clauses, " AND ")} ORDER BY [System.ChangedDate] DESC"
+}
+
+/// The rows of a query and the items of the rows. The batch read gives the items in their own order.
+priv fn query_rows(session: Session, url: str, query: str) -> (Vec<WorkItem>, Vec<(u32, Option<u32>)>) needs { Web } fails { AdoError } {
+    let reply = session.client.post_read(url, json_object_of(["query"], [std.json.Value.Str { value: query.clone() }].to_vec()), "run query", WORK)?
+    let rows: Vec<(u32, Option<u32>)> = []
+    if value_at(reply, "workItemRelations") is .Some(_) {
+        rows = links(reply.clone())
+    } else {
+        for w in list_at(reply, "workItems") {
+            if number_at(w, "id") is .Some(id) { rows.push((id, .None)) }
+        }
+    }
+    let ids: Vec<u32> = []
+    for row in rows.clone() { ids.push(row.0) }
+    let (items, _) = read_items(session, ids)?
+    (items, rows)
+}
+
+/// Runs a WIQL in the first project reader that can. Items come in the order of the query; the notes say what was cut.
+pub fn run_query(found: Import, place: Project, team: Option<str>, query: str) -> ItemSet needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, place.clone())?
+    let errors: Vec<AdoError> = readers.failures.clone()
+    let picked: Option<str> = team.clone()
+    if picked.is_none() && query.lower().contains("@currentiteration") {
+        let here = place.clone()
+        let first = Readers.first(readers, { s => try read_teams(s, here.clone(), true) })
+        if first is .Ok((mine, _)) {
+            if !mine.is_empty() { picked = .Some(mine[0].name.clone()) }
+        } else if first is .Err(failed) {
+            for e in failed { errors.push(e.clone()) }
+        }
+        if picked.is_none() { picked = .Some("${place.project} Team") }
+    }
+    let url = "${base(place.clone(), picked.clone())}/_apis/wit/wiql?$$top=${RESULT_LIMIT}&api-version=7.1"
+    let read = Readers.first(readers, { s => try query_rows(s, url.clone(), query.clone()) })
+    match read {
+        .Ok(((items, rows), session)) => {
+            let by_id: Map<u32, WorkItem> = Map.new()
+            for item in items { by_id.insert(item.id, item.clone()) }
+            let shown = rows.len()
+            let ordered: Vec<WorkItem> = []
+            for row in rows.clone() {
+                if by_id.remove(row.0) is .Some(w) { ordered.push(w) }
+            }
+            let texts = notes(errors)
+            if shown >= RESULT_LIMIT { texts.push("showing only the first ${RESULT_LIMIT} results") }
+            ItemSet { items: ordered, rows, reader: session.identity.sign_in_name.clone(), notes: texts }
+        },
+        .Err(failed) => {
+            for e in failed { errors.push(e.clone()) }
+            fail problem(notes_text(errors))
+        },
+    }
+}
+
+/// The items that match a task filter in each of the projects, newest first. The projects are searched at the same time.
+pub fn load_filter_tasks(found: Import, places: [Project], filter: TaskFilter) -> ItemSet needs { Web, std.tasks.Tasks } fails { Problem } {
+    if filter.is_empty() { fail problem("Enter an assignee, tag, state, type or title word.") }
+    let unique: Vec<Project> = []
+    for p in places {
+        let known = unique.any { u => same_text(u.org, p.org) && same_text(u.project, p.project) }
+        if !known { unique.push(p.clone()) }
+    }
+    if unique.is_empty() { fail problem("No project is configured to search.") }
+    let replies: Vec<Result<ItemSet, Problem>> = std.tasks.for_n_bounded(unique.len(), WIDTH) { i =>
+        try run_query(found.clone(), unique[i].clone(), .None, filter_wiql(unique[i].project.clone(), filter.clone()))
+    }
+    let items: Vec<WorkItem> = []
+    let notes_out: Vec<str> = []
+    let seen: Set<(str, u32)> = Set.new()
+    let any_ok = false
+    for i in 0..unique.len() {
+        match replies[i].clone() {
+            .Ok(set) => {
+                any_ok = true
+                for n in set.notes.clone() { notes_out.push(n.clone()) }
+                for item in set.items.clone() {
+                    if seen.insert((item.org.lower(), item.id)) { items.push(item.clone()) }
+                }
+            },
+            .Err(error) => notes_out.push("${unique[i].org} / ${unique[i].project}: ${error.text}"),
+        }
+    }
+    if !any_ok { fail problem(std.text.join(notes_out, "; ")) }
+    items.sort_by { a, b => if a.changed > b.changed { .Less } else if a.changed == b.changed { .Equal } else { .Greater } }
+    if items.len() >= RESULT_LIMIT { notes_out.push("showing only the first ${RESULT_LIMIT} results") }
+    let rows: Vec<(u32, Option<u32>)> = []
+    for item in items.clone() { rows.push((item.id, .None)) }
+    ItemSet { items, rows, reader: "", notes: notes_out }
+}
+
+/// The saved query tree of a project. Same as `load_query_tree`, named for the dispatch.
+pub fn load_queries_with(found: Import, place: Project) -> QueryTree needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_query_tree(found, place)?
+}
+
+/// Runs a WIQL text for a project and team. Same as `run_query`, named for the dispatch.
+pub fn run_query_with(found: Import, place: Project, team: Option<str>, query: str) -> ItemSet needs { Web, std.tasks.Tasks } fails { Problem } {
+    run_query(found, place, team, query)?
+}
+
+/// The tasks of several projects that match a filter. Same as `load_filter_tasks`, named for the dispatch.
+pub fn load_filter_tasks_with(found: Import, places: [Project], filter: TaskFilter) -> ItemSet needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_filter_tasks(found, places, filter)?
+}

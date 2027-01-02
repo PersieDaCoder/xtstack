@@ -1,0 +1,568 @@
+/// The flowchart chain lexer: node references with their bracketed or `@{ shape: … }` labels, `&` groups, and links
+/// with their heads, line kinds, lengths, ids and labels. Block diagrams use it too.
+namespace kit
+
+/// A place in one statement.
+pub struct MmdCur { pub s: str, pub i: u64 }
+
+/// A node reference: its id, and the label and shape written with it. `shaped` is false without a bracket.
+pub struct MmdRef {
+    pub id: str
+    pub label: Option<str>
+    pub shape: kit.MmdShape
+    pub shaped: bool
+    pub class: str
+}
+
+/// A link. `line`: 0 solid, 1 dotted, 2 thick, 3 invisible. Heads: 0 none, 1 arrow, 10 circle, 11 cross.
+pub struct MmdLinkText {
+    pub line: u8
+    pub start: u8
+    pub end: u8
+    pub minlen: u64
+    pub label: str
+    pub id: str
+}
+
+pub fn mmd_cur(s: str) -> kit.MmdCur { kit.MmdCur { s: s.clone(), i: 0 } }
+
+/// The byte at `i`, or 0 past the end.
+pub fn mmd_byte(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0u8 } }
+
+pub fn mmd_is_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 }
+
+priv fn mmd_is_word(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+pub fn MmdCur.eat(mut c: kit.MmdCur, t: str) -> bool {
+    if !kit.mmd_at(c.s, c.i, t) { return false }
+    c.i = c.i + t.len()
+    true
+}
+
+pub fn MmdCur.space(mut c: kit.MmdCur) {
+    while c.i < c.s.len() && kit.mmd_is_space(c.s.byte(c.i)) { c.i = c.i + 1 }
+}
+
+pub fn MmdCur.done(c: kit.MmdCur) -> bool { c.i >= c.s.len() }
+
+/// The bytes of the character at `i` and its code point.
+priv fn mmd_rune(s: str, i: u64) -> (u64, u32) {
+    let b = s.byte(i)
+    let len: u64 = if b >= 240u8 { 4 } else if b >= 224u8 { 3 } else if b >= 192u8 { 2 } else { 1 }
+    let first: u8 = if len == 4 { b % 8u8 } else if len == 3 { b % 16u8 } else if len == 2 { b % 32u8 } else { b }
+    let code: u32 = first.to_u32()
+    for k in 1..len { code = code * 64u32 + (kit.mmd_byte(s, i + k) % 64u8).to_u32() }
+    (len, code)
+}
+
+/// Whether a code point past ASCII reads as a letter or a digit: not a punctuation mark or a symbol.
+priv fn mmd_is_letter_code(code: u32) -> bool {
+    if code < 192u32 { return code == 170u32 || code == 181u32 || code == 186u32 }
+    if code == 215u32 || code == 247u32 { return false }
+    !(code >= 8192u32 && code <= 11263u32) && !(code >= 12288u32 && code <= 12351u32) && code < 126976u32
+}
+
+/// Whether `s` is the id of a state or, with `star` for `*`, of an entity: letters, digits, `_`, `-` and `.`;
+/// any letter outside ASCII counts.
+fn mmd_id(s: str, star: bool) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = mmd_is_word(b) || b == 45u8 || b == 46u8 || b >= 128u8 || (star && b == 42u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// The id at the cursor, or "" when there is none.
+pub fn mmd_ident(mut c: kit.MmdCur) -> str {
+    let start = c.i
+    let i = start
+    let n = c.s.len()
+    while i < n {
+        let b = c.s.byte(i)
+        if mmd_is_word(b) {
+            i = i + 1
+        } else if b == 45u8 && i > start && i + 1 < n && (if c.s.byte(i + 1) < 128u8 { mmd_is_word(c.s.byte(i + 1)) } else { mmd_is_letter_code(mmd_rune(c.s, i + 1).1) }) {
+            i = i + 1
+        } else if b >= 128u8 {
+            let r = mmd_rune(c.s, i)
+            if !mmd_is_letter_code(r.1) { break }
+            i = i + r.0
+        } else {
+            break
+        }
+    }
+    c.i = i
+    c.s[start..i].clone()
+}
+
+/// The byte after the quote that closes a string whose text starts at `i`.
+priv fn mmd_skip_quoted(s: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 { return .Some(i + 1) }
+        if b == 92u8 {
+            if i + 1 >= s.len() { return .None }
+            i = i + 1 + mmd_rune(s, i + 1).0
+        } else {
+            i = i + 1
+        }
+    }
+    .None
+}
+
+/// Where `close` closes the bracket opened just before `from`, outside quotes.
+priv fn mmd_find_close(s: str, from: u64, open: str, close: str) -> Option<u64> {
+    let nested = open.len() == 1 && close.len() == 1 && open != ">"
+    let depth: u64 = 1
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == 34u8 {
+            let next = mmd_skip_quoted(s, i + 1)
+            if !next.is_some() { return .None }
+            i = next ?? 0
+            continue
+        }
+        if kit.mmd_at(s, i, close) {
+            depth = depth - 1
+            if depth == 0 { return .Some(i) }
+            i = i + close.len()
+            continue
+        }
+        if nested && kit.mmd_at(s, i, open) { depth = depth + 1 }
+        i = i + 1
+    }
+    .None
+}
+
+/// Where `needle` starts outside quotes, from `from`.
+priv fn mmd_find_unquoted(s: str, from: u64, needle: str) -> Option<u64> { mmd_find_close(s, from, "", needle) }
+
+/// One pair of surrounding quotes removed, then `mmd_clean`.
+pub fn mmd_clean_quoted(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") { return mmd_clean_text(t[1..t.len() - 1].clone(), true) }
+    mmd_clean_text(t.clone(), false)
+}
+
+/// Mermaid label markup to plain text: `<br>` and `\n` breaks, entity codes, markdown-string backticks.
+pub fn mmd_clean(s: str) -> str { mmd_clean_text(s.clone(), false) }
+
+/// The length of `<br>`, `<br/>` or `<br />` in either case at `i`, or 0.
+priv fn mmd_break_len(s: str, i: u64) -> u64 {
+    for word in ["<br>", "<br/>", "<br />"] {
+        if i + word.len() > s.len() { continue }
+        let same = true
+        for k in 0..word.len() {
+            let b = s.byte(i + k)
+            let low = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            if low != word.byte(k) { same = false }
+        }
+        if same { return word.len() }
+    }
+    0
+}
+
+priv fn mmd_clean_text(text: str, quoted: bool) -> str {
+    let s = text.trim().clone()
+    if s.len() >= 2 && s.starts_with("`") && s.ends_with("`") && !s[1..s.len() - 1].contains("`") { s = s[1..s.len() - 1].clone() }
+    let named: [(str, str)] = [("\\n", "\n"),
+        ("#quot;", "\""), ("&quot;", "\""), ("#apos;", "'"), ("&apos;", "'"), ("#59;", ";"), ("#35;", "#"), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">")]
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 60u8 || b == 35u8 || b == 38u8 || b == 92u8 {
+            let rep = ""
+            let len: u64 = 0
+            for pair in named {
+                if len == 0 && kit.mmd_at(s, i, pair.0) {
+                    rep = pair.1.clone()
+                    len = pair.0.len()
+                }
+            }
+            if len == 0 && b == 60u8 {
+                len = mmd_break_len(s, i)
+                if len > 0 { rep = "\n" }
+            }
+            if quoted && len == 0 && kit.mmd_at(s, i, "\\\"") {
+                rep = "\""
+                len = 2
+            }
+            if len > 0 {
+                out.push(s[from..i])
+                out.push(rep)
+                i = i + len
+                from = i
+                continue
+            }
+        }
+        i = i + 1
+    }
+    out.push(s[from..s.len()])
+    // Each line is trimmed, and a break at the end is dropped.
+    let joined = ""
+    let lines = out.split("\n")
+    for k in 0..lines.len() {
+        let line = lines[k].trim().clone()
+        joined = if k == 0 { line } else { "$joined\n$line" }
+    }
+    joined.trim().clone()
+}
+
+/// `at` is where `tail` would start at the end of `s`, when `s` ends with it in either case.
+priv fn mmd_ends_any_case(s: str, tail: str) -> Option<u64> {
+    if s.len() < tail.len() { return .None }
+    let at = s.len() - tail.len()
+    for i in 0..tail.len() {
+        let b = s.byte(at + i)
+        let low = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if low != tail.byte(i) { return .None }
+    }
+    .Some(at)
+}
+
+/// Whether `before` (the text before a `;`) ends with an entity head, such as `&amp` or `#59`. A `#` with
+/// digits is not one inside `style`, `classDef` and `linkStyle`, and as the hex value of a colour, so
+/// `fill:#333;` still ends its statement.
+priv fn mmd_ends_entity(before: str) -> bool {
+    for name in ["&amp", "&lt", "&gt", "&quot", "&apos", "#quot", "#apos"] {
+        if mmd_ends_any_case(before, name) is .Some(_) { return true }
+    }
+    let head = before.trim().clone()
+    for word in ["style", "classdef", "linkstyle"] {
+        if head.len() <= word.len() { continue }
+        let first = head[0..word.len()].clone()
+        let next = head.byte(word.len())
+        if mmd_ends_any_case(first, word) is .Some(_) && (next == 32u8 || next == 9u8) { return false }
+    }
+    let n = before.len()
+    let digits: u64 = 0
+    while digits < n && before.byte(n - 1 - digits) >= 48u8 && before.byte(n - 1 - digits) <= 57u8 { digits = digits + 1 }
+    if digits == 0 || digits > 6 || n == digits || before.byte(n - 1 - digits) != 35u8 { return false }
+    !((digits == 3 || digits == 4 || digits == 6) && mmd_after_color(before[0..n - digits - 1].clone()))
+}
+
+/// Whether the text ends with a CSS colour property and its colon.
+priv fn mmd_after_color(before_hash: str) -> bool {
+    let t = before_hash.trim().clone()
+    if !t.ends_with(":") { return false }
+    let name = t[0..t.len() - 1].trim().clone()
+    for prop in ["fill", "stroke", "color", "background", "background-color"] {
+        if mmd_ends_any_case(name, prop) is .Some(at) {
+            if at == 0 { return true }
+            let b = name.byte(at - 1)
+            if !(mmd_is_word(b) || b == 45u8 || b >= 128u8) { return true }
+        }
+    }
+    false
+}
+
+/// A line split at `;` outside quotes and brackets, without empty parts and comments.
+pub fn mmd_statements(line: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let quoted = false
+    let escaped = false
+    let brackets: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped {
+            escaped = false
+            continue
+        }
+        if quoted {
+            if b == 92u8 { escaped = true } else if b == 34u8 { quoted = false }
+            continue
+        }
+        if b == 34u8 {
+            quoted = true
+        } else if b == 91u8 || b == 40u8 || b == 123u8 {
+            brackets = brackets + 1
+        } else if b == 93u8 || b == 41u8 || b == 125u8 {
+            if brackets > 0 { brackets = brackets - 1 }
+        } else if b == 59u8 && brackets == 0 && !mmd_ends_entity(line[start..i].clone()) {
+            let part = line[start..i].trim().clone()
+            if part.len() > 0 && !part.starts_with("%%") { out.push(part) }
+            start = i + 1
+        }
+    }
+    let last = line[start..line.len()].trim().clone()
+    if last.len() > 0 && !last.starts_with("%%") { out.push(last) }
+    out
+}
+
+pub struct MmdShaped { pub label: Option<str>, pub shape: kit.MmdShape }
+
+/// The shape at the cursor with its text, or nothing when no shape opens there.
+pub fn mmd_shape_at(mut c: kit.MmdCur) -> Option<kit.MmdShaped> {
+    let b = kit.mmd_byte(c.s, c.i)
+    if !(kit.mmd_at(c.s, c.i, "@{") || b == 91u8 || b == 40u8 || b == 123u8 || b == 62u8) { return .None }
+    let start = c.i
+    let exact = mmd_exact_shape(mut c)
+    if exact is .Some(x) { return .Some(MmdShaped { label: x.label.clone(), shape: x.shape }) }
+    c.i = start
+    .Some(mmd_loose_shape(mut c))
+}
+
+/// `@{ shape: x, label: "y" }`.
+priv fn mmd_at_shape(mut c: kit.MmdCur) -> Option<MmdShaped> {
+    let _at = c.eat("@{")
+    let found = mmd_find_close(c.s, c.i, "{", "}")
+    if !found.is_some() { return .None }
+    let end = found ?? 0
+    let inner = c.s[c.i..end].clone()
+    let kind = kit.MmdShape.Box
+    let label: Option<str> = .None
+    // The parts between the commas that are not in quotes.
+    let parts: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < inner.len() {
+        if inner.byte(i) == 34u8 {
+            let next = mmd_skip_quoted(inner, i + 1)
+            if !next.is_some() { break }
+            i = next ?? 0
+            continue
+        }
+        if inner.byte(i) == 44u8 {
+            parts.push(inner[start..i].trim().clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    parts.push(inner[start..inner.len()].trim().clone())
+    for k in 0..parts.len() {
+        let part = parts[k].clone()
+        let colon: Option<u64> = try part.find_from(":", 0)
+        if !colon.is_some() { continue }
+        let at = colon ?? 0
+        let key = part[0..at].trim().clone()
+        let value = part[at + 1..part.len()].trim().clone()
+        let raw = value.replace("\"", "")
+        if key == "shape" {
+            kind = kit.mmd_named_shape(raw)
+        } else if key == "label" {
+            label = .Some(kit.mmd_clean_quoted(value))
+        } else if key == "form" && kind == kit.MmdShape.Box {
+            if raw == "circle" { kind = kit.MmdShape.Circle } else if raw == "rounded" { kind = kit.MmdShape.Round }
+        }
+    }
+    c.i = end + 1
+    .Some(MmdShaped { label, shape: kind })
+}
+
+priv fn mmd_exact_shape(mut c: kit.MmdCur) -> Option<MmdShaped> {
+    if kit.mmd_at(c.s, c.i, "@{") { return mmd_at_shape(mut c) }
+    for open in ["[/", "[\\"] {
+        if c.eat(open) {
+            let found = mmd_find_close(c.s, c.i, "[", "]")
+            if !found.is_some() { return .None }
+            let end = found ?? 0
+            if end == c.i { return .None }
+            let last = c.s.byte(end - 1)
+            if last != 47u8 && last != 92u8 { return .None }
+            let label = kit.mmd_clean_quoted(c.s[c.i..end - 1].clone())
+            c.i = end + 1
+            let slant = last == 47u8
+            let kind = if open == "[/" {
+                if slant { kit.MmdShape.LeanRight } else { kit.MmdShape.TrapBottom }
+            } else {
+                if slant { kit.MmdShape.TrapTop } else { kit.MmdShape.LeanLeft }
+            }
+            return .Some(MmdShaped { label: .Some(label), shape: kind })
+        }
+    }
+    let shapes: [(str, str, kit.MmdShape)] = [("(((", ")))", kit.MmdShape.DoubleCircle), ("([", "])", kit.MmdShape.Stadium),
+        ("[[", "]]", kit.MmdShape.Subroutine), ("[(", ")]", kit.MmdShape.Cylinder), ("((", "))", kit.MmdShape.Circle),
+        ("{{", "}}", kit.MmdShape.Hexagon), (">", "]", kit.MmdShape.Asymmetric), ("[", "]", kit.MmdShape.Box), ("(", ")", kit.MmdShape.Round),
+        ("{", "}", kit.MmdShape.Diamond)]
+    for entry in shapes {
+        let open = entry.0
+        let close = entry.1
+        if !c.eat(open) { continue }
+        c.space()
+        let label = ""
+        if kit.mmd_at(c.s, c.i, "\"") {
+            c.i = c.i + 1
+            let stop = mmd_skip_quoted(c.s, c.i)
+            if !stop.is_some() { return .None }
+            let after = stop ?? 0
+            let quoted_text = c.s[c.i..after - 1].clone()
+            let raw = quoted_text.replace("\\\"", "\"")
+            c.i = after
+            c.space()
+            if !c.eat(close) { return .None }
+            label = kit.mmd_clean(raw)
+        } else {
+            let found = mmd_find_close(c.s, c.i, open, close)
+            if !found.is_some() { return .None }
+            let end = found ?? 0
+            label = kit.mmd_clean(c.s[c.i..end].clone())
+            c.i = end + close.len()
+        }
+        return .Some(MmdShaped { label: .Some(label), shape: entry.2 })
+    }
+    .None
+}
+
+/// A shape opener without its closer is a plain box holding the text as written.
+priv fn mmd_loose_shape(mut c: kit.MmdCur) -> MmdShaped {
+    let at = kit.mmd_at(c.s, c.i, "@{")
+    let first = kit.mmd_byte(c.s, c.i)
+    let open = "["
+    let close = "]"
+    if first == 40u8 {
+        open = "("
+        close = ")"
+    } else if first == 123u8 || at {
+        open = "{"
+        close = "}"
+    } else if first == 62u8 {
+        open = ">"
+    }
+    let body = std.num.min(c.i + (if at { 2 } else { 1 }), c.s.len())
+    let found = mmd_find_close(c.s, body, open, close)
+    let end = found ?? c.s.len()
+    let label = kit.mmd_clean_quoted(c.s[body..end].clone())
+    c.i = if found.is_some() { end + 1 } else { c.s.len() }
+    MmdShaped { label: if !at && label.len() > 0 { .Some(label) } else { .None }, shape: kit.MmdShape.Box }
+}
+
+/// The node reference at the cursor: an id, an optional shape and an optional `:::class`.
+pub fn mmd_node_ref(mut c: kit.MmdCur) -> Option<kit.MmdRef> {
+    let id = kit.mmd_ident(mut c)
+    if id.len() == 0 { return .None }
+    let label: Option<str> = .None
+    let shape = kit.MmdShape.Box
+    let shaped = false
+    if mmd_shape_at(mut c) is .Some(got) {
+        label = got.label.clone()
+        shape = got.shape
+        shaped = true
+    }
+    let class = ""
+    if c.eat(":::") {
+        class = kit.mmd_ident(mut c)
+        if class.len() == 0 { return .None }
+    }
+    .Some(kit.MmdRef { id, label, shape, shaped, class })
+}
+
+/// The node references joined by `&`.
+pub fn mmd_ref_group(mut c: kit.MmdCur) -> Option<Vec<kit.MmdRef>> {
+    let out: Vec<kit.MmdRef> = Vec.new()
+    let first = kit.mmd_node_ref(mut c)
+    if !first.is_some() { return .None }
+    if first is .Some(r) { out.push(mmd_copy_ref(r)) }
+    while true {
+        c.space()
+        if !c.eat("&") { break }
+        c.space()
+        let next = kit.mmd_node_ref(mut c)
+        if !next.is_some() { return .None }
+        if next is .Some(r) { out.push(mmd_copy_ref(r)) }
+    }
+    .Some(out)
+}
+
+priv fn mmd_copy_ref(r: kit.MmdRef) -> kit.MmdRef {
+    kit.MmdRef { id: r.id.clone(), label: r.label.clone(), shape: r.shape, shaped: r.shaped, class: r.class.clone() }
+}
+
+/// The run of `-`, `=`, `.` and `~` at the cursor.
+priv fn mmd_dashes(mut c: kit.MmdCur) -> str {
+    let start = c.i
+    while c.i < c.s.len() {
+        let b = c.s.byte(c.i)
+        if b != 45u8 && b != 61u8 && b != 46u8 && b != 126u8 { break }
+        c.i = c.i + 1
+    }
+    c.s[start..c.i].clone()
+}
+
+priv fn mmd_end_head(mut c: kit.MmdCur) -> u8 {
+    let b = kit.mmd_byte(c.s, c.i)
+    if b == 62u8 {
+        c.i = c.i + 1
+        return 1u8
+    }
+    let next = kit.mmd_byte(c.s, c.i + 1)
+    if (b == 111u8 || b == 120u8) && (c.i + 1 >= c.s.len() || kit.mmd_is_space(next) || next == 124u8) {
+        c.i = c.i + 1
+        return if b == 111u8 { 10u8 } else { 11u8 }
+    }
+    0u8
+}
+
+priv fn mmd_count(s: str, ch: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == ch { n = n + 1 } }
+    n
+}
+
+/// The link at the cursor: `-->`, `== text ==>`, `-.->|text|`, `<-->`, `--x`, `~~~` and longer ones.
+pub fn mmd_link(mut c: kit.MmdCur) -> Option<kit.MmdLinkText> {
+    let save = c.i
+    let cand = kit.mmd_ident(mut c)
+    let id = ""
+    if cand.len() > 0 && c.eat("@") {
+        let b = kit.mmd_byte(c.s, c.i)
+        if b == 45u8 || b == 61u8 || b == 46u8 || b == 126u8 || b == 60u8 || b == 111u8 || b == 120u8 { id = cand }
+    }
+    if id.len() == 0 { c.i = save }
+    let start: u8 = 0u8
+    let b0 = kit.mmd_byte(c.s, c.i)
+    let b1 = kit.mmd_byte(c.s, c.i + 1)
+    if c.eat("<") {
+        start = 1u8
+    } else if (b0 == 111u8 || b0 == 120u8) && (b1 == 45u8 || b1 == 61u8) {
+        c.i = c.i + 1
+        start = if b0 == 111u8 { 10u8 } else { 11u8 }
+    }
+    let first = mmd_dashes(mut c)
+    if first.len() < 2 { return .None }
+    let end = mmd_end_head(mut c)
+    let body = first.clone()
+    let label = ""
+    if end == 0u8 && (first == "--" || first == "==" || first == "-.") {
+        let close = if first == "-." { ".-" } else { first.clone() }
+        let found = mmd_find_unquoted(c.s, c.i, close)
+        if !found.is_some() { return .None }
+        let at = found ?? 0
+        let text = kit.mmd_clean_quoted(c.s[c.i..at].clone())
+        if text.len() == 0 { return .None }
+        label = text
+        c.i = at
+        body = mmd_dashes(mut c)
+        end = mmd_end_head(mut c)
+    }
+    let line: u8 = if body.contains("~") { 3u8 } else if body.contains("=") { 2u8 } else if body.contains(".") { 1u8 } else { 0u8 }
+    let long: u64 = 0
+    if line == 1u8 {
+        long = mmd_count(body, 46u8)
+    } else {
+        let n = mmd_count(body, 45u8) + mmd_count(body, 61u8) + mmd_count(body, 126u8)
+        let less: u64 = if end == 0u8 { 2 } else { 1 }
+        long = if n > less { n - less } else { 0 }
+    }
+    let minlen = std.num.clamp(long, 1, 8)
+    let after = c.i
+    c.space()
+    if c.eat("|") {
+        let found = mmd_find_unquoted(c.s, c.i, "|")
+        if !found.is_some() { return .None }
+        let at = found ?? 0
+        let text = kit.mmd_clean_quoted(c.s[c.i..at].clone())
+        c.i = at + 1
+        if text.len() > 0 { label = text }
+    } else {
+        c.i = after
+    }
+    .Some(kit.MmdLinkText { line, start, end, minlen, label, id })
+}

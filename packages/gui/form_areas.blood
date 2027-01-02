@@ -1,0 +1,116 @@
+/// The text areas that find their text by a key: the merge message, the description and the comments of a pull request,
+/// the WIQL text, and the one of the Components screen. `App.areas` has the caret and the undo history of each one.
+namespace gui
+
+/// The text area of the description while the pull request is edited.
+pub const WORDS_KEY: str = "pr-description-edit"
+
+/// The text area of the WIQL text.
+pub const QUERY_TEXT_KEY: str = "query-text"
+
+/// The text area of the Components screen.
+pub const SHOWCASE_AREA_KEY: str = "text-area"
+
+/// What a text area with a key does. The first value is always the key.
+pub enum AreaMsg {
+    Change(str, ui.FieldChange),
+    /// Copy, cut or paste.
+    Clip(str, ui.EditKey),
+    /// The text that the window read from the clipboard.
+    Pasted(str, str),
+}
+
+pub fn on_area(mut s: App, move msg: AreaMsg, mut tx: Tx) {
+    match move msg {
+        .Change(key, change) => {
+            let area = keyed_area(s, key)
+            let _ = area.apply(change)
+            keep_area(mut s, key, move area)
+        },
+        .Clip(key, edit) => clip_area(mut s, key, edit, mut tx),
+        .Pasted(key, text) => {
+            let area = keyed_area(s, key)
+            let change = ui.FieldChange { operation: .Paste, selection: area.range(), text: text.replace("\r\n", "\n") }
+            if area.apply(change) { keep_area(mut s, key, move area) }
+        },
+    }
+}
+
+/// The text area with this key, with its undo history.
+priv fn keyed_area(s: App, key: str) -> poraui.TextAreaState {
+    let text: str = match key {
+        x if x == COMPOSE_KEY => if s.compose is .Some(c) { c.body.value.clone() } else { "" },
+        x if x == WORDS_KEY => if s.pulls.words is .Some(words) { words.1.value.clone() } else { "" },
+        x if x == QUERY_TEXT_KEY => s.queries.text.value.clone(),
+        x if x == SHOWCASE_AREA_KEY => s.showcase.area.clone(),
+        "merge-message" => if s.pulls.merge is .Some(m) { m.message.value.clone() } else { "" },
+        x if x == TASK_EXTRA_KEY => if s.runs.start is .Some(t) { t.extra.value.clone() } else { "" },
+        _ => if s.pulls.new is .Some(n) { n.description.value.clone() } else { "" },
+    }
+    area_of(s, key, text)
+}
+
+priv fn keep_area(mut s: App, key: str, move area: poraui.TextAreaState) {
+    let text = area.value().to_owned()
+    s.areas.insert(key.clone(), move area)
+    match key {
+        x if x == COMPOSE_KEY => if s.compose is .Some(got) {
+            let c = got.clone()
+            c.body.value = text
+            s.compose = .Some(c)
+        },
+        x if x == WORDS_KEY => if s.pulls.words is .Some(got) {
+            let (title, body) = got.clone()
+            body.value = text
+            s.pulls.words = .Some((title, body))
+        },
+        x if x == QUERY_TEXT_KEY => if text != s.queries.text.value {
+            s.queries.text = area_field(text)
+            s.queries.text_changed()
+        },
+        x if x == SHOWCASE_AREA_KEY => s.showcase.area = text,
+        "merge-message" => if s.pulls.merge is .Some(got) {
+            let form = got.clone()
+            form.message.value = text
+            s.pulls.merge = .Some(form)
+        },
+        x if x == TASK_EXTRA_KEY => if s.runs.start is .Some(got) {
+            let form = got.clone()
+            form.extra.value = text
+            s.runs.start = .Some(form)
+        },
+        _ => if s.pulls.new is .Some(got) {
+            let form = got.clone()
+            form.description.value = text
+            s.pulls.new = .Some(form)
+        },
+    }
+}
+
+/// PoraUI leaves copy, cut and paste to the app. Only the window can read the clipboard, so a
+/// paste comes back as `AreaMsg.Pasted`.
+priv fn clip_area(mut s: App, key: str, edit: ui.EditKey, mut tx: Tx) {
+    if edit == .Paste {
+        tx.window.push(.PasteForm(key.clone()))
+        return
+    }
+    let area = keyed_area(s, key)
+    let sel = area.range()
+    let text = area.value()[std.num.min(sel.anchor, sel.caret)..std.num.max(sel.anchor, sel.caret)].clone()
+    if text.is_empty() { return }
+    tx.put_clipboard(text)
+    if edit == .Cut && area.apply(ui.FieldChange { operation: .Paste, selection: sel, text: "" }) {
+        keep_area(mut s, key, move area)
+    }
+}
+
+/// The keys that a text area leaves to the app.
+pub fn area_keys(area: str, e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Key { key, .. } {
+        // Cmd and Enter open the review, as from a field of one line. The text would take them otherwise.
+        if key == .Enter && e.mods.cmd && area != COMPOSE_KEY { return .Send(Msg.Key(KeyPress { key: .Enter, mods: ui.Mods { cmd: true } })) }
+        let edit = ui.edit_key(key, e.mods)
+        if edit is .Copy | .Cut | .Paste { return .Send(Msg.Area(.Clip(area.clone(), edit))) }
+    }
+    .Pass
+}

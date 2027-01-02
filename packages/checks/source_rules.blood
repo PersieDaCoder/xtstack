@@ -1,0 +1,218 @@
+namespace checks
+
+// Rules over the text of the sources. Each one stands for a break that reached the user one time.
+// A line can say why a rule does not hold there: `// allow RULE: reason`.
+
+/// What a check found.
+@derive(Eq, Show)
+pub struct Finding {
+    pub path: str
+    pub line: u32
+    pub rule: str
+    pub message: str
+}
+
+priv const PACKAGES: [str; 10] = ["app", "core", "github", "gitlab", "gui", "jira", "kit", "platform", "services", "std"]
+priv const MAC_WORDS: [str; 4] = ["this Mac", "Cmd+", "⌘", "⌥"] // allow mac_words: the words that the rule looks for
+
+/// The most lines of a file: a longer one is hard to read at once.
+priv const LINES_MOST: u64 = 900
+
+/// A file that is too long, and a file with the name of another one: a search for the name must find one file.
+priv fn file_breaks(files: [Source]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let first: Map<str, str> = Map.new()
+    for file in files {
+        let count = file.text.lines().len()
+        if count > LINES_MOST {
+            out.push(Finding { path: file.path.clone(), line: 1, rule: "long_file", message: "$count lines, and the most is $LINES_MOST: split it by feature" })
+        }
+        let parts = file.path.split("/")
+        let name = parts[parts.len() - 1].clone()
+        if first.get_cloned(name) is .Some(other) {
+            out.push(Finding { path: file.path.clone(), line: 1, rule: "same_file_name", message: "$other has the same name" })
+        } else {
+            first.insert(name, file.path.clone())
+        }
+    }
+    out
+}
+
+/// All rules over the files. Only `unsent_message` and the names need all files at the same time.
+pub fn find_breaks(files: [Source]) -> Vec<Finding> {
+    let row = tokens_of(files)
+    let out = file_breaks(files)
+    for f in 0..files.len() {
+        if files[f].is_test() { continue }
+        let lines = files[f].text.lines()
+        for at in row.starts[f]..row.starts[f + 1] {
+            let word = row.word(at)
+            if row.kinds[at] is .Text {
+                if package_name_in(text_parts(word).0) is .Some(name) {
+                    note(mut out, files[f], row.lines[at], "package_in_text", "the text says \"$name\": a rename reached a text or a query")
+                }
+                if MAC_WORDS.any({ w => word.contains(w) }) && !lines[row.lines[at].to_u64() - 1].contains("std.os.target") {
+                    note(mut out, files[f], row.lines[at], "mac_words", "the text has a word of macOS, and Windows and Linux show it too")
+                }
+            }
+            if row.kinds[at] is .Text && !lines[row.lines[at].to_u64() - 1].contains("char_boundary") {
+                let inner = tokens_of([Source { path: "", text: text_parts(word).1 }])
+                for k in 0..inner.ids.len() {
+                    if inner.word(k) == "[" && is_byte_cut(inner, k, inner.ids.len()) {
+                        note(mut out, files[f], row.lines[at], "byte_cut", "a cut at a fixed byte stops the program inside a letter such as é")
+                    }
+                }
+            }
+            if word == "[" && is_byte_cut(row, at, row.starts[f + 1]) && !lines[row.lines[at].to_u64() - 1].contains("char_boundary") {
+                note(mut out, files[f], row.lines[at], "byte_cut", "a cut at a fixed byte stops the program inside a letter such as é")
+            }
+        }
+        for i in 0..lines.len() {
+            let line = lines[i].trim()
+            let number = (i + 1).to_u32()
+            if line.contains("ot ported") && !line.contains("line.contains") { note(mut out, files[f], number, "not_ported", "a part of the Rust app is missing here") }
+            // An operation of a layer may do nothing, and it stands inside the layer.
+            let is_fn = lines[i].starts_with("fn ") || lines[i].starts_with("pub fn ") || lines[i].starts_with("priv fn ")
+            if is_fn && line.ends_with("{}") { note(mut out, files[f], number, "empty_function", "a function that does nothing") }
+        }
+    }
+    for found in unsent_messages(files, row) { out.push(found.clone()) }
+    out
+}
+
+/// Whether a file is one of those that were asked for. With none, each file is.
+pub fn in_scope(path: str, only: [str]) -> bool { only.is_empty() || only.any({ one => one == path }) }
+
+/// Keeps a finding, when its line does not say why the rule does not hold there.
+pub fn note(mut out: Vec<Finding>, file: Source, line: u32, rule: str, message: str) {
+    if file.text.lines()[line.to_u64() - 1].contains("// allow $rule:") { return }
+    out.push(Finding { path: file.path.clone(), line, rule: rule.clone(), message: message.clone() })
+}
+
+/// A text without the code that it shows in `$${...}`, and that code.
+priv fn text_parts(text: str) -> (str, str) {
+    let (said, code) = ("", "")
+    let (from, at, depth) = (0u64, 0u64, 0u64)
+    while at < text.len() {
+        let b = text.byte(at)
+        if depth == 0 && b == '$' && at + 1 < text.len() && text.byte(at + 1) == '{' {
+            said.push(text[from..at])
+            depth = 1
+            from = at + 2
+            at += 1
+        } else if depth > 0 && b == '{' {
+            depth += 1
+        } else if depth > 0 && b == '}' {
+            depth -= 1
+            if depth == 0 {
+                code.push("${text[from..at]}\n")
+                from = at + 1
+            }
+        }
+        at += 1
+    }
+    if depth == 0 { said.push(text[from..text.len()]) }
+    (said, code)
+}
+
+/// A name such as `core.Name` in a text.
+pub fn package_name_in(text: str) -> Option<str> {
+    for name in PACKAGES {
+        let dotted = "$name."
+        let from: u64 = 0
+        while from < text.len() {
+            let at = text.find_from(dotted, from) catch { NotFound { .. } => break }
+            let end = at + dotted.len()
+            let starts = at == 0 || !is_word_byte(text.byte(at - 1))
+            if starts && end < text.len() && text.byte(end) >= 'A' && text.byte(end) <= 'Z' { return .Some(dotted) }
+            from = end
+        }
+    }
+    .None
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '/'
+}
+
+/// `[i..i + 1]` or `[0..8]`: a cut of a text by bytes.
+priv fn is_byte_cut(row: TokenRow, open: u64, end: u64) -> bool {
+    if open + 5 >= end { return false }
+    let word: Vec<str> = []
+    for k in 0..8 { word.push(row.word(open + k)) }
+    if word[2] != "." || word[3] != "." { return false }
+    let one_byte = word[1] == word[4] && word[5] == "+" && word[6] == "1" && word[7] == "]"
+    let head = word[1] == "0" && word[5] == "]" && is_number(word[4])
+    one_byte || head
+}
+
+priv fn is_number(word: str) -> bool { !word.is_empty() && word.byte(0) >= '0' && word.byte(0) <= '9' }
+
+/// The choices of the message types (`...Msg`, `...Act`, `Effect`) that no code sends. The app handles them, but
+/// nothing can start them: a button or a key is not connected.
+priv fn unsent_messages(files: [Source], row: TokenRow) -> Vec<Finding> {
+    let made: Set<str> = Set.new<str>()
+    for f in 0..files.len() {
+        if files[f].is_test() { continue }
+        for at in row.starts[f]..row.starts[f + 1] {
+            if row.word(at) != "." || at + 1 >= row.starts[f + 1] { continue }
+            if !is_pattern(row, at, row.starts[f + 1]) { let _ = made.insert(row.word(at + 1)) }
+        }
+    }
+    let out: Vec<Finding> = []
+    for f in 0..files.len() {
+        if files[f].is_test() { continue }
+        let at = row.starts[f]
+        while at + 2 < row.starts[f + 1] {
+            let name = row.word(at + 1)
+            let is_messages = name.ends_with("Msg") || name.ends_with("Act") || name == "Effect"
+            if row.word(at) != "enum" || !is_messages || row.word(at + 2) != "{" {
+                at += 1
+                continue
+            }
+            at += 3
+            let depth: u64 = 1
+            let first = true
+            while depth > 0 && at < row.starts[f + 1] {
+                let word = row.word(at)
+                if depth == 1 && first && row.kinds[at] is .Word {
+                    if !made.contains(word) {
+                        out.push(Finding { path: files[f].path.clone(), line: row.lines[at], rule: "unsent_message", message: "nothing sends $name.$word" })
+                    }
+                    first = false
+                }
+                if word == "{" || word == "(" || word == "[" { depth += 1 }
+                if word == "}" || word == ")" || word == "]" { depth -= 1 }
+                // A choice ends at a comma or at the end of its line.
+                let ends_line = at + 1 < row.starts[f + 1] && row.lines[at + 1] != row.lines[at]
+                if depth == 1 && (word == "," || ends_line) { first = true }
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+/// True when `.Name` at this place is matched, not made: an arm of a `match`, or the right side of `is`.
+priv fn is_pattern(row: TokenRow, dot: u64, end: u64) -> bool {
+    // `Type.Name` starts one or more words before the dot.
+    let before = dot
+    while before > 0 && (row.kinds[before - 1] is .Word || row.word(before - 1) == ".") && row.word(before - 1) != "is" && row.lines[before - 1] == row.lines[dot] { before -= 1 }
+    if before > 0 && row.word(before - 1) == "is" { return true }
+    let at = dot + 2
+    if row.word(at) == "(" || row.word(at) == "{" {
+        let depth: u64 = 0
+        while at < end {
+            if row.word(at) == "(" || row.word(at) == "{" { depth += 1 }
+            if row.word(at) == ")" || row.word(at) == "}" { depth -= 1 }
+            at += 1
+            if depth == 0 { break }
+        }
+    }
+    // A guard may stand between the pattern and its arrow.
+    if row.word(at) == "|" && row.word(at + 1) != "|" { return true }
+    if row.word(at) == "if" {
+        while at < end && row.lines[at] == row.lines[dot] && row.word(at) != "=" { at += 1 }
+    }
+    row.word(at) == "=" && row.word(at + 1) == ">"
+}

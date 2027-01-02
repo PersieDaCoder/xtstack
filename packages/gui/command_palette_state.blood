@@ -1,0 +1,530 @@
+namespace gui
+
+pub const PALETTE_KEY: str = "palette-text"
+
+@derive(Eq, Copy)
+pub enum Command {
+    NewPull,
+    Refresh,
+    Switch,
+    CloseTab,
+    NextTab,
+    BackTab,
+    TabLeft,
+    TabRight,
+    Review,
+    Submit,
+    Edited,
+    MarkAll,
+    ChangeMarked,
+    BreakDown,
+    StartTask,
+    Resolve,
+    CopyLink,
+    Accounts,
+    Settings,
+    Theme,
+    Keys,
+}
+
+/// What the user sees for a command.
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .NewPull => "New pull request",
+        .Refresh => "Sync now",
+        .Switch => "Open a project in a tab",
+        .CloseTab => "Close the tab",
+        .NextTab => "Next tab",
+        .BackTab => "Previous tab",
+        .TabLeft => "Move the tab left",
+        .TabRight => "Move the tab right",
+        .Review => "Review changes of the open item",
+        .Submit => "Submit the open review",
+        .Edited => "Show items with unsent changes",
+        .MarkAll => "Select all listed rows",
+        .ChangeMarked => "Change fields of the selected items",
+        .BreakDown => "Break down the open item into tasks",
+        .StartTask => "Start task",
+        .Resolve => "Resolve the pull requests",
+        .CopyLink => "Copy the link",
+        .Accounts => "Accounts, tokens and projects",
+        .Settings => "Settings",
+        .Theme => "Change the theme",
+        .Keys => "Show the keys",
+    }
+}
+
+@derive(Eq)
+pub enum Hit {
+    Go(Screen),
+    Run(Command),
+    Item(u64),
+    Pr(u64),
+    Project(str),
+    Find(core.Link),
+    Search(core.Project),
+    FoundItem(u64),
+    FoundPr(u64),
+}
+
+pub struct Palette {
+    pub text: ui.TextField = ui.TextField {}
+    pub at: u64 = 0
+    pub waiting: bool = false
+    pub found: core.Matches = core.Matches {}
+    pub answered: Option<str> = .None
+    pub notes: Vec<str> = []
+    /// The time in milliseconds when a typed ID or address is looked up without Enter.
+    pub look: Option<i64> = .None
+    /// The user pressed Enter: a single answer opens at once. Without it the answer is only shown.
+    pub opens: bool = false
+}
+
+/// The screens that the palette offers, with their names.
+priv fn palette_screens() -> Vec<(Screen, str)> {
+    [
+        (Screen.Home, "Home"),
+        (Screen.Work, "My work"),
+        (Screen.PrList, "Pull requests"),
+        (Screen.Sprint, "Sprint"),
+        (Screen.Query, "Query"),
+        (Screen.Board, "Board"),
+        (Screen.Repos, "Repos"),
+        (Screen.Runs, "Runs"),
+        (Screen.Components, "Components"),
+    ]
+}
+
+/// The line of a pull request in the palette: `Pull request in owner/repo`.
+priv fn palette_pull_line(pr: core.PullRequest) -> str {
+    "${core.Provider.pull_name(core.Provider.of(pr.org.clone()))} in ${core.place_name(pr.org.clone(), pr.repo.clone())}"
+}
+
+/// True when every word of `words` is in `text`. The words are in small letters and `text` is too.
+priv fn palette_words_in(text: str, words: Vec<str>) -> bool {
+    for i in 0..words.len() {
+        if !text.contains(words[i].clone()) { return false }
+    }
+    true
+}
+
+/// The words that the user typed, in small letters, split at spaces.
+priv fn palette_typed_words(typed: str) -> Vec<str> {
+    std.text.split_whitespace(typed.lower())
+}
+
+/// True when the ID of an item or a pull request is the one the link names, and the place is the one it names.
+priv fn palette_link_matches(org: Option<str>, id: u32, have_org: str, have_id: u32) -> bool {
+    let on = true
+    if org is .Some(o) {
+        on = o.lower() == have_org.lower()
+    }
+    have_id == id && on
+}
+
+/// The palette is open: it keeps what was typed in a new palette. Same as `Palette::default()`.
+priv fn palette_fresh(move p: Palette) -> Palette {
+    Palette { text: p.text, at: 0, waiting: false, found: core.Matches {}, answered: .None, notes: [] }
+}
+
+/// The palette with its selection moved to `at`.
+priv fn palette_at(move p: Palette, at: u64) -> Palette {
+    Palette { at, ..p }
+}
+
+/// The palette that waits for the answer. `opens`: a single answer opens at once.
+priv fn palette_waiting(move p: Palette, opens: bool) -> Palette {
+    Palette { waiting: true, look: .None, opens, ..p }
+}
+
+/// The palette after an answer for `typed`.
+priv fn palette_answered(move p: Palette, move typed: str, move found: core.Matches, move notes: Vec<str>) -> Palette {
+    Palette { text: p.text, at: 0, waiting: false, found, answered: .Some(typed), notes, opens: p.opens }
+}
+
+pub fn App.open_palette(mut s: App, mut tx: Tx) {
+    s.open_menu = .None
+    s.switcher.open = false
+    s.palette = .Some(Palette {})
+    tx.focus(PALETTE_KEY)
+}
+
+pub fn App.close_palette(mut s: App, mut tx: Tx) {
+    s.palette = .None
+    s.focus_screen(mut tx)
+}
+
+/// The rows of the palette: what it finds for the typed words, and where each row goes.
+pub fn App.palette_hits(s: App) -> Vec<(Hit, str, str)> {
+    let out: Vec<(Hit, str, str)> = []
+    if !(s.palette is .Some(_)) { return out }
+    let typed: str = ""
+    let answered: Option<str> = .None
+    let found: core.Matches = core.Matches {}
+    if s.palette is .Some(p) {
+        typed = p.text.value.trim().clone()
+        answered = p.answered.clone()
+        found = p.found.clone()
+    }
+    let words = typed.lower()
+    for i in 0..found.items.len() {
+        let item = found.items[i].clone()
+        out.push((Hit.FoundItem(i), "${core.item_name_of(item.org.clone(), item.id)} ${item.title}", "${item.kind} in ${core.place_name(item.org.clone(), item.project.clone())}"))
+    }
+    for i in 0..found.prs.len() {
+        let pr = found.prs[i].clone()
+        out.push((Hit.FoundPr(i), "${pr.id} ${pr.title}", palette_pull_line(pr)))
+    }
+    if any_link(typed.clone()) is .Some(link) {
+        let (org, id): (Option<str>, u32) = match link.clone() {
+            core.Link.Item { org, id } => (.Some(org), id),
+            core.Link.Pr { org, id } => (.Some(org), id),
+            core.Link.Bare(id) => (.None, id),
+        }
+        let is_pr = link is core.Link.Pr { .. }
+        let is_item = link is core.Link.Item { .. }
+        if answered != .Some(typed.clone()) {
+            for n in 0..s.items.len() {
+                let item = s.items[n].clone()
+                if !is_pr && palette_link_matches(org, id, item.org.clone(), item.id) {
+                    out.push((Hit.Item(n), "${core.item_name_of(item.org.clone(), item.id)} ${item.title}", "${item.kind} in ${core.place_name(item.org.clone(), item.project.clone())}"))
+                }
+            }
+            for n in 0..s.prs.len() {
+                let pr = s.prs[n].clone()
+                if !is_item && palette_link_matches(org, id, pr.org.clone(), pr.id) {
+                    out.push((Hit.Pr(n), "${pr.id} ${pr.title}", palette_pull_line(pr)))
+                }
+            }
+            let place = match org.clone() {
+                .Some(o) => "on ${core.org_name(o)}",
+                .None => "in all projects",
+            }
+            let about = match org.clone() {
+                .Some(o) => "Reads ${core.Provider.name(core.Provider.of(o))}",
+                .None => "Reads your accounts",
+            }
+            out.push((Hit.Find(link.clone()), "Look for ${id} ${place}", about))
+        }
+        return out
+    }
+    for (screen, name) in palette_screens() {
+        if (screen != Screen.Components || s.mode == Mode.Demo) && palette_words_in(name.lower(), palette_typed_words(typed.clone())) && s.gap_on(screen).is_none() {
+            out.push((Hit.Go(screen), name.clone(), "Screen"))
+        }
+    }
+    for command in s.palette_commands() {
+        if palette_words_in(Command.name(command).lower(), palette_typed_words(typed.clone())) {
+            out.push((Hit.Run(command), Command.name(command), "Command"))
+        }
+    }
+    if words.char_count() < 2 { return out }
+    let projects: u64 = 0
+    for i in 0..s.projects.len() {
+        if projects < 4 && palette_words_in(s.projects[i].id().lower(), palette_typed_words(typed.clone())) {
+            projects += 1
+            out.push((Hit.Project(ProjectChoice.id(s.projects[i].clone())), core.place_name(s.projects[i].org.clone(), s.projects[i].project.clone()), "Project"))
+        }
+    }
+    let shown: u64 = 0
+    for n in 0..s.listed {
+        let item = s.items[n].clone()
+        let same = false
+        for i in 0..found.items.len() {
+            if found.items[i].id == item.id && found.items[i].org == item.org { same = true }
+        }
+        if shown < 8 && s.item_in_scope(n) && palette_words_in(s.haystack[n].clone(), palette_typed_words(typed.clone())) && !same {
+            shown += 1
+            out.push((Hit.Item(n), "${core.item_name_of(item.org.clone(), item.id)} ${item.title}", "${item.kind} in ${core.place_name(item.org.clone(), item.project.clone())}"))
+        }
+    }
+    let shown_prs: u64 = 0
+    for n in 0..s.prs.len() {
+        let pr = s.prs[n].clone()
+        if shown_prs < 5 && s.in_project(pr.org.clone(), pr.project.clone()) && palette_words_in("${pr.title} ${pr.repo} ${pr.author}".lower(), palette_typed_words(typed.clone())) {
+            shown_prs += 1
+            out.push((Hit.Pr(n), "${pr.id} ${pr.title}", palette_pull_line(pr)))
+        }
+    }
+    if s.place() is .Some(place) {
+        if answered != .Some(typed.clone()) {
+            out.push((Hit.Search(place.clone()), "Search titles and descriptions for \u{201C}${typed}\u{201D}", core.place_name(place.org.clone(), place.project.clone())))
+        }
+    }
+    out
+}
+
+/// The commands that the palette offers now.
+priv fn App.palette_commands(s: App) -> Vec<Command> {
+    let out: Vec<Command> = []
+    if s.can_write() && s.gap_on(Screen.PrList).is_none() {
+        out.push(Command.NewPull)
+    }
+    if s.can_review() && (s.screen == Screen.Work || s.screen == Screen.Item || s.screen == Screen.Sprint || s.screen == Screen.Query) {
+        out.push(Command.Review)
+    }
+    if s.screen == Screen.PrReview && s.has_review() {
+        out.push(Command.Submit)
+    }
+    if !s.edited_keys().is_empty() {
+        out.push(Command.Edited)
+    }
+    if s.screen == Screen.Work || s.screen == Screen.Query || s.screen == Screen.Sprint || s.screen == Screen.PrList {
+        out.push(Command.MarkAll)
+    }
+    if s.can_write() && !s.marked.is_empty() {
+        out.push(Command.ChangeMarked)
+    }
+    if s.can_write() && (s.screen == Screen.Work || s.screen == Screen.Item || s.screen == Screen.Query || s.screen == Screen.Sprint) {
+        if s.selected_index() is .Some(i) {
+            if s.items[i].kind != "Task" { out.push(Command.BreakDown) }
+        }
+    }
+    let subjects = s.task_subjects()
+    if subjects.len() > 0 {
+        out.push(if subjects[0].repo.is_some() { Command.Resolve } else { Command.StartTask })
+    }
+    if s.selected.is_some() || s.screen == Screen.PrReview {
+        out.push(Command.CopyLink)
+    }
+    out.push(Command.Refresh)
+    out.push(Command.Switch)
+    let at = s.tabs.active_at()
+    let tabs = s.tabs.strip().len()
+    if tabs > 1 { out.push(Command.NextTab) }
+    if tabs > 1 { out.push(Command.BackTab) }
+    if at > 0 { out.push(Command.CloseTab) }
+    if at > 1 { out.push(Command.TabLeft) }
+    if at > 0 && at + 1 < tabs { out.push(Command.TabRight) }
+    out.push(Command.Accounts)
+    out.push(Command.Settings)
+    out.push(Command.Theme)
+    out.push(Command.Keys)
+    out
+}
+
+/// The typed text changed: the answer and the notes of the last search are no longer for it.
+pub fn App.palette_typed(mut s: App, mut tx: Tx) {
+    if s.palette is .Some(_) {
+        match move s.palette.take() {
+            .Some(p) => s.palette = .Some(palette_fresh(p)),
+            .None => {},
+        }
+    }
+    s.tick_palette(mut tx)
+}
+
+/// How long the typing rests before a typed ID or address is looked up.
+pub const LOOK_UP_MS: i64 = 400
+
+/// The link to look up: an ID or an address that is not in a list here, and that has no answer yet.
+priv fn palette_wanted(s: App, now: i64) -> Option<(str, core.Link)> {
+    if s.mode != .Live || !s.library.reader || s.is_slowed(now) { return .None }
+    let p = s.palette.clone()?
+    if p.waiting || p.answered.is_some() { return .None }
+    let typed = p.text.value.trim().clone()
+    let link = any_link(typed)?
+    for (hit, _, _) in s.palette_hits() {
+        if hit is Hit.Item(_) || hit is Hit.Pr(_) { return .None }
+    }
+    .Some((typed, link))
+}
+
+/// Looks up what was typed when the typing rests. The answer shows as a row; only Enter opens it.
+pub fn App.tick_palette(mut s: App, mut tx: Tx) {
+    let Some(p) = s.palette.clone() else { return }
+    let Some((typed, link)) = palette_wanted(s, tx.now) else {
+        if p.look.is_some() { s.palette = .Some(Palette { look: .None, ..p }) }
+        return
+    }
+    let Some(due) = p.look else {
+        s.palette = .Some(Palette { look: .Some(tx.now + LOOK_UP_MS), ..p })
+        tx.after(LOOK_UP_MS.to_u64(), .Tick)
+        return
+    }
+    if tx.now < due { return }
+    s.set_palette_waiting(false)
+    s.want(Want.Open(typed), core.Read.Any(link), mut tx)
+}
+
+/// The keys of the palette: the arrows move the selection, Enter runs the row.
+pub fn App.palette_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    let count = s.palette_hits().len()
+    let at: u64 = 0
+    if s.palette is .Some(p) {
+        at = p.at
+    } else {
+        return false
+    }
+    match ev.key {
+        ui.KeyIn.Down => at = if at + 1 < count { at + 1 } else if count > 0 { count - 1 } else { 0 },
+        ui.KeyIn.Up => at = if at > 0 { at - 1 } else { 0 },
+        ui.KeyIn.Enter if !ev.mods.cmd => {
+            s.run_hit(at, mut tx)
+            return true
+        },
+        _ => return false,
+    }
+    match move s.palette.take() {
+        .Some(p) => s.palette = .Some(palette_at(p, at)),
+        .None => {},
+    }
+    tx.reveal("hit-${at}")
+    true
+}
+
+/// Does what the row of `at` does: a search for a link or words waits for the answer, and the other rows act now.
+pub fn App.run_hit(mut s: App, at: u64, mut tx: Tx) {
+    let hits = s.palette_hits()
+    if at >= hits.len() { return }
+    let (hit, _, _) = hits[at].clone()
+    let typed: str = ""
+    if s.palette is .Some(p) {
+        typed = p.text.value.trim().clone()
+    }
+    match hit {
+        Hit.Find(link) => {
+            s.set_palette_waiting(true)
+            s.want(Want.Open(typed.clone()), core.Read.Any(link), mut tx)
+            s.settle_palette(mut tx)
+        },
+        Hit.Search(place) => {
+            s.set_palette_waiting(true)
+            s.want(Want.Search(typed.clone()), core.Read.Search { place, words: typed.clone() }, mut tx)
+            s.settle_palette(mut tx)
+        },
+        other => {
+            let found: core.Matches = core.Matches {}
+            match move s.palette.take() {
+                .Some(p) => {
+                    found = p.found
+                },
+                .None => {},
+            }
+            s.palette_follow_hit(other, found, mut tx)
+        },
+    }
+}
+
+priv fn App.set_palette_waiting(mut s: App, opens: bool) {
+    match move s.palette.take() {
+        .Some(p) => s.palette = .Some(palette_waiting(p, opens)),
+        .None => {},
+    }
+}
+
+/// Goes to what a row of the palette shows. The palette is already closed.
+priv fn App.palette_follow_hit(mut s: App, hit: Hit, found: core.Matches, mut tx: Tx) {
+    match hit {
+        Hit.Go(screen) => s.show(screen, mut tx),
+        Hit.Run(command) => s.run_command(command, mut tx),
+        Hit.Item(index) => {
+            s.open_item(index, mut tx)
+            s.focus_screen(mut tx)
+        },
+        Hit.Pr(index) => {
+            let key = s.pr_key(index)
+            s.open_pr_key(key, mut tx)
+            s.focus_screen(mut tx)
+        },
+        Hit.Project(id) => {
+            s.choose_project(id, mut tx)
+            s.focus_screen(mut tx)
+        },
+        Hit.FoundItem(at) => {
+            if at < found.items.len() {
+                let key = s.adopt(found.items[at].clone(), mut tx)
+                s.open_item_key(key, mut tx)
+                s.focus_screen(mut tx)
+            }
+        },
+        Hit.FoundPr(at) => {
+            if at < found.prs.len() {
+                let index = s.adopt_pr(found.prs[at].clone(), mut tx)
+                let key = s.pr_key(index)
+                s.open_pr_key(key, mut tx)
+                s.focus_screen(mut tx)
+            }
+        },
+        Hit.Find(_) => {},
+        Hit.Search(_) => {},
+    }
+}
+
+/// Runs a command, as its row or its key does.
+pub fn App.run_command(mut s: App, command: Command, mut tx: Tx) {
+    match command {
+        Command.NewPull => {
+            s.show(Screen.PrList, mut tx)
+            s.start_pull(mut tx)
+        },
+        Command.Refresh => s.sync_now(mut tx),
+        Command.Switch => s.open_switcher(mut tx),
+        Command.CloseTab => {
+            s.close_active_tab(mut tx)
+            s.focus_screen(mut tx)
+        },
+        Command.NextTab | Command.BackTab => {
+            s.step_tab(command == Command.NextTab, mut tx)
+            s.focus_screen(mut tx)
+        },
+        Command.TabLeft | Command.TabRight => s.nudge_tab(command == Command.TabRight, mut tx),
+        Command.Review => s.open_review(mut tx),
+        Command.Submit => s.open_submit(mut tx),
+        Command.Edited => {
+            s.only_edited = false
+            s.show_edited(mut tx)
+            s.focus_screen(mut tx)
+        },
+        Command.MarkAll => {
+            if !s.all_marked(s.screen) { s.flip_all_marks(s.screen, mut tx) }
+        },
+        Command.ChangeMarked => s.open_many(mut tx),
+        Command.BreakDown => s.open_split(mut tx),
+        Command.StartTask | Command.Resolve => s.start_task_here(mut tx),
+        Command.CopyLink => s.copy_link(mut tx),
+        Command.Accounts => s.open_accounts(mut tx),
+        Command.Settings => s.open_settings(mut tx),
+        Command.Theme => s.flip_theme(mut tx),
+        Command.Keys => s.show_keys = true,
+    }
+}
+
+/// An answer to a search for `typed`. It counts only while the palette still waits for this text.
+pub fn App.found_any(mut s: App, typed: str, move result: Result<core.Matches, str>, mut tx: Tx) {
+    let matches: core.Matches = match result {
+        .Ok(m) => m,
+        .Err(error) => core.Matches { items: [], prs: [], notes: [error] },
+    }
+    let current = false
+    if s.palette is .Some(p) {
+        current = p.waiting && p.text.value.trim() == typed
+    }
+    if !current { return }
+    let notes: Vec<str> = matches.notes.clone()
+    if matches.items.is_empty() && matches.prs.is_empty() && notes.is_empty() {
+        notes.push("Nothing was found.")
+    }
+    match move s.palette.take() {
+        .Some(p) => s.palette = .Some(palette_answered(p, typed.clone(), matches, notes)),
+        .None => {},
+    }
+}
+
+/// An answer with words only: the items that match them.
+pub fn App.found_words(mut s: App, typed: str, move result: Result<core.ItemSet, str>, mut tx: Tx) {
+    let mapped: Result<core.Matches, str> = match result {
+        .Ok(set) => .Ok(core.Matches { items: set.items, prs: [], notes: set.notes }),
+        .Err(error) => .Err(error),
+    }
+    s.found_any(typed, mapped, mut tx)
+}
+
+/// When the user pressed Enter and the answer is one item or pull request for a link, the palette runs it at once.
+pub fn App.settle_palette(mut s: App, mut tx: Tx) {
+    let single = false
+    if s.palette is .Some(p) {
+        single = p.opens && p.answered.is_some() && any_link(p.text.value.clone()).is_some() && p.found.items.len() + p.found.prs.len() == 1
+    }
+    if single { s.run_hit(0, mut tx) }
+}

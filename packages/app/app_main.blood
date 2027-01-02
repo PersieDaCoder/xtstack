@@ -1,0 +1,93 @@
+/// The flags, the two windows (demo and live) and the window-free flags of the app.
+namespace app
+
+/// Prints one line to the standard output, with the line end. A window program of Windows that no console started has no
+/// output: the line is lost there, and the exit code still tells the result.
+priv fn print_line(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let sent: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("${text}\n"))
+    if sent is .Err(error) && !(std.os.target() is .Windows) { fail error }
+}
+
+/// The demo window. The exit code is 1 when the window cannot open.
+priv fn demo() -> u8 needs { Posix, platform.XtPipe, platform.XtBanner, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, ui.WindowHost, ui.desktop.Host, std.tasks.Tasks, std.os.Libc } {
+    let .Some(fonts) = fonts_folder() else {
+        std.sys.Stdio.eprintln("xtstack-gui: the fonts folder of the app is not found")
+        return 1u8
+    }
+    if run_demo(fonts) { return 0u8 }
+    std.sys.Stdio.eprintln("xtstack-gui: the window did not open")
+    1u8
+}
+
+/// The sync of the work items. Off unless asked for: it is not yet proven against a real organization.
+priv fn sync_of(data: str) -> core.CacheSync needs { std.sys.Env } {
+    if (std.sys.Env.var("XTSTACK_SYNC") ?? "") == "1" { .File(std.path.join(data, "sync.json")) } else { .Off }
+}
+
+/// The window with the data of the user's accounts. One at a time: two windows would write the same files.
+priv fn live() -> u8 needs { core.Web, Posix, platform.XtCred, platform.XtPipe, platform.XtBanner, ui.WindowHost, ui.desktop.Host, std.os.Libc, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Some(folders) = platform.Folders.find() else {
+        std.sys.Stdio.eprintln("xtstack: the home folder is not known")
+        return 1u8
+    }
+    let running = platform.ChannelAddress.new(folders.data, false)
+    if platform.channel_is_live(running.clone()) {
+        // The running app shows its window, and this start ends well.
+        if platform.channel_raise(running) { return 0u8 }
+        std.sys.Stdio.eprintln("xtstack-gui: XTStack is already open. Quit it, then start this one.")
+        return 1u8
+    }
+    let .Some(fonts) = fonts_folder() else {
+        std.sys.Stdio.eprintln("xtstack-gui: the fonts folder of the app is not found")
+        return 1u8
+    }
+    let place = platform.VaultPlace.find()
+    provide { core.Web.Cached(sync_of(folders.data)), core.Web.Reuse, core.Connector.Route, platform.Keychain(place) } {
+        provide { core.Desk.Live(folders.config.clone(), .Some(folders.old_pats.clone())), Direct.Live } {
+            provide { core.Web.Shared(SHARE_MS) } {
+                if run_live(fonts, folders) { return 0u8 }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("xtstack-gui: the window did not open")
+    1u8
+}
+
+/// The program entry of `xtstack-gui`. The exit code is 0 for a finished flag, 1 for a failed one.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let args: Vec<str> = std.os.args()
+    try {
+        if has_flag(args, "--help") {
+            print_line(HELP)?
+            return 0u8
+        }
+        if has_flag(args, "--paths") {
+            if platform.Folders.find() is .Some(folders) {
+                print_line(paths_text(folders.config, folders.data))?
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("xtstack: the home folder is not known")
+            return 1u8
+        }
+        if has_flag(args, "--keychain-smoke") {
+            let outcome: Result<(), str> = provide { services.Host } {
+                match try platform.keychain_smoke(platform.VaultPlace.find()) {
+                    .Ok(_) => .Ok(()),
+                    .Err(error) => .Err(error.reason.clone()),
+                }
+            }
+            print_line(smoke_line(outcome))?
+            return if outcome.is_ok() { 0u8 } else { 1u8 }
+        }
+        if wants_live(args) {
+            return provide { services.Host } {
+                provide { http.Client.Reactor(services.transport()) } {
+                    provide { Posix, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, core.Web.Live } { live() }
+                }
+            }
+        }
+        provide { Posix, platform.XtPipe, platform.XtBanner, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, std.tasks.PoolTasks, std.os.Libc } { demo() }
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}

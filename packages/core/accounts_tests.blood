@@ -1,0 +1,550 @@
+namespace core
+
+priv const TOKEN_WORK: str = "sekret-work"
+priv const TOKEN_CODE: str = "sekret-code"
+
+priv fn basic_of(token: str) -> str { "Basic ${std.enc.base64_str(std.bytes.of_str(":$token"), .Standard)}" }
+
+priv fn identity_json(id: str, account: str, display: str) -> str {
+    "{\"authenticatedUser\":{\"id\":\"$id\",\"providerDisplayName\":\"$display\",\"properties\":{\"Account\":{\"$$value\":\"$account\"}}}}"
+}
+
+priv fn no_items() -> str { "{\"value\":[],\"workItems\":[]}" }
+
+priv fn names_json(names: [str]) -> str {
+    let parts: Vec<str> = []
+    for n in names { parts.push("{\"name\":\"$n\"}") }
+    "{\"value\":[${std.text.join(parts, ",")}]}"
+}
+
+/// One reply of the scripted web: for the token (empty: any) and the address part.
+priv struct Route { pub token: str, pub part: str, pub status: u16, pub body: str }
+
+priv struct ScriptState { routes: Vec<Route>, asked: Vec<str> }
+
+priv fn script_state(move routes: Vec<Route>) -> std.sync.Mutex<ScriptState> {
+    std.sync.Mutex.new(ScriptState { routes, asked: [] })
+}
+
+/// The web of the account tests. The first route whose token and part match answers; nothing is sent.
+/// What the scripted web has been asked, for the tests.
+pub shareable service ScriptedWeb {
+    fn urls() -> Vec<str>
+}
+
+pub layer Web.Scripted(move routes: Vec<Route>): Web, ScriptedWeb {
+    let state: std.sync.Mutex<ScriptState> = script_state(move routes)
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        let auth = request.header("Authorization") ?? ""
+        let reply = state.with { mut s =>
+            s.asked.push(request.url.clone())
+            let found: Option<Route> = .None
+            for r in s.routes {
+                if found is .None && request.url.contains(r.part) && (r.token.is_empty() || auth == basic_of(r.token)) {
+                    found = .Some(r.clone())
+                }
+            }
+            found ?? Route { token: "", part: "", status: 404, body: "" }
+        }
+        HttpResponse { status: reply.status, content_type: "application/json", body: std.bytes.of_str(reply.body) }
+    }
+
+    fn pause(seconds: u64) {}
+
+    fn urls() -> Vec<str> { state.with { mut s => s.asked.clone() } }
+}
+
+/// What the vault of the tests holds, and the way to lock it.
+pub shareable service MemoryVault {
+    fn names() -> Vec<str>
+    fn holds(name: str, token: str) -> bool
+    fn put(name: str, token: str)
+    fn lock(on: bool)
+}
+
+priv struct Kept { name: str, token: Secret }
+
+priv struct VaultState { kept: Vec<Kept>, locked: bool }
+
+/// The vault of the tests, in memory: a name and its token. A locked vault refuses every change.
+pub layer Vault.Memory: Vault, MemoryVault {
+    let state: std.sync.Mutex<VaultState> = std.sync.Mutex.new(VaultState { kept: [], locked: false })
+
+    fn read_secret(name: str) -> Option<Secret> fails { VaultError } {
+        if (state.with { mut s => s.locked }) { fail VaultError { reason: "the keychain is locked" } }
+        state.with { mut s =>
+            let out: Option<Secret> = .None
+            for k in s.kept { if out is .None && k.name == name { out = .Some(k.token.clone()) } }
+            out
+        }
+    }
+
+    fn write_secret(name: str, secret: Secret) fails { VaultError } {
+        if (state.with { mut s => s.locked }) { fail VaultError { reason: "the keychain is locked" } }
+        state.with { mut s =>
+            s.kept.retain { k => k.name != name }
+            s.kept.push(Kept { name: name.clone(), token: secret.clone() })
+        }
+    }
+
+    fn names() -> Vec<str> {
+        let out: Vec<str> = []
+        state.with { mut s => for k in s.kept { out.push(k.name.clone()) } }
+        for i in 1..out.len() {
+            let j = i
+            while j > 0 && out[j - 1] > out[j] {
+                let tmp = out[j - 1].clone()
+                out[j - 1] = out[j].clone()
+                out[j] = tmp
+                j -= 1
+            }
+        }
+        out
+    }
+
+    fn holds(name: str, token: str) -> bool {
+        state.with { mut s => s.kept.any { k => k.name == name && k.token == Secret.new(token.clone()) } }
+    }
+
+    fn put(name: str, token: str) {
+        state.with { mut s => s.kept.push(Kept { name: name.clone(), token: Secret.new(token.clone()) }) }
+    }
+
+    fn lock(on: bool) {
+        state.with { mut s => s.locked = on }
+    }
+
+    fn delete_secret(name: str) fails { VaultError } {
+        if (state.with { mut s => s.locked }) { fail VaultError { reason: "the keychain is locked" } }
+        state.with { mut s => s.kept.retain { k => k.name != name } }
+    }
+}
+
+/// The connector of Azure DevOps in the tests: verify reads the PAT with the scripted web.
+pub layer Connector.AzureOnly: Connector needs { Web, std.tasks.Tasks } {
+    fn verify(asked: Asked) -> Verdict fails { Trouble } {
+        verify_with(asked.org, asked.token, asked.projects)?
+    }
+
+    fn read(found: Import, read: Read) -> Data fails { Problem } {
+        fail problem("no read is used in this test")
+    }
+
+    fn write(found: Import, write: Write, reviewed: i64) -> Receipt fails { WriteError } {
+        fail WriteError.Setup("no write is used in this test")
+    }
+}
+
+/// The replies of Azure DevOps for the tokens of the tests.
+priv fn azure_routes() -> Vec<Route> {
+    [
+        Route { token: TOKEN_WORK, part: "contoso/_apis/connectionData", status: 200, body: identity_json("id-work", "work@example.com", "Work") },
+        Route { token: "sekret-weak", part: "contoso/_apis/connectionData", status: 200, body: identity_json("id-work", "work@example.com", "Work") },
+        Route { token: TOKEN_CODE, part: "contoso/_apis/connectionData", status: 200, body: identity_json("id-code", "code@example.com", "Code") },
+        Route { token: "", part: "_apis/connectionData", status: 401, body: "" },
+        Route { token: TOKEN_WORK, part: "_apis/projects", status: 200, body: names_json(["Beta", "Alpha"]) },
+        Route { token: "", part: "_apis/projects", status: 401, body: "" },
+        Route { token: TOKEN_WORK, part: "_apis/wit/wiql", status: 200, body: no_items() },
+        Route { token: "", part: "_apis/wit/wiql", status: 401, body: "" },
+        Route { token: TOKEN_CODE, part: "_apis/git/pullrequests", status: 200, body: no_items() },
+        Route { token: "", part: "_apis/git/pullrequests", status: 401, body: "" },
+        Route { token: TOKEN_CODE, part: "_apis/build/definitions", status: 200, body: no_items() },
+        Route { token: "", part: "_apis/build/definitions", status: 404, body: "" },
+    ].to_vec()
+}
+
+test "the address of Azure DevOps reads its organization and project" {
+    let a = parse_address("https://dev.azure.com/contoso/Alpha%20Project/_workitems/edit/12?x=1")?
+    assert a.org == "contoso"
+    assert a.project == .Some("Alpha Project")
+    let b = parse_address(" contoso / Alpha ")?
+    assert b.project == .Some("Alpha")
+    let c = parse_address("https://contoso.visualstudio.com/DefaultCollection/Alpha/_boards")?
+    assert c == Address { org: "contoso", project: .Some("Alpha") }
+    assert token_page("contoso") == "https://dev.azure.com/contoso/_usersSettings/tokens"
+}
+
+test "a bad address is refused with a sentence, never with the PAT" {
+    let pasted = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for bad in ["", "https://example.com/contoso", "https://dev.azure.com/", "con toso", "-contoso", pasted.clone()] {
+        let r: Result<Address, Problem> = try parse_address(bad)
+        assert r is .Err(_)
+    }
+    let r: Result<Address, Problem> = try parse_address(pasted.clone())
+    if r is .Err(p) { assert !p.text.contains(pasted) }
+}
+
+test "verify shows the account and each scope" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic } {
+        let verdict = verify_with("contoso", Secret.new(TOKEN_WORK.clone()), ["Alpha"])?
+        assert verdict.account == "work@example.com"
+        assert verdict.display_name == "Work"
+        assert verdict.projects == ["Alpha", "Beta"]
+        let access = verdict.access[0].clone()
+        assert access.work.reach == .Reads
+        assert access.code.reach == .NoAccess
+        assert access.build.reach == .NotFound
+        assert access.code.note.contains("401")
+        assert access.code.note.contains("Code (read)")
+        assert access.code.note.contains("token page")
+        assert access.build.note.contains("404")
+        assert access.build.note.contains("hidden")
+    }
+}
+
+test "verify names the cause and the fix of a PAT that is refused" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic } {
+        let r: Result<Verdict, Trouble> = try verify_with("contoso", Secret.new("sekret-dead"), [])
+        if r is .Err(t) {
+            assert t.cause.contains("401")
+            assert t.cause.contains("contoso")
+            assert t.fix.contains("token page")
+        } else {
+            assert false
+        }
+    }
+}
+
+/// A web that answers each request once the requests overlap: every reply says whether three requests arrived before it gave up.
+priv struct OverlapState { arrived: u64 }
+
+pub layer Web.Overlap: Web needs { std.sys.Clock } {
+    let state: std.sync.Mutex<OverlapState> = std.sync.Mutex.new(OverlapState { arrived: 0 })
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        state.with { mut s => s.arrived += 1 }
+        let tries: u64 = 0
+        while tries < 400 {
+            if (state.with { mut s => s.arrived >= 3 }) { break }
+            std.time.sleep(std.time.millis(5))
+            tries += 1
+        }
+        let met = state.with { mut s => s.arrived >= 3 }
+        let auth = request.header("Authorization") ?? ""
+        if auth == basic_of("bad") {
+            return HttpResponse { status: 401, content_type: "application/json", body: std.bytes.of_str("") }
+        }
+        let name = if met { "overlap-yes" } else { "overlap-no" }
+        HttpResponse { status: 200, content_type: "application/json", body: std.bytes.of_str(identity_json("id-overlap", "user@example.com", name)) }
+    }
+
+    fn pause(seconds: u64) {}
+}
+
+test "the PATs of a run are signed in at the same time, and errors keep the order" {
+    provide { Web.Overlap, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let connections: Vec<Connection> = [
+            Connection { key: "one", org: "contoso", project: "Alpha", token: Secret.new("one-token"), account: .None },
+            Connection { key: "bad", org: "contoso", project: "Alpha", token: Secret.new("bad"), account: .None },
+            Connection { key: "two", org: "contoso", project: "Beta", token: Secret.new("two-token"), account: .None },
+        ]
+        let errors: Vec<AdoError> = []
+        let found = sessions(connections.clone(), mut errors)
+        assert errors.len() == 1
+        assert errors[0].status == .Some(401)
+        assert found.len() == 2
+        assert found[0].connection.key == "one"
+        assert found[1].connection.key == "two"
+        for s in found {
+            assert s.identity.display_name == "overlap-yes"
+        }
+    }
+}
+
+priv const DESK_FILE: str = "/app/accounts.json"
+priv const OLD_TENANTS: str = "{\"tenants\":{\"one\":{\"org\":\"contoso\",\"project\":\"Alpha\",\"token\":\"sekret-work\"},\"two\":{\"org\":\"contoso\",\"project\":\"Beta\",\"token\":\"sekret-weak\"},\"code\":{\"org\":\"contoso\",\"project\":\"Alpha\",\"token\":\"sekret-code\"},\"dead\":{\"org\":\"fabrikam\",\"project\":\"Gamma\",\"token\":\"sekret-dead\"}}}"
+
+priv fn verdict_of(move d: Done) -> Verdict {
+    match d {
+        .Verdict(v) => v,
+        .Book { .. } => Verdict {},
+    }
+}
+
+priv fn book_of(move d: Done) -> Book {
+    match d {
+        .Book { book, .. } => book,
+        .Verdict(_) => Book {},
+    }
+}
+
+priv fn notes_of(move d: Done) -> Vec<str> {
+    match d {
+        .Book { notes, .. } => notes,
+        .Verdict(_) => [],
+    }
+}
+
+priv fn can_import_of(move d: Done) -> bool {
+    match d {
+        .Book { can_import, .. } => can_import,
+        .Verdict(_) => false,
+    }
+}
+
+/// Checks a PAT for Azure DevOps and keeps the verdict.
+priv fn verify_contoso(token: str, projects: [str]) -> Verdict needs { Desk } fails { Trouble } {
+    let order = Order.Verify { org: "contoso", projects: projects.to_vec(), token: .Some(Secret.new(token.clone())), expect: .None }
+    verdict_of(Desk.run(order)?)
+}
+
+/// Adds an account with a token and its projects, as the screen does: check, save the holder and its places.
+priv fn add_account(token: str, projects: [str]) -> Book needs { Desk } fails { Trouble } {
+    let verdict = verify_contoso(token, projects)?
+    let book = book_of(Desk.run(Order.Load)?)
+    let holder = book.holder_after(verdict, .Some("2026-03-01"), "2026-02-03T09:00")
+    let places: Vec<Place> = []
+    for p in projects { places.push(book.suggest("contoso", p.clone())) }
+    book_of(Desk.run(Order.Save { holder, places, token: .Some(Secret.new(token.clone())) })?)
+}
+
+test "a PAT of another account is refused, and the saved one stays" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        add_account(TOKEN_WORK, ["Alpha"])?
+        let refused: Result<Done, Trouble> = try Desk.run(Order.Verify { org: "contoso", projects: ["Alpha"].to_vec(), token: .Some(Secret.new(TOKEN_CODE.clone())), expect: .Some("work@example.com") })
+        if refused is .Err(t) {
+            assert t.cause.contains("belongs to code@example.com, not to work@example.com")
+        } else {
+            assert false
+        }
+        assert MemoryVault.holds("contoso/work@example.com", TOKEN_WORK)
+    }
+}
+
+test "the token is in the vault only, and the file has no secret" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        let book = add_account(TOKEN_WORK, ["Alpha"])?
+        add_account(TOKEN_CODE, ["Alpha"])?
+        assert MemoryVault.names() == ["contoso/code@example.com", "contoso/work@example.com"]
+        let saved = std.sys.Fs.read_text(DESK_FILE)?
+        assert saved.contains("work@example.com")
+        assert !saved.contains("sekret")
+        assert book.holders[0].expires == .Some("2026-03-01")
+    }
+}
+
+test "the file keeps everything but the token, and a broken file is never changed" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        add_account(TOKEN_WORK, ["Alpha", "Beta"])?
+        let book = load_book(DESK_FILE)?
+        save_book("/app/copy.json", book.clone())?
+        assert load_book("/app/copy.json")? == book
+        assert load_book("/app/none.json")? == Book {}
+        std.sys.Fs.write(DESK_FILE, std.bytes.of_str("{ broken"))?
+        let failed: Result<Done, Trouble> = try Desk.run(Order.Load)
+        if failed is .Err(t) {
+            assert t.cause.contains("not valid JSON")
+        } else {
+            assert false
+        }
+        let off: Result<Done, Trouble> = try Desk.run(Order.Enable { org: "contoso", account: "work@example.com", on: false })
+        assert off is .Err(_)
+        assert std.sys.Fs.read_text(DESK_FILE)? == "{ broken"
+    }
+}
+
+test "disable and remove leave the other accounts" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        add_account(TOKEN_WORK, ["Alpha", "Beta"])?
+        add_account(TOKEN_CODE, ["Alpha"])?
+        Desk.run(Order.Enable { org: "contoso", account: "code@example.com", on: false })?
+        let found = Desk.connections()?
+        let all_work = true
+        for c in found.connections {
+            if c.account != .Some("work@example.com") { all_work = false }
+        }
+        assert all_work
+        assert MemoryVault.names().len() == 2
+        let book = book_of(Desk.run(Order.Remove { org: "contoso", account: "work@example.com" })?)
+        assert MemoryVault.names() == ["contoso/code@example.com"]
+        assert book.places.len() == 1
+        assert book.places[0].project == "Alpha"
+        assert book.places[0].work == .None
+        assert !book.places[0].confirmed
+    }
+}
+
+test "a locked keychain changes nothing" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        add_account(TOKEN_WORK, ["Alpha"])?
+        let before = std.sys.Fs.read_text(DESK_FILE)?
+        MemoryVault.lock(true)
+        let refused: Result<Done, Trouble> = try Desk.run(Order.Remove { org: "contoso", account: "work@example.com" })
+        if refused is .Err(t) {
+            assert t.cause.contains(STORE)
+            assert t.fix.contains("still here")
+        } else {
+            assert false
+        }
+        assert std.sys.Fs.read_text(DESK_FILE)? == before
+        let found = Desk.connections()?
+        assert found.connections.is_empty()
+        assert found.problems[0].contains("cannot read the ${STORE}")
+        MemoryVault.lock(false)
+        assert Desk.connections()?.connections.len() == 1
+    }
+}
+
+test "check again updates the access and the time" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        let book = add_account(TOKEN_WORK, ["Alpha"])?
+        let stale = book.clone()
+        stale.holders[0].access[0].work = Finding.untested("")
+        save_book(DESK_FILE, stale)?
+        let after = book_of(Desk.run(Order.Check { org: "contoso", account: "work@example.com" })?)
+        assert Finding.ok(after.holders[0].access[0].work.clone())
+        assert after.holders[0].checked != ""
+    }
+}
+
+test "import keeps one PAT for each account and never changes the old file" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .Some("/old.json")) } {
+        std.sys.Fs.write("/old.json", std.bytes.of_str(OLD_TENANTS))?
+        let first = Desk.run(Order.Load)?
+        assert can_import_of(first)
+        let done = Desk.run(Order.Import)?
+        assert !can_import_of(done.clone())
+        let book = book_of(done.clone())
+        let notes = notes_of(done)
+        assert book.imported
+        assert std.sys.Fs.read_text("/old.json")? == OLD_TENANTS
+        assert MemoryVault.names() == ["contoso/code@example.com", "contoso/work@example.com"]
+        assert MemoryVault.holds("contoso/work@example.com", "sekret-work")
+        if book.holder("contoso", "work@example.com") is .Some(work) {
+            assert work.projects() == ["Alpha", "Beta"]
+        } else {
+            assert false
+        }
+        if book.place("contoso", "Alpha") is .Some(place) {
+            assert place.code == .Some("code@example.com")
+            assert !place.confirmed
+        } else {
+            assert false
+        }
+        let text = std.text.join(notes, "\n")
+        assert text.contains("`two`") && text.contains("one PAT for each organization")
+        assert text.contains("`dead`") && text.contains("fabrikam") && !text.contains("sekret")
+        assert !std.sys.Fs.read_text(DESK_FILE)?.contains("sekret")
+    }
+}
+
+test "import adds the projects that have your pull requests" {
+    provide { Web.Scripted([
+        Route { token: TOKEN_CODE, part: "contoso/_apis/connectionData", status: 200, body: identity_json("id-code", "code@example.com", "Code") },
+        Route { token: TOKEN_CODE, part: "_apis/projects", status: 200, body: names_json(["Alpha", "Delta", "Quiet"]) },
+        Route { token: TOKEN_CODE, part: "contoso/Delta/_apis/git/pullrequests", status: 200, body: "{\"value\":[{\"pullRequestId\":1}]}" },
+        Route { token: TOKEN_CODE, part: "contoso/Quiet/_apis/git/pullrequests", status: 200, body: "{\"value\":[]}" },
+        Route { token: "", part: "", status: 404, body: "" },
+    ].to_vec()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .Some("/old.json")) } {
+        std.sys.Fs.write("/old.json", std.bytes.of_str("{\"tenants\":{\"code\":{\"org\":\"contoso\",\"project\":\"Alpha\",\"token\":\"sekret-code\"}}}"))?
+        let done = Desk.run(Order.Import)?
+        let book = book_of(done.clone())
+        let notes = notes_of(done)
+        if book.holders.len() == 1 {
+            assert book.holders[0].projects() == ["Alpha", "Delta"]
+        } else {
+            assert false
+        }
+        if book.place("contoso", "Delta") is .Some(place) {
+            assert place.code == .Some("code@example.com")
+        } else {
+            assert false
+        }
+        assert std.text.join(notes, " ").contains("Added Delta on contoso")
+    }
+}
+
+test "a PAT for two organizations gives a warning" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        let book = add_account(TOKEN_WORK, ["Alpha"])?
+        let base = book.holders[0].clone()
+        let fab = Holder { org: "fabrikam", ..base.clone() }
+        let first = notes_of(Desk.run(Order.Save { holder: fab.clone(), places: [], token: .Some(Secret.new(TOKEN_WORK.clone())) })?)
+        assert first.len() == 1
+        assert first[0].contains("fabrikam and contoso")
+        assert !first[0].contains("sekret")
+        let second = notes_of(Desk.run(Order.Save { holder: fab, places: [], token: .Some(Secret.new("sekret-other")) })?)
+        assert second.is_empty()
+    }
+}
+
+test "a check of a PAT always reaches the server" {
+    let routes: Vec<Route> = [
+        Route { token: "", part: "contoso/_apis/connectionData", status: 200, body: identity_json("id", "a@x.com", "Ann") },
+        Route { token: "", part: "_apis/projects", status: 200, body: "{\"value\":[]}" },
+    ].to_vec()
+    provide { Web.Reuse, Web.Scripted(routes), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, Desk.Live("/app", .None) } {
+        let order1 = Order.Verify { org: "contoso", projects: Vec.new<str>(), token: .Some(Secret.new("tok")), expect: .None }
+        Desk.run(order1)?
+        let once = ScriptedWeb.urls().len()
+        let order2 = Order.Verify { org: "contoso", projects: Vec.new<str>(), token: .Some(Secret.new("tok")), expect: .None }
+        Desk.run(order2)?
+        assert once > 0
+        assert ScriptedWeb.urls().len() == 2 * once
+    }
+}
+
+test "a run takes the file lock of the book, and works again once it is released" {
+    provide { Web.Scripted(azure_routes()), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        std.sys.Fs.make_dir_all("/app")?
+        // The file that the Rust app locks, so that the two wait for each other.
+        let held = std.sys.Fs.open("/app/accounts.lock", .ReadWriteCreate)?
+        assert (try std.sys.Fs.lock(held, .Exclusive)) is .Ok(_)
+        let refused: Result<Done, Trouble> = try Desk.run(Order.Load)
+        if refused is .Err(t) {
+            assert t.cause.contains("cannot lock")
+        } else {
+            assert false
+        }
+        std.sys.Fs.close(held)?
+        let ok: Result<Done, Trouble> = try Desk.run(Order.Load)
+        assert ok is .Ok(_)
+    }
+}
+
+/// What the vault with room for one token still holds.
+pub shareable service OneVault {
+    fn kept() -> Vec<str>
+}
+
+/// A vault with room for one token: it refuses to save a second name.
+pub layer Vault.One: Vault, OneVault {
+    let state: std.sync.Mutex<VaultState> = std.sync.Mutex.new(VaultState { kept: [], locked: false })
+
+    fn read_secret(name: str) -> Option<Secret> fails { VaultError } { .None }
+
+    fn write_secret(name: str, secret: Secret) fails { VaultError } {
+        if (state.with { mut s => !s.kept.is_empty() }) { fail VaultError { reason: "the store is full" } }
+        state.with { mut s => s.kept.push(Kept { name: name.clone(), token: secret.clone() }) }
+    }
+
+    fn delete_secret(name: str) fails { VaultError } { state.with { mut s => s.kept.retain { k => k.name != name } } }
+
+    fn kept() -> Vec<str> {
+        let out: Vec<str> = []
+        state.with { mut s => for k in s.kept { out.push(k.name.clone()) } }
+        out
+    }
+}
+
+test "an import that cannot save a token takes back the ones it saved" {
+    provide { Web.Scripted(azure_routes()), Vault.One, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .Some("/old.json")) } {
+        std.sys.Fs.write("/old.json", std.bytes.of_str(OLD_TENANTS))?
+        let refused: Result<Done, Trouble> = try Desk.run(Order.Import)
+        if refused is .Err(t) {
+            assert t.cause == "The $STORE did not save the PAT: the store is full"
+            assert t.fix == "Unlock the $STORE and try again."
+        } else {
+            assert false
+        }
+        assert OneVault.kept().is_empty()
+    }
+}
+
+test "the credential store is named as the system names it" {
+    assert store_name(.MacOs) == "credential file"
+    assert store_name(.Windows) == "Windows Credential Manager"
+    assert store_name(.Linux) == "system keyring"
+    assert STORE == store_name(std.os.target())
+}

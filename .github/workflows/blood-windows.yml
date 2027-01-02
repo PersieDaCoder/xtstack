@@ -1,0 +1,119 @@
+# Builds and tests the Blood app (packages/) on Windows. It does not release anything.
+name: blood-windows
+
+on:
+  pull_request:
+    paths: ["packages/**", "workspace.blood", "package.lock", "scripts/install-blood.sh", ".github/workflows/blood-windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Keep the line ends of the repository
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        shell: bash
+        run: |
+          cygpath -w "$(scripts/install-blood.sh "$(cygpath "$RUNNER_TEMP")/blood")" >> "$GITHUB_PATH"
+          mkdir -p out
+      - name: Versions
+        run: |
+          blood --version
+          clang --version
+          (Get-Command lld-link.exe).Source
+      - name: Check
+        run: blood check
+      - name: Build the app and the CLI
+        if: ${{ !cancelled() }}
+        run: |
+          blood build app.main -o out\xtstack-gui.exe
+          if ($LASTEXITCODE -ne 0) { throw 'the app did not build' }
+          blood build xtcli.main -o out\xtstack.exe
+          if ($LASTEXITCODE -ne 0) { throw 'the CLI did not build' }
+      - name: Run the CLI
+        if: ${{ !cancelled() }}
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'cli'
+          New-Item -ItemType Directory -Force "$d\config", "$d\data" | Out-Null
+          foreach ($line in @('--version', '--json paths', 'config show', 'auth list', 'completions powershell')) {
+            $words = $line -split ' '
+            .\out\xtstack.exe --config-dir "$d\config" --data-dir "$d\data" @words | Select-Object -First 12
+            if ($LASTEXITCODE -ne 0) { throw "'$line' ended with $LASTEXITCODE" }
+          }
+      - name: Open the demo window
+        if: ${{ !cancelled() }}
+        run: |
+          # Like an installed copy: a path with a space, the fonts next to the program, and another working folder.
+          $home2 = Join-Path $env:RUNNER_TEMP 'Program Files\XTStack'
+          New-Item -ItemType Directory -Force $home2 | Out-Null
+          Copy-Item .\out\xtstack-gui.exe (Join-Path $home2 'XTStack.exe')
+          Copy-Item -Recurse .\packages\kit\fonts (Join-Path $home2 'fonts')
+          $run = Start-Process (Join-Path $home2 'XTStack.exe') -WorkingDirectory $env:RUNNER_TEMP -ArgumentList '--demo' -PassThru -RedirectStandardError out\demo.err -RedirectStandardOutput out\demo.out
+          try {
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Date) -lt $deadline) {
+              $run.Refresh()
+              if ($run.HasExited) { Get-Content out\demo.err, out\demo.out; throw "the app stopped with $($run.ExitCode)" }
+              if ($run.MainWindowHandle -ne 0) { break }
+              Start-Sleep 1
+            }
+            if ($run.MainWindowHandle -eq 0) { throw 'no window' }
+            Start-Sleep 10
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $shot = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($shot).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $shot.Save((Join-Path (Get-Location) 'out\demo.png'))
+            if ($run.HasExited) { throw "the app stopped with $($run.ExitCode)" }
+            "window: $($run.MainWindowTitle)"
+            # The CLI must reach the window through its named pipe.
+            # The demo does not let agents move it, so this refusal is the reply of a window that works.
+            $said = (.\out\xtstack.exe gui --demo state 2>&1 | Out-String)
+            $said
+            if ($said -notmatch 'Agents cannot move this window') {
+              $run.Refresh()
+              $before = $run.TotalProcessorTime.TotalMilliseconds
+              Start-Sleep 3
+              $run.Refresh()
+              "responding: $($run.Responding), processor time in 3 s: $($run.TotalProcessorTime.TotalMilliseconds - $before) ms, threads: $($run.Threads.Count)"
+              $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+              if (Test-Path $cdb) {
+                $look = Start-Process $cdb -ArgumentList "-pv -p $($run.Id) -y srv*$env:RUNNER_TEMP\sym*https://msdl.microsoft.com/download/symbols -c `"~*k 40;!runaway;qd`"" -PassThru -NoNewWindow -RedirectStandardOutput out\stacks.txt
+                if (-not $look.WaitForExit(180000)) { $look.Kill() }
+                Get-Content out\stacks.txt
+              } else { 'no debugger on this machine' }
+              throw 'the window did not answer the CLI'
+            }
+            $global:LASTEXITCODE = 0
+          } finally {
+            if (-not $run.HasExited) { Stop-Process -Id $run.Id -Force }
+          }
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: |
+          blood test --timeout 500 2>&1 | Tee-Object out\test.log
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xtstack-blood-windows
+          path: out/
+          retention-days: 7
+          if-no-files-found: warn

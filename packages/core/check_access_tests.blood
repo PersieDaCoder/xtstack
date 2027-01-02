@@ -1,0 +1,67 @@
+namespace core
+
+priv struct MeetState { arrived: u64 = 0, gave_up: bool = false }
+
+/// What the tests ask this web afterwards.
+pub shareable service MeetWeb {
+    fn met() -> bool
+}
+
+/// A web where the requests with `part` in the address wait, for a short time, for three of them to be under way.
+/// They met when there were three and none of them gave up the wait.
+pub layer Web.Meet(move part: str): Web, MeetWeb needs { std.sys.Clock } {
+    let state: std.sync.Mutex<MeetState> = std.sync.Mutex.new(MeetState {})
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        if request.url.contains(part) {
+            state.with { mut s => s.arrived += 1 }
+            let tries: u64 = 0
+            while tries < 100 && !(state.with { mut s => s.arrived >= 3 }) {
+                std.time.sleep(std.time.millis(5))
+                tries += 1
+            }
+            state.with { mut s => if s.arrived < 3 { s.gave_up = true } }
+        }
+        let body = if request.url.contains("_apis/connectionData") {
+            "{\"authenticatedUser\":{\"id\":\"id\",\"providerDisplayName\":\"Ann\"}}"
+        } else if request.url.contains("/Beta/_apis/git/pullrequests") {
+            "{\"value\":[]}"
+        } else {
+            "{\"value\":[{\"name\":\"Alpha\"}]}"
+        }
+        HttpResponse { status: 200, content_type: "application/json", body: std.bytes.of_str(body) }
+    }
+
+    fn pause(seconds: u64) {}
+
+    fn met() -> bool { state.with { mut s => s.arrived >= 3 && !s.gave_up } }
+}
+
+test "the projects of a PAT are tested at the same time, in their order" {
+    provide { Web.Meet("_apis/wit/wiql"), std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let verdict = verify_with("contoso", Secret.new("tok"), ["Gamma", "Alpha", "Beta"])?
+        assert MeetWeb.met()
+        let tested: Vec<str> = []
+        for a in verdict.access { tested.push(a.project.clone()) }
+        assert tested == ["Gamma", "Alpha", "Beta"]
+    }
+}
+
+test "the search for busy projects asks them at the same time and keeps their order" {
+    provide { Web.Meet("_apis/git/pullrequests"), std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let busy = projects_with_pull_requests("contoso", Secret.new("tok"), ["Gamma", "Beta", "Alpha"], ["id"])
+        assert MeetWeb.met()
+        assert busy == ["Gamma", "Alpha"]
+    }
+}
+
+test "a busy project is not asked again" {
+    let routes: Vec<FakeRoute> = [
+        FakeRoute { part: "_apis/connectionData", reply: FakeReply { body: "{\"authenticatedUser\":{\"id\":\"id\",\"providerDisplayName\":\"Ann\"}}" } },
+        FakeRoute { part: "_apis/git/pullrequests", reply: FakeReply { body: "{\"value\":[{\"pullRequestId\":1}]}" } },
+    ]
+    provide { Web.Fake([], routes), std.tasks.Tasks.Deterministic } {
+        assert projects_with_pull_requests("contoso", Secret.new("tok"), ["Alpha"], ["a", "b"]) == ["Alpha"]
+        assert FakeWeb.asked().len() == 2
+    }
+}

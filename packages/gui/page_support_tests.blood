@@ -1,0 +1,222 @@
+/// A window without a screen: the tests press keys and buttons of the real view and read what it shows.
+namespace gui
+
+/// The state, and all that it asked for.
+pub struct Seat { pub app: App, pub tx: Tx = Tx {}, pub draw: fn(App, mut ui.View<Msg>) -> () }
+
+pub fn seat_draw(seat: Seat, mut v: ui.View<Msg>) {
+    let draw = seat.draw
+    draw(seat.app, mut v)
+}
+
+pub fn seat_on(mut seat: Seat, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on_msg(mut seat.app, msg, mut seat.tx)
+    cmds
+}
+
+pub struct Page { pub seat: Seat, pub scene: ui.Scene<Msg>, pub shell: ui.FakeShell }
+
+/// The writes that the window asked for.
+pub fn Page.writes(page: Page) -> Vec<core.Write> {
+    let out: Vec<core.Write> = []
+    for effect in page.seat.tx.effects {
+        if effect is .Write { write, .. } { out.push(write.clone()) }
+    }
+    out
+}
+
+pub fn Page.sized(move app: App, w: f32, h: f32) -> Page { Page.of(app, w, h, draw_app) }
+
+/// A page that shows one view and not the whole window.
+pub fn Page.of(move app: App, w: f32, h: f32, draw: fn(App, mut ui.View<Msg>) -> ()) -> Page {
+    let scene = ui.Scene.open<Msg>(2048u64, w, h)
+    scene.prefer(.Instant)
+    let page = Page { seat: Seat { app, draw }, scene, shell: ui.FakeShell {} }
+    page.seat.app.window = w
+    page.settle()
+    page
+}
+
+pub fn Page.new(move app: App) -> Page { Page.sized(app, WINDOW_W, WINDOW_H) }
+
+/// Draws, then does what the state asked of the window, until nothing is left. Timers do not run: see `Page.later`.
+pub fn Page.settle(mut p: Page) {
+    for _ in 0..8 {
+        p.scene.invalidate()
+        let _ = p.scene.step_with(p.seat, mut p.shell, ui.OutlineText {}, seat_draw)
+        // The window loads the fonts of the samples after a frame. Here nothing loads, so they only leave the list.
+        if after_frame(mut p.seat.app, p.scene) {
+            let _ = p.seat.app.take_samples()
+            continue
+        }
+        let key: Option<str> = p.wanted_focus()
+        if key is .Some(name) {
+            if find_key(p.scene.slab.v.decl, name) is .Some(at) {
+                let id = p.scene.slab.v.decl.id[at]
+                p.scene.input_with(mut p.seat, ui.Input.Focus { id }, seat_draw, seat_on)
+            }
+        } else {
+            return
+        }
+    }
+}
+
+/// Takes the next `Focus` out of what the window must do. The other acts stay for the test to read.
+priv fn Page.wanted_focus(mut p: Page) -> Option<str> {
+    let rest: Vec<WindowAct> = []
+    let found: Option<str> = .None
+    let acts = move p.seat.tx.window
+    p.seat.tx.window = []
+    for act in move acts {
+        match move act {
+            .Focus(key) => found = .Some(key),
+            .Copy(text) => p.scene.clipboard = text,
+            .Paste(pad) => p.seat.app.paste_pad(pad, Pasted { text: p.scene.clipboard.clone() }, mut p.seat.tx),
+            .PasteForm(key) => p.seat.app.paste_form(key, Pasted { text: p.scene.clipboard.clone() }, mut p.seat.tx),
+            other => rest.push(move other),
+        }
+    }
+    p.seat.tx.window = rest
+    found
+}
+
+/// Gives a message to the state, as the hub does with an answer.
+pub fn Page.send(mut p: Page, move msg: Msg) {
+    on_msg(mut p.seat.app, msg, mut p.seat.tx)
+    p.settle()
+}
+
+/// Runs the timers that the state asked for, one time.
+pub fn Page.later(mut p: Page) {
+    let acts = move p.seat.tx.window
+    p.seat.tx.window = []
+    for act in move acts {
+        match move act {
+            .After { msg, .. } => on_msg(mut p.seat.app, msg, mut p.seat.tx),
+            other => p.seat.tx.window.push(move other),
+        }
+    }
+    p.settle()
+}
+
+priv fn Page.input(mut p: Page, ev: ui.Input) {
+    p.seat.tx.typing = p.typing()
+    p.seat.tx.within = keys_with_focus(p.seat.app, p.scene.slab.v.decl, p.scene.focused())
+    p.seat.tx.keyboard = ev is .Key { .. }
+    p.scene.input_with(mut p.seat, ev, seat_draw, seat_on)
+}
+
+/// A text field has the keyboard.
+pub fn Page.typing(p: Page) -> bool { p.scene.field_route(p.scene.focused()) is .Some(_) }
+
+priv fn Page.at(p: Page, key: str) -> u64 {
+    match find_key(p.scene.slab.v.decl, key) {
+        .Some(at) => at,
+        .None => {
+            // The next line stops the test: a press on nothing is a mistake in the test or a lost element.
+            dbg("no element $key")
+            p.scene.slab.v.decl.id.len()
+        },
+    }
+}
+
+/// Where the element is on the screen.
+pub fn Page.rect(p: Page, key: str) -> ui.Rect {
+    p.scene.rect_of(p.scene.slab.v.decl.id[p.at(key)]) ?? ui.Rect.zero()
+}
+
+pub fn Page.has(p: Page, key: str) -> bool { find_key(p.scene.slab.v.decl, key) is .Some(_) }
+
+/// Presses the middle of the element with the pointer. A cover above it takes the press, as on the real screen.
+pub fn Page.click(mut p: Page, key: str) {
+    let r = p.rect(key)
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    p.input(ui.Input.Move { x, y })
+    p.input(ui.Input.Down { x, y })
+    p.input(ui.Input.Up { x, y })
+    p.settle()
+}
+
+/// Takes the middle of the element and moves the pointer `dx` to the side in two steps. The button stays down: see `Page.let_go`.
+pub fn Page.pull(mut p: Page, key: str, dx: f32) {
+    let r = p.rect(key)
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    p.input(ui.Input.Move { x, y })
+    p.input(ui.Input.Down { x, y })
+    p.settle()
+    for part in [0.5f32, 1.0] {
+        p.input(ui.Input.Move { x: x + dx * part, y })
+        p.settle()
+    }
+}
+
+/// Releases the button at `dx` from the middle that the element had before the pull.
+pub fn Page.let_go(mut p: Page, from: ui.Rect, dx: f32) {
+    p.input(ui.Input.Up { x: from.x + from.w / 2.0 + dx, y: from.y + from.h / 2.0 })
+    p.settle()
+}
+
+/// Drags the element `dx` to the side and lets go.
+pub fn Page.drag(mut p: Page, key: str, dx: f32) {
+    let from = p.rect(key)
+    p.pull(key, dx)
+    p.let_go(from, dx)
+}
+
+pub fn Page.press(mut p: Page, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    p.input(ui.Input.Key { key, mods })
+    p.settle()
+}
+
+pub fn Page.cmd(mut p: Page, key: ui.KeyIn) { p.press(key, ui.Mods { cmd: true }) }
+
+/// Types into the field with the keyboard.
+pub fn Page.typed(mut p: Page, text: str) {
+    p.input(ui.Input.Commit { text: text.clone() })
+    p.settle()
+}
+
+pub fn Page.focused(p: Page, key: str) -> bool {
+    match find_key(p.scene.slab.v.decl, key) {
+        .Some(at) => p.scene.focused() == p.scene.slab.v.decl.id[at],
+        .None => false,
+    }
+}
+
+pub fn Page.disabled(p: Page, key: str) -> bool {
+    match p.scene.a11y.node(p.scene.slab.v.decl.id[p.at(key)]) {
+        .Some(n) => (n.flags & ui.DISABLED) != 0u8,
+        .None => false,
+    }
+}
+
+/// What a screen reader says for the element.
+pub fn Page.label(p: Page, key: str) -> str { p.scene.a11y.speak(p.scene.slab.v.decl.id[p.at(key)]) }
+
+priv fn shown_texts(d: ui.engine.Decl, from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..to {
+        let (at, len) = (d.text_at[i].to_u64(), d.text_len[i].to_u64())
+        if len > 0 {
+            out.push(std.text.from_utf8_lossy(d.bytes.view_of()[at..at + len]))
+        }
+    }
+    out
+}
+
+/// Every text under the element, one on each line.
+pub fn Page.under(p: Page, key: str) -> str {
+    let at = p.at(key)
+    std.text.join(shown_texts(p.scene.slab.v.decl, at, p.scene.slab.v.decl.end[at].to_u64()), "\n")
+}
+
+pub fn Page.says(p: Page, text: str) -> bool {
+    for t in shown_texts(p.scene.slab.v.decl, 0, p.scene.slab.v.decl.id.len()) {
+        if t.contains(text) { return true }
+    }
+    false
+}
+
+pub fn App.is_me(s: App, name: str) -> bool {
+    !name.is_empty() && s.accounts.any({ a => a.display_name == name || core.same_text(a.sign_in_name, name) })
+}

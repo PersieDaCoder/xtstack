@@ -1,0 +1,443 @@
+namespace xtcli
+
+// The write halves of the `item` commands: create, update, comment, edit and delete a comment, delete, restore, attach
+// and download. Their argument types are in cmd_items.blood. Each check runs before the request, in the order of the
+// Rust app.
+
+/// The field name as the command line takes it: the short names of the app, else the name as typed.
+priv fn ite_canonical_field(name: str) -> str {
+    let lower: str = name.trim().lower()
+    match lower {
+        "title" => core.FIELD_TITLE,
+        "state" => core.FIELD_STATE,
+        "assignee" | "assignedto" | "assigned_to" => core.FIELD_ASSIGNEE,
+        "area" | "areapath" | "area_path" => core.FIELD_AREA,
+        "iteration" | "iterationpath" | "iteration_path" => core.FIELD_ITERATION,
+        "tags" => core.FIELD_TAGS,
+        "description" => core.FIELD_DESCRIPTION,
+        "acceptance" | "acceptancecriteria" | "acceptance_criteria" => core.FIELD_CRITERIA,
+        "repro" | "reprosteps" | "repro_steps" => core.FIELD_REPRO,
+        "priority" => core.FIELD_PRIORITY,
+        "severity" => core.FIELD_SEVERITY,
+        "activity" => core.FIELD_ACTIVITY,
+        "estimate" | "originalestimate" => core.FIELD_ESTIMATE,
+        "remaining" | "remainingwork" => core.FIELD_REMAINING,
+        "completed" | "completedwork" => core.FIELD_COMPLETED,
+        "start" | "startdate" => core.FIELD_START,
+        "finish" | "finishdate" => core.FIELD_FINISH,
+        _ => name.clone(),
+    }
+}
+
+/// An unsigned number of the command line, or nothing when the text is not one.
+priv fn ite_u32(text: str) -> Option<u32> {
+    let digits: str = if text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    let n: Option<u64> = try std.num.parse_u64(digits)
+    match n {
+        .Some(v) => if v <= 4294967295 { .Some(v.to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+/// The text of a work item write that the plan refuses.
+priv fn ite_plan_problem(e: core.PlanError) -> core.Problem {
+    core.Problem { text: write_error(core.WriteError.Plan(e.clone())) }
+}
+
+/// Sends one write, and gives its receipt or the text of its error.
+priv fn ite_send(c: Context, change: core.Write) -> core.Receipt needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { core.Problem } {
+    let attempt: Result<core.Receipt, core.WriteError> = try c.write(change)
+    match attempt {
+        .Ok(receipt) => receipt,
+        .Err(e) => fail core.Problem { text: write_error(e) },
+    }
+}
+
+/// The form of an item: its fields, comments and files.
+priv fn ite_form(c: Context, item: core.WorkItem) -> core.ItemForm needs { core.Desk, core.Connector } fails { core.Problem } {
+    match c.read(core.Read.Form(item.reference()))? {
+        core.Data.Form(found) => found,
+        _ => fail core.Problem { text: "the work item form could not be read" },
+    }
+}
+
+/// The text of standard input, up to its end.
+priv fn ite_read_stdin() -> str needs { std.sys.Stdio } fails { core.Problem, std.sys.IoError } {
+    let bytes: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    bytes.to_str() catch { _ => fail core.Problem { text: "stream did not contain valid UTF-8" } }
+}
+
+/// A person that a name or an address names: one of the people of the project, else an address with an @.
+pub fn resolve_person(c: Context, place: core.Project, wanted_text: str) -> Option<core.Person> needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let wanted: str = wanted_text.trim()
+    if wanted.is_empty() {
+        return .None
+    }
+    let attempt: Result<core.Data, core.Problem> = try c.read(core.Read.People { place: place.clone(), wanted: wanted.clone() })
+    if attempt is .Ok(core.Data.People(people)) {
+        for person in people {
+            if std.text.eq_ignore_ascii_case(person.unique, wanted) || std.text.eq_ignore_ascii_case(person.name, wanted) {
+                return .Some(person.clone())
+            }
+        }
+    }
+    if wanted.contains("@") {
+        return .Some(core.Person { id: "", name: wanted.clone(), unique: wanted.clone() })
+    }
+    fail core.Problem { text: "no person matches ${wanted}; pass an email address from `xtstack meta people`" }
+}
+
+/// One edit of `FIELD=VALUE`, checked by the kind of its field.
+priv fn ite_field_edit(c: Context, place: core.Project, raw: str) -> core.FieldEdit needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let at: u64 = raw.find("=") catch { _ => fail core.Problem { text: "field value must be FIELD=VALUE: ${raw}" } }
+    let name: str = ite_canonical_field(raw[0..at].clone())
+    let value: str = raw[at + 1..raw.len()].trim()
+    if std.text.eq_ignore_ascii_case(name, core.FIELD_ASSIGNEE) {
+        let person: Option<core.Person> = resolve_person(c, place.clone(), value.clone())?
+        return core.FieldEdit.assignee(person)
+    }
+    if std.text.eq_ignore_ascii_case(name, core.FIELD_TAGS) {
+        let tags: Vec<str> = []
+        for semi in value.split(";") {
+            for part in semi.split(",") {
+                if part.trim().len() > 0 { tags.push(part.trim().clone()) }
+            }
+        }
+        return core.FieldEdit.tags(tags)
+    }
+    if name.eq_ignore_ascii_case(core.FIELD_DESCRIPTION) || name.eq_ignore_ascii_case(core.FIELD_CRITERIA) || name.eq_ignore_ascii_case(core.FIELD_REPRO) {
+        return core.FieldEdit.html(name.clone(), ite_html_of(place.org.clone(), value.clone())?)
+    }
+    if name.eq_ignore_ascii_case(core.FIELD_PRIORITY) {
+        let number: f64 = std.num.parse_f64(value) catch { _ => fail core.Problem { text: "${name} needs a number" } }
+        return core.FieldEdit.new(name.clone(), .Some(core.FieldValue.Number(number)))
+    }
+    if name.eq_ignore_ascii_case(core.FIELD_ESTIMATE) || name.eq_ignore_ascii_case(core.FIELD_REMAINING) || name.eq_ignore_ascii_case(core.FIELD_COMPLETED) {
+        if value.is_empty() {
+            return core.FieldEdit.new(name.clone(), .None)
+        }
+        let hours: core.Hours = match core.Hours.parse(value) {
+            .Some(h) => h,
+            .None => fail core.Problem { text: "${name} needs hours (for example 4 or 2.5)" },
+        }
+        return core.FieldEdit.hours(name.clone(), .Some(hours))
+    }
+    if name.eq_ignore_ascii_case(core.FIELD_START) || name.eq_ignore_ascii_case(core.FIELD_FINISH) {
+        if value.is_empty() {
+            return core.FieldEdit.new(name.clone(), .None)
+        }
+        let day: core.Day = match core.Day.from_iso(value) {
+            .Some(d) => d,
+            .None => fail core.Problem { text: "${name} needs a date (YYYY-MM-DD)" },
+        }
+        return core.FieldEdit.day(name.clone(), .Some(day))
+    }
+    core.FieldEdit.text(name.clone(), value.clone())
+}
+
+/// A link of `REL:ID`: a parent, or a link of another kind to an item.
+priv fn ite_link_edit(raw: str) -> core.LinkEdit fails { core.Problem } {
+    let at: u64 = raw.find(":") catch { _ => fail core.Problem { text: "link must be REL:ID: ${raw}" } }
+    let value: str = raw[at + 1..raw.len()].clone()
+    let id: u32 = match ite_u32(value.clone()) {
+        .Some(n) => n,
+        .None => fail core.Problem { text: "link ID is not a number: ${value}" },
+    }
+    let rel: str = raw[0..at].lower()
+    match rel {
+        "parent" => core.LinkEdit.Parent(.Some(id)),
+        "related" => core.LinkEdit.Item { rel: core.ItemRel.Related, id: id },
+        "child" => core.LinkEdit.Item { rel: core.ItemRel.Child, id: id },
+        "predecessor" => core.LinkEdit.Item { rel: core.ItemRel.Predecessor, id: id },
+        "successor" => core.LinkEdit.Item { rel: core.ItemRel.Successor, id: id },
+        "duplicate" => core.LinkEdit.Item { rel: core.ItemRel.Duplicate, id: id },
+        "duplicate-of" | "duplicateof" => core.LinkEdit.Item { rel: core.ItemRel.DuplicateOf, id: id },
+        _ => fail core.Problem { text: "unknown link relation ${rel}" },
+    }
+}
+
+/// The HTML of typed text for a field: the same rule as the text of the comments and descriptions.
+priv fn ite_html_of(org: str, text: str) -> str fails { core.Problem } {
+    html_from_text(org, text)?
+}
+
+/// The text of a description: the text, or the file, and one of them is required.
+priv fn ite_description(text: Option<str>, file: Option<std.path.OsPath>) -> str needs { std.sys.Fs } fails { core.Problem } {
+    if file is .Some(path) {
+        return read_text_file(path)?
+    }
+    match text {
+        .Some(value) => value.clone(),
+        .None => fail core.Problem { text: "a description is required (--description or --description-file)" },
+    }
+}
+
+/// The text of a comment: the text, the file, or else standard input.
+priv fn ite_comment_text(text: Option<str>, file: Option<std.path.OsPath>) -> str needs { std.sys.Fs, std.sys.Stdio } fails { core.Problem, std.sys.IoError } {
+    if file is .Some(path) {
+        return read_text_file(path)?
+    }
+    match text {
+        .Some(value) => value.clone(),
+        .None => ite_read_stdin()?,
+    }
+}
+
+/// `item create`: a new item of the type, with its fields, links and description. A dry run prints the item.
+pub fn item_create(c: Context, kind: str, title: str, description: Option<str>, description_file: Option<std.path.OsPath>, parent: Option<u32>, assignee: Option<str>, acceptance: Option<str>, estimate: Option<str>, fields: Vec<str>, hyperlink: Vec<str>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = c.write_place(false)?
+    let body: str = ite_description(description, description_file)?
+    let edits: Vec<core.FieldEdit> = []
+    if acceptance is .Some(text) {
+        edits.push(core.FieldEdit.html(core.FIELD_CRITERIA, ite_html_of(place.org.clone(), text.clone())?))
+    }
+    if estimate is .Some(text) {
+        let hours: core.Hours = match core.Hours.parse(text) {
+            .Some(h) => h,
+            .None => fail core.Problem { text: "--estimate needs hours" },
+        }
+        edits.push(core.FieldEdit.hours(core.FIELD_ESTIMATE, .Some(hours)))
+    }
+    if assignee is .Some(text) {
+        edits.push(core.FieldEdit.assignee(resolve_person(c, place.clone(), text.clone())?))
+    }
+    for raw in fields {
+        edits.push(ite_field_edit(c, place, raw)?)
+    }
+    let links: Vec<core.LinkEdit> = []
+    for url in hyperlink {
+        links.push(core.LinkEdit.Web { url: url.clone(), comment: "" })
+    }
+    let item: core.NewItem = core.NewItem { kind: kind.clone(), title: title.clone(), description: ite_html_of(place.org.clone(), body)?, edits: edits, parent: parent, links: links }
+    core.NewItem.check(item.clone()) catch { e => fail ite_plan_problem(e) }
+    if c.format.json && c.options.dry_run {
+        Format.value_text(c.format, "{\"dry_run\":true,\"item\":${std.json.encode(item)},\"writing_as\":${std.json.encode(place.account.clone())}}")?
+        return
+    }
+    Format.line(c.format, "Creating ${item.kind} \"${item.title}\" in ${place.org}/${place.project} as ${place.account}")?
+    if !c.confirm("Create this work item.")? {
+        return
+    }
+    let receipt: core.Receipt = ite_send(c, core.Write.Create { place: place.clone(), items: [item], before: [] })?
+    write_ok(c, receipt)?
+}
+
+/// `item update`: the changes of the fields, the state, the assignee and the links of an item, checked against its
+/// form before the request. A dry run prints the review.
+pub fn item_update(c: Context, id: str, title: Option<str>, state: Option<str>, assignee: Option<str>, fields: Vec<str>, parent: Option<u32>, no_parent: bool, hyperlink: Vec<str>, link: Vec<str>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, id)?
+    let form: core.ItemForm = ite_form(c, item)?
+    let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
+    let read_place: core.Project = core.Project { org: item.org.clone(), project: item.project.clone(), account: item.account.clone() }
+    let patch: core.ItemPatch = core.ItemPatch.new(form.item.clone(), place.account.clone())
+    if title is .Some(text) {
+        patch = patch.with(core.FieldEdit.text(core.FIELD_TITLE, text.clone()))
+    }
+    if state is .Some(text) {
+        patch = patch.with(core.FieldEdit.text(core.FIELD_STATE, text.clone()))
+    }
+    if assignee is .Some(text) {
+        patch = patch.with(core.FieldEdit.assignee(resolve_person(c, read_place.clone(), text.clone())?))
+    }
+    for raw in fields {
+        patch = patch.with(ite_field_edit(c, read_place, raw)?)
+    }
+    if parent is .Some(value) {
+        patch = patch.link(core.LinkEdit.Parent(.Some(value)))
+    }
+    if no_parent {
+        patch = patch.link(core.LinkEdit.Parent(.None))
+    }
+    for raw in link {
+        patch = patch.link(ite_link_edit(raw.clone())?)
+    }
+    for url in hyperlink {
+        patch = patch.link(core.LinkEdit.Web { url: url.clone(), comment: "" })
+    }
+    let checked: Result<Vec<core.ReviewRow>, core.PlanError> = try patch.check(form.clone())
+    let review: Vec<core.ReviewRow> = match checked {
+        .Ok(rows) => rows,
+        .Err(e) => fail ite_plan_problem(e),
+    }
+    if c.format.json && c.options.dry_run {
+        let rows: Vec<str> = []
+        for row in review {
+            rows.push("{\"field\":${std.json.encode(row.name.clone())},\"new\":${std.json.encode(row.new.clone())},\"old\":${std.json.encode(row.old.clone())}}")
+        }
+        Format.value_text(c.format, "{\"dry_run\":true,\"review\":[${std.text.join(rows, ",")}],\"writing_as\":${std.json.encode(place.account.clone())}}")?
+        return
+    }
+    Format.line(c.format, "Writing as ${place.account} to ${place.org}")?
+    for row in review {
+        Format.line(c.format, "  ${row.name}: ${row.old} -> ${row.new}")?
+    }
+    if !c.confirm("Apply this update.")? {
+        return
+    }
+    let receipt: core.Receipt = ite_send(c, core.Write.Update(patch))?
+    write_ok(c, receipt)?
+}
+
+/// `item comment`: a comment with the text, the file or standard input. Its HTML is checked before the request.
+pub fn item_comment(c: Context, id: str, text: Option<str>, text_file: Option<std.path.OsPath>, as_html: bool) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, id)?
+    let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
+    let typed: str = ite_comment_text(text, text_file)?
+    let html: str = if as_html { typed.clone() } else { ite_html_of(place.org.clone(), typed)? }
+    if html.trim().is_empty() {
+        fail core.Problem { text: "the comment is empty" }
+    }
+    Format.line(c.format, "Comment on item ${item.id} as ${place.account} to ${place.org}")?
+    if !c.confirm("Post this comment.")? {
+        return
+    }
+    let receipt: core.Receipt = ite_send(c, core.Write.Comment { spot: core.Spot { place: place.clone(), id: item.id }, html: html })?
+    write_ok(c, receipt)?
+}
+
+/// `item edit-comment`: a new text for a comment of the writing account. The comment must be on the item.
+pub fn item_edit_comment(c: Context, id: str, comment_id: u32, text: Option<str>, text_file: Option<std.path.OsPath>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, id)?
+    let form: core.ItemForm = ite_form(c, item)?
+    let existing: Option<core.ItemComment> = .None
+    for found in form.comments {
+        if found.id == comment_id && existing.is_none() {
+            existing = .Some(found.clone())
+        }
+    }
+    let old: core.ItemComment = match existing {
+        .Some(found) => found,
+        .None => fail core.Problem { text: "comment ${comment_id} was not found on item ${item.id}" },
+    }
+    let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
+    let html: str = ite_html_of(place.org.clone(), ite_comment_text(text, text_file)?)?
+    Format.line(c.format, "Edit comment ${comment_id} on item ${item.id} as ${place.account}")?
+    if !c.confirm("Save this comment edit.")? {
+        return
+    }
+    let receipt: core.Receipt = ite_send(c, core.Write.EditComment { spot: core.Spot { place: place.clone(), id: item.id }, comment: comment_id, version: old.version, html: html })?
+    write_ok(c, receipt)?
+}
+
+/// `item delete-comment`: removes a comment of the writing account.
+pub fn item_delete_comment(c: Context, id: str, comment_id: u32) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, id)?
+    let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
+    Format.line(c.format, "Delete comment ${comment_id} on item ${item.id} as ${place.account}")?
+    if !c.confirm("Delete this comment.")? {
+        return
+    }
+    let receipt: core.Receipt = ite_send(c, core.Write.DeleteComment { spot: core.Spot { place: place.clone(), id: item.id }, comment: comment_id })?
+    write_ok(c, receipt)?
+}
+
+/// `item delete`: moves an item to the Recycle Bin. The --confirm value must be the ID; a dry run only shows it.
+pub fn item_delete(c: Context, id: str, typed_id: Option<u32>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, id)?
+    let confirmed: bool = typed_id == .Some(item.id)
+    if !c.options.dry_run && !confirmed {
+        fail core.Problem { text: "deletion needs --confirm ${item.id}" }
+    }
+    let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
+    Format.line(c.format, "Delete item ${item.id} \"${item.title}\" from ${item.org}/${item.project} to the Recycle Bin as ${place.account}")?
+    if !confirmed {
+        return
+    }
+    if !c.confirm("Delete this work item.")? {
+        return
+    }
+    let receipt: core.Receipt = ite_send(c, core.Write.Delete { spot: core.Spot { place: place.clone(), id: item.id }, rev: item.rev, typed: typed_id.unwrap_or(0) })?
+    write_ok(c, receipt)?
+}
+
+/// `item restore`: takes an item back from the Recycle Bin. A deleted item may be out of the lists, so a number
+/// is taken with the organization and the project of this run.
+pub fn item_restore(c: Context, id: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let found: Result<core.WorkItem, core.Problem> = try item_resolve(c, id)
+    let (org, project, id): (str, str, u32) = match found {
+        .Ok(value) => (value.org.clone(), value.project.clone(), value.id),
+        .Err(_) => {
+            let number: u32 = match ite_u32(id.clone()) {
+                .Some(n) => n,
+                .None => fail core.Problem { text: "restore needs a numeric ID" },
+            }
+            let org: str = c.org()?
+            let project: str = c.project(org.clone())?
+            (org, project, number)
+        },
+    }
+    let place: core.Project = c.write_place_for(org.clone(), project.clone(), false)?
+    Format.line(c.format, "Restore item ${id} in ${org}/${project} as ${place.account}")?
+    if !c.confirm("Restore this work item.")? {
+        return
+    }
+    let receipt: core.Receipt = ite_send(c, core.Write.Restore(core.Spot { place: place.clone(), id: id }))?
+    write_ok(c, receipt)?
+}
+
+/// `item attach`: uploads each file and attaches it to the item. Every file is read before the first line is printed.
+pub fn item_attach(c: Context, id: str, files: Vec<std.path.OsPath>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, id)?
+    let form: core.ItemForm = ite_form(c, item)?
+    let place: core.Project = c.write_place_for(item.org.clone(), item.project.clone(), false)?
+    let uploads: Vec<core.Upload> = []
+    for path in files {
+        let shown: str = path.display_safe()
+        let bytes: Vec<u8> = read_bytes_file(path.clone())?
+        let name: str = std.path.file_name_in(std.path.host_flavor(), shown.clone()) catch { _ => fail core.Problem { text: "${shown} has no file name" } }
+        uploads.push(core.Upload { name: name, bytes: bytes, url: .None })
+    }
+    for file in uploads {
+        Format.line(c.format, "Attach ${file.name} (${file.bytes.len()} bytes)")?
+    }
+    Format.line(c.format, "Attaching to item ${item.id} as ${place.account}")?
+    if !c.confirm("Attach these files.")? {
+        return
+    }
+    let receipt: core.Receipt = ite_send(c, core.Write.AttachFiles { spot: core.Spot { place: place.clone(), id: item.id }, rev: form.item.rev, files: uploads })?
+    write_ok(c, receipt)?
+}
+
+/// `item download`: one attachment, to a file (--out) or as JSON with base64, or else to standard output.
+pub fn item_download(c: Context, id: str, name: Option<str>, out: Option<std.path.OsPath>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let item: core.WorkItem = item_resolve(c, id)?
+    let form: core.ItemForm = ite_form(c, item)?
+    let file: core.FileRef = if name is .Some(wanted) {
+        let hit: Option<core.FileRef> = .None
+        for f in form.files {
+            if hit.is_none() && std.text.eq_ignore_ascii_case(f.name, wanted) {
+                hit = .Some(f.clone())
+            }
+        }
+        match hit {
+            .Some(f) => f,
+            .None => fail core.Problem { text: "item ${item.id} has no attachment named ${wanted}" },
+        }
+    } else if form.files.len() == 1 {
+        form.files[0].clone()
+    } else if form.files.is_empty() {
+        fail core.Problem { text: "item ${item.id} has no attachments" }
+    } else {
+        fail core.Problem { text: "the item has several attachments; pass --name" }
+    }
+    let place: core.Project = core.Project { org: item.org.clone(), project: item.project.clone(), account: item.account.clone() }
+    let found: core.Data = c.read(core.Read.File { place: place, url: file.url.clone(), max_bytes: core.FILE_LIMIT })?
+    let bytes: Vec<u8> = match found {
+        core.Data.File(got) => got,
+        _ => fail core.Problem { text: "unexpected file reply" },
+    }
+    if out is .Some(path) {
+        let shown: str = path.display_safe()
+        write_output_file(path.clone(), bytes.view_of())?
+        if c.format.json {
+            Format.value_text(c.format, "{\"bytes\":${bytes.len()},\"item\":${item.id},\"name\":${std.json.encode(file.name.clone())},\"path\":${std.json.encode(shown.clone())}}")?
+        } else {
+            Format.line(c.format, "Downloaded ${file.name} to ${shown}")?
+        }
+    } else if c.format.json {
+        let encoded: str = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+        Format.value_text(c.format, "{\"bytes\":${bytes.len()},\"content_base64\":\"${encoded}\",\"item\":${item.id},\"name\":${std.json.encode(file.name.clone())}}")?
+    } else {
+        std.sys.Stdio.write_out(bytes.view_of())?
+    }
+}

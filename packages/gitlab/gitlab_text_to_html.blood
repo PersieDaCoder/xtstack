@@ -1,0 +1,193 @@
+namespace gitlab
+
+// Rendering of the parsed Markdown as HTML, and the two conversions. Split from gitlab_text.blood.
+
+/// The HTML of the pieces of a line.
+pub fn tx_line_html(line: [Inline]) -> str {
+    let out = ""
+    for one in line { out.push(tx_inline_html(one)) }
+    out
+}
+
+/// The HTML of one piece.
+pub fn tx_inline_html(one: Inline) -> str {
+    match one {
+        .Text(text) => core.html_escape(text),
+        .Code(text) => "<code>${core.html_escape(text)}</code>",
+        .Strong(inner) => "<strong>${tx_line_html(inner)}</strong>",
+        .Slanted(inner) => "<em>${tx_line_html(inner)}</em>",
+        .Struck(inner) => "<del>${tx_line_html(inner)}</del>",
+        .Link(address, inner) => "<a href=\"${core.html_escape(address)}\">${tx_line_html(inner)}</a>",
+        .Image(address, name) => "<img src=\"${core.html_escape(address)}\" alt=\"${core.html_escape(name)}\">",
+        .Break => "<br>",
+    }
+}
+
+/// The HTML of one top part. `mark` is written into its first tag.
+pub fn tx_block_html(block: Block, mark: str) -> str {
+    match block {
+        .Text(line) => "<p${mark}>${tx_line_html(line)}</p>",
+        .Heading(level, line) => "<h${level}${mark}>${tx_line_html(line)}</h${level}>",
+        .Code(text) => "<pre${mark}><code>${core.html_escape(text)}</code></pre>",
+        .Quote(inner) => "<blockquote${mark}>${tx_all_html(inner)}</blockquote>",
+        .List(ordered, items) => {
+            let tag = if ordered { "ol" } else { "ul" }
+            let rows = ""
+            for item in items {
+                rows.push("<li>${tx_line_html(item.text)}${tx_all_html(item.lists)}</li>")
+            }
+            "<${tag}${mark}>${rows}</${tag}>"
+        }
+        .Table(rows) => {
+            let body = ""
+            for r in rows {
+                let cells = ""
+                for c in r { cells.push("<td>${tx_line_html(c)}</td>") }
+                body.push("<tr>${cells}</tr>")
+            }
+            "<table${mark}>${body}</table>"
+        }
+        .Rule => "<hr${mark}>",
+    }
+}
+
+/// The HTML of several top parts.
+pub fn tx_all_html(blocks: Vec<Block>) -> str {
+    let out = ""
+    for b in blocks { out.push(tx_block_html(b, "")) }
+    out
+}
+
+/// Cuts the Markdown into its parts, and says which of them HTML can hold.
+pub fn tx_parts(markdown: str, base: str) -> Vec<TxPart> {
+    let defined = false
+    for l in markdown.lines() { if tx_is_definition(l) { defined = true } }
+    let out: Vec<TxPart> = []
+    let at: u64 = 0
+    let sources = tx_split(markdown)
+    for source in move sources {
+        let r = TxReader { base: base.clone(), defined: defined, odd: false }
+        let block = tx_block(mut r, source.clone())
+        let html = tx_block_html(block.clone(), "")
+        let read: Result<Vec<Block>, core.Problem> = try md_read(html.clone(), [])
+        let same = match read {
+            .Ok(bs) => bs.len() == 1 && bs[0] == block,
+            .Err(_) => false,
+        }
+        if !r.odd && core.html_can_write(html.clone()) && same {
+            out.push(TxPart { source: source, html: html, open: .Some(block) })
+        } else {
+            let marked = tx_block_html(block, " data-md=\"${at + 1}\"")
+            out.push(TxPart { source: source, html: marked, open: .None })
+        }
+        at += 1
+    }
+    out
+}
+
+/// The HTML of a Markdown text, for the editor.
+pub fn to_html(markdown: str, base: str) -> str {
+    let out = ""
+    for p in tx_parts(markdown, base) { out.push(p.html) }
+    out
+}
+
+/// The message for a change that GitLab cannot keep as Markdown.
+pub fn tx_why(reason: str) -> str {
+    "GitLab keeps this text as Markdown, and $reason. Change it on the page of GitLab."
+}
+
+/// Reads HTML of the editor into the Markdown of GitLab, keeping the parts of `before` that did not change.
+/// `names`: the username of each mention id.
+pub fn to_markdown(html: str, before: str, base: str, names: [(str, str)]) -> str fails { core.Problem } {
+    let old = tx_parts(before, base)
+    let out: Vec<str> = []
+    let wanted: Vec<Option<Block>> = []
+    let rest = html.clone()
+    for part in old {
+        if part.open is .None {
+            let found: Option<u64> = try rest.find(part.html.clone())
+            let cut = match found {
+                .Some(n) => n,
+                .None => fail core.problem(tx_why("this change would lose a part that is locked")),
+            }
+            tx_add_html(mut out, mut wanted, old, rest[0..cut], base, names, .Some(part.source.clone()))?
+            rest = rest[cut + part.html.len()..].clone()
+        }
+    }
+    tx_add_html(mut out, mut wanted, old, rest, base, names, .None)?
+    let markdown = std.text.join(out, "\n\n")
+    let read_back: Vec<Option<Block>> = []
+    for p in tx_parts(markdown.clone(), base) { read_back.push(p.open.clone()) }
+    if read_back != wanted { fail core.problem(tx_why(MD_NO_PLACE)) }
+    markdown
+}
+
+/// Reads one piece of the editor HTML, with the parts of `old` that it still holds, and adds them.
+pub fn tx_add_html(mut out: Vec<str>, mut wanted: Vec<Option<Block>>, old: [TxPart], html: str, base: str, names: [(str, str)], move locked: Option<str>) fails { core.Problem } {
+    let read: Result<Vec<Block>, core.Problem> = try md_read(html, names)
+    let blocks = match read {
+        .Ok(bs) => bs,
+        .Err(e) => fail core.problem(tx_why(e.text)),
+    }
+    for block in move blocks {
+        let found: Option<str> = .None
+        for p in old {
+            if found is .None && p.open == .Some(block.clone()) { found = .Some(p.source.clone()) }
+        }
+        match found {
+            .Some(s) => out.push(s.clone()),
+            .None => out.push(md_block(block.clone(), base)),
+        }
+        wanted.push(.Some(block))
+    }
+    match locked {
+        .Some(s) => {
+            out.push(s.clone())
+            wanted.push(.None)
+        }
+        .None => {}
+    }
+}
+
+/// GitLab runs a line such as `/close` as a command. Nobody reviewed that, so it stays text.
+pub fn no_commands(markdown: str) -> str {
+    let open: Option<(u32, u64)> = .None
+    let out: Vec<str> = []
+    for line in markdown.split("\n") {
+        let res = line.clone()
+        if open is .Some(mark) {
+            if tx_closes(line, mark) { open = .None }
+        } else if tx_start(line) == TxStart.Fence {
+            open = .Some(tx_fence(line))
+        } else {
+            let text = line.trim_start()
+            let cs = tx_chars(text)
+            let word = ""
+            let i: u64 = 1
+            while i < cs.len() && !tx_is_space(cs[i]) { word.push_scalar(cs[i]); i += 1 }
+            let named = !word.is_empty() && tx_all_word(word)
+            if text.starts_with("/") && named {
+                res = "${line[0..line.len() - text.len()]}\\${text}"
+            }
+        }
+        out.push(res.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+/// Letters, digits and underscores only.
+pub fn tx_all_word(word: str) -> bool {
+    for c in tx_chars(word) {
+        if !(tx_is_alnum(c) && c < 128) && c != '_' { return false }
+    }
+    true
+}
+
+/// A line with no pieces.
+pub fn tx_empty_line() -> Vec<Inline> { []  }
+
+/// Whether the piece is a break.
+pub fn tx_is_break(one: Inline) -> bool {
+    one is .Break
+}

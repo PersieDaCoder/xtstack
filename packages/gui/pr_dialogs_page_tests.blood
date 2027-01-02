@@ -1,0 +1,536 @@
+/// The dialogs of a pull request and the dialog that deletes, in the real window: the tests press and type in them and
+/// check what they send.
+namespace gui
+
+const DLG_MINUTE: i64 = 60000
+
+priv fn dlg_page(move app: App) -> Page needs { std.sys.Clock } {
+    let page = Page.sized(app, 1440.0, 1400.0)
+    page.seat.tx.now = core.now_ms()
+    page
+}
+
+/// The dialogs and the menus with the keys of the window, and no screen behind them. The screens of a live
+/// window with all its rows take most of the time of a frame, and a dialog does not read them.
+priv fn dlg_layers(s: App, mut v: ui.View<Msg>) {
+    let size = v.vp()
+    let theme = kit.theme(theme_family(s.dash.settings.theme), s.theme ?? s.was_dark)
+    let cx = Cx { theme, w: size.w, h: size.h }
+    window_keys(s, cx, mut v)
+    v.stack("window", ui.Box { w: .Fill, h: .Fill }, |mut v| { draw_layer(s, cx, mut v) })
+}
+
+priv fn dlg_alone(move app: App, w: f32 = 1440.0, h: f32 = 1400.0) -> Page needs { std.sys.Clock } {
+    let page = Page.of(app, w, h, dlg_layers)
+    page.seat.tx.now = core.now_ms()
+    page
+}
+
+/// The live window with a pull request of this kind on its Overview page.
+priv fn dlg_overview(kind: str) -> Page { provide { std.sys.Clock.Fixed } { dlg_overview_now(kind) } }
+
+priv fn dlg_overview_now(kind: str) -> Page needs { std.sys.Clock } {
+    let app = pulls_live()
+    app.out.writer = true
+    let tx = Tx {}
+    let at = pulls_index_of(app, kind)
+    let key = app.pr_key(at)
+    app.open_pr_key(key.clone(), mut tx)
+    app.receive_detail(key.clone(), .Ok(pulls_detail_of(app, at)), mut tx)
+    app.take_overview(key, .Ok(pulls_overview_of_index(app, at)), mut tx)
+    app.show_page(.Overview, mut tx)
+    dlg_page(move app)
+}
+
+priv fn dlg_writes(page: Page) -> Vec<core.Write> { pulls_writes(page.seat.tx) }
+
+/// Confirms the plan that the dialog shows, and gives what it sends to finish the pull request. Nothing is sent before.
+priv fn dlg_confirm_finish(mut page: Page) -> core.Finish {
+    assert dlg_writes(page).is_empty()
+    page.click("plan-confirm")
+    let sent = dlg_writes(page)
+    assert sent.len() == 1
+    let .Finish { how, .. } = sent[0].clone() else { assert false }
+    how
+}
+
+/// The dialog that deletes the selected item, with the item and the count of the rows.
+priv fn dlg_delete_asked() -> (Page, core.WorkItem, u64) {
+    let page = dlg_work()
+    let at = page.seat.app.selected_index() ?? 0
+    let item = page.seat.app.items[at].clone()
+    let before = page.seat.app.visible.len()
+    page.send(item_msg(.Delete))
+    (page, item, before)
+}
+
+priv fn dlg_ticket(page: Page) -> u32 {
+    let last: u32 = 0
+    for e in page.seat.tx.effects.clone() {
+        if e is .Write { ticket, .. } { last = ticket }
+    }
+    last
+}
+
+priv fn dlg_answer(mut page: Page, move result: Result<core.Receipt, core.WriteError>) {
+    let ticket = dlg_ticket(page)
+    page.seat.app.receive_write(ticket, result, mut page.seat.tx)
+    page.settle()
+}
+
+/// Answers every read that waits, from the demo data.
+pub fn dlg_feed(mut page: Page, mut done: Vec<u32>) {
+    for _ in 0..4 {
+        let answered = done.len()
+        for (ticket, read) in pulls_reads(page.seat.tx) {
+            if done.contains(ticket) { continue }
+            done.push(ticket)
+            let data = pulls_demo_read(page.seat.app, read)
+            page.seat.app.receive_read(ticket, data, mut page.seat.tx)
+        }
+        if done.len() == answered { return }
+        page.settle()
+    }
+}
+
+priv fn dlg_merge(page: Page) -> Merge { page.seat.app.pulls.merge.clone() ?? Merge { auto: false, strategy: .NoFastForward, delete_source: false, close_items: false, message: field_of("") } }
+
+test "the merge dialog takes the type, the checks and the message, and the plan sends them" {
+    let page = dlg_overview("calm")
+    page.click("pr-auto-set")
+    assert page.has("merge-dialog")
+    assert page.focused("merge-cancel")
+    assert page.label("merge-delete").contains("Delete source branch")
+    assert page.label("merge-close").contains("Complete linked work items")
+    assert page.label("merge-type").contains("Merge type")
+    assert page.label("merge-message").contains("Merge message")
+    assert dlg_merge(page).delete_source && !dlg_merge(page).close_items
+    page.click("merge-delete")
+    page.click("merge-close")
+    assert !dlg_merge(page).delete_source && dlg_merge(page).close_items
+    let first = dlg_merge(page).strategy
+    page.click("merge-type")
+    assert page.has("menu")
+    page.press(.Down)
+    page.press(.Enter)
+    assert !page.has("menu")
+    let second = dlg_merge(page).strategy
+    assert second != first
+    page.click("merge-message")
+    assert page.typing()
+    page.typed("Merged by DEMO")
+    page.scene.clipboard = " today"
+    page.cmd(.Char { ch: 'v' })
+    assert dlg_merge(page).message.value == "Merged by DEMO today"
+    page.cmd(.Char { ch: 'a' })
+    page.cmd(.Char { ch: 'c' })
+    assert page.scene.clipboard == "Merged by DEMO today"
+    page.click("merge-review")
+    assert page.has("plan-dialog") && !page.has("merge-dialog")
+    assert page.says("Merged by DEMO today")
+    assert page.says("Writing as robin.demo@example.com")
+    assert page.says("Merge type") && page.says("Delete source branch") && page.says("Complete linked work items") && page.says("Merge message")
+    for i in 0..4 {
+        let (name, value) = (page.rect("plan-row-${i}-name"), page.rect("plan-row-${i}-value"))
+        assert name.x + name.w <= value.x
+    }
+    let how = dlg_confirm_finish(mut page)
+    let .AutoComplete { options, .. } = how else { assert false }
+    assert options.strategy == second && !options.delete_source && options.close_items
+    assert options.message == .Some("Merged by DEMO today")
+}
+
+test "Cancel, the cross, Escape and Return alone close the merge dialog and send nothing" {
+    let page = dlg_overview("calm")
+    page.click("pr-auto-set")
+    page.click("merge-cancel")
+    assert !page.has("merge-dialog")
+    page.click("pr-auto-set")
+    page.click("merge-cross")
+    assert !page.has("merge-dialog")
+    page.click("pr-auto-set")
+    page.press(.Escape)
+    assert !page.has("merge-dialog")
+    page.click("pr-auto-set")
+    page.press(.Enter)
+    assert !page.has("merge-dialog")
+    assert dlg_writes(page).is_empty()
+}
+
+test "the merge dialog and its plan warn about merge conflicts" {
+    let page = dlg_overview("conflict")
+    page.seat.app.start_merge(true, mut page.seat.tx)
+    page.settle()
+    assert page.has("merge-conflicts")
+    assert page.under("merge-dialog").contains("Merge conflicts")
+    page.click("merge-review")
+    assert page.under("plan-warn").contains("Merge conflicts")
+    assert !page.under("plan-warn").contains("can merge at once")
+}
+
+test "Complete sends the options of the dialog" {
+    let page = dlg_overview("calm")
+    if page.seat.app.pulls.overview is .Some(got) {
+        let o = got.clone()
+        for i in 0..o.checks.len() { o.checks[i].state = .Approved }
+        page.seat.app.pulls.overview = .Some(o)
+    }
+    page.settle()
+    page.click("pr-complete")
+    page.click("merge-message")
+    page.typed("Merged by DEMO")
+    page.cmd(.Enter)
+    assert page.has("plan-dialog")
+    page.click("plan-confirm")
+    let sent = dlg_writes(page)
+    assert sent.len() == 1
+    let .Finish { how, .. } = sent[0].clone() else { assert false }
+    let .Complete { options, .. } = how else { assert false }
+    assert options.delete_source && !options.close_items && options.message == .Some("Merged by DEMO")
+    // A push that came in between stops it: nothing is left open, and the pull request is read again. The reads
+    // of the setup were never answered, so they are forgotten first: a pending read is not asked a second time.
+    page.seat.app.library.asked = Map.new()
+    let asked = pulls_reads(page.seat.tx).len()
+    dlg_answer(mut page, .Err(.NewPush(core.NewPush { seen: 3, latest: 4, pushed: [] })))
+    assert !page.has("plan-dialog") && !page.has("merge-dialog")
+    assert page.under("notice").contains("the author pushed")
+    assert pulls_reads(page.seat.tx).len() > asked
+}
+
+test "Abandon shows who writes and sends nothing before the confirm" {
+    let page = dlg_overview("calm")
+    page.click("pr-abandon")
+    assert page.has("plan-dialog")
+    assert page.says("Writing as robin.demo@example.com")
+    let how = dlg_confirm_finish(mut page)
+    assert how == core.Finish.Abandon
+}
+
+test "the reviewer search and the link box take what is typed" {
+    let page = dlg_overview("calm")
+    let asked = pulls_reads(page.seat.tx).len()
+    page.click("reviewer-search")
+    page.typed("sa")
+    assert page.seat.app.pulls.person.value == "sa"
+    assert pulls_reads(page.seat.tx).len() > asked
+    page.click("pr-link")
+    page.typed("1000")
+    assert page.seat.app.pulls.link.value == "1000"
+    page.press(.Enter)
+    assert page.has("plan-dialog")
+    assert dlg_writes(page).is_empty()
+    page.click("plan-confirm")
+    let sent = dlg_writes(page)
+    assert sent.len() == 1
+    let .LinkItems { add, .. } = sent[0].clone() else { assert false }
+    assert add.len() == 1 && add[0].id == 1000
+}
+
+pub fn dlg_pull(page: Page) -> NewPull { page.seat.app.pulls.new.clone() ?? NewPull { place: core.Project { org: "", project: "", account: "" } } }
+
+/// The live window with the new pull request dialog open, and its repositories read.
+pub fn dlg_new_pull() -> Page { provide { std.sys.Clock.Fixed } { dlg_new_pull_now() } }
+
+priv fn dlg_new_pull_now() -> Page needs { std.sys.Clock } {
+    let app = pulls_live()
+    app.out.writer = true
+    let tx = Tx {}
+    app.screen = .PrList
+    app.choose_project("north-demo/Orchard", mut tx)
+    let page = dlg_alone(move app)
+    page.seat.app.start_pull(mut page.seat.tx)
+    page.settle()
+    page
+}
+
+test "the pickers and the branch boxes of the new pull request work with the pointer and the keyboard" {
+    let page = dlg_new_pull()
+    let read: Vec<u32> = []
+    dlg_feed(mut page, mut read)
+    assert page.has("pull-dialog")
+    page.click("pull-repo")
+    assert page.has("menu")
+    page.press(.Down)
+    page.press(.Enter)
+    assert !page.has("menu")
+    dlg_feed(mut page, mut read)
+    assert !dlg_pull(page).repo.is_empty()
+    page.click("pull-source")
+    page.typed("fea")
+    dlg_feed(mut page, mut read)
+    page.press(.Enter)
+    assert !dlg_pull(page).source.is_empty()
+    page.click("pull-source-change")
+    assert dlg_pull(page).source.is_empty()
+    assert page.focused("pull-source")
+    page.typed("fea")
+    dlg_feed(mut page, mut read)
+    page.click("pull-source-0")
+    assert !dlg_pull(page).source.is_empty()
+    if page.has("pull-target-change") { page.click("pull-target-change") }
+    page.click("pull-target")
+    page.typed("ma")
+    dlg_feed(mut page, mut read)
+    page.press(.Enter)
+    assert !dlg_pull(page).target.is_empty()
+}
+
+test "the texts, the reviewers and the draft box of the new pull request take the keyboard and the pointer" {
+    let page = dlg_new_pull()
+    let read: Vec<u32> = []
+    dlg_feed(mut page, mut read)
+    page.click("pull-title")
+    page.cmd(.Char { ch: 'a' })
+    page.typed("DEMO title")
+    assert dlg_pull(page).title.value == "DEMO title"
+    page.click("pull-description")
+    page.typed("DEMO text")
+    page.cmd(.Char { ch: 'a' })
+    page.cmd(.Char { ch: 'x' })
+    assert page.scene.clipboard == "DEMO text" && dlg_pull(page).description.value.is_empty()
+    page.cmd(.Char { ch: 'v' })
+    assert dlg_pull(page).description.value == "DEMO text"
+    page.click("pull-items")
+    page.typed("41, 42")
+    assert dlg_pull(page).items.value == "41, 42"
+    page.click("pull-person")
+    page.typed("sa")
+    dlg_feed(mut page, mut read)
+    page.press(.Enter)
+    assert dlg_pull(page).reviewers.len() == 1
+    let required = dlg_pull(page).reviewers[0].1
+    page.click("pull-person-kind-0")
+    assert dlg_pull(page).reviewers[0].1 != required
+    page.click("pull-person-remove-0")
+    assert dlg_pull(page).reviewers.is_empty()
+    page.click("pull-person")
+    page.typed("sa")
+    dlg_feed(mut page, mut read)
+    page.click("pull-hit-0")
+    assert dlg_pull(page).reviewers.len() == 1
+    let draft = dlg_pull(page).draft
+    page.click("pull-draft")
+    assert dlg_pull(page).draft != draft
+}
+
+test "a new pull request sends the whole form and is kept when the send fails" {
+    let page = dlg_new_pull()
+    let read: Vec<u32> = []
+    dlg_feed(mut page, mut read)
+    let repos = page.seat.app.pull_repos()
+    page.seat.app.set_pull_repo(repos[0].name.clone(), mut page.seat.tx)
+    page.settle()
+    let sam = core.Person { id: "sam", name: "Sam Sample", unique: "sam@example.com" }
+    if page.seat.app.pulls.new is .Some(got) {
+        let form = got.clone()
+        form.source = "feature/demo"
+        form.target = "main"
+        form.title = field_of("DEMO title")
+        form.description = field_of("DEMO text")
+        form.items = field_of("41, 42")
+        form.reviewers = [(sam.clone(), true)]
+        form.draft = true
+        page.seat.app.pulls.new = .Some(form)
+    }
+    page.settle()
+    assert dlg_writes(page).is_empty()
+    page.click("pull-review")
+    assert page.has("plan-dialog")
+    assert page.says("Create pull request") && page.says("feature/demo into main") && page.says("41, 42")
+    page.click("plan-confirm")
+    let sent = dlg_writes(page)
+    assert sent.len() == 1
+    let .CreatePr(new) = sent[0].clone() else { assert false }
+    assert new.source == "feature/demo" && new.target == "main" && new.repo == repos[0].name
+    assert new.title == "DEMO title" && new.description == "DEMO text" && new.draft
+    assert new.reviewers == [(sam.clone(), true)]
+    assert new.items == [41u32, 42u32]
+    dlg_answer(mut page, .Err(.Setup("DEMO failure")))
+    assert page.under("send-error").contains("DEMO failure")
+    assert dlg_pull(page).title.value == "DEMO title"
+    page.click("plan-confirm")
+    let made = core.PrState { place: new.place.clone(), repo: new.repo.clone(), id: 880001, status: .Active, draft: true, auto_complete: .None, merge: "succeeded", url: "" }
+    dlg_answer(mut page, .Ok(.Pr(made)))
+    assert page.seat.app.pulls.new.is_none()
+    assert page.under("notice").contains("880001")
+}
+
+test "Close, the cross and Escape keep the text of the new pull request, and Cmd and Enter plan it" {
+    let page = dlg_new_pull()
+    let read: Vec<u32> = []
+    dlg_feed(mut page, mut read)
+    page.click("pull-title")
+    page.typed("DEMO kept")
+    page.click("pull-close")
+    assert !page.has("pull-dialog")
+    page.seat.app.start_pull(mut page.seat.tx)
+    page.settle()
+    assert page.has("pull-dialog") && dlg_pull(page).title.value.contains("DEMO kept")
+    page.click("pull-cross")
+    assert !page.has("pull-dialog")
+    page.seat.app.start_pull(mut page.seat.tx)
+    page.settle()
+    page.press(.Escape)
+    assert !page.has("pull-dialog")
+    assert dlg_writes(page).is_empty()
+    // Cmd and Enter open the review of a whole form, from the description too, and send nothing yet.
+    page.seat.app.start_pull(mut page.seat.tx)
+    page.settle()
+    dlg_feed(mut page, mut read)
+    page.seat.app.set_pull_repo(page.seat.app.pull_repos()[0].name.clone(), mut page.seat.tx)
+    if page.seat.app.pulls.new is .Some(got) {
+        let form = got.clone()
+        form.source = "feature/demo"
+        form.target = "main"
+        page.seat.app.pulls.new = .Some(form)
+    }
+    page.settle()
+    page.click("pull-description")
+    page.cmd(.Enter)
+    assert page.has("plan-dialog") && dlg_writes(page).is_empty()
+}
+
+// ---- the submit dialog ----
+
+/// The live window with a review in draft: two notes and a vote, and the submit dialog open.
+priv fn dlg_review(w: f32 = 1440.0, h: f32 = 1400.0) -> Page { provide { std.sys.Clock.Fixed } { dlg_review_now(w, h) } }
+
+priv fn dlg_review_now(w: f32, h: f32) -> Page needs { std.sys.Clock } {
+    let app = pulls_live()
+    app.out.writer = true
+    let tx = Tx {}
+    let (key, read) = pulls_open_first(mut app, mut tx)
+    let first = read.files[0].path.clone()
+    let second = read.files[1].path.clone()
+    app.receive_detail(key, .Ok(read), mut tx)
+    app.show_page(.Files, mut tx)
+    app.drafts = [
+        DraftComment { id: 1, target: .Lines(LineRange { path: first.clone(), side: core.Side.New, first: 20, last: 20 }), path: first, line: .Some(20), body: "DEMO: is this limit right?", quote: "", lost: false },
+        DraftComment { id: 2, target: .Reply(1), path: second, line: .Some(20), body: "DEMO: thanks, that works for me.", quote: "", lost: false },
+    ].to_vec()
+    app.vote = .ApprovedWithSuggestions
+    let page = dlg_alone(move app, w, h)
+    page.send(Msg.Pulls(.OpenSubmit))
+    page
+}
+
+test "the submit dialog starts on Cancel, names the writer and sends the notes and the vote once" {
+    let page = dlg_review()
+    assert page.focused("submit-cancel")
+    assert page.under("submit-dialog").contains("Writing as robin.demo@example.com")
+    assert page.under("submit-dialog").contains("DEMO: is this limit right?")
+    page.press(.Enter)
+    assert !page.has("submit-dialog")
+    assert page.seat.app.drafts.len() == 2 && dlg_writes(page).is_empty()
+    page.send(Msg.Pulls(.OpenSubmit))
+    page.click("submit-cross")
+    assert !page.has("submit-dialog")
+    page.send(Msg.Pulls(.OpenSubmit))
+    page.click("submit-confirm")
+    let sent = dlg_writes(page)
+    assert sent.len() == 1
+    let .Review(review) = sent[0].clone() else { assert false }
+    assert review.notes.len() == 2 && review.vote == .Some(.ApprovedWithSuggestions)
+}
+
+test "a new push takes the send button away and keeps the drafts" {
+    let page = dlg_review()
+    page.click("submit-confirm")
+    dlg_answer(mut page, .Err(.NewPush(core.NewPush { seen: 3, latest: 4, pushed: [] })))
+    assert page.under("new-push").contains("push 4 is there now")
+    assert !page.has("submit-confirm")
+    assert page.seat.app.drafts.len() == 2
+    page.cmd(.Enter)
+    assert dlg_writes(page).len() == 1
+    page.click("submit-cancel")
+    assert page.seat.app.drafts.len() == 2 && !page.has("submit-dialog")
+}
+
+test "Read the new changes compares the push of the review with the new one" {
+    let page = dlg_review()
+    page.click("submit-confirm")
+    dlg_answer(mut page, .Err(.NewPush(core.NewPush { seen: 3, latest: 4, pushed: [] })))
+    page.click("submit-read")
+    assert !page.has("submit-dialog")
+    assert pulls_has_compare(page.seat.tx, 3, 4)
+    assert page.seat.app.drafts.len() == 2
+}
+
+test "an old review is checked again before it is sent" {
+    let page = dlg_review()
+    let later = page.seat.tx.now + 16 * DLG_MINUTE
+    page.seat.tx.now = later
+    page.send(Msg.Tick)
+    assert page.has("submit-old") && !page.has("submit-confirm")
+    page.cmd(.Enter)
+    assert dlg_writes(page).is_empty()
+    page.click("submit-renew")
+    assert page.has("submit-confirm") && !page.has("submit-old")
+}
+
+// ---- the dialog that deletes ----
+
+/// The live window with the first task of the work list selected.
+priv fn dlg_work(w: f32 = 1440.0, h: f32 = 1400.0) -> Page { provide { std.sys.Clock.Fixed } { dlg_work_now(w, h) } }
+
+priv fn dlg_work_now(w: f32, h: f32) -> Page needs { std.sys.Clock } {
+    let app = pulls_live()
+    app.out.writer = true
+    let tx = Tx {}
+    app.screen = .Work
+    let _ = scene_apply("work-selected", mut app, mut tx)
+    dlg_alone(move app, w, h)
+}
+
+test "the delete dialog takes the typed id, and Return alone never deletes" {
+    let (page, item, before) = dlg_delete_asked()
+    assert page.has("delete-dialog")
+    assert page.focused(DELETE_KEY)
+    assert page.under("delete-dialog").contains(item.title) && page.under("delete-dialog").contains("Recycle Bin")
+    assert page.disabled("delete-confirm")
+    page.typed("999")
+    assert page.disabled("delete-confirm")
+    page.press(.Enter)
+    page.cmd(.Enter)
+    assert dlg_writes(page).is_empty() && page.seat.app.delete.is_some()
+    page.cmd(.Char { ch: 'a' })
+    page.typed("${item.id}")
+    assert !page.disabled("delete-confirm")
+    page.press(.Enter)
+    assert dlg_writes(page).is_empty()
+    page.click("delete-confirm")
+    let sent = dlg_writes(page)
+    assert sent.len() == 1
+    let .Delete { spot, rev, typed } = sent[0].clone() else { assert false }
+    assert spot.id == item.id && rev == item.rev && typed == item.id
+    dlg_answer(mut page, .Ok(.Gone(item.id)))
+    assert page.seat.app.visible.len() == before - 1
+    assert !page.has("delete-dialog")
+}
+
+test "a failed delete keeps the item and its dialog, and Cancel closes it" {
+    let (page, item, before) = dlg_delete_asked()
+    page.typed("${item.id}")
+    page.click("delete-confirm")
+    dlg_answer(mut page, .Err(.Setup("DEMO failure")))
+    assert page.seat.app.visible.len() == before
+    assert page.has("delete-dialog") && page.has("send-error")
+    page.click("delete-cancel")
+    assert !page.has("delete-dialog")
+}
+
+/// A dialog fits the window: it and its button are inside, and its words keep 19 pt from its sides.
+priv fn dlg_fits(page: Page, name: str, button: str) -> bool {
+    let panel = page.rect("${name}-dialog")
+    let press = page.rect(button)
+    let inside = panel.x >= 0.0 && panel.y >= 0.0 && panel.x + panel.w <= 1100.0 && panel.y + panel.h <= 640.0
+    inside && press.y + press.h <= panel.y + panel.h - 10.0 && press.x >= panel.x + 19.0 && press.x + press.w <= panel.x + panel.w - 19.0
+}
+
+test "the dialogs of a review and of a delete fit the smallest window" {
+    let review = dlg_review(1100.0, 640.0)
+    assert dlg_fits(review, "submit", "submit-confirm")
+    let work = dlg_work(1100.0, 640.0)
+    work.send(item_msg(.Delete))
+    assert dlg_fits(work, "delete", "delete-confirm")
+}

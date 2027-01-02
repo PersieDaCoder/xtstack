@@ -1,0 +1,528 @@
+/// The text of a state diagram: a port of `graph/state.rs`, `graph/state/composite.rs` and the skip rule of
+/// `graph/lenient.rs`. It makes the graph that the layers draw.
+namespace kit
+
+const MMD_STATE_ITEMS: u64 = 400
+const MMD_STATE_NEST: u64 = 8
+
+priv struct MmdStateParser {
+    g: kit.MmdGraph
+    /// Whether each node is a state of the text, not a `[*]` or a note.
+    named: Vec<bool>
+    descs: Vec<Vec<str>>
+    said: u64
+    /// Whether each group is a concurrent region.
+    split: Vec<bool>
+    composite_ids: Vec<str>
+    composite_at: Vec<u64>
+    stack: Vec<u64>
+    sheet: kit.MmdSheet
+    /// A note over many lines that is open: its state, its side and the text so far.
+    in_note: bool
+    note_to: str
+    note_left: bool
+    note_text: str
+    full: bool
+}
+
+priv fn mmd_reserve(mut p: MmdStateParser, more: u64) -> bool {
+    if p.g.nodes.len() + p.g.edges.len() + p.g.groups.len() + more > MMD_STATE_ITEMS { p.full = true }
+    !p.full
+}
+
+priv fn mmd_state_push(mut p: MmdStateParser, id: str, label: str, shape: kit.MmdShape, cluster: Option<u64>, named: bool) -> u64 {
+    p.g.nodes.push(kit.MmdNode { id: id.clone(), label: label.clone(), shape, cluster, style: kit.MmdNodeStyle {} })
+    p.named.push(named)
+    p.descs.push(Vec.new())
+    p.g.nodes.len() - 1
+}
+
+priv fn mmd_state_find(p: MmdStateParser, id: str) -> Option<u64> {
+    for i in 0..p.g.nodes.len() {
+        if p.named[i] && p.g.nodes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mmd_state_top(p: MmdStateParser) -> Option<u64> {
+    if p.stack.len() > 0 { .Some(p.stack[p.stack.len() - 1]) } else { .None }
+}
+
+priv fn mmd_ensure_state(mut p: MmdStateParser, id: str) -> Option<u64> {
+    let cluster = mmd_state_top(p)
+    if mmd_state_find(p, id) is .Some(i) {
+        if p.g.nodes[i].cluster is .None { p.g.nodes[i].cluster = cluster }
+        return .Some(i)
+    }
+    if !mmd_reserve(mut p, 1) { return .None }
+    .Some(mmd_state_push(mut p, id.clone(), id.clone(), kit.MmdShape.Round, cluster, true))
+}
+
+/// `raw` without a `:::class` after it, which is noted.
+priv fn mmd_strip_class(mut p: MmdStateParser, raw: str) -> Option<str> {
+    let at: Option<u64> = try raw.find_from(":::", 0)
+    if at is .Some(a) {
+        let id = raw[0..a].trim().clone()
+        let class = raw[a + 3..raw.len()].trim().clone()
+        if id.len() == 0 || class.len() == 0 { return .None }
+        p.sheet.add_class(id.clone(), class)
+        return .Some(id)
+    }
+    .Some(raw.trim().clone())
+}
+
+/// Whether `cluster` is composite `cid` or sits inside it.
+priv fn mmd_within(p: MmdStateParser, cluster: Option<u64>, cid: u64) -> bool {
+    let at = cluster
+    for _i in 0..MMD_STATE_NEST + 1 {
+        if at is .Some(c) {
+            if c == cid { return true }
+            at = p.g.groups[c].parent
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// Where an edge meets composite `cid`: it enters at the first state of each region and leaves from the last, the
+/// first region's being the one drawn. `gone` states do not count.
+priv fn mmd_ends(p: MmdStateParser, cid: u64, leaving: bool, gone: [bool]) -> Vec<u64> {
+    let scopes: Vec<u64> = Vec.new()
+    for r in 0..p.g.groups.len() {
+        if p.split[r] && (p.g.groups[r].parent ?? 999999) == cid { scopes.push(r) }
+    }
+    if scopes.len() == 0 { scopes.push(cid) }
+    let out: Vec<u64> = Vec.new()
+    for s in 0..scopes.len() {
+        let found: Option<u64> = .None
+        for i in 0..p.g.nodes.len() {
+            if i < gone.len() && gone[i] { continue }
+            if p.g.nodes[i].shape == kit.MmdShape.Note || !mmd_within(p, p.g.nodes[i].cluster, scopes[s]) { continue }
+            if leaving {
+                if p.g.nodes[i].shape != kit.MmdShape.Start { found = .Some(i) }
+            } else if found is .None {
+                found = .Some(i)
+            }
+        }
+        if found is .Some(i) { out.push(i) }
+    }
+    out
+}
+
+/// Invisible edges that keep a composite's other regions beside the one an edge is drawn to, for edges that run
+/// forward in the text.
+priv fn mmd_hold_regions(mut p: MmdStateParser, from: [u64], to: [u64]) {
+    let most: u64 = 0
+    for i in 0..from.len() { most = std.num.max(most, from[i]) }
+    let least: u64 = 999999
+    for i in 0..to.len() { least = std.num.min(least, to[i]) }
+    if !(most < least) { return }
+    for i in 1..from.len() {
+        if !mmd_reserve(mut p, 1) { return }
+        p.g.edges.push(kit.mmd_edge(from[i], to[0], "", 3u8, 0u8, 0u8, 1))
+    }
+    for i in 1..to.len() {
+        if !mmd_reserve(mut p, 1) { return }
+        p.g.edges.push(kit.mmd_edge(from[0], to[i], "", 3u8, 0u8, 0u8, 1))
+    }
+}
+
+priv fn mmd_endpoint(mut p: MmdStateParser, raw: str, is_start: bool) -> Option<Vec<u64>> {
+    let out: Vec<u64> = Vec.new()
+    if raw == "[*]" {
+        if !mmd_reserve(mut p, 1) { return .None }
+        let scope = mmd_state_top(p)
+        let n = p.g.nodes.len()
+        let key = if is_start { "[*]start$n" } else { "[*]end$n" }
+        out.push(mmd_state_push(mut p, key, "", if is_start { kit.MmdShape.Start } else { kit.MmdShape.End }, scope, false))
+        return .Some(out)
+    }
+    if mmd_strip_class(mut p, raw) is .Some(id) {
+        if !mmd_id(id, false) { return .None }
+        for k in 0..p.composite_ids.len() {
+            if p.composite_ids[k] == id {
+                let none: Vec<bool> = Vec.new()
+                let ends = mmd_ends(p, p.composite_at[k], is_start, none)
+                if ends.len() > 0 { return .Some(ends) }
+            }
+        }
+        if mmd_ensure_state(mut p, id) is .Some(i) {
+            out.push(i)
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn mmd_transition(mut p: MmdStateParser, s: str, arrow: u64) -> bool {
+    let left = s[0..arrow].trim().clone()
+    let after = s[arrow + 3..s.len()].trim().clone()
+    let right = after.clone()
+    let label = ""
+    let colon: Option<u64> = try after.find_from(":", 0)
+    if colon is .Some(c) {
+        right = after[0..c].trim().clone()
+        label = kit.mmd_clean_quoted(after[c + 1..after.len()].clone())
+    }
+    let from = mmd_endpoint(mut p, left, true)
+    if from is .Some(a) {
+        let to = mmd_endpoint(mut p, right, false)
+        if to is .Some(b) {
+            if !mmd_reserve(mut p, 1) { return false }
+            p.g.edges.push(kit.mmd_edge(a[0], b[0], label, 0u8, 0u8, 1u8, 1))
+            mmd_hold_regions(mut p, a, b)
+            return true
+        }
+    }
+    false
+}
+
+priv fn mmd_description(mut p: MmdStateParser, s: str, colon: u64) -> bool {
+    if mmd_strip_class(mut p, s[0..colon].clone()) is .Some(id) {
+        if !mmd_id(id, false) { return false }
+        if mmd_ensure_state(mut p, id) is .Some(i) {
+            let text = kit.mmd_clean_quoted(s[colon + 1..s.len()].clone())
+            if text.len() > 0 {
+                if p.said >= MMD_STATE_ITEMS * 4 {
+                    p.full = true
+                    return false
+                }
+                p.said = p.said + 1
+                p.descs[i].push(text)
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// A note beside `target`, joined to it by a dotted line.
+priv fn mmd_add_note(mut p: MmdStateParser, target: str, left: bool, text: str) -> bool {
+    let needed: u64 = if mmd_state_find(p, target) is .Some(_) { 2 } else { 3 }
+    if !mmd_reserve(mut p, needed) { return false }
+    if mmd_ensure_state(mut p, target) is .Some(at) {
+        let n = p.g.nodes.len()
+        let cluster = p.g.nodes[at].cluster
+        let note = mmd_state_push(mut p, "__note_$n", text.clone(), kit.MmdShape.Note, cluster, false)
+        p.g.edges.push(kit.mmd_edge(if left { note } else { at }, if left { at } else { note }, "", 1u8, 0u8, 0u8, 1))
+        return true
+    }
+    false
+}
+
+/// `right of A : text` on one line, or `left of A` opening a note that `end note` closes.
+priv fn mmd_state_note(mut p: MmdStateParser, rest: str) -> bool {
+    let place = rest.clone()
+    let text: Option<str> = .None
+    let colon: Option<u64> = try rest.find_from(":", 0)
+    if colon is .Some(c) {
+        place = rest[0..c].trim().clone()
+        text = .Some(rest[c + 1..rest.len()].clone())
+    }
+    let lower = std.text.ascii_lower_str(place)
+    let left = false
+    let target = ""
+    if lower.starts_with("right of ") {
+        target = place[9..place.len()].trim().clone()
+    } else if lower.starts_with("left of ") {
+        left = true
+        target = place[8..place.len()].trim().clone()
+    } else {
+        return false
+    }
+    if !mmd_id(target, false) { return false }
+    if text is .Some(t) { return mmd_add_note(mut p, target, left, kit.mmd_clean_quoted(t.clone())) }
+    p.in_note = true
+    p.note_to = target
+    p.note_left = left
+    p.note_text = ""
+    true
+}
+
+/// `"Label" as id`, `Label as id` or a bare `id`: the id and the label.
+priv fn mmd_name_and_label(core: str) -> Option<(str, str)> {
+    if core.starts_with("\"") {
+        let close: Option<u64> = try core.find_from("\"", 1)
+        if close is .Some(c) {
+            let label = kit.mmd_clean_quoted(core[0..c + 1].clone())
+            let rest = core[c + 1..core.len()].trim().clone()
+            if !rest.starts_with("as ") { return .None }
+            return .Some((rest[3..rest.len()].trim().clone(), label))
+        }
+        return .None
+    }
+    let as_at: Option<u64> = try core.find_from(" as ", 0)
+    if as_at is .Some(a) {
+        return .Some((core[a + 4..core.len()].trim().clone(), kit.mmd_clean_quoted(core[0..a].clone())))
+    }
+    .Some((core.trim().clone(), kit.mmd_clean_quoted(core.clone())))
+}
+
+priv fn mmd_state_decl(mut p: MmdStateParser, rest: str) -> bool {
+    let opens = rest.ends_with("{")
+    let core = if opens { rest[0..rest.len() - 1].trim().clone() } else { rest.clone() }
+    let mark: Option<u64> = try core.find_from("<<", 0)
+    if mark is .Some(m) {
+        let stereo = core[m + 2..core.len()].trim().clone()
+        if !stereo.ends_with(">>") { return false }
+        let word = std.text.ascii_lower_str(stereo[0..stereo.len() - 2].trim().clone())
+        let id = core[0..m].trim().clone()
+        if !mmd_id(id, false) { return false }
+        if mmd_ensure_state(mut p, id) is .Some(i) {
+            p.g.nodes[i].shape = if word == "choice" { kit.MmdShape.Diamond } else if word == "fork" || word == "join" { kit.MmdShape.Bar } else { kit.MmdShape.Round }
+            return true
+        }
+        return false
+    }
+    let id = ""
+    let label = ""
+    let known = false
+    if mmd_name_and_label(core.clone()) is .Some(pair) {
+        if mmd_id(pair.0, false) {
+            known = true
+            id = pair.0.clone()
+            label = pair.1.clone()
+        }
+    }
+    if opens {
+        if !mmd_reserve(mut p, 1) { return false }
+        if p.stack.len() >= MMD_STATE_NEST {
+            p.full = true
+            return false
+        }
+        // A composite whose name does not read still opens, so its `}` closes it and not its parent.
+        let title = if known { label } else { kit.mmd_clean_quoted(core) }
+        p.g.groups.push(kit.MmdGroup { id: id.clone(), title, parent: mmd_state_top(p) })
+        p.split.push(false)
+        let cid = p.g.groups.len() - 1
+        if known {
+            p.composite_ids.push(id)
+            p.composite_at.push(cid)
+        }
+        p.stack.push(cid)
+        return true
+    }
+    if !known { return false }
+    if mmd_ensure_state(mut p, id) is .Some(i) {
+        p.g.nodes[i].label = label
+        return true
+    }
+    false
+}
+
+priv fn mmd_region(mut p: MmdStateParser, parent: u64) -> Option<u64> {
+    if !mmd_reserve(mut p, 1) { return .None }
+    if p.stack.len() >= MMD_STATE_NEST {
+        p.full = true
+        return .None
+    }
+    p.g.groups.push(kit.MmdGroup { id: "", title: "", parent: .Some(parent) })
+    p.split.push(true)
+    .Some(p.g.groups.len() - 1)
+}
+
+priv fn mmd_unstack(mut p: MmdStateParser) -> u64 {
+    let top = p.stack[p.stack.len() - 1]
+    let kept: Vec<u64> = Vec.new()
+    for i in 0..p.stack.len() - 1 { kept.push(p.stack[i]) }
+    p.stack = kept
+    top
+}
+
+/// `--` inside a composite: what came before becomes its first region, and a new one opens.
+priv fn mmd_divide(mut p: MmdStateParser) -> bool {
+    if p.stack.len() == 0 { return false }
+    let top = p.stack[p.stack.len() - 1]
+    let parent = top
+    if p.split[top] {
+        let _old = mmd_unstack(mut p)
+        if p.g.groups[top].parent is .Some(x) { parent = x } else { return false }
+    } else {
+        let made = mmd_region(mut p, top)
+        if made is .Some(first) {
+            for i in 0..p.g.nodes.len() {
+                if (p.g.nodes[i].cluster ?? 999999) == top { p.g.nodes[i].cluster = .Some(first) }
+            }
+            for i in 0..p.g.groups.len() {
+                if i != first && (p.g.groups[i].parent ?? 999999) == top { p.g.groups[i].parent = .Some(first) }
+            }
+        } else {
+            return false
+        }
+    }
+    if mmd_region(mut p, parent) is .Some(next) {
+        p.stack.push(next)
+        return true
+    }
+    false
+}
+
+/// Reads one statement; false when it does not read.
+priv fn mmd_state_statement(mut p: MmdStateParser, s: str) -> bool {
+    if s == "}" {
+        if p.stack.len() == 0 { return false }
+        let top = mmd_unstack(mut p)
+        if p.split[top] && p.stack.len() > 0 { let _outer = mmd_unstack(mut p) }
+        return true
+    }
+    if s == "--" { return mmd_divide(mut p) }
+    let (word, rest) = kit.mmd_head_word(s)
+    if word == "title" {
+        kit.mmd_take_title(mut p.g.title, rest)
+        return true
+    }
+    if word == "direction" {
+        if rest != "TB" && rest != "TD" && rest != "BT" && rest != "LR" && rest != "RL" { return false }
+        if p.stack.len() == 0 && p.g.edges.len() == 0 {
+            p.g.vertical = rest != "LR" && rest != "RL"
+            p.g.reverse = rest == "BT" || rest == "RL"
+        }
+        return true
+    }
+    if word == "note" || word == "Note" { return mmd_state_note(mut p, rest) }
+    if word == "hide" || word == "accTitle" || word == "accDescr" { return true }
+    if p.sheet.statement(word, rest) { return true }
+    if word == "state" { return mmd_state_decl(mut p, rest) }
+    let arrow: Option<u64> = try s.find_from("-->", 0)
+    if arrow is .Some(a) { return mmd_transition(mut p, s, a) }
+    let colon: Option<u64> = try s.find_from(":", 0)
+    if colon is .Some(c) { return mmd_description(mut p, s, c) }
+    if !mmd_id(s, false) { return false }
+    mmd_ensure_state(mut p, s) is .Some(_)
+}
+
+/// A state named before its composite was declared (`[*] --> Busy`, then `state Busy {`) is that composite: its
+/// edges move onto the composite, and it goes.
+priv fn mmd_resolve_composites(mut p: MmdStateParser) {
+    let n = p.g.nodes.len()
+    let gone: Vec<bool> = Vec.filled(n, false)
+    let place: Vec<u64> = Vec.new()
+    let of: Vec<u64> = Vec.new()
+    for k in 0..p.composite_ids.len() {
+        // The last composite of a name is the one it stands for.
+        let later = false
+        for j in k + 1..p.composite_ids.len() { if p.composite_ids[j] == p.composite_ids[k] { later = true } }
+        if later { continue }
+        if mmd_state_find(p, p.composite_ids[k].clone()) is .Some(at) {
+            if !mmd_within(p, p.g.nodes[at].cluster, p.composite_at[k]) {
+                place.push(at)
+                of.push(p.composite_at[k])
+                gone[at] = true
+            }
+        }
+    }
+    if place.len() == 0 { return }
+    // A composite left without an entry or an exit keeps its state.
+    while true {
+        let clear: Vec<u64> = Vec.new()
+        for k in 0..place.len() {
+            if !gone[place[k]] { continue }
+            if mmd_ends(p, of[k], false, gone).len() == 0 || mmd_ends(p, of[k], true, gone).len() == 0 { clear.push(place[k]) }
+        }
+        if clear.len() == 0 { break }
+        for k in 0..clear.len() { gone[clear[k]] = false }
+    }
+    let count = p.g.edges.len()
+    for e in 0..count {
+        let from: Vec<u64> = Vec.new()
+        from.push(p.g.edges[e].from)
+        let to: Vec<u64> = Vec.new()
+        to.push(p.g.edges[e].to)
+        let moved = false
+        for k in 0..place.len() {
+            if !gone[place[k]] { continue }
+            if place[k] == p.g.edges[e].from {
+                from = mmd_ends(p, of[k], true, gone)
+                moved = true
+            }
+            if place[k] == p.g.edges[e].to {
+                to = mmd_ends(p, of[k], false, gone)
+                moved = true
+            }
+        }
+        if !moved { continue }
+        p.g.edges[e].from = from[0]
+        p.g.edges[e].to = to[0]
+        mmd_hold_regions(mut p, from, to)
+    }
+    let remap: Vec<u64> = Vec.new()
+    let nodes: Vec<kit.MmdNode> = Vec.new()
+    let descs: Vec<Vec<str>> = Vec.new()
+    for i in 0..n {
+        remap.push(nodes.len())
+        if !gone[i] {
+            nodes.push(p.g.nodes[i].clone())
+            let mine: Vec<str> = Vec.new()
+            for d in 0..p.descs[i].len() { mine.push(p.descs[i][d].clone()) }
+            descs.push(mine)
+        }
+    }
+    for e in 0..p.g.edges.len() {
+        p.g.edges[e].from = remap[p.g.edges[e].from]
+        p.g.edges[e].to = remap[p.g.edges[e].to]
+    }
+    p.g.nodes = nodes
+    p.descs = descs
+}
+
+/// The graph of a `stateDiagram` text. A statement that does not read is skipped with the body it opened; none
+/// when nothing reads, or when the text is past the bounds.
+pub fn mmd_parse_state(source: str) -> Option<kit.MmdGraph> {
+    let (lines, title) = kit.mmd_body(source)
+    if lines.len() == 0 { return .None }
+    let head = lines[0].clone()
+    let first = if head.starts_with("stateDiagram-v2") { "stateDiagram-v2" } else { "stateDiagram" }
+    if !head.starts_with(first) { return .None }
+    let p = MmdStateParser {
+        g: kit.MmdGraph { vertical: true, reverse: false, nodes: Vec.new(), edges: Vec.new(), groups: Vec.new() },
+        named: Vec.new(), descs: Vec.new(), said: 0, split: Vec.new(), composite_ids: Vec.new(), composite_at: Vec.new(),
+        stack: Vec.new(), sheet: kit.mmd_sheet(), in_note: false, note_to: "", note_left: false, note_text: "", full: false,
+    }
+    let skipping: u64 = 0
+    for k in 0..lines.len() {
+        let line = if k == 0 { head[first.len()..head.len()].trim().clone() } else { lines[k].clone() }
+        if p.in_note {
+            if std.text.ascii_lower_str(line.trim().clone()) != "end note" {
+                let t = line.trim().clone()
+                p.note_text = if p.note_text.len() == 0 { t } else { "${p.note_text}\n${t}" }
+                continue
+            }
+            p.in_note = false
+            let _made = mmd_add_note(mut p, p.note_to.clone(), p.note_left, p.note_text.clone())
+            if p.full { return .None }
+            continue
+        }
+        for s in kit.mmd_statements(line) {
+            if kit.mmd_skipped(mut skipping, s) { continue }
+            let nodes = p.g.nodes.len()
+            let edges = p.g.edges.len()
+            if !mmd_state_statement(mut p, s.clone()) {
+                if p.full { return .None }
+                while p.g.edges.len() > edges { let _e = p.g.edges.pop() ?? kit.mmd_edge(0, 0, "", 0u8, 0u8, 0u8, 1) }
+                if p.g.nodes.len() > nodes {
+                    let kept: Vec<kit.MmdNode> = Vec.new()
+                    for i in 0..nodes { kept.push(p.g.nodes[i].clone()) }
+                    p.g.nodes = kept
+                    while p.named.len() > nodes { let _n = p.named.pop() ?? false }
+                    let _d = p.descs.truncate(nodes)
+                }
+                if s.ends_with("{") { skipping = 1 }
+            }
+            if p.full { return .None }
+        }
+    }
+    // A note left open closes at the end.
+    if p.in_note { let _made = mmd_add_note(mut p, p.note_to.clone(), p.note_left, p.note_text.clone()) }
+    if p.full { return .None }
+    for i in 0..p.g.nodes.len() {
+        if p.named[i] { p.g.nodes[i].style = p.sheet.get(p.g.nodes[i].id.clone()) }
+    }
+    mmd_resolve_composites(mut p)
+    if p.g.nodes.len() == 0 { return .None }
+    for i in 0..p.g.nodes.len() {
+        for d in 0..p.descs[i].len() { p.g.nodes[i].label = "${p.g.nodes[i].label}\n${p.descs[i][d]}" }
+    }
+    if p.g.title.len() == 0 { p.g.title = title }
+    .Some(p.g)
+}

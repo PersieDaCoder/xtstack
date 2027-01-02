@@ -1,0 +1,240 @@
+/// Sprints. In Jira a sprint belongs to a board, so a board is the team of the common types.
+namespace jira
+
+/// How many sprints that are over the list shows.
+priv const JIRA_PAST: u64 = 20
+pub const JIRA_RESULTS: u64 = 500
+
+/// A board of the project. A Kanban board has no sprints, and Jira refuses the question.
+@derive(std.Json, Eq)
+pub struct Desk {
+    pub id: str
+    pub name: str
+    pub sprints: bool
+}
+
+priv fn jira_read_boards(s: Site) -> Vec<Desk> needs { core.Web } fails { core.AdoError } {
+    let rows = site_rows(s.clone(), "/rest/agile/1.0/board?projectKeyOrId=${core.segment(s.key.clone())}", "values", "read boards")?
+    let out: Vec<Desk> = []
+    for b in rows {
+        if core.number_at(b.clone(), "id") is .Some(n) {
+            out.push(Desk { id: "${n}", name: core.text_at(b.clone(), "name"), sprints: core.text_at(b, "type") != "kanban" })
+        }
+    }
+    out
+}
+
+/// The boards of the project.
+pub fn site_boards(s: Site) -> Vec<Desk> needs { core.Web } fails { core.AdoError } {
+    s.client.remembered("jira boards", "", core.PROJECTS_KEPT, { => jira_read_boards(s.clone())? })?
+}
+
+/// A sprint of a reply, or none when it has no id.
+priv fn jira_sprint_of_value(value: std.json.Value) -> Option<core.Sprint> {
+    let id = match core.value_at(value.clone(), "id") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => "${n}",
+            .None => return .None,
+        },
+        .None => return .None,
+    }
+    let name = core.text_at(value.clone(), "name")
+    let start: Option<str> = match core.str_at_opt(value.clone(), "startDate") {
+        .Some(d) => .Some(jira_moment(d)),
+        .None => .None,
+    }
+    let finish: Option<str> = match core.str_at_opt(value, "endDate") {
+        .Some(d) => Option.Some(jira_moment(d)),
+        .None => Option.None,
+    }
+    .Some(core.Sprint { id, path: name.clone(), name, start, finish })
+}
+
+/// The sprints of a board in these states. A board of a small project can be without sprints: Jira then answers with 400.
+pub fn site_sprints(s: Site, board: Desk, states: str) -> Vec<core.Sprint> needs { core.Web } fails { core.AdoError } {
+    if !board.sprints { return jira_no_sprints() }
+    let path = "/rest/agile/1.0/board/${core.segment(board.id.clone())}/sprint?state=${states}"
+    let read: Result<Vec<std.json.Value>, core.AdoError> = try site_rows(s, path, "values", "read sprints")
+    match read {
+        .Ok(rows) => {
+            let out: Vec<core.Sprint> = []
+            for r in rows {
+                if jira_sprint_of_value(r) is .Some(sp) { out.push(sp) }
+            }
+            out
+        },
+        .Err(error) => {
+            if error.status == .Some(400) { return jira_no_sprints() }
+            fail error
+        },
+    }
+}
+
+priv fn jira_no_sprints() -> Vec<core.Sprint> {
+    let none: Vec<core.Sprint> = []
+    none
+}
+
+priv fn jira_has_sprint(all: Vec<core.Sprint>, id: str) -> bool {
+    for s in all {
+        if s.id == id { return true }
+    }
+    false
+}
+
+/// The sprints of all boards of the project, each one once.
+pub fn site_project_sprints(s: Site, states: str) -> Vec<core.Sprint> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let boards = site_boards(s.clone())?
+    let reads = std.tasks.for_n_bounded(boards.len(), core.WIDTH) { i => try site_sprints(s.clone(), boards[i].clone(), states) }
+    let out: Vec<core.Sprint> = []
+    for read in move reads {
+        match move read {
+            .Ok(found) => {
+                for sp in found {
+                    if !jira_has_sprint(out.clone(), sp.id.clone()) { out.push(sp.clone()) }
+                }
+            },
+            .Err(error) => fail error,
+        }
+    }
+    out
+}
+
+/// The plan of the sprints: the team (board), its sprints, the states of each type, and what was not read.
+pub fn site_plan(s: Site, team: Option<str>) -> core.SprintPlan needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let boards = site_boards(s.clone())?
+    let plan = core.SprintPlan { reader: s.account.clone() }
+    for b in boards.clone() { plan.teams.push(core.Team { id: b.id.clone(), name: b.name.clone() }) }
+    let board: Option<Desk> = jira_pick_board(boards.clone(), team)
+    match board {
+        .Some(b) => {
+            plan.team = .Some(b.name.clone())
+            let closed = site_sprints(s.clone(), b.clone(), "closed")?
+            let keep_from = if closed.len() > JIRA_PAST { closed.len() - JIRA_PAST } else { 0 }
+            for i in 0..closed.len() {
+                if i >= keep_from { plan.sprints.push(closed[i].clone()) }
+            }
+            for sp in site_sprints(s.clone(), b.clone(), "active,future")? { plan.sprints.push(sp.clone()) }
+            if plan.sprints.is_empty() { plan.notes.push("The board ${b.name} has no sprints.") }
+        },
+        .None => plan.notes.push("${core.org_name(s.org.clone())} has no board in Jira, so it has no sprints."),
+    }
+    let kinds_read: Result<Vec<Kind>, core.AdoError> = try site_kinds(s.clone())
+    match kinds_read {
+        .Ok(kinds) => {
+            for k in kinds {
+                let states: Vec<(str, str)> = []
+                for st in k.states.clone() { states.push((st.name.clone(), st.category.clone())) }
+                plan.kinds.push(core.KindStates { kind: k.name.clone(), states })
+            }
+        },
+        .Err(error) => plan.notes.push(error.text()),
+    }
+    plan
+}
+
+/// The board of the team named, else the first board with sprints, else the first board.
+priv fn jira_pick_board(boards: Vec<Desk>, team: Option<str>) -> Option<Desk> {
+    if team is .Some(t) {
+        for b in boards.clone() {
+            if b.name.eq_ignore_ascii_case(t) || b.id == t { return .Some(b.clone()) }
+        }
+    }
+    for b in boards.clone() {
+        if b.sprints { return .Some(b.clone()) }
+    }
+    if boards.is_empty() { Option.None } else { Option.Some(boards[0].clone()) }
+}
+
+/// The issues of one sprint, as the app lists them. Issues that moved on to another sprint are left out.
+pub fn site_sprint_items(s: Site, sprint: core.Sprint) -> core.ItemSet needs { core.Web } fails { core.AdoError } {
+    if !core.is_number(sprint.id.clone()) {
+        fail s.client.error(core.ErrorKind.Rejected, "read the sprint", "${sprint.name} is not a sprint of Jira")
+    }
+    let jql = "${site_in_project(s.clone())} AND sprint = ${sprint.id} ORDER BY updated DESC"
+    let set = jira_item_set(s.clone(), jql, JIRA_RESULTS, "read the sprint")?
+    let before = set.items.len()
+    let items: Vec<core.WorkItem> = []
+    for i in set.items.clone() {
+        if i.iteration.is_empty() || i.iteration == sprint.path { items.push(i.clone()) }
+    }
+    let rows = set.rows.filter({ row => items.any({ i => i.id == row.0 }) })
+    let notes = set.notes.clone()
+    let moved = before - items.len()
+    if moved > 0 {
+        notes.push("${moved} issues of this sprint are in another sprint now.")
+    }
+    core.ItemSet { items, rows, reader: set.reader.clone(), notes }
+}
+
+/// The issues for a query as a list of the app.
+pub fn jira_item_set(s: Site, jql: str, limit: u64, operation: str) -> core.ItemSet needs { core.Web } fails { core.AdoError } {
+    let shape = site_shape(s.clone())?
+    let fields = jira_shape_fields(shape.clone(), [])
+    let found = site_sure(s.clone(), site_search(s.clone(), jql, fields, limit, operation)?)?
+    let items: Vec<core.WorkItem> = []
+    let rows: Vec<(u32, Option<u32>)> = []
+    for issue in found.issues.clone() {
+        if jira_work_item(s, shape, issue.clone()) is .Some(item) {
+            rows.push((item.id, jira_parent_of(s, issue)))
+            items.push(item)
+        }
+    }
+    let notes: Vec<str> = []
+    if found.cut { notes.push("Jira has more than ${limit} issues here. The app shows the first ones.") }
+    core.ItemSet { items, rows, reader: s.account.clone(), notes }
+}
+
+/// The open sprints below the project. The project itself is the backlog.
+pub fn site_iterations(s: Site) -> core.TreeNode needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let children: Vec<core.TreeNode> = []
+    for sp in site_project_sprints(s.clone(), "active,future")? {
+        children.push(core.TreeNode { id: sp.id.clone(), name: sp.name.clone(), path: sp.path.clone(), start: sp.start.clone(), finish: sp.finish.clone(), children: [] })
+    }
+    core.TreeNode { name: s.key.clone(), path: s.key.clone(), children, ..core.TreeNode {} }
+}
+
+/// The columns of the boards. A column of Jira can hold more than one state of a type; the common type keeps the first.
+pub fn site_columns(s: Site, team: Option<str>) -> Vec<core.Board> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let kinds = site_kinds(s.clone())?
+    let boards = site_boards(s.clone())?
+    let wanted: Vec<Desk> = []
+    for b in boards {
+        let take = match team {
+            .Some(t) => b.name.eq_ignore_ascii_case(t) || b.id == t,
+            .None => true,
+        }
+        if take { wanted.push(b.clone()) }
+    }
+    let reads = std.tasks.for_n_bounded(wanted.len(), core.WIDTH) { i => try jira_board_read(s.clone(), wanted[i].clone(), kinds.clone()) }
+    let out: Vec<core.Board> = []
+    for read in move reads {
+        match move read {
+            .Ok(board) => out.push(board),
+            .Err(error) => fail error,
+        }
+    }
+    out
+}
+
+/// One board with its columns, read from its configuration.
+priv fn jira_board_read(s: Site, board: Desk, kinds: Vec<Kind>) -> core.Board needs { core.Web } fails { core.AdoError } {
+    let value = s.client.get("/rest/agile/1.0/board/${core.segment(board.id.clone())}/configuration", "read board")?
+    let columns: Vec<core.BoardColumn> = []
+    for c in core.list_at(value, "columnConfig/columns") {
+        let ids: Vec<str> = []
+        for st in core.list_at(c.clone(), "statuses") { ids.push(core.text_at(st, "id")) }
+        let states: std.BTreeMap<str, str> = std.BTreeMap.new()
+        for k in kinds {
+            for id in ids.clone() {
+                let hit: Option<KindState> = k.states.find_index({ x => x.id == id }).map({ move at => k.states[at].clone() })
+                if hit is .Some(found) {
+                    states.insert(k.name.clone(), found.name.clone())
+                    break
+                }
+            }
+        }
+        columns.push(core.BoardColumn { name: core.text_at(c.clone(), "name"), limit: core.number_at(c, "max") ?? 0, states })
+    }
+    core.Board { name: board.name.clone(), columns }
+}

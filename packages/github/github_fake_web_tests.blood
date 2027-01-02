@@ -1,0 +1,130 @@
+namespace github
+
+/// One reply of the GitHub fake. `broken` is no reply at all. `raw` is the body as bytes, when it is not text.
+pub struct GhReply {
+    pub status: u16 = 200
+    pub body: str = "{}"
+    pub retry_after: Option<u64> = .None
+    pub broken: bool = false
+    pub raw: Option<Vec<u8>> = .None
+}
+
+/// An address of the GitHub fake: the method, a part of the address (with a question mark: a part of the whole
+/// address, otherwise the end of the path) and a part of the body. Several replies for one address come one
+/// after the other, and the last one stays.
+pub struct GhRoute {
+    pub method: core.Method
+    pub part: str
+    pub words: str = ""
+    pub replies: Vec<GhReply>
+}
+
+/// What a test asks the GitHub fake after the work: the requests that were sent.
+pub shareable service GhAsked {
+    fn asked() -> Vec<core.HttpRequest>
+}
+
+priv struct GhFakeState { routes: Vec<GhRoute>, used: Vec<u64>, asked: Vec<core.HttpRequest>, kept: Vec<(str, str)>, memo: bool }
+
+priv fn gh_fake_state(move routes: Vec<GhRoute>, memo: bool) -> std.sync.Mutex<GhFakeState> {
+    let used: Vec<u64> = []
+    let k: u64 = 0
+    while k < routes.len() {
+        used.push(0)
+        k += 1
+    }
+    std.sync.Mutex.new(GhFakeState { routes: routes, used: used, asked: [], kept: [], memo: memo })
+}
+
+priv fn gh_kept_of(kept: Vec<(str, str)>, key: str) -> Option<str> {
+    for k in kept {
+        if k.0 == key { return .Some(k.1.clone()) }
+    }
+    .None
+}
+
+priv fn gh_keep(mut s: GhFakeState, key: str, json: str) {
+    let out: Vec<(str, str)> = []
+    for k in s.kept.clone() {
+        if k.0 != key { out.push(k.clone()) }
+    }
+    out.push((key.clone(), json.clone()))
+    s.kept = out
+}
+
+/// The account that a token signs in, as the fake knows them.
+priv fn gh_who_of(auth: str) -> str {
+    if auth == "Bearer t-ana" { "ana" } else if auth == "Bearer t-bob" { "bob" } else { "" }
+}
+
+priv fn gh_body_text(body: Option<Vec<u8>>) -> str {
+    if body is .Some(b) {
+        let text: Option<str> = try std.text.from_utf8(b.clone())
+        return text ?? ""
+    }
+    ""
+}
+
+priv fn gh_answer(mut s: GhFakeState, request: core.HttpRequest) -> GhReply {
+    s.asked.push(request.clone())
+    let who = gh_who_of(request.header("Authorization") ?? "")
+    if who.is_empty() {
+        return GhReply { status: 401, body: "{\"message\": \"Bad credentials\"}" }
+    }
+    let words = gh_body_text(request.body.clone())
+    let path = request.path()
+    let found: Option<u64> = .None
+    let k: u64 = 0
+    while k < s.routes.len() {
+        let r = s.routes[k].clone()
+        let there = if r.part.contains("?") { request.url.contains(r.part.clone()) } else { path.ends_with(r.part.clone()) }
+        if found is .None && r.method == request.method && there && words.contains(r.words.clone()) {
+            found = .Some(k)
+        }
+        k += 1
+    }
+    if found is .Some(i) {
+        let n = s.routes[i].replies.len()
+        if n == 0 {
+            return GhReply { status: 404, body: "{\"message\": \"Not Found\"}" }
+        }
+        let used = s.used[i]
+        let at = if used < n - 1 { used } else { n - 1 }
+        s.used[i] = used + 1
+        return s.routes[i].replies[at].clone()
+    }
+    if path.ends_with("/user") {
+        return GhReply { body: "{\"login\": \"$who\", \"name\": \"$who of Acme\"}" }
+    }
+    GhReply { status: 404, body: "{\"message\": \"Not Found\"}" }
+}
+
+/// A web for the GitHub tests. It answers from the routes, in order, and sends nothing. `memo` keeps what is
+/// remembered (like `Web::with_memo` of the Rust tests); without it nothing is kept. A GraphQL question is
+/// told apart by the words of its body. Bearer tokens t-ana and t-bob sign in as ana and bob.
+pub layer core.Web.GhFake(move routes: Vec<GhRoute>, memo: bool): core.Web, GhAsked {
+    let state: std.sync.Mutex<GhFakeState> = gh_fake_state(move routes, memo)
+
+    fn send(request: core.HttpRequest) -> core.HttpResponse fails { core.SendError } {
+        assert request.url.starts_with("https://api.github.com/")
+        let reply = state.with { mut s => gh_answer(mut s, request.clone()) }
+        if reply.broken { fail core.SendError { reason: "connection reset" } }
+        let bytes = match reply.raw.clone() { .Some(b) => b, .None => std.bytes.of_str(reply.body) }
+        core.HttpResponse { status: reply.status, content_type: "application/json", retry_after: reply.retry_after, body: bytes }
+    }
+
+    fn pause(_seconds: u64) {}
+
+    /// What this test process read before, for the same token and topic. Kept until the test ends.
+    fn recall(topic: str, about: str, token: core.Secret) -> Option<str> {
+        let key = "$topic|$about|${token.expose()}"
+        state.with { mut s => if s.memo { gh_kept_of(s.kept.clone(), key) } else { .None } }
+    }
+
+    fn remember(topic: str, about: str, token: core.Secret, _keep_ms: i64, json: str) {
+        let key = "$topic|$about|${token.expose()}"
+        state.with { mut s => if s.memo { gh_keep(mut s, key, json.clone()) } }
+    }
+
+    fn asked() -> Vec<core.HttpRequest> { state.with { mut s => s.asked.clone() } }
+}

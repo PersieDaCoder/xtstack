@@ -1,0 +1,817 @@
+namespace gitlab
+
+// Changes to issues of GitLab. Each one reads the issue again first and is sent once.
+
+/// A setup error that says why.
+pub fn gl_setup_text(move reason: str) -> core.WriteError {
+    core.WriteError.Setup(reason)
+}
+
+/// The revision of an issue: the seconds of its last change.
+pub fn gl_rev(value: std.json.Value) -> u32 {
+    gl_seconds(core.text_at(value, "/updated_at"))
+}
+
+/// The same issue as it is now, when the user's edits are out of date.
+pub fn gl_stale(pen: Desk, value: std.json.Value, edits: Vec<core.FieldEdit>) -> core.WriteError needs { core.Web, std.tasks.Tasks } {
+    let server = match gl_work_item(pen.clone(), value.clone()) {
+        .Some(w) => w,
+        .None => return gl_setup_text("the issue could not be read again."),
+    }
+    let now = gl_fields(server.clone(), value.clone())
+    let changes: Vec<core.ServerChange> = []
+    for edit in edits {
+        let mine = match edit.value.clone() {
+            .Some(core.FieldValue.Html(html)) => html,
+            _ => core.FieldEdit.shown(edit.clone()),
+        }
+        changes.push(core.ServerChange { field: edit.field.clone(), before: Option.None, now: now.get_cloned(edit.field.clone()) ?? "", mine: Option.Some(mine) })
+    }
+    let by = match gl_last_actor(pen.clone(), server.id) {
+        .Some(a) => a.0,
+        .None => core.Person { name: "Another person" },
+    }
+    let assignee: Option<core.Person> = match gl_assignee(pen.clone(), value) {
+        .Some(a) => Option.Some(gl_person(a)),
+        .None => Option.None,
+    }
+    core.WriteError.Stale(core.Stale { server: server.clone(), assignee: assignee, by: by, when: server.changed.clone(), changes: changes })
+}
+
+/// The user ids of the mentions in a text, each once.
+pub fn gl_mention_ids(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let mark = "data-vss-mention=\""
+    let from: u64 = 0
+    loop_mentions(html, from, mark, out)
+}
+
+/// Collects the ids of the mentions after `from`: the number after the last comma of each value.
+pub fn loop_mentions(html: str, from: u64, mark: str, move out: Vec<str>) -> Vec<str> {
+    let at = from
+    let more = true
+    while more {
+        let found: Option<u64> = try html.find_from(mark, at)
+        match found {
+            .Some(i) => {
+                let start = i + mark.len()
+                let rest = html[start..].clone()
+                let end: Option<u64> = try rest.find("\"")
+                let value = match end {
+                    .Some(e) => rest[0..e].clone(),
+                    .None => rest.clone(),
+                }
+                let pieces = value.split(",")
+                let id = pieces[pieces.len() - 1].trim()
+                if !id.is_empty() && !out.contains(id.clone()) { out.push(id.clone()) }
+                at = start
+            }
+            .None => more = false,
+        }
+    }
+    out
+}
+
+/// The Markdown of an edited text. The mentions are looked up first, then the text is read back.
+pub fn gl_markdown(pen: Desk, html: str, before: str) -> str needs { core.Web } fails { core.WriteError } {
+    let names: Vec<(str, str)> = []
+    for id in gl_mention_ids(html.clone()) {
+        match pen.username(id.clone()) {
+            .Some(name) => names.push((id.clone(), name)),
+            .None => {}
+        }
+    }
+    let r: Result<str, core.Problem> = try to_markdown(html, before, pen.page(), names)
+    match r {
+        .Ok(text) => no_commands(text),
+        .Err(p) => fail gl_setup_text(p.text),
+    }
+}
+
+/// An uploaded file shown in a text, as a link or a picture.
+pub fn gl_file_line(pen: Desk, move url: str, name: str) -> str fails { core.WriteError } {
+    let prefix = "${pen.page()}/uploads/"
+    if !url.starts_with(prefix) || url.contains(" ") || url.contains(")") || url.contains("<") || url.contains(">") {
+        fail core.WriteError.Plan(core.PlanError.BadLink(url))
+    }
+    let ending = gl_last_dot_part(name).lower()
+    let picture = gl_str_in(["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"].to_vec(), ending)
+    let shown = ""
+    for c in tx_chars(name) {
+        if tx_in_set(c, "[]()\\`<>") || c < 32 || c == 127 { shown.push("_") } else { shown.push_scalar(c) }
+    }
+    without_addresses(pen, "${if picture { "!" } else { "" }}[${shown}](${url})")
+}
+
+/// The part of a name after its last dot.
+pub fn gl_last_dot_part(name: str) -> str {
+    let at: Option<u64> = try name.rfind(".")
+    match at {
+        .Some(i) => name[i + 1..].clone(),
+        .None => name.clone(),
+    }
+}
+
+/// The id of a milestone by its title: the active one first. Nothing when the title is empty.
+pub fn gl_milestone(pen: Desk, title: str) -> u64 needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if title.trim().is_empty() { return 0 }
+    let all = gl_w(try gl_raw_milestones(pen.clone()))?
+    let ordered: Vec<std.json.Value> = []
+    for m in all.clone() { if core.text_at(m.clone(), "/state") == "active" && core.text_at(m.clone(), "/title") == title { ordered.push(m.clone()) } }
+    for m in all { if core.text_at(m.clone(), "/state") != "active" && core.text_at(m.clone(), "/title") == title { ordered.push(m.clone()) } }
+    if ordered.is_empty() { fail gl_setup_text("the project has no milestone \"${title}\".") }
+    match core.u64_at(ordered[0].clone(), "/id") {
+        .Some(id) => id,
+        .None => fail gl_setup_text("the project has no milestone \"${title}\"."),
+    }
+}
+
+/// The labels of an issue, sorted, each once.
+pub fn gl_labels_of(value: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in core.list_at(value, "labels") {
+        match l.as_str() {
+            .Some(s) => out.push(s.clone()),
+            .None => {}
+        }
+    }
+    gl_sorted_unique(out)
+}
+
+/// Sorts the texts and keeps each once.
+pub fn gl_sorted_unique(move items: Vec<str>) -> Vec<str> {
+    items.sort()
+    let out: Vec<str> = []
+    for i in items {
+        if out.is_empty() || out[out.len() - 1] != i { out.push(i.clone()) }
+    }
+    out
+}
+
+/// The tags of a field edit: the names, trimmed, without empty ones. A comma or a semicolon in one is refused.
+pub fn gl_tags(edit: core.FieldEdit) -> Vec<str> fails { core.WriteError } {
+    let bad = core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone()))
+    let all: Vec<str> = []
+    match edit.value.clone() {
+        .None => {}
+        .Some(core.FieldValue.Tags(tags)) => {
+            for t in tags { all.push(t.clone()) }
+        }
+        .Some(core.FieldValue.Text(text)) => {
+            for t in text.split(";") { all.push(t.clone()) }
+        }
+        .Some(_) => fail bad,
+    }
+    let kept: Vec<str> = []
+    for t in all {
+        let name = t.trim()
+        if !name.is_empty() {
+            if name.contains(",") || name.contains(";") { fail bad }
+            kept.push(name.clone())
+        }
+    }
+    gl_sorted_unique(kept)
+}
+
+/// A day of a field edit as ISO text, or nothing. Another value is refused.
+pub fn gl_day_text(edit: core.FieldEdit) -> str fails { core.WriteError } {
+    let text = match edit.value.clone() {
+        .None => return "",
+        .Some(core.FieldValue.Date(t)) => t,
+        .Some(core.FieldValue.Text(t)) => t,
+        .Some(_) => fail core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone())),
+    }
+    match core.Day.from_iso(text) {
+        .Some(d) => core.Day.iso(d),
+        .None => fail core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone())),
+    }
+}
+
+/// The severity of an incident, in lowercase, when it is one of the names.
+pub fn gl_severity_text(edit: core.FieldEdit) -> str fails { core.WriteError } {
+    let wanted = core.FieldEdit.shown(edit.clone()).lower()
+    if gl_str_in(gl_severities(), wanted) { return wanted }
+    fail core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone()))
+}
+
+/// Checks a link of an issue that needs no server.
+pub fn gl_check_link(link: core.LinkEdit) fails { core.WriteError } {
+    match link {
+        core.LinkEdit.Parent(_) => fail gl_setup_text("GitLab has no parents of an issue in XTStack. Change it on the page of GitLab."),
+        core.LinkEdit.Item { rel, .. } => {
+            if gl_link_type(rel).is_none() { fail gl_setup_text("GitLab has no link of this type in XTStack. Use Related, Predecessor or Successor.") }
+        }
+        core.LinkEdit.Web { .. } => fail gl_setup_text("GitLab has no web links in XTStack. Put the address in the description."),
+        core.LinkEdit.PullRequest { .. } => fail gl_setup_text("GitLab has no links from an issue to a merge request in XTStack. Link the issue from the merge request."),
+        _ => {}
+    }
+}
+
+/// Checks everything of a patch that needs no server.
+pub fn gl_check(patch: core.ItemPatch) fails { core.WriteError } {
+    if patch.edits.is_empty() && patch.links.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    for e in patch.edits.clone() { core.plan_checked(try core.FieldEdit.check(e))? }
+    for e in patch.edits.clone() {
+        if (e.field == core.FIELD_TITLE || e.field == core.FIELD_STATE) && e.value.is_none() {
+            fail core.WriteError.Plan(core.PlanError.EmptyTitle)
+        }
+    }
+    for l in patch.links.clone() { gl_check_link(l)? }
+}
+
+/// The user id of a person of a field, or a plan error.
+pub fn gl_person_id(edit: core.FieldEdit) -> Option<core.Person> fails { core.WriteError } {
+    match edit.value.clone() {
+        .None => Option.None,
+        .Some(core.FieldValue.Person(p)) => Option.Some(p),
+        .Some(_) => fail core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone())),
+    }
+}
+
+/// The id of the person of an assignee edit, when there is one.
+pub fn gl_assignee_id(edit: core.FieldEdit) -> Option<u64> fails { core.WriteError } {
+    match gl_person_id(edit)? {
+        .Some(p) => return Option.Some(gl_user_id(p)?),
+        .None => return Option.None,
+    }
+}
+
+/// The JSON members that the edits change on the issue, as pairs of key and JSON text. Values that it has already are left out.
+pub fn gl_body_pairs(pen: Desk, value: std.json.Value, patch: core.ItemPatch) -> Vec<(str, str)> needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let out: Vec<(str, str)> = []
+    let before = core.text_at(value.clone(), "/description")
+    let words: Option<str> = Option.None
+    for edit in patch.edits.clone() {
+        if edit.field == core.FIELD_TITLE {
+            let title = core.FieldEdit.shown(edit.clone()).trim()
+            if title != core.text_at(value, "/title") { out.push(("title", std.json.encode(title))) }
+        } else if edit.field == core.FIELD_STATE {
+            let wanted = core.FieldEdit.shown(edit.clone())
+            let event = if wanted == GL_CLOSED { "close" } else if wanted == GL_OPEN { "reopen" } else { fail core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone())) }
+            if wanted != gl_state_name(value) { out.push(("state_event", std.json.encode(event))) }
+        } else if edit.field == core.FIELD_ASSIGNEE {
+            let new = gl_assignee_id(edit.clone())?
+            let shown: Option<u64> = match gl_assignee(pen, value) {
+                .Some(a) => core.u64_at(a, "/id"),
+                .None => Option.None,
+            }
+            if new == shown { continue }
+            // The other assignees stay.
+            let all: Vec<u64> = []
+            match new { .Some(n) => all.push(n), .None => {} }
+            for a in core.list_at(value, "assignees") {
+                match core.u64_at(a, "/id") {
+                    .Some(id) => {
+                        if Option.Some(id) != shown && Option.Some(id) != new { all.push(id) }
+                    }
+                    .None => {}
+                }
+            }
+            let ids = if all.is_empty() { gl_ids_text([0u64].to_vec()) } else { gl_ids_text(all) }
+            out.push(("assignee_ids", ids))
+        } else if edit.field == core.FIELD_ITERATION {
+            let title = core.FieldEdit.shown(edit.clone())
+            if title != core.text_at(value, "/milestone/title") {
+                out.push(("milestone_id", "${gl_milestone(pen, title)?}"))
+            }
+        } else if edit.field == core.FIELD_TAGS {
+            let old = gl_labels_of(value)
+            let new = gl_tags(edit.clone())?
+            for l in old.clone() {
+                if l.contains(";") { fail gl_setup_text("a label of this issue holds a semicolon. Change the labels on the page of GitLab.") }
+            }
+            let added: Vec<str> = []
+            for n in new.clone() { if !old.contains(n.clone()) { added.push(n.clone()) } }
+            let removed: Vec<str> = []
+            for o in old.clone() { if !new.contains(o.clone()) { removed.push(o.clone()) } }
+            if !added.is_empty() { out.push(("add_labels", std.json.encode(std.text.join(added, ",")))) }
+            if !removed.is_empty() { out.push(("remove_labels", std.json.encode(std.text.join(removed, ",")))) }
+        } else if edit.field == core.FIELD_DESCRIPTION {
+            let checked: Result<(), core.PlanError> = try core.check_rich(edit.clone(), to_html(before, pen.page()), false)
+            core.plan_checked(checked)?
+            words = Option.Some(match edit.value.clone() {
+                .Some(core.FieldValue.Html(h)) => gl_markdown(pen, h, before)?,
+                _ => "",
+            })
+        } else if edit.field == core.FIELD_START || edit.field == core.FIELD_FINISH {
+            let name = if edit.field == core.FIELD_START { "start_date" } else { "due_date" }
+            let day = gl_day_text(edit.clone())?
+            if day != core.text_at(value, "/${name}") { out.push((name, std.json.encode(day))) }
+        } else if edit.field == core.FIELD_SEVERITY && core.text_at(value, "/issue_type") == "incident" {
+            let new = gl_severity_text(edit.clone())?
+            if new != core.text_at(value, "/severity").lower() { out.push(("severity", std.json.encode(new))) }
+        } else {
+            fail core.WriteError.Plan(core.PlanError.BadField(edit.field.clone()))
+        }
+    }
+    for link in patch.links.clone() {
+        match link {
+            core.LinkEdit.File { url, name } => {
+                let line = gl_file_line(pen, url.clone(), name.clone())?
+                let text = match words.clone() {
+                    .Some(w) => w,
+                    .None => before,
+                }
+                words = Option.Some(gl_with_line_pieces(text, line))
+            }
+            _ => {}
+        }
+    }
+    match words.clone() {
+        .Some(w) => {
+            if w != before { out.push(("description", std.json.encode(w))) }
+        }
+        .None => {}
+    }
+    out
+}
+
+/// The text with a line after it, separated by a blank line.
+pub fn gl_with_line_pieces(text: str, line: str) -> str {
+    let parts: Vec<str> = []
+    if !text.trim_end().is_empty() { parts.push(text.trim_end()) }
+    if !line.is_empty() { parts.push(line.clone()) }
+    std.text.join(parts, "\n\n")
+}
+
+/// Whether an edit is kept by the saved issue.
+pub fn gl_kept(pen: Desk, saved: std.json.Value, edit: core.FieldEdit) -> bool needs { core.Web, std.tasks.Tasks } {
+    let item = match gl_work_item(pen.clone(), saved.clone()) {
+        .Some(w) => w,
+        .None => return false,
+    }
+    let all = gl_fields(item, saved.clone())
+    let now = all.get_cloned(edit.field.clone()) ?? ""
+    if edit.field == core.FIELD_TAGS {
+        let tagged: Result<Vec<str>, core.WriteError> = try gl_tags(edit.clone())
+        return match tagged {
+            .Ok(t) => t == gl_labels_of(saved),
+            .Err(_) => false,
+        }
+    }
+    match edit.value.clone() {
+        .None => now.is_empty(),
+        .Some(core.FieldValue.Person(p)) => {
+            for a in core.list_at(saved.clone(), "assignees") {
+                if gl_person(a).id == p.id { return true }
+            }
+            false
+        }
+        .Some(core.FieldValue.Date(day)) => gl_first_chars(now, 10) == gl_first_chars(day, 10),
+        .Some(core.FieldValue.Html(html)) => core.html_to_text(html).split_whitespace() == core.html_to_text(now).split_whitespace(),
+        .Some(_) => now.trim().lower() == core.FieldEdit.shown(edit.clone()).trim().lower(),
+    }
+}
+
+/// The first characters of a text, at most `count`.
+pub fn gl_first_chars(text: str, count: u64) -> str {
+    let cs = tx_chars(text)
+    if cs.len() <= count { return text.clone() }
+    tx_string(cs[0..count])
+}
+
+/// The text of an edit that the saved issue shows instead.
+pub fn gl_not_kept(pen: Desk, saved: std.json.Value, edit: core.FieldEdit) -> str needs { core.Web, std.tasks.Tasks } {
+    let now = match gl_work_item(pen.clone(), saved.clone()) {
+        .Some(w) => gl_fields(w, saved).get_cloned(edit.field.clone()) ?? "",
+        .None => "",
+    }
+    let shown = gl_first_chars(core.html_to_text(now), 80)
+    "GitLab saved another value for ${edit.field}: ${shown}"
+}
+
+/// The change of one link: the method, the path and the body. `.None` when the link is there already.
+pub fn gl_link_change(value: std.json.Value, old: Vec<std.json.Value>, id: u32, link: core.LinkEdit) -> Option<(core.Method, str, Option<str>)> fails { core.WriteError } {
+    match link {
+        core.LinkEdit.Item { rel, id: target } => {
+            let kind = match gl_link_type(rel) {
+                .Some(k) => k,
+                .None => "relates_to",
+            }
+            let same_project = std.json.Value.encode(gl_sub(value.clone(), "project_id") ?? std.json.Value.Null)
+            for l in old.clone() {
+                let here = core.number_at(l.clone(), "/iid") == Option.Some(target) && std.json.Value.encode(gl_sub(l.clone(), "project_id") ?? std.json.Value.Null) == same_project
+                if here {
+                    if gl_link_kind(l.clone()).1 == rel { return .None }
+                    fail gl_setup_text("#${target} has a link of another type. Remove that one first.")
+                }
+            }
+            let body = gl_body([("target_project_id", same_project), ("target_issue_iid", "${target}"), ("link_type", std.json.encode(kind))].to_vec())
+            .Some((core.Method.Post, "/issues/${id}/links", Option.Some(std.json.Value.encode(body))))
+        }
+        core.LinkEdit.Remove { rel, url } => {
+            let link_id: Option<u64> = .None
+            for l in old.clone() {
+                if core.ItemRel.name(gl_link_kind(l.clone()).1) == rel && core.text_at(l.clone(), "/web_url").lower() == url.lower() {
+                    link_id = core.u64_at(l, "/issue_link_id")
+                }
+            }
+            let found = match link_id {
+                .Some(n) => n,
+                .None => fail gl_setup_text("the link is not on the issue any more. Open it again."),
+            }
+            .Some((core.Method.Delete, "/issues/${id}/links/${found}", Option.None))
+        }
+        _ => .None,
+    }
+}
+
+/// The saved issue as a work item, or an unsure error when the reply has none.
+pub fn gl_saved_item(pen: Desk, value: std.json.Value) -> core.WorkItem needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    match gl_work_item(pen.clone(), value) {
+        .Some(w) => w,
+        .None => {
+            let error = pen.rest.error(core.ErrorKind.Unexpected, "save the issue", "saved, but the reply has no issue. Read it again")
+            fail core.WriteError.Ado(core.AdoError { unsure: true, ..error })
+        }
+    }
+}
+
+/// Sends one patch to an issue: reads it, checks the revision, saves the fields and the links.
+pub fn gl_send(pen: Desk, patch: core.ItemPatch) -> (core.WorkItem, Vec<str>) needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    gl_check(patch.clone())?
+    let value = gl_w(try gl_raw_issue(pen.clone(), patch.id))?
+    if gl_rev(value.clone()) != patch.rev {
+        fail gl_stale(pen.clone(), value, patch.edits.clone())
+    }
+    let change = gl_body_pairs(pen.clone(), value.clone(), patch.clone())?
+    let named = false
+    for l in patch.links.clone() {
+        match l {
+            core.LinkEdit.Item { .. } => named = true,
+            core.LinkEdit.Remove { .. } => named = true,
+            _ => {}
+        }
+    }
+    let old: Vec<std.json.Value> = []
+    if named { old = gl_w(try gl_raw_links(pen.clone(), patch.id))? }
+    let links: Vec<(core.Method, str, Option<str>)> = []
+    for link in patch.links.clone() {
+        match gl_link_change(value, old.clone(), patch.id, link)? {
+            .Some(c) => links.push(c.clone()),
+            .None => {}
+        }
+    }
+    if change.is_empty() && links.is_empty() {
+        return (gl_saved_item(pen, value)?, ["the item already has these values"].to_vec())
+    }
+    let notes: Vec<str> = []
+    let wrote = false
+    let current = value.clone()
+    if !change.is_empty() {
+        let guarded = false
+        let first = false
+        for p in change.clone() {
+            if p.0 == "title" || p.0 == "description" { guarded = true }
+            if p.0 == "state_event" || p.0 == "add_labels" || p.0 == "remove_labels" { first = true }
+        }
+        let pairs = change.clone()
+        match core.u64_at(value.clone(), "/lock_version") {
+            .Some(v) => {
+                if guarded { pairs.push(("lock_version", "${v}")) }
+            }
+            .None => {}
+        }
+        let path = pen.at("/issues/${patch.id}")
+        let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Put, path, Option.Some(gl_body(pairs)), "save the issue")
+        match sent {
+            .Ok(saved) => current = saved,
+            .Err(error) => {
+                if error.status == Option.Some(409) && first {
+                    let hint = "the text changed at the same moment, so it was not saved. The state or the labels may be saved. Read it again"
+                    fail core.WriteError.Ado(core.AdoError { hint: hint, unsure: true, ..error })
+                }
+                if error.status == Option.Some(409) {
+                    match try gl_raw_issue(pen.clone(), patch.id) {
+                        .Ok(now) => fail gl_stale(pen.clone(), now, patch.edits.clone()),
+                        .Err(_) => fail core.WriteError.Ado(error),
+                    }
+                }
+                fail core.WriteError.Ado(error)
+            }
+        }
+        gl_saved_item(pen.clone(), current.clone())?
+        wrote = true
+        for e in patch.edits.clone() {
+            if !gl_kept(pen, current.clone(), e.clone()) { notes.push(gl_not_kept(pen, current.clone(), e)) }
+        }
+    }
+    let linked = !links.is_empty()
+    for c in links {
+        let body = gl_opt_body(c.2.clone())
+        let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(c.0, pen.at(c.1), body, "change the links")
+        match sent {
+            .Ok(_) => wrote = true,
+            .Err(error) => {
+                if wrote {
+                    notes.push("A link was not changed: ${core.AdoError.text(error)}")
+                } else {
+                    fail core.WriteError.Ado(error)
+                }
+            }
+        }
+    }
+    if linked {
+        match try gl_raw_issue(pen.clone(), patch.id) {
+            .Ok(now) => current = now,
+            .Err(_) => {}
+        }
+    }
+    (gl_saved_item(pen, current)?, notes)
+}
+
+/// The body of a link as JSON, when there is one.
+pub fn gl_opt_body(text: Option<str>) -> Option<std.json.Value> {
+    match text {
+        .Some(t) => return Option.Some(gl_parse_body(t)),
+        .None => return Option.None,
+    }
+}
+
+/// Parses the JSON text of a body.
+pub fn gl_parse_body(text: str) -> std.json.Value {
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+/// One issue updated with the edits of a patch.
+pub fn gl_update(pen: Desk, patch: core.ItemPatch) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let (item, notes) = gl_send(pen, patch)?
+    core.Receipt.Item { item: item, notes: notes }
+}
+
+/// The desk that holds a place for a patch, among those signed in.
+pub fn gl_pen_for(pens: Vec<Desk>, place: core.Project) -> Desk fails { core.WriteError } {
+    for p in pens {
+        if core.same_text(p.org(), place.org) && core.same_text(p.me.username.clone(), place.account) { return p.clone() }
+    }
+    fail core.WriteError.Ado(core.no_account(place))
+}
+
+/// Several issues updated, each sent once. A row that is unsure is first looked for.
+pub fn gl_update_many(found: core.Import, patches: Vec<core.ItemPatch>, before: Vec<core.Row<core.WorkItem>>) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if patches.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    let pens: Vec<Desk> = []
+    for patch in patches.clone() {
+        gl_check(patch.clone())?
+        let held = false
+        for p in pens.clone() {
+            if core.same_text(p.org(), patch.place.org) && core.same_text(p.me.username.clone(), patch.place.account) { held = true }
+        }
+        if !held { pens.push(gl_pen(found, patch.place.clone(), false)?) }
+    }
+    let rows = core.each(patches.clone(), before.clone(), { p => try gl_update_lost(pens.clone(), p) }, { p => try gl_update_send(pens.clone(), p) })?
+    core.Receipt.Items(rows)
+}
+
+/// The lost-row check of a patch: its item when the edits are there already.
+pub fn gl_update_lost(pens: Vec<Desk>, patch: core.ItemPatch) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let pen = gl_pen_for(pens.clone(), patch.place.clone())?
+    let value = gl_w(try gl_raw_issue(pen.clone(), patch.id))?
+    let done = gl_rev(value.clone()) != patch.rev && patch.links.is_empty()
+    if done {
+        for e in patch.edits.clone() {
+            if !gl_kept(pen, value, e) { done = false }
+        }
+    }
+    if done { gl_work_item(pen, value) } else { Option.None }
+}
+
+/// The send of one patch of several.
+pub fn gl_update_send(pens: Vec<Desk>, patch: core.ItemPatch) -> core.WorkItem needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let pen = gl_pen_for(pens.clone(), patch.place.clone())?
+    let (item, _) = gl_send(pen, patch)?
+    item
+}
+
+/// The body of a new issue: its title, type, description and the fields that it is created with.
+pub fn gl_new_body(pen: Desk, new: core.NewItem) -> std.json.Value needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let kind: Option<(str, str)> = .None
+    for k in move gl_kinds() {
+        if kind is .None && k.0.lower() == new.kind.trim().lower() { kind = Option.Some(k.clone()) }
+    }
+    let kind_pair = match kind {
+        .Some(k) => k,
+        .None => fail gl_setup_text("GitLab has no issue type ${new.kind}."),
+    }
+    let words = gl_markdown(pen.clone(), new.description.clone(), "")?
+    for link in new.links.clone() {
+        match link {
+            core.LinkEdit.File { url, name } => words = "${words}\n\n${gl_file_line(pen, url.clone(), name.clone())?}",
+            _ => {}
+        }
+    }
+    let pairs: Vec<(str, str)> = [("title", std.json.encode(new.title.trim())), ("issue_type", std.json.encode(kind_pair.1.clone())), ("description", std.json.encode(words))].to_vec()
+    for edit in new.edits.clone() {
+        if edit.value.is_none() { continue }
+        if edit.field == core.FIELD_TITLE || edit.field == core.FIELD_DESCRIPTION { continue }
+        if edit.field == core.FIELD_STATE {
+            if core.FieldEdit.shown(edit.clone()) == GL_OPEN { continue }
+            fail gl_setup_text("a new issue is open. Close it after you create it.")
+        }
+        if edit.field == core.FIELD_ASSIGNEE {
+            match gl_person_id(edit.clone())? {
+                .Some(p) => pairs.push(("assignee_id", "${gl_user_id(p)?}")),
+                .None => fail core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone())),
+            }
+        } else if edit.field == core.FIELD_ITERATION {
+            let id = gl_milestone(pen, core.FieldEdit.shown(edit.clone()))?
+            if id != 0 { pairs.push(("milestone_id", "${id}")) }
+        } else if edit.field == core.FIELD_TAGS {
+            pairs.push(("labels", std.json.encode(std.text.join(gl_tags(edit.clone())?, ","))))
+        } else if edit.field == core.FIELD_START {
+            pairs.push(("start_date", std.json.encode(gl_day_text(edit.clone())?)))
+        } else if edit.field == core.FIELD_FINISH {
+            pairs.push(("due_date", std.json.encode(gl_day_text(edit.clone())?)))
+        } else if edit.field == core.FIELD_SEVERITY && kind_pair.1 == "incident" {
+            pairs.push(("severity", std.json.encode(gl_severity_text(edit.clone())?)))
+        } else {
+            fail core.WriteError.Plan(core.PlanError.BadField(edit.field.clone()))
+        }
+    }
+    gl_body(pairs)
+}
+
+/// The checks of a new issue that need no server.
+pub fn gl_check_new(new: core.NewItem) fails { core.WriteError } {
+    let plain = core.NewItem { links: [], ..new.clone() }
+    core.plan_checked(try core.NewItem.check(plain))?
+    if new.parent is .Some(_) { fail gl_setup_text("GitLab has no parents of an issue in XTStack. Change it on the page of GitLab.") }
+    for l in new.links.clone() {
+        if l is core.LinkEdit.Remove { fail core.WriteError.Plan(core.PlanError.BadLink("a new item has no links to change")) }
+    }
+    for l in new.links.clone() { gl_check_link(l)? }
+}
+
+/// An issue made a short time ago with the same title and type, which is not one of those made already.
+pub fn gl_find_made(pen: Desk, new: core.NewItem, body: std.json.Value, made: [std.cell.Cell<u32>]) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    let title = new.title.trim()
+    let path = "/issues?scope=all&state=all&author_id=${pen.me.id}&created_after=${core.segment(gl_since_days(1))}&in=title&search=${core.segment(title)}"
+    let found = gl_w(try pen.list(path, "look for the new issue"))?
+    let kind = core.text_at(body.clone(), "/issue_type")
+    for v in found {
+        let id = core.number_at(v.clone(), "/iid") ?? 0
+        if core.text_at(v.clone(), "/title") == title && core.text_at(v.clone(), "/issue_type") == kind && !core.was_made(made, id) {
+            return gl_work_item(pen.clone(), v)
+        }
+    }
+    .None
+}
+
+/// Creates one issue and its links.
+pub fn gl_create_one(pen: Desk, new: core.NewItem, move body: std.json.Value) -> core.WorkItem needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Post, pen.at("/issues"), Option.Some(body), "create the issue")
+    let saved = match sent {
+        .Ok(s) => s,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+    let item = gl_saved_item(pen.clone(), saved.clone())?
+    for link in new.links.clone() {
+        match gl_link_change(saved, [], item.id, link)? {
+            .Some(c) => {
+                let b = gl_opt_body(c.2.clone())
+                let linked: Result<std.json.Value, core.AdoError> = try pen.rest.write(c.0, pen.at(c.1), b, "link the new issue")
+                match linked {
+                    .Ok(_) => {}
+                    .Err(error) => {
+                        // The issue is there. To send all of it again would make a second one.
+                        let hint = "#${item.id} was created, but not its link (${error.hint}). Add the link on the issue"
+                        fail core.WriteError.Ado(core.AdoError { hint: hint, unsure: true, ..error })
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    item
+}
+
+/// New issues, each sent once. A row that is unsure is first looked for among the issues made recently.
+pub fn gl_create(pen: Desk, items: Vec<core.NewItem>, before: Vec<core.Row<core.WorkItem>>) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    if items.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    for n in items.clone() { gl_check_new(n)? }
+    let work: Vec<(core.NewItem, std.json.Value)> = []
+    for n in move items.clone() {
+        let body = gl_new_body(pen, n.clone())?
+        work.push((n.clone(), body))
+    }
+    let made = core.made_ids(work.len(), before)
+    let rows = core.each(work.clone(), before.clone(), { w => try gl_create_lost(pen.clone(), w.0.clone(), w.1.clone(), made) }, { w => try gl_create_send(pen.clone(), w.0.clone(), w.1.clone(), made) })?
+    core.Receipt.Items(rows)
+}
+
+/// The lost-row check of a new issue: the issue made recently, when it is there.
+pub fn gl_create_lost(pen: Desk, new: core.NewItem, body: std.json.Value, made: [std.cell.Cell<u32>]) -> Option<core.WorkItem> needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    let found = gl_find_made(pen, new, body, made)?
+    if found is .Some(item) { core.note_made(made, item.id) }
+    found
+}
+
+/// The send of a new issue.
+pub fn gl_create_send(pen: Desk, new: core.NewItem, body: std.json.Value, made: [std.cell.Cell<u32>]) -> core.WorkItem needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let item = gl_create_one(pen, new, body.clone())?
+    core.note_made(made, item.id)
+    item
+}
+
+/// A comment on an issue, from the text of the editor.
+pub fn gl_comment(pen: Desk, spot: core.Spot, html: str) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    core.plan_checked(try core.check_text(html))?
+    let text = gl_markdown(pen.clone(), html, "")?
+    let body = gl_body([("body", std.json.encode(text))].to_vec())
+    let path = pen.at("/issues/${spot.id}/notes")
+    let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Post, path, Option.Some(body), "add the comment")
+    match sent {
+        .Ok(saved) => core.Receipt.Comment(gl_item_comment(pen, saved)),
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+}
+
+/// Your comment on an issue, with its long number, when it is the only one with the short number.
+pub fn gl_my_note(pen: Desk, spot: core.Spot, id: u32) -> (std.json.Value, str) needs { core.Web } fails { core.WriteError } {
+    let notes = gl_w(try gl_raw_notes(pen.clone(), spot.id))?
+    let same: Vec<std.json.Value> = []
+    for n in notes {
+        if !gl_is_system(n.clone()) && gl_short(gl_note_id(n.clone())) == id { same.push(n.clone()) }
+    }
+    if same.len() != 1 { fail gl_setup_text("the comment is not on the issue any more. Open it again.") }
+    let note = same[0].clone()
+    if !pen.is_me(gl_sub(note.clone(), "author")) { fail core.WriteError.Plan(core.PlanError.NotYours) }
+    let path = pen.at("/issues/${spot.id}/notes/${gl_note_id(note.clone())}")
+    (note, path)
+}
+
+/// Edits your comment on an issue, when its version is the one that was read.
+pub fn gl_edit_comment(pen: Desk, spot: core.Spot, id: u32, version: u32, html: str) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    core.plan_checked(try core.check_text(html))?
+    let (note, path) = gl_my_note(pen.clone(), spot, id)?
+    let old = gl_item_comment(pen.clone(), note.clone())
+    if old.version != version { fail core.WriteError.Plan(core.PlanError.Changed("comment")) }
+    if core.html_edit_loses(old.html.clone(), html) { fail core.WriteError.Plan(core.PlanError.Lossy("the comment")) }
+    let text = gl_markdown(pen.clone(), html, core.text_at(note, "/body"))?
+    let body = gl_body([("body", std.json.encode(text))].to_vec())
+    let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Put, path, Option.Some(body), "edit the comment")
+    match sent {
+        .Ok(saved) => core.Receipt.Comment(gl_item_comment(pen, saved)),
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+}
+
+/// Deletes your comment on an issue.
+pub fn gl_delete_comment(pen: Desk, spot: core.Spot, id: u32) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let (_, path) = gl_my_note(pen.clone(), spot, id)?
+    let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Delete, path, Option.None, "delete the comment")
+    match sent {
+        .Ok(_) => core.Receipt.Gone(id),
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+}
+
+/// Uploads a file to the project, or keeps the address of one that is uploaded already.
+pub fn gl_upload(pen: Desk, file: core.Upload) -> core.FileRef needs { core.Web } fails { core.WriteError } {
+    core.plan_checked(try core.check_file(file.clone()))?
+    let size = file.bytes.len()
+    match file.url.clone() {
+        .Some(u) => return core.FileRef { url: u, name: file.name.clone(), size: size },
+        .None => {}
+    }
+    let sent: Result<std.json.Value, core.AdoError> = try pen.rest.upload(pen.at("/uploads"), file.name.clone(), file.bytes.clone(), "upload the file")
+    let saved = match sent {
+        .Ok(s) => s,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+    let url = core.text_at(saved, "/url")
+    if !url.starts_with("/uploads/") {
+        let error = pen.rest.error(core.ErrorKind.Unexpected, "upload the file", "the reply has no address of the file. Upload it again")
+        fail core.WriteError.Ado(core.AdoError { unsure: true, ..error })
+    }
+    core.FileRef { url: "${pen.page()}${url}", name: file.name.clone(), size: size }
+}
+
+/// Uploads files and links them from the issue.
+pub fn gl_attach(pen: Desk, spot: core.Spot, rev: u32, move files: Vec<core.Upload>) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if files.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    for f in files.clone() { core.plan_checked(try core.check_file(f))? }
+    // Each file that was sent gets its address. A failure gives back all files, so none is lost.
+    let list = files.clone()
+    let at: u64 = 0
+    while at < list.len() {
+        let saved = match try gl_upload(pen, list[at].clone()) {
+            .Ok(s) => s,
+            .Err(cause) => fail core.WriteError.NotAttached { files: list.clone(), cause: cause },
+        }
+        list[at] = core.Upload { name: list[at].name.clone(), bytes: list[at].bytes.clone(), url: Option.Some(saved.url.clone()) }
+        at += 1
+    }
+    let links: Vec<core.LinkEdit> = []
+    for f in list.clone() {
+        match f.url.clone() {
+            .Some(u) => links.push(core.LinkEdit.File { url: u, name: f.name.clone() }),
+            .None => {}
+        }
+    }
+    let patch = core.ItemPatch { place: spot.place.clone(), id: spot.id, rev: rev, edits: [], links: links }
+    match try gl_update(pen, patch) {
+        .Ok(r) => r,
+        .Err(cause) => fail core.WriteError.NotAttached { files: list, cause: cause },
+    }
+}

@@ -1,0 +1,229 @@
+namespace xtcli
+
+// The `sprint`, `board` and `backlog` commands of Azure DevOps.
+
+/// The `sprint` commands: the teams and sprints, and the work items of one sprint.
+@derive(cli.Command)
+pub enum SprintCmd {
+    /// List teams and sprints
+    List,
+    /// List work items in a sprint
+    Items {
+        /// Sprint name, path, or ID (defaults to the current or first sprint)
+        @cli.Command(long: "sprint")
+        sprint: Option<str>,
+    },
+}
+
+/// The `board` commands.
+@derive(cli.Command, Copy)
+pub enum BoardCmd {
+    /// List boards and columns
+    List,
+}
+
+/// The `backlog` commands.
+@derive(cli.Command)
+pub enum BacklogCmd {
+    /// List backlogs for a team
+    List,
+    /// List work items in a backlog
+    Items {
+        /// Backlog ID
+        @cli.Command(long: "id")
+        id: str,
+    },
+}
+
+/// `sprint list`: the team of the sprints, then the sprints as a table or as JSON.
+priv fn sprint_list(c: Context, move plan: core.SprintPlan) -> () needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    if c.format.json {
+        Format.data(c.format, plan)?
+    } else {
+        if plan.team is .Some(team) {
+            Format.line(c.format, "team: ${team}")?
+        }
+        let rows: Vec<Vec<str>> = []
+        for s in plan.sprints {
+            rows.push([s.id.clone(), s.name.clone(), s.path.clone(), s.start.clone() ?? "", s.finish.clone() ?? ""].to_vec())
+        }
+        if rows.len() == 0 {
+            Format.line(c.format, "No sprints found.")?
+        } else {
+            Format.line_always(c.format, text_columns(rows, ["ID", "NAME", "PATH", "START", "FINISH"]))?
+        }
+        for note in plan.notes {
+            Format.line(c.format, note)?
+        }
+    }
+}
+
+/// Whether today (the day of `now`) lies between the start and the finish of the sprint.
+priv fn sprint_holds_today(s: core.Sprint, now: core.Day) -> bool {
+    let start: Option<core.Day> = match s.start.clone() {
+        .Some(text) => core.Day.from_iso(text),
+        .None => .None,
+    }
+    let finish: Option<core.Day> = match s.finish.clone() {
+        .Some(text) => core.Day.from_iso(text),
+        .None => .None,
+    }
+    match start {
+        .Some(a) => match finish {
+            .Some(b) => a.days <= now.days && now.days <= b.days,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+/// The sprint that `wanted` names: the same name, ID or path first, then the first one whose name contains the text.
+priv fn sprint_named(sprints: [core.Sprint], wanted: str) -> core.Sprint fails { core.Problem } {
+    for s in sprints {
+        if std.text.eq_ignore_ascii_case(s.name, wanted) || std.text.eq_ignore_ascii_case(s.id, wanted) || std.text.eq_ignore_ascii_case(s.path, wanted) {
+            return s.clone()
+        }
+    }
+    let low: str = wanted.lower()
+    for s in sprints {
+        if s.name.lower().contains(low) {
+            return s.clone()
+        }
+    }
+    fail core.Problem { text: "sprint ${wanted} was not found" }
+}
+
+/// The sprint of today when there is one, else the first sprint of the list.
+priv fn sprint_today(sprints: [core.Sprint]) -> core.Sprint needs { std.sys.Clock } fails { core.Problem, std.sys.IoError } {
+    let now: core.Day = core.day_at(core.now_ms())?
+    for s in sprints {
+        if sprint_holds_today(s.clone(), now) {
+            return s.clone()
+        }
+    }
+    if sprints.len() > 0 {
+        return sprints[0].clone()
+    }
+    fail core.Problem { text: "no sprint was found" }
+}
+
+/// The sprint that `sprint items` reads: the one named by `--sprint`, or today's.
+priv fn sprint_pick(sprints: [core.Sprint], wanted: Option<str>) -> core.Sprint needs { std.sys.Clock } fails { core.Problem, std.sys.IoError } {
+    if wanted is .Some(name) {
+        return sprint_named(sprints, name)?
+    }
+    sprint_today(sprints)?
+}
+
+/// `sprint items`: the work items of one sprint, as a table or as JSON.
+priv fn sprint_items(c: Context, move place: core.Project, move team: Option<str>, move plan: core.SprintPlan, wanted: Option<str>) -> () needs { core.Desk, core.Connector, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let chosen: core.Sprint = sprint_pick(plan.sprints, wanted)?
+    let set: core.ItemSet = match c.answer(core.Request.SprintItems { place: place, team: team, sprint: chosen.clone() })? {
+        core.Reply.Items(found) => found,
+        _ => fail core.Problem { text: "unexpected sprint reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, set)?
+    } else {
+        Format.line(c.format, "sprint: ${chosen.name} (${chosen.path})")?
+        if set.items.len() == 0 {
+            Format.line(c.format, "No items in this sprint.")?
+        } else {
+            let rows: Vec<Vec<str>> = []
+            for i in set.items {
+                let remaining: str = match i.remaining_work.clone() {
+                    .Some(h) => core.Hours.show(h),
+                    .None => "",
+                }
+                rows.push(["${i.id}", i.kind.clone(), i.state.clone(), i.assigned_to.clone(), i.title.clone(), remaining].to_vec())
+            }
+            Format.line_always(c.format, text_columns(rows, ["ID", "TYPE", "STATE", "ASSIGNEE", "TITLE", "REMAINING"]))?
+        }
+        for note in set.notes {
+            Format.line(c.format, note)?
+        }
+    }
+}
+
+/// The `sprint` commands: the teams and sprints of the place, and the items of one sprint.
+pub fn run_sprint(command: SprintCmd, c: Context) -> () needs { core.Desk, core.Connector, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = c.place(false)?
+    let team: Option<str> = c.options.team.clone()
+    let plan: core.SprintPlan = match c.answer(core.Request.Sprints { place: place.clone(), team: team.clone() })? {
+        core.Reply.Sprints(found) => found,
+        _ => fail core.Problem { text: "unexpected sprint reply" },
+    }
+    match command {
+        SprintCmd.List => sprint_list(c, plan)?,
+        SprintCmd.Items { sprint } => sprint_items(c, place, team, plan, sprint)?,
+    }
+}
+
+/// `board list`: the boards with their columns, as a table or as JSON.
+priv fn board_list(c: Context) -> () needs { core.Desk, core.Connector, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = c.place(false)?
+    let boards: Vec<core.Board> = match c.read(core.Read.Boards { place: place, team: c.options.team.clone() })? {
+        core.Data.Boards(found) => found,
+        _ => fail core.Problem { text: "unexpected board reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, boards)?
+    } else {
+        let rows: Vec<Vec<str>> = []
+        for b in boards {
+            let columns: Vec<str> = []
+            for col in b.columns {
+                let limit: str = if col.limit > 0 { " (limit ${col.limit})" } else { "" }
+                let states: str = if col.states.is_empty() {
+                    ""
+                } else {
+                    let values: Vec<str> = []
+                    for entry in col.states.entries_cloned() {
+                        values.push(entry.1.clone())
+                    }
+                    " [${std.text.join(values, "/")}]"
+                }
+                columns.push("${col.name}${limit}${states}")
+            }
+            rows.push([b.name.clone(), std.text.join(columns, ", ")].to_vec())
+        }
+        Format.line_always(c.format, text_columns(rows, ["BOARD", "COLUMNS"]))?
+    }
+}
+
+/// The `board` commands.
+pub fn run_board(command: BoardCmd, c: Context) -> () needs { core.Desk, core.Connector, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    match command {
+        BoardCmd.List => board_list(c)?,
+    }
+}
+
+/// The `backlog` commands. The reply is the JSON of Azure DevOps as it comes, with its keys sorted.
+pub fn run_backlog(command: BacklogCmd, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let org: str = c.azure_org()?
+    let team: str = match c.options.team.clone() {
+        .Some(t) => t,
+        .None => fail core.Problem { text: "--team is required for backlog commands" },
+    }
+    let project: str = c.project(org.clone())?
+    let path: str = match command {
+        BacklogCmd.List => "${core.segment(team.clone())}/_apis/work/backlogs?api-version=7.1",
+        BacklogCmd.Items { id } => "${core.segment(team.clone())}/_apis/work/backlogs/${core.segment(id)}/workItems?api-version=7.1",
+    }
+    let full: str = "${core.segment(project.clone())}/${path}"
+    let found: core.Import = c.found()?
+    let request: core.ApiRequest = core.ApiRequest { project: .Some(project), ..api_request(c, core.Method.Get, org, full, core.Payload.Nothing) }
+    let reply: core.ApiReply = core.api_with(found, request)?
+    let body: str = std.text.from_utf8(reply.body) catch {
+        std.Malformed { .. } => fail core.Problem { text: "response is not JSON: the text is not UTF-8" },
+    }
+    let text: str = if body.trim().len() == 0 { "null" } else { body.clone() }
+    let _checked: str = std.json.format_pretty(text.clone()) catch {
+        std.json.Bad { .. } => fail core.Problem { text: "response is not JSON" },
+    }
+    if c.format.json {
+        Format.value_text(c.format, text)?
+    } else {
+        std.sys.Stdio.write_out("${std.json.format_pretty(json_sorted(text))?}\n")?
+    }
+}

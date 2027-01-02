@@ -1,0 +1,137 @@
+/// What changed since the last look. The app asks every few seconds; Jira is asked less often, and still less after an
+/// error, because its limit counts all requests of the site. Times are in milliseconds.
+namespace jira
+
+priv const JIRA_PACE_MS: i64 = 20000
+priv const JIRA_LONGEST_MS: i64 = 600000
+/// Until this is forgotten, the project is not asked.
+priv const JIRA_REST: str = "jira pulse rest"
+/// How long the last rest after an error was.
+priv const JIRA_SLOW: str = "jira pulse slow"
+
+/// A wait that the memo keeps, in milliseconds.
+@derive(std.Json)
+priv struct JiraWait {
+    pub ms: i64
+}
+
+/// The items that the app shows and that changed, and the time of the newest change in the project.
+priv struct JiraLook {
+    pub items: Vec<core.WorkItem> = []
+    pub newest: Option<i64> = .None
+}
+
+priv fn jira_wait_of(client: core.RestClient, topic: str) -> Option<i64> needs { core.Web } {
+    match client.recall(topic, "") {
+        .Some(text) => {
+            let decoded: Option<JiraWait> = try std.json.decode<JiraWait>(text)
+            match decoded {
+                .Some(w) => .Some(w.ms),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn jira_keep_wait(client: core.RestClient, topic: str, keep_ms: i64, ms: i64) needs { core.Web } {
+    client.remember(topic, "", keep_ms, std.json.encode(JiraWait { ms }))
+}
+
+/// The newer of two moments, where none is older than any moment.
+priv fn jira_newer(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => if x > y { .Some(x) } else { .Some(y) },
+        (.Some(x), .None) => .Some(x),
+        (.None, other) => other,
+    }
+}
+
+/// What changed for all the accounts: the items the app shows, the newest change of each account, and what failed.
+pub fn jira_pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let connections: Vec<core.Connection> = []
+    for c in found.connections.clone() {
+        let name = core.reader(c.org.clone(), c.key.clone())
+        if !jira_in_list(ask.skip, name.clone()) && !jira_in_list(ask.skip_items, name) {
+            connections.push(c.clone())
+        }
+    }
+    let looks = std.tasks.for_n_bounded(connections.len(), core.WIDTH) { i => jira_paced(connections[i].clone(), ask.clone()) }
+    let out = core.Pulse {}
+    for i in 0..connections.len() {
+        let connection = connections[i].clone()
+        let name = core.reader(connection.org.clone(), connection.key.clone())
+        match looks[i].clone() {
+            .None => {},
+            .Some(.Ok(look)) => {
+                out.looked.push((name.clone(), look.newest))
+                for item in look.items {
+                    if !jira_has_item(out.items.clone(), item.id, item.org.clone()) { out.items.push(item.clone()) }
+                }
+            },
+            .Some(.Err(error)) => out.trouble.push(core.PulseTrouble {
+                reader: name,
+                refused: core.is_refused(error.clone()),
+                items_only: core.is_expected(error.clone()) && error.kind != core.ErrorKind.Unauthorized,
+                retry_after: error.retry_after.map({ move s => s.to_u32() }),
+            }),
+        }
+    }
+    out.failed = out.looked.is_empty() && out.trouble.any({ t => !t.items_only })
+    out
+}
+
+/// One look of one account, if it is time for one. None: it is too early to ask again.
+priv fn jira_paced(connection: core.Connection, ask: core.PulseAsk) -> Option<Result<JiraLook, core.AdoError>> needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let (host, _) = core.host_and_path(connection.org.clone())
+    let clock = core.RestClient.new(connection.clone(), "https://${host}", core.Sign.Bearer)
+    if jira_wait_of(clock.clone(), JIRA_REST).is_some() { return .None }
+    // Before the request, so that a slow answer does not start a second one.
+    jira_keep_wait(clock.clone(), JIRA_REST, JIRA_PACE_MS, JIRA_PACE_MS)
+    let look: Result<JiraLook, core.AdoError> = try jira_look(connection, ask)
+    match look.clone() {
+        .Ok(_) => jira_keep_wait(clock.clone(), JIRA_SLOW, JIRA_LONGEST_MS, 0),
+        .Err(error) => {
+            let last = jira_wait_of(clock.clone(), JIRA_SLOW) ?? 0
+            let asked = (error.retry_after ?? 0).to_i64() * 1000
+            let doubled = last * 2
+            let floor = if doubled > JIRA_PACE_MS * 2 { doubled } else { JIRA_PACE_MS * 2 }
+            let capped = if floor < JIRA_LONGEST_MS { floor } else { JIRA_LONGEST_MS }
+            let rest = if capped > asked { capped } else { asked }
+            jira_keep_wait(clock.clone(), JIRA_REST, rest, rest)
+            jira_keep_wait(clock.clone(), JIRA_SLOW, rest + JIRA_LONGEST_MS, if rest < JIRA_LONGEST_MS { rest } else { JIRA_LONGEST_MS })
+        },
+    }
+    .Some(look)
+}
+
+/// Asks for all changes of the project and keeps what the app shows. A list of the numbers in the query
+/// is no option: Jira refuses all of it when one issue is gone.
+priv fn jira_look(connection: core.Connection, ask: core.PulseAsk) -> JiraLook needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.AdoError } {
+    let site = site_open_with(connection.clone(), true)?
+    let since = match ask.since_by.lookup(core.reader(connection.org.clone(), connection.key.clone())) {
+        .Some(s) => s,
+        .None => ask.since.clone(),
+    }
+    let shape = site_shape(site.clone())?
+    let jql = "${site_in_project(site.clone())} AND ${jira_updated_since(since)} ORDER BY updated DESC"
+    let found = site_search(site.clone(), jql, jira_shape_fields(shape.clone(), []), JIRA_RESULTS, "look for changed issues")?
+    let sprint: Option<str> = match ask.sprint.clone() {
+        .Some((o, path)) => if o.eq_ignore_ascii_case(connection.org.clone()) { .Some(path) } else { .None },
+        .None => .None,
+    }
+    let look = JiraLook {}
+    for issue in found.issues {
+        if jira_work_item(site, shape, issue.clone()) is .Some(item) {
+            look.newest = jira_newer(look.newest, core.millis(item.changed.clone()))
+            let mine = core.text_at(issue.clone(), "fields/assignee/accountId") == site.me.id
+            let shown = ask.items.any({ pair => pair.1 == item.id && pair.0.eq_ignore_ascii_case(item.org.clone()) })
+            let in_sprint = match sprint {
+                .Some(path) => path == item.iteration,
+                .None => false,
+            }
+            if mine || shown || in_sprint { look.items.push(item) }
+        }
+    }
+    look
+}

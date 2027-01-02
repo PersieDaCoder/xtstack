@@ -1,0 +1,236 @@
+namespace xtcli
+
+/// Largest table the diff fills (the common part of the two texts, in lines, multiplied). A bigger
+/// change keeps no common line, so it shows as one removed block and one added block.
+const LCS_LIMIT: u64 = 400000
+
+/// Unchanged lines shown before and after each change.
+const CONTEXT: u64 = 3
+
+/// One line of a diff: kept from both texts, removed from the old text, or added in the new text.
+@derive(std.Eq, Copy)
+priv enum DiffOp {
+    Same,
+    Removed,
+    Added,
+}
+
+/// One line of a diff with its text (without the line break).
+priv struct DiffLine {
+    op: DiffOp,
+    text: str,
+}
+
+/// The lines of a text, split on \n with a trailing \r removed. A trailing break does not add a line.
+priv fn diff_split_lines(text: str) -> Vec<str> {
+    if text.len() == 0 {
+        return []
+    }
+    let parts: Vec<str> = text.split("\n")
+    let n: u64 = parts.len()
+    let end: u64 = if n > 0 && parts[n - 1].len() == 0 { n - 1 } else { n }
+    let out: Vec<str> = Vec.new<str>()
+    for i in 0..end {
+        let line: str = parts[i].clone()
+        if line.ends_with("\r") {
+            out.push(line[0..line.len() - 1].clone())
+        } else {
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// The pairs (old index, new index) of the lines that both texts keep, in order. The common prefix and
+/// suffix are taken first; the middle uses a longest common subsequence while its table fits LCS_LIMIT.
+priv fn diff_kept_pairs(old: [str], new: [str]) -> Vec<(u64, u64)> {
+    let head: u64 = 0
+    while head < old.len() && head < new.len() && old[head] == new[head] {
+        head = head + 1
+    }
+    let room: u64 = std.num.min(old.len(), new.len()) - head
+    let tail: u64 = 0
+    while tail < room && old[old.len() - 1 - tail] == new[new.len() - 1 - tail] {
+        tail = tail + 1
+    }
+    let a: [str] = old[head..old.len() - tail]
+    let b: [str] = new[head..new.len() - tail]
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    for i in 0..head {
+        out.push((i, i))
+    }
+    if a.len() * b.len() <= LCS_LIMIT {
+        let width: u64 = b.len() + 1
+        let best: Vec<u32> = Vec.filled((a.len() + 1) * width, 0)
+        let i: u64 = a.len()
+        while i > 0 {
+            i = i - 1
+            let j: u64 = b.len()
+            while j > 0 {
+                j = j - 1
+                let value: u32 = if a[i] == b[j] {
+                    best[(i + 1) * width + j + 1] + 1
+                } else {
+                    std.num.max(best[(i + 1) * width + j], best[i * width + j + 1])
+                }
+                best[i * width + j] = value
+            }
+        }
+        let x: u64 = 0
+        let y: u64 = 0
+        while x < a.len() && y < b.len() {
+            if a[x] == b[y] {
+                out.push((head + x, head + y))
+                x = x + 1
+                y = y + 1
+            } else if best[(x + 1) * width + y] >= best[x * width + y + 1] {
+                x = x + 1
+            } else {
+                y = y + 1
+            }
+        }
+    }
+    for k in 0..tail {
+        out.push((old.len() - tail + k, new.len() - tail + k))
+    }
+    out
+}
+
+/// Every line of the diff between the two texts, kept, removed or added, in order.
+priv fn diff_lines(old: str, new: str) -> Vec<DiffLine> {
+    let a: Vec<str> = diff_split_lines(old)
+    let b: Vec<str> = diff_split_lines(new)
+    let keep: Vec<(u64, u64)> = diff_kept_pairs(a, b)
+    keep.push((a.len(), b.len()))
+    let out: Vec<DiffLine> = Vec.new<DiffLine>()
+    let i: u64 = 0
+    let j: u64 = 0
+    for (x, y) in keep {
+        while i < x {
+            out.push(DiffLine { op: DiffOp.Removed, text: a[i].clone() })
+            i = i + 1
+        }
+        while j < y {
+            out.push(DiffLine { op: DiffOp.Added, text: b[j].clone() })
+            j = j + 1
+        }
+        if x < a.len() {
+            out.push(DiffLine { op: DiffOp.Same, text: a[x].clone() })
+            i = x + 1
+            j = y + 1
+        }
+    }
+    out
+}
+
+/// The [start, end) ranges of the diff lines to show: each change with CONTEXT lines around it, where
+/// neighbouring ranges that touch or overlap are joined.
+priv fn diff_hunk_ranges(ops: [DiffLine]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    let open: bool = false
+    let from: u64 = 0
+    let to: u64 = 0
+    for at in 0..ops.len() {
+        if ops[at].op is DiffOp.Same {
+            continue
+        }
+        let start: u64 = if at > CONTEXT { at - CONTEXT } else { 0 }
+        let end: u64 = std.num.min(at + CONTEXT + 1, ops.len())
+        if open && start <= to {
+            to = std.num.max(to, end)
+        } else {
+            if open {
+                out.push((from, to))
+            }
+            from = start
+            to = end
+            open = true
+        }
+    }
+    if open {
+        out.push((from, to))
+    }
+    out
+}
+
+/// A unified diff of one file: a header line, then each hunk with its `@@` line and its lines marked
+/// with a space, `-` or `+`. The line numbers start at 1; an empty side starts at its line before.
+pub fn unified(path: str, old: str, new: str, from_version: u32, to_version: u32) -> Vec<str> {
+    let ops: Vec<DiffLine> = diff_lines(old, new)
+    let out: Vec<str> = ["--- $path (${from_version} -> ${to_version})"]
+    for (start, end) in diff_hunk_ranges(ops) {
+        let old_before: u64 = 0
+        let new_before: u64 = 0
+        for k in 0..start {
+            if !(ops[k].op is DiffOp.Added) {
+                old_before = old_before + 1
+            }
+            if !(ops[k].op is DiffOp.Removed) {
+                new_before = new_before + 1
+            }
+        }
+        let old_len: u64 = 0
+        let new_len: u64 = 0
+        for k in start..end {
+            if !(ops[k].op is DiffOp.Added) {
+                old_len = old_len + 1
+            }
+            if !(ops[k].op is DiffOp.Removed) {
+                new_len = new_len + 1
+            }
+        }
+        let old_start: u64 = if old_len == 0 { old_before } else { old_before + 1 }
+        let new_start: u64 = if new_len == 0 { new_before } else { new_before + 1 }
+        out.push("@@ -${old_start},${old_len} +${new_start},${new_len} @@")
+        for k in start..end {
+            let mark: str = if ops[k].op is DiffOp.Same {
+                " "
+            } else if ops[k].op is DiffOp.Removed {
+                "-"
+            } else {
+                "+"
+            }
+            out.push("${mark}${ops[k].text}")
+        }
+    }
+    out
+}
+
+test "an identical text has no hunk" {
+    assert unified("p", "a\nb\n", "a\nb\n", 1, 2) == ["--- p (1 -> 2)"]
+}
+
+test "a changed middle line is one hunk with context" {
+    assert unified("p", "a\nb\nc\n", "a\nB\nc\n", 1, 2)
+        == ["--- p (1 -> 2)", "@@ -1,3 +1,3 @@", " a", "-b", "+B", " c"]
+}
+
+test "an inserted line counts only on the new side" {
+    assert unified("p", "a\nc\n", "a\nb\nc\n", 1, 2) == ["--- p (1 -> 2)", "@@ -1,2 +1,3 @@", " a", "+b", " c"]
+}
+
+test "a deleted line counts only on the old side" {
+    assert unified("p", "a\nb\nc\n", "a\nc\n", 1, 2) == ["--- p (1 -> 2)", "@@ -1,3 +1,2 @@", " a", "-b", " c"]
+}
+
+test "an empty old text starts its hunk at line 0" {
+    assert unified("p", "", "x\n", 0, 1) == ["--- p (0 -> 1)", "@@ -0,0 +1,1 @@", "+x"]
+}
+
+test "a missing final break is not a change" {
+    assert unified("p", "a", "a\n", 1, 2) == ["--- p (1 -> 2)"]
+}
+
+test "carriage returns at line ends are not a change" {
+    assert unified("p", "a\r\nb", "a\nb", 1, 2) == ["--- p (1 -> 2)"]
+}
+
+test "changes far apart make two hunks" {
+    let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+    let new = "X\n2\n3\n4\n5\n6\n7\n8\n9\nY\n"
+    assert unified("p", old, new, 1, 2) == [
+        "--- p (1 -> 2)",
+        "@@ -1,4 +1,4 @@", "-1", "+X", " 2", " 3", " 4",
+        "@@ -7,4 +7,4 @@", " 7", " 8", " 9", "-10", "+Y",
+    ]
+}

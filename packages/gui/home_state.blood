@@ -1,0 +1,855 @@
+namespace gui
+
+@derive(Eq)
+pub enum Keep {
+    Marks(core.Marks),
+    Told(Vec<core.Told>),
+    Settings(core.Settings),
+    Draft(core.Draft),
+    Drop(str),
+    Home(core.HomeData, str),
+    Snapshot(core.Snapshot, str),
+    Runs(Vec<core.Run>),
+}
+
+pub struct Stored {
+    pub marks: core.Marks = core.Marks {}
+    pub told: Vec<core.Told> = []
+    pub settings: core.Settings = core.Settings {}
+    pub drafts: Vec<core.Draft> = []
+    pub snapshot: Option<core.SavedSnapshot> = .None
+    pub home: Option<core.SavedHome> = .None
+    pub runs: Vec<core.Run> = []
+    pub problems: Vec<str> = []
+}
+
+pub struct Dash {
+    /// A host does this work. Off in the demo.
+    pub loader: bool = false
+    /// A host does this work. Off in the demo.
+    pub notifier: bool = false
+    /// The notifications, newest first.
+    pub told: Vec<core.Told> = []
+    /// The system shows the banners. `None` when it did not say.
+    pub banners: Option<bool> = .None
+    /// A test banner was sent since the settings opened.
+    pub tested: bool = false
+    /// A host does this work. Off in the demo.
+    pub keeper: bool = false
+    /// A host does this work. Off in the demo.
+    pub flusher: bool = false
+    /// A host does this work. Off in the demo.
+    pub auditor: bool = false
+    pub data: Option<core.HomeData> = .None
+    pub view: core.HomeView = core.HomeView {}
+    pub news: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub checks: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub holds: std.BTreeSet<str> = std.BTreeSet.new()
+    pub marks: core.Marks = core.Marks {}
+    pub settings: core.Settings = core.Settings {}
+    pub at: Option<str> = .None
+    pub error: Option<str> = .None
+    pub since: Option<str> = .None
+    pub chosen: Option<str> = .None
+    pub opened: std.BTreeSet<u8> = std.BTreeSet.new()
+    /// The clock of a test or of the demo, in milliseconds. `None`: the clock of the host.
+    pub clock: Option<i64> = .None
+    /// The clock of the host, in milliseconds. The host sets it before each message.
+    pub wall: i64 = 0
+    /// Local time minus UTC, in milliseconds. The host sets it with `wall`.
+    pub offset: i64 = 0
+    pub pace: core.Pace = core.Pace {}
+    pub asked: Option<core.Due> = .None
+    pub thread_due: Option<u32> = .None
+    pub moved: Option<f64> = .None
+}
+
+/// Takes the clock of the host and its offset from the context of the message (the hub sets them in Tx).
+pub fn App.sync_clock(mut s: App, tx: Tx) {
+    s.dash.wall = tx.now
+    s.dash.offset = tx.offset
+}
+
+/// A day in milliseconds.
+const HOME_DAY: i64 = 86400000
+
+/// What the user can do on Home. Each row is named by its id.
+pub enum HomeMsg {
+    /// Chooses a row, with the pointer or the keyboard.
+    Choose(str),
+    /// Opens a row: the pull request, the item or the check that it names.
+    Open(str),
+    /// Opens the page of the chosen row in the browser.
+    Browse,
+    /// Shows the rows of a group (Tab and the group headings).
+    Jump(str),
+    ToggleGroup(core.GroupKind),
+    /// Opens the pull request of a row of Home (overview, checks or a thread).
+    OpenPr { key: core.PrKey, thread: Option<u32>, page: PrPage },
+    OpenItem(core.ItemRef),
+    /// Asks for the lists again after a failed read.
+    Retry,
+    /// Shows the rows of all projects, for the count of the rows in other projects.
+    Elsewhere,
+    Step(bool),
+    /// The line between the two columns was dragged: the right column has this width.
+    SideWidth(f32),
+    /// A double press on the divider of the two columns.
+    SideReset,
+}
+
+pub fn on_home(mut s: App, move msg: HomeMsg, mut tx: Tx) {
+    s.sync_clock(tx)
+    match msg {
+        .Choose(id) => s.choose_row(id, mut tx),
+        .Open(id) => s.open_row(id, mut tx),
+        .Browse => s.browse_row(mut tx),
+        .Jump(id) => s.jump_row(id, mut tx),
+        .ToggleGroup(kind) => s.toggle_group(kind, mut tx),
+        .OpenPr { key, thread, page } => s.open_home_pr(key, thread, page, mut tx),
+        .OpenItem(item) => s.open_home_item(item, mut tx),
+        .Retry => s.read_home(mut tx),
+        .Elsewhere => {
+            s.choose_project(ALL_PROJECTS, mut tx)
+            if s.screen == .Home {
+                s.focus_screen(mut tx)
+            } else {
+                s.show(.Home, mut tx)
+            }
+        },
+        .Step(forward) => { let _ = s.step_group(forward, mut tx) },
+        .SideWidth(width) => s.widths = Widths.set(s.widths.clone(), Pane.Home, .Some(width)),
+        .SideReset => s.widths = Widths.set(s.widths.clone(), Pane.Home, .None),
+    }
+}
+
+/// The id of a row, as the views and the tests name it.
+pub fn row_id(row: core.HomeRow) -> str {
+    match row.target {
+        .Pr(key) => "pr-${key.place.org.lower()}/${key.id}",
+        .Item(item) => "item-${core.mark_key(item.org, item.id)}",
+    }
+}
+
+/// The title of a group.
+pub fn group_name(kind: core.GroupKind) -> str {
+    match kind {
+        .MyPrs => "My PRs",
+        .ToReview => "To review",
+        .StillOpen => "Merged, item still open",
+        .PlanGaps => "Plan gaps",
+        .News => "News on my items",
+        .DoneToday => "Done today",
+    }
+}
+
+/// What the user does on a row, for the row and the screen reader.
+pub fn act_name(row: core.HomeRow) -> str {
+    match row.reason {
+        .Comments { count, .. } => "open ${count} new ${if count == 1 { "comment" } else { "comments" }}",
+        .CheckFailed { .. } => "open the checks",
+        .Conflict => "open the pull request",
+        .Ready => "open the pull request to complete it",
+        .AuthorAnswered { .. } => "open the answered thread",
+        .Required | .Optional => "open the review",
+        .StillOpen { .. } => "open the item and choose the state",
+        .Gaps(_) => "open the item and fill in the plan",
+        .ItemComments { .. } => "open the comments",
+        _ => "open it",
+    }
+}
+
+/// The number of a group, for the map of the group kinds.
+priv fn home_kind_code(kind: core.GroupKind) -> u8 {
+    match kind {
+        .MyPrs => 0u8,
+        .ToReview => 1u8,
+        .StillOpen => 2u8,
+        .PlanGaps => 3u8,
+        .News => 4u8,
+        .DoneToday => 5u8,
+    }
+}
+
+priv fn home_mod(a: i64, b: i64) -> i64 {
+    let r = a % b
+    if r < 0 { r + b } else { r }
+}
+
+/// The time of a local clock: HH:MM.
+priv fn home_clock_at(s: App, at: i64) -> str {
+    let minutes = home_mod(at + s.dash.offset, HOME_DAY) / 60000
+    "${core.pad2(minutes / 60)}:${core.pad2(minutes % 60)}"
+}
+
+/// The first millisecond of the local day of `at`.
+priv fn home_day_start(s: App, at: i64) -> i64 {
+    at - home_mod(at + s.dash.offset, HOME_DAY)
+}
+
+priv fn home_focus(s: App) -> Option<core.PrKey> {
+    if s.screen != .PrReview {
+        return .None
+    }
+    match s.open_pr {
+        .Some(pr) => .Some(pr.key()),
+        .None => .None,
+    }
+}
+
+priv fn home_lens(s: App, now: i64) -> core.Lens {
+    core.Lens {
+        now,
+        day_start: home_day_start(s, now),
+        today: s.today,
+        project: s.scope(),
+        focus: home_focus(s),
+        switches: s.dash.settings.switches,
+    }
+}
+
+/// The last id of a list, if there is one.
+priv fn home_last(move ids: Vec<str>) -> Option<str> {
+    if ids.is_empty() {
+        return .None
+    }
+    ids.get_cloned(ids.len() - 1)
+}
+
+/// The ids of the rows that Home shows, in order.
+priv fn home_ids(s: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in move s.home_rows() {
+        out.push(row_id(row))
+    }
+    out
+}
+
+/// The group that has this row, if any.
+priv fn home_group_of(s: App, id: str) -> Option<core.GroupKind> {
+    for group in s.dash.view.groups {
+        for row in group.rows {
+            if row_id(row) == id {
+                return .Some(group.kind)
+            }
+        }
+    }
+    .None
+}
+
+/// Puts the people of the rows in the library, where the first name of a person is kept.
+priv fn home_learn(mut s: App, move people: Vec<core.Person>) {
+    for person in move people {
+        if !person.unique.is_empty() && !person.name.is_empty() {
+            let key = person.unique.lower()
+            if !s.library.people.contains(key) {
+                s.library.people.insert(key, move person)
+            }
+        }
+    }
+}
+
+priv fn home_all_failed(data: core.HomeData) -> bool {
+    let all = true
+    for source in data.sources {
+        if !(source.state is .Failed(_)) {
+            all = false
+        }
+    }
+    all
+}
+
+pub fn App.now(s: App) -> i64 {
+    match s.dash.clock {
+        .Some(at) => at,
+        .None => if s.mode == .Demo { core.millis("2026-12-25T09:00:00Z") ?? 0 } else { s.dash.wall },
+    }
+}
+
+/// Sends what the app keeps, when a host keeps it.
+pub fn App.keep(s: App, move what: Keep, mut tx: Tx) {
+    if s.dash.keeper {
+        tx.run(.Keep(what))
+    }
+}
+
+pub fn App.restore(mut s: App, move stored: Stored, mut tx: Tx) {
+    s.dash.marks = stored.marks
+    s.dash.told = stored.told
+    s.runs.list = stored.runs
+    s.drop_closed_runs(mut tx)
+    let visited = s.dash.marks.visited.clone()
+    s.dash.since = .None
+    if visited is .Some(when) {
+        if core.millis(when) is .Some(at) {
+            s.dash.since = .Some(home_clock_at(s, at))
+        }
+    }
+    let widths_now = std.mem.replace(mut s.widths, Widths {})
+    s.widths = Widths.load(move widths_now, stored.settings.widths.clone())
+    s.dash.settings = stored.settings
+    ProjectTabs.load(mut s.tabs, s.dash.settings.tabs.clone())
+    s.font_applied = .None
+    s.apply_all_table_prefs()
+    s.theme = s.dash.settings.dark
+    if s.theme is .Some(dark) {
+        s.was_dark = dark
+    }
+    if stored.snapshot is .Some(cached) && s.items.is_empty() {
+        let keeper = s.dash.keeper
+        s.dash.keeper = false
+        s.receive(cached.snapshot.clone(), mut tx)
+        s.stamp_reads(cached.snapshot.clone(), cached.at.clone(), mut tx)
+        s.dash.keeper = keeper
+        s.synced = .Some(cached.at.clone())
+        s.stale_at = .Some(cached.at)
+    }
+    if stored.home is .Some(cached) {
+        let lens = home_lens(s, s.now())
+        s.dash.at = .Some(cached.at)
+        s.dash.view = core.view(cached.data, s.dash.marks, lens)
+        s.dash.data = .Some(cached.data)
+        s.relook_prs(mut tx)
+    }
+    s.take_drafts(stored.drafts.clone(), mut tx)
+    if stored.problems.len() > 0 {
+        s.notice = .Some(stored.problems[0].clone())
+    }
+}
+
+pub fn App.read_home(mut s: App, mut tx: Tx) {
+    s.want_fresh(mut tx)
+    s.dash.pace = core.Pace {}
+    home_ask_with(mut s, .Deep, [], mut tx)
+}
+
+pub fn App.is_reading_home(s: App) -> bool {
+    s.dash.asked.is_some()
+}
+
+pub fn App.is_home_held(s: App) -> bool {
+    core.Pace.is_held(s.dash.pace, s.now())
+}
+
+/// Reads the lists of Home, and all of the pull requests that changed.
+pub fn App.ask_home_about(mut s: App, move changed: Vec<(str, u32)>, mut tx: Tx) {
+    if s.dash.loader {
+        home_ask_with(mut s, .Lists, changed, mut tx)
+    }
+}
+
+priv fn home_ask_with(mut s: App, due: core.Due, move changed: Vec<(str, u32)>, mut tx: Tx) {
+    if s.dash.asked.is_some() {
+        return
+    }
+    if !s.dash.loader {
+        if s.mode == .Demo {
+            s.demo_home(mut tx)
+        }
+        return
+    }
+    let now = s.now()
+    let ask = core.HomeAsk {
+        emails: s.dash.settings.emails.clone(),
+        since: core.iso_at(home_day_start(s, now)),
+        deep: due == .Deep,
+        prs_only: false,
+        include_closed: false,
+        marks: s.dash.marks.clone(),
+        changed,
+        before: s.dash.data.clone(),
+    }
+    s.dash.asked = .Some(due)
+    tx.run(.Home(ask))
+}
+
+pub fn App.demo_home(mut s: App, mut tx: Tx) {
+    let (old, new) = home(s)
+    let lens = home_lens(s, s.now())
+    let earlier = home_lens(s, s.now() - 3600000)
+    let first = core.look(old, core.Marks {}, earlier)
+    s.dash.marks = first.marks
+    s.dash.since = .Some(home_clock_at(s, lens.now - 48 * 60000))
+    home_take(mut s, new, mut tx)
+}
+
+pub fn App.receive_home(mut s: App, move result: Result<core.HomeLoad, str>, mut tx: Tx) {
+    let .Some(due) = s.dash.asked.clone() else {
+        return
+    }
+    s.dash.asked = .None
+    let now = s.now()
+    let load = match result {
+        .Ok(load) => load,
+        .Err(error) => {
+            core.Pace.done(mut s.dash.pace, due, now, .None)
+            s.dash.error = .Some(error)
+            return
+        },
+    }
+    core.Pace.done(mut s.dash.pace, due, now, load.retry_after)
+    let failed: Vec<str> = []
+    for source in load.data.sources {
+        if source.state is .Failed(error) {
+            failed.push(error.clone())
+        }
+    }
+    if !failed.is_empty() && failed.len() == load.data.sources.len() {
+        s.dash.error = .Some(failed[0].clone())
+        if s.dash.data.is_some() {
+            return
+        }
+    }
+    home_take(mut s, load.data, mut tx)
+}
+
+
+priv fn home_take(mut s: App, move data: core.HomeData, mut tx: Tx) {
+    let people: Vec<core.Person> = []
+    for watch in data.prs {
+        for reviewer in watch.reviewers {
+            people.push(reviewer.person.clone())
+        }
+        if watch.threads is .Some(threads) {
+            for thread in threads {
+                for comment in thread.comments {
+                    people.push(comment.author.clone())
+                }
+            }
+        }
+    }
+    home_learn(mut s, people)
+    let lens = home_lens(s, s.now())
+    let seen = core.look(data, s.dash.marks, lens)
+    if !home_all_failed(data) || data.sources.is_empty() {
+        s.dash.error = .None
+    }
+    s.dash.at = .Some(home_clock_at(s, s.now()))
+    s.dash.marks = seen.marks
+    s.dash.view = seen.view
+    s.dash.data = .Some(data)
+    s.take_events(seen.events, mut tx)
+    s.keep(.Marks(s.dash.marks.clone()), mut tx)
+    if s.dash.data is .Some(kept) && s.dash.at is .Some(at) {
+        s.keep(.Home(kept.clone(), at.clone()), mut tx)
+    }
+    s.settle_row(mut tx)
+    s.relook_prs(mut tx)
+    s.need_avatars(mut tx)
+}
+
+pub fn App.relook(mut s: App, mut tx: Tx) {
+    if s.dash.data is .Some(data) {
+        let lens = home_lens(s, s.now())
+        s.dash.view = core.view(data.clone(), s.dash.marks, lens)
+        s.settle_row(mut tx)
+    }
+}
+
+/// Keeps a row chosen when it is still shown, else the first one.
+pub fn App.settle_row(mut s: App, mut tx: Tx) {
+    let ids = home_ids(s)
+    let kept = false
+    if s.dash.chosen is .Some(chosen) {
+        kept = ids.contains(chosen)
+    }
+    if !kept {
+        s.dash.chosen = ids.get_cloned(0)
+    }
+}
+
+pub fn App.shown_in(s: App, move kind: core.GroupKind) -> u64 {
+    if s.dash.opened.contains(home_kind_code(kind)) { std.u64.MAX } else { kind.limit() }
+}
+
+/// The rows that Home shows: each group, up to its limit.
+pub fn App.home_rows(s: App) -> Vec<core.HomeRow> {
+    let out: Vec<core.HomeRow> = []
+    for group in s.dash.view.groups {
+        let shown = s.shown_in(group.kind)
+        let at: u64 = 0
+        for row in group.rows {
+            if at >= shown {
+                break
+            }
+            out.push(row.clone())
+            at += 1
+        }
+    }
+    out
+}
+
+pub fn App.chosen_row(s: App) -> Option<core.HomeRow> {
+    let .Some(chosen) = s.dash.chosen.clone() else {
+        return .None
+    }
+    for row in move s.home_rows() {
+        if row_id(row) == chosen {
+            return .Some(row)
+        }
+    }
+    .None
+}
+
+pub fn App.visit_home(mut s: App, mut tx: Tx) {
+    if s.dash.data.is_none() && s.mode == .Demo {
+        s.demo_home(mut tx)
+    }
+    s.relook(mut tx)
+}
+
+pub fn App.leave_home(mut s: App, mut tx: Tx) {
+    let now = s.now()
+    s.dash.marks.visited = .Some(core.iso_at(now))
+    s.dash.since = .Some(home_clock_at(s, now))
+    s.keep(.Marks(s.dash.marks.clone()), mut tx)
+}
+
+pub fn App.saw_pr(mut s: App, mut tx: Tx) {
+    let .Some(pr) = s.open_pr.clone() else {
+        return
+    }
+    let key = pr.key()
+    s.read_told(core.Target.Pr(key.clone()), mut tx)
+    if s.dash.data is .Some(data) {
+        let marks = std.mem.replace(mut s.dash.marks, core.Marks {})
+        s.dash.marks = core.Marks.opened_pr(move marks, data.clone(), key)
+        s.keep(.Marks(s.dash.marks.clone()), mut tx)
+        s.relook(mut tx)
+    }
+}
+
+pub fn App.acted_on_pr(mut s: App, mut tx: Tx) {
+    let now = s.now()
+    if s.open_pr is .Some(pr) {
+        let marks = std.mem.replace(mut s.dash.marks, core.Marks {})
+        s.dash.marks = core.Marks.acted_on_pr(move marks, pr.key(), now)
+        s.saw_pr(mut tx)
+    }
+}
+
+pub fn App.saw_item(mut s: App, index: u64, mut tx: Tx) {
+    let org = s.items[index].org.clone()
+    let id = s.items[index].id
+    s.read_told(core.Target.Item(s.items[index].reference()), mut tx)
+    if s.dash.data is .Some(data) {
+        let marks = std.mem.replace(mut s.dash.marks, core.Marks {})
+        s.dash.marks = core.Marks.opened_item(move marks, data.clone(), org, id)
+        s.keep(.Marks(s.dash.marks.clone()), mut tx)
+        s.relook(mut tx)
+    }
+}
+
+pub fn App.choose_row(mut s: App, id: str, mut tx: Tx) {
+    s.dash.chosen = .Some(id.clone())
+}
+
+pub fn App.open_row(mut s: App, id: str, mut tx: Tx) {
+    s.choose_row(id.clone(), mut tx)
+    let .Some(row) = s.chosen_row() else {
+        return
+    }
+    if s.screen == .Home {
+        s.leave_home(mut tx)
+    }
+    match row.target {
+        .Pr(key) => {
+            let thread: Option<u32> = match row.reason {
+                .Comments { thread, .. } | .AuthorAnswered { thread } => thread,
+                _ => .None,
+            }
+            s.open_watched(key, thread, .Overview, mut tx)
+        },
+        .Item(item) => {
+            s.open_reference(item, mut tx)
+            s.from_home = true
+            match row.reason {
+                .StillOpen { .. } if s.can_write() => s.open_menu = .Some("state"),
+                .Gaps(gaps) if s.can_write() => {
+                    let field = match gaps.get_cloned(0) {
+                        .Some(.Remaining) => "edit-remaining",
+                        .Some(.Estimate) => "edit-estimate",
+                        .Some(.Start) => "edit-start",
+                        _ => "edit-finish",
+                    }
+                    tx.focus(field)
+                },
+                .ItemComments { .. } => tx.reveal("item-comments"),
+                _ => {},
+            }
+        },
+    }
+}
+
+pub fn App.open_home_pr(mut s: App, key: core.PrKey, move thread: Option<u32>, move page: PrPage, mut tx: Tx) {
+    s.leave_home(mut tx)
+    s.open_watched(key, thread, page, mut tx)
+}
+
+pub fn App.open_home_item(mut s: App, item: core.ItemRef, mut tx: Tx) {
+    s.leave_home(mut tx)
+    s.open_reference(item, mut tx)
+    s.from_home = true
+}
+
+pub fn App.open_watched(mut s: App, key: core.PrKey, move thread: Option<u32>, move page: PrPage, mut tx: Tx) {
+    let known = s.known_pr(key.place.org.clone(), key.id)
+    let index: u64 = match known {
+        .Some(index) => index,
+        .None => {
+            let found: Option<core.PullRequest> = .None
+            if s.dash.data is .Some(data) {
+                for watch in data.prs {
+                    if found.is_none() && watch.pr.id == key.id && watch.pr.org.lower() == key.place.org.lower() {
+                        found = .Some(watch.pr.clone())
+                    }
+                }
+            }
+            match found {
+                .Some(pr) => s.adopt_pr(pr, mut tx),
+                .None => return,
+            }
+        },
+    }
+    let at = s.pr_key(index)
+    s.open_pr_key(at, mut tx)
+    s.from_home = s.screen == .PrReview
+    s.pulls.page = page
+    s.dash.thread_due = thread
+    s.focus_screen(mut tx)
+}
+
+pub fn App.adopt_pr(mut s: App, move pr: core.PullRequest, mut tx: Tx) -> u64 {
+    let at: Option<u64> = .None
+    for i in 0..s.prs.len() {
+        if at.is_none() && home_same_pr(s.prs[i].clone(), pr) {
+            at = .Some(i)
+        }
+    }
+    if at is .Some(found) {
+        return found
+    }
+    let kept: Vec<core.PullRequest> = []
+    for guest in std.mem.take(mut s.guests) {
+        if !home_same_pr(guest, pr) {
+            kept.push(guest.clone())
+        }
+    }
+    s.guests = kept
+    s.guests.push(pr.clone())
+    s.prs.push(pr)
+    s.refilter_prs(mut tx)
+    s.prs.len() - 1
+}
+
+priv fn home_same_pr(a: core.PullRequest, b: core.PullRequest) -> bool {
+    a.id == b.id && a.org.lower() == b.org.lower() && a.repo.lower() == b.repo.lower()
+}
+
+pub fn App.hide_row(mut s: App, mut tx: Tx) {
+    let .Some(row) = s.chosen_row() else {
+        return
+    }
+    let ids = home_ids(s)
+    let id = row_id(row.clone())
+    let at: u64 = 0
+    for i in 0..ids.len() {
+        if ids[i] == id {
+            at = i
+        }
+    }
+    let marks = std.mem.replace(mut s.dash.marks, core.Marks {})
+    s.dash.marks = core.Marks.hide(move marks, row.clone())
+    s.keep(.Marks(s.dash.marks.clone()), mut tx)
+    s.relook(mut tx)
+    let left = home_ids(s)
+    s.dash.chosen = if at < left.len() { left.get_cloned(at) } else { home_last(left) }
+    s.notice = .Some("Hidden: ${row.name}. It comes back when it changes.")
+}
+
+priv fn home_step_row(mut s: App, by: i64, mut tx: Tx) {
+    let ids = home_ids(s)
+    let at: i64 = 0
+    if s.dash.chosen is .Some(chosen) {
+        for i in 0..ids.len() {
+            if ids[i] == chosen {
+                at = i.to_i64()
+            }
+        }
+    }
+    let last = if ids.len() > 0 { ids.len().to_i64() - 1 } else { 0 }
+    let target = std.num.clamp(at + by, 0, last)
+    if target < ids.len().to_i64() {
+        let id = ids[target.to_u64()]
+        s.dash.chosen = .Some(id.clone())
+        tx.focus("row-${id}-press")
+        tx.reveal("row-${id}")
+    }
+}
+
+/// The row that Tab (`forward`) or Shift+Tab goes to: the first row of the next or the previous group.
+pub fn App.group_step(s: App, forward: bool) -> Option<str> {
+    let firsts: Vec<str> = []
+    for group in s.dash.view.groups {
+        if group.rows.len() > 0 {
+            firsts.push(row_id(group.rows[0].clone()))
+        }
+    }
+    let at: Option<i64> = .None
+    if s.dash.chosen is .Some(chosen) {
+        let k: i64 = 0
+        for group in s.dash.view.groups {
+            if group.rows.len() > 0 {
+                for row in group.rows {
+                    if row_id(row) == chosen && at.is_none() {
+                        at = .Some(k)
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+    let next: i64 = match (at, forward) {
+        (.Some(a), true) => a + 1,
+        (.Some(0), false) => return .None,
+        (.Some(a), false) => a - 1,
+        (.None, _) => 0,
+    }
+    if next < 0 || next >= firsts.len().to_i64() {
+        return .None
+    }
+    .Some(firsts[next.to_u64()].clone())
+}
+
+pub fn App.step_group(mut s: App, forward: bool, mut tx: Tx) -> bool {
+    let .Some(id) = s.group_step(forward) else { return false }
+    s.dash.chosen = .Some(id.clone())
+    tx.focus("row-${id}-press")
+    tx.reveal("row-${id}")
+    true
+}
+
+/// Opens the group of a row when the group hides it.
+pub fn App.open_group_of(mut s: App, id: str, mut tx: Tx) {
+    let shown = false
+    for row in move s.home_rows() {
+        if row_id(row) == id {
+            shown = true
+        }
+    }
+    if !shown {
+        if home_group_of(s, id) is .Some(kind) {
+            let _ = s.dash.opened.insert(home_kind_code(kind))
+        }
+    }
+}
+
+pub fn App.jump_row(mut s: App, id: str, mut tx: Tx) {
+    s.open_group_of(id.clone(), mut tx)
+    s.dash.chosen = .Some(id.clone())
+    // Reachable from a pointer click on the Home glance strip and from the keyboard; only
+    // the keyboard should light the row.
+    tx.focus("row-${id}-press")
+    tx.reveal("row-${id}")
+}
+
+pub fn App.toggle_group(mut s: App, move kind: core.GroupKind, mut tx: Tx) {
+    let bit = home_kind_code(kind)
+    if !s.dash.opened.remove(bit) {
+        let _ = s.dash.opened.insert(bit)
+    }
+    s.settle_row(mut tx)
+}
+
+pub fn App.focus_home(mut s: App, mut tx: Tx) {
+    s.settle_row(mut tx)
+    if s.dash.chosen is .Some(id) {
+        tx.focus("row-${id}-press")
+    }
+}
+
+pub fn App.browse_row(mut s: App, mut tx: Tx) {
+    if s.chosen_row() is .Some(row) {
+        tx.run(.OpenUrl(row.url.clone()))
+    }
+}
+
+pub fn App.on_home_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    if ev.mods.cmd || ev.mods.opt || ev.mods.ctrl || tx.typing {
+        return false
+    }
+    match ev.key {
+        .Down => home_step_row(mut s, 1, mut tx),
+        .Up => home_step_row(mut s, -1, mut tx),
+        .Enter => {
+            let .Some(id) = s.dash.chosen.clone() else {
+                return false
+            }
+            s.open_row(id, mut tx)
+        },
+        .Char { ch } => {
+            if ch == 120u32 {
+                s.hide_row(mut tx)
+            } else if ch == 111u32 {
+                s.browse_row(mut tx)
+            } else {
+                return false
+            }
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn App.read_quietly(mut s: App, mut tx: Tx) {
+    if s.refresher {
+        s.refreshing = true
+        tx.run(.Refresh)
+    }
+}
+
+/// Called each second while the window is open. A wait of Pace is over by the next tick.
+pub fn App.tick_home(mut s: App, mut tx: Tx) {
+    s.sync_clock(tx)
+    if s.dash.thread_due is .Some(id) && s.detail.is_some() && !s.pr_loading {
+        s.dash.thread_due = .None
+        s.show_thread(id, mut tx)
+    }
+    if !s.dash.loader || !s.keyring.loaded || s.keyring.book.holders.is_empty() || s.dash.asked.is_some() {
+        return
+    }
+    let now = s.now()
+    if s.is_slowed(now) {
+        return
+    }
+    if s.dash.pace.due(now) is .Some(due) {
+        home_ask_with(mut s, due, [], mut tx)
+        if due == .Deep && !s.refreshing && !s.loading && !s.has_dialog() && !s.is_sending() && s.screen != .PrReview {
+            s.read_quietly(mut tx)
+        }
+    }
+}
+
+/// Saves the widths of the panes once they stop moving, for one second.
+pub fn App.tick_widths(mut s: App, now: f64, mut tx: Tx) {
+    if !s.dash.keeper || Widths.save(s.widths.clone()) == s.dash.settings.widths {
+        s.dash.moved = .None
+        return
+    }
+    let since = match s.dash.moved {
+        .Some(at) => at,
+        .None => {
+            s.dash.moved = .Some(now)
+            now
+        },
+    }
+    if now - since >= 1.0 {
+        s.dash.moved = .None
+        s.keep_settings(mut tx)
+    }
+}
+
+pub fn App.keep_settings(mut s: App, mut tx: Tx) {
+    s.dash.settings.widths = Widths.save(s.widths.clone())
+    s.keep(.Settings(s.dash.settings.clone()), mut tx)
+}

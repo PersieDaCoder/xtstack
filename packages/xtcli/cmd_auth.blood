@@ -1,0 +1,675 @@
+namespace xtcli
+
+/// The `auth` commands: accounts, tokens and project routes.
+@derive(cli.Command)
+pub enum AuthCmd {
+    /// Add or replace an account with a token. --org names the service: contoso, github:owner/repo, gitlab:host/group/repo, jira:host/KEY, or a web address. Jira also needs --account <email>
+    Login {
+        /// Additional Azure DevOps projects (comma separated or repeated)
+        @cli.Command(long: "projects", delimiter: ",")
+        projects: Vec<str>,
+        /// Read the token from standard input
+        @cli.Command(long: "pat-stdin")
+        pat_stdin: bool,
+        /// Expiry date of the token (YYYY-MM-DD)
+        @cli.Command(long: "expires")
+        expires: Option<str>,
+    },
+    /// List accounts and project routes
+    List,
+    /// Show who the stored token signs in as
+    Whoami,
+    /// Test the stored token and project access again
+    Check,
+    /// Enable an account
+    Enable,
+    /// Disable an account without removing its token
+    Disable,
+    /// Remove an account, and delete its token when no other repository uses it
+    Remove,
+    /// Import old PATs from ~/.config/xp-kb/ado-credentials.json
+    Import,
+    /// Set the work and code account for a project
+    Route {
+        /// Account that writes work items
+        @cli.Command(long: "work")
+        work: Option<str>,
+        /// Account that writes pull requests
+        @cli.Command(long: "code")
+        code: Option<str>,
+    },
+    /// Add a project, or a repository such as --org github:owner/repo, using a stored token
+    AddProject {
+        /// Project name (Azure DevOps)
+        @cli.Command(long: "name")
+        name: Option<str>,
+    },
+    /// Remove a project or a repository, with its route and access entries
+    DropProject {
+        /// Project name
+        @cli.Command(long: "name")
+        name: Option<str>,
+    },
+    /// Write, read and delete a dummy secret in the system credential store
+    KeychainSmoke,
+}
+
+
+/// The current time as the book keeps it: the minute, in UTC, as `utc` writes it.
+priv fn auth_stamp() -> str needs { std.sys.Clock } {
+    core.utc(std.time.wall_ns() / 1000000)
+}
+
+/// A time of the book, in the local zone, or the time as it is when it cannot be converted.
+priv fn auth_local(at: str) -> str needs { std.sys.Clock } {
+    core.local_iso(at.clone()) catch { std.sys.IoError { .. } => at.clone() }
+}
+
+/// A text as a JSON string.
+priv fn auth_json(text: str) -> str {
+    std.json.encode(text)
+}
+
+/// An optional text as JSON: the text, or null.
+priv fn auth_opt_json(text: Option<str>) -> str {
+    match text {
+        .Some(t) => auth_json(t),
+        .None => "null",
+    }
+}
+
+/// A list of texts as a JSON array.
+priv fn auth_list_json(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for s in items {
+        parts.push(auth_json(s))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+/// One object from its pairs, each already encoded: the keys are given in sorted order.
+priv fn auth_object(pairs: [str]) -> str {
+    "{${std.text.join(pairs.to_vec(), ",")}}"
+}
+
+/// One pair of an object: the key and its encoded value.
+priv fn auth_pair(key: str, encoded: str) -> str {
+    "${std.json.encode(key)}:${encoded}"
+}
+
+/// The reach of a finding, as the file and the screen name it.
+priv fn auth_reach(f: core.Finding) -> str {
+    core.Reach.name(f.reach)
+}
+
+/// The JSON of one project access of an account, its keys in sorted order.
+priv fn auth_access_json(a: core.Access) -> str {
+    auth_object([
+        auth_pair("build", auth_json(auth_reach(a.build.clone()))),
+        auth_pair("code", auth_json(auth_reach(a.code.clone()))),
+        auth_pair("notes", auth_list_json([a.work.note.clone(), a.code.note.clone(), a.build.note.clone()])),
+        auth_pair("project", auth_json(a.project.clone())),
+        auth_pair("work", auth_json(auth_reach(a.work.clone()))),
+    ])
+}
+
+/// The pairs that both forms of an account begin with, in sorted order.
+priv fn auth_holder_head(h: core.Holder) -> Vec<str> {
+    let access: Vec<str> = []
+    for a in h.access {
+        access.push(auth_access_json(a.clone()))
+    }
+    [
+        auth_pair("access", "[${std.text.join(access, ",")}]"),
+        auth_pair("account", auth_json(h.account.clone())),
+        auth_pair("checked", auth_json(h.checked.clone())),
+        auth_pair("display_name", auth_json(h.display_name.clone())),
+    ].to_vec()
+}
+
+/// The JSON of one account, its keys in sorted order.
+priv fn auth_holder_json(h: core.Holder) -> str {
+    let pairs: Vec<str> = auth_holder_head(h.clone())
+    for pair in [
+        auth_pair("enabled", if h.enabled { "true" } else { "false" }),
+        auth_pair("expires", auth_opt_json(h.expires.clone())),
+        auth_pair("listing", auth_json(auth_reach(h.listing.clone()))),
+        auth_pair("org", auth_json(h.org.clone())),
+    ] {
+        pairs.push(pair.clone())
+    }
+    auth_object(pairs)
+}
+
+/// The JSON of one route, its keys in sorted order.
+priv fn auth_place_json(p: core.Place) -> str {
+    auth_object([
+        auth_pair("code", auth_opt_json(p.code.clone())),
+        auth_pair("confirmed", if p.confirmed { "true" } else { "false" }),
+        auth_pair("org", auth_json(p.org.clone())),
+        auth_pair("project", auth_json(p.project.clone())),
+        auth_pair("work", auth_opt_json(p.work.clone())),
+    ])
+}
+
+/// The JSON of the whole book: its accounts, its routes and whether it was imported.
+priv fn auth_book_json(book: core.Book) -> str {
+    let holders: Vec<str> = []
+    for h in book.holders {
+        holders.push(auth_holder_json(h.clone()))
+    }
+    let places: Vec<str> = []
+    for p in book.places {
+        places.push(auth_place_json(p.clone()))
+    }
+    auth_object([
+        auth_pair("holders", "[${std.text.join(holders, ",")}]"),
+        auth_pair("imported", if book.imported { "true" } else { "false" }),
+        auth_pair("places", "[${std.text.join(places, ",")}]"),
+    ])
+}
+
+/// Prints the book: its accounts and routes as tables, then the notes. JSON prints the whole book.
+priv fn auth_print_book(book: core.Book, ctx: Context, notes: [str]) -> () needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if ctx.format.json {
+        Format.value_text(ctx.format, auth_book_json(book))?
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    for h in book.holders {
+        let expires: str = match h.expires.clone() {
+            .Some(e) => e,
+            .None => "-",
+        }
+        let state: str = if h.enabled { "enabled" } else { "disabled" }
+        rows.push(["${h.org}", "${h.account}", "${h.display_name}", state, expires, auth_local(h.checked.clone())].to_vec())
+    }
+    if rows.len() == 0 {
+        Format.line(ctx.format, "No accounts yet. Add one with `xtstack auth login --org <org>`.")?
+    } else {
+        Format.line_always(ctx.format, text_columns(rows, ["ORG", "ACCOUNT", "NAME", "STATE", "EXPIRES", "CHECKED"]))?
+    }
+    if book.places.len() > 0 && !ctx.format.quiet {
+        let routes: Vec<Vec<str>> = []
+        for p in book.places {
+            let work: str = match p.work.clone() {
+                .Some(w) => w,
+                .None => "-",
+            }
+            let code: str = match p.code.clone() {
+                .Some(c) => c,
+                .None => "-",
+            }
+            let confirmed: str = if p.confirmed { "yes" } else { "no" }
+            routes.push(["${p.org}", "${p.project}", work, code, confirmed].to_vec())
+        }
+        Format.line_always(ctx.format, text_columns(routes, ["ORG", "PROJECT", "WORK", "CODE", "CONFIRMED"]))?
+    }
+    for note in notes {
+        Format.line(ctx.format, note)?
+    }
+}
+
+/// Runs one order of the desk; its failure is the trouble's text.
+priv fn auth_run(move order: core.Order) -> core.Done needs { core.Desk } fails { core.Problem } {
+    let attempt: Result<core.Done, core.Trouble> = try core.Desk.run(order)
+    match attempt {
+        .Ok(done) => done,
+        .Err(trouble) => fail core.Problem { text: trouble_text(trouble) },
+    }
+}
+
+/// The verdict of a verify order, or the message of a reply that is not one.
+priv fn auth_verdict_of(move done: core.Done, message: str) -> core.Verdict fails { core.Problem } {
+    match done {
+        core.Done.Verdict(v) => v,
+        _ => fail core.Problem { text: message.clone() },
+    }
+}
+
+/// The book and the notes of a reply that has a book, or the message of a reply that has none.
+priv fn auth_book_of(move done: core.Done, message: str) -> (core.Book, Vec<str>) fails { core.Problem } {
+    match done {
+        core.Done.Book { book, notes, .. } => (book, notes),
+        _ => fail core.Problem { text: message.clone() },
+    }
+}
+
+/// The texts sorted by their lower case form, each text once when it differs only in case.
+priv fn auth_sorted_unique(move items: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = items
+    sorted.sort_by({ a, b => a.lower().cmp(b.lower()) })
+    sorted.dedup_by({ a, b => std.text.eq_ignore_ascii_case(a, b) })
+    sorted
+}
+
+/// The one account of a list, or the reason there is none or several.
+priv fn auth_only_account(move accounts: Vec<str>, org: str) -> str fails { core.Problem } {
+    let sorted = auth_sorted_unique(accounts)
+    if sorted.len() == 1 {
+        sorted[0].clone()
+    } else if sorted.len() == 0 {
+        fail core.Problem { text: "no enabled account on ${org}; pass --account or add one with `xtstack auth login`" }
+    } else {
+        fail core.Problem { text: "several accounts on ${org} (${std.text.join(sorted, ", ")}); pass --account" }
+    }
+}
+
+/// The account that the command uses: the option, or else the one account that `accounts` finds in the book.
+priv fn auth_account_or(c: Context, org: str, accounts: (core.Book) -> Vec<str>) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    if c.options.account is .Some(a) {
+        if a.len() > 0 {
+            return a.clone()
+        }
+    }
+    let (book, _, _) = c.book()?
+    auth_only_account(accounts(book), org)?
+}
+
+/// The account that the command uses on an organization: the option, or the one enabled account of it.
+priv fn auth_selected_account(c: Context, org: str) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    auth_account_or(c, org.clone(), { book =>
+        let found: Vec<str> = []
+        for h in book.holders {
+            if std.text.eq_ignore_ascii_case(h.org, org) && h.enabled {
+                found.push(h.account.clone())
+            }
+        }
+        found
+    })?
+}
+
+/// The account whose stored token can read `org`, which may be a repository that is not added yet.
+priv fn auth_token_account(c: Context, org: str) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    auth_account_or(c, org.clone(), { book => book.accounts_for(org) })?
+}
+
+/// The projects that a check of this organization reads: one project for a service other than Azure DevOps.
+priv fn auth_only_project(c: Context, org: str) -> Vec<str> needs { core.Desk, core.Connector } fails { core.Problem } {
+    if core.Provider.of(org) == core.Provider.AzureDevOps {
+        []
+    } else {
+        [c.project(org)?].to_vec()
+    }
+}
+
+/// The other organizations that use the token of this account, joined by ", ".
+priv fn auth_other_places(book: core.Book, org: str, account: str) -> str {
+    let names: Vec<str> = []
+    for h in book.sharers(org, account) {
+        names.push(h.org.clone())
+    }
+    std.text.join(names, ", ")
+}
+
+/// What happens with the token when this account goes.
+priv fn auth_token_fate(book: core.Book, org: str, account: str) -> str {
+    let others = auth_other_places(book, org, account)
+    if others.len() == 0 {
+        "and delete its stored ${core.Provider.of(org).token_name()}"
+    } else {
+        "but keep its token, because ${others} also uses it"
+    }
+}
+
+/// The token typed on the command line, or read from standard input or from a hidden prompt.
+priv fn auth_read_pat(pat_stdin: bool, service: core.Provider) -> str needs { std.sys.Stdio, std.sys.Tty } fails { core.Problem, std.sys.IoError } {
+    let token: str = service.token_name()
+    if pat_stdin || !std.sys.Stdio.is_tty(0) {
+        let bytes: std.bytes.Bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let text: str = bytes.to_str() catch { _ => fail core.Problem { text: "the ${token} from standard input is not text" } }
+        let pat: str = text.trim()
+        if pat.len() == 0 {
+            fail core.Problem { text: "the ${token} from standard input is empty" }
+        }
+        return pat
+    }
+    let typed: std.bytes.Bytes = std.sys.Tty.prompt_no_echo("${service.name()} ${token}: ", 65536)?
+    let text: str = typed.to_str() catch { _ => fail core.Problem { text: "the ${token} is not text" } }
+    let pat: str = text.trim()
+    if pat.len() == 0 {
+        fail core.Problem { text: "the ${token} is empty" }
+    }
+    pat
+}
+
+/// The projects of a list as the account has them: the names as the service writes them, sorted, each once.
+priv fn auth_named_projects(picked: Vec<str>, known: [str]) -> Vec<str> {
+    let named: Vec<str> = []
+    for p in picked {
+        let name: str = p.clone()
+        for k in known {
+            if std.text.eq_ignore_ascii_case(k, p) {
+                name = k.clone()
+                break
+            }
+        }
+        named.push(name)
+    }
+    auth_sorted_unique(named)
+}
+
+/// `login`: checks the token, saves the account and its projects, and says what was saved.
+priv fn auth_login(projects: Vec<str>, pat_stdin: bool, expires: Option<str>, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Fs } fails { core.Problem, std.sys.IoError } {
+    let typed_org: str = match c.options.org.clone() {
+        .Some(o) => o,
+        .None => fail core.Problem { text: "--org is required for login" },
+    }
+    let org = normalise_org(typed_org)?
+    let service = core.Provider.of(org)
+    if service != core.Provider.AzureDevOps && projects.len() > 0 {
+        fail core.Problem { text: "--projects works with Azure DevOps only. Use `xtstack auth add-project` for each ${service.space_name()}." }
+    }
+    if service == core.Provider.Jira && c.options.account.is_none() {
+        fail core.Problem { text: "Jira signs in with an email and a token: pass --account with the email of the Atlassian account" }
+    }
+    let pat = auth_read_pat(pat_stdin, service)?
+    let token = core.Secret.new(pat)
+    let expect = c.options.account.clone()
+    let first_done = auth_run(core.Order.Verify { org: org.clone(), projects: auth_only_project(c, org)?, token: .Some(token.clone()), expect: expect })?
+    let first = auth_verdict_of(first_done, "unexpected verify reply")?
+    let picked: Vec<str> = []
+    if c.options.project is .Some(p) {
+        picked.push(p.clone())
+    }
+    for p in projects {
+        picked.push(p.clone())
+    }
+    if picked.len() == 0 {
+        for p in first.projects {
+            picked.push(p.clone())
+        }
+    }
+    if picked.len() == 0 {
+        fail core.Problem { text: "organization ${org} has no projects for this account" }
+    }
+    let picked = auth_named_projects(picked, first.projects.view_of())
+    let single_known: bool = picked.len() == 1 && first.access.len() > 0 && std.text.eq_ignore_ascii_case(first.access[0].project, picked[0])
+    let verdict: core.Verdict = if single_known {
+        first.clone()
+    } else {
+        let again = auth_run(core.Order.Verify { org: org.clone(), projects: picked.clone(), token: .Some(token.clone()), expect: .Some(first.account.clone()) })?
+        auth_verdict_of(again, "unexpected verify reply")?
+    }
+    if expires is .Some(day) {
+        if core.Day.from_iso(day).is_none() {
+            fail core.Problem { text: "--expires ${day} is not a date (YYYY-MM-DD)" }
+        }
+    }
+    let (book, _, _) = c.book()?
+    let kept_expiry: Option<str> = book.token_expiry(verdict.org.clone(), verdict.account.clone())
+    let expiry: Option<str> = match expires.clone() {
+        .Some(e) => .Some(e),
+        .None => kept_expiry,
+    }
+    let holder = book.holder_after(verdict.clone(), expiry.clone(), auth_stamp())
+    let with_holder = book.clone()
+    with_holder.put(holder.clone(), [])
+    let places: Vec<core.Place> = []
+    for project in picked {
+        let suggested = with_holder.suggest(org, project)
+        places.push(core.Place { org: suggested.org.clone(), project: suggested.project.clone(), work: suggested.work.clone(), code: suggested.code.clone(), confirmed: true })
+    }
+    let saved = auth_run(core.Order.Save { holder: holder, places: places, token: .Some(token) })?
+    let (saved_book, notes) = auth_book_of(saved, "unexpected save reply")?
+    let projects_saved: Vec<str> = []
+    for h in saved_book.holders {
+        if h.same_as(org, verdict.account) {
+            projects_saved = h.projects()
+            break
+        }
+    }
+    if c.format.json {
+        let body = auth_object([
+            auth_pair("account", auth_json(verdict.account.clone())),
+            auth_pair("display_name", auth_json(verdict.display_name.clone())),
+            auth_pair("expires", auth_opt_json(expiry.clone())),
+            auth_pair("notes", auth_list_json(notes.view_of())),
+            auth_pair("org", auth_json(org.clone())),
+            auth_pair("pat_page", auth_json(core.token_page(org.clone()))),
+            auth_pair("projects", auth_list_json(projects_saved.view_of())),
+        ])
+        Format.value_text(c.format, body)?
+    } else {
+        if service == core.Provider.AzureDevOps {
+            Format.line(c.format, "Saved PAT for ${verdict.account} on ${org} (${projects_saved.len()} projects).")?
+        } else {
+            Format.line(c.format, "Saved the token for ${verdict.account} on ${org}.")?
+        }
+        let others = auth_other_places(saved_book, org.clone(), verdict.account.clone())
+        if others.len() > 0 {
+            Format.line(c.format, "The new token is also for ${others}.")?
+        }
+        for note in notes {
+            Format.line(c.format, note)?
+        }
+    }
+}
+
+/// `whoami`: who the stored token signs in as, with its projects.
+priv fn auth_whoami(c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.sys.Stdio } fails { core.Problem, std.sys.IoError } {
+    let org = c.org()?
+    let account = auth_selected_account(c, org.clone())?
+    let projects = auth_only_project(c, org.clone())?
+    let done = auth_run(core.Order.Verify { org: org.clone(), projects: projects, token: .None, expect: .Some(account) })?
+    let v = auth_verdict_of(done, "unexpected verify reply")?
+    if c.format.json {
+        let body = auth_object([
+            auth_pair("account", auth_json(v.account.clone())),
+            auth_pair("display_name", auth_json(v.display_name.clone())),
+            auth_pair("id", auth_json(v.id.clone())),
+            auth_pair("listing", auth_json(auth_reach(v.listing.clone()))),
+            auth_pair("org", auth_json(v.org.clone())),
+            auth_pair("projects", auth_list_json(v.projects.view_of())),
+        ])
+        Format.value_text(c.format, body)?
+    } else {
+        Format.line(c.format, "${v.account} (${v.display_name}) on ${v.org}")?
+    }
+}
+
+/// `check`: tests the stored token and the project access again, and shows what the account reaches.
+priv fn auth_check(c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError } {
+    let org = c.org()?
+    let account = auth_selected_account(c, org.clone())?
+    let done = auth_run(core.Order.Check { org: org.clone(), account: account.clone() })?
+    let (book, notes) = auth_book_of(done, "unexpected check reply")?
+    let holder: Option<core.Holder> = book.holder(org.clone(), account.clone())
+    if c.format.json {
+        let value: str = match holder.clone() {
+            .Some(h) => auth_holder_detail_json(h),
+            .None => "null",
+        }
+        Format.value_text(c.format, value)?
+    } else if holder is .Some(h) {
+        Format.line(c.format, "${h.account} on ${h.org}: project list ${auth_reach(h.listing.clone())}, last check ${auth_local(h.checked.clone())}")?
+        for a in h.access {
+            Format.line(c.format, "  ${a.project}: work ${auth_reach(a.work.clone())}, code ${auth_reach(a.code.clone())}, build ${auth_reach(a.build.clone())}")?
+            for note in [a.work.note.clone(), a.code.note.clone(), a.build.note.clone()] {
+                if note.len() > 0 {
+                    Format.line(c.format, "    ${note}")?
+                }
+            }
+        }
+    }
+    for note in notes {
+        Format.line(c.format, note)?
+    }
+}
+
+/// The JSON of a checked account: its access, its listing and the time of the check, with sorted keys.
+priv fn auth_holder_detail_json(h: core.Holder) -> str {
+    let pairs: Vec<str> = auth_holder_head(h.clone())
+    for pair in [
+        auth_pair("expires", auth_opt_json(h.expires.clone())),
+        auth_pair("listing", auth_json(auth_reach(h.listing.clone()))),
+        auth_pair("listing_note", auth_json(h.listing.note.clone())),
+        auth_pair("org", auth_json(h.org.clone())),
+    ] {
+        pairs.push(pair.clone())
+    }
+    auth_object(pairs)
+}
+
+/// `enable` and `disable`: turns an account on or off, and prints the book.
+priv fn auth_enable(on: bool, c: Context) -> () needs { core.Desk, core.Connector, std.sys.Stdio, std.sys.Clock } fails { core.Problem, std.sys.IoError } {
+    let org = c.org()?
+    let account = auth_selected_account(c, org.clone())?
+    let saved = auth_run(core.Order.Enable { org: org, account: account, on: on })?
+    let (book, notes) = auth_book_of(saved, "unexpected reply")?
+    auth_print_book(book, c, notes)?
+}
+
+/// `remove`: takes an account away after a confirmation, and keeps its token when another repository uses it.
+priv fn auth_remove(c: Context) -> () needs { core.Desk, core.Connector, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { core.Problem, std.sys.IoError } {
+    let org = c.org()?
+    let account = auth_selected_account(c, org.clone())?
+    let (book, _, _) = c.book()?
+    let what = "Remove ${account} on ${org} ${auth_token_fate(book, org.clone(), account.clone())}."
+    if !c.confirm(what)? {
+        return
+    }
+    let saved = auth_run(core.Order.Remove { org: org, account: account })?
+    let (book_after, notes) = auth_book_of(saved, "unexpected reply")?
+    auth_print_book(book_after, c, notes)?
+}
+
+/// `import`: imports the old PATs of the previous app, and prints the book.
+priv fn auth_import(c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { core.Problem, std.sys.IoError } {
+    let done = auth_run(core.Order.Import)?
+    let (book, notes) = auth_book_of(done, "unexpected import reply")?
+    auth_print_book(book, c, notes)?
+}
+
+/// `route`: sets the work and the code account of a project, and confirms the route.
+priv fn auth_route(work: Option<str>, code: Option<str>, c: Context) -> () needs { core.Desk, core.Connector, std.sys.Stdio, std.sys.Clock } fails { core.Problem, std.sys.IoError } {
+    let org = c.org()?
+    let project = c.project(org.clone())?
+    let (book, _, _) = c.book()?
+    let place: core.Place = match book.place(org.clone(), project.clone()) {
+        .Some(p) => p,
+        .None => core.Place { org: org.clone(), project: project.clone(), work: .None, code: .None, confirmed: false },
+    }
+    if work is .Some(w) {
+        place.work = .Some(w.clone())
+    }
+    if code is .Some(k) {
+        place.code = .Some(k.clone())
+    }
+    if place.work.is_none() && place.code.is_none() {
+        fail core.Problem { text: "pass --work and/or --code" }
+    }
+    place.confirmed = true
+    let saved = auth_run(core.Order.Route(place))?
+    let (book_after, notes) = auth_book_of(saved, "unexpected reply")?
+    auth_print_book(book_after, c, notes)?
+}
+
+/// The project that a command names: the option `--name`, or the project of the run. Another service names its project in the address.
+priv fn auth_named_project(name: Option<str>, org: str, c: Context) -> str needs { core.Desk, core.Connector } fails { core.Problem } {
+    if core.Provider.of(org) != core.Provider.AzureDevOps {
+        return c.project(org)?
+    }
+    if name is .Some(n) {
+        return n.clone()
+    }
+    match c.options.project.clone() {
+        .Some(p) => p,
+        .None => fail core.Problem { text: "--project is required" },
+    }
+}
+
+/// `add-project`: checks the token on one more project and saves it with its route.
+priv fn auth_add_project(name: Option<str>, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { core.Problem, std.sys.IoError } {
+    let org = c.org()?
+    let account = auth_token_account(c, org.clone())?
+    let project = auth_named_project(name, org.clone(), c)?
+    let checked = auth_run(core.Order.Verify { org: org.clone(), projects: [project.clone()].to_vec(), token: .None, expect: .Some(account.clone()) })?
+    let verify = auth_verdict_of(checked, "unexpected verify reply")?
+    let (book, _, _) = c.book()?
+    let old_expires = book.token_expiry(org.clone(), account.clone())
+    let holder = book.holder_after(verify, old_expires, auth_stamp())
+    let with_holder = book.clone()
+    with_holder.put(holder.clone(), [])
+    let suggested = with_holder.suggest(org.clone(), project.clone())
+    let place = core.Place { org: suggested.org.clone(), project: suggested.project.clone(), work: suggested.work.clone(), code: suggested.code.clone(), confirmed: true }
+    let saved = auth_run(core.Order.Save { holder: holder, places: [place].to_vec(), token: .None })?
+    let (book_after, notes) = auth_book_of(saved, "unexpected reply")?
+    auth_print_book(book_after, c, notes)?
+}
+
+/// `drop-project`: removes a project, or for another service the repository, after a confirmation.
+priv fn auth_drop_project(name: Option<str>, c: Context) -> () needs { core.Desk, core.Connector, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { core.Problem, std.sys.IoError } {
+    let org = c.org()?
+    let project = auth_named_project(name, org.clone(), c)?
+    let what: str = if core.Provider.of(org) == core.Provider.AzureDevOps {
+        "Remove project ${org}/${project} from routes and account access."
+    } else {
+        let (book, _, _) = c.book()?
+        let fates: Vec<str> = []
+        for h in book.holders {
+            if std.text.eq_ignore_ascii_case(h.org, org) {
+                fates.push("Remove ${h.account} on ${org} ${auth_token_fate(book, org, h.account.clone())}.")
+            }
+        }
+        std.text.join(fates, " ")
+    }
+    if what.len() == 0 {
+        fail core.Problem { text: "${org} is not configured" }
+    }
+    if !c.confirm(what)? {
+        return
+    }
+    let saved = auth_run(core.Order.DropProject { org: org, project: project })?
+    let (book_after, notes) = auth_book_of(saved, "unexpected reply")?
+    auth_print_book(book_after, c, notes)?
+}
+
+/// `keychain-smoke`: writes, reads and deletes a dummy secret in the system credential store.
+priv fn auth_smoke(c: Context) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, platform.XtCred, std.sys.Stdio } fails { core.Problem, std.sys.IoError } {
+    let place = platform.VaultPlace.find()
+    let _ = platform.keychain_smoke(place) catch { core.VaultError { reason } => fail core.Problem { text: reason } }
+    if c.format.json {
+        Format.value_text(c.format, "{\"ok\":true}")?
+    } else if !c.format.quiet {
+        std.sys.Stdio.write_out("keychain smoke: ok\n")?
+    }
+}
+
+/// `run_auth`: the auth commands. Keychain smoke needs the system credential store, which is not connected yet.
+pub fn run_auth(command: AuthCmd, c: Context) -> () needs { std.sys.Env, std.sys.Process, std.os.Libc, platform.XtCred,  core.Desk, core.Connector, core.Web, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.tasks.Tasks } fails { core.Problem, std.sys.IoError } {
+    match command {
+        AuthCmd.Login { projects, pat_stdin, expires } => auth_login(projects, pat_stdin, expires, c)?,
+        AuthCmd.List => {
+            let (book, notes, can_import) = c.book()?
+            auth_print_book(book, c, notes)?
+            if can_import {
+                Format.line(c.format, "Old PATs can be imported with `xtstack auth import`.")?
+            }
+        },
+        AuthCmd.Whoami => auth_whoami(c)?,
+        AuthCmd.Check => auth_check(c)?,
+        AuthCmd.Enable => auth_enable(true, c)?,
+        AuthCmd.Disable => auth_enable(false, c)?,
+        AuthCmd.Remove => auth_remove(c)?,
+        AuthCmd.Import => auth_import(c)?,
+        AuthCmd.Route { work, code } => auth_route(work, code, c)?,
+        AuthCmd.AddProject { name } => auth_add_project(name, c)?,
+        AuthCmd.DropProject { name } => auth_drop_project(name, c)?,
+              AuthCmd.KeychainSmoke => auth_smoke(c)?,
+    }
+}
+
+test "a list of accounts is sorted and each account is named once" {
+    assert auth_sorted_unique(["beta", "Alpha", "alpha", "gamma"].to_vec()) == ["Alpha", "beta", "gamma"].to_vec()
+}
+
+test "the only account of a list is the one account" {
+    assert auth_only_account(["ann"].to_vec(), "github:o/r")? == "ann"
+    assert auth_only_account(["ann", "Ann"].to_vec(), "github:o/r")? == "ann"
+}
+
+test "a reach and a note of an access read as JSON with sorted keys" {
+    let a: core.Access = core.Access { project: "Alpha", work: core.Finding { reach: core.Reach.Reads, note: "" }, code: core.Finding { reach: core.Reach.NoAccess, note: "no code" }, build: core.Finding {} }
+    assert auth_access_json(a) == "{\"build\":\"not tested\",\"code\":\"no access\",\"notes\":[\"\",\"no code\",\"\"],\"project\":\"Alpha\",\"work\":\"reads\"}"
+}

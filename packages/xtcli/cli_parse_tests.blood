@@ -1,0 +1,136 @@
+namespace xtcli
+
+// Tests of what the Rust program does with a command line and with its environment.
+
+/// The exit code and the text of a refused command line; 0 and nothing for a line that is taken.
+priv fn pt_refused(args: [str]) -> (u8, str) {
+    try {
+        let _ = parse_line(args.to_vec())?
+        (0u8, "")
+    } catch {
+        u => (u.code, cli.show(u)),
+    }
+}
+
+test "an option that takes a value does not take the next flag" {
+    for line in [
+        ["item", "comment", "7", "--text", "--dry-run", "--yes"].to_vec(),
+        ["item", "create", "--type", "Bug", "--title", "--dry-run"].to_vec(),
+        ["--org", "--dry-run", "item", "list"].to_vec(),
+        ["item", "update", "7", "--title", "--no-parent"].to_vec(),
+        ["item", "update", "7", "--title", "- x"].to_vec(),
+    ] {
+        let (code, text) = pt_refused(line)
+        assert code == 2 && text.contains("value")
+    }
+    assert pt_refused(["item", "comment", "7", "--text", "--"]).0 == 2
+    assert pt_refused(["item", "comment", "7", "--text", "-"]).0 == 0
+    assert pt_refused(["item", "comment", "7", "--text=--dry-run"]).0 == 0
+    assert pt_refused(["--json", "item", "list", "--all"]).0 == 0
+}
+
+test "only the program itself has --version" {
+    for line in [["item", "list", "--version"].to_vec(), ["pr", "-V"].to_vec(), ["--json", "paths", "--version"].to_vec()] {
+        let (code, text) = pt_refused(line)
+        assert code == 2 && text.contains("unexpected argument")
+    }
+    assert pt_refused(["--version"]) == (0u8, "xtstack 0.2.0\n")
+    assert pt_refused(["--org", "item", "-V"]).1 == "xtstack 0.2.0\n"
+}
+
+test "item attach needs a file and gui filter needs a pair or --clear" {
+    let (attach, missing_file) = pt_refused(["item", "attach", "7"])
+    assert attach == 2 && missing_file.contains("required") && missing_file.contains("--file")
+    let (filter, missing_pairs) = pt_refused(["gui", "filter"])
+    assert filter == 2 && missing_pairs.contains("required") && missing_pairs.contains("PAIRS")
+    assert pt_refused(["item", "attach", "7", "--file", "a.txt"]).0 == 0
+    assert pt_refused(["gui", "filter", "--clear"]).0 == 0
+    assert pt_refused(["gui", "filter", "state=Active"]).0 == 0
+}
+
+test "a group after a global option still prints its commands" {
+    for line in [["--json", "pr"].to_vec(), ["--org", "x", "item"].to_vec(), ["--org=x", "--dry-run", "gui", "open"].to_vec()] {
+        assert group_help(line).is_some()
+    }
+    for line in [["pr", "--bogus"].to_vec(), ["pr", "--json"].to_vec(), ["--org", "x"].to_vec(), ["--json", "gui", "--demo"].to_vec()] {
+        assert group_help(line).is_none()
+    }
+}
+
+test "the environment names the place and the account that were not typed" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XTSTACK_ORG", "fabrikam")
+        std.sys.Env.Test.set("XTSTACK_PROJECT", "Other")
+        std.sys.Env.Test.set("XTSTACK_ACCOUNT", "other@example.com")
+        std.sys.Env.Test.set("XTSTACK_TEAM", "")
+        let line: Cli = parse_line(["item", "list"].to_vec())?
+        let read: Options = env_options(options_of(line))
+        assert read.org == .Some("fabrikam") && read.project == .Some("Other")
+        assert read.account == .Some("other@example.com") && read.team == .Some("")
+        let typed: Cli = parse_line(["item", "list", "--org", "contoso", "--project", "Alpha", "--account", "me@example.com", "--team", "Red"].to_vec())?
+        let kept: Options = env_options(options_of(typed))
+        assert kept.org == .Some("contoso") && kept.project == .Some("Alpha")
+        assert kept.account == .Some("me@example.com") && kept.team == .Some("Red")
+    }
+}
+
+test "download writes a new file, and all of a file that is there" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("download")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(dir.path(), "file")
+        write_output_file(std.path.OsPath.from_str(path.clone()), std.bytes.of_str("old and longer").view_of())?
+        assert std.sys.Fs.read_text(path.clone())? == "old and longer"
+        write_output_file(std.path.OsPath.from_str(path.clone()), std.bytes.of_str("new").view_of())?
+        assert std.sys.Fs.read_text(path)? == "new"
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "download writes into what is at the path" {
+    provide { std.sys.Host } {
+        write_output_file(std.path.OsPath.from_str("/dev/null"), std.bytes.of_str("gone").view_of())?
+        let dir = std.r#test.TempDir.with_prefix("download")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let target: str = std.path.join(dir.path(), "target")
+        let link: str = std.path.join(dir.path(), "link")
+        std.sys.write_text(target.clone(), "old and longer")?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "chmod 600 \"$0\" && ln -s \"$0\" \"$1\"", target.clone(), link.clone()].to_vec()
+        let _ = std.sys.Process.run(cmd)?
+        write_output_file(std.path.OsPath.from_str(link.clone()), std.bytes.of_str("new").view_of())?
+        assert std.sys.Fs.read_text(target.clone())? == "new"
+        let check = std.sys.command("/bin/sh")
+        check.args = ["-c", "test -L \"$1\" && ls -l \"$0\"", target, link].to_vec()
+        let out = std.sys.Process.run(check)?
+        assert out.stdout.starts_with("-rw-------")
+    }
+}
+
+test "a download to a folder that is not there names the file" {
+    provide { std.sys.Host } {
+        let said: str = try {
+            write_output_file(std.path.OsPath.from_str("/no/such/folder/a"), std.bytes.of_str("a").view_of())?
+            ""
+        } catch {
+            core.Problem { text } => text,
+        }
+        assert said == "cannot write /no/such/folder/a: No such file or directory (os error 2)"
+    }
+}
+
+test "values printed without --json have sorted keys" {
+    assert pretty_value(std.json.Value.parse("{\"z\":1,\"a\":[2]}")?)? == "{\n  \"a\": [\n    2\n  ],\n  \"z\": 1\n}"
+}
+
+test "the completions of every shell offer help under the program and its groups" {
+    let bash: str = completions_of(ShellArg.Bash)
+    assert bash.contains("'completions' 'help' '-h' '--help'") && bash.contains("'list' 'items' 'help' '-h' '--help'")
+    let zsh: str = completions_of(ShellArg.Zsh)
+    assert zsh.split("'help:Print this message").len() == zsh.split("    commands=(").len()
+    assert zsh.contains("'items:List work items in a backlog'\n        'help:")
+    let fish: str = completions_of(ShellArg.Fish)
+    assert fish.contains("-n '__fish_use_subcommand' -a 'help'")
+    assert fish.contains("-n '__fish_seen_subcommand_from backlog; and not __fish_seen_subcommand_from list items' -a 'help'")
+    assert fish.contains("-n '__fish_seen_subcommand_from gui; and __fish_seen_subcommand_from open; and not __fish_seen_subcommand_from item pr' -a 'help'")
+}

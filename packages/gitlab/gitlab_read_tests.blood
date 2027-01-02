@@ -1,0 +1,304 @@
+namespace gitlab
+
+// Reads of GitLab: the lists, an issue, the forms, the files, the sprints, the search, the home and the pulse.
+
+test "verify reads the account and says when the token cannot write" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/personal_access_tokens/self", "{\"scopes\": [\"read_api\"]}"))
+    routes.push(gl_t_route_status("Fweb/pipelines", 403))
+    routes.push(gl_t_route("Fweb/issues", "[]"))
+    routes.push(gl_t_route("Fweb/merge_requests", "[]"))
+    routes.push(gl_t_route("team%2Fapps%2Fweb", gl_t_project("")))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let asked = core.Asked { org: GL_T_ORG, token: core.Secret.new("glpat-sam"), account: .None, projects: ["web"] }
+        let verdict = gitlab.verify(asked)?
+        assert verdict.account == "sam"
+        assert verdict.display_name == "Sam Lee"
+        assert verdict.projects == ["web"]
+        let access = verdict.access[0].clone()
+        assert access.work.reach == core.Reach.Reads
+        assert access.code.reach == core.Reach.Reads
+        assert access.build.reach == core.Reach.NoAccess
+        assert access.work.note.contains("not change")
+        let urls = core.FakeWeb.asked()
+        let api = false
+        for r in urls { if r.url.starts_with(GL_T_API) { api = true } }
+        assert api
+    }
+}
+
+test "a snapshot holds your issues and your merge requests by their short numbers" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/issues?scope=all&state=opened&assignee_id=7", "[${gl_t_issue(5)}]"))
+    routes.push(gl_t_route("state=merged", "[]"))
+    routes.push(gl_t_route("/merge_requests?scope=all", "[${gl_t_merge_request(11)}, ${gl_t_with(gl_t_merge_request(12), "\"title\": \"Tidy up\", \"author\": ${gl_t_sam()}")}, ${gl_t_with(gl_t_merge_request(13), "\"reviewers\": []")}]"))
+    routes.push(gl_t_route("/merge_requests/11/reviewers", "[{\"user\": ${gl_t_sam()}, \"state\": \"requested_changes\"}]"))
+    routes.push(gl_t_route("/merge_requests/11/discussions", "[{\"id\": \"abc1\", \"notes\": [${gl_t_note(4294967300, gl_t_kim(), "Why?")}]}]"))
+    routes.push(gl_t_route("/merge_requests/12/discussions", "[]"))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let out = gitlab.snapshot(gl_t_found(), .None)
+        assert out.errors.is_empty()
+        let item = out.work_items[0].clone()
+        assert (item.org, item.project, item.id, item.rev) == (GL_T_ORG, "web", 5, GL_T_REV)
+        assert (item.kind, item.state, item.assigned_to) == ("Issue", "Open", "Sam Lee")
+        assert (item.iteration, item.tags) == ("Sprint 4", "bug; team::web")
+        assert item.description_html == "<p>Steps <strong>here</strong></p>"
+        assert item.finish_date == .Some("2026-05-20T00:00:00Z")
+    }
+}
+
+test "an account that is not chosen fails in silence" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route_status("/issues", 403))
+    routes.push(gl_t_route_status("/merge_requests", 403))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let other = core.Place { org: GL_T_ORG, project: "web", work: .Some("kim"), code: .Some("kim"), confirmed: true }
+        let with_other = gitlab.snapshot(core.Import { connections: gl_t_found().connections, routes: [other] }, .None)
+        assert with_other.faults.len() == 0
+        let without = gitlab.snapshot(gl_t_found(), .None)
+        assert without.faults.len() == 2
+    }
+}
+
+test "a part of the lists that fails is named" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route_status("/issues", 500))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let lists = gitlab.items(gl_t_found(), [])
+        assert lists.missing == [(GL_T_ORG, "web")]
+        assert lists.again
+    }
+}
+
+test "an issue comes with comments history and links" {
+    let system = gl_t_with(gl_t_note(3, gl_t_kim(), "assigned to @sam"), "\"system\": true")
+    let blocks = gl_t_with(gl_t_issue(6), "\"link_type\": \"blocks\", \"issue_link_id\": 77")
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/issues/5/notes", "[${gl_t_note(2, gl_t_sam(), "Look at `main`")}, ${system}]"))
+    routes.push(gl_t_route("/issues/5/resource_label_events", "[{\"user\": ${gl_t_kim()}, \"created_at\": \"2026-05-03T10:00:00.000Z\", \"action\": \"remove\", \"label\": {\"name\": \"old\"}}]"))
+    routes.push(gl_t_route("/issues/5/resource_state_events", "[{\"user\": ${gl_t_kim()}, \"created_at\": \"2026-05-03T11:00:00.000Z\", \"state\": \"closed\"}]"))
+    routes.push(gl_t_route("/issues/5/resource_milestone_events", "[]"))
+    routes.push(gl_t_route("/issues/5/links", "[${blocks}]"))
+    routes.push(gl_t_route("/issues/5/related_merge_requests", "[${gl_t_merge_request(11)}]"))
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_issue(5)))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let detail = gitlab.item_detail(gl_t_found(), gl_t_wanted(5))?
+        assert detail.errors.is_empty()
+        assert detail.comments.len() == 1
+        assert detail.comments[0].body == "<p>Look at <code>main</code></p>"
+        let fields: Vec<str> = []
+        for h in detail.history.clone() { fields.push(h.changes[0].field.clone()) }
+        assert fields == ["State", "Tags", "Activity"]
+        assert detail.links[0].relation == "Blocks"
+    }
+}
+
+/// The item reference of the test project for an issue number.
+pub fn gl_t_wanted(id: u32) -> core.ItemRef {
+    core.ItemRef { org: GL_T_ORG, project: "web", account: "sam", id: id, kind: "", title: "", state: "", assigned_to: "", remaining: .None }
+}
+
+test "a form gives text as html and marks your comments" {
+    let text = "See ![shot](/uploads/abc123/shot.png)"
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/issues/5/notes", "[${gl_t_note(9, gl_t_sam(), "Mine")}, ${gl_t_note(8, gl_t_kim(), "Theirs")}]"))
+    routes.push(gl_t_route("/issues/5/links", "[]"))
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_with(gl_t_issue(5), "\"description\": \"${text}\"")))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let form = gitlab.read(gl_t_found(), core.Read.Form(gl_t_wanted(5)))?
+        let page = "https://git.example.org/team/apps/web/uploads/abc123/shot.png"
+        match form {
+            core.Data.Form(f) => {
+                assert f.item.description_html.contains(page)
+                assert f.files[0].url == page
+                assert f.files[0].name == "shot.png"
+                assert f.comments[0].mine
+                assert !f.comments[1].mine
+                assert f.markdown.is_empty()
+                assert f.notes[0].contains("1 more assignees")
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "a file is read only from this project and a picture only from this host" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("Fweb/uploads/abc123/shot.png", "png"))
+    routes.push(gl_t_route("/members/all", "[${gl_t_sam()}, ${gl_t_kim()}]"))
+    routes.push(gl_t_route("/uploads/-/user/7.png", "face"))
+    routes.push(gl_t_route("team%2Fapps%2Fweb", gl_t_project("")))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        for url in ["/uploads/abc123/shot.png", "https://git.example.org/team/apps/web/uploads/abc123/shot.png"] {
+            let data = gitlab.read(gl_t_found(), core.Read.File { place: gl_t_place(), url: url.clone(), max_bytes: 100 })?
+            assert data == core.Data.File(std.bytes.of_str("png"))
+        }
+        for url in [
+            "https://evil.example.net/uploads/abc123/shot.png",
+            "https://git.example.org/team/apps/web/uploads/../secret",
+            "https://git.example.org/team/apps/web/-/raw/main/a.txt",
+        ] {
+            assert gl_t_read_fails(core.Read.File { place: gl_t_place(), url: url.clone(), max_bytes: 100 })
+        }
+    }
+}
+
+test "a sprint is a milestone" {
+    let routes = gl_t_signed()
+    routes.push(gl_t_route("/milestones", "[{\"id\": 62, \"title\": \"Sprint 5\", \"state\": \"active\", \"start_date\": \"2026-05-15\", \"due_date\": \"2026-05-29\"}, {\"id\": 61, \"title\": \"Sprint 4\", \"state\": \"active\", \"start_date\": \"2026-05-01\", \"due_date\": \"2026-05-14\"}]"))
+    routes.push(gl_t_route("/issues?scope=all&state=all&order_by=updated_at&milestone=Sprint%204", "[${gl_t_issue(5)}, ${gl_t_issue(6)}]"))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        match gitlab.answer(gl_t_found(), core.Request.Sprints { place: gl_t_place(), team: .None })? {
+            core.Reply.Sprints(plan) => {
+                assert plan.sprints[0].path == "Sprint 4"
+                assert plan.sprints[1].path == "Sprint 5"
+                match gitlab.answer(gl_t_found(), core.Request.SprintItems { place: gl_t_place(), team: .None, sprint: plan.sprints[0].clone() })? {
+                    core.Reply.Items(items) => assert items.rows == [(5, .None), (6, .None)]
+                    _ => assert false,
+                }
+            }
+            _ => assert false,
+        }
+    }
+}
+
+test "what gitlab does not have gets a reason" {
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), gl_t_signed()), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        assert gl_t_read_fails(core.Read.Areas(gl_t_place()))
+        assert gl_t_read_fails(core.Read.Boards { place: gl_t_place(), team: .None })
+        assert core.FakeWeb.asked().is_empty()
+    }
+}
+
+/// Whether a read of the test project fails.
+pub fn gl_t_read_fails(move what: core.Read) -> bool needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let r: Result<core.Data, core.Problem> = try gitlab.read(gl_t_found(), what)
+    r.is_err()
+}
+
+test "issues are found by number word and filter" {
+    let other = gl_t_with(gl_t_issue(6), "\"labels\": [], \"title\": \"Logout\"")
+    let routes: Vec<core.FakeRoute> = gl_t_signed()
+    routes.push(gl_t_route("&search=5", "[]"))
+    routes.push(gl_t_route("/issues?scope=all&state=closed", "[]"))
+    routes.push(gl_t_route("/issues?scope=all&state=all", "[${gl_t_issue(5)}, ${other}]"))
+    routes.push(gl_t_route("Fweb/issues/5", gl_t_issue(5)))
+    routes.push(gl_t_route_status("Fweb/merge_requests/5", 404))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        match gitlab.read(gl_t_found(), core.Read.Search { place: gl_t_place(), words: "5" })? {
+            core.Data.Items(items) => assert items.items[0].id == 5
+            _ => assert false,
+        }
+        let filter = core.TaskFilter { tags: ["bug"], ..core.TaskFilter {} }
+        match gitlab.answer(gl_t_found(), core.Request.FilterTasks { places: [gl_t_place()], filter: filter })? {
+            core.Reply.Items(items) => {
+                assert items.items.len() == 1
+                assert items.items[0].id == 5
+            }
+            _ => assert false,
+        }
+        match gitlab.read(gl_t_found(), core.Read.Any(core.Link.Item { org: GL_T_ORG, id: 5 }))? {
+            core.Data.Any(any) => assert (any.items.len(), any.prs.len()) == (1, 0)
+            _ => assert false,
+        }
+        match gitlab.read(gl_t_found(), core.Read.Any(core.Link.Pr { org: GL_T_ORG, id: 5 }))? {
+            core.Data.Any(none) => assert none.notes[0].contains("has no 5")
+            _ => assert false,
+        }
+    }
+}
+
+test "home knows mentions sprints threads and what was closed today" {
+    let closed = gl_t_with(gl_t_issue(9), "\"state\": \"closed\", \"closed_at\": \"2026-05-04T09:00:00.000Z\"")
+    let before = gl_t_with(gl_t_issue(10), "\"state\": \"closed\", \"closed_at\": \"2026-04-01T09:00:00.000Z\"")
+    let when = "2026-05-04T09:59:00.000Z"
+    let todo = "{\"action_name\": \"mentioned\", \"author\": ${gl_t_kim()}, \"body\": \"@sam please look\", \"created_at\": \"${when}\", \"target\": ${gl_t_issue(20)}, \"project\": {\"path_with_namespace\": \"team/apps/web\"}, \"target_url\": \"https://git.example.org/team/apps/web/-/issues/20#note_33\"}"
+    let elsewhere = gl_t_with(todo, "\"project\": {\"path_with_namespace\": \"team/other\"}")
+    let routes: Vec<core.FakeRoute> = gl_t_signed()
+    routes.push(gl_t_route("/todos?type=Issue&action=mentioned&state=pending", "[${todo}, ${elsewhere}]"))
+    routes.push(gl_t_route("/todos", "[]"))
+    routes.push(gl_t_route("/milestones", "[{\"id\": 61, \"title\": \"Always\", \"state\": \"active\", \"start_date\": \"1960-01-01\", \"due_date\": \"2099-01-01\"}]"))
+    routes.push(gl_t_route("/issues?scope=all&state=closed", "[${closed}, ${before}]"))
+    routes.push(gl_t_route("/issues?scope=all&state=opened", "[${gl_t_issue(5)}]"))
+    routes.push(gl_t_route("state=merged", "[]"))
+    routes.push(gl_t_route("/merge_requests?scope=all", "[${gl_t_merge_request(11)}]"))
+    routes.push(gl_t_route("/merge_requests/11/reviewers", "[{\"user\": ${gl_t_sam()}, \"state\": \"unreviewed\"}]"))
+    routes.push(gl_t_route("/merge_requests/11/approvals", "{\"approved_by\": []}"))
+    routes.push(gl_t_route("/merge_requests/11/discussions", "[{\"id\": \"abc1\", \"notes\": [${gl_t_note(41, gl_t_sam(), "Why?")}]}]"))
+    routes.push(gl_t_route("/merge_requests/11/versions", gl_t_versions()))
+    routes.push(gl_t_route("/merge_requests/11/commits", "[{\"id\": \"c1\", \"author_name\": \"Kim Roe\", \"author_email\": \"kim@example.org\", \"message\": \"One\", \"authored_date\": \"2026-05-04T10:00:00.000Z\"}]"))
+    routes.push(gl_t_route("Fweb/merge_requests/11", gl_t_merge_request(11)))
+    routes.push(gl_t_route("team%2Fapps%2Fweb", gl_t_project("")))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let ask = core.HomeAsk { since: "2026-05-04T00:00:00.000Z", deep: true, ..core.HomeAsk {} }
+        let load = gitlab.home(gl_t_found(), ask.clone())
+        let data = load.data
+        assert data.problems.is_empty()
+        assert data.sprints[0].sprint.name == "Always"
+        assert data.items.len() == 2
+        assert data.items[0].item.id == 5
+        assert data.items[1].item.id == 9
+        assert data.items[1].done.is_some()
+        assert data.mentions[0].item.id == 20
+        let watch = data.prs[0].clone()
+        assert !watch.mine
+        assert watch.reviewers[0].vote == core.Vote.NoVote
+        assert watch.pr.main_contributor == "Kim Roe"
+        assert watch.pushed == .Some("2026-05-03T08:00:00.000Z")
+        let count = core.FakeWeb.asked().len()
+        let again = core.HomeAsk { deep: false, before: Option.Some(data.clone()), ..ask }
+        let second = gitlab.home(gl_t_found(), again).data
+        assert second.sprints.len() == 1
+        assert count > 0
+    }
+}
+
+/// The pulse ask of the test: the changes since a time, with the merge requests and one item on the screen.
+pub fn gl_t_pulse_ask() -> core.PulseAsk {
+    core.PulseAsk { since: "2026-05-04T09:00:00.000Z", prs: true, items: [(GL_T_ORG, 6u32)].to_vec(), ..core.PulseAsk {} }
+}
+
+test "the pulse keeps its own pace" {
+    let stranger = "\"assignees\": [${gl_t_kim()}]"
+    let changed = "[${gl_t_issue(5)}, ${gl_t_with(gl_t_issue(6), stranger)}, ${gl_t_with(gl_t_issue(7), stranger)}]"
+    let routes: Vec<core.FakeRoute> = gl_t_signed()
+    routes.push(gl_t_route("/issues?scope=all&state=all", changed))
+    routes.push(gl_t_route("/issues?scope=all&state=opened", "[${gl_t_issue(5)}]"))
+    routes.push(gl_t_route("state=opened", "[${gl_t_merge_request(11)}]"))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), GlKeep, std.tasks.Tasks.Deterministic, std.sys.Clock.Test } {
+        let first = gitlab.pulse(gl_t_found(), gl_t_pulse_ask())
+        assert first.items.len() == 2
+        assert !first.failed
+        let count = core.FakeWeb.asked().len()
+        for i in 0..5 {
+            let next = gitlab.pulse(gl_t_found(), gl_t_pulse_ask())
+            assert next.trouble.is_empty()
+        }
+        assert core.FakeWeb.asked().len() == count
+    }
+}
+
+test "the pulse waits as long as gitlab asks and never blocks" {
+    let routes: Vec<core.FakeRoute> = gl_t_signed()
+    routes.push(core.FakeRoute { part: "/issues", reply: core.FakeReply { status: 429, retry_after: Option.Some(90) } })
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), GlKeep, std.tasks.Tasks.Deterministic, std.sys.Clock.Test } {
+        let pulse = gitlab.pulse(gl_t_found(), gl_t_pulse_ask())
+        assert pulse.failed
+        assert !pulse.trouble[0].refused
+        assert pulse.trouble[0].retry_after == Option.Some(90)
+        assert core.FakeWeb.pauses().is_empty()
+    }
+}
+
+test "merge requests that are off do not stop the issues" {
+    let routes: Vec<core.FakeRoute> = gl_t_signed()
+    routes.push(gl_t_route("/issues", "[${gl_t_issue(5)}]"))
+    routes.push(gl_t_route_status("/merge_requests", 403))
+    provide { core.Web.Fake(Vec.new<core.FakeReply>(), routes), GlKeep, std.tasks.Tasks.Deterministic, std.sys.Clock.Test } {
+        let pulse = gitlab.pulse(gl_t_found(), gl_t_pulse_ask())
+        assert pulse.items.len() == 1
+        assert pulse.prs.is_none()
+        assert pulse.trouble.is_empty()
+        assert !pulse.failed
+    }
+}

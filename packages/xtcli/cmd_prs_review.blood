@@ -1,0 +1,152 @@
+namespace xtcli
+
+// The review commands of the `pr` group: diff, comment, vote and resolve.
+
+/// The vote of a word of `pr vote --vote`: the names and their aliases, with _ read as -.
+priv fn prv_vote_of(text: str) -> core.Vote fails { core.Problem } {
+    let key: str = text.trim().lower().replace("_", "-")
+    match key {
+        "approve" | "approved" => core.Vote.Approved,
+        "approve-with-suggestions" | "suggestions" | "approvedwithsuggestions" => core.Vote.ApprovedWithSuggestions,
+        "no-vote" | "novote" | "reset" => core.Vote.NoVote,
+        "waiting" | "waiting-for-author" => core.Vote.Waiting,
+        "reject" | "rejected" => core.Vote.Rejected,
+        other => fail core.Problem { text: "unknown vote ${other}" },
+    }
+}
+
+/// The status of a word of `pr resolve --status`: the names, with _ and - left out.
+priv fn prv_thread_status(text: str) -> core.ThreadStatus fails { core.Problem } {
+    let key: str = text.trim().lower().replace("_", "").replace("-", "")
+    match key {
+        "active" => core.ThreadStatus.Active,
+        "fixed" => core.ThreadStatus.Fixed,
+        "wontfix" => core.ThreadStatus.WontFix,
+        "closed" => core.ThreadStatus.Closed,
+        "bydesign" => core.ThreadStatus.ByDesign,
+        "pending" => core.ThreadStatus.Pending,
+        other => fail core.Problem { text: "unknown thread status ${other}" },
+    }
+}
+
+/// The side of a comment on a line: old or left is the old side, anything else the new one.
+priv fn prv_side(text: str) -> core.Side {
+    match text.lower() {
+        "old" | "left" => core.Side.Old,
+        _ => core.Side.New,
+    }
+}
+
+/// A path without its leading slashes.
+priv fn prv_strip_slash(text: str) -> str {
+    let out: str = text.clone()
+    while out.starts_with("/") {
+        out = out[1..out.len()].clone()
+    }
+    out
+}
+
+/// `pr diff`: the changed files of a pull request between two iterations, as unified diffs, and its threads.
+pub fn prv_diff(c: Context, id: str, from: Option<u32>, to: Option<u32>, file: Option<str>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key)?
+    let to_version: u32 = match to {
+        .Some(t) => t,
+        .None => view.latest(),
+    }
+    let from_version: u32 = match from {
+        .Some(f) => f,
+        .None => 0,
+    }
+    let got: core.Data = c.read(core.Read.Compare { pr: view.pr.clone(), from: from_version, to: to_version })?
+    let detail: core.PrDetail = match got {
+        core.Data.Compare(found) => found,
+        _ => fail core.Problem { text: "unexpected diff reply" },
+    }
+    if c.format.json {
+        Format.data(c.format, detail)?
+    } else {
+        for changed in detail.files.clone() {
+            if file is .Some(wanted) {
+                let same: bool = std.text.eq_ignore_ascii_case(changed.path.clone(), wanted.clone())
+                let same_trimmed: bool = std.text.eq_ignore_ascii_case(prv_strip_slash(changed.path.clone()), prv_strip_slash(wanted.clone()))
+                if !same && !same_trimmed {
+                    continue
+                }
+            }
+            for line in unified(changed.path.clone(), changed.old_text.clone(), changed.new_text.clone(), from_version, to_version) {
+                Format.line_always(c.format, line)?
+            }
+        }
+        for thread in detail.threads.clone() {
+            let place: str = thread.path.clone() ?? "whole PR"
+            for comment in thread.comments.clone() {
+                Format.line(c.format, "thread [${thread.id}] ${place}: ${comment.body}")?
+            }
+        }
+        for error in detail.errors.clone() {
+            Format.line(c.format, "note: ${error}")?
+        }
+    }
+}
+
+/// `pr comment`: a comment on the pull request, a file, a line, or a reply to a thread.
+pub fn prv_comment(c: Context, id: str, text: Option<str>, text_file: Option<std.path.OsPath>, reply: Option<u32>, file: Option<str>, line: Option<u32>, side: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key.clone())?
+    let body: str = match (text, text_file) {
+        (_, .Some(path)) => read_text_file(path.clone())?,
+        (.Some(t), .None) => t.clone(),
+        (.None, .None) => fail core.Problem { text: "comment needs --text or --text-file" },
+    }
+    if body.trim().is_empty() {
+        fail core.Problem { text: "the comment is empty" }
+    }
+    let target: core.NoteTarget = if reply is .Some(thread) {
+        core.NoteTarget.Reply(thread)
+    } else if file is .Some(path) {
+        if line is .Some(n) {
+            core.NoteTarget.Lines { path: path.clone(), side: prv_side(side.clone()), first: n, last: n, last_width: 1 }
+        } else {
+            core.NoteTarget.File(path.clone())
+        }
+    } else {
+        core.NoteTarget.Pr
+    }
+    let seen: u32 = view.latest()
+    let file_like: bool = match target.clone() {
+        core.NoteTarget.File(_) => true,
+        core.NoteTarget.Lines { .. } => true,
+        _ => false,
+    }
+    let compared_from: Option<u32> = if seen > 0 && file_like { .Some(seen - 1) } else { .None }
+    let review: core.Review = core.Review { pr: key, seen: seen, compared_from: compared_from, notes: [core.Note { target: target, text: body }].to_vec(), vote: .None, before: .None }
+    Format.line(c.format, "Posting review comment. New push check will refuse if the PR changed.")?
+    if c.confirm("Post this comment.")? {
+        let receipt: core.Receipt = prw_send(c, core.Write.Review(review))?
+        write_ok(c, receipt)?
+    }
+}
+
+/// `pr vote`: sets the vote of the signed-in account on a pull request.
+pub fn prv_vote(c: Context, id: str, vote: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let view: core.PrOverview = prs_overview(c, key.clone())?
+    let wanted: core.Vote = prv_vote_of(vote)?
+    Format.line(c.format, "Set vote ${prs_vote_name(wanted)} on PR ${key.id}")?
+    if c.confirm("Send this vote.")? {
+        let receipt: core.Receipt = prw_send(c, core.Write.Vote { pr: key, seen: view.latest(), vote: wanted })?
+        write_ok(c, receipt)?
+    }
+}
+
+/// `pr resolve`: sets the status of one review thread.
+pub fn prv_resolve(c: Context, id: str, thread: u32, status: str) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let key: core.PrKey = prs_resolve(c, id)?
+    let wanted: core.ThreadStatus = prv_thread_status(status)?
+    Format.line(c.format, "Set thread ${thread} on PR ${key.id} to ${prs_thread_name(wanted)}")?
+    if c.confirm("Update thread status.")? {
+        let receipt: core.Receipt = prw_send(c, core.Write.Thread { pr: key, thread: thread, status: wanted })?
+        write_ok(c, receipt)?
+    }
+}

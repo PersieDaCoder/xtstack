@@ -1,0 +1,617 @@
+/// The layered layout of a graph with subgraphs: a port of `layout/layered.rs`, `ranking.rs` and `along.rs`.
+namespace kit
+
+/// An edge to lay out: its ends, the box of its label (0 by 0 when it has none) and how many ranks it spans.
+@derive(Copy)
+pub struct MmdLink2 { pub from: u64, pub to: u64, pub lw: f32, pub lh: f32, pub minlen: u64 = 1 }
+
+/// A subgraph to lay out: the subgraph around it, the room for its title before its nodes, and its least size.
+@derive(Copy)
+pub struct MmdHull { pub parent: Option<u64>, pub lead_x: f32, pub lead_y: f32, pub min_w: f32, pub min_h: f32, pub gap: f32 }
+
+/// Where everything went: the centres of the nodes, the points of each edge from its start to its end, the
+/// centre of each label and the box of each subgraph (0 by 0 when it holds nothing).
+pub struct MmdPlaced {
+    pub centers: Vec<ui.canvas.Pt>
+    pub paths: Vec<Vec<ui.canvas.Pt>>
+    pub labels: Vec<Option<ui.canvas.Pt>>
+    pub hulls: Vec<ui.Rect>
+    /// The loop of each edge from a node to itself; empty without one.
+    pub loops: Vec<Option<kit.MmdLoop>>
+}
+
+/// A node of the ranked graph: real, or a point of the edge `edge`. A dummy that carries a label has its size.
+priv struct MmdRanked { rank: u64, w: f32, h: f32, real: bool, labelled: bool, cluster: Option<u64>, edge: u64 }
+
+/// The subgraphs around the group `c`, the outer one first, and `c` itself last.
+pub fn mmd_chain_of(parents: [Option<u64>], c: Option<u64>) -> Vec<u64> {
+    let up: Vec<u64> = Vec.new()
+    let cur = c
+    for _step in 0..parents.len() {
+        if !cur.is_some() { break }
+        let at = cur ?? 0
+        up.push(at)
+        cur = parents[at]
+    }
+    let out: Vec<u64> = Vec.new()
+    let i = up.len()
+    while i > 0 {
+        i = i - 1
+        out.push(up[i])
+    }
+    out
+}
+
+priv fn mmd_common(a: [u64], b: [u64]) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a[n] == b[n] { n = n + 1 }
+    n
+}
+
+priv fn mmd_has(chain: [u64], c: u64) -> bool {
+    for i in 0..chain.len() { if chain[i] == c { return true } }
+    false
+}
+
+/// The places nearest to the aims that keep the order and the gaps: pool adjacent violators.
+priv fn mmd_solve(aims: [f32], weights: [f32], sep: [f32]) -> Vec<f32> {
+    let means: Vec<f32> = Vec.new()
+    let mass: Vec<f32> = Vec.new()
+    let sizes: Vec<u64> = Vec.new()
+    let gaps: Vec<f32> = Vec.new()
+    let gap: f32 = 0.0
+    for i in 0..aims.len() {
+        if i > 0 { gap = gap + sep[i - 1] }
+        gaps.push(gap)
+        let mean = aims[i] - gap
+        let weight = std.f32.max(weights[i], 0.001)
+        let size: u64 = 1
+        while means.len() > 0 {
+            let last = means.len() - 1
+            if means[last] <= mean { break }
+            let total = mass[last] + weight
+            mean = (means[last] * mass[last] + mean * weight) / total
+            weight = total
+            size = size + sizes[last]
+            let _m = means.pop() ?? 0.0
+            let _w = mass.pop() ?? 0.0
+            let _s = sizes.pop() ?? 0
+        }
+        means.push(mean)
+        mass.push(weight)
+        sizes.push(size)
+    }
+    let out: Vec<f32> = Vec.new()
+    for b in 0..means.len() {
+        for _k in 0..sizes[b] { out.push(means[b] + gaps[out.len()]) }
+    }
+    out
+}
+
+/// The x of every node.
+priv fn mmd_x_of(ranked: [MmdRanked], layers: [Vec<u64>], preds: [Vec<u64>], succs: [Vec<u64>], seps: [Vec<f32>]) -> Vec<f32> {
+    let ranks = layers.len()
+    let x: Vec<f32> = Vec.filled(ranked.len(), 0.0)
+    for r in 0..ranks {
+        let at: f32 = 0.0
+        for i in 0..layers[r].len() {
+            if i > 0 { at = at + seps[r][i - 1] }
+            x[layers[r][i]] = at
+        }
+    }
+    for it in 0..24u64 {
+        for step in 0..ranks {
+            let r = if it % 2 == 0 { step } else { ranks - 1 - step }
+            let aims: Vec<f32> = Vec.new()
+            let weights: Vec<f32> = Vec.new()
+            for i in 0..layers[r].len() {
+                let v = layers[r][i]
+                let sum: f32 = 0.0
+                let count: u64 = 0
+                if it % 3 != 1 {
+                    for j in 0..preds[v].len() { sum = sum + x[preds[v][j]] }
+                    count = count + preds[v].len()
+                }
+                if it % 3 != 0 {
+                    for j in 0..succs[v].len() { sum = sum + x[succs[v][j]] }
+                    count = count + succs[v].len()
+                }
+                if count == 0 {
+                    aims.push(x[v])
+                    weights.push(0.1)
+                } else {
+                    aims.push(sum / count.to_f32())
+                    weights.push((if ranked[v].real { 1.0f32 } else { 4.0 }) * count.to_f32())
+                }
+            }
+            let placed = mmd_solve(aims, weights, seps[r])
+            for i in 0..layers[r].len() { x[layers[r][i]] = placed[i] }
+        }
+    }
+    x
+}
+
+/// The edges that go back against the walk, turned so that the graph has no loop.
+priv fn mmd_turned_edges(n: u64, edges: [kit.MmdLink2]) -> Vec<bool> {
+    let out: Vec<Vec<u64>> = Vec.new()
+    for _v in 0..n { out.push(Vec.new()) }
+    for i in 0..edges.len() { if edges[i].from != edges[i].to { out[edges[i].from].push(i) } }
+    let turned: Vec<bool> = Vec.filled(edges.len(), false)
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let stack: Vec<u64> = Vec.new()
+    let next: Vec<u64> = Vec.filled(n, 0)
+    for root in 0..n {
+        if state[root] != 0u8 { continue }
+        stack.push(root)
+        state[root] = 1u8
+        while stack.len() > 0 {
+            let v = stack[stack.len() - 1]
+            if next[v] < out[v].len() {
+                let e = out[v][next[v]]
+                next[v] = next[v] + 1
+                let w = edges[e].to
+                if state[w] == 0u8 {
+                    state[w] = 1u8
+                    stack.push(w)
+                } else if state[w] == 1u8 {
+                    turned[e] = true
+                }
+            } else {
+                state[v] = 2u8
+                let _done = stack.pop() ?? 0
+            }
+        }
+    }
+    turned
+}
+
+/// A box by its corners.
+@derive(Copy)
+priv struct MmdSpan { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+priv fn mmd_empty_span() -> MmdSpan { MmdSpan { x0: 1000000000.0, y0: 1000000000.0, x1: -1000000000.0, y1: -1000000000.0 } }
+
+priv fn mmd_join(a: MmdSpan, b: MmdSpan) -> MmdSpan {
+    MmdSpan { x0: std.f32.min(a.x0, b.x0), y0: std.f32.min(a.y0, b.y0), x1: std.f32.max(a.x1, b.x1), y1: std.f32.max(a.y1, b.y1) }
+}
+
+/// The box of every subgraph around its nodes and the subgraphs in it, the deepest first.
+priv fn mmd_hull_boxes(rects: [MmdSpan], ranked: [MmdRanked], hulls: [kit.MmdHull], deepest: [u64]) -> Vec<MmdSpan> {
+    let boxes: Vec<MmdSpan> = Vec.new()
+    for _c in 0..hulls.len() { boxes.push(mmd_empty_span()) }
+    for v in 0..ranked.len() {
+        if !ranked[v].real && !ranked[v].labelled { continue }
+        if ranked[v].cluster is .Some(c) { boxes[c] = mmd_join(boxes[c], rects[v]) }
+    }
+    for i in 0..deepest.len() {
+        let c = deepest[i]
+        let b = boxes[c]
+        if b.x0 > b.x1 { continue }
+        let padded = MmdSpan { x0: b.x0 - hulls[c].gap - hulls[c].lead_x, y0: b.y0 - hulls[c].gap - hulls[c].lead_y, x1: b.x1 + hulls[c].gap, y1: b.y1 + hulls[c].gap }
+        let wide = padded.x1 - padded.x0
+        if wide < hulls[c].min_w {
+            let extra = (hulls[c].min_w - wide) / 2.0
+            padded = MmdSpan { x0: padded.x0 - extra, x1: padded.x1 + extra, y0: padded.y0, y1: padded.y1 }
+        }
+        let high = padded.y1 - padded.y0
+        if high < hulls[c].min_h {
+            let extra = (hulls[c].min_h - high) / 2.0
+            padded = MmdSpan { y0: padded.y0 - extra, y1: padded.y1 + extra, x0: padded.x0, x1: padded.x1 }
+        }
+        boxes[c] = padded
+        if hulls[c].parent is .Some(p) { boxes[p] = mmd_join(boxes[p], padded) }
+    }
+    boxes
+}
+
+/// A subgraph or a node, as one thing to keep apart from its siblings.
+priv struct MmdItem { nodes: Vec<u64>, hull: Option<u64>, node: u64 }
+
+/// The node of the item on the rank `r`.
+priv fn mmd_on_rank(item: MmdItem, ranked: [MmdRanked], r: u64) -> Option<u64> {
+    for i in 0..item.nodes.len() { if ranked[item.nodes[i]].rank == r { return .Some(item.nodes[i]) } }
+    .None
+}
+
+priv fn mmd_left_of(a: MmdItem, b: MmdItem, ba: MmdSpan, bb: MmdSpan, ranked: [MmdRanked], pos: [u64]) -> bool {
+    for i in 0..a.nodes.len() {
+        let u = a.nodes[i]
+        if mmd_on_rank(b, ranked, ranked[u].rank) is .Some(w) { return pos[u] < pos[w] }
+    }
+    ba.x0 + ba.x1 <= bb.x0 + bb.x1
+}
+
+/// Moves the two items apart when their boxes come too near side by side. True when something moved.
+priv fn mmd_push_pair(a: MmdItem, ba: MmdSpan, b: MmdItem, bb: MmdSpan, ranked: [MmdRanked], pos: [u64], node_sp: f32, mut shift: Vec<f32>) -> bool {
+    if ba.y0 >= bb.y1 || bb.y0 >= ba.y1 { return false }
+    let first = mmd_left_of(a, b, ba, bb, ranked, pos)
+    let d = (if first { ba.x1 } else { bb.x1 }) + node_sp / 2.0 - (if first { bb.x0 } else { ba.x0 })
+    if !(d > 0.5) { return false }
+    let back = d / 2.0
+    for i in 0..a.nodes.len() {
+        let v = a.nodes[i]
+        shift[v] = shift[v] + (if first { -back } else { back })
+    }
+    for i in 0..b.nodes.len() {
+        let v = b.nodes[i]
+        shift[v] = shift[v] + (if first { back } else { -back })
+    }
+    true
+}
+
+priv fn mmd_same_parent(a: Option<u64>, b: Option<u64>) -> bool {
+    if a is .Some(x) {
+        if b is .Some(y) { return x == y }
+        return false
+    }
+    !b.is_some()
+}
+
+priv fn mmd_node_item(v: u64) -> MmdItem {
+    let nodes: Vec<u64> = Vec.new()
+    nodes.push(v)
+    MmdItem { nodes, hull: .None, node: v }
+}
+
+/// Keeps sibling subgraphs and nodes apart, and moves long edges out of the subgraphs that they only pass.
+priv fn mmd_separate(mut x: Vec<f32>, mut rects: Vec<MmdSpan>, ranked: [MmdRanked], layers: [Vec<u64>], seps: [Vec<f32>], chains: [Vec<u64>], hulls: [kit.MmdHull], deepest: [u64], edges: [kit.MmdLink2], n: u64, node_sp: f32) -> Vec<MmdSpan> {
+    let pos: Vec<u64> = Vec.filled(ranked.len(), 0)
+    for r in 0..layers.len() { for k in 0..layers[r].len() { pos[layers[r][k]] = k } }
+    let items: Vec<MmdItem> = Vec.new()
+    for c in 0..hulls.len() {
+        let nodes: Vec<u64> = Vec.new()
+        for v in 0..ranked.len() { if mmd_has(chains[v], c) { nodes.push(v) } }
+        items.push(MmdItem { nodes, hull: .Some(c), node: 0 })
+    }
+    for v in 0..n { items.push(mmd_node_item(v)) }
+    let first: Vec<u64> = Vec.filled(hulls.len(), 1000000)
+    let last: Vec<u64> = Vec.filled(hulls.len(), 0)
+    for v in 0..n {
+        for j in 0..chains[v].len() {
+            let c = chains[v][j]
+            first[c] = std.num.min(first[c], ranked[v].rank)
+            last[c] = std.num.max(last[c], ranked[v].rank)
+        }
+    }
+    let boxes = mmd_hull_boxes(rects, ranked, hulls, deepest)
+    let nh = hulls.len()
+    for _round in 0..12 {
+        let shift: Vec<f32> = Vec.filled(ranked.len(), 0.0)
+        let moved = false
+        // The siblings of one parent: the top level first, then each subgraph.
+        for slot in 0..=nh {
+            let parent: Option<u64> = if slot == 0 { .None } else { .Some(slot - 1) }
+            let kids: Vec<u64> = Vec.new()
+            for c in 0..nh { if boxes[c].x0 <= boxes[c].x1 && mmd_same_parent(hulls[c].parent, parent) { kids.push(c) } }
+            if kids.len() == 0 { continue }
+            for i in 0..kids.len() {
+                let a = kids[i]
+                for j in i + 1..kids.len() {
+                    let b = kids[j]
+                    if mmd_push_pair(items[a], boxes[a], items[b], boxes[b], ranked, pos, node_sp, mut shift) { moved = true }
+                }
+                for v in 0..n {
+                    if !mmd_same_parent(ranked[v].cluster, parent) { continue }
+                    if mmd_push_pair(items[a], boxes[a], items[nh + v], rects[v], ranked, pos, node_sp, mut shift) { moved = true }
+                }
+            }
+        }
+        for c in 0..nh {
+            if !(boxes[c].x0 <= boxes[c].x1) { continue }
+            let lo = boxes[c].x0 - node_sp / 2.0
+            let hi = boxes[c].x1 + node_sp / 2.0
+            let mid = (boxes[c].x0 + boxes[c].x1) / 2.0
+            let r_lo = if first[c] > 0 { first[c] - 1 } else { 0 }
+            let r_end = std.num.min(last[c] + 2, layers.len())
+            for r in r_lo..r_end {
+                let anchor = mmd_on_rank(items[c], ranked, r)
+                for k in 0..layers[r].len() {
+                    let v = layers[r][k]
+                    if v < n || x[v] <= lo || x[v] >= hi { continue }
+                    let e = ranked[v].edge
+                    if mmd_has(chains[edges[e].from], c) || mmd_has(chains[edges[e].to], c) { continue }
+                    let left = if anchor is .Some(w) { pos[v] < pos[w] } else { x[v] < mid }
+                    shift[v] = shift[v] + (if left { lo - x[v] } else { hi - x[v] })
+                    moved = true
+                }
+            }
+        }
+        if !moved { break }
+        for v in 0..x.len() { x[v] = x[v] + shift[v] }
+        for r in 0..layers.len() {
+            let aims: Vec<f32> = Vec.new()
+            let weights: Vec<f32> = Vec.new()
+            for i in 0..layers[r].len() {
+                aims.push(x[layers[r][i]])
+                weights.push(1.0)
+            }
+            let placed = mmd_solve(aims, weights, seps[r])
+            for i in 0..layers[r].len() { x[layers[r][i]] = placed[i] }
+        }
+        for v in 0..rects.len() {
+            rects[v] = MmdSpan { x0: x[v] - ranked[v].w / 2.0, y0: rects[v].y0, x1: x[v] + ranked[v].w / 2.0, y1: rects[v].y1 }
+        }
+        boxes = mmd_hull_boxes(rects, ranked, hulls, deepest)
+    }
+    boxes
+}
+
+/// Lays out nodes of `sizes` (width, height) with the edges, from the top down. Each edge spans two ranks for each
+/// of its lengths, so that its label has a rank of its own. `node_hull` names the subgraph of each node. `across`:
+/// the drawing is turned on its side afterwards; `turned`: a sideways diagram that is drawn downward instead.
+pub fn mmd_layout(sizes: [ui.canvas.Pt], edges: [kit.MmdLink2], node_hull: [Option<u64>], hulls: [kit.MmdHull], node_sp: f32, rank_sp: f32, across: bool, flip: bool, turned: bool) -> kit.MmdPlaced {
+    // The room between a subgraph and what is in it, the same for each subgraph of a diagram.
+    let gap: f32 = if hulls.len() > 0 { hulls[0].gap } else { 0.0 }
+    let n = sizes.len()
+    let flipped = mmd_turned_edges(n, edges)
+    let froms: Vec<u64> = Vec.new()
+    let tos: Vec<u64> = Vec.new()
+    let spans: Vec<u64> = Vec.new()
+    for i in 0..edges.len() {
+        froms.push(if flipped[i] { edges[i].to } else { edges[i].from })
+        tos.push(if flipped[i] { edges[i].from } else { edges[i].to })
+        spans.push(2 * std.num.clamp(edges[i].minlen, 1, 8))
+    }
+    // Walk in topological order.
+    let indeg: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..edges.len() { if froms[i] != tos[i] { indeg[tos[i]] = indeg[tos[i]] + 1 } }
+    let done: Vec<bool> = Vec.filled(n, false)
+    let topo: Vec<u64> = Vec.new()
+    let ready: Vec<u64> = Vec.new()
+    let v = n
+    while v > 0 {
+        v = v - 1
+        if indeg[v] == 0 { ready.push(v) }
+    }
+    while ready.len() > 0 {
+        let at = ready.pop() ?? 0
+        done[at] = true
+        topo.push(at)
+        let i = edges.len()
+        while i > 0 {
+            i = i - 1
+            if froms[i] == at && tos[i] != at {
+                indeg[tos[i]] = indeg[tos[i]] - 1
+                if indeg[tos[i]] == 0 { ready.push(tos[i]) }
+            }
+        }
+    }
+    for u in 0..n { if !done[u] { topo.push(u) } }
+    let rank: Vec<u64> = Vec.filled(n, 0)
+    for k in 0..n {
+        let u = topo[k]
+        for i in 0..edges.len() {
+            if tos[i] == u && froms[i] != u { rank[u] = std.num.max(rank[u], rank[froms[i]] + spans[i]) }
+        }
+    }
+    // A source goes down to just over its first target.
+    let k = n
+    while k > 0 {
+        k = k - 1
+        let u = topo[k]
+        let has_pred = false
+        let low: u64 = 1000000
+        for i in 0..edges.len() {
+            if froms[i] == tos[i] { continue }
+            if tos[i] == u { has_pred = true }
+            if froms[i] == u && rank[tos[i]] >= spans[i] { low = std.num.min(low, rank[tos[i]] - spans[i]) }
+        }
+        if !has_pred && low < 1000000 { rank[u] = low }
+    }
+    let parents: Vec<Option<u64>> = Vec.new()
+    for c in 0..hulls.len() { parents.push(hulls[c].parent) }
+    let node_chains: Vec<Vec<u64>> = Vec.new()
+    for u in 0..n { node_chains.push(kit.mmd_chain_of(parents, node_hull[u])) }
+    // A source in a subgraph goes down to where the subgraph is entered from outside.
+    if hulls.len() > 0 {
+        let entry: Vec<u64> = Vec.filled(hulls.len(), 1000000)
+        for i in 0..edges.len() {
+            if froms[i] == tos[i] { continue }
+            let b = tos[i]
+            for j in 0..node_chains[b].len() {
+                let c = node_chains[b][j]
+                if !mmd_has(node_chains[froms[i]], c) { entry[c] = std.num.min(entry[c], rank[b]) }
+            }
+        }
+        let lifted = false
+        for u in 0..n {
+            let has_pred = false
+            for i in 0..edges.len() { if tos[i] == u && froms[i] != u { has_pred = true } }
+            if has_pred { continue }
+            let low: u64 = 0
+            for j in 0..node_chains[u].len() {
+                let e = entry[node_chains[u][j]]
+                if e < 1000000 { low = std.num.max(low, e) }
+            }
+            if low > rank[u] {
+                rank[u] = low
+                lifted = true
+            }
+        }
+        if lifted {
+            for t in 0..n {
+                let u = topo[t]
+                for i in 0..edges.len() {
+                    if tos[i] == u && froms[i] != u { rank[u] = std.num.max(rank[u], rank[froms[i]] + spans[i]) }
+                }
+            }
+        }
+    }
+    // A chart whose long edges need this many points is too tangled to read, and every later step grows with it.
+    let dummies: u64 = 0
+    for i in 0..edges.len() {
+        if rank[tos[i]] > rank[froms[i]] + 1 { dummies = dummies + rank[tos[i]] - rank[froms[i]] - 1 }
+    }
+    if dummies > 3000 {
+        return kit.MmdPlaced { centers: Vec.new(), paths: Vec.new(), labels: Vec.new(), hulls: Vec.new(), loops: Vec.new() }
+    }
+    let ranked: Vec<MmdRanked> = Vec.new()
+    let chains: Vec<Vec<u64>> = Vec.new()
+    for u in 0..n {
+        ranked.push(MmdRanked { rank: rank[u], w: sizes[u].x, h: sizes[u].y, real: true, labelled: false, cluster: node_hull[u], edge: 0 })
+        chains.push(kit.mmd_chain_of(parents, node_hull[u]))
+    }
+    let trails: Vec<Vec<u64>> = Vec.new()
+    for i in 0..edges.len() {
+        let a = froms[i]
+        let b = tos[i]
+        let trail: Vec<u64> = Vec.new()
+        trail.push(a)
+        // The dummies of an edge are in the subgraphs that hold both of its ends.
+        let common = mmd_common(node_chains[a], node_chains[b])
+        let holder: Option<u64> = if common > 0 { .Some(node_chains[a][common - 1]) } else { .None }
+        let mid = rank[a] + (std.num.max(rank[b], rank[a]) - rank[a]) / 2
+        // An edge from a node to itself takes no part in the order; it is a loop beside its node.
+        for r in rank[a] + 1..rank[b] {
+            let labelled = r == mid && edges[i].lw > 0.0
+            trail.push(ranked.len())
+            ranked.push(MmdRanked { rank: r, w: if labelled { edges[i].lw } else { 0.0 }, h: if labelled { edges[i].lh } else { 0.0 }, real: false, labelled, cluster: holder, edge: i })
+            chains.push(kit.mmd_chain_of(parents, holder))
+        }
+        if b != a { trail.push(b) }
+        trails.push(trail)
+    }
+    let ranks: u64 = 0
+    for u in 0..ranked.len() { ranks = std.num.max(ranks, ranked[u].rank + 1) }
+    let of_rank: Vec<u64> = Vec.new()
+    for u in 0..ranked.len() { of_rank.push(ranked[u].rank) }
+    let succs = kit.mmd_near(trails, ranked.len(), true)
+    let preds = kit.mmd_near(trails, ranked.len(), false)
+    let layers = kit.mmd_order(of_rank, preds, succs, ranks, n, chains, parents, turned)
+    let seats: Vec<kit.MmdSeat> = Vec.new()
+    for u in 0..n {
+        let pos: u64 = 0
+        let row = layers[ranked[u].rank].len()
+        for i in 0..row { if layers[ranked[u].rank][i] == u { pos = i } }
+        let lead_x = false
+        let lead_y = false
+        for j in 0..chains[u].len() {
+            if hulls[chains[u][j]].lead_x > 0.0 { lead_x = true }
+            if hulls[chains[u][j]].lead_y > 0.0 { lead_y = true }
+        }
+        seats.push(kit.MmdSeat { w: sizes[u].x, h: sizes[u].y, rank: ranked[u].rank, pos, row, lead_x, lead_y })
+    }
+    let loops = kit.mmd_loops(seats, edges, froms, tos, ranks, across, flip)
+    let pads: Vec<kit.MmdPad> = Vec.new()
+    for u in 0..ranked.len() { pads.push(if u < loops.pads.len() { loops.pads[u] } else { kit.MmdPad { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 } }) }
+    // The least distance between neighbours in a layer.
+    let seps: Vec<Vec<f32>> = Vec.new()
+    for r in 0..ranks {
+        let row: Vec<f32> = Vec.new()
+        for i in 1..std.num.max(layers[r].len(), 1) {
+            let a = layers[r][i - 1]
+            let b = layers[r][i]
+            let solid = (ranked[a].real || ranked[a].labelled) && (ranked[b].real || ranked[b].labelled)
+            let gap = if solid { node_sp } else { node_sp / 2.0 }
+            let common = mmd_common(chains[a], chains[b])
+            let closing = (chains[a].len() - common).to_f32() * gap
+            let opening: f32 = 0.0
+            for j in common..chains[b].len() { opening = opening + gap + hulls[chains[b][j]].lead_x }
+            row.push((ranked[a].w + ranked[b].w) / 2.0 + pads[a].x1 + pads[b].x0 + gap + closing + opening)
+        }
+        seps.push(row)
+    }
+    let x = mmd_x_of(ranked, layers, preds, succs, seps)
+    // The y of each rank, with room for the borders of subgraphs, grown where edges slant a lot.
+    let half_up: Vec<f32> = Vec.filled(ranks, 0.0)
+    let half_down: Vec<f32> = Vec.filled(ranks, 0.0)
+    for u in 0..ranked.len() {
+        half_up[ranked[u].rank] = std.f32.max(half_up[ranked[u].rank], ranked[u].h / 2.0 + pads[u].y0)
+        half_down[ranked[u].rank] = std.f32.max(half_down[ranked[u].rank], ranked[u].h / 2.0 + pads[u].y1)
+    }
+    let opens: Vec<f32> = Vec.filled(ranks, 0.0)
+    let closes: Vec<u64> = Vec.filled(ranks, 0)
+    for c in 0..hulls.len() {
+        let lo: u64 = 1000000
+        let hi: u64 = 0
+        for u in 0..n {
+            if mmd_has(chains[u], c) {
+                lo = std.num.min(lo, ranked[u].rank)
+                hi = std.num.max(hi, ranked[u].rank)
+            }
+        }
+        if lo < ranks {
+            opens[lo] = opens[lo] + gap + hulls[c].lead_y
+            closes[hi] = closes[hi] + 1
+        }
+    }
+    let y: Vec<f32> = Vec.filled(ranks, 0.0)
+    let at: f32 = 0.0
+    for r in 0..ranks {
+        if r > 0 { at = at + half_down[r - 1] + rank_sp / 2.0 + closes[r - 1].to_f32() * gap }
+        at = at + opens[r]
+        if r > 0 || opens[r] > 0.0 { at = at + half_up[r] } else { at = half_up[0] }
+        y[r] = at
+    }
+    let base: Vec<f32> = Vec.new()
+    for r in 0..ranks { base.push(y[r]) }
+    let grown: f32 = 0.0
+    for r in 1..ranks {
+        let need: f32 = 0.0
+        for i in 0..layers[r].len() {
+            let b = layers[r][i]
+            if !ranked[b].real && !ranked[b].labelled { continue }
+            for j in 0..preds[b].len() {
+                let a = preds[b][j]
+                if !ranked[a].real && !ranked[a].labelled { continue }
+                let slide = (if !across && ranked[a].real { ranked[a].w / 4.0 } else { 0.0 }) + (if !across && ranked[b].real { ranked[b].w / 4.0 } else { 0.0 })
+                let dx = (x[a] - x[b]).abs() - slide
+                let dy = (base[r] - ranked[b].h / 2.0) - (base[r - 1] + ranked[a].h / 2.0)
+                need = std.f32.max(need, 2.0 * dx - dy)
+            }
+        }
+        grown = grown + std.f32.clamp(need, 0.0, rank_sp)
+        y[r] = y[r] + grown
+    }
+    // The boxes of the subgraphs.
+    let rects: Vec<MmdSpan> = Vec.new()
+    for u in 0..ranked.len() {
+        let cy = y[ranked[u].rank]
+        rects.push(MmdSpan { x0: x[u] - ranked[u].w / 2.0 - pads[u].x0, y0: cy - ranked[u].h / 2.0 - pads[u].y0, x1: x[u] + ranked[u].w / 2.0 + pads[u].x1, y1: cy + ranked[u].h / 2.0 + pads[u].y1 })
+    }
+    let boxes: Vec<MmdSpan> = Vec.new()
+    if hulls.len() > 0 {
+        let deepest: Vec<u64> = Vec.new()
+        let d: u64 = 9
+        while d > 0 {
+            for c in 0..hulls.len() { if kit.mmd_chain_of(parents, .Some(c)).len() == d { deepest.push(c) } }
+            d = d - 1
+        }
+        boxes = mmd_separate(mut x, mut rects, ranked, layers, seps, chains, hulls, deepest, edges, n, node_sp)
+    }
+    let lx: f32 = 1000000000.0
+    let ly: f32 = 1000000000.0
+    for u in 0..rects.len() {
+        lx = std.f32.min(lx, rects[u].x0)
+        ly = std.f32.min(ly, rects[u].y0)
+    }
+    for c in 0..boxes.len() {
+        if boxes[c].x0 <= boxes[c].x1 {
+            lx = std.f32.min(lx, boxes[c].x0)
+            ly = std.f32.min(ly, boxes[c].y0)
+        }
+    }
+    let centers: Vec<ui.canvas.Pt> = Vec.new()
+    for u in 0..n { centers.push(kit.mmd_pt(x[u] - lx, y[ranked[u].rank] - ly)) }
+    let paths: Vec<Vec<ui.canvas.Pt>> = Vec.new()
+    let labels: Vec<Option<ui.canvas.Pt>> = Vec.new()
+    for i in 0..edges.len() {
+        let pts: Vec<ui.canvas.Pt> = Vec.new()
+        let label: Option<ui.canvas.Pt> = .None
+        let len = trails[i].len()
+        for k2 in 0..len {
+            let u = trails[i][if flipped[i] { len - 1 - k2 } else { k2 }]
+            let p = kit.mmd_pt(x[u] - lx, y[ranked[u].rank] - ly)
+            pts.push(p)
+            if ranked[u].labelled { label = .Some(p) }
+        }
+        paths.push(pts)
+        labels.push(label)
+    }
+    let out: Vec<ui.Rect> = Vec.new()
+    for c in 0..hulls.len() {
+        let b = if c < boxes.len() { boxes[c] } else { mmd_empty_span() }
+        out.push(if b.x0 <= b.x1 { ui.Rect.new(b.x0 - lx, b.y0 - ly, b.x1 - b.x0, b.y1 - b.y0) } else { ui.Rect.new(0.0, 0.0, 0.0, 0.0) })
+    }
+    kit.MmdPlaced { centers, paths, labels, hulls: out, loops: loops.slots }
+}

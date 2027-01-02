@@ -1,0 +1,103 @@
+/// The shared layer: a read that another part of the app asks at the same time gets the same reply.
+///
+/// A clean reply (200, not too large, no wait asked) is kept for `age_ms`. Identical reads that overlap share one
+/// send. After an error or a throttle each caller asks for itself. A write forgets the kept replies, and a
+/// read that starts after the write never joins a read that started before it. `forget` and `stale` drop them and reach the layers below. A read whose request is
+/// `is_foreign` passes through. The credential is never kept: only a keyed hash of its headers.
+namespace core
+
+priv struct SharedReply { at: i64, reply: HttpResponse }
+
+priv struct SharedState {
+    /// Goes up with every forget, so that a reply from before it is not kept after it.
+    age: u64 = 0
+    replies: Map<str, SharedReply> = Map.new()
+}
+
+priv fn shared_state() -> std.sync.Mutex<SharedState> { std.sync.Mutex.new(SharedState {}) }
+
+priv fn shared_flight() -> std.sync.SingleFlight<str, HttpResponse, SendError> { std.sync.SingleFlight.new() }
+
+priv fn drop_shared_flight(move f: std.sync.SingleFlight<str, HttpResponse, SendError>) { std.sync.SingleFlight.release(move f) }
+
+/// A read of Azure DevOps data: a GET, or a POST that only reads.
+priv fn shared_reads(r: HttpRequest) -> bool {
+    r.method is .Get || (r.method is .Post && read_only_post(before(r.url, "?")))
+}
+
+/// URL, body, and a keyed hash of the headers and the size limit, so a reply is never given to another PAT.
+priv fn shared_key(r: HttpRequest, hasher: std.crypto.SipKey) -> str {
+    let text = ""
+    for h in r.headers { text.push("${h.name}: ${h.value}\n") }
+    text.push("max=${r.max_bytes}")
+    let body = match r.body { .Some(b) => std.enc.hex_str(b), .None => "" }
+    "${r.url}\n$body\n${hasher.hash24(std.bytes.of_str(text))}"
+}
+
+/// Only a clean success is given to another caller.
+priv fn shared_clean(r: HttpResponse) -> bool { r.status == 200 && !r.too_large && r.retry_after.is_none() }
+
+/// Under the lock: the kept reply, if it is young enough.
+priv fn shared_fresh(s: SharedState, key: str, now: i64, age_ms: i64) -> Option<HttpResponse> {
+    match s.replies.get_cloned(key) {
+        .Some(e) if now - e.at < age_ms => .Some(e.reply),
+        _ => .None,
+    }
+}
+
+/// One send of a read, and the keeping of a clean reply if nothing was forgotten meanwhile.
+priv fn shared_fetch(request: HttpRequest, key: str, state: view std.sync.Mutex<SharedState>, age_ms: i64) -> Result<HttpResponse, SendError> needs { Web, std.sys.Clock } {
+    let start = state.with { mut s => s.age }
+    let reply = try Web.send(request)
+    if reply is .Ok(r) && shared_clean(r) {
+        let now = now_ms()
+        state.with { mut s =>
+            if s.age == start {
+                s.replies.retain { _k, e => now - e.at < age_ms }
+                s.replies.insert(key.clone(), SharedReply { at: now, reply: r.clone() })
+            }
+        }
+    }
+    reply
+}
+
+pub layer Web.Shared(move age_ms: i64): Web needs { Web, std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Mutex<SharedState> = shared_state()
+    let flight: std.sync.SingleFlight<str, HttpResponse, SendError> = shared_flight()
+    defer drop_shared_flight(move flight)
+    let hasher: std.crypto.SipKey = credential_key()
+
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        if request.is_foreign() { return Web.send(request)? }
+        if !shared_reads(request) {
+            let reply = try Web.send(request)
+            state.with { mut s => s.age += 1; s.replies.clear() }
+            return reply?
+        }
+        let key = shared_key(request, hasher)
+        let now = now_ms()
+        let (age, hit) = state.with { mut s => (s.age, shared_fresh(s, key, now, age_ms)) }
+        if hit is .Some(r) { return r }
+        let led = false
+        let shared: Option<Result<HttpResponse, SendError>> = try std.sync.SingleFlight.run_cloned(flight, "$age\n$key", { =>
+            led = true
+            shared_fetch(request, key, state, age_ms)
+        })
+        let .Some(reply) = shared else { fail SendError { reason: "the read was interrupted" } }
+        if led { return reply? }
+        if reply is .Ok(r) && shared_clean(r) { return r.clone() }
+        shared_fetch(request, key, state, age_ms)?
+    }
+
+    fn forget() {
+        state.with { mut s => { s.age += 1; s.replies.clear() } }
+        Web.forget()
+    }
+
+    fn stale() {
+        state.with { mut s => { s.age += 1; s.replies.clear() } }
+        Web.stale()
+    }
+
+    ..
+}

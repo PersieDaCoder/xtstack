@@ -1,0 +1,741 @@
+/// Turns the edits of the app into requests for Jira. Everything that can be wrong is found here, before the first
+/// request that writes.
+namespace jira
+
+/// One request that changes something. name says what it saves, for the message when a later step fails.
+pub struct JiraStep {
+    pub name: str
+    pub method: core.Method
+    pub path: str
+    pub body: Option<std.json.Value>
+}
+
+/// The changes of one issue, as Jira needs them.
+pub struct JiraPlan {
+    pub fields: Vec<(str, std.json.Value)> = []
+    pub update: Vec<(str, std.json.Value)> = []
+    pub state: Option<str> = .None
+    /// The sprint to go to. An empty id is the backlog.
+    pub sprint: Option<str> = .None
+    pub links: Vec<std.json.Value> = []
+    pub webs: Vec<std.json.Value> = []
+    pub gone: Vec<str> = []
+    /// Issues that get this one as their parent, or lose it.
+    pub children: Vec<(u32, bool)> = []
+}
+
+/// The issue before the change. A new issue has nothing yet.
+pub struct JiraBefore {
+    pub issue: std.json.Value
+    pub fields: Vec<(str, str)> = []
+}
+
+/// A field of the issue before the change, Null when it is not there.
+priv fn jira_field(before: JiraBefore, id: str) -> std.json.Value {
+    match core.value_at(before.issue.clone(), "fields/${id}") {
+        .Some(v) => v.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// The rich text of a field before the change. The description has its own name.
+priv fn jira_rich(before: JiraBefore, name: str) -> std.json.Value {
+    if name == core.FIELD_DESCRIPTION { jira_field(before, "description") } else { jira_field(before, name) }
+}
+
+/// The text of a field before the change as the app shows it, or nothing.
+priv fn jira_before_text(before: JiraBefore, name: str) -> str {
+    for pair in before.fields {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+/// A setup error: the reason for the user, and nothing is written.
+pub fn jira_setup(why: str) -> core.WriteError { core.WriteError.Setup(why.clone()) }
+
+priv fn jira_bad(edit: core.FieldEdit) -> core.WriteError { core.WriteError.Plan(core.PlanError.BadValue(edit.field.clone())) }
+
+/// The value of a key in an ordered list of members, or none.
+priv fn jira_get(items: Vec<(str, std.json.Value)>, key: str) -> Option<std.json.Value> {
+    for pair in items {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+/// The list of members with one key set: replaced where it is, or added at the end.
+priv fn jira_put(items: Vec<(str, std.json.Value)>, key: str, value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let done = false
+    for pair in items {
+        if pair.0 == key {
+            out.push((key.clone(), value.clone()))
+            done = true
+        } else {
+            out.push(pair.clone())
+        }
+    }
+    if !done { out.push((key.clone(), value.clone())) }
+    out
+}
+
+/// The tags of an edit: a list, or the text split at semicolons and commas.
+priv fn jira_tags(edit: core.FieldEdit) -> Vec<str> {
+    let out: Vec<str> = []
+    match edit.value.clone() {
+        .Some(core.FieldValue.Tags(tags)) => {
+            for t in tags { out.push(t.trim().clone()) }
+        },
+        _ => {
+            let text = edit.shown().replace(",", ";")
+            for part in text.split(";") {
+                let t = part.trim()
+                if !t.is_empty() { out.push(t) }
+            }
+        },
+    }
+    out
+}
+
+/// The number of a priority, from its number or its name.
+priv fn jira_plan_rank(shape: Shape, edit: core.FieldEdit) -> Option<u64> {
+    let said = edit.shown().trim()
+    let parsed: Option<u64> = try std.text.parse_u64(said)
+    if parsed is .Some(n) {
+        if n >= 1 && n <= shape.priorities.len() { return .Some(n) }
+    }
+    for i in 0..shape.priorities.len() {
+        if shape.priorities[i].name.eq_ignore_ascii_case(said) { return .Some(i + 1) }
+    }
+    .None
+}
+
+priv fn jira_to_backlog(s: Site, edit: core.FieldEdit) -> bool {
+    let path = edit.shown().trim()
+    path.is_empty() || path.eq_ignore_ascii_case(s.key.clone())
+}
+
+/// Whether a name is the id or the unique name of the person.
+priv fn jira_names_person(name: str, now: core.Person) -> bool {
+    !name.is_empty() && (name == now.id || name.eq_ignore_ascii_case(now.unique.clone()))
+}
+
+/// The prefix of a date of ten characters, or none when the text is shorter.
+priv fn jira_date_part(s: str) -> Option<str> {
+    if s.len() >= 10 && s.is_char_boundary(10) { .Some(s[0..10].clone()) } else { .None }
+}
+
+/// Whether a reply names the wanted person: by id, by the unique name, or as the account that signs in.
+priv fn jira_is_person(s: Site, value: std.json.Value, wanted: core.Person) -> bool {
+    let now = jira_person(value)
+    let me = wanted.unique.eq_ignore_ascii_case(s.account.clone()) && now.id == s.me.id
+    !now.id.is_empty() && (jira_names_person(wanted.id.clone(), now.clone()) || jira_names_person(wanted.unique.clone(), now.clone()) || me)
+}
+
+/// If the issue has the value of this edit already.
+pub fn jira_has(s: Site, shape: Shape, before: JiraBefore, edit: core.FieldEdit) -> bool {
+    let name = edit.field.clone()
+    let old = jira_before_text(before.clone(), name.clone())
+    if name == core.FIELD_ITERATION && jira_to_backlog(s.clone(), edit.clone()) {
+        return match jira_sprint_of(shape, core.value_at(before.issue.clone(), "fields") ?? std.json.Value.Null) {
+            .Some(sp) => core.text_at(sp, "state").eq_ignore_ascii_case("closed"),
+            .None => true,
+        }
+    }
+    if name == core.FIELD_AREA && edit.shown().eq_ignore_ascii_case(s.key.clone()) && old.is_empty() { return true }
+    match edit.value.clone() {
+        .None => old.is_empty(),
+        .Some(core.FieldValue.Person(wanted)) => {
+            if name == core.FIELD_ASSIGNEE { jira_is_person(s, jira_field(before, "assignee"), wanted) } else { jira_is_person(s, jira_field(before, name.clone()), wanted) }
+        },
+        .Some(core.FieldValue.Html(html)) => {
+            let doc = jira_rich(before, name)
+            if doc.is_null() {
+                core.html_is_blank(html)
+            } else {
+                match try text_from_html(html, .Some(doc.clone())) {
+                    .Ok(new) => text_same(new, doc),
+                    .Err(_) => false,
+                }
+            }
+        },
+        _ => {
+            if name == core.FIELD_TAGS {
+                let now: Vec<str> = []
+                for t in old.split("; ") { if !t.is_empty() { now.push(t.clone()) } }
+                jira_same_set(jira_tags(edit.clone()), now)
+            } else if name == core.FIELD_PRIORITY {
+                match jira_plan_rank(shape, edit.clone()) {
+                    .Some(n) => "${n}" == old,
+                    .None => false,
+                }
+            } else {
+                jira_has_plain(name, old, edit)
+            }
+        },
+    }
+}
+
+/// The same words in both lists, without the order and the repeats.
+priv fn jira_same_set(a: Vec<str>, b: Vec<str>) -> bool {
+    for x in a.clone() { if !b.contains(x.clone()) { return false } }
+    for y in b { if !a.contains(y.clone()) { return false } }
+    true
+}
+
+/// The comparison of the rest: numbers, dates and text.
+priv fn jira_has_plain(name: str, old: str, edit: core.FieldEdit) -> bool {
+    match edit.value.clone() {
+        .Some(core.FieldValue.Number(new)) => {
+            let parsed: Option<f64> = try std.num.parse_f64(old)
+            match parsed {
+                .Some(now) => (now - new).abs() < 0.01,
+                .None => false,
+            }
+        },
+        .Some(core.FieldValue.Date(day)) => !old.is_empty() && jira_date_part(old.clone()) == jira_date_part(day.clone()),
+        .Some(_) => {
+            if name == core.FIELD_STATE || name == core.FIELD_ASSIGNEE || name == core.FIELD_AREA {
+                old.eq_ignore_ascii_case(edit.shown().trim())
+            } else {
+                old == edit.shown().trim()
+            }
+        },
+        .None => old.is_empty(),
+    }
+}
+
+/// The text as a document of Jira, or the reason why it cannot be saved without a loss.
+pub fn jira_document(html: str, before: std.json.Value) -> std.json.Value fails { core.WriteError } {
+    if core.html_is_blank(html.clone()) && before.is_null() { return std.json.Value.Null }
+    let base: Option<std.json.Value> = if before.is_object() { .Some(before.clone()) } else { .None }
+    let parsed = try text_from_html(html.clone(), base)
+    let doc = match parsed {
+        .Ok(d) => d,
+        .Err(why) => fail jira_setup("${why.text}."),
+    }
+    if core.html_edit_loses(text_to_html(before.clone()), html) {
+        fail jira_setup("the text holds formatting that this change would lose. Change it in Jira.")
+    }
+    if core.list_at(doc.clone(), "content").is_empty() { std.json.Value.Null } else { doc }
+}
+
+/// One search of people in the project, by a query.
+priv fn jira_ask_people(s: Site, query: str) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let path = "/rest/api/3/user/assignable/search?project=${core.segment(s.key.clone())}&${query}"
+    let reply = s.client.get(path, "find the person")?
+    core.list_at(reply, "")
+}
+
+/// The account id of a person, as Jira knows it in this project.
+priv fn jira_account_of(s: Site, wanted: core.Person) -> str needs { core.Web } fails { core.WriteError } {
+    if (!wanted.unique.is_empty() && wanted.unique.eq_ignore_ascii_case(s.account.clone())) || wanted.id == s.me.id {
+        return s.me.id.clone()
+    }
+    // The id can be of another service, because the app knows people by their names too.
+    for id in [wanted.id.clone(), wanted.unique.clone()] {
+        let id_like = !id.is_empty() && !id.contains("@") && !id.contains(" ")
+        if id_like {
+            let asked: Result<Vec<std.json.Value>, core.AdoError> = try jira_ask_people(s, "accountId=${core.segment(id.clone())}")
+            match asked {
+                .Ok(found) => {
+                    for p in found {
+                        if core.text_at(p, "accountId") == id { return id.clone() }
+                    }
+                },
+                .Err(error) => {
+                    if error.kind != core.ErrorKind.NotFound && error.kind != core.ErrorKind.Rejected { fail core.WriteError.Ado(error) }
+                },
+            }
+        }
+    }
+    if wanted.unique.contains("@") {
+        let found = jira_people_or_fail(s.clone(), "query=${core.segment(wanted.unique.clone())}")?
+        // Jira finds a person by a hidden email, and then does not show it.
+        if found.len() == 1 { return core.text_at(found[0].clone(), "accountId") }
+    }
+    if !wanted.name.trim().is_empty() {
+        let found = jira_people_or_fail(s.clone(), "query=${core.segment(jira_plain_words(wanted.name.clone()))}")?
+        let same: Vec<std.json.Value> = []
+        for p in found {
+            if core.text_at(p.clone(), "displayName").eq_ignore_ascii_case(wanted.name.trim()) { same.push(p.clone()) }
+        }
+        if same.len() == 1 { return core.text_at(same[0].clone(), "accountId") }
+    }
+    let name = if wanted.name.is_empty() { wanted.unique.clone() } else { wanted.name.clone() }
+    fail jira_setup("Jira has not exactly one person ${name} that can get an issue of ${s.key}. Choose the person from the list.")
+}
+
+/// The account of the person in an edit, as the value Jira takes. Nothing clears it.
+priv fn jira_someone(s: Site, edit: core.FieldEdit) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let wanted = match edit.value.clone() {
+        .None => return std.json.Value.Null,
+        .Some(core.FieldValue.Person(p)) => p,
+        .Some(core.FieldValue.Text(name)) => core.Person { name: name.clone(), unique: name.clone(), id: "" },
+        .Some(_) => fail jira_bad(edit),
+    }
+    let account = jira_account_of(s, wanted)?
+    jira_obj([("accountId", jira_text_value(account))].to_vec())
+}
+
+/// A day of an edit, as Jira takes it.
+priv fn jira_day(edit: core.FieldEdit) -> std.json.Value fails { core.WriteError } {
+    if edit.value.is_none() { return std.json.Value.Null }
+    match core.Day.from_iso(edit.shown()) {
+        .Some(day) => jira_text_value(core.Day.iso(day)),
+        .None => fail jira_bad(edit),
+    }
+}
+
+/// A number of an edit. Commas are points, and the text must be a finite number.
+priv fn jira_count(edit: core.FieldEdit) -> f64 fails { core.WriteError } {
+    let parsed: Option<f64> = try std.num.parse_f64(edit.shown().trim().replace(",", "."))
+    match parsed {
+        .Some(n) => if n.is_finite() { n } else { fail jira_bad(edit) },
+        .None => fail jira_bad(edit),
+    }
+}
+
+/// The labels of an edit. A label of Jira has no space.
+priv fn jira_plan_labels(edit: core.FieldEdit) -> std.json.Value fails { core.WriteError } {
+    let tags = jira_tags(edit)
+    for tag in tags.clone() {
+        if tag.is_empty() || tag.contains(" ") || tag.contains("\t") {
+            fail jira_setup("a label of Jira cannot have a space: \"${tag}\".")
+        }
+    }
+    let items: Vec<std.json.Value> = []
+    for t in tags { items.push(jira_text_value(t.clone())) }
+    core.json_value_list(items)
+}
+
+/// The value of a custom field in the form that Jira takes.
+priv fn jira_custom_value(s: Site, custom: Custom, before: JiraBefore, edit: core.FieldEdit) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let said = edit.shown()
+    if custom.kind == CustomKind.Person { return jira_someone(s, edit)? }
+    if edit.value.is_none() { return std.json.Value.Null }
+    let value = edit.value.clone()
+    if custom.kind == CustomKind.Rich {
+        return match value {
+            .Some(core.FieldValue.Html(html)) => jira_document(html, jira_field(before.clone(), custom.id.clone()))?,
+            _ => jira_document("<p>${core.html_escape(said)}</p>", jira_field(before.clone(), custom.id.clone()))?,
+        }
+    }
+    if custom.kind == CustomKind.Number { return std.json.Value.from_f64(jira_count(edit)?) }
+    if custom.kind == CustomKind.Day { return jira_day(edit)? }
+    if custom.kind == CustomKind.Labels { return jira_plan_labels(edit)? }
+    if custom.kind == CustomKind.Choice { return jira_obj([("value", jira_text_value(said.trim()))].to_vec()) }
+    if custom.kind == CustomKind.Choices {
+        let items: Vec<std.json.Value> = []
+        for v in jira_tags(edit) { items.push(jira_obj([("value", jira_text_value(v.clone()))].to_vec())) }
+        return core.json_value_list(items)
+    }
+    jira_text_value(said)
+}
+
+/// The components of an edit: the one named, or none for the project.
+priv fn jira_component(s: Site, before: JiraBefore, edit: core.FieldEdit) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let fields = match core.value_at(before.issue.clone(), "fields") {
+        .Some(f) => f.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    if core.list_at(fields, "components").len() > 1 {
+        fail jira_setup("this issue has more than one component, and the app would keep only one. Change them in Jira.")
+    }
+    let name = edit.shown()
+    let known = match try jira_components(s.clone()) {
+        .Ok(k) => k,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+    for c in known {
+        if c.1.eq_ignore_ascii_case(name.trim()) { return core.json_value_list([jira_obj([("id", jira_text_value(c.0.clone()))].to_vec())].to_vec()) }
+    }
+    if name.trim().is_empty() || name.trim().eq_ignore_ascii_case(s.key.clone()) { return core.json_value_list(jira_no_values()) }
+    fail jira_setup("${s.key} has no component ${name}.")
+}
+
+/// The id of the open sprint of an edit. The backlog is the empty id.
+priv fn jira_sprint_id(s: Site, edit: core.FieldEdit) -> str needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if jira_to_backlog(s.clone(), edit.clone()) { return "" }
+    let name = edit.shown()
+    let open = match try site_project_sprints(s.clone(), "active,future") {
+        .Ok(o) => o,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+    let same: Vec<core.Sprint> = []
+    for sp in open {
+        if sp.path.eq_ignore_ascii_case(name.trim()) { same.push(sp.clone()) }
+    }
+    if same.len() == 1 { return same[0].id.clone() }
+    if same.is_empty() { fail jira_setup("${s.key} has no open sprint ${name}. Jira takes no issue into a sprint that is over.") }
+    fail jira_setup("${s.key} has more than one open sprint ${name}. Choose the sprint in Jira.")
+}
+
+/// The plan of the edits and the links against the issue as it is now. Nothing is sent.
+pub fn jira_plan_new(s: Site, shape: Shape, before: JiraBefore, edits: [core.FieldEdit], links: [core.LinkEdit]) -> JiraPlan needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let plan = JiraPlan {}
+    for edit in edits {
+        if !jira_has(s, shape, before, edit.clone()) {
+            jira_plan_edit(mut plan, s, shape, before, edit.clone())?
+        }
+    }
+    for link in links {
+        jira_plan_link(mut plan, s, before, link.clone())?
+    }
+    plan
+}
+
+/// One change: the fields, the state, the sprint and the estimates each go their own way.
+priv fn jira_plan_edit(mut plan: JiraPlan, s: Site, shape: Shape, before: JiraBefore, edit: core.FieldEdit) needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let name = edit.field.clone()
+    if name == core.FIELD_TITLE {
+        if edit.shown().contains("\n") || edit.shown().contains("\r") { fail jira_bad(edit) }
+        plan.fields = jira_put(plan.fields.clone(), "summary", jira_text_value(edit.shown().trim()))
+        return
+    }
+    if name == core.FIELD_STATE {
+        plan.state = .Some(edit.shown().trim())
+        return
+    }
+    if name == core.FIELD_ITERATION {
+        plan.sprint = .Some(jira_sprint_id(s.clone(), edit.clone())?)
+        return
+    }
+    if name == core.FIELD_ESTIMATE || name == core.FIELD_REMAINING {
+        let part = if name == core.FIELD_ESTIMATE { "originalEstimate" } else { "remainingEstimate" }
+        if edit.value.is_none() { fail jira_setup("Jira cannot make an estimate empty. Set it to 0.") }
+        let hours = jira_count(edit.clone())?
+        if hours < 0.0 { fail jira_bad(edit) }
+        let tracked = match jira_get(plan.fields.clone(), "timetracking") {
+            .Some(t) => t,
+            .None => jira_obj(jira_no_pairs()),
+        }
+        let minutes = "${core.plain_number((hours * 60.0).round())}m"
+        plan.fields = jira_put(plan.fields.clone(), "timetracking", text_with_member(tracked, part, jira_text_value(minutes)))
+        return
+    }
+    let (field_name, value) = if name == core.FIELD_ASSIGNEE {
+        ("assignee", jira_someone(s.clone(), edit.clone())?)
+    } else if name == core.FIELD_AREA {
+        ("components", jira_component(s.clone(), before.clone(), edit.clone())?)
+    } else if name == core.FIELD_TAGS {
+        ("labels", jira_plan_labels(edit.clone())?)
+    } else if name == core.FIELD_DESCRIPTION {
+        match edit.value.clone() {
+            .None => ("description", jira_document("", jira_rich(before.clone(), core.FIELD_DESCRIPTION))?),
+            .Some(core.FieldValue.Html(html)) => ("description", jira_document(html, jira_rich(before.clone(), core.FIELD_DESCRIPTION))?),
+            .Some(_) => fail jira_bad(edit),
+        }
+    } else if name == core.FIELD_PRIORITY {
+        match (edit.value.clone(), jira_plan_rank(shape.clone(), edit.clone())) {
+            (.None, _) => ("priority", std.json.Value.Null),
+            (_, .Some(rank)) => ("priority", jira_obj([("id", jira_text_value(shape.priorities[rank - 1].id.clone()))].to_vec())),
+            _ => fail jira_bad(edit),
+        }
+    } else if name == core.FIELD_START {
+        let id = match shape.start.clone() {
+            .Some(s_id) => s_id,
+            .None => fail core.WriteError.Plan(core.PlanError.BadField(name.clone())),
+        }
+        (id, jira_day(edit.clone())?)
+    } else if name == core.FIELD_FINISH {
+        ("duedate", jira_day(edit.clone())?)
+    } else {
+        let found = match jira_custom(shape.clone(), name.clone()) {
+            .Some(c) => c,
+            .None => fail core.WriteError.Plan(core.PlanError.BadField(name.clone())),
+        }
+        (found.id.clone(), jira_custom_value(s.clone(), found.clone(), before.clone(), edit.clone())?)
+    }
+    plan.fields = jira_put(plan.fields.clone(), field_name, value)
+}
+
+/// One link: a parent, a child, a link of a type, a web link, or the removal of one.
+priv fn jira_plan_link(mut plan: JiraPlan, s: Site, before: JiraBefore, link: core.LinkEdit) needs { core.Web } fails { core.WriteError } {
+    match link {
+        core.LinkEdit.Parent(id) => jira_plan_parent(mut plan, s.clone(), before.clone(), id),
+        core.LinkEdit.Item { rel, id } => {
+            if rel == core.ItemRel.Child {
+                jira_plan_child(mut plan, s.clone(), before.clone(), id, true)?
+            } else {
+                match jira_new_link(s.clone(), before.clone(), rel, id)? {
+                    .Some(v) => plan.links.push(v),
+                    .None => {},
+                }
+            }
+        },
+        core.LinkEdit.Web { url, comment } => {
+            let title = if comment.trim().is_empty() { url.clone() } else { comment.clone() }
+            plan.webs.push(jira_obj([("object", jira_obj([("url", jira_text_value(url.clone())), ("title", jira_text_value(title))].to_vec()))].to_vec()))
+        },
+        core.LinkEdit.PullRequest { .. } => fail jira_setup(core.has_no(provider(), "pull requests")),
+        core.LinkEdit.File { .. } => fail jira_setup(core.has_no(provider(), "file upload")),
+        core.LinkEdit.Remove { rel, url } => {
+            if rel == JIRA_PARENT {
+                jira_plan_parent(mut plan, s.clone(), before.clone(), .None)
+            } else if rel == JIRA_CHILD {
+                let marker = "/browse/${s.key}-"
+                let found_at: Option<u64> = try std.text.rfind(url.clone(), marker.clone())
+                let id: u32 = match found_at {
+                    .Some(at) => {
+                        let tail = url[at + marker.len()..url.len()].clone()
+                        let parsed: Option<u64> = try std.text.parse_u64(tail)
+                        match parsed {
+                            .Some(n) => n.to_u32(),
+                            .None => fail jira_setup("the link is not on the issue any more. Open it again."),
+                        }
+                    },
+                    .None => fail jira_setup("the link is not on the issue any more. Open it again."),
+                }
+                jira_plan_child(mut plan, s.clone(), before.clone(), id, false)?
+            } else {
+                let fields = match core.value_at(before.issue.clone(), "fields") {
+                    .Some(f) => f.to_owned(),
+                    .None => std.json.Value.Null,
+                }
+                let found = false
+                for old in core.list_at(fields, "issuelinks") {
+                    if !found && jira_link_address(s, old.clone()) == url {
+                        plan.gone.push("/rest/api/3/issueLink/${core.segment(core.text_at(old.clone(), "id"))}")
+                        found = true
+                    }
+                }
+                if !found {
+                    let root = "/rest/api/3/issue/${core.segment(core.text_at(before.issue.clone(), "key"))}/remotelink"
+                    let webs = jira_get_or_fail(s.clone(), root.clone(), "read web links")?
+                    let web_found = false
+                    for web in core.list_at(webs, "") {
+                        if !web_found && core.text_at(web.clone(), "object/url") == url {
+                            web_found = true
+                            let web_id = match core.value_at(web.clone(), "id") {
+                                .Some(v) => jira_plain(v.to_owned()),
+                                .None => "",
+                            }
+                            plan.gone.push("${root}/${web_id}")
+                        }
+                    }
+                    if !web_found { fail jira_setup("the link is not on the issue any more. Open it again.") }
+                }
+            }
+        },
+    }
+}
+
+/// The parent of the issue. A change of the parent is a field of this issue.
+priv fn jira_plan_parent(mut plan: JiraPlan, s: Site, before: JiraBefore, id: Option<u32>) {
+    match id {
+        .Some(n) => {
+            if jira_parent_of(s.clone(), before.issue.clone()) != .Some(n) {
+                plan.fields = jira_put(plan.fields.clone(), "parent", jira_obj([("key", jira_text_value(site_issue_key(s.clone(), n)))].to_vec()))
+            }
+        },
+        .None => {
+            if jira_field(before.clone(), "parent").is_object() {
+                let cleared = jira_obj([("none", std.json.Value.Bool { value: true })].to_vec())
+                plan.update = jira_put(plan.update.clone(), "parent", core.json_value_list([jira_obj([("set", cleared)].to_vec())].to_vec()))
+            }
+        },
+    }
+}
+
+/// The parent of another issue is a field of the child, so the child changes.
+priv fn jira_plan_child(mut plan: JiraPlan, s: Site, before: JiraBefore, id: u32, add: bool) needs { core.Web } fails { core.WriteError } {
+    let child = jira_issue_or_fail(s.clone(), id)?
+    let key = core.text_at(child.clone(), "fields/parent/key")
+    let here = !key.is_empty() && key.eq_ignore_ascii_case(core.text_at(before.issue.clone(), "key"))
+    if add && here {
+        // The link is there already.
+    } else if add && !key.is_empty() {
+        fail jira_setup("${site_issue_key(s.clone(), id)} has the parent ${key} already. Change it there.")
+    } else if !add && !here {
+        fail jira_setup("the link is not on the issue any more. Open it again.")
+    } else {
+        plan.children.push((id, add))
+    }
+}
+
+/// The requests after the first one: the state, the sprint, the links, the web links, the removals and the children.
+pub fn jira_plan_rest(plan: JiraPlan, s: Site, key: str, step: Option<str>) -> Vec<JiraStep> {
+    let issue = "/rest/api/3/issue/${core.segment(key.clone())}"
+    let out: Vec<JiraStep> = []
+    if step is .Some(id) {
+        out.push(JiraStep { name: "the state", method: core.Method.Post, path: "${issue}/transitions", body: .Some(jira_obj([("transition", jira_obj([("id", jira_text_value(id))].to_vec()))].to_vec())) })
+    }
+    if plan.sprint is .Some(id) {
+        let to = if id.is_empty() { "backlog" } else { "sprint/${core.segment(id.clone())}" }
+        out.push(JiraStep { name: "the sprint", method: core.Method.Post, path: "/rest/agile/1.0/${to}/issue", body: .Some(jira_obj([("issues", core.json_value_list([jira_text_value(key.clone())].to_vec()))].to_vec())) })
+    }
+    // Jira saves only one link in a request.
+    let skipped = false
+    for link in plan.links.clone() {
+        if skipped {
+            let add = jira_obj([("add", link.clone())].to_vec())
+            let update = jira_obj([("issuelinks", core.json_value_list([add].to_vec()))].to_vec())
+            out.push(JiraStep { name: "a link", method: core.Method.Put, path: issue.clone(), body: .Some(jira_obj([("update", update)].to_vec())) })
+        }
+        skipped = true
+    }
+    for web in plan.webs.clone() {
+        out.push(JiraStep { name: "a web link", method: core.Method.Post, path: "${issue}/remotelink", body: .Some(web.clone()) })
+    }
+    for path in plan.gone.clone() {
+        out.push(JiraStep { name: "the removed link", method: core.Method.Delete, path: path.clone(), body: .None })
+    }
+    for pair in plan.children.clone() {
+        let body = if pair.1 {
+            jira_obj([("fields", jira_obj([("parent", jira_obj([("key", jira_text_value(key))].to_vec()))].to_vec()))].to_vec())
+        } else {
+            let cleared = jira_obj([("none", std.json.Value.Bool { value: true })].to_vec())
+            jira_obj([("update", jira_obj([("parent", core.json_value_list([jira_obj([("set", cleared)].to_vec())].to_vec()))].to_vec()))].to_vec())
+        }
+        out.push(JiraStep { name: "a link", method: core.Method.Put, path: "/rest/api/3/issue/${core.segment(site_issue_key(s, pair.0))}", body: .Some(body) })
+    }
+    out
+}
+
+/// The fields and the first link, for the request that changes or makes the issue. None: there are none.
+pub fn jira_plan_body(plan: JiraPlan) -> Option<std.json.Value> {
+    let update = plan.update.clone()
+    if plan.links.len() > 0 {
+        update = jira_put(update, "issuelinks", core.json_value_list([jira_obj([("add", plan.links[0].clone())].to_vec())].to_vec()))
+    }
+    let body: Vec<(str, std.json.Value)> = []
+    if !plan.fields.is_empty() { body.push(("fields", jira_obj(plan.fields.clone()))) }
+    if !update.is_empty() { body.push(("update", jira_obj(update))) }
+    if body.is_empty() { .None } else { .Some(jira_obj(body)) }
+}
+
+/// The link from this issue to another. The words of the type tell which end the other issue is.
+priv fn jira_new_link(s: Site, before: JiraBefore, rel: core.ItemRel, id: u32) -> Option<std.json.Value> needs { core.Web } fails { core.WriteError } {
+    let (name, words, end) = if rel == core.ItemRel.Predecessor {
+        ("Blocks", "blocks", "inwardIssue")
+    } else if rel == core.ItemRel.Successor {
+        ("Blocks", "blocks", "outwardIssue")
+    } else if rel == core.ItemRel.Duplicate {
+        ("Duplicate", "duplicates", "inwardIssue")
+    } else if rel == core.ItemRel.DuplicateOf {
+        ("Duplicate", "duplicates", "outwardIssue")
+    } else {
+        ("Relates", "relates to", "outwardIssue")
+    }
+    let key = site_issue_key(s.clone(), id)
+    let types = jira_get_or_fail(s.clone(), "/rest/api/3/issueLinkType", "read link types")?
+    let listed = core.list_at(types, "issueLinkTypes")
+    let kind: Option<std.json.Value> = .None
+    for t in listed.clone() {
+        if kind.is_none() && core.text_at(t.clone(), "name").eq_ignore_ascii_case(name) { kind = .Some(t.clone()) }
+    }
+    if kind.is_none() {
+        for t in listed.clone() {
+            if kind.is_none() && core.text_at(t.clone(), "outward").eq_ignore_ascii_case(words) { kind = .Some(t.clone()) }
+        }
+    }
+    let chosen = match kind {
+        .Some(k) => k,
+        .None => fail jira_setup("this Jira site has no link type ${name}."),
+    }
+    let type_id = core.text_at(chosen, "id")
+    let there = false
+    let fields = match core.value_at(before.issue.clone(), "fields") {
+        .Some(f) => f.to_owned(),
+        .None => std.json.Value.Null,
+    }
+    for old in core.list_at(fields, "issuelinks") {
+        let same_type = core.text_at(old.clone(), "type/id") == type_id
+        let other_key = core.text_at(old.clone(), "${end}/key").eq_ignore_ascii_case(key)
+        let other_inward = rel == core.ItemRel.Related && core.text_at(old.clone(), "inwardIssue/key").eq_ignore_ascii_case(key)
+        if same_type && (other_key || other_inward) { there = true }
+    }
+    if there { .None } else { .Some(jira_obj([("type", jira_obj([("id", jira_text_value(type_id))].to_vec())), (end, jira_obj([("key", jira_text_value(key))].to_vec()))].to_vec())) }
+}
+
+/// The step of the workflow that leads to a state. The step must not ask for a field that is empty.
+pub fn jira_step_to(s: Site, issue: std.json.Value, state: str) -> str needs { core.Web } fails { core.WriteError } {
+    let key = core.text_at(issue.clone(), "key")
+    let path = "/rest/api/3/issue/${core.segment(key.clone())}/transitions?expand=transitions.fields"
+    let reply = jira_get_or_fail(s.clone(), path.clone(), "read the next states")?
+    let steps = core.list_at(reply, "transitions")
+    let chosen: Option<std.json.Value> = .None
+    for st in steps.clone() {
+        if chosen.is_none() && core.text_at(st.clone(), "to/name").eq_ignore_ascii_case(state) { chosen = .Some(st.clone()) }
+    }
+    let step = match chosen {
+        .Some(st) => st,
+        .None => {
+            let next: Vec<str> = []
+            for st in steps { next.push(core.text_at(st.clone(), "to/name")) }
+            next.sort()
+            let names: Vec<str> = []
+            for name in next {
+                if names.is_empty() || names[names.len() - 1] != name { names.push(name.clone()) }
+            }
+            let now = core.text_at(issue.clone(), "fields/status/name")
+            let shown = if names.is_empty() { "You can move it nowhere." } else { "It can go to: ${std.text.join(names, ", ")}." }
+            fail jira_setup("Jira has no step from ${now} to ${state} for ${key}. ${shown}")
+        },
+    }
+    let missing: Vec<str> = []
+    for pair in core.json_members(core.value_at(step.clone(), "fields") ?? std.json.Value.Null) {
+        let rule = pair.1.clone()
+        let required = core.bool_at(rule.clone(), "required")
+        let defaulted = core.bool_at(rule.clone(), "hasDefaultValue")
+        let current = match core.value_at(issue, "fields/${pair.0}") {
+            .Some(v) => v.to_owned(),
+            .None => std.json.Value.Null,
+        }
+        let empty = current.is_null() || (current.is_array() && current.len() == 0)
+        if required && !defaulted && empty { missing.push(core.text_at(rule.clone(), "name")) }
+    }
+    if !missing.is_empty() {
+        fail jira_setup("Jira asks for ${std.text.join(missing, ", ")} in the step to ${state}. Move ${key} in Jira.")
+    }
+    core.text_at(step, "id")
+}
+
+/// If a new issue can have this edit as rich text, for the check before anything is sent.
+pub fn jira_takes_html(shape: Shape, edit: core.FieldEdit) -> bool {
+    match edit.value.clone() {
+        .Some(core.FieldValue.Html(_)) => jira_is_rich(shape, edit.field.clone()),
+        _ => true,
+    }
+}
+
+priv fn jira_no_pairs() -> Vec<(str, std.json.Value)> {
+    let none: Vec<(str, std.json.Value)> = []
+    none
+}
+
+/// A read of Jira for a write: its error becomes a write error.
+priv fn jira_get_or_fail(s: Site, path: str, operation: str) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    match try s.client.get(path, operation) {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+}
+
+/// The issue of a read for a write: its error becomes a write error.
+priv fn jira_issue_or_fail(s: Site, id: u32) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    match try site_issue(s.clone(), id) {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+}
+
+/// A search of people for a write: its error becomes a write error.
+priv fn jira_people_or_fail(s: Site, query: str) -> Vec<std.json.Value> needs { core.Web } fails { core.WriteError } {
+    match try jira_ask_people(s.clone(), query) {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+}
+
+priv fn jira_no_values() -> Vec<std.json.Value> {
+    let none: Vec<std.json.Value> = []
+    none
+}
+
+/// Whether the plan has no change at all.
+pub fn jira_plan_is_empty(plan: JiraPlan) -> bool {
+    plan.fields.is_empty() && plan.update.is_empty() && plan.state.is_none() && plan.sprint.is_none() && plan.links.is_empty() && plan.webs.is_empty() && plan.gone.is_empty() && plan.children.is_empty()
+}

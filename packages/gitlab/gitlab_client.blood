@@ -1,0 +1,408 @@
+namespace gitlab
+
+// One token on one project of GitLab, and the account that the token belongs to.
+
+/// The user that a token is signed in as.
+@derive(Eq, Show, std.Json)
+pub struct User {
+    pub id: u64 = 0
+    pub username: str = ""
+    pub name: str = ""
+}
+
+/// One token on one project, with the user it belongs to. `root` is `/projects/group%2Frepo`.
+pub struct Desk {
+    pub rest: core.RestClient
+    pub connection: core.Connection
+    pub me: User
+    pub root: str
+}
+
+/// The last part of an organization path: the project name when none is set.
+pub fn gl_last_name(org: str) -> str {
+    let parts = org.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The client of the API of a host, for the connection.
+pub fn gl_client(move connection: core.Connection) -> core.RestClient {
+    let (host, path) = core.host_and_path(connection.org.clone())
+    core.RestClient.new(connection, "https://$host/api/v4", .Bearer)
+}
+
+/// The same host without `/api/v4`, for pictures and for GraphQL.
+pub fn gl_host_client(move connection: core.Connection) -> core.RestClient {
+    let (host, path) = core.host_and_path(connection.org.clone())
+    core.RestClient.new(connection, "https://$host", .Bearer)
+}
+
+/// The path of the project below the host.
+pub fn gl_root_of(org: str) -> str {
+    let (host, path) = core.host_and_path(org)
+    "/projects/${core.segment(path)}"
+}
+
+/// A desk for a connection and the user it belongs to. `once`: nothing waits or is sent again.
+pub fn gl_desk(move connection: core.Connection, move me: User, once: bool) -> Desk {
+    let root = gl_root_of(connection.org.clone())
+    let client = gl_client(connection.clone())
+    let rest = if once { core.RestClient.once(client) } else { client }
+    Desk { rest: rest, connection: connection, me: me, root: root }
+}
+
+/// The organization of the desk.
+pub fn Desk.org(d: Desk) -> str { d.connection.org.clone() }
+
+/// The project of the desk: the one named by the connection, or the last part of the organization.
+pub fn Desk.project(d: Desk) -> str {
+    if d.connection.project.is_empty() { gl_last_name(d.connection.org.clone()) } else { d.connection.project.clone() }
+}
+
+/// The project of the desk as XTStack names it, with the account that reads it.
+pub fn Desk.place(d: Desk) -> core.Project {
+    core.Project { org: d.connection.org.clone(), project: d.project(), account: d.me.username.clone() }
+}
+
+/// A path below the project.
+pub fn Desk.at(d: Desk, rest: str) -> str { "${d.root}${rest}" }
+
+/// Reads one object below the project.
+pub fn Desk.get(d: Desk, rest: str, operation: str) -> std.json.Value needs { core.Web } fails { core.AdoError } {
+    d.rest.get(d.at(rest), operation)?
+}
+
+/// Reads a list below the project.
+pub fn Desk.list(d: Desk, rest: str, operation: str) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    d.rest.list(d.at(rest), operation)?
+}
+
+/// The page of the project. Uploaded files are below it.
+pub fn Desk.page(d: Desk) -> str {
+    let (host, path) = core.host_and_path(d.connection.org.clone())
+    "https://$host/$path"
+}
+
+/// Whether a user of a reply is this user.
+pub fn Desk.is_me(d: Desk, user: Option<std.json.Value>) -> bool {
+    match user {
+        .Some(u) => core.u64_at(u, "/id") == .Some(d.me.id),
+        .None => false,
+    }
+}
+
+/// The project with its rules for merge requests. Kept for a while.
+pub fn Desk.settings(d: Desk) -> std.json.Value needs { core.Web } fails { core.AdoError } {
+    let got: Result<std.json.Value, core.AdoError> = try d.rest.remembered("gitlab project", "", core.PROJECTS_KEPT, { => d.get("", "read the project")? })
+    match got {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Whether the text is only digits, and not empty.
+pub fn gl_all_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// The username behind the id of a mention, if it is known.
+pub fn Desk.username(d: Desk, id: str) -> Option<str> needs { core.Web } {
+    if !gl_all_digits(id) { return .None }
+    let name: Option<str> = try d.rest.remembered("gitlab username", id, core.KINDS_KEPT, { => core.text_at(d.rest.get("/users/$id", "read a person")?, "/username") })
+    match name {
+        .Some(n) => if n.is_empty() { .None } else { .Some(n) },
+        .None => .None,
+    }
+}
+
+/// Reads who the token is signed in as.
+pub fn gl_read_user(rest: core.RestClient) -> User needs { core.Web } fails { core.AdoError } {
+    let value = rest.get("/user", "sign in")?
+    let id = core.u64_at(value.clone(), "/id")
+    match id {
+        .Some(n) => {
+            let user = User { id: n, username: core.text_at(value.clone(), "/username"), name: core.text_at(value, "/name") }
+            if user.username.is_empty() {
+                fail rest.error(core.ErrorKind.NotSignedIn, "sign in", "the reply names no account. Check the host in Accounts")
+            }
+            user
+        }
+        .None => fail rest.error(core.ErrorKind.NotSignedIn, "sign in", "the reply names no account. Check the host in Accounts"),
+    }
+}
+
+/// Who the token is, kept for a while.
+pub fn gl_who(rest: core.RestClient) -> User needs { core.Web } fails { core.AdoError } {
+    let got: Result<User, core.AdoError> = try rest.remembered("gitlab user", "", core.KINDS_KEPT, { => gl_read_user(rest.clone())? })
+    match got {
+        .Ok(u) => u,
+        .Err(e) => fail e,
+    }
+}
+
+/// Signs in with a connection: who the token is, then its desk.
+pub fn gl_sign_in(move connection: core.Connection) -> Desk needs { core.Web } fails { core.AdoError } {
+    let me = gl_who(gl_client(connection.clone()))?
+    gl_desk(connection, me, false)
+}
+
+/// Whether two connections have the same token on the same host.
+pub fn gl_same_token(a: core.Connection, b: core.Connection) -> bool {
+    a.token == b.token && core.token_scope(a.org.clone()) == core.token_scope(b.org.clone())
+}
+
+/// Who a token is, for one connection, as a value: a failure is kept, not raised.
+pub fn gl_known_user(move connection: core.Connection, once: bool) -> Result<User, core.AdoError> needs { core.Web } {
+    let rest = gl_client(connection)
+    let asked = if once { core.RestClient.once(rest) } else { rest }
+    try gl_who(asked)
+}
+
+/// Desks for each connection. One token is asked once who it is, for all its projects.
+pub fn gl_open(connections: [core.Connection], once: bool) -> (Vec<Desk>, Vec<(core.Connection, core.AdoError)>) needs { core.Web, std.tasks.Tasks } {
+    let tokens: Vec<core.Connection> = []
+    for c in connections {
+        let seen = false
+        for t in tokens { if gl_same_token(t.clone(), c) { seen = true } }
+        if !seen { tokens.push(c.clone()) }
+    }
+    let known: Vec<Result<User, core.AdoError>> = std.tasks.for_n_bounded(tokens.len(), core.WIDTH) { i => gl_known_user(tokens[i].clone(), once) }
+    let out: Vec<Desk> = []
+    let failed: Vec<(core.Connection, core.AdoError)> = []
+    for c in connections {
+        let at: Option<u64> = .None
+        for i in 0..tokens.len() {
+            if at is .None && gl_same_token(tokens[i].clone(), c) { at = .Some(i) }
+        }
+        match at {
+            .None => {}
+            .Some(i) => match known[i].clone() {
+                .Ok(me) => out.push(gl_desk(c.clone(), me, once)),
+                .Err(e) => failed.push((c.clone(), e)),
+            },
+        }
+    }
+    (out, failed)
+}
+
+/// The desks of the connections, and the connections that failed.
+pub fn gl_desks(connections: [core.Connection]) -> (Vec<Desk>, Vec<(core.Connection, core.AdoError)>) needs { core.Web, std.tasks.Tasks } {
+    gl_open(connections, false)
+}
+
+/// Desks that never wait: the pulse asks again soon.
+pub fn gl_quick_desks(connections: [core.Connection]) -> (Vec<Desk>, Vec<(core.Connection, core.AdoError)>) needs { core.Web, std.tasks.Tasks } {
+    gl_open(connections, true)
+}
+
+/// Whether the account of the desk is the one chosen for the work items or the code of the project.
+/// Any account when none is chosen.
+pub fn gl_is_routed(found: core.Import, d: Desk, code: bool) -> bool {
+    let hit: Option<core.Place> = .None
+    for p in found.routes {
+        if hit is .None && p.same_as(d.org(), d.project()) { hit = .Some(p.clone()) }
+    }
+    match hit {
+        .None => true,
+        .Some(p) => {
+            let account = if code { p.code.clone() } else { p.work.clone() }
+            match account {
+                .Some(a) => core.same_text(a, d.me.username.clone()),
+                .None => false,
+            }
+        }
+    }
+}
+
+/// The desks with the one of the place first, and the chosen one next.
+pub fn gl_order(found: core.Import, desks: [Desk], account: str, code: bool) -> Vec<Desk> {
+    let out: Vec<Desk> = []
+    for key in 0..4 {
+        for d in desks {
+            let mine = if core.same_text(d.me.username.clone(), account) { 0 } else { 2 }
+            let routed = if gl_is_routed(found, d.clone(), code) { 0 } else { 1 }
+            if mine + routed == key { out.push(d.clone()) }
+        }
+    }
+    out
+}
+
+/// Reads with the account of the place first, and then with the others that see the project.
+/// Returns the value and the desk that read it. The reasons of the failures are joined.
+pub fn gl_first<T>(found: core.Import, place: core.Project, code: bool, read: (Desk) -> Result<T, core.AdoError> from {}) -> (T, Desk) needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let options: Vec<core.Connection> = []
+    for c in found.connections {
+        if c.org.lower() == place.org.lower() { options.push(c.clone()) }
+    }
+    if options.is_empty() {
+        fail core.problem("no token for ${core.org_name(place.org.clone())}. Add it in Accounts.")
+    }
+    let (desks, failed) = gl_open(options, false)
+    let ordered = gl_order(found.clone(), desks, place.account.clone(), code)
+    let reasons: Vec<str> = []
+    for desk in move ordered {
+        match read(desk.clone()) {
+            .Ok(value) => return (value, desk),
+            .Err(error) => {
+                let stop = !core.is_refused(error.clone())
+                reasons.push(core.AdoError.text(error))
+                if stop { break }
+            }
+        }
+    }
+    for f in failed { reasons.push(core.AdoError.text(f.1)) }
+    let kept: Vec<str> = []
+    for r in reasons {
+        if kept.is_empty() || kept[kept.len() - 1] != r { kept.push(r.clone()) }
+    }
+    fail core.problem(std.text.join(kept, "; "))
+}
+
+/// Writes only with the account of the place, and only when it is the one that is chosen for the project.
+pub fn gl_pen(found: core.Import, place: core.Project, code: bool) -> Desk needs { core.Web } fails { core.WriteError } {
+    let other = found.writer(place.org.clone(), place.project.clone(), code)
+    if other is .Some(acting) {
+        if !core.same_text(acting.account.clone(), place.account.clone()) {
+            fail core.WriteError.Plan(core.PlanError.WrongAccount { project: place.project.clone(), account: acting.account.clone() })
+        }
+    }
+    let failed: Option<core.AdoError> = .None
+    for c in found.connections {
+        let here = c.org.lower() == place.org.lower() && (match c.account.clone() { .None => true, .Some(a) => core.same_text(a, place.account) })
+        if !here { continue }
+        match try gl_sign_in(c.clone()) {
+            .Ok(desk) => {
+                if core.same_text(desk.me.username.clone(), place.account) { return desk }
+            }
+            .Err(e) => {
+                if failed is .None { failed = .Some(e) }
+            }
+        }
+    }
+    fail core.WriteError.Ado(failed ?? core.no_account(place))
+}
+
+/// A person of a reply.
+pub fn gl_person(value: std.json.Value) -> core.Person {
+    let id = match core.u64_at(value.clone(), "/id") {
+        .Some(n) => "${n}",
+        .None => "",
+    }
+    core.Person { id: id, name: core.text_at(value.clone(), "/name"), unique: core.text_at(value, "/username") }
+}
+
+/// Numbers of comments and pipelines are longer than the ids of XTStack. The lower half names one of
+/// them inside one issue or merge request, where the long number is looked up again before a write.
+pub fn gl_short(id: u64) -> u32 {
+    (id & 4294967295).to_u32()
+}
+
+/// The seconds since 1970 of a time in ISO form, or 0.
+pub fn gl_seconds(iso: str) -> u32 {
+    match core.millis(iso) {
+        .Some(at) => {
+            let s = at / 1000
+            if s >= 0 && s <= 4294967295 { s.to_u32() } else { 0 }
+        }
+        .None => 0,
+    }
+}
+
+/// A day of GitLab in the form of the other services, at midnight UTC.
+pub fn gl_day(value: std.json.Value, path: str) -> Option<str> {
+    match core.Day.from_iso(core.text_at(value, path)) {
+        .Some(d) => .Some("${core.Day.iso(d)}T00:00:00Z"),
+        .None => .None,
+    }
+}
+
+/// What a failed test says for the user.
+pub fn gl_finding_of(error: core.AdoError) -> core.Finding {
+    let status = error.status ?? 0
+    if status == 401 || status == 403 {
+        return core.Finding { reach: .NoAccess, note: "HTTP ${status}. The token has no scope for this, the account has no permission, or it is off in the project. The token needs the scope api." }
+    }
+    if status == 404 {
+        return core.Finding { reach: .NotFound, note: "HTTP 404. The project does not exist, or it is hidden from this account. Check the path." }
+    }
+    core.Finding { reach: .Failed, note: "${error.hint}. Check again later." }
+}
+
+/// The finding of one test: reads when it worked.
+pub fn gl_finding(result: Result<std.json.Value, core.AdoError>) -> core.Finding {
+    match result {
+        .Ok(_) => core.Finding.reads(),
+        .Err(error) => gl_finding_of(error),
+    }
+}
+
+/// The trouble of a sign-in that failed, in the words of the app.
+pub fn gl_verify_trouble(host: str, error: core.AdoError) -> core.Trouble {
+    let status = error.status ?? 0
+    if status == 401 || status == 403 {
+        return core.Trouble.new("HTTP ${status}. GitLab at $host refused the token. It is wrong, expired or revoked.", "Copy the token again, or create a new one with the scope api.")
+    }
+    if error.kind is core.ErrorKind.Network {
+        return core.Trouble.new("$host did not answer: ${error.hint}.", "Check the host and the network.")
+    }
+    core.Trouble.new("$host is not GitLab, or it did not answer as expected: ${error.hint}.", "Check the host.")
+}
+
+/// Whether a list of scopes has the scope api.
+pub fn gl_has_api(scopes: Vec<std.json.Value>) -> bool {
+    for s in scopes {
+        if core.text_at(s, "") == "api" { return true }
+    }
+    false
+}
+
+/// Checks a token and a project: who it is, and which reads and writes work.
+pub fn verify(asked: core.Asked) -> core.Verdict needs { core.Web, std.tasks.Tasks } fails { core.Trouble } {
+    let connection = core.Connection { key: asked.org.clone(), org: asked.org.clone(), project: "", token: asked.token.clone(), account: asked.account.clone() }
+    let (host, path) = core.host_and_path(asked.org.clone())
+    if path.is_empty() {
+        fail core.Trouble.new("The project is missing.", "Enter the project, such as gitlab.com/group/project.")
+    }
+    let who: Result<User, core.AdoError> = try gl_who(gl_client(connection.clone()))
+    let me = match who {
+        .Ok(u) => u,
+        .Err(e) => fail gl_verify_trouble(host.clone(), e),
+    }
+    let desk = gl_desk(connection, me, false)
+    let probes: [str] = ["", "/issues?per_page=1", "/merge_requests?per_page=1", "/pipelines?per_page=1"]
+    let findings: Vec<core.Finding> = std.tasks.for_n_bounded(4, core.WIDTH) { i => gl_finding(try desk.get(probes[i], "test the access")) }
+    let listing = findings[0].clone()
+    let work = findings[1].clone()
+    let code = findings[2].clone()
+    let build = findings[3].clone()
+    let scopes = try desk.rest.get("/personal_access_tokens/self", "read the scopes of the token")
+    let work_note = work.clone()
+    if work.ok() {
+        match scopes {
+            .Ok(t) => {
+                let listed = core.list_at(t, "scopes")
+                if !listed.is_empty() && !gl_has_api(listed) {
+                    work_note = core.Finding { reach: work.reach, note: "The token has no scope api, so it can read but not change anything." }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let project = desk.project()
+    let shown = if asked.projects.len() > 0 { asked.projects[0].clone() } else { project.clone() }
+    let projects: Vec<str> = []
+    if listing.ok() { projects.push(project.clone()) }
+    core.Verdict {
+        id: "${desk.me.id}",
+        org: asked.org.clone(),
+        account: desk.me.username.clone(),
+        display_name: desk.me.name.clone(),
+        listing: listing,
+        projects: projects,
+        access: [core.Access { project: shown, work: work_note, code: code, build: build }].to_vec(),
+    }
+}

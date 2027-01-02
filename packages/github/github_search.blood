@@ -1,0 +1,306 @@
+// Finds issues and pull requests: by number, by words, by a filter, by a change and by a mention.
+namespace github
+
+priv const GH_LIST_LIMIT: u64 = 500
+priv const GH_MENTION_ITEMS: u64 = 50
+priv const GH_DAY: i64 = 86400000
+
+/// The issues and pull requests that one organization has for a link.
+priv fn gh_look(found: core.Import, org: str, link: core.Link) -> core.Matches needs { core.Web, std.tasks.Tasks } {
+    let out = core.Matches {}
+    let place = core.Project { org: org.clone(), project: "", account: "" }
+    let hubs_result: Result<Vec<Hub>, core.Problem> = try gh_readers(found.clone(), place)
+    let hubs: Vec<Hub> = match hubs_result {
+        .Ok(h) => h,
+        .Err(problem_value) => {
+            out.notes.push(problem_value.text.clone())
+            return out
+        }
+    }
+    let (id, item, pr) = match link.clone() {
+        .Item { org: _, id: n } => (n, true, false),
+        .Pr { org: _, id: n } => (n, false, true),
+        .Bare(n) => (n, true, true),
+    }
+    let why: Vec<core.AdoError> = []
+    for hub in hubs {
+        // One number is an issue or a pull request, never both, and the issues endpoint knows which.
+        let got: Result<std.json.Value, core.AdoError> = try gh_raw_issue(hub.clone(), id)
+        match got {
+            .Ok(issue) => {
+                if !gh_is_pull(issue.clone()) {
+                    if item {
+                        if gh_work_item(hub.clone(), issue) is .Some(w) { out.items.push(w.clone()) }
+                    }
+                    break
+                } else if pr {
+                    let by: Result<Vec<(core.PullRequest, GhExtra)>, core.AdoError> = try gh_by_number(hub.clone(), [id].to_vec())
+                    match by {
+                        .Ok(pairs) => {
+                            for pair in pairs { out.prs.push(pair.0.clone()) }
+                            break
+                        }
+                        .Err(error) => why.push(error.clone()),
+                    }
+                } else {
+                    break
+                }
+            }
+            .Err(error) => why.push(error.clone()),
+        }
+    }
+    if out.items.is_empty() && out.prs.is_empty() {
+        let bare = link is .Bare(_)
+        for e in why {
+            if !bare || !core.is_expected(e.clone()) { out.notes.push(core.AdoError.text(e)) }
+        }
+        if out.notes.is_empty() {
+            out.notes.push("${core.org_name(org)} has no ${id}, or it is hidden from your accounts")
+        }
+    }
+    out
+}
+
+/// What the link finds in every organization that has a token for it.
+pub fn gh_load_any(found: core.Import, link: core.Link) -> core.Matches needs { core.Web, std.tasks.Tasks } {
+    let only: Option<str> = match link.clone() {
+        .Item { org: o, id: _ } => .Some(o),
+        .Pr { org: o, id: _ } => .Some(o),
+        .Bare(_) => .None,
+    }
+    let orgs: Vec<str> = []
+    for c in found.connections.clone() {
+        let fits = match only {
+            .Some(o) => core.same_text(o, c.org.clone()),
+            .None => true,
+        }
+        if fits && !orgs.any({ o => core.same_text(o.clone(), c.org.clone()) }) { orgs.push(c.org.clone()) }
+    }
+    let out = core.Matches {}
+    if only.is_some() && orgs.is_empty() {
+        out.notes.push("There is no token for ${core.org_name(only.clone() ?? "")}. Add it in Accounts.")
+    }
+    let parts: Vec<core.Matches> = std.tasks.for_n_bounded(orgs.len(), core.WIDTH) { i => gh_look(found.clone(), orgs[i].clone(), link.clone()) }
+    for part in parts {
+        for gh_item_v in part.items.clone() {
+            out.items.push(gh_item_v.clone())
+        }
+        for gh_item_v in part.prs.clone() {
+            out.prs.push(gh_item_v.clone())
+        }
+        for gh_item_v in part.notes.clone() {
+            out.notes.push(gh_item_v.clone())
+        }
+    }
+    out
+}
+
+/// The search index of GitHub. A new issue can take a minute to get there.
+pub fn gh_load_words(found: core.Import, place: core.Project, words: str) -> core.ItemSet needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let trimmed = words.trim()
+    if trimmed.is_empty() { fail core.problem("Enter a word to search for.") }
+    let hubs = gh_readers(found, place)?
+    // A qualifier in the words, such as "repo:", would search another place.
+    let plain = trimmed.replace(":", " ")
+    let ((rows, total), hub) = gh_first(hubs, { hub => try gh_search_now(hub, plain.clone(), trimmed.clone()) })?
+    let notes: Vec<str> = []
+    if total > core.PER_PAGE { notes.push("GitHub found ${total} issues and gave ${core.PER_PAGE}. Add a word.") }
+    gh_item_set(hub, rows, notes)
+}
+
+priv fn gh_search_now(hub: Hub, plain: str, words: str) -> (Vec<std.json.Value>, u64) needs { core.Web } fails { core.AdoError } {
+    let (owner, name) = Hub.names(hub.clone())
+    let query = "${plain} repo:${owner}/${name} is:issue"
+    let path = "/search/issues?q=${core.segment(query)}&sort=updated&order=desc&per_page=${core.PER_PAGE}"
+    let reply = core.RestClient.get(hub.client.clone(), path, "search issues")?
+    let rows = core.list_at(reply.clone(), "/items")
+    // The number of an issue is not in the index.
+    let parsed: Option<u64> = try std.text.parse_u64(gh_strip_hash(words))
+    if parsed is .Some(n) && n <= 4294967295 {
+        let id = n.to_u32()
+        let listed = rows.any({ r => gh_number_of(r.clone()) == .Some(id) })
+        if !listed {
+            let got: Result<std.json.Value, core.AdoError> = try gh_raw_issue(hub.clone(), id)
+            if got is .Ok(issue) {
+                let with = [issue]
+                let all: Vec<std.json.Value> = []
+                all.push(with[0].clone())
+                for r in rows { all.push(r.clone()) }
+                return (all, gh_total_count(reply))
+            }
+        }
+    }
+    (rows, gh_total_count(reply))
+}
+
+priv fn gh_number_of(row: std.json.Value) -> Option<u32> { core.number_at(row, "/number") }
+
+priv fn gh_total_count(reply: std.json.Value) -> u64 {
+    match core.value_at(reply, "/total_count") {
+        .Some(v) => v.as_u64() ?? 0,
+        .None => 0,
+    }
+}
+
+/// The issues of one place, filtered by the task filter.
+priv fn gh_filtered(found: core.Import, place: core.Project, filter: core.TaskFilter) -> core.ItemSet needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let hubs = gh_readers(found, place.clone())?
+    let wanted: Vec<str> = []
+    for s in filter.states.clone() {
+        let w = s.trim().lower()
+        if !w.is_empty() { wanted.push(w.clone()) }
+    }
+    let fits_open = wanted.is_empty() || wanted.any({ w => gh_open().lower().contains(w.clone()) })
+    let fits_closed_one = wanted.is_empty() || wanted.any({ w => gh_closed().lower().contains(w.clone()) })
+    let fits_not_planned = wanted.is_empty() || wanted.any({ w => gh_not_planned().lower().contains(w.clone()) })
+    let fits_duplicate = wanted.is_empty() || wanted.any({ w => gh_duplicate().lower().contains(w.clone()) })
+    let closed = fits_closed_one || fits_not_planned || fits_duplicate
+    let state = if fits_open && !closed { "open" } else if !fits_open && closed { "closed" } else if !fits_open && !closed { "" } else { "all" }
+    if state.is_empty() { return core.ItemSet {} }
+    let (rows, hub) = gh_first(hubs, { hub => try gh_issues(hub, "state=${state}", "filter issues") })?
+    let cut = rows.len() >= GH_LIST_LIMIT
+    let set = gh_item_set(hub.clone(), rows, [])
+    let kept: Vec<core.WorkItem> = []
+    for item in set.items.clone() {
+        if core.TaskFilter.matches(filter, item.clone()) { kept.push(item.clone()) }
+    }
+    let ids: Vec<u32> = []
+    for item in kept.clone() { ids.push(item.id) }
+    let rows2: Vec<(u32, Option<u32>)> = []
+    for row in set.rows.clone() {
+        if ids.contains(row.0) { rows2.push(row) }
+    }
+    let notes = set.notes.clone()
+    if cut { notes.push("${core.org_name(place.org.clone())}: only the ${GH_LIST_LIMIT} issues with the latest changes were read") }
+    core.ItemSet { items: kept, rows: rows2, reader: set.reader.clone(), notes: notes }
+}
+
+/// The items of the filter, in every place.
+pub fn gh_load_filtered(found: core.Import, places: [core.Project], filter: core.TaskFilter) -> core.Reply needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    if core.TaskFilter.is_empty(filter.clone()) { fail core.problem("Enter an assignee, tag, state, type or title word.") }
+    let out = core.ItemSet {}
+    let failed: Vec<str> = []
+    let good = false
+    let names: Vec<str> = []
+    let results: Vec<Result<core.ItemSet, core.Problem>> = std.tasks.for_n_bounded(places.len(), core.WIDTH) { i => try gh_filtered(found.clone(), places[i].clone(), filter.clone()) }
+    for set in results {
+        match set {
+            .Ok(s) => {
+                good = true
+                for gh_item_v in s.items.clone() {
+                    out.items.push(gh_item_v.clone())
+                }
+                for gh_item_v in s.rows.clone() {
+                    out.rows.push(gh_item_v)
+                }
+                for gh_item_v in s.notes.clone() {
+                    out.notes.push(gh_item_v.clone())
+                }
+                if !s.reader.is_empty() && !names.contains(s.reader.clone()) { names.push(s.reader.clone()) }
+            }
+            .Err(error) => failed.push(error.text.clone()),
+        }
+    }
+    if !good && !failed.is_empty() { fail core.problem(std.text.join(failed, "; ")) }
+    for gh_item_v in failed.clone() {
+        out.notes.push(gh_item_v.clone())
+    }
+    out.reader = std.text.join(names, ", ")
+    core.Reply.Items(out)
+}
+
+/// Your issues and the known ones that changed after this moment.
+pub fn gh_load_changed(found: core.Import, place: core.Project, since: str, known: [u32]) -> core.ItemSet needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let .Some(at) = core.millis(since.clone()) else { fail core.problem("${since} is not a time.") }
+    let hubs = gh_readers(found, place)?
+    let (rows0, hub) = gh_first(hubs, { hub => try gh_issues(hub, "state=all&since=${gh_second(at)}", "list changed issues") })?
+    // GitHub also gives what changed in this very second.
+    let rows: Vec<std.json.Value> = []
+    for issue in rows0 {
+        let later = match core.millis(core.text_at(issue.clone(), "/updated_at")) {
+            .Some(when) => when > at,
+            .None => false,
+        }
+        let known_id = match core.number_at(issue.clone(), "/number") {
+            .Some(id) => known.any({ k => k == id }),
+            .None => false,
+        }
+        if later && (gh_assigned_to_me(hub, issue.clone()) || known_id) { rows.push(issue.clone()) }
+    }
+    gh_item_set(hub, rows, [])
+}
+
+/// The issues where somebody wrote your login, from this moment on.
+pub fn gh_mentioning(hub: Hub, since: i64) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let filter = "state=all&mentioned=${core.segment(hub.login.clone())}&since=${gh_second(since)}"
+    gh_issues(hub, filter, "find mentions")?
+}
+
+/// Whether a comment names the account: an `@` and the login in its text.
+pub fn gh_mentions_me(hub: Hub, comment: core.ItemComment) -> bool {
+    comment.html.contains("@") && names(core.html_to_text(comment.html), hub.login)
+}
+
+/// The comments where somebody mentioned you in the last `days` days, newest first.
+pub fn gh_load_mentions(found: core.Import, place: core.Project, days: u32) -> Vec<(core.ItemRef, core.ItemComment)> needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let hubs = gh_readers(found, place)?
+    let since = core.now_ms() - days.to_i64() * GH_DAY
+    let (rows0, hub) = gh_first(hubs, { hub => try gh_mentioning(hub, since) })?
+    let rows: Vec<std.json.Value> = []
+    let k: u64 = 0
+    while k < rows0.len() && k < GH_MENTION_ITEMS {
+        rows.push(rows0[k].clone())
+        k += 1
+    }
+    let read: Vec<Result<Vec<core.ItemComment>, core.AdoError>> = std.tasks.for_n_bounded(rows.len(), core.WIDTH) { i => try gh_item_comments(hub.clone(), core.number_at(rows[i].clone(), "/number") ?? 0, core.number_at(rows[i].clone(), "/comments") ?? 0) }
+    let out: Vec<(core.ItemRef, core.ItemComment)> = []
+    let j: u64 = 0
+    while j < rows.len() {
+        let issue = rows[j].clone()
+        j += 1
+        let .Some(item) = gh_work_item(hub, issue) else { continue }
+        let comments = match read[j - 1].clone() {
+            .Ok(c) => c,
+            .Err(error) => fail core.problem(core.AdoError.text(error)),
+        }
+        // Newest first: the mentions are put in the order of their time, later ones before earlier ones.
+        for c in comments {
+            let recent = match core.millis(c.when.clone()) {
+                .Some(when) => when >= since,
+                .None => false,
+            }
+            if !c.mine && recent && gh_mentions_me(hub, c.clone()) {
+                out = gh_insert_newest(out, (core.WorkItem.reference(item), c.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Puts a mention in front of the ones that are older than it (stable: equal times keep their order).
+priv fn gh_insert_newest(move list: Vec<(core.ItemRef, core.ItemComment)>, move entry: (core.ItemRef, core.ItemComment)) -> Vec<(core.ItemRef, core.ItemComment)> {
+    let key = core.millis(entry.1.when.clone())
+    let at = list.len()
+    while at > 0 && core.millis(list[at - 1].1.when.clone()) < key {
+        at -= 1
+    }
+    let next: Vec<(core.ItemRef, core.ItemComment)> = []
+    let j: u64 = 0
+    while j < at {
+        next.push(list[j].clone())
+        j += 1
+    }
+    next.push(entry.clone())
+    while j < list.len() {
+        next.push(list[j].clone())
+        j += 1
+    }
+    next
+}
+
+/// The text without the `#` signs at its start.
+priv fn gh_strip_hash(s: str) -> str {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == '#' { n += 1 }
+    s[n..s.len()].clone()
+}

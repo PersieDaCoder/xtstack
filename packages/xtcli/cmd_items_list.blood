@@ -1,0 +1,380 @@
+namespace xtcli
+
+// The filters of `item list` and the WIQL they make, and the list and the search of `item list` and `item search`.
+// The reads go through the connector (`core.Connector`), the printing through `Format`.
+
+/// The closed states that the services use; their WIQL clause excludes them.
+const ITEM_CLOSED_CLAUSE: str = "[System.State] NOT IN ('Closed', 'Removed', 'Done', 'Completed', 'Cancelled')"
+
+/// The filters of `item list`, as the command line gives them or checked by `ItemListFilters.new`: values
+/// trimmed, split on commas, without empties or repeats, and an iteration given by its short name gets the project
+/// in front of it.
+pub struct ItemListFilters {
+    pub all: bool = false
+    pub open: bool = false
+    pub state: Vec<str> = []
+    pub kind: Vec<str> = []
+    pub assignee: Vec<str> = []
+    pub iteration: Vec<str> = []
+    pub tags: Vec<str> = []
+}
+
+/// The values with their commas split, trimmed, and the empty ones left out.
+priv fn comma_values(values: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for value in values {
+        for part in value.split(",") {
+            let text: str = part.trim()
+            if text.len() > 0 {
+                out.push(text)
+            }
+        }
+    }
+    out
+}
+
+/// The values without a repeat of the same text in another case: the first spelling stays.
+priv fn item_dedupe_values(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for value in values {
+        let seen: bool = false
+        for kept in out {
+            if std.text.eq_ignore_ascii_case(kept, value) {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+/// A filter value as the list takes it: split, trimmed and without repeats.
+priv fn item_clean_values(values: [str]) -> Vec<str> {
+    item_dedupe_values(comma_values(values))
+}
+
+/// An iteration as WIQL reads it: a full path stays, a short name gets the project in front.
+priv fn item_iteration_path(project: str, value: str) -> str {
+    if value.contains("\\") {
+        value.clone()
+    } else {
+        "${project}\\${value}"
+    }
+}
+
+/// The checked filters of `item list` in a project.
+pub fn ItemListFilters.new(args: ItemListFilters, project: str) -> ItemListFilters {
+    let paths: Vec<str> = Vec.new<str>()
+    for value in item_clean_values(args.iteration) {
+        paths.push(item_iteration_path(project, value))
+    }
+    ItemListFilters {
+        all: args.all,
+        open: args.open,
+        state: item_clean_values(args.state),
+        kind: item_clean_values(args.kind),
+        assignee: item_clean_values(args.assignee),
+        iteration: item_dedupe_values(paths),
+        tags: item_clean_values(args.tags),
+    }
+}
+
+/// A WIQL string: the text in single quotes, with each quote doubled.
+priv fn item_quote(text: str) -> str {
+    let doubled: str = text.replace("'", "''")
+    "'${doubled}'"
+}
+
+/// Clauses joined with OR, in brackets when there is more than one. No clause gives no condition.
+priv fn item_or_group(clauses: Vec<str>) -> Option<str> {
+    if clauses.len() == 0 {
+        .None
+    } else if clauses.len() == 1 {
+        .Some(clauses[0].clone())
+    } else {
+        .Some("(${std.text.join(clauses, " OR ")})")
+    }
+}
+
+/// One field equal to a value, or one field in a list of values. No value gives no condition.
+priv fn item_equals_clause(field: str, values: [str]) -> Option<str> {
+    if values.len() == 0 {
+        .None
+    } else if values.len() == 1 {
+        .Some("${field} = ${item_quote(values[0])}")
+    } else {
+        let quoted: Vec<str> = Vec.new<str>()
+        for value in values {
+            quoted.push(item_quote(value))
+        }
+        .Some("${field} IN (${std.text.join(quoted, ", ")})")
+    }
+}
+
+/// The WHERE clauses that every `item list` query shares, in filter order.
+pub fn item_filter_clauses(filters: ItemListFilters) -> Vec<str> {
+    let clauses: Vec<str> = ["[System.TeamProject] = @project"].to_vec()
+    let assignees: Vec<str> = Vec.new<str>()
+    for name in filters.assignee {
+        if name.lower() == "@me" {
+            assignees.push("[System.AssignedTo] = @Me")
+        } else {
+            assignees.push("[System.AssignedTo] = ${item_quote(name)}")
+        }
+    }
+    if item_or_group(assignees) is .Some(clause) {
+        clauses.push(clause)
+    } else if !filters.all {
+        clauses.push("[System.AssignedTo] = @Me")
+    }
+    if item_equals_clause("[System.State]", filters.state) is .Some(clause) {
+        clauses.push(clause)
+    } else if filters.open || !filters.all {
+        clauses.push(ITEM_CLOSED_CLAUSE.clone())
+    }
+    if item_equals_clause("[System.WorkItemType]", filters.kind) is .Some(clause) {
+        clauses.push(clause)
+    }
+    let iterations: Vec<str> = Vec.new<str>()
+    for path in filters.iteration {
+        iterations.push("[System.IterationPath] = ${item_quote(path)}")
+    }
+    if item_or_group(iterations) is .Some(clause) {
+        clauses.push(clause)
+    }
+    let tags: Vec<str> = Vec.new<str>()
+    for tag in filters.tags {
+        tags.push("[System.Tags] CONTAINS ${item_quote(tag)}")
+    }
+    if item_or_group(tags) is .Some(clause) {
+        clauses.push(clause)
+    }
+    clauses
+}
+
+/// The WIQL of `item list`: the shared clauses, newest change first.
+pub fn item_query_for(filters: ItemListFilters) -> str {
+    "SELECT [System.Id] FROM WorkItems WHERE ${std.text.join(item_filter_clauses(filters), " AND ")} ORDER BY [System.ChangedDate] DESC"
+}
+
+/// The names in order, sorted by their lower-case text (a stable sort).
+priv fn item_sorted_names(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for name in names {
+        let at: u64 = out.len()
+        while at > 0 && out[at - 1].lower() > name.lower() {
+            at = at - 1
+        }
+        let next: Vec<str> = Vec.new<str>()
+        for i in 0..at {
+            next.push(out[i].clone())
+        }
+        next.push(name.clone())
+        for i in at..out.len() {
+            next.push(out[i].clone())
+        }
+        out = next
+    }
+    out
+}
+
+/// The work item types and states of the filters must be known to the project, when the project's kinds
+/// are known (an empty list of kinds checks nothing).
+pub fn item_validate_known_values(filters: ItemListFilters, kinds: [core.KindInfo], place: core.Project) -> () fails { core.Problem } {
+    if kinds.len() == 0 {
+        return
+    }
+    let names: Vec<str> = Vec.new<str>()
+    for kind in kinds {
+        names.push(kind.name.clone())
+    }
+    let distinct: Vec<str> = item_dedupe_values(item_sorted_names(names))
+    for kind in filters.kind {
+        let known: bool = false
+        for k in kinds {
+            if std.text.eq_ignore_ascii_case(k.name, kind) {
+                known = true
+            }
+        }
+        if !known {
+            fail core.Problem { text: "work item type \"${kind}\" is not valid for ${place.org}/${place.project}; valid types: ${std.text.join(distinct, ", ")}" }
+        }
+    }
+    if filters.state.len() > 0 {
+        let valid: Vec<str> = Vec.new<str>()
+        for k in kinds {
+            for pair in k.states {
+                valid.push(pair.0.clone())
+            }
+        }
+        let known_states: Vec<str> = item_dedupe_values(valid)
+        for state in filters.state {
+            let known: bool = false
+            for s in known_states {
+                if std.text.eq_ignore_ascii_case(s, state) {
+                    known = true
+                }
+            }
+            if !known {
+                let sorted: Vec<str> = item_sorted_names(known_states)
+                fail core.Problem { text: "state \"${state}\" is not valid for ${place.org}/${place.project}; valid states: ${std.text.join(sorted, ", ")}" }
+            }
+        }
+    }
+}
+
+/// The closed states of the services that `item list` leaves out.
+priv fn ilist_is_closed(name: str) -> bool {
+    let lower: str = name.lower()
+    for closed in ["closed", "removed", "done", "completed", "cancelled", "resolved"] {
+        if closed == lower {
+            return true
+        }
+    }
+    false
+}
+
+/// The last part of an iteration path, in lower case (the sprint name).
+priv fn ilist_short_name(path: str) -> str {
+    let parts: Vec<str> = path.split("\\")
+    parts[parts.len() - 1].lower()
+}
+
+/// The first `limit` items, and the rows of those items only.
+priv fn ilist_top(set: core.ItemSet, limit: u64) -> core.ItemSet {
+    let items: Vec<core.WorkItem> = []
+    for i in 0..set.items.len() {
+        if i < limit { items.push(set.items[i].clone()) }
+    }
+    let ids: Vec<u32> = []
+    for item in items { ids.push(item.id) }
+    let rows: Vec<(u32, Option<u32>)> = []
+    for row in set.rows {
+        if ids.contains(row.0) { rows.push(row) }
+    }
+    core.ItemSet { items: items, rows: rows, reader: set.reader.clone(), notes: set.notes.clone() }
+}
+
+/// `item list` in a place that is not Azure DevOps: the items of the service, or the filtered tasks of it.
+/// Without a filter it is your open items, as in the app.
+priv fn ilist_elsewhere(c: Context, place: core.Project, args: ItemListFilters) -> core.ItemSet needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let filters: ItemListFilters = ItemListFilters.new(args, place.project.clone())
+    let me: bool = filters.assignee.any { name => name.lower() == "@me" } || (filters.assignee.is_empty() && !filters.all)
+    let assignees: Vec<str> = if me { Vec.new<str>() } else { filters.assignee.clone() }
+    let wanted: core.TaskFilter = core.TaskFilter { assignees: assignees, tags: filters.tags.clone(), states: filters.state.clone(), kinds: filters.kind.clone(), text: "" }
+    let set: core.ItemSet = if me {
+        let found: core.Import = c.found()?
+        let lists: core.ItemLists = services.items(found, [])
+        let mine: Vec<core.WorkItem> = []
+        for item in lists.items {
+            if std.text.eq_ignore_ascii_case(item.org, place.org) && wanted.matches(item.clone()) {
+                mine.push(item.clone())
+            }
+        }
+        core.ItemSet { items: mine }
+    } else if wanted.is_empty() {
+        fail core.Problem { text: "on ${core.Provider.of(place.org).name()} --all needs a filter: pass --state, --type, --assignee, --tags or --search" }
+    } else {
+        let found: core.Import = c.found()?
+        let request: core.Request = core.Request.FilterTasks { places: [place.clone()], filter: wanted.clone() }
+        match core.Connector.answer(found, request)? {
+            core.Reply.Items(found_set) => found_set,
+            _ => fail core.Problem { text: "unexpected list reply" },
+        }
+    }
+    let kept: Vec<core.WorkItem> = []
+    for item in set.items {
+        let sprint: bool = filters.iteration.is_empty() || filters.iteration.any { path => ilist_short_name(path.clone()) == ilist_short_name(item.iteration.clone()) }
+        let open: bool = !filters.state.is_empty() || (filters.all && !filters.open) || !ilist_is_closed(item.state.clone())
+        if sprint && open {
+            kept.push(item.clone())
+        }
+    }
+    core.ItemSet { items: kept, rows: set.rows.clone(), reader: set.reader.clone(), notes: set.notes.clone() }
+}
+
+/// The items that a search finds, read by the service of the place.
+priv fn ilist_search_for(c: Context, place: core.Project, words: str) -> core.ItemSet needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match c.read(core.Read.Search { place: place.clone(), words: words.clone() })? {
+        core.Data.Items(set) => set,
+        _ => fail core.Problem { text: "unexpected search reply" },
+    }
+}
+
+/// Prints the items: the data with --json, else a table, then the notes of the reader.
+priv fn ilist_print(c: Context, set: core.ItemSet) -> () needs { std.sys.Stdio } fails { std.sys.IoError, std.json.Bad } {
+    if c.format.json {
+        // A list that cannot be written is dropped here.
+        let _: Option<()> = try Format.data(c.format, set)
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    for item in set.items {
+        rows.push([item.org.clone(), item.project.clone(), core.item_name_of(item.org.clone(), item.id), item.kind.clone(), item.state.clone(), item.assigned_to.clone(), item.title.clone()].to_vec())
+    }
+    if rows.len() == 0 {
+        Format.line(c.format, "No work items found.")?
+    } else {
+        Format.line_always(c.format, text_columns(rows, ["ORG", "PROJECT", "ID", "TYPE", "STATE", "ASSIGNEE", "TITLE"]))?
+    }
+    for note in set.notes {
+        Format.line(c.format, note)?
+    }
+}
+
+/// The kinds of the project must know the types and the states that the filters name. An unreadable or empty list of
+/// kinds checks nothing.
+priv fn ilist_validate(c: Context, place: core.Project, filters: ItemListFilters) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    if filters.state.is_empty() && filters.kind.is_empty() {
+        return
+    }
+    let attempt: Result<core.Data, core.Problem> = try c.read(core.Read.Kinds(place.clone()))
+    match attempt {
+        .Ok(core.Data.Kinds(kinds)) => item_validate_known_values(filters, kinds, place)?,
+        _ => {},
+    }
+}
+
+/// `item list`: the items of the filters, or of a raw WIQL with --query, or of a search with --search. Each check runs
+/// before its request.
+pub fn item_list(c: Context, args: ItemListFilters, query: Option<str>, search_words: Option<str>, top: Option<u64>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = if query.is_some() { c.azure_place()? } else { c.place(false)? }
+    let set: core.ItemSet = if search_words is .Some(words) {
+        ilist_search_for(c, place.clone(), words)?
+    } else if core.Provider.of(place.org.clone()) != core.Provider.AzureDevOps {
+        ilist_elsewhere(c, place.clone(), args)?
+    } else {
+        let filters: ItemListFilters = ItemListFilters.new(args, place.project.clone())
+        if query.is_none() {
+            ilist_validate(c, place.clone(), filters.clone())?
+        }
+        let wiql: str = match query.clone() {
+            .Some(text) => text,
+            .None => item_query_for(filters.clone()),
+        }
+        let found: core.Import = c.found()?
+        let request: core.Request = core.Request.Run { place: place.clone(), team: c.options.team.clone(), text: wiql }
+        match core.Connector.answer(found, request)? {
+            core.Reply.Items(found_set) => found_set,
+            _ => fail core.Problem { text: "unexpected list reply" },
+        }
+    }
+    let shown: core.ItemSet = match top {
+        .Some(limit) => ilist_top(set, limit),
+        .None => set,
+    }
+    ilist_print(c, shown)?
+}
+
+/// `item search`: the items that the words or the ID find in the place of this run, at most `top` of them.
+pub fn item_search(c: Context, words: str, top: Option<u64>) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let place: core.Project = c.place(false)?
+    let set: core.ItemSet = ilist_search_for(c, place, words)?
+    let shown: core.ItemSet = match top {
+        .Some(limit) => ilist_top(set, limit),
+        .None => set,
+    }
+    ilist_print(c, shown)?
+}

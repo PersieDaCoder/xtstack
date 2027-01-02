@@ -1,0 +1,89 @@
+namespace core
+
+priv fn write_test_place() -> Project { Project { org: "contoso", project: "Alpha", account: "work@example.com" } }
+
+test "item and link addresses" {
+    assert item_url("contoso", "Alpha One", 7) == "https://dev.azure.com/contoso/Alpha%20One/_apis/wit/workitems/7?api-version=7.1"
+    assert link_url("contoso", 7) == "https://dev.azure.com/contoso/_apis/wit/workItems/7"
+}
+
+test "the same link is found in any case and with the encoded slash" {
+    assert same_link("vstfs:///Git/PullRequestId/p%2fr%2f41", "vstfs:///Git/PullRequestId/P%2FR%2F41")
+    assert !same_link("vstfs:///Git/PullRequestId/p%2fr%2f41", "vstfs:///Git/PullRequestId/p%2fr%2f42")
+    assert linked("https://dev.azure.com/contoso/_apis/wit/workItems/7", "https://dev.azure.com/contoso/_apis/wit/workitems/7")
+    assert !linked("https://dev.azure.com/contoso/_apis/wit/workItems/7", "https://dev.azure.com/contoso/_apis/wit/workItems/8")
+}
+
+test "a write is refused when the item moved to another project" {
+    let moved = json_or_null(items_json("{'id': 7, 'fields': {'System.TeamProject': 'Beta'}}"))
+    let r: Result<(), WriteError> = try same_place(moved, write_test_place(), 7)
+    assert r.is_err()
+    let same = json_or_null(items_json("{'id': 7, 'fields': {'System.TeamProject': 'alpha'}}"))
+    let ok: Result<(), WriteError> = try same_place(same, write_test_place(), 7)
+    assert ok.is_ok()
+}
+
+test "a restore is sent once to the Recycle Bin" {
+    provide { Web.Fake([FakeReply { body: "{}" }], []) } {
+        let r = restore(items_test_session(), Spot { place: write_test_place(), id: 7 })?
+        assert r == Receipt.Restored(7)
+        let asked = FakeWeb.asked()
+        assert asked.len() == 1
+        assert asked[0].method is .Patch
+        assert asked[0].url.contains("/_apis/wit/recyclebin/7?api-version=7.1")
+    }
+}
+
+test "a lost create is found by its parent" {
+    provide { Web.Fake([FakeReply { body: items_json("{'workItems': [{'id': 12}, {'id': 9}]}") }, FakeReply { body: items_json("{'value': [{'id': 12, 'rev': 1, 'fields': {'System.Parent': 5, 'System.Title': 'Login'}}, {'id': 9, 'rev': 1, 'fields': {'System.Parent': 6}}]}") }], []) } {
+        let new = NewItem { kind: "Task", title: "Login", description: "", edits: [], parent: .Some(5), links: [] }
+        let found = find_made(items_test_session(), write_test_place(), new, [])?
+        assert found.is_some()
+        assert found.map { move w => w.id } == .Some(12)
+    }
+}
+
+test "a file needs a name without a path" {
+    let bad: Result<(), PlanError> = try check_file(Upload { name: "a/b.png", bytes: [1u8].to_vec(), url: .None })
+    assert bad.is_err()
+    let fine: Result<(), PlanError> = try check_file(Upload { name: "a.png", bytes: [1u8].to_vec(), url: .None })
+    assert fine.is_ok()
+}
+
+test "a file with an address is not uploaded again" {
+    provide { Web.Fake([], []) } {
+        let f = upload(items_test_session(), write_test_place(), Upload { name: "a.png", bytes: [1u8, 2u8, 3u8].to_vec(), url: .Some("https://dev.azure.com/contoso/_apis/wit/attachments/1") })?
+        assert f.size == 3
+        assert f.url == "https://dev.azure.com/contoso/_apis/wit/attachments/1"
+        assert FakeWeb.asked().len() == 0
+    }
+}
+
+test "a new file is sent once and its address is kept" {
+    provide { Web.Fake([FakeReply { body: items_json("{'url': 'https://dev.azure.com/contoso/_apis/wit/attachments/2'}") }], []) } {
+        let f = upload(items_test_session(), write_test_place(), Upload { name: "a.png", bytes: [1u8, 2u8].to_vec(), url: .None })?
+        assert f.url == "https://dev.azure.com/contoso/_apis/wit/attachments/2"
+        assert f.size == 2
+        let asked = FakeWeb.asked()
+        assert asked.len() == 1
+        assert asked[0].url.contains("/_apis/wit/attachments?fileName=a.png&api-version=7.1")
+    }
+}
+
+test "the account of a place is the one that signs in" {
+    assert pen_holds(items_test_session(), write_test_place())
+    assert !pen_holds(items_test_session(), Project { org: "contoso", project: "Alpha", account: "other@example.com" })
+}
+
+test "an item made earlier in the same call is not taken for a lost one" {
+    provide { Web.Fake([FakeReply { body: items_json("{'id': 7, 'rev': 1, 'fields': {'System.Parent': 5, 'System.Title': 'Login', 'System.TeamProject': 'Alpha'}}") }, FakeReply { body: items_json("{'id': 8, 'rev': 1, 'fields': {'System.Parent': 5, 'System.Title': 'Login', 'System.TeamProject': 'Alpha'}}") }], [FakeRoute { part: "_apis/wit/wiql", reply: FakeReply { body: items_json("{'workItems': [{'id': 7}]}") } }, FakeRoute { part: "_apis/wit/workitemsbatch", reply: FakeReply { body: items_json("{'value': [{'id': 7, 'rev': 1, 'fields': {'System.Parent': 5, 'System.Title': 'Login', 'System.TeamProject': 'Alpha'}}]}") } }]) } {
+        let new = NewItem { kind: "Task", title: "Login", description: "Details", edits: [], parent: .Some(5), links: [] }
+        let unsure = WriteError.Ado(AdoError { kind: .Network, operation: "create work item", hint: "no reply", unsure: true })
+        let r = create(items_test_session(), write_test_place(), [new.clone(), new.clone()], [Row.NotSent, Row.Unsure(unsure)])?
+        let ids: Vec<u32> = []
+        if r is .Items(rows) {
+            for row in rows { if Row.done(row.clone()) is .Some(w) { ids.push(w.id) } }
+        }
+        assert ids == [7, 8]
+    }
+}

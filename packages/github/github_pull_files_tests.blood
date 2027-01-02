@@ -1,0 +1,54 @@
+namespace github
+
+// Rust reads the changed files in parallel. This fake web answers a file read only after a second one
+// has arrived, or after two seconds, and keeps how many reads were open at once.
+
+priv struct MeetState { open: u64 = 0, most: u64 = 0 }
+
+shareable service GhMet {
+    fn most() -> u64
+}
+
+priv fn meet_state() -> std.sync.Mutex<MeetState> { std.sync.Mutex.new(MeetState {}) }
+
+layer core.Web.GhMeet(): core.Web, GhMet needs { std.sys.Clock } {
+    let state: std.sync.Mutex<MeetState> = meet_state()
+
+    fn send(request: core.HttpRequest) -> core.HttpResponse fails { core.SendError } {
+        if !request.url.contains("/contents/") {
+            core.HttpResponse { status: 200, content_type: "application/json", body: std.bytes.of_str("{\"login\": \"ana\"}") }
+        } else {
+            state.with { mut s =>
+                s.open += 1
+                if s.open > s.most { s.most = s.open }
+            }
+            let turns: u64 = 0
+            while turns < 400 && state.with({ mut s => s.most < 2 }) {
+                std.time.sleep(std.time.millis(5))
+                turns += 1
+            }
+            state.with { mut s => s.open -= 1 }
+            core.HttpResponse { status: 200, content_type: "text/plain", body: std.bytes.of_str("text") }
+        }
+    }
+
+    fn pause(_seconds: u64) {}
+
+    fn most() -> u64 { state.with { mut s => s.most } }
+}
+
+test "the changed files are read at the same time" {
+    let rows: Vec<std.json.Value> = []
+    for name in ["a.txt", "b.txt"] {
+        rows.push(std.json.Value.parse("{\"filename\": \"${name}\", \"status\": \"added\"}")?)
+    }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        provide { core.Web.GhMeet() } {
+        let connection = fx_connection(FX_ORG, "t-ana", "ana")
+        let hub = gh_sign_in(gh_client(connection.clone()), connection)?
+        let (files, notes) = gh_files(hub, rows, "base", "new", core.Limits {}, [])
+        assert files.len() == 2 && files[0].path == "a.txt" && files[1].new_text == "text" && notes.is_empty()
+            assert GhMet.most() == 2
+        }
+    }
+}

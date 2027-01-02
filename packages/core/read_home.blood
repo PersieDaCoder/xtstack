@@ -1,0 +1,853 @@
+namespace core
+
+pub struct HomeAsk {
+    pub emails: Vec<(str, str)> = []
+    pub since: str = ""
+    pub deep: bool = false
+    /// Only the pull requests: no work items and no sprints.
+    pub prs_only: bool = false
+    /// Include closed pull requests (active, completed and abandoned) in the pull request read.
+    pub include_closed: bool = false
+    pub marks: Marks = Marks {}
+    /// Pull requests (organization, id) that changed: read their threads and checks also when not `deep`.
+    pub changed: Vec<(str, u32)> = []
+    pub before: Option<HomeData> = .None
+}
+
+pub struct HomeLoad {
+    pub data: HomeData = HomeData {}
+    pub retry_after: Option<u32> = .None
+}
+
+pub const DONE_LIMIT: u64 = 100
+pub const MENTION_LIMIT: u64 = 100
+
+pub const DONE_QUERY: str = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.AssignedTo] = @Me AND [Microsoft.VSTS.Common.StateChangeDate] >= @Today ORDER BY [System.ChangedDate] DESC"
+
+pub const COUNT_FIELD: str = "System.CommentCount"
+pub const MOVED_FIELD: str = "Microsoft.VSTS.Common.StateChangeDate"
+pub const CHANGED_BY_FIELD: str = "System.ChangedBy"
+
+pub const MENTIONED_QUERY: str = "SELECT [System.Id] FROM WorkItems WHERE [System.Id] IN (@RecentMentions) AND [System.ChangedDate] >= @Today - 7 ORDER BY [System.ChangedDate] DESC"
+
+/// The problems of a load: one line for each different error, and the longest wait that was asked.
+pub struct HomeTrouble {
+    pub lines: Vec<str> = []
+    pub retry: Option<u32> = .None
+}
+
+/// One error of a read. A `quiet` error does not make a line.
+pub struct HomeFailure {
+    pub error: AdoError
+    pub quiet: bool
+}
+
+pub fn home_fail(move error: AdoError, quiet: bool) -> HomeFailure { HomeFailure { error, quiet } }
+
+priv fn home_later(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.max(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+/// Adds the failures in their order: the wait is the longest one, and a line is kept once.
+pub fn home_trouble_add(move t: HomeTrouble, move failures: Vec<HomeFailure>) -> HomeTrouble {
+    let lines = t.lines
+    let retry = t.retry
+    for f in failures {
+        let wait: Option<u32> = match f.error.retry_after {
+            .Some(w) => .Some(std.num.min(w, std.u32.MAX.to_u64()).to_u32()),
+            .None => .None,
+        }
+        retry = home_later(retry, wait)
+        let line = AdoError.text(f.error.clone())
+        if !f.quiet && !lines.contains(line.clone()) { lines.push(line) }
+    }
+    HomeTrouble { lines, retry }
+}
+
+/// The sessions of one organization, and the identities that they sign in as.
+pub struct Org {
+    pub name: str
+    pub sessions: Vec<Session> = []
+    pub ids: Vec<str> = []
+}
+
+/// The organizations in the order of the sessions, with the identities of each.
+pub fn organizations(sessions: [Session]) -> Vec<Org> {
+    let orgs: Vec<Org> = []
+    for s in sessions {
+        let name = s.connection.org.clone()
+        let found = orgs.find_index({ o => o.name.eq_ignore_ascii_case(name) })
+        let at = match found {
+            .Some(k) => k,
+            .None => {
+                orgs.push(Org { name: name.clone() })
+                orgs.len() - 1
+            },
+        }
+        orgs[at].sessions.push(s.clone())
+        if !orgs[at].ids.contains(s.identity.id.clone()) { orgs[at].ids.push(s.identity.id.clone()) }
+    }
+    orgs
+}
+
+/// Who signs in on each organization, with the emails known for each account.
+pub fn identities(orgs: [Org], emails: [(str, str)]) -> Vec<Me> {
+    let out: Vec<Me> = []
+    for org in orgs {
+        for session in org.sessions {
+            let account = session.identity.sign_in_name.clone()
+            if out.any({ m => m.org.eq_ignore_ascii_case(org.name) && m.id == session.identity.id }) { continue }
+            let known: Vec<str> = []
+            for (a, email) in emails {
+                if a.eq_ignore_ascii_case(account) {
+                    let e = email.trim().lower()
+                    if !e.is_empty() { known.push(e) }
+                }
+            }
+            if known.is_empty() { known.push(account.lower()) }
+            out.push(Me { org: org.name.clone(), account, id: session.identity.id.clone(), emails: known })
+        }
+    }
+    out
+}
+
+/// The name of the person, when it is not you. `who` is the identity of a work-item field.
+pub fn someone_else(who: std.json.Value, session: Session) -> Option<str> {
+    let me = session.identity
+    let mine = text_at(who.clone(), "/id").eq_ignore_ascii_case(me.id) || text_at(who.clone(), "/uniqueName").eq_ignore_ascii_case(me.sign_in_name)
+    let name = text_at(who, "/displayName")
+    if !mine && !name.is_empty() { .Some(name) } else { .None }
+}
+
+/// The first session that reads the resource. `knows` is tried first: another PAT often gets a 404, which costs a round trip.
+pub fn Org.first_from<T: std.Portable + std.Clone>(o: Org, knows: Option<Session>, read: (Session) -> Result<T, AdoError> from {}) -> Result<T, AdoError> {
+    let order: Vec<Session> = []
+    if knows is .Some(k) { order.push(k.clone()) }
+    for s in o.sessions.clone() { order.push(s.clone()) }
+    let fallback = o.sessions[0].client.error(.Unexpected, "read", "no reader")
+    let tried: Vec<Secret> = []
+    let failed: Option<AdoError> = .None
+    for s in order {
+        if tried.any({ t => Secret.same(t.clone(), s.connection.token.clone()) }) { continue }
+        tried.push(s.connection.token.clone())
+        match read(s.clone()) {
+            .Ok(value) => return .Ok(value),
+            .Err(e) => {
+                if failed.is_none() { failed = .Some(e) }
+            },
+        }
+    }
+    match failed {
+        .Some(e) => .Err(e),
+        .None => .Err(fallback),
+    }
+}
+
+/// The first reader of the resource, or its error.
+priv fn org_first<T: std.Portable + std.Clone>(o: Org, read: (Session) -> Result<T, AdoError> from {}) -> Result<T, AdoError> {
+    Org.first_from(o, .None, read)
+}
+
+priv fn completed_url(org: str, scope: str, id: str, since: str) -> str {
+    "$BASE/$org$scope/_apis/git/pullrequests?searchCriteria.status=completed&searchCriteria.creatorId=${segment(id)}&searchCriteria.queryTimeRangeType=closed&searchCriteria.minTime=${segment(since)}&$$top=$PAGE&api-version=7.1"
+}
+
+/// The completed pull requests that the identities created, of the whole organization or of one project.
+priv fn completed(session: Session, project: Option<str>, ids: [str], since: str) -> Vec<std.json.Value> needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let scope = match project {
+        .Some(p) => "/${segment(p)}",
+        .None => "",
+    }
+    let org = session.connection.org.clone()
+    let replies = std.tasks.for_n_bounded(ids.len(), WIDTH) { i => try session.client.get_json(completed_url(org.clone(), scope.clone(), ids[i].clone(), since.clone()), "list merged pull requests", CODE) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..replies.len() {
+        let reply: std.json.Value = match replies[i].clone() {
+            .Ok(value) => value,
+            .Err(e) => fail e,
+        }
+        for v in list_at(reply, "/value") { out.push(v.clone()) }
+    }
+    out
+}
+
+/// The sessions of the organization that read code: one of the same PAT is routed to code.
+priv fn pr_codes(o: Org, found: Import, session: Session) -> bool {
+    o.sessions.any({ s => Secret.same(s.connection.token.clone(), session.connection.token.clone()) && is_routed(found.routes, s.clone(), true) })
+}
+
+/// The pull requests of one organization: what the readers list, the state of the code, and the failures.
+pub fn pull_requests(o: Org, found: Import, ask: HomeAsk, me: [Me]) -> (Vec<PrWatch>, SourceState, Vec<HomeFailure>) needs { Web, std.tasks.Tasks } {
+    let ids: Vec<str> = o.ids.clone()
+    let readers: Vec<Session> = []
+    for s in o.sessions {
+        if !readers.any({ r => Secret.same(r.connection.token.clone(), s.connection.token.clone()) }) { readers.push(s.clone()) }
+    }
+    readers.sort_by_key({ s => if pr_codes(o.clone(), found.clone(), s.clone()) { 0u64 } else { 1u64 } })
+    let values: Vec<(std.json.Value, Session)> = []
+    let failures: Vec<(AdoError, bool)> = []
+    let read = false
+    for session in readers {
+        let projects: Vec<str> = []
+        for s in o.sessions {
+            if Secret.same(s.connection.token.clone(), session.connection.token) { projects.push(s.connection.project.clone()) }
+        }
+        projects.dedup()
+        let only: Vec<str> = if found.routes.is_empty() { [] } else { projects.clone() }
+        let (mine, failed) = if ask.include_closed {
+            all_pull_requests(session.clone(), ids, only.clone())
+        } else {
+            my_pull_requests(session.clone(), ids, only.clone())
+        }
+        read = read || failed.is_empty() || !mine.is_empty()
+        for v in mine { values.push((v.clone(), session.clone())) }
+        let code = pr_codes(o, found, session.clone())
+        for e in failed { failures.push((e.clone(), code)) }
+        // Closed pull requests already came back with the open ones.
+        if ask.include_closed || ask.since.is_empty() || !code { continue }
+        // As for the open ones: one list of the organization, and project by project if it is refused.
+        let whole: Option<Vec<std.json.Value>> = if projects.len() > 1 {
+            match try completed(session.clone(), .None, ids, ask.since) {
+                .Ok(done) => .Some(done),
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+        if whole is .Some(done) {
+            for v in done {
+                let name = text_at(v.clone(), "/repository/project/name")
+                if projects.any({ p => p.eq_ignore_ascii_case(name) }) { values.push((v.clone(), session.clone())) }
+            }
+            continue
+        }
+        let per = std.tasks.for_n_bounded(projects.len(), WIDTH) { i => try completed(session.clone(), .Some(projects[i].clone()), ids.clone(), ask.since.clone()) }
+        for d in per {
+            match d {
+                .Ok(done) => {
+                    for v in done { values.push((v.clone(), session.clone())) }
+                },
+                .Err(e) => failures.push((e.clone(), false)),
+            }
+        }
+    }
+    let state = if !read && !failures.is_empty() {
+        let (e, _) = failures[0].clone()
+        if is_expected(e.clone()) { SourceState.NoCode } else { SourceState.Failed(AdoError.text(e)) }
+    } else {
+        SourceState.Ok
+    }
+    let out: Vec<HomeFailure> = []
+    for (e, loud) in failures {
+        let quiet = is_expected(e.clone()) && (!loud || state is SourceState.NoCode)
+        out.push(home_fail(e.clone(), quiet))
+    }
+    let seen: Vec<u32> = []
+    let unique: Vec<(std.json.Value, Session)> = []
+    for (v, s) in values {
+        if number_at(v.clone(), "/pullRequestId") is .Some(id) {
+            if !seen.contains(id) {
+                seen.push(id)
+                unique.push((v.clone(), s.clone()))
+            }
+        }
+    }
+    let gone: Vec<u32> = []
+    for (name, id) in Marks.tracked(ask.marks.clone()) {
+        if name.eq_ignore_ascii_case(o.name) && !seen.contains(id) { gone.push(id) }
+    }
+    if state is SourceState.Ok {
+        let reads = std.tasks.for_n_bounded(gone.len(), WIDTH) { i => raw_pr_first(o.clone(), gone[i]) }
+        for i in 0..reads.len() {
+            match reads[i].clone() {
+                .Ok(v) => unique.push((v, o.sessions[0].clone())),
+                .Err(e) => out.push(home_fail(AdoError { target: "PR ${gone[i]}", ..e }, false)),
+            }
+        }
+    }
+    let watched = std.tasks.for_n_bounded(unique.len(), WIDTH) { i => watch_pr(o.clone(), unique[i].1.clone(), unique[i].0.clone(), ask.clone(), me.clone()) }
+    let prs: Vec<PrWatch> = []
+    for i in 0..watched.len() {
+        let (w, failed) = watched[i].clone()
+        for f in failed { out.push(f.clone()) }
+        if w is .Some(x) { prs.push(x.clone()) }
+    }
+    (prs, state, out)
+}
+
+/// One pull request as Home shows it. Reads that fail are kept as failures and the pull request is still shown.
+priv fn watch_pr(o: Org, session: Session, value: std.json.Value, ask: HomeAsk, me: [Me]) -> (Option<PrWatch>, Vec<HomeFailure>) needs { Web } {
+    let out: Vec<HomeFailure> = []
+    let pr = match pull_request(value.clone(), o.sessions.clone(), session.clone()) {
+        .Some(p) => p,
+        .None => return (.None, out),
+    }
+    let status = pr_status(value.clone())
+    let head = text_at(value.clone(), "/lastMergeSourceCommit/commitId")
+    let old: Option<PrWatch> = .None
+    if ask.before is .Some(b) {
+        for w in b.prs {
+            if w.pr.id == pr.id && w.pr.org.eq_ignore_ascii_case(o.name) && old.is_none() { old = .Some(w.clone()) }
+        }
+    }
+    let root = pr_root(session.connection.org.clone(), value.clone())
+    let emails: Vec<str> = []
+    for m in me {
+        if m.org.eq_ignore_ascii_case(o.name) { for e in m.emails { emails.push(e.clone()) } }
+    }
+    let same: Option<PrWatch> = match old.clone() {
+        .Some(prev) => if prev.head == head && !head.is_empty() { .Some(prev) } else { .None },
+        .None => .None,
+    }
+    let pr_mut = pr.clone()
+    let mine = false
+    let reused: Option<PrWatch> = match same.clone() {
+        .Some(prev) => if prev.pr.contributors_loaded { .Some(prev) } else { .None },
+        .None => .None,
+    }
+    if reused is .Some(prev) {
+        pr_mut.main_contributor = prev.pr.main_contributor.clone()
+        pr_mut.main_contributor_commits = prev.pr.main_contributor_commits
+        pr_mut.contributors_loaded = true
+        mine = prev.mine
+    } else {
+        let all = org_first_commits(o.clone(), session.clone(), root.clone())
+        match all {
+            .Ok(commit_list) => {
+                if main_contributor(commit_list) is .Some(c) {
+                    pr_mut.main_contributor = c.name.clone()
+                    pr_mut.main_contributor_commits = c.commits
+                }
+                pr_mut.contributors_loaded = true
+                mine = emails.any({ e => commit_list.any({ c => c.email == e }) })
+            },
+            .Err(e) => {
+                out.push(home_fail(e, false))
+                if old is .Some(prev) {
+                    pr_mut.main_contributor = prev.pr.main_contributor.clone()
+                    pr_mut.main_contributor_commits = prev.pr.main_contributor_commits
+                }
+                mine = match old.clone() {
+                    .Some(prev) => prev.mine,
+                    .None => false,
+                }
+            },
+        }
+    }
+    let watch = PrWatch {
+        pr: pr_mut.clone(),
+        status,
+        creator: text_at(value.clone(), "/createdBy/id"),
+        repo_id: text_at(value.clone(), "/repository/id"),
+        project_id: text_at(value.clone(), "/repository/project/id"),
+        mine,
+        auto_complete: value_at(value.clone(), "/autoCompleteSetBy") is .Some(v) && v.is_object(),
+        reviewers: reviewers(value.clone(), o.ids.clone()),
+        checks: match old.clone() {
+            .Some(prev) => prev.checks.clone(),
+            .None => .None,
+        },
+        threads: match old.clone() {
+            .Some(prev) => prev.threads.clone(),
+            .None => .None,
+        },
+        my_last: match old.clone() {
+            .Some(prev) => prev.my_last.clone(),
+            .None => .None,
+        },
+        pushed: match old.clone() {
+            .Some(prev) => prev.pushed.clone(),
+            .None => .None,
+        },
+        closed: str_at_opt(value.clone(), "/closedDate"),
+        head,
+    }
+    let reviewing = !mine && watch.reviewers.any({ r => r.me })
+    let read = ask.deep || old.is_none() || ask.changed.any({ c => c.1 == pr.id && c.0.eq_ignore_ascii_case(pr.org) })
+    if status != PrStatus.Active || !read || !(mine || reviewing) {
+        watch.pr.open_threads = match old.clone() {
+            .Some(prev) => prev.pr.open_threads,
+            .None => 0,
+        }
+        return (.Some(watch), out)
+    }
+    let talk_r = org_first_threads(o.clone(), session.clone(), root.clone())
+    match talk_r {
+        .Ok(talk) => {
+            pr_mut.open_threads = talk.threads.filter({ t => PrThread.is_open(t) }).len().to_u32()
+            watch.threads = .Some(talk.threads.clone())
+            watch.my_last = talk.my_last.clone()
+            watch.pr = pr_mut.clone()
+        },
+        .Err(e) => out.push(home_fail(e, false)),
+    }
+    let checks_r = org_first_checks(o.clone(), session.clone(), watch.project_id.clone(), watch.pr.id)
+    match checks_r {
+        .Ok(found_checks) => watch.checks = .Some(found_checks),
+        .Err(e) => out.push(home_fail(e, false)),
+    }
+    if !mine && watch.my_last.is_some() {
+        let turns_r = org_first_iterations(o.clone(), session.clone(), root.clone())
+        match turns_r {
+            .Ok(turns) => {
+                let last_turn: Option<Iteration> = .None
+                for t in turns { last_turn = .Some(t.clone()) }
+                if last_turn is .Some(t) {
+                    if t.id > 1 { watch.pushed = .Some(t.when.clone()) }
+                }
+            },
+            .Err(e) => out.push(home_fail(e, false)),
+        }
+    }
+    (.Some(watch), out)
+}
+
+priv fn org_first_commits(o: Org, move s: Session, root: str) -> Result<Vec<CommitInfo>, AdoError> needs { Web } {
+    Org.first_from(o, .Some(s), { x => try commits(x, root.clone()) })
+}
+
+priv fn org_first_threads(o: Org, move s: Session, root: str) -> Result<Talk, AdoError> needs { Web } {
+    let ids = o.ids.clone()
+    Org.first_from(o, .Some(s), { x => try pr_threads_of(x, root.clone(), ids.clone()) })
+}
+
+priv fn org_first_checks(o: Org, move s: Session, project_id: str, id: u32) -> Result<Vec<Check>, AdoError> needs { Web } {
+    Org.first_from(o, .Some(s), { x => try open_checks(x, project_id.clone(), id) })
+}
+
+priv fn org_first_iterations(o: Org, move s: Session, root: str) -> Result<Vec<Iteration>, AdoError> needs { Web } {
+    Org.first_from(o, .Some(s), { x => try iterations(x, root.clone()) })
+}
+
+priv fn raw_pr_first(o: Org, id: u32) -> Result<std.json.Value, AdoError> needs { Web } {
+    org_first(o, { s => try raw_pr(s, id) })
+}
+
+priv fn sprints_url(root: str) -> str { "$root/_apis/work/teamsettings/iterations?$$timeframe=current&api-version=7.1" }
+
+/// The sprints of the current iteration of each project that the sessions read.
+pub fn current_sprints(work: [Session], ask: HomeAsk) -> (Vec<CurrentSprint>, Vec<HomeFailure>) needs { Web, std.tasks.Tasks } {
+    let out: Vec<CurrentSprint> = []
+    let failures: Vec<HomeFailure> = []
+    if ask.before is .Some(b) {
+        if !ask.deep {
+            // `before` holds the sprints of all services, and each connector gives its own.
+            for s in b.sprints {
+                if Provider.of(s.place.org) == Provider.AzureDevOps { out.push(s.clone()) }
+            }
+            return (out, failures)
+        }
+    }
+    let places: Vec<(Project, Session)> = []
+    for s in work {
+        let place = Project { org: s.connection.org.clone(), project: s.connection.project.clone(), account: s.identity.sign_in_name.clone() }
+        let same = places.any({ p => p.0.org.eq_ignore_ascii_case(place.org) && p.0.project.eq_ignore_ascii_case(place.project) })
+        if !same { places.push((place, s.clone())) }
+    }
+    let read = std.tasks.for_n_bounded(places.len(), WIDTH) { i => try places[i].1.client.get_json(sprints_url(base(places[i].0.clone(), .None)), "read current sprint", WORK) }
+    for i in 0..places.len() {
+        match read[i].clone() {
+            .Ok(reply) => {
+                for s in list_at(reply, "/value") {
+                    out.push(CurrentSprint {
+                        place: places[i].0.clone(),
+                        sprint: Sprint {
+                            id: text_at(s.clone(), "/id"),
+                            name: text_at(s.clone(), "/name"),
+                            path: text_at(s.clone(), "/path"),
+                            start: str_at_opt(s.clone(), "/attributes/startDate"),
+                            finish: str_at_opt(s.clone(), "/attributes/finishDate"),
+                        },
+                    })
+                }
+            },
+            .Err(e) => failures.push(home_fail(e.clone(), is_expected(e.clone()))),
+        }
+    }
+    (out, failures)
+}
+
+/// The links of one work item: the pull requests of this organization, and whether it has a picture.
+priv fn home_linked(org: str, value: std.json.Value) -> (Vec<(str, u32)>, bool) {
+    let out: Vec<(str, u32)> = []
+    let picture = false
+    for relation in list_at(value, "/relations") {
+        let url = text_at(relation.clone(), "/url")
+        let rel = text_at(relation.clone(), "/rel")
+        let found: Option<(str, u32)> = .None
+        if rel == "ArtifactLink" {
+            match artifact(url) {
+                .PullRequest { project, repo, id } => found = .Some((org.clone(), id)),
+                _ => {},
+            }
+        } else if rel == "Hyperlink" {
+            match parse_link(url) {
+                .Some(.Pr { org: linked_org, id }) => {
+                    if Provider.of(linked_org) == Provider.AzureDevOps { found = .Some((linked_org.clone(), id)) }
+                },
+                _ => {},
+            }
+        } else if rel == "AttachedFile" {
+            let name = text_at(relation, "/attributes/name").lower()
+            for end in [".png", ".jpg", ".jpeg", ".gif", ".webp"] {
+                if name.ends_with(end) { picture = true }
+            }
+        }
+        if found is .Some(pair) {
+            if !out.contains(pair.clone()) { out.push(pair) }
+        }
+    }
+    (out, picture)
+}
+
+/// The work items of one PAT: the ones assigned to you and the ones that were done since the day of the last look.
+priv fn home_read_items(session: Session, ids: [u64], ask: HomeAsk) -> (Vec<(ItemWatch, (Vec<(str, u32)>, bool))>, Vec<HomeFailure>) needs { Web, std.sys.Clock } {
+    let out: Vec<(ItemWatch, (Vec<(str, u32)>, bool))> = []
+    let failures: Vec<HomeFailure> = []
+    if ids.is_empty() { return (out, failures) }
+    let fields = work_item_fields()
+    fields.push(COUNT_FIELD.clone())
+    fields.push(MOVED_FIELD.clone())
+    fields.push(CHANGED_BY_FIELD.clone())
+    let found = match try current_items(session.clone(), ids.clone(), fields.clone(), true, "read work items") {
+        .Ok(f) => f,
+        .Err(e) => {
+            failures.push(home_fail(e, false))
+            return (out, failures)
+        },
+    }
+    if found.links_failed is .Some(error) { failures.push(home_fail(error, false)) }
+    let place = Project { org: session.connection.org.clone(), project: session.connection.project.clone(), account: "" }
+    let kinds: Vec<KindStates> = []
+    match try read_kinds(session.clone(), place) {
+        .Ok(k) => {
+            kinds = k
+        },
+        .Err(e) => {
+            failures.push(home_fail(e, false))
+        },
+    }
+    let today = millis(ask.since.clone())
+    for value in found.values {
+        if work_item(session, value.clone()) is .Some(item) {
+            let category = ""
+            for k in kinds {
+                if k.kind.eq_ignore_ascii_case(item.kind) {
+                    for st in k.states {
+                        if st.0.eq_ignore_ascii_case(item.state) && category.is_empty() { category = st.1.clone() }
+                    }
+                }
+            }
+            let moved = str_at_opt(value.clone(), "/fields/$MOVED_FIELD")
+            let closed = category.eq_ignore_ascii_case("Completed") || category.eq_ignore_ascii_case("Resolved") || item.state.eq_ignore_ascii_case("Closed")
+            let recent = match (today, moved.clone()) {
+                (.Some(t), .Some(m)) => (millis(m) ?? 0) >= t,
+                _ => false,
+            }
+            let testing = item.state.lower().contains("test")
+            if closed && !recent { continue }
+            if category.eq_ignore_ascii_case("Removed") { continue }
+            let links = home_linked(session.connection.org, value.clone())
+            let changed_by: Option<str> = match value_at(value.clone(), "/fields/$CHANGED_BY_FIELD") {
+                .Some(who) => someone_else(who.to_owned(), session),
+                .None => Option.None,
+            }
+            let done: Option<str> = if recent && (closed || testing) { moved } else { Option.None }
+            let watch = ItemWatch {
+                comments: number_at(value.clone(), "/fields/$COUNT_FIELD") ?? 0,
+                others: .None,
+                prs: .None,
+                screenshot: .None,
+                done,
+                changed_by,
+                category,
+                item,
+            }
+            out.push((watch, links))
+        }
+    }
+    (out, failures)
+}
+
+/// The work items of each PAT: the list of the PAT that reads them, without the ones read twice.
+pub fn list_items(work: [Session], ask: HomeAsk) -> (Vec<(ItemWatch, Session)>, Vec<((str, u32), (Vec<(str, u32)>, bool))>, Vec<HomeFailure>) needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    let lists = std.tasks.for_n_bounded(work.len(), WIDTH) { i => list_items_of(work[i].clone(), ask.clone()) }
+    let seen: Vec<(str, u32)> = []
+    let found: Vec<(ItemWatch, Session)> = []
+    let links: Vec<((str, u32), (Vec<(str, u32)>, bool))> = []
+    let failures: Vec<HomeFailure> = []
+    for i in 0..lists.len() {
+        let (items, errors) = lists[i].clone()
+        for f in errors { failures.push(f.clone()) }
+        for pair in items.clone() {
+            let watch = pair.0.clone()
+            let key = (watch.item.org.lower(), watch.item.id)
+            if !seen.contains(key.clone()) {
+                seen.push(key.clone())
+                links.push((key, pair.1.clone()))
+                found.push((watch, work[i].clone()))
+            }
+        }
+    }
+    (found, links, failures)
+}
+
+priv fn list_items_of(session: Session, ask: HomeAsk) -> (Vec<(ItemWatch, (Vec<(str, u32)>, bool))>, Vec<HomeFailure>) needs { Web, std.sys.Clock, std.tasks.Tasks } {
+    let followed = follow(session.clone())
+    let day = ask.since.clone()
+    let queries: Vec<(str, str, u64)> = []
+    queries.push((MINE_QUERY, "", WORK_ITEM_LIMIT))
+    queries.push((DONE_QUERY, day, DONE_LIMIT))
+    let found = std.tasks.for_n_bounded(queries.len(), WIDTH) { i => try wiql_since(session.clone(), followed.clone(), queries[i].0, queries[i].1.clone(), queries[i].2) }
+    let ids: Vec<u64> = []
+    let failures: Vec<HomeFailure> = []
+    for r in found {
+        match r {
+            .Ok(list) => { for id in list { ids.push(id) } },
+            .Err(e) => failures.push(home_fail(e.clone(), false)),
+        }
+    }
+    ids.sort()
+    ids.dedup()
+    let (items, more) = home_read_items(session, ids, ask)
+    for f in more { failures.push(f.clone()) }
+    (items, failures)
+}
+
+/// The ids of the work items where somebody mentioned you.
+priv fn mention_ids(session: Session) -> Vec<u64> needs { Web } fails { AdoError } {
+    let url = "$BASE/${session.connection.org}/_apis/wit/wiql?$$top=$MENTION_LIMIT&api-version=7.1"
+    let body = std.json.object()
+    body.push("query", std.json.Value.Str { value: MENTIONED_QUERY })
+    let reply = session.client.post_read(url, body.finish(), "find mentions", WORK)?
+    let ids: Vec<u64> = []
+    for w in list_at(reply, "/workItems") {
+        if u64_at(w, "/id") is .Some(id) { ids.push(id) }
+    }
+    ids
+}
+
+/// The ids of the items where somebody mentioned you, for each PAT and organization. A server that does not know the macro makes no noise.
+pub fn list_mentions(work: [Session]) -> (Vec<(Session, Vec<u64>)>, Vec<HomeFailure>) needs { Web, std.tasks.Tasks } {
+    let readers: Vec<Session> = []
+    for s in work {
+        let again = readers.any({ r => r.connection.org.eq_ignore_ascii_case(s.connection.org) && Secret.same(r.connection.token.clone(), s.connection.token.clone()) })
+        if !again { readers.push(s.clone()) }
+    }
+    let reads = std.tasks.for_n_bounded(readers.len(), WIDTH) { i => try mention_ids(readers[i].clone()) }
+    let out: Vec<(Session, Vec<u64>)> = []
+    let failures: Vec<HomeFailure> = []
+    for i in 0..readers.len() {
+        match reads[i].clone() {
+            .Ok(ids) => out.push((readers[i].clone(), ids)),
+            .Err(e) => {
+                failures.push(home_fail(e, true))
+                out.push((readers[i].clone(), []))
+            },
+        }
+    }
+    (out, failures)
+}
+
+priv fn home_state_of(states: [((str, u32), (Option<PrStatus>, Option<str>))], key: (str, u32)) -> (Option<PrStatus>, Option<str>) {
+    for (k, v) in states { if k == key { return v.clone() } }
+    (.None, .None)
+}
+
+/// The pull requests that the work items link: the ones that are listed, and the others read once.
+pub fn link_pull_requests(found: Vec<(ItemWatch, Session)>, links: [((str, u32), (Vec<(str, u32)>, bool))], orgs: [Org], prs: [PrWatch], ask: HomeAsk) -> (Vec<(ItemWatch, Session)>, Vec<HomeFailure>) needs { Web, std.tasks.Tasks } {
+    let states: Vec<((str, u32), (Option<PrStatus>, Option<str>))> = []
+    for w in prs { states.push(((w.pr.org.lower(), w.pr.id), (.Some(w.status), w.closed.clone()))) }
+    if ask.before is .Some(b) {
+        for i in b.items {
+            for p in i.prs.clone() ?? [] {
+                let wanted = p.status == .Some(PrStatus.Completed) || (!ask.deep && p.status == .Some(PrStatus.Abandoned))
+                let key = (p.org.lower(), p.id)
+                if wanted && !states.any({ s => s.0 == key }) { states.push((key, (p.status, p.closed.clone()))) }
+            }
+        }
+    }
+    let missing: Vec<(str, u32)> = []
+    for l in links {
+        for pr in l.1.0 {
+            let key = (pr.0.lower(), pr.1)
+            if !states.any({ s => s.0 == key }) && !missing.contains(key.clone()) { missing.push(key) }
+        }
+    }
+    missing.sort()
+    let reads = std.tasks.for_n_bounded(missing.len(), WIDTH) { i => raw_pr_in(orgs, missing[i].0.clone(), missing[i].1) }
+    let failures: Vec<HomeFailure> = []
+    for i in 0..missing.len() {
+        let (value, failed) = reads[i].clone()
+        if failed is .Some(e) { failures.push(home_fail(e.clone(), is_expected(e.clone()))) }
+        let closed: Option<str> = match value.clone() {
+            .Some(v) => str_at_opt(v, "/closedDate"),
+            .None => Option.None,
+        }
+        let status: Option<PrStatus> = match value.clone() {
+            .Some(v) => Option.Some(pr_status(v)),
+            .None => Option.None,
+        }
+        states.push((missing[i].clone(), (status, closed)))
+    }
+    let out: Vec<(ItemWatch, Session)> = []
+    for (watch, s) in found {
+        let key = (watch.item.org.lower(), watch.item.id)
+        let pair = links.find_index({ l => l.0 == key })
+        let updated = watch.clone()
+        if pair is .Some(at) {
+            let (prs, picture) = links[at].1.clone()
+            updated.screenshot = if picture { .Some(true) } else { .None }
+            let linked_prs: Vec<LinkedPr> = []
+            for p in prs {
+                let (status, closed) = home_state_of(states, (p.0.lower(), p.1))
+                linked_prs.push(LinkedPr { org: p.0.clone(), id: p.1, status, closed })
+            }
+            updated.prs = .Some(linked_prs)
+        }
+        out.push((updated, s.clone()))
+    }
+    (out, failures)
+}
+
+/// A pull request's value and its error, read with the first PAT that reads it.
+priv fn raw_pr_in(orgs: [Org], name: str, id: u32) -> (Option<std.json.Value>, Option<AdoError>) needs { Web, std.tasks.Tasks } {
+    for o in orgs {
+        if o.name.eq_ignore_ascii_case(name) {
+            return match org_first(o.clone(), { s => try raw_pr(s, id) }) {
+                .Ok(v) => (.Some(v), .None),
+                .Err(e) => (.None, .Some(e)),
+            }
+        }
+    }
+    (.None, .None)
+}
+
+/// One job of the home load. The jobs run at the same time, as the threads of the Rust load did.
+pub enum HomeJob {
+    Sprints,
+    Listed,
+    Mentions,
+    Pulls(u64),
+}
+
+/// What one job of the home load found.
+pub enum HomeRead {
+    Sprints(Vec<CurrentSprint>, Vec<HomeFailure>),
+    Listed(Vec<(ItemWatch, Session)>, Vec<((str, u32), (Vec<(str, u32)>, bool))>, Vec<HomeFailure>),
+    Mentions(Vec<(Session, Vec<u64>)>, Vec<HomeFailure>),
+    Pulls(Vec<PrWatch>, SourceState, Vec<HomeFailure>),
+}
+
+priv fn home_run_job(job: HomeJob, work: [Session], orgs: [Org], found: Import, me: [Me], ask: HomeAsk) -> HomeRead needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    match job {
+        .Sprints => {
+            let (sprints, failures) = current_sprints(work, ask)
+            HomeRead.Sprints(sprints, failures)
+        },
+        .Listed => {
+            let (listed, links, failures) = list_items(work, ask)
+            HomeRead.Listed(listed, links, failures)
+        },
+        .Mentions => {
+            let (others, failures) = list_mentions(work)
+            HomeRead.Mentions(others, failures)
+        },
+        .Pulls(i) => {
+            let (prs, state, failures) = pull_requests(orgs[i].clone(), found, ask, me)
+            HomeRead.Pulls(prs, state, failures)
+        },
+    }
+}
+
+/// The state of one source: the reads of its organization, else the refusal, else not signed in.
+priv fn home_source_state(code: [(str, SourceState)], refused: [AdoError], name: str) -> SourceState {
+    for (key, state) in code {
+        if key == name.lower() { return state.clone() }
+    }
+    for e in refused {
+        if e.org == name { return SourceState.Failed(AdoError.text(e.clone())) }
+    }
+    SourceState.Failed("not signed in")
+}
+
+/// The whole home load: the sessions, the organizations and the reads, all at the same time, then the items, the
+/// mentions and the cache save.
+pub fn load_home_with(found: Import, ask: HomeAsk) -> HomeLoad needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let refused: Vec<AdoError> = []
+    let all = sessions(found.connections.clone(), mut refused)
+    let failures: Vec<HomeFailure> = []
+    for e in refused { failures.push(home_fail(e.clone(), false)) }
+    let orgs = organizations(all.clone())
+    let me = identities(orgs.clone(), ask.emails.clone())
+    let work: Vec<Session> = []
+    for s in all {
+        if !ask.prs_only && is_routed(found.routes, s.clone(), false) { work.push(s.clone()) }
+    }
+    // The three lists do not need one another. Only the links from work items to pull requests need both lists.
+    let jobs: Vec<HomeJob> = []
+    jobs.push(HomeJob.Sprints)
+    jobs.push(HomeJob.Listed)
+    jobs.push(HomeJob.Mentions)
+    for i in 0..orgs.len() { jobs.push(HomeJob.Pulls(i)) }
+    let reads = std.tasks.for_n_bounded(jobs.len(), WIDTH) { j => home_run_job(jobs[j].clone(), work.clone(), orgs.clone(), found.clone(), me.clone(), ask.clone()) }
+    let sprints: Vec<CurrentSprint> = []
+    let listed: Vec<(ItemWatch, Session)> = []
+    let links: Vec<((str, u32), (Vec<(str, u32)>, bool))> = []
+    let others: Vec<(Session, Vec<u64>)> = []
+    let pulled: Vec<(Vec<PrWatch>, SourceState)> = []
+    for j in 0..reads.len() {
+        match reads[j].clone() {
+            .Sprints(found_sprints, errors) => {
+                sprints = found_sprints
+                for f in errors { failures.push(f.clone()) }
+            },
+            .Listed(found_items, found_links, errors) => {
+                listed = found_items
+                links = found_links
+                for f in errors { failures.push(f.clone()) }
+            },
+            .Mentions(found_others, errors) => {
+                others = found_others
+                for f in errors { failures.push(f.clone()) }
+            },
+            .Pulls(prs, state, errors) => {
+                pulled.push((prs, state))
+                for f in errors { failures.push(f.clone()) }
+            },
+        }
+    }
+    let prs: Vec<PrWatch> = []
+    let code: Vec<(str, SourceState)> = []
+    for i in 0..orgs.len() {
+        let (org_prs, state) = pulled[i].clone()
+        code.push((orgs[i].name.lower(), state))
+        for w in org_prs { prs.push(w.clone()) }
+    }
+    let names: Vec<str> = []
+    for c in found.connections {
+        if !names.any({ n => n.eq_ignore_ascii_case(c.org) }) { names.push(c.org.clone()) }
+    }
+    let sources: Vec<Source> = []
+    for name in names {
+        let state = home_source_state(code.clone(), refused, name.clone())
+        let accounts: Vec<str> = []
+        for m in me {
+            if m.org.eq_ignore_ascii_case(name) { accounts.push(m.account.clone()) }
+        }
+        accounts.dedup()
+        sources.push(Source { org: name.clone(), accounts, state })
+    }
+    let (items, item_failures) = home_items(listed, links, orgs, prs.clone(), ask.clone())
+    let (mentions, mention_failures) = home_mentioned(others, work, items.clone(), ask.clone())
+    for f in item_failures { failures.push(f.clone()) }
+    for f in mention_failures { failures.push(f.clone()) }
+    let trouble = home_trouble_add(HomeTrouble { lines: found.problems.clone(), retry: .None }, failures)
+    Web.sync_save()
+    let data = HomeData { me, prs, items, mentions, sprints, sources, problems: trouble.lines.clone() }
+    HomeLoad { data, retry_after: trouble.retry }
+}

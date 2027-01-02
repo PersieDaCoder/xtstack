@@ -1,0 +1,460 @@
+namespace gui
+
+/// The kinds of the demo, with the states that each state may move to.
+priv fn demo_kind_pairs() -> Vec<(str, str)> {
+    [("New", "Proposed"), ("Active", "InProgress"), ("Resolved", "Resolved"), ("Closed", "Completed"), ("Removed", "Removed")].to_vec()
+}
+
+/// A person of the demo, with the unique name that the app shows for the account.
+pub fn person(name: str) -> core.Person {
+    let dotted = name.lower().replace(" ", ".")
+    let dashed = name.lower().replace(" ", "-")
+    let unique: str = if name == "Alex Demo" {
+        WORK_ACCOUNT
+    } else if name == "Robin Demo" {
+        CODE_ACCOUNT
+    } else if name == "Sam Sample" {
+        NEW_ACCOUNT
+    } else {
+        "${dotted}@example.com"
+    }
+    core.Person { id: "demo-${dashed}", name: name.clone(), unique: unique }
+}
+
+/// The field rule of a field, that the app asks for.
+priv fn demo_rule(field: str, label: str, required: bool, allowed: [str]) -> core.FieldRule {
+    core.FieldRule { field: field.clone(), name: label.clone(), required: required, allowed: allowed.to_vec(), default: .None, help: "" }
+}
+
+/// The kind of the demo: its states, its moves and its fields.
+pub fn kind(name: str) -> core.KindInfo {
+    let pairs = demo_kind_pairs()
+    let moves: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for pair in pairs.clone() {
+        let state = pair.0.clone()
+        let next: Vec<str> = []
+        for s in next_states(name, state) {
+            if s != state {
+                next.push(s.clone())
+            }
+        }
+        moves.insert(state, next)
+    }
+    moves.insert("", ["New"].to_vec())
+    let fields: Vec<core.FieldRule> = [
+        demo_rule(core.FIELD_TITLE, "Title", true, []),
+        demo_rule(core.FIELD_STATE, "State", true, []),
+        demo_rule(core.FIELD_PRIORITY, "Priority", false, ["1", "2", "3", "4"]),
+    ].to_vec()
+    if name == "Bug" {
+        fields.push(demo_rule(core.FIELD_SEVERITY, "Severity", false, ["1 - Critical", "2 - High", "3 - Medium", "4 - Low"]))
+    }
+    if name == "Task" {
+        fields.push(demo_rule(core.FIELD_ACTIVITY, "Activity", false, ["Design", "Development", "Testing"]))
+        fields.push(demo_rule(core.FIELD_COMPLETED, "Completed Work", false, []))
+    }
+    core.KindInfo { name: name.clone(), states: pairs.clone(), moves: moves, fields: fields }
+}
+
+/// The form of an item: its fields, its comments, its links and its file.
+priv fn demo_form(s: App, item: core.WorkItem) -> core.ItemForm {
+    let detail = item_detail(s.items.slice(0, s.listed), item.clone())
+    let comments: Vec<core.ItemComment> = []
+    for i in 0..detail.comments.len() {
+        let c = detail.comments[i].clone()
+        comments.push(core.ItemComment {
+            id: (900 + i).to_u32(),
+            version: 1,
+            author: person(c.author.clone()),
+            html: c.body.clone(),
+            source: .Some(c.body.clone()),
+            mine: c.author == "Sam Sample",
+            when: c.when.clone(),
+        })
+    }
+    let fields: std.BTreeMap<str, str> = std.BTreeMap.new()
+    fields.insert(core.FIELD_TITLE.clone(), item.title.clone())
+    fields.insert(core.FIELD_STATE.clone(), item.state.clone())
+    fields.insert(core.FIELD_DESCRIPTION.clone(), item.description_html.clone())
+    fields.insert(core.FIELD_CRITERIA.clone(), item.acceptance_html.clone())
+    let here = services_is_here(item.org.clone())
+    if item.kind == "Bug" && !here {
+        fields.insert(core.FIELD_REPRO.clone(), "<p>DEMO text. Open the page.</p><ol><li>Choose a filter</li><li>Save</li></ol>")
+        fields.insert(core.FIELD_SEVERITY.clone(), "3 - Medium")
+    }
+    if item.kind == "Task" && !here {
+        fields.insert(core.FIELD_ACTIVITY.clone(), "Development")
+    }
+    let file = core.FileRef {
+        url: "https://dev.azure.com/${item.org}/_apis/wit/attachments/demo-${item.id}",
+        name: "demo-screenshot.png",
+        size: 48200,
+    }
+    let relations: Vec<core.Relation> = []
+    if detail.parent is .Some(parent) {
+        relations.push(core.Relation {
+            rel: "System.LinkTypes.Hierarchy-Reverse",
+            url: "https://dev.azure.com/${item.org}/_apis/wit/workItems/${parent.id}",
+            name: "Parent",
+            comment: "",
+            item: .Some(parent.id),
+        })
+    }
+    for link in detail.links {
+        let (rel, url, wanted) = demo_link_relation(link.target.clone())
+        relations.push(core.Relation { rel: rel, url: url, name: link.relation.clone(), comment: "", item: wanted })
+    }
+    let files: Vec<core.FileRef> = []
+    if item.id % 2 == 0 && !here {
+        files.push(file)
+    }
+    core.ItemForm {
+        assignee: if item.assigned_to.is_empty() { .None } else { .Some(person(item.assigned_to.clone())) },
+        item: item.clone(),
+        fields: fields,
+        markdown: [],
+        relations: relations,
+        files: files,
+        comments: comments,
+        notes: [],
+    }
+}
+
+/// The relation of a link: its kind, its address and the item it points to.
+priv fn demo_link_relation(target: core.LinkTarget) -> (str, str, Option<u32>) {
+    match target {
+        .Item(other) => ("System.LinkTypes.Related", "https://dev.azure.com/${other.org}/_apis/wit/workItems/${other.id}", .Some(other.id)),
+        .PullRequest { id, .. } => ("ArtifactLink", "vstfs:///Git/PullRequestId/demo-project%2Fdemo-repo%2F${id}", .None),
+        .Commit { sha, .. } => ("ArtifactLink", "vstfs:///Git/Commit/demo-project%2Fdemo-repo%2F${sha}", .None),
+        .Branch(url) => ("Hyperlink", url.clone(), .None),
+        .File(url) => ("Hyperlink", url.clone(), .None),
+        .Address(url) => ("Hyperlink", url.clone(), .None),
+        .Other(url) => ("Hyperlink", url.clone(), .None),
+    }
+}
+
+/// A tree of the demo: a project with the names below it.
+priv fn demo_tree(place: core.Project, names: [str]) -> core.TreeNode {
+    let children: Vec<core.TreeNode> = []
+    for n in names {
+        let path = "${place.project}\\${n}"
+        children.push(core.TreeNode { id: "demo-${path}", name: n.clone(), path: path.clone() })
+    }
+    core.TreeNode { id: "demo-${place.project}", name: place.project.clone(), path: place.project.clone(), children: children }
+}
+
+/// The item of the app with this organization and id, if the app has it.
+priv fn demo_find_item(s: App, org: str, id: u32) -> Option<u64> {
+    for k in 0..s.items.len() {
+        if s.items[k].org == org && s.items[k].id == id {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// The pull request of the app with this key.
+priv fn demo_find_pr(s: App, key: core.PrKey) -> core.PullRequest fails { core.Problem } {
+    for k in 0..s.prs.len() {
+        if s.prs[k].id == key.id && s.prs[k].org == key.place.org {
+            return s.prs[k].clone()
+        }
+    }
+    fail core.Problem { text: "DEMO: this pull request does not exist." }
+}
+
+/// Whether an organization is the one of a link, or any organization when the link has none.
+priv fn demo_same_org(only: Option<str>, org: str) -> bool {
+    match only {
+        .Some(o) => core.same_text(o, org),
+        .None => true,
+    }
+}
+
+/// The items and pull requests of the app that a link names.
+priv fn demo_find_link(s: App, link: core.Link) -> core.Matches {
+    let only: Option<str> = .None
+    let id: u32 = 0
+    let want_item = false
+    let want_pr = false
+    match link {
+        .Item { org, id: n } => {
+            only = .Some(org.clone())
+            id = n
+            want_item = true
+        }
+        .Pr { org, id: n } => {
+            only = .Some(org.clone())
+            id = n
+            want_pr = true
+        }
+        .Bare(n) => {
+            id = n
+            want_item = true
+            want_pr = true
+        }
+    }
+    let items: Vec<core.WorkItem> = []
+    let prs: Vec<core.PullRequest> = []
+    for k in 0..s.items.len() {
+        if want_item && s.items[k].id == id && demo_same_org(only.clone(), s.items[k].org.clone()) {
+            items.push(s.items[k].clone())
+        }
+    }
+    for k in 0..s.prs.len() {
+        if want_pr && s.prs[k].id == id && demo_same_org(only.clone(), s.prs[k].org.clone()) {
+            prs.push(s.prs[k].clone())
+        }
+    }
+    core.Matches { items: items, prs: prs, notes: [] }
+}
+
+/// The builds of a pull request: two checks, and the second one fails for every third pull request.
+priv fn demo_builds(id: u32) -> Vec<core.BuildInfo> {
+    let out: Vec<core.BuildInfo> = []
+    for i in 0..2 {
+        let name = if i == 0 { "demo-web-checks" } else { "demo-api-checks" }
+        let result = if i == 1 && id % 3 == 0 { "failed" } else { "succeeded" }
+        out.push(core.BuildInfo {
+            id: 7000 + id * 2 + i.to_u32(),
+            name: name,
+            number: "20261224.${i + 1}",
+            status: "completed",
+            result: result,
+            finished: "2026-12-24T09:12:00Z",
+            url: "https://dev.azure.com/demo",
+        })
+    }
+    out
+}
+
+/// The conflicts of a pull request that has them.
+priv fn demo_conflicts(pr: core.PullRequest) -> core.PrConflicts {
+    if !pr.conflicts {
+        return core.PrConflicts {}
+    }
+    let pairs = [
+        ("web/src/routes/reports.tsx", "editEdit"),
+        ("web/src/components/ExportMenu.tsx", "addAdd"),
+        ("web/src/lib/date-range.ts", "editEdit"),
+        ("api/Controllers/AttendanceController.cs", "editEdit"),
+        ("api/Models/AttendanceSummary.cs", "renameRename"),
+        ("api/Migrations/20261224_AddExport.cs", "addAdd"),
+        ("api/Services/AttendanceService.cs", "editDelete"),
+        ("agent/src/workflows/export.py", "editEdit"),
+        ("agent/tests/test_export.py", "deleteRename"),
+    ]
+    let files: Vec<core.PrConflict> = []
+    for pair in pairs {
+        files.push(core.PrConflict { path: pair.0.clone(), kind: pair.1.clone() })
+    }
+    core.PrConflicts { total: files.len().to_u32(), files: files }
+}
+
+/// A string that repeats \`text\` \`n\` times.
+priv fn demo_repeat(text: str, n: u64) -> str {
+    let out = ""
+    for k in 0..n {
+        out.push(text)
+    }
+    out
+}
+
+/// The overview of a pull request of the demo: its threads, reviewers, checks, commits and iterations.
+pub fn overview(s: App, pr: core.PullRequest) -> core.PrOverview {
+    let author = person(pr.author.clone())
+    let iterations: Vec<core.Iteration> = []
+    for id in 1..4 {
+        iterations.push(core.Iteration {
+            id: id.to_u32(),
+            author: author.clone(),
+            when: "2026-12-2${1 + id}T0${6 + id}:15:00Z",
+            commit: demo_repeat("${id}", 40),
+        })
+    }
+    let mine = pr.author == "Robin Demo"
+    let reviewers: Vec<core.Reviewer> = [
+        core.Reviewer { person: person("Sam Sample"), vote: .Approved, required: true, declined: false, me: false },
+        core.Reviewer { person: person("Kim Example"), vote: if pr.id % 4 == 0 { .Waiting } else { .NoVote }, required: false, declined: false, me: false },
+    ].to_vec()
+    if !mine {
+        let my_vote: core.Vote = match pr.my_vote {
+            .Some(v) => v,
+            .None => .NoVote,
+        }
+        reviewers.push(core.Reviewer { person: person("Robin Demo"), vote: my_vote, required: pr.required, declined: false, me: true })
+    }
+    let checks: Vec<core.Check> = [
+        core.Check { id: "1", name: "Minimum number of reviewers (2)", state: .Running, blocking: true, build: .None, url: .None },
+        core.Check { id: "2", name: "demo-web-checks", state: .Approved, blocking: true, build: .Some(7000 + pr.id * 2), url: .None },
+        core.Check { id: "3", name: "demo-api-checks", state: if pr.id % 3 == 0 { .Rejected } else { .Approved }, blocking: true, build: .Some(7001 + pr.id * 2), url: .None },
+        core.Check { id: "4", name: "Work item linking", state: .Approved, blocking: false, build: .None, url: .None },
+    ].to_vec()
+    let threads: Vec<core.PrThread> = []
+    for t in detail(pr.clone()).threads {
+        let status = t.status
+        for k in 0..s.threads.len() {
+            if s.threads[k].id == t.id {
+                status = s.threads[k].status
+            }
+        }
+        let comments: Vec<core.PrComment> = []
+        for i in 0..t.comments.len() {
+            let c = t.comments[i].clone()
+            comments.push(core.PrComment {
+                id: (i + 1).to_u32(),
+                parent: if i > 0 { 1 } else { 0 },
+                author: person(c.author.clone()),
+                body: c.body.clone(),
+                when: c.when.clone(),
+                mine: c.author == "Robin Demo",
+            })
+        }
+        let updated = if t.comments.len() > 0 { t.comments[t.comments.len() - 1].when.clone() } else { "" }
+        threads.push(core.PrThread { id: t.id, path: t.path.clone(), side: t.side, first: t.line, last: t.line, status: status, updated: updated, comments: comments })
+    }
+    let main_author = if pr.main_contributor.trim().is_empty() { pr.author.clone() } else { pr.main_contributor.clone() }
+    let others: Vec<str> = []
+    let candidates: Vec<str> = ["Sam Sample", "Kim Example", "Jo Placeholder", "Alex Demo"].to_vec()
+    for k in 0..candidates.len() {
+        let n = candidates[k].clone()
+        if n != main_author {
+            others.push(n.clone())
+        }
+    }
+    let other = if others.len() > 0 { others[0] } else { "Sam Sample" }
+    let extra = if others.len() > 1 { others[1] } else { "Kim Example" }
+    let who_list = [main_author.clone(), other.clone(), main_author.clone(), extra.clone(), main_author.clone()]
+    let commits: Vec<core.CommitInfo> = []
+    for i in 0..5 {
+        let who = who_list[i].clone()
+        commits.push(core.CommitInfo {
+            sha: demo_repeat("${i}abcdef${i}", 5),
+            author: who.clone(),
+            email: person(who.clone()).unique,
+            message: "DEMO commit ${5 - i}",
+            when: "2026-12-2${4 - i}T08:00:00Z",
+        })
+    }
+    let items: Vec<core.ItemRef> = []
+    for k in 0..s.listed {
+        if items.len() < 2 && s.items[k].org == pr.org {
+            items.push(s.items[k].reference())
+        }
+    }
+    let auto_complete: Option<core.Person> = if pr.status == .Active && pr.auto_complete { .Some(person("Robin Demo")) } else { .None }
+    core.PrOverview {
+        pr: pr.clone(),
+        status: pr.status,
+        description: "DEMO text. ${pr.title}.\n\n- The change is small.\n- The tests are new.",
+        creator: author,
+        url: core.pull_page(pr.org.clone(), pr.project.clone(), pr.repo.clone(), pr.id),
+        repo_id: "demo-repo",
+        project_id: "demo-project",
+        head: demo_repeat("3", 40),
+        merge: if pr.conflicts { "conflicts" } else { "succeeded" },
+        conflicts: demo_conflicts(pr.clone()),
+        auto_complete: auto_complete,
+        reviewers: reviewers,
+        checks: checks,
+        commits: commits,
+        iterations: iterations,
+        items: items,
+        strategies: [core.MergeStrategy.NoFastForward, core.MergeStrategy.Squash].to_vec(),
+        threads: threads,
+        my_last: .Some("2026-12-23T10:02:00Z"),
+        reviewed: .Some(2),
+        reader: CODE_ACCOUNT,
+        notes: [],
+    }
+}
+
+/// The answer of the demo to a read of the app.
+pub fn read(s: App, request: core.Read) -> core.Data fails { core.Problem } {
+    match request {
+        .Kinds(place) if services_is_here(place.org.clone()) => return .Kinds(services_kinds(place.org.clone())),
+        .Kind { place, kind: wanted } if services_is_here(place.org.clone()) => return .Kind(services_kind(place.org.clone(), wanted)),
+        .Kinds(_) => {
+            let kinds: Vec<core.KindInfo> = []
+            for k in ["User Story", "Task", "Bug", "Feature", "Epic"] {
+                kinds.push(kind(k))
+            }
+            return .Kinds(kinds)
+        }
+        .Kind { kind: wanted, .. } => return .Kind(kind(wanted)),
+        .Form(wanted) => {
+            let found = demo_find_item(s, wanted.org.clone(), wanted.id)
+            if found is .None {
+                fail core.Problem { text: "DEMO: this item does not exist." }
+            }
+            let index = found ?? 0
+            return .Form(demo_form(s, s.items[index].clone()))
+        }
+        .Areas(place) => return .Tree(demo_tree(place.clone(), ["Agent", "Api", "Web"])),
+        .Iterations(place) => return .Tree(demo_tree(place.clone(), ["Sprint 40", "Sprint 41", "Sprint 42", "Sprint 43"])),
+        .Tags(_) => return .Tags(["BE", "FE", "urgent"].to_vec()),
+        .People { wanted, .. } => {
+            let w = wanted.lower()
+            let out: Vec<core.Person> = []
+            for p in demo_people() {
+                if !p.is_empty() && p.lower().contains(w) {
+                    out.push(person(p))
+                }
+            }
+            return .People(out)
+        }
+        .Overview(key) => return .Overview(overview(s, demo_find_pr(s, key)?)),
+        .Builds(key) => return .Builds(demo_builds(key.id)),
+        .Contributors(keys) => {
+            let out: Vec<core.ContributorReply> = []
+            for k in 0..keys.len() {
+                let key = keys[k].clone()
+                let who: Result<Option<core.Contributor>, str> = .Ok(.None)
+                for k in 0..s.prs.len() {
+                    let pr = s.prs[k].clone()
+                    if pr.id == key.id && pr.org == key.place.org && pr.repo == key.repo {
+                        who = .Ok(.Some(core.Contributor { name: demo_contributor(pr.id, pr.author.clone()), commits: 3 }))
+                    }
+                }
+                out.push(core.ContributorReply { pr: key, who: who })
+            }
+            return .Contributors(out)
+        }
+        .Compare { pr, from, to } => {
+            let d = detail(pr.clone())
+            let picked: Vec<core.ChangedFile> = []
+            for k in 0..d.files.len() {
+                if k % 9 == 0 {
+                    picked.push(d.files[k].clone())
+                }
+            }
+            d.files = picked
+            d.from = from
+            d.seen = to
+            return .Compare(d)
+        }
+        .Repos(_) => {
+            let repos: Vec<core.Repo> = []
+            let repo_names: Vec<str> = ["agent-demo", "api-demo", "web-demo"].to_vec()
+            for k in 0..repo_names.len() {
+                let name = repo_names[k].clone()
+                repos.push(core.Repo { id: "demo-${name}", name: name, project_id: "demo", default_branch: "develop" })
+            }
+            return .Repos(repos)
+        }
+        .Branches { wanted, .. } => {
+            let names = ["develop", "main", "feature/demo-export", "feature/demo-filters", "bug/demo-empty-list"]
+            let out: Vec<core.Branch> = []
+            for k in 0..names.len() {
+                let n = names[k].clone()
+                if n.contains(wanted.trim()) {
+                    out.push(core.Branch { name: n, commit: demo_repeat("0", 40) })
+                }
+            }
+            return .Branches(out)
+        }
+        .Any(link) => return .Any(demo_find_link(s, link)),
+        .File { .. } => return .File(demo_shot_bytes()),
+        _ => fail core.Problem { text: "DEMO: this data is not invented." },
+    }
+}

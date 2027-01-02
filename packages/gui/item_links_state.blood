@@ -1,0 +1,335 @@
+namespace gui
+
+pub struct Linker {
+    pub rel: u64 = 0
+    pub text: ui.TextField = ui.TextField {}
+}
+
+/// The size of a file, in the words of the app: megabytes from one megabyte, else kilobytes, rounded up.
+pub fn size_text(bytes: u64) -> str {
+    if bytes >= 1048576 {
+        let tenths = (bytes * 10 + 524288) / 1048576
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    let kb = (bytes + 1023) / 1024
+    "${kb} KB"
+}
+
+/// The keyboard shortcut of a key, as the screens name it. The tag of macOS in `std.os.Os` is 1.
+fn shortcut_combo(key: str) -> str { if std.os.target_os() == 1 { "Cmd+$key" } else { "Ctrl+$key" } }
+
+/// Starts a link of a relation: the text field of the link takes the focus.
+pub fn App.start_link(mut s: App, move rel: core.ItemRel, mut tx: Tx) {
+    let at: u64 = 0
+    let all = rels()
+    for i in 0..all.len() {
+        if all[i] == rel { at = i }
+    }
+    s.linker = .Some(Linker { rel: at, text: field_of("") })
+    tx.focus("link-text")
+}
+
+/// The link of the typed text, or the problem that the typed text has.
+fn link_of_text(typed: str, rel: core.ItemRel, org: str) -> Result<core.LinkEdit, str> {
+    match core.parse_link(typed.clone()) {
+        .Some(core.Link.Bare(id)) => .Ok(core.LinkEdit.Item { rel, id }),
+        .Some(core.Link.Item { org: there, id }) => {
+            if there.eq_ignore_ascii_case(org.clone()) {
+                .Ok(core.LinkEdit.Item { rel, id })
+            } else {
+                .Ok(core.LinkEdit.Web { url: typed.clone(), comment: "" })
+            }
+        },
+        .Some(core.Link.Pr { .. }) => .Err("pull request"),
+        .None => {
+            if typed.starts_with("https://") || typed.starts_with("http://") {
+                .Ok(core.LinkEdit.Web { url: typed.clone(), comment: "" })
+            } else {
+                .Err("Enter an ID, a work item URL, a pull request URL or a web address.")
+            }
+        },
+    }
+}
+
+/// Whether the open item already links to the item with this id, by a child or a link.
+fn link_known(s: App, index: u64, id: u32, rel: core.ItemRel) -> bool {
+    let key = s.item_key(index)
+    match s.details.lookup(key) {
+        .Some(d) => {
+            for c in d.children.clone() {
+                if c.id == id && rel == core.ItemRel.Child { return true }
+            }
+            for l in d.links.clone() {
+                if l.target is core.LinkTarget.Item(i) {
+                    if i.id == id { return true }
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Whether an item with this id is loaded, in the list, in the details or in the forms.
+fn link_loaded(s: App, org: str, id: u32) -> bool {
+    let key = key_of(org, id)
+    s.index_of(key.clone()).is_some() || s.details.contains(key.clone()) || s.forms.contains(key)
+}
+
+/// The problem that a typed link has in the open item, or nothing when it can be added.
+fn link_problem(s: App, is_err: bool, move err: str, is_item: bool, id: u32, index: u64, own: u32, rel: core.ItemRel, org: str) -> Option<str> {
+    if is_err { return Option.Some(err) }
+    if !is_item { return Option.None }
+    if id == own { return Option.Some("An item cannot link to itself.") }
+    if !link_loaded(s, org.clone(), id) {
+        return Option.Some("Work item ${id} was not found in the loaded items. Check the ID or open it first.")
+    }
+    if link_known(s, index, id, rel) { return Option.Some("${id} is already linked.") }
+    Option.None
+}
+
+/// Adds the link that the link field names to the draft of the open item.
+pub fn App.add_link(mut s: App, mut tx: Tx) {
+    let linker = match s.linker.clone() {
+        .Some(l) => l,
+        .None => return,
+    }
+    let index = match s.selected_index() {
+        .Some(i) => i,
+        .None => return,
+    }
+    let org = s.items[index].org.clone()
+    let own = s.items[index].id
+    let typed = linker.text.value.trim().clone()
+    let rel = rels()[linker.rel]
+    let link = link_of_text(typed.clone(), rel, org.clone())
+    let is_pr = match link.clone() {
+        .Err(p) => p == "pull request",
+        _ => false,
+    }
+    if is_pr {
+        s.link_pull(org_of_typed(typed.clone()), id_of_typed(typed.clone()), mut tx)
+        return
+    }
+    let (is_err, err, is_item, item_id) = match link.clone() {
+        .Err(p) => (true, p.clone(), false, 0u32),
+        .Ok(core.LinkEdit.Item { id, .. }) => (false, "", true, id),
+        _ => (false, "", false, 0u32),
+    }
+    let problem = link_problem(s, is_err, err.clone(), is_item, item_id, index, own, rel, org.clone())
+    let blocked = problem.is_some()
+    if blocked {
+        s.notice = problem.clone()
+        return
+    }
+    let edit = match link.clone() {
+        .Ok(e) => e,
+        .Err(_) => return,
+    }
+    let d = std.mem.take(mut s.draft)
+    match d {
+        .Some(dd) => {
+            let next = dd
+            if !next.links.contains(edit.clone()) { next.links.push(edit.clone()) }
+            s.draft = .Some(next)
+            s.linker = .None
+        },
+        .None => {},
+    }
+}
+
+/// The organization of a typed pull request link.
+fn org_of_typed(typed: str) -> str {
+    match core.parse_link(typed) {
+        .Some(core.Link.Pr { org, .. }) => org,
+        _ => "",
+    }
+}
+
+/// The number of a typed pull request link.
+fn id_of_typed(typed: str) -> u32 {
+    match core.parse_link(typed) {
+        .Some(core.Link.Pr { id, .. }) => id,
+        _ => 0,
+    }
+}
+
+/// Links the open item to a pull request that is loaded: a plan writes the link.
+fn App.link_pull(mut s: App, org: str, id: u32, mut tx: Tx) {
+    let at = s.known_pr(org.clone(), id)
+    let index = s.selected_index()
+    if at is .None || index is .None {
+        s.notice = .Some("Pull request ${id} is not loaded. Open it with ${shortcut_combo("K")}, then link the item on its Overview.")
+        return
+    }
+    let pr = s.prs[at.unwrap_or(0)].clone()
+    let item = s.items[index.unwrap_or(0)].clone()
+    let code = s.write_place(pr.org.clone(), pr.project.clone(), true)
+    let place = s.write_place(item.org.clone(), item.project.clone(), false)
+    if code is .None || place is .None {
+        s.notice = .Some("No account writes there. Choose one in Accounts.")
+        return
+    }
+    let account = match code {
+        .Some(c) => c.account.clone(),
+        .None => "",
+    }
+    let spot = core.Spot { place: match place { .Some(p) => p, .None => core.Project {} }, id: item.id }
+    let pr_key = core.PrKey.acting_as(core.PullRequest.key(pr.clone()), account)
+    let write = core.Write.LinkItems { pr: pr_key, add: [spot], remove: [], before: [] }
+    let about = "${core.org_name(pr.org.clone())} pull request ${id} \u{00B7} ${pr.title}"
+    let name = core.item_name_of(item.org.clone(), item.id)
+    let plan = Plan { title: "Link pull request", about, rows: [], texts: [], warn: .None, button: "Link ${name}", danger: false, code: false, names: ["${name} ${item.title}"], write, then: .Item(s.item_key(index.unwrap_or(0))), opened: 0 }
+    s.linker = .None
+    s.open_plan(plan, mut tx)
+}
+
+/// The relation of a link of the open item, as the form of the item shows it.
+pub fn App.relation_for(s: App, link: core.ItemLink) -> Option<core.Relation> {
+    let form = s.open_form()?
+    for r in move form.relations {
+        let hit = match link.target {
+            core.LinkTarget.Item(item) => r.item == .Some(item.id) && !r.rel.contains("Hierarchy"),
+            core.LinkTarget.PullRequest { id, .. } => r.url.contains("/PullRequestId/") && r.url.lower().ends_with("%2f${id}"),
+            core.LinkTarget.Commit { sha, .. } => r.url.contains(sha.clone()),
+            core.LinkTarget.Address(name) => r.url == name,
+            core.LinkTarget.Branch(name) => r.url == name,
+            core.LinkTarget.File(name) => r.url == name,
+            core.LinkTarget.Other(name) => r.url == name,
+        }
+        if hit { return .Some(r) }
+    }
+    .None
+}
+
+/// Removes a link of the item when it is on the draft as a removal, or marks it to be removed.
+pub fn App.flip_link(mut s: App, rel: str, url: str, mut tx: Tx) {
+    let link = core.LinkEdit.Remove { rel: rel.clone(), url: url.clone() }
+    let d = std.mem.take(mut s.draft)
+    if d is .Some(dd) {
+        let next = dd
+        let kept: Vec<core.LinkEdit> = []
+        let found = false
+        for l in move next.links {
+            if !found && l == link {
+                found = true
+            } else {
+                kept.push(move l)
+            }
+        }
+        if !found { kept.push(link.clone()) }
+        next.links = kept
+        s.draft = .Some(next)
+    }
+}
+
+/// Whether the draft removes this link.
+pub fn App.is_removing(s: App, url: str) -> bool {
+    match s.draft.clone() {
+        .Some(d) => {
+            for l in d.links.clone() {
+                if l is core.LinkEdit.Remove { url: u, .. } {
+                    if u == url { return true }
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+/// Asks the system for the files to attach. The answer comes back as a pick.
+pub fn App.choose_files(mut s: App, mut tx: Tx) {
+    let t = s.ticket
+    s.ticket = t + 1
+    tx.run(.PickFiles { ticket: t, many: true })
+}
+
+/// The window reads the clipboard: `paste_here` gets what it holds.
+pub fn App.paste_file(mut _s: App, mut tx: Tx) { tx.window.push(.PasteFile) }
+
+/// What the clipboard holds, after "Paste a screenshot".
+pub fn App.paste_here(mut s: App, content: Pasted, mut tx: Tx) {
+    if !s.attach_pasted(content, mut tx) { s.notice = .Some("The clipboard has no picture and no file.") }
+}
+
+/// Attaches a pasted picture or file. False when the clipboard has none.
+pub fn App.attach_pasted(mut s: App, content: Pasted, mut tx: Tx) -> bool {
+    if !content.files.is_empty() {
+        s.attach_paths(content.files, mut tx)
+        return true
+    }
+    let .Some(image) = content.image else { return false }
+    let org: Option<str> = match s.selected_index() { .Some(at) => .Some(s.items[at].org.clone()), .None => .None }
+    if !s.takes_files(org, mut tx) { return true }
+    s.plan_attach([core.Upload { name: s.shot_name(), bytes: image.clone(), url: .None }], mut tx)
+    true
+}
+
+/// The answer of a file dialog: the place to save a file of the item, or the files to attach. A closed dialog has none.
+pub fn App.picked(mut s: App, ticket: u32, files: [str], mut tx: Tx) {
+    if s.shots.saves.find_index({ save => save.0 == ticket }) is .Some(at) {
+        let url = s.shots.saves[at].1.clone()
+        let _ = s.shots.saves.try_remove(at)
+        if files.first() is .Some(path) { s.save_to(url, path.to_owned(), mut tx) }
+        return
+    }
+    if !files.is_empty() { s.attach_paths(files, mut tx) }
+}
+
+/// Asks where to save a file of the item. The answer comes back as a pick.
+pub fn App.save_file(mut s: App, url: str, name: str, mut tx: Tx) {
+    let t = s.ticket
+    s.ticket = t + 1
+    s.shots.saves.push((t, url.clone()))
+    tx.run(.PickSave { ticket: t, name: name.clone() })
+}
+
+/// Reads a file of the item to save it at the path that the user chose.
+pub fn App.save_to(mut s: App, move url: str, move path: str, mut tx: Tx) {
+    let index = match s.selected_index() {
+        .Some(i) => i,
+        .None => return,
+    }
+    let item = s.items[index].clone()
+    let place = core.Project { org: item.org.clone(), project: item.project.clone(), account: item.account.clone() }
+    s.notice = .Some("Reading the file.")
+    s.want(Want.Save(url.clone(), path), core.Read.File { place, url, max_bytes: core.FILE_LIMIT }, mut tx)
+}
+
+/// Writes the bytes of a file at the path that the user chose. The host tells when it cannot.
+pub fn App.write_file(mut s: App, path: str, bytes: [u8], mut tx: Tx) {
+    tx.run(.SaveFile { path: path.clone(), bytes: bytes.to_vec() })
+    s.notice = .Some("Saved ${path}.")
+}
+
+/// Adds a task on the story of the open screen: the create form opens on its title.
+pub fn App.add_task_here(mut s: App, mut tx: Tx) {
+    s.open_add_task(mut tx)
+    if s.create.is_some() {
+        tx.focus(CREATE_TITLE)
+    }
+}
+
+/// Plans the attach of files to the open item.
+pub fn App.plan_attach(mut s: App, move files: Vec<core.Upload>, mut tx: Tx) {
+    let index = match s.selected_index() {
+        .Some(i) => i,
+        .None => return,
+    }
+    if files.is_empty() { return }
+    let item = s.items[index].clone()
+    let place = match s.write_place(item.org.clone(), item.project.clone(), false) {
+        .Some(p) => p,
+        .None => core.Project { org: item.org.clone(), project: item.project.clone(), account: item.account.clone() },
+    }
+    let names: Vec<str> = []
+    for f in files.clone() {
+        names.push("${f.name}, ${size_text(f.bytes.len())}")
+    }
+    let button = if files.len() == 1 { "Attach 1 file" } else { "Attach ${files.len()} files" }
+    let write = core.Write.AttachFiles { spot: core.Spot { place, id: item.id }, rev: item.rev, files }
+    let about = "${work_item_tag(item.org.clone(), item.id)} \u{00B7} ${item.title}"
+    let plan = Plan { title: "Attach files", about, rows: [], texts: [], warn: .None, button: button, danger: false, code: false, names, write, then: .Item(s.item_key(index)), opened: 0 }
+    s.open_plan(plan, mut tx)
+}

@@ -1,0 +1,56 @@
+namespace core
+
+/// The real tasks, clock and file system of a download test.
+priv layer DownloadHost = { std.tasks.PoolTasks, std.sys.Env.Empty, std.sys.Clock.Live, std.sys.SystemFs }
+
+/// A stub client that sends the body in small parts.
+priv fn dl_stub() -> http.ClientStubConfig { http.ClientStubConfig.empty().with_chunk_size(4096u64) }
+
+/// A new folder for one download.
+priv fn dl_dir() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("xtstack-download")?
+}
+
+/// Downloads a body the stub client answers with, through the real web layer and the real update check.
+priv fn dl_case(body: str, expected: str, dest: str, max_bytes: u64) -> Result<(), Problem> needs { Web, std.sys.Fs, http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/xtstack.zip", 200u16, body)
+    try download_verified("https://example.test/xtstack.zip", expected, dest, max_bytes)
+}
+
+test "an update download is written as it arrives and its checksum matches" {
+    provide { DownloadHost, http.Client.Stub(dl_stub()), Web.Live } {
+        let dir = dl_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let body = std.text.repeat("a", 150000u64)
+        let dest = std.path.join(dir.path(), "xtstack.zip")
+        let done = dl_case(body, sha256_hex(std.bytes.of_str(body)), dest, 1000000u64)
+        assert done.is_ok()
+        assert std.sys.Fs.read_text(dest)? == body
+    }
+}
+
+test "an update download that does not match its checksum leaves no file" {
+    provide { DownloadHost, http.Client.Stub(dl_stub()), Web.Live } {
+        let dir = dl_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let body = std.text.repeat("b", 150000u64)
+        let other = std.text.repeat("c", 150000u64)
+        let dest = std.path.join(dir.path(), "xtstack.zip")
+        let failed = dl_case(body, sha256_hex(std.bytes.of_str(other)), dest, 1000000u64)
+        assert failed.is_err()
+        assert (failed.err() ?? problem("")).text.contains("did not match its checksum")
+        assert !std.sys.Fs.exists(dest)?
+    }
+}
+
+test "an update download larger than its limit stops, and leaves no file" {
+    provide { DownloadHost, http.Client.Stub(dl_stub()), Web.Live } {
+        let dir = dl_dir()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let body = std.text.repeat("d", 150000u64)
+        let dest = std.path.join(dir.path(), "xtstack.zip")
+        let big = dl_case(body, sha256_hex(std.bytes.of_str(body)), dest, 100000u64)
+        assert big.is_err()
+        assert !std.sys.Fs.exists(dest)?
+    }
+}

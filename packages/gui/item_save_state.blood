@@ -1,0 +1,280 @@
+namespace gui
+
+/// How long a review of a write stays valid, in milliseconds.
+pub const REVIEW_LIMIT: i64 = 900000
+/// The key of the field where the user types the name of an item to delete it.
+pub const DELETE_KEY: str = "delete-typed"
+
+pub struct WriteReview {
+    pub item: str = ""
+    pub changes: Vec<Change> = []
+    pub opened: i64 = 0
+    pub conflict: Option<u32> = .None
+    pub by: Option<str> = .None
+}
+
+pub struct DeleteDialog {
+    pub item: str = ""
+    pub typed: ui.TextField = ui.TextField {}
+    pub opened: i64 = 0
+}
+
+/// The changes that the draft of the open item makes to the item.
+pub fn App.pending(s: App) -> Vec<Change> {
+    match (s.selected_index(), s.draft.clone()) {
+        (.Some(i), .Some(d)) => Draft.changes(d, s.items[i].clone()),
+        _ => [],
+    }
+}
+
+/// A review can open when the user can write, the item is ready, the draft has no problem and something changed.
+pub fn App.can_review(s: App) -> bool {
+    if !s.can_write() || s.current_item_unready() { return false }
+    let problem = match s.draft.clone() {
+        .Some(d) => Draft.problem(d, s.today).is_none(),
+        .None => false,
+    }
+    problem && !s.pending().is_empty()
+}
+
+/// Opens the review of the changes of the open item, before they are sent.
+pub fn App.open_review(mut s: App, mut tx: Tx) {
+    if !s.can_review() { return }
+    let item = match s.selected.clone() {
+        .Some(k) => k,
+        .None => return,
+    }
+    let today = s.today
+    let d = std.mem.take(mut s.draft)
+    match d {
+        .Some(x) => s.draft = .Some(Draft.settle_dates(move x, today)),
+        .None => {},
+    }
+    if s.pending().is_empty() { return }
+    s.notice = .None
+    // The review is stamped and aged by one clock: `out.now`, the clock of the last message.
+    s.out.now = tx.now
+    s.review = .Some(WriteReview { item, changes: s.pending(), opened: tx.now, conflict: .None, by: .None })
+    s.out.snag = .None
+    s.out.unsure = .None
+    s.skew = 0
+}
+
+/// The review is older than its limit: the changes must be checked again.
+pub fn App.review_expired(s: App) -> bool {
+    match s.review.clone() {
+        .Some(r) => s.out.now - r.opened + s.skew > REVIEW_LIMIT,
+        .None => false,
+    }
+}
+
+/// Confirms the review: the change is sent, or kept in this window for a demo.
+pub fn App.confirm_review(mut s: App, mut tx: Tx) {
+    s.out.now = tx.now
+    if !s.can_write() || s.review_expired() || s.is_sending() { return }
+    let review = match s.review.clone() {
+        .Some(r) => r,
+        .None => return,
+    }
+    if review.conflict.is_some() { return }
+    let index = match s.index_of(review.item.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if s.show_conflict(index, mut tx) { return }
+    if s.sends() {
+        s.send_update(index, mut tx)
+        return
+    }
+    let d = match s.draft.clone() {
+        .Some(d) => d,
+        .None => return,
+    }
+    let before = s.items[index].clone()
+    let patch = Draft.patch(d, before.clone(), "")
+    let item = put(before, patch)
+    item.rev = item.rev + 1
+    s.review = .None
+    let line = "DEMO: nothing was sent. ${work_item_tag(item.org.clone(), item.id)} changed in this window only."
+    s.settle_item(index, item, line, mut tx)
+}
+
+/// Puts a written item in the list, keeps the draft of the open item, and selects the next row.
+pub fn App.settle_item(mut s: App, index: u64, move item: core.WorkItem, move line: str, mut tx: Tx) {
+    let next = s.after_write(index)
+    let key = s.item_key(index)
+    let _ = s.parked.remove(key.clone())
+    let _ = s.server.remove(key.clone())
+    if s.selected is .Some(k) {
+        if k == key { s.draft = .Some(Draft.new(item.clone())) }
+    }
+    s.haystack[index] = haystack(item.clone())
+    s.items[index] = item.clone()
+    s.relist(mut tx)
+    if next is .Some(nk) {
+        if s.index_of(nk) is .Some(ni) {
+            if s.listed_position(ni).is_some() { s.select_item(ni, mut tx) }
+        }
+    }
+    s.notice = .Some(line)
+}
+
+/// The key of the row after the item, when the list of the screen shows the item in a table.
+fn App.after_write(s: App, index: u64) -> Option<str> {
+    let table = s.screen == s.home && !(s.screen == .Sprint && s.board.taskboard)
+    if !table { return .None }
+    let at = s.listed_position(index)?
+    let next = s.listed_at(at + 1)?
+    .Some(s.item_key(next))
+}
+
+/// Sends the review, and moves the focus on when the write is sent.
+pub fn App.send_review(mut s: App, mut tx: Tx) {
+    s.confirm_review(mut tx)
+    if s.review.is_none() {
+        s.after_send(mut tx)
+    }
+}
+
+/// After a write: the focus goes to the field that started it, or to the screen.
+pub fn App.after_send(mut s: App, mut tx: Tx) {
+    let writing = std.mem.take(mut s.writing_in)
+    match writing {
+        .Some(key) => tx.focus(key),
+        .None => s.focus_screen(mut tx),
+    }
+}
+
+/// Closes the review, unless the write is on its way.
+pub fn App.close_review(mut s: App, mut tx: Tx) {
+    if !s.is_sending() {
+        s.review = .None
+        s.out.snag = .None
+        s.out.unsure = .None
+    }
+}
+
+/// Drops one change of the draft. The review keeps the changes that are left, or closes.
+pub fn App.drop_change(mut s: App, field: str, mut tx: Tx) {
+    let index = match s.selected_index() {
+        .Some(i) => i,
+        .None => return,
+    }
+    if s.is_sending() { return }
+    let d = match std.mem.take(mut s.draft) {
+        .Some(d) => d,
+        .None => return,
+    }
+    s.draft = .Some(Draft.reset(move d, field.clone(), s.items[index].clone()))
+    s.out.unsure = .None
+    s.out.snag = .None
+    let left = s.pending()
+    if s.review is .Some(r) && !left.is_empty() {
+        let next = r.clone()
+        next.changes = left
+        s.review = .Some(next)
+    } else {
+        s.review = .None
+    }
+}
+
+/// Rebases the draft on the newer item of the server: the changes that still fit are kept.
+pub fn App.rebase_review(mut s: App, mut tx: Tx) {
+    let key = match s.review.clone() {
+        .Some(r) => r.item,
+        .None => return,
+    }
+    let server = match s.server.get_cloned(key.clone()) {
+        .Some(sv) => sv,
+        .None => return,
+    }
+    let index = match s.index_of(key.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let d = match s.draft.clone() {
+        .Some(d) => d,
+        .None => return,
+    }
+    let result: Result<Draft, core.Problem> = try Draft.rebase(d, s.items[index].clone(), server.clone())
+    match result {
+        .Ok(next) => {
+            let _ = s.server.remove(key.clone())
+            s.review = .None
+            s.items[index] = server
+            s.draft = .Some(next)
+            s.open_review(mut tx)
+            if s.review.is_none() {
+                s.notice = .Some("The server already has your changes, so there is nothing to send.")
+            }
+        },
+        .Err(e) => {
+            s.out.snag = .Some(Snag { text: e.text.clone(), unsure: false })
+        },
+    }
+}
+
+/// Opens the dialog that deletes the open item, where the user types its name.
+pub fn App.open_delete(mut s: App, mut tx: Tx) {
+    if !s.can_write() || s.current_item_unready() { return }
+    match s.selected.clone() {
+        .Some(item) => {
+            s.out.snag = .None
+            s.delete = .Some(DeleteDialog { item, typed: field_of(""), opened: tx.now })
+            tx.focus(DELETE_KEY)
+        },
+        .None => {},
+    }
+}
+
+/// The typed name is the name of the item, so that the delete can go on.
+pub fn App.can_delete(s: App) -> bool {
+    if !s.can_write() { return false }
+    match s.delete.clone() {
+        .Some(d) => last_segment(d.item.clone(), "/") == d.typed.value.trim(),
+        .None => false,
+    }
+}
+
+/// Deletes the item after the user typed its name. Without a service the item is only hidden.
+pub fn App.confirm_delete(mut s: App, mut tx: Tx) {
+    if !s.can_delete() || s.is_sending() { return }
+    let key = match s.delete.clone() {
+        .Some(d) => d.item,
+        .None => return,
+    }
+    if s.sends() {
+        s.send_delete(key, mut tx)
+        return
+    }
+    s.delete = .None
+    s.hide_item(key.clone(), mut tx)
+    s.notice = .Some("DEMO: nothing was sent. ${key.replace("/", " ")} hidden in this window only.")
+}
+
+/// Closes the delete dialog, unless the delete is on its way.
+pub fn App.close_delete(mut s: App, mut tx: Tx) {
+    if !s.is_sending() {
+        s.delete = .None
+        s.out.snag = .None
+    }
+}
+
+/// Hides an item from the app, and leaves it when it is open.
+pub fn App.hide_item(mut s: App, key: str, mut tx: Tx) {
+    s.deleted.insert(key.clone())
+    let _ = s.parked.remove(key.clone())
+    if s.selected is .Some(k) {
+        if k == key {
+            s.draft = .None
+            s.deselect(mut tx)
+        }
+    }
+    s.relist(mut tx)
+}
+
+/// Shows an item that was hidden again.
+pub fn App.unhide_item(mut s: App, key: str, mut tx: Tx) {
+    let _ = s.deleted.remove(key.clone())
+    s.relist(mut tx)
+}

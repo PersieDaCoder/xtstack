@@ -1,0 +1,520 @@
+/// The functions that need the people of a pull request (`person`), the iterations and the files of a work item are not
+/// here yet; see the report.
+namespace core
+
+/// The scope that a write of a pull request is asked for.
+priv const PR_WRITE_SCOPE: str = "Code (read & write)"
+
+/// Most characters in one comment.
+priv const PR_NOTE_LIMIT: u64 = 150000
+
+/// The id that Azure DevOps uses for nobody: clears auto-complete.
+pub const PR_NOBODY: str = "00000000-0000-0000-0000-000000000000"
+
+/// An Azure DevOps error as a write error.
+priv fn pr_ado(move e: AdoError) -> WriteError { WriteError.Ado(e) }
+
+/// The value and address of a pull request that belongs to the project and repository of the key.
+pub fn open_pr(pen: Session, key: PrKey) -> (std.json.Value, str) needs { Web } fails { WriteError } {
+    let value = match try raw_pr(pen.clone(), key.id) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    let project = text_at(value, "repository/project/name")
+    let repo = text_at(value, "repository/name")
+    if !same_text(project, key.place.project) || !same_text(repo, key.repo) {
+        fail WriteError.Setup("pull request ${key.id} belongs to $project/$repo, not to ${key.place.project}/${key.repo}.")
+    }
+    let root = "${BASE}/${pen.connection.org}/_apis/git/repositories/${segment(text_at(value, "repository/id"))}/pullRequests/${key.id}"
+    (value, root)
+}
+
+/// The value and address of an active pull request.
+pub fn open_active(pen: Session, key: PrKey) -> (std.json.Value, str) needs { Web } fails { WriteError } {
+    let (value, root) = open_pr(pen, key)?
+    if pr_status(value) != .Active { fail WriteError.Plan(PlanError.PrClosed) }
+    (value, root)
+}
+
+/// The changed files of a compare, keyed by path, with the id that the server tracks for each change.
+priv fn pr_tracking(pen: Session, root: str, seen: u32, from: u32) -> Map<str, u32> needs { Web } fails { AdoError } {
+    let out: Map<str, u32> = Map.new()
+    let skip: u64 = 0
+    loop {
+        let url = "$root/iterations/$seen/changes?$$compareTo=$from&$$top=2000&$$skip=$skip&api-version=7.1"
+        let reply = pen.client.get_json(url, "read changed files", CODE)?
+        for entry in list_at(reply, "changeEntries") {
+            let .Some(id) = number_at(entry, "changeTrackingId") else { continue }
+            for path in ["item/path", "originalPath"] {
+                let p = pr_strip_slashes(text_at(entry, path))
+                if !p.is_empty() && !out.contains(p) { out.insert(p, id) }
+            }
+        }
+        let next = pr_u64_at(reply, "nextSkip")
+        if next <= skip { return out }
+        skip = next
+    }
+}
+
+/// The file of a note, without the slashes at its start.
+pub fn note_path(note: Note) -> Option<str> {
+    match note.target {
+        .File(path) => .Some(pr_strip_slashes(path)),
+        .Lines { path, .. } => .Some(pr_strip_slashes(path)),
+        _ => .None,
+    }
+}
+
+/// A note has text, at most `PR_NOTE_LIMIT` characters, and a line range that starts at a line.
+pub fn check_note(note: Note) -> () fails { PlanError } {
+    if note.text.trim().is_empty() { fail PlanError.EmptyText }
+    let count: u64 = 0
+    for c in note.text.chars() { count += 1 }
+    if count > PR_NOTE_LIMIT { fail PlanError.LongText(PR_NOTE_LIMIT) }
+    match note.target {
+        .Lines { first, last, .. } => if first == 0 || last < first { fail PlanError.BadValue("the line range") },
+        _ => {},
+    }
+}
+
+/// The vote as Azure DevOps counts it.
+priv fn pr_vote_number(vote: Vote) -> i64 {
+    match vote {
+        .Approved => 10,
+        .ApprovedWithSuggestions => 5,
+        .NoVote => 0,
+        .Waiting => -5,
+        .Rejected => -10,
+    }
+}
+
+/// Posts one note: a reply to a thread, or a new thread on the pull request, on a file or on some lines of a file.
+/// Returns the id of the thread.
+priv fn pr_send_note(pen: Session, root: str, review: Review, note: Note, files: Map<str, u32>) -> u32 needs { Web } fails { WriteError } {
+    let content = std.json.encode(pr_text_value(note.text.clone()))
+    if note.target is .Reply(thread) {
+        let body = std.json.Value.parse("{\"parentCommentId\":1,\"content\":$content,\"commentType\":1}") catch { std.json.Bad { .. } => fail WriteError.Setup("the reply could not be written as JSON") }
+        match try pen.client.write(.Post, "$root/threads/$thread/comments?api-version=7.1", .Json(body), "reply to thread", PR_WRITE_SCOPE) {
+            .Ok(_) => {},
+            .Err(e) => fail pr_ado(e),
+        }
+        return thread
+    }
+    let context = ""
+    let tracked = "null"
+    if note_path(note) is .Some(path) {
+        context.push(",\"threadContext\":{\"filePath\":${std.json.encode(pr_text_value("/$path"))}")
+        if note.target is .Lines { side, first, last, last_width, .. } {
+            let name = if side == .Old { "left" } else { "right" }
+            context.push(",\"${name}FileStart\":{\"line\":$first,\"offset\":1},\"${name}FileEnd\":{\"line\":$last,\"offset\":${last_width + 1}}")
+        }
+        context.push("}")
+        if files.lookup(path) is .Some(id) { tracked = "$id" }
+        let first_iteration = review.compared_from ?? review.seen
+        context.push(",\"pullRequestThreadContext\":{\"changeTrackingId\":$tracked,\"iterationContext\":{\"firstComparingIteration\":$first_iteration,\"secondComparingIteration\":${review.seen}}}")
+    }
+    let text = "{\"comments\":[{\"parentCommentId\":0,\"content\":$content,\"commentType\":1}],\"status\":1$context}"
+    let body = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail WriteError.Setup("the comment could not be written as JSON") }
+    let saved = match try pen.client.write(.Post, "$root/threads?api-version=7.1", .Json(body), "add review comment", PR_WRITE_SCOPE) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    number_at(saved, "id") ?? 0
+}
+
+/// A JSON text, as a value.
+priv fn pr_text_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+/// Sets the vote of the signed-in account on a pull request. Returns the vote that the server kept.
+priv fn pr_cast(pen: Session, root: str, wanted: Vote) -> Vote needs { Web } fails { WriteError } {
+    let body = std.json.object()
+    body.push("vote", std.json.Value.from_i64(pr_vote_number(wanted)))
+    let url = "$root/reviewers/${segment(pen.identity.id)}?api-version=7.1"
+    let saved = match try pen.client.write(.Put, url, .Json(body.finish()), "vote on pull request", PR_WRITE_SCOPE) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    match value_at(saved, "vote") {
+        .Some(v) => match v.as_i64() {
+            .Some(n) => vote(n),
+            .None => wanted,
+        },
+        .None => wanted,
+    }
+}
+
+/// Sets the status of a thread of a pull request.
+pub fn send_thread(pen: Session, key: PrKey, id: u32, wanted: ThreadStatus) -> Receipt needs { Web } fails { WriteError } {
+    let (_, root) = open_pr(pen.clone(), key)?
+    let body = std.json.object()
+    body.push("status", pr_text_value(status_name(wanted)))
+    let url = "$root/threads/$id?api-version=7.1"
+    let saved = match try pen.client.write(.Patch, url, .Json(body.finish()), "set thread status", PR_WRITE_SCOPE) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    Receipt.Thread(match text_at(saved, "status") {
+        "" => wanted,
+        s => status(s),
+    })
+}
+
+/// A branch name with `refs/heads/` in front.
+pub fn head_ref(branch: str) -> str { "refs/heads/${pr_drop_prefix(branch.trim(), "refs/heads/")}" }
+
+/// A title is checked with `check_title`, and a description must fit `PR_TEXT_LIMIT`.
+pub fn check_words(title: Option<str>, description: Option<str>) -> () fails { PlanError } {
+    if title is .Some(t) { check_title(t)? }
+    if description is .Some(d) {
+        let count: u64 = 0
+        for c in d.chars() { count += 1 }
+        if count > PR_TEXT_LIMIT { fail PlanError.LongText(PR_TEXT_LIMIT) }
+    }
+}
+
+/// The name of a merge strategy in Azure DevOps.
+pub fn merge_name(strategy: MergeStrategy) -> str {
+    match strategy {
+        .NoFastForward => "noFastForward",
+        .Squash => "squash",
+        .Rebase => "rebase",
+        .RebaseMerge => "rebaseMerge",
+    }
+}
+
+/// The completion options of a merge.
+pub fn merge_options(options: MergeOptions) -> std.json.Value {
+    let b = std.json.object()
+    b.push("mergeStrategy", pr_text_value(merge_name(options.strategy)))
+    b.push("deleteSourceBranch", std.json.Value.Bool { value: options.delete_source })
+    b.push("transitionWorkItems", std.json.Value.Bool { value: options.close_items })
+    if options.message is .Some(m) {
+        if !m.trim().is_empty() { b.push("mergeCommitMessage", pr_text_value(m)) }
+    }
+    b.finish()
+}
+
+/// Whether a person is a reviewer of the pull request value.
+pub fn is_reviewer(value: std.json.Value, person: Person) -> bool {
+    for r in list_at(value, "reviewers") {
+        if same_text(text_at(r, "id"), person.id) { return true }
+    }
+    false
+}
+
+/// The state of a pull request as the screens show it.
+pub fn pr_state(key: PrKey, org: str, value: std.json.Value) -> PrState {
+    let id = number_at(value, "pullRequestId") ?? key.id
+    let auto: Option<Person> = if value_at(value, "autoCompleteSetBy") is .Some(v) { if v.is_object() { Option.Some(person(v)) } else { Option.None } } else { Option.None }
+    let auto_on = match auto {
+        .Some(p) => if p.id == PR_NOBODY { Option<Person>.None } else { Option<Person>.Some(p) },
+        .None => Option<Person>.None,
+    }
+    PrState {
+        place: key.place.clone(),
+        repo: key.repo.clone(),
+        id,
+        status: pr_status(value),
+        draft: bool_at(value, "isDraft"),
+        auto_complete: auto_on,
+        merge: text_at(value, "mergeStatus"),
+        url: "${BASE}/$org/${segment(key.place.project)}/_git/${segment(key.repo)}/pullrequest/$id",
+    }
+}
+
+/// Fails with the pull request having moved on when the newest push is not the one that was read.
+pub fn pr_same_push(pen: Session, root: str, seen: u32) -> () needs { Web } fails { WriteError } {
+    let all = match try iterations(pen.clone(), root.clone()) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    let latest: u32 = 0
+    if all.len() > 0 { latest = all[all.len() - 1].id }
+    if latest == seen { return }
+    let pushed: Vec<Iteration> = []
+    for i in move all { if i.id > seen { pushed.push(move i) } }
+    fail WriteError.NewPush(NewPush { seen, latest, pushed })
+}
+
+/// The thread that holds a note, when it is already posted by this account.
+priv fn pr_same_note(t: PrThread, note: Note) -> bool {
+    let said = match t.comments.get_view(0) {
+        .Some(c) => c.mine && c.body.trim() == note.text.trim(),
+        .None => false,
+    }
+    match note.target {
+        .Reply(id) => {
+            let any = false
+            for c in t.comments { if c.mine && c.body.trim() == note.text.trim() { any = true } }
+            t.id == id && any
+        },
+        .Pr => t.path is .None && said,
+        .File(path) => t.first is .None && t.path == .Some(pr_strip_slashes(path)) && said,
+        .Lines { path, side, first, .. } => t.side == side && t.first == .Some(first) && t.path == .Some(pr_strip_slashes(path)) && said,
+    }
+}
+
+/// The thread that already holds this note, or nothing.
+pub fn find_note(pen: Session, root: str, note: Note) -> Option<u32> needs { Web } fails { WriteError } {
+    let talk = match try pr_threads_of(pen.clone(), root.clone(), [pen.identity.id.clone()]) {
+        .Ok(t) => t,
+        .Err(e) => fail pr_ado(e),
+    }
+    for t in talk.threads {
+        if pr_same_note(t.clone(), note) { return .Some(t.id) }
+    }
+    .None
+}
+
+/// Posts a note, and keeps the thread id.
+pub fn review(pen: Session, review: Review) -> Receipt needs { Web, std.tasks.Tasks } fails { WriteError } {
+    if review.notes.is_empty() && review.vote is .None { fail WriteError.Plan(PlanError.NoChanges) }
+    for n in review.notes {
+        match try check_note(n) {
+            .Ok(_) => {},
+            .Err(e) => fail WriteError.Plan(e),
+        }
+    }
+    let before: ReviewReport = match review.before { .Some(b) => b.clone(), .None => ReviewReport {} }
+    let (_, root) = open_active(pen.clone(), review.pr.clone())?
+    pr_same_push(pen.clone(), root.clone(), review.seen)?
+    let wants_file = false
+    for n in review.notes { if note_path(n.clone()) is .Some(_) { wants_file = true } }
+    let files: Map<str, u32> = Map.new()
+    if wants_file {
+        files = match try pr_tracking(pen.clone(), root.clone(), review.seen, review.compared_from ?? 0) {
+            .Ok(m) => m,
+            .Err(e) => fail pr_ado(e),
+        }
+    }
+    for n in review.notes {
+        if note_path(n.clone()) is .Some(path) {
+            if !files.contains(path) { fail WriteError.Plan(PlanError.NoFile(path)) }
+        }
+    }
+    let notes = each(review.notes, before.notes, { n => try find_note(pen.clone(), root.clone(), n) }, { n => try pr_send_note(pen.clone(), root.clone(), review.clone(), n, files.clone()) })?
+    let vote_row: Option<Row<Vote>> = .None
+    if review.vote is .Some(wanted) {
+        let was = match before.vote {
+            .Some(Row.Done(v)) => v == wanted,
+            _ => false,
+        }
+        let unsent = false
+        for n in notes { if !(n is .Done(_)) { unsent = true } }
+        if was {
+            vote_row = .Some(Row.Done(wanted))
+        } else if unsent {
+            vote_row = .Some(Row.NotSent)
+        } else {
+            match try pr_vote_after(pen.clone(), root.clone(), review.seen, wanted) {
+                .Ok(v) => vote_row = .Some(Row.Done(v)),
+                .Err(e) => if WriteError.unsure(e.clone()) { vote_row = .Some(Row.Unsure(e)) } else { vote_row = .Some(Row.Failed(e)) },
+            }
+        }
+    }
+    Receipt.Review(ReviewReport { notes, vote: vote_row })
+}
+
+/// Checks that the pull request still has the push that was read, then sets the vote.
+priv fn pr_vote_after(pen: Session, root: str, seen: u32, wanted: Vote) -> Vote needs { Web } fails { WriteError } {
+    pr_same_push(pen.clone(), root.clone(), seen)?
+    pr_cast(pen, root, wanted)?
+}
+
+/// Sets the vote of the signed-in account on an open pull request.
+pub fn send_vote(pen: Session, key: PrKey, seen: u32, wanted: Vote) -> Receipt needs { Web } fails { WriteError } {
+    let (_, root) = open_active(pen.clone(), key)?
+    pr_same_push(pen.clone(), root.clone(), seen)?
+    Receipt.Vote(pr_cast(pen, root, wanted)?)
+}
+
+/// Uploads a file to a pull request.
+pub fn upload_pr_file(pen: Session, key: PrKey, file: Upload) -> Receipt needs { Web } fails { WriteError } {
+    match try check_file(file.clone()) {
+        .Ok(_) => {},
+        .Err(e) => fail WriteError.Plan(e),
+    }
+    let (_, root) = open_pr(pen.clone(), key)?
+    let url = "$root/attachments/${segment(file.name)}?api-version=7.1"
+    let saved = match try pen.client.write(.Post, url, .Bytes(file.bytes.clone()), "upload pull request file", PR_WRITE_SCOPE) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    Receipt.File(FileRef { url: text_at(saved, "url"), name: file.name.clone(), size: file.bytes.len() })
+}
+
+/// Creates a pull request and returns its state.
+pub fn create_pr(pen: Session, new: NewPr) -> Receipt needs { Web, std.tasks.Tasks } fails { WriteError } {
+    match try check_words(.Some(new.title.clone()), .Some(new.description.clone())) {
+        .Ok(_) => {},
+        .Err(e) => fail WriteError.Plan(e),
+    }
+    if new.source.trim().is_empty() || new.target.trim().is_empty() || head_ref(new.source) == head_ref(new.target) {
+        fail WriteError.Plan(PlanError.BadValue("the branch"))
+    }
+    for r in new.reviewers {
+        if r.0.id.is_empty() { fail WriteError.Plan(PlanError.UnknownPerson(r.0.name.clone())) }
+    }
+    let org = pen.connection.org.clone()
+    let repo = match try pen.client.get_json("${pr_url(org, new.place.project, new.repo)}?api-version=7.1", "read repository", CODE) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    let id = text_at(repo, "id")
+    if id.is_empty() { fail WriteError.Setup("the repository ${new.repo} was not found.") }
+    let reviewers: Vec<str> = []
+    for r in new.reviewers {
+        reviewers.push("{\"id\":${std.json.encode(pr_text_value(r.0.id.clone()))},\"isRequired\":${r.1}}")
+    }
+    let items: Vec<str> = []
+    for i in new.items { items.push("{\"id\":\"$i\"}") }
+    let body = "{\"sourceRefName\":${std.json.encode(pr_text_value(head_ref(new.source)))},\"targetRefName\":${std.json.encode(pr_text_value(head_ref(new.target)))},\"title\":${std.json.encode(pr_text_value(new.title.trim()))},\"description\":${std.json.encode(pr_text_value(new.description.clone()))},\"isDraft\":${new.draft},\"reviewers\":[${std.text.join(reviewers, ",")}],\"workItemRefs\":[${std.text.join(items, ",")}]}"
+    let value = match try std.json.Value.parse(body) {
+        .Ok(v) => v,
+        .Err(_) => fail WriteError.Setup("the pull request could not be written as JSON"),
+    }
+    let url = "${BASE}/$org/_apis/git/repositories/${segment(id)}/pullrequests?api-version=7.1"
+    let saved = match try pen.client.write(.Post, url, .Json(value), "create pull request", PR_WRITE_SCOPE) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    let key = PrKey { place: new.place.clone(), repo: new.repo.clone(), id: number_at(saved, "pullRequestId") ?? 0 }
+    Receipt.Pr(pr_state(key, org, saved))
+}
+
+/// Sends a change of a pull request and returns its state.
+priv fn pr_save(pen: Session, key: PrKey, root: str, move body: std.json.Value, operation: str) -> Receipt needs { Web } fails { WriteError } {
+    let saved = match try pen.client.write(.Patch, "$root?api-version=7.1", .Json(body), operation, PR_WRITE_SCOPE) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    Receipt.Pr(pr_state(key, pen.connection.org.clone(), saved))
+}
+
+/// Changes the title, description, target branch or draft state of a pull request.
+pub fn edit_pr(pen: Session, key: PrKey, edit: PrEdit) -> Receipt needs { Web } fails { WriteError } {
+    let new_title: Option<str> = match edit.title { .Some(s) => .Some(s.new.clone()), .None => .None }
+    let new_desc: Option<str> = match edit.description { .Some(s) => .Some(s.new.clone()), .None => .None }
+    match try check_words(new_title, new_desc) {
+        .Ok(_) => {},
+        .Err(e) => fail WriteError.Plan(e),
+    }
+    let (value, root) = open_active(pen.clone(), key.clone())?
+    let b = std.json.object()
+    let any = false
+    if edit.title is .Some(swap) {
+        if text_at(value, "title") != swap.old { fail WriteError.Plan(PlanError.Changed("title")) }
+        b.push("title", pr_text_value(swap.new.trim()))
+        any = true
+    }
+    if edit.description is .Some(swap) {
+        if text_at(value, "description") != swap.old { fail WriteError.Plan(PlanError.Changed("description")) }
+        b.push("description", pr_text_value(swap.new.clone()))
+        any = true
+    }
+    if edit.target is .Some(swap) {
+        if text_at(value, "targetRefName") != head_ref(swap.old) { fail WriteError.Plan(PlanError.Changed("target branch")) }
+        b.push("targetRefName", pr_text_value(head_ref(swap.new)))
+        any = true
+    }
+    if edit.draft is .Some(d) {
+        b.push("isDraft", std.json.Value.Bool { value: d })
+        any = true
+    }
+    if !any { fail WriteError.Plan(PlanError.NoChanges) }
+    pr_save(pen, key, root, b.finish(), "edit pull request")?
+}
+
+/// Adds a reviewer to an open pull request.
+pub fn add_reviewer(pen: Session, key: PrKey, person: Person, required: bool) -> Receipt needs { Web } fails { WriteError } {
+    if person.id.is_empty() { fail WriteError.Plan(PlanError.UnknownPerson(person.name.clone())) }
+    let (value, root) = open_active(pen.clone(), key.clone())?
+    if is_reviewer(value, person.clone()) { fail WriteError.Plan(PlanError.NoChanges) }
+    let b = std.json.object()
+    b.push("vote", std.json.Value.from_i64(0))
+    b.push("isRequired", std.json.Value.Bool { value: required })
+    send_reviewer(pen, key, value, reviewer_url(root, person), .Put, .Json(b.finish()), "add reviewer")?
+}
+
+/// Removes a reviewer from an open pull request.
+pub fn remove_reviewer(pen: Session, key: PrKey, person: Person) -> Receipt needs { Web } fails { WriteError } {
+    let (value, root) = open_active(pen.clone(), key.clone())?
+    if !is_reviewer(value, person.clone()) { fail WriteError.Plan(PlanError.NoChanges) }
+    send_reviewer(pen, key, value, reviewer_url(root, person), .Delete, .Nothing, "remove reviewer")?
+}
+
+priv fn reviewer_url(root: str, person: Person) -> str { "$root/reviewers/${segment(person.id)}?api-version=7.1" }
+
+/// Sends a change of one reviewer, and gives the pull request as it was read.
+priv fn send_reviewer(pen: Session, key: PrKey, value: std.json.Value, url: str, method: Method, payload: Payload, operation: str) -> Receipt needs { Web } fails { WriteError } {
+    let _ = pen.client.write(method, url, payload, operation, PR_WRITE_SCOPE) catch { e => fail pr_ado(e) }
+    Receipt.Pr(pr_state(key, pen.connection.org.clone(), value))
+}
+
+/// The completion of a pull request with the merge that is asked for: the branch policy must allow it.
+priv fn pr_ready(pen: Session, value: std.json.Value, root: str, seen: u32, wanted: MergeOptions) -> () needs { Web } fails { WriteError } {
+    if bool_at(value, "isDraft") { fail WriteError.Plan(PlanError.PrDraft) }
+    pr_same_push(pen.clone(), root, seen)?
+    let allowed = match try strategies(pen.clone(), value) {
+        .Ok(v) => v,
+        .Err(e) => fail pr_ado(e),
+    }
+    if !allowed.contains(wanted.strategy) { fail WriteError.Plan(PlanError.Strategy(wanted.strategy)) }
+}
+
+/// Completes, sets or cancels the auto-complete of, or abandons a pull request.
+pub fn finish_pr(pen: Session, key: PrKey, how: Finish) -> Receipt needs { Web, std.tasks.Tasks } fails { WriteError } {
+    if how is .Reactivate {
+        let (value, root) = open_pr(pen.clone(), key.clone())?
+        if pr_status(value) != .Abandoned { fail WriteError.Plan(PlanError.PrClosed) }
+        let b = std.json.object()
+        b.push("status", pr_text_value("active"))
+        return pr_save(pen, key, root, b.finish(), "reactivate pull request")?
+    }
+    let (value, root) = open_active(pen.clone(), key.clone())?
+    match how {
+        .Complete { seen, options } => {
+            pr_ready(pen.clone(), value, root.clone(), seen, options.clone())?
+            if text_at(value, "mergeStatus") == "conflicts" { fail WriteError.Plan(PlanError.PrConflict) }
+            let project_id = text_at(value, "repository/project/id")
+            let all = match try checks(pen.clone(), project_id, key.id) {
+                .Ok(c) => c,
+                .Err(e) => fail pr_ado(e),
+            }
+            let waiting: Vec<Check> = []
+            for c in move all { if c.blocking && !c.passes() { waiting.push(move c) } }
+            if !waiting.is_empty() { fail WriteError.Policy(waiting) }
+            let commit = text_at(value, "lastMergeSourceCommit/commitId")
+            if commit.is_empty() { fail WriteError.Setup("Azure DevOps gave no last commit of the pull request. Read it again.") }
+            let b = std.json.object()
+            b.push("status", pr_text_value("completed"))
+            let c = std.json.object()
+            c.push("commitId", pr_text_value(commit))
+            b.push("lastMergeSourceCommit", c.finish())
+            b.push("completionOptions", merge_options(options))
+            pr_save(pen, key, root, b.finish(), "complete pull request")?
+        },
+        .AutoComplete { seen, options } => {
+            pr_ready(pen.clone(), value, root.clone(), seen, options.clone())?
+            let b = std.json.object()
+            let who = std.json.object()
+            who.push("id", pr_text_value(pen.identity.id.clone()))
+            b.push("autoCompleteSetBy", who.finish())
+            b.push("completionOptions", merge_options(options))
+            pr_save(pen, key, root, b.finish(), "set auto-complete")?
+        },
+        .CancelAutoComplete => {
+            let b = std.json.object()
+            let who = std.json.object()
+            who.push("id", pr_text_value(PR_NOBODY))
+            b.push("autoCompleteSetBy", who.finish())
+            pr_save(pen, key, root, b.finish(), "cancel auto-complete")?
+        },
+        .Abandon => {
+            let b = std.json.object()
+            b.push("status", pr_text_value("abandoned"))
+            pr_save(pen, key, root, b.finish(), "abandon pull request")?
+        },
+        .Reactivate => fail WriteError.Plan(PlanError.PrClosed),
+    }
+}

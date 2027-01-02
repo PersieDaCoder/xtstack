@@ -1,0 +1,41 @@
+/// The named pipe of Windows, with a server and a caller on tasks of their own.
+namespace platform
+
+/// The caller: it waits for the server, asks twice, tries to take the address, and ends the server.
+fn pipe_caller(at: ChannelAddress, stop: std.sync.Atomic<u32>) -> bool needs { std.sys.Fs, std.os.Libc, XtPipe, std.sys.Clock } fails { ChannelError } {
+    let tries: u32 = 0
+    while !channel_is_live(at) {
+        tries += 1
+        if tries > 500 { fail ChannelError { kind: .Missing, text: "the server did not listen" } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let long = try channel_call(at.clone(), "long")
+    let short = try channel_call(at.clone(), "one")
+    let taken = try win_channel_serve(at.path.clone(), stop, { asked => asked.clone() })
+    channel_stop(at, 1, stop)
+    assert taken is .Err(e) && e.kind == .InUse
+    assert long?.len() == 400000
+    assert short? == "got one"
+    true
+}
+
+@target(os: "windows")
+test "the pipe gives whole replies, keeps a second app out, and is free when its server ends" {
+    provide { std.sys.Host, std.os.Libc, XtPipe, std.tasks.PoolTasks } {
+        let at = ChannelAddress.new("xtstack-test-${std.sys.Process.pid()}", false)
+        let stop = std.sync.Atomic.new(0u32)
+        let results: Vec<Result<bool, ChannelError>> = std.tasks.for_n_bounded(2, 2) { i =>
+            if i == 0 {
+                match try win_channel_serve(at.path.clone(), stop, { asked => if asked == "long" { big_reply() } else { "got $asked" } }) {
+                    .Ok(_) => .Ok(true),
+                    .Err(e) => .Err(e),
+                }
+            } else { try pipe_caller(at.clone(), stop) }
+        }
+        let server = match results[0].clone() { .Ok(v) => "ok $v", .Err(e) => "err ${e.text}" }
+        let caller = match results[1].clone() { .Ok(v) => "ok $v", .Err(e) => "err ${e.text}" }
+        assert server == "ok true"
+        assert caller == "ok true"
+        assert !channel_is_live(at)
+    }
+}

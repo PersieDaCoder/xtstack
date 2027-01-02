@@ -1,0 +1,158 @@
+/// The items of the home load, their comments of others, and the items where somebody mentioned you.
+/// Split from read_home.blood, which keeps the load itself.
+namespace core
+
+/// The comments of others, said as the app keeps them: whether each mentions you, and who said it.
+pub fn home_said_by_others(comments: [ItemComment], session: Session) -> Vec<Said> {
+    let out: Vec<Said> = []
+    for c in comments {
+        if !c.mine {
+            out.push(Said { when: c.when.clone(), mentions_me: mentions(c.clone(), session.identity.id), by: c.author.name.clone() })
+        }
+    }
+    out
+}
+
+priv fn home_old_item(ask: HomeAsk, watch: ItemWatch) -> Option<ItemWatch> {
+    if ask.before is .Some(b) {
+        for w in b.items {
+            if w.item.id == watch.item.id && w.item.org.eq_ignore_ascii_case(watch.item.org) { return .Some(w.clone()) }
+        }
+    }
+    .None
+}
+
+/// The comments of one item that the list read: the ones of others, and whether a picture is in them.
+priv fn home_item_read(watch: ItemWatch, session: Session, ask: HomeAsk) -> (Option<(Option<Vec<Said>>, Option<bool>)>, Vec<HomeFailure>) needs { Web } {
+    let known = ask.marks.comment_count(watch.item.org.clone(), watch.item.id)
+    let old = home_old_item(ask.clone(), watch.clone())
+    let same: Option<ItemWatch> = match old {
+        .Some(o) => if o.comments == watch.comments && o.others.is_some() { .Some(o) } else { .None },
+        .None => .None,
+    }
+    let grew = match known {
+        .Some(k) => watch.comments > k,
+        .None => watch.comments > 0 && ask.marks.knows(watch.item.org.clone()),
+    }
+    let ready = watch.done.is_none() && match watch.prs.clone() {
+        .Some(p) => !p.is_empty() && !p.any({ l => l.status != .Some(PrStatus.Completed) }),
+        .None => false,
+    }
+    if same is .Some(o) {
+        if !ready || o.screenshot.is_some() { return (.Some((o.others.clone(), o.screenshot)), []) }
+    }
+    if !grew && !ready { return (.None, []) }
+    let r = try item_comments(session.clone(), watch.item.project.clone(), watch.item.id)
+    match r {
+        .Ok(comments) => {
+            let picture = false
+            for c in comments.clone() {
+                if c.html.lower().contains("<img") { picture = true }
+            }
+            (.Some((.Some(home_said_by_others(comments, session)), .Some(picture))), [])
+        },
+        .Err(e) => (.None, [home_fail(e, false)]),
+    }
+}
+
+/// The items of the work lists, with the pull requests they link and the comments of others.
+pub fn home_items(found: Vec<(ItemWatch, Session)>, links: [((str, u32), (Vec<(str, u32)>, bool))], orgs: [Org], prs: [PrWatch], ask: HomeAsk) -> (Vec<ItemWatch>, Vec<HomeFailure>) needs { Web, std.tasks.Tasks } {
+    let (linked_found, failures) = link_pull_requests(found, links, orgs, prs, ask.clone())
+    let reads = std.tasks.for_n_bounded(linked_found.len(), WIDTH) { i => home_item_read(linked_found[i].0.clone(), linked_found[i].1.clone(), ask.clone()) }
+    let out: Vec<ItemWatch> = []
+    for i in 0..linked_found.len() {
+        let watch = linked_found[i].0.clone()
+        let file = watch.screenshot == .Some(true)
+        let (read, errors) = reads[i].clone()
+        for f in errors { failures.push(f.clone()) }
+        let updated = watch.clone()
+        if read is .Some(pair) {
+            let (others, picture) = pair
+            updated.others = others
+            updated.screenshot = match picture {
+                .Some(p) => .Some(p || file),
+                .None => .None,
+            }
+        }
+        out.push(updated)
+    }
+    (out, failures)
+}
+
+/// The comments of one mentioned item of another person, read when the list did not have them.
+priv fn home_mention_read(watch: ItemWatch, session: Session, before: [ItemWatch], ask: HomeAsk) -> (Option<Vec<Said>>, Vec<HomeFailure>) needs { Web } {
+    let org = watch.item.org.clone()
+    let id = watch.item.id
+    let old: Option<ItemWatch> = .None
+    for w in before {
+        if old.is_none() && w.item.id == id && w.item.org.eq_ignore_ascii_case(org) { old = .Some(w.clone()) }
+    }
+    if old is .Some(o) {
+        if o.comments == watch.comments && o.others.is_some() { return (o.others.clone(), []) }
+    }
+    let new = match ask.marks.comment_count(org.clone(), id) {
+        .Some(known) => watch.comments > known,
+        .None => ask.marks.knows(org.clone()),
+    }
+    if !new { return (.None, []) }
+    let r = try item_comments(session.clone(), watch.item.project.clone(), id)
+    match r {
+        .Ok(comments) => (.Some(home_said_by_others(comments, session)), []),
+        .Err(e) => (.None, [home_fail(e, false)]),
+    }
+}
+
+/// The items where somebody mentioned you, in the projects of the app. Items that are already in the list are left out.
+pub fn home_mentioned(found: Vec<(Session, Vec<u64>)>, work: [Session], mine: [ItemWatch], ask: HomeAsk) -> (Vec<ItemWatch>, Vec<HomeFailure>) needs { Web, std.tasks.Tasks } {
+    let failures: Vec<HomeFailure> = []
+    let fields = work_item_fields()
+    fields.push(COUNT_FIELD.clone())
+    fields.push(CHANGED_BY_FIELD.clone())
+    let seen: Vec<(str, u32)> = []
+    let found_items: Vec<(ItemWatch, Session)> = []
+    for pair in found {
+        let session = pair.0.clone()
+        let ids: Vec<u64> = []
+        for id in pair.1.clone() {
+            let is_mine = mine.any({ w => w.item.id.to_u64() == id && w.item.org.eq_ignore_ascii_case(session.connection.org) })
+            if !is_mine { ids.push(id) }
+        }
+        if ids.is_empty() { continue }
+        let values: Vec<std.json.Value> = []
+        match try batch(session.clone(), ids, fields, "read mentions") {
+            .Ok(read) => {
+                for v in read { values.push(v.clone()) }
+            },
+            .Err(e) => failures.push(home_fail(e, true)),
+        }
+        for value in values {
+            if work_item(session, value.clone()) is .Some(item) {
+                let here = work.any({ s => s.connection.org.eq_ignore_ascii_case(item.org) && s.connection.project.eq_ignore_ascii_case(item.project) })
+                let key = (item.org.lower(), item.id)
+                if here && !seen.contains(key.clone()) {
+                    seen.push(key)
+                    let comments = number_at(value.clone(), "/fields/$COUNT_FIELD") ?? 0
+                    let changed_by: Option<str> = match value_at(value.clone(), "/fields/$CHANGED_BY_FIELD") {
+                        .Some(who) => someone_else(who.to_owned(), session),
+                        .None => Option.None,
+                    }
+                    found_items.push((ItemWatch { comments, others: Option.None, prs: Option.None, screenshot: Option.None, done: Option.None, changed_by, category: "", item }, session.clone()))
+                }
+            }
+        }
+    }
+    let before: Vec<ItemWatch> = []
+    if ask.before is .Some(b) {
+        for w in b.mentions { before.push(w.clone()) }
+        for w in b.items { before.push(w.clone()) }
+    }
+    let reads = std.tasks.for_n_bounded(found_items.len(), WIDTH) { i => home_mention_read(found_items[i].0.clone(), found_items[i].1.clone(), before.clone(), ask.clone()) }
+    let out: Vec<ItemWatch> = []
+    for i in 0..found_items.len() {
+        let (others, errors) = reads[i].clone()
+        for f in errors { failures.push(f.clone()) }
+        let w = found_items[i].0.clone()
+        out.push(ItemWatch { others, ..w })
+    }
+    (out, failures)
+}

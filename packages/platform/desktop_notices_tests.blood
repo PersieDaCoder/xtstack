@@ -1,0 +1,71 @@
+/// Tests of desktop_notices.blood against a made-up notification service on a pair of sockets.
+namespace platform
+
+/// The body of the next call, as bytes: the decoder of the app has no signed number.
+priv fn call_body(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { DbusError } {
+    let (_, body) = bus_read(fd)?
+    body
+}
+
+priv fn send_bytes(fd: std.os.Fd, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { DbusError } {
+    std.sys.Fs.write_all(fd, bytes) catch { e => fail DbusError { text: "$e" } }
+}
+
+priv fn answer_to(serial: u32, sig: str, body: [DVal]) -> Vec<u8> {
+    let fields: Vec<DVal> = []
+    fields.push(DVal.Struct([DVal.Byte(5), DVal.Variant(Box.new(DVal.Uint32(serial)))]))
+    notice_bytes(2, 100, move fields, sig, body)
+}
+
+priv fn signal(body: [DVal], sig: str) -> Vec<u8> { notice_bytes(4, 101, [], sig, body) }
+
+/// The `replaces_id` of a `Notify` body: it follows the name of the app, "XTStack".
+priv fn replaced(body: [u8]) -> u64 { u32_at(body, 12) }
+
+priv fn notices_case() -> () needs { std.sys.Fs, std.sys.Unix, std.os.Libc, std.tasks.Tasks } fails { DbusError } {
+    let (app, server) = std.sys.Unix.pair() catch { e => fail DbusError { text: "$e" } }
+    let asks = std.sync.Channel.unbounded<Banner>()
+    let clicks = std.sync.Channel.unbounded<str>()
+    let stop = std.sync.Atomic.new(0u32)
+    let first: u64 = 9
+    let second: u64 = 9
+    let clicked_one = ""
+    // The reply to `AddMatch` waits in the socket before the call is made.
+    let _ = try send_bytes(server, answer_to(2, "", []))
+    scope {
+        let listener = fork {
+            let sink = clicks.sink()
+            let _ = try serve_notices(app, asks, stop, "dev.xtstack.app", { name => let _ = sink.send(name.clone()) })
+            sink.release()
+        }
+        let _ = try call_body(server)
+        let _ = asks.send(Banner { name: "pr-11", title: "2 new comments", body: "PR 11" })
+        let one: Result<Vec<u8>, DbusError> = try call_body(server)
+        if one is .Ok(bytes) { first = replaced(bytes.view_of()) }
+        let _ = try send_bytes(server, answer_to(3, "u", [DVal.Uint32(7)]))
+        // Another number, and another action, are not a click on this banner.
+        let _ = try send_bytes(server, signal([DVal.Uint32(8), DVal.Text("default")], "us"))
+        let _ = try send_bytes(server, signal([DVal.Uint32(7), DVal.Text("token")], "us"))
+        let _ = try send_bytes(server, signal([DVal.Uint32(7), DVal.Text("default")], "us"))
+        if clicks.recv_timeout(5000000000) is .Ok(name) { clicked_one = name.clone() }
+        let _ = asks.send(Banner { name: "pr-11", title: "1 new comment", body: "PR 11" })
+        let two: Result<Vec<u8>, DbusError> = try call_body(server)
+        if two is .Ok(bytes) { second = replaced(bytes.view_of()) }
+        stop.store(1, .Release)
+        std.tasks.Task.join_ok(move listener)
+    }
+    let _ = try std.sys.Fs.close(move app)
+    let _ = try std.sys.Fs.close(move server)
+    asks.release()
+    clicks.release()
+    assert first == 0
+    assert clicked_one == "pr-11"
+    assert second == 7
+}
+
+@target(os: "linux", os: "macos")
+test "a banner of Linux tells its click, and the next one of its subject replaces it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        notices_case()?
+    }
+}

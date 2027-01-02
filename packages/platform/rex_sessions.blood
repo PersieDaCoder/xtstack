@@ -1,0 +1,109 @@
+/// Sessions in Rex, with the `rex` command.
+namespace platform
+
+/// Runs `rex` with these arguments. The variables of a Rex session are removed: a command without a target would act on the
+/// terminal that started XTStack.
+fn rex_run(args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = match find_program("rex") {
+        .Some(p) => p,
+        .None => return .Err(not_found("Rex", "rex")),
+    }
+    let out = run_without(path, args.to_vec(), ["REX_BLOCK", "REX_SESSION"].to_vec(), "Rex")
+    match out {
+        .Ok(text) => .Ok(text),
+        .Err(said) => {
+            let lines = said.lines()
+            let first = if lines.len() > 0 { lines[0].clone() } else { "Rex reported an error" }
+            .Err(first.replace("Error: ", "").trim())
+        },
+    }
+}
+
+/// The JSON reply of `rex`.
+fn rex_json(args: [str]) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let text = rex_run(args)?
+    match try std.json.Value.parse(text) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("Rex sent a reply that XTStack cannot read."),
+    }
+}
+
+fn rex_call(move session: str, move block: str, move method: str) -> Result<std.json.Value, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    rex_json(["--autostart=false", "block", "call", "-s", session, "-b", block, method].to_vec())
+}
+
+/// What follows `rex`. Each argument goes to the agent as it is, without a shell that reads it.
+pub fn rex_command(launch: Launch) -> Vec<str> {
+    let args: Vec<str> = ["new", launch.label.clone(), "--cwd", launch.folder.clone(), "--json"].to_vec()
+    if launch.exits {
+        // Rex closes the terminal of a program that exits, and its result with it.
+        args.push("--keep-open")
+    }
+    args.push("--")
+    args.push(launch.program.clone())
+    for a in launch.args { args.push(a.clone()) }
+    args
+}
+
+/// The state of one run in Rex.
+fn rex_state(run: core.Run) -> Result<core.RunState, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let status = rex_call(run.session.clone(), run.block.clone(), "program_status")
+    let process = rex_call(run.session.clone(), run.block.clone(), "process")
+    if status is .Ok(s) {
+        if process is .Ok(p) {
+            return .Ok(core.state_of(run.agent, s, p, run.seen, is_late(run.clone())))
+        }
+    }
+    // The pane is closed or Rex is busy. The next look tells.
+    let blocks = rex_json(["--autostart=false", "block", "ls", "-s", run.session.clone(), "--json"].to_vec())?
+    let here = false
+    for b in core.list_at(blocks, "blocks") {
+        if core.text_at(b, "block_id") == run.block { here = true }
+    }
+    .Ok(if here { run.state } else { .Closed })
+}
+
+/// Is a session alive in Rex? The answer for each run is its state.
+pub fn rex_start(launch: Launch) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let made = rex_json(rex_command(launch))?
+    let session = core.text_at(made.clone(), "session_id")
+    let block = match core.value_at(made.clone(), "initial_windows/0/block_ids/0") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    if session == "" || block == "" { return .Err("Rex did not name the new session.") }
+    .Ok((session, block))
+}
+
+pub fn rex_check() -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    match find_program("rex") {
+        .Some(_) => .Ok(()),
+        .None => .Err(not_found("Rex", "rex")),
+    }
+}
+
+pub fn rex_look(runs: [core.Run]) -> Result<Vec<core.RunState>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let listed = rex_json(["--autostart=false", "ls", "--json"].to_vec())?
+    let sessions = core.list_at(listed, "sessions")
+    let out: Vec<core.RunState> = []
+    for run in runs {
+        let alive = false
+        for s in sessions { if core.text_at(s, "session_id") == run.session { alive = true } }
+        out.push(if alive { rex_state(run.clone())? } else { .Closed })
+    }
+    .Ok(out)
+}
+
+/// Shows the session in the Rex app (macOS opens it first).
+pub fn rex_show(run: core.Run) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args = ["-a", "Rex"].to_vec()
+        let opened = std.sys.Process.run_status(cmd) catch { _ => return .Err("The Rex app did not open.") }
+        if !(match opened.status { .Code { code } => code == 0, _ => false }) { return .Err("The Rex app did not open.") }
+    }
+    match rex_run(["do", "session.select", "session_id=${run.session}"].to_vec()) {
+        .Ok(_) => .Ok(()),
+        .Err(_) => .Err("Choose the session ${run.label} in Rex. XTStack can choose it for you when Remote Control is on in Rex."),
+    }
+}

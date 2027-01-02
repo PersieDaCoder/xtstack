@@ -1,0 +1,400 @@
+namespace jira
+
+priv fn rd_none() -> Vec<str> {
+    let none: Vec<str> = []
+    none
+}
+
+priv fn rd_routes(extra: Vec<JiraRoute>) -> Vec<JiraRoute> { jira_site(extra) }
+
+/// The JQL of every search that the site got, in order.
+priv fn rd_queries() -> Vec<str> needs { JiraFakeWeb } {
+    let out: Vec<str> = []
+    for r in JiraFakeWeb.asked() {
+        if r.url.ends_with("/search/jql") {
+            if r.body.is_some() { out.push(core.text_at(jira_sent_json(r.body.clone()), "jql")) }
+        }
+    }
+    out
+}
+
+/// A page of a search with one issue and the token of the next page.
+priv fn rd_page(id: u32, next: str) -> core.FakeReply {
+    let token = if next.is_empty() { std.json.Value.Null } else { jira_text_value(next) }
+    jira_reply(jira_obj([("issues", core.json_value_list([jira_issue(id, jira_json("{}"))].to_vec())), ("nextPageToken", token), ("isLast", std.json.Value.Bool { value: next.is_empty() })].to_vec()))
+}
+
+/// A status of Jira with its category, as JSON text.
+priv fn rd_status(name: str) -> std.json.Value { jira_status_value(name) }
+
+/// A comment of Jira by an author.
+priv fn rd_comment(id: str, author: str, name: str, body: std.json.Value, created: str) -> std.json.Value {
+    jira_obj([("id", jira_text_value(id)), ("author", jira_test_person(author, name)), ("body", body.clone()), ("created", jira_text_value(created)), ("updated", jira_text_value(created))].to_vec())
+}
+
+/// The issue of the full detail, with its parent, links, attachment and a custom field.
+priv fn rd_full_issue() -> std.json.Value {
+    let parent = jira_obj([("key", jira_text_value("KEY-3")), ("fields", jira_obj([("summary", jira_text_value("Shop")), ("status", rd_status("To Do")), ("issuetype", jira_json("{'name': 'Epic'}"))].to_vec()))].to_vec())
+    let blocker = jira_obj([("id", jira_text_value("900")), ("type", jira_json("{'id': '1', 'name': 'Blocks', 'inward': 'is blocked by', 'outward': 'blocks'}")), ("inwardIssue", jira_obj([("key", jira_text_value("KEY-4")), ("fields", jira_obj([("summary", jira_text_value("First")), ("status", rd_status("Done")), ("issuetype", jira_json("{'name': 'Bug'}"))].to_vec()))].to_vec()))].to_vec())
+    let relates = jira_obj([("id", jira_text_value("901")), ("type", jira_json("{'id': '2', 'name': 'Relates', 'inward': 'relates to', 'outward': 'relates to'}")), ("outwardIssue", jira_obj([("key", jira_text_value("OPS-8")), ("fields", jira_obj([("summary", jira_text_value("Far")), ("status", rd_status("To Do")), ("issuetype", jira_json("{'name': 'Task'}"))].to_vec()))].to_vec()))].to_vec())
+    jira_issue(12, jira_obj([("parent", parent), ("issuelinks", core.json_value_list([blocker, relates].to_vec())), ("attachment", jira_json("[{'id': '55', 'filename': 'log.txt', 'size': 9}]")), ("customfield_10030", jira_json("{'id': '1', 'value': 'Blue'}"))].to_vec()))
+}
+
+priv fn rd_full_routes() -> Vec<JiraRoute> {
+    let comments = jira_obj([("total", std.json.Value.from_u64(2)), ("comments", core.json_value_list([rd_comment("8", "712020:bob", "Bob", jira_said("Why?"), "2026-01-05T10:00:00.000+0000"), rd_comment("7", JIRA_ME, "Ann", jira_said("Done"), "2026-01-04T10:00:00.000+0000")].to_vec()))].to_vec())
+    let history = jira_obj([("total", std.json.Value.from_u64(2)), ("values", rd_history_values())].to_vec())
+    jira_site([
+        jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(rd_full_issue())),
+        jira_on(core.Method.Get, "/comment?", jira_reply(comments)),
+        jira_on(core.Method.Get, "/changelog?", jira_reply(history)),
+        jira_on(core.Method.Get, "/remotelink", jira_reply(jira_json("[{'id': 77, 'object': {'url': 'https://example.com/spec', 'title': 'Spec'}}]"))),
+        jira_on(core.Method.Post, "/search/jql", jira_issues(core.json_value_list([jira_issue(20, jira_obj([("summary", jira_text_value("Part"))].to_vec()))].to_vec()))),
+    ].to_vec())
+}
+
+/// The two changes of the history, with their authors.
+priv fn rd_history_values() -> std.json.Value {
+    let first = jira_obj([("created", jira_text_value("2026-01-02T10:00:00.000+0000")), ("author", jira_test_person(JIRA_ME, "Ann")), ("items", jira_json("[{'field': 'Rank', 'fromString': '', 'toString': 'x'}]"))].to_vec())
+    let second = jira_obj([("created", jira_text_value("2026-01-03T10:00:00.000+0000")), ("author", jira_test_person("712020:bob", "Bob")), ("items", jira_json("[{'field': 'status', 'from': '1', 'fromString': 'To Do', 'to': '2', 'toString': 'In Progress'}, {'field': 'timeestimate', 'from': '7200', 'fromString': '7200', 'to': '5400', 'toString': '5400'}]"))].to_vec())
+    core.json_value_list([first, second].to_vec())
+}
+
+test "verify names the account and says what it can read" {
+    let routes = rd_routes([jira_on(core.Method.Get, "/rest/api/3/project/KEY", jira_reply(jira_json("{'id': '1', 'key': 'KEY'}")))].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let asked = core.Asked { org: JIRA_ORG, token: core.Secret.new("secret"), account: .Some(JIRA_EMAIL), projects: rd_none() }
+        let verdict = verify(asked)?
+        assert verdict.id == JIRA_ME && verdict.account == JIRA_EMAIL && verdict.display_name == "Ann"
+        assert verdict.access[0].work.reach == core.Reach.Reads
+        assert verdict.access[0].code.reach == core.Reach.Untested
+        for r in JiraFakeWeb.asked() {
+            assert r.url.starts_with(JIRA_ROOT)
+        }
+    }
+}
+
+test "verify explains a missing email, a bad token and a hidden project" {
+    let asked = core.Asked { org: JIRA_ORG, token: core.Secret.new("secret"), account: .None, projects: rd_none() }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(rd_routes(rd_none_routes())) } {
+        let refused = try verify(asked)
+        match refused {
+            .Err(t) => assert t.cause.contains("email"),
+            .Ok(_) => assert false,
+        }
+    }
+    let bad = core.Asked { org: JIRA_ORG, token: core.Secret.new("secret"), account: .Some(JIRA_EMAIL), projects: rd_none() }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake([jira_on(core.Method.Get, "/myself", jira_status(401))].to_vec()) } {
+        let refused = try verify(bad)
+        match refused {
+            .Err(t) => assert t.cause.contains("API token"),
+            .Ok(_) => assert false,
+        }
+    }
+    let hidden = core.Asked { org: JIRA_ORG, token: core.Secret.new("secret"), account: .Some(JIRA_EMAIL), projects: rd_none() }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(rd_routes(rd_none_routes())) } {
+        assert verify(hidden)?.access[0].work.reach == core.Reach.NotFound
+    }
+}
+
+test "a snapshot lists the open issues of the user" {
+    let routes = rd_routes([jira_on(core.Method.Post, "/search/jql", jira_issues(core.json_value_list([jira_issue(12, jira_json("{}"))].to_vec())))].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let out = snapshot(jira_found(), .None)
+        assert out.errors.is_empty()
+        assert out.accounts.len() == 1 && out.projects[0] == jira_place()
+        let item = out.work_items[0].clone()
+        assert item.id == 12 && item.org == JIRA_ORG && item.project == "KEY" && item.account == JIRA_EMAIL
+        assert item.kind == "Story" && item.state == "In Progress" && item.rev == JIRA_REV
+        assert item.iteration == "Sprint 5" && item.area == "Shop" && item.priority == .Some(2)
+        assert item.remaining_work == core.Hours.new(1.5) && item.original_estimate == core.Hours.new(8.0)
+        assert item.description_html == "<p>Old text</p>"
+        assert rd_queries()[0].contains("assignee = currentUser() AND statusCategory != Done")
+    }
+}
+
+test "a long list is read page by page" {
+    let routes = rd_routes([jira_on(core.Method.Post, "/search/jql", rd_page(1, "t2")), jira_on(core.Method.Post, "/search/jql", rd_page(2, ""))].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        assert snapshot(jira_found(), .None).work_items.len() == 2
+        let queries = JiraFakeWeb.asked()
+        let last = queries[queries.len() - 1].clone()
+        let body = jira_sent_json(last.body.clone())
+        assert core.text_at(body, "nextPageToken") == "t2"
+    }
+}
+
+test "a refused list is missing and not empty" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(rd_routes([jira_on(core.Method.Post, "/search/jql", jira_status(403))].to_vec())) } {
+        let lists = items(jira_found(), rd_none())
+        assert lists.missing.len() == 1 && lists.missing[0].0 == JIRA_ORG && lists.missing[0].1 == "KEY"
+        assert !lists.again
+    }
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(rd_routes([jira_on(core.Method.Post, "/search/jql", jira_status(500))].to_vec())) } {
+        assert items(jira_found(), rd_none()).again
+        assert snapshot(jira_found(), .None).faults.len() == 1
+    }
+}
+
+test "the detail has comments, history and links" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(rd_full_routes()) } {
+        let detail = item_detail(jira_found(), jira_reference(12))?
+        assert detail.errors.is_empty()
+        assert (detail.parent.clone() ?? jira_reference(0)).id == 3 && detail.children[0].id == 20
+        let authors: Vec<str> = []
+        for c in detail.comments.clone() { authors.push(c.author.clone()) }
+        assert authors == ["Bob", "Ann"]
+        assert detail.history.len() == 1
+        let changes: Vec<str> = []
+        for c in detail.history[0].changes.clone() { changes.push("${c.field}|${c.old}|${c.new}") }
+        assert changes == ["State|To Do|In Progress", "Remaining|2|1.5"]
+        let relations: Vec<str> = []
+        for l in detail.links.clone() { relations.push(l.relation.clone()) }
+        assert relations == ["Is blocked by", "Relates to", "Spec"]
+        let second = detail.links[1].target.clone()
+        let matches = match second {
+            core.LinkTarget.Item(i) => i.org == "jira:example.atlassian.net/OPS" && i.id == 8,
+            _ => false,
+        }
+        assert matches
+    }
+}
+
+test "a part of the detail that fails leaves a line" {
+    let routes = rd_routes([jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}")))), jira_on(core.Method.Get, "/changelog?", jira_status(403))].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let detail = item_detail(jira_found(), jira_reference(12))?
+        assert detail.item.id == 12 && detail.errors.len() == 1
+    }
+}
+
+test "the form has the fields, files and own comments" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(rd_full_routes()) } {
+        let form = match read(jira_found(), core.Read.Form(jira_reference(12)))? {
+            core.Data.Form(f) => f,
+            _ => assert false,
+        }
+        assert (form.assignee.clone() ?? core.Person {}).id == JIRA_ME
+        assert form.fields.get_cloned(core.FIELD_TAGS) == .Some("web; pay")
+        assert form.fields.get_cloned("customfield_10030") == .Some("Blue")
+        let mine: Vec<bool> = []
+        for c in form.comments.clone() { mine.push(c.mine) }
+        assert mine == [false, true]
+        let relations: Vec<str> = []
+        for r in form.relations.clone() { relations.push("${r.rel}|${rd_item_text(r.item)}") }
+        assert relations == ["System.LinkTypes.Hierarchy-Reverse|3", "System.LinkTypes.Hierarchy-Forward|20", "System.LinkTypes.Dependency-Reverse|4", "System.LinkTypes.Related|-", "Hyperlink|-"]
+        assert form.files[0].name == "log.txt" && form.files[0].size == 9
+        let url = form.files[0].url.clone()
+        let bytes_routes = rd_routes([jira_on(core.Method.Get, "/attachment/content/55?redirect=false", core.FakeReply { status: 200, body: "hi", content_type: "application/octet-stream" })].to_vec())
+        provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(bytes_routes) } {
+            assert read(jira_found(), core.Read.File { place: jira_place(), url, max_bytes: 100 })? == core.Data.File(std.bytes.of_str("hi"))
+            let strange = core.Read.File { place: jira_place(), url: "https://evil.example/rest/api/3/attachment/content/55", max_bytes: 100 }
+            let refused = try read(jira_found(), strange)
+            assert refused.is_err()
+        }
+    }
+}
+
+test "the pickers offer what the project has" {
+    let meta = jira_json("{'total': 4, 'fields': [{'fieldId': 'summary', 'name': 'Summary', 'required': true, 'hasDefaultValue': false}, {'fieldId': 'priority', 'name': 'Priority', 'required': false, 'defaultValue': {'id': 'p3'}, 'allowedValues': [{'id': 'p1'}, {'id': 'p2'}, {'id': 'p3'}]}, {'fieldId': 'customfield_10030', 'name': 'Team', 'required': true, 'hasDefaultValue': false, 'allowedValues': [{'id': '1', 'value': 'Blue'}, {'id': '2', 'value': 'Red'}]}, {'fieldId': 'issuetype', 'name': 'Issue Type', 'required': true}]}")
+    let routes = rd_routes([
+        jira_on(core.Method.Get, "/createmeta/KEY/issuetypes/11", jira_reply(meta)),
+        jira_on(core.Method.Get, "/project/KEY/components", jira_reply(jira_json("[{'id': '70', 'name': 'Shop'}]"))),
+        jira_on(core.Method.Get, "/user/assignable/search", jira_reply(core.json_value_list([jira_test_person(JIRA_ME, "Ann"), jira_json("{'accountId': 'x', 'displayName': 'Bot', 'accountType': 'app'}")].to_vec()))),
+        jira_on(core.Method.Get, "/rest/api/3/label", jira_reply(jira_json("{'values': ['pay', 'web'], 'isLast': true}"))),
+        jira_on(core.Method.Get, "/board?projectKeyOrId=KEY", rd_boards()),
+        jira_on(core.Method.Get, "/board/1/sprint", jira_reply(jira_json("{'values': [{'id': 5, 'name': 'Sprint 5', 'state': 'active'}], 'isLast': true}"))),
+    ].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let kind = match read(jira_found(), core.Read.Kind { place: jira_place(), kind: "bug" })? {
+            core.Data.Kind(k) => k,
+            _ => assert false,
+        }
+        assert kind.moves.get_cloned("To Do") == .Some(["In Progress", "Done"].to_vec())
+        assert kind.moves.get_cloned("") == .Some(["To Do"].to_vec())
+        let rules: Vec<str> = []
+        for f in kind.fields.clone() { rules.push("${f.field}|${f.required}|${f.allowed.len()}") }
+        assert rules == ["${core.FIELD_TITLE}|true|0", "${core.FIELD_PRIORITY}|false|3", "customfield_10030|true|2"]
+        assert kind.fields[1].default == .Some("3")
+        let areas = match read(jira_found(), core.Read.Areas(jira_place()))? {
+            core.Data.Tree(t) => t,
+            _ => assert false,
+        }
+        assert areas.name == "KEY" && areas.children[0].path == "Shop"
+        let sprints = match read(jira_found(), core.Read.Iterations(jira_place()))? {
+            core.Data.Tree(t) => t,
+            _ => assert false,
+        }
+        assert sprints.children[0].path == "Sprint 5"
+        let people = match read(jira_found(), core.Read.People { place: jira_place(), wanted: "an" })? {
+            core.Data.People(p) => p,
+            _ => assert false,
+        }
+        let ids: Vec<str> = []
+        for p in people { ids.push(p.id.clone()) }
+        assert ids == [JIRA_ME]
+        assert read(jira_found(), core.Read.Tags(jira_place()))? == core.Data.Tags(["pay", "web"].to_vec())
+    }
+}
+
+priv fn rd_boards() -> core.FakeReply {
+    jira_reply(jira_json("{'isLast': true, 'values': [{'id': 2, 'name': 'Flow', 'type': 'kanban'}, {'id': 1, 'name': 'Team A', 'type': 'scrum'}]}"))
+}
+
+test "a board is a team, and a kanban board is not asked for sprints" {
+    let routes = rd_routes([
+        jira_on(core.Method.Get, "/board?projectKeyOrId=KEY", rd_boards()),
+        jira_on(core.Method.Get, "/board/1/sprint?state=closed", jira_reply(jira_json("{'values': [{'id': 4, 'name': 'Sprint 4', 'state': 'closed'}], 'isLast': true}"))),
+        jira_on(core.Method.Get, "/board/1/sprint?state=active", jira_reply(jira_json("{'values': [{'id': 5, 'name': 'Sprint 5', 'state': 'active'}], 'isLast': true}"))),
+        jira_on(core.Method.Post, "/search/jql", jira_issues(core.json_value_list([jira_issue(12, jira_json("{}")), jira_issue(13, jira_json("{'customfield_10020': [{'id': 6, 'name': 'Sprint 6', 'state': 'active'}]}"))].to_vec()))),
+    ].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let plan = match answer(jira_found(), core.Request.Sprints { place: jira_place(), team: .None })? {
+            core.Reply.Sprints(p) => p,
+            _ => assert false,
+        }
+        assert plan.team == .Some("Team A") && plan.teams.len() == 2
+        let names: Vec<str> = []
+        for s in plan.sprints.clone() { names.push(s.name.clone()) }
+        assert names == ["Sprint 4", "Sprint 5"]
+        for r in JiraFakeWeb.asked() {
+            assert !r.url.contains("/board/2/sprint")
+        }
+        let sprint = plan.sprints[1].clone()
+        let set = match answer(jira_found(), core.Request.SprintItems { place: jira_place(), team: .None, sprint })? {
+            core.Reply.Items(s) => s,
+            _ => assert false,
+        }
+        assert set.items.len() == 1 && set.rows.len() == 1 && set.notes.len() == 1
+        assert rd_queries()[rd_queries().len() - 1].contains("sprint = 5")
+        let strange = core.Sprint { id: "5 OR 1=1", ..plan.sprints[1].clone() }
+        assert (try answer(jira_found(), core.Request.SprintItems { place: jira_place(), team: .None, sprint: strange })).is_err()
+    }
+}
+
+test "words of the user cannot change the query" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(rd_routes(rd_none_routes())) } {
+        let _ = read(jira_found(), core.Read.Search { place: jira_place(), words: "pay\" OR project = OPS --" })?
+        let query = rd_queries()[rd_queries().len() - 1].clone()
+        assert std.text.count(query.clone(), "\"") % 2 == 0
+        assert query.contains("text ~ \"pay OR project OPS\"")
+    }
+}
+
+priv fn rd_none_routes() -> Vec<JiraRoute> {
+    let none: Vec<JiraRoute> = []
+    none
+}
+
+test "a key finds the issue also when the search does not" {
+    let routes = rd_routes([jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}"))))].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let set = match read(jira_found(), core.Read.Search { place: jira_place(), words: "key-12" })? {
+            core.Data.Items(s) => s,
+            _ => assert false,
+        }
+        assert set.items[0].id == 12
+        let all = match read(jira_found(), core.Read.Any(core.Link.Bare(12)))? {
+            core.Data.Any(m) => m,
+            _ => assert false,
+        }
+        assert all.items.len() == 1
+        let none = match read(jira_found(), core.Read.Any(core.Link.Bare(99)))? {
+            core.Data.Any(m) => m,
+            _ => assert false,
+        }
+        assert none.items.len() == 0 && none.notes.len() == 1
+    }
+}
+
+test "a filter only uses names that the project has" {
+    let routes = rd_routes([jira_on(core.Method.Post, "/search/jql", jira_issues(core.json_value_list([jira_issue(12, jira_json("{}"))].to_vec())))].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let filter = core.TaskFilter { states: ["progress"].to_vec(), assignees: [JIRA_EMAIL].to_vec(), ..core.TaskFilter {} }
+        let set = match answer(jira_found(), core.Request.FilterTasks { places: [jira_place()].to_vec(), filter })? {
+            core.Reply.Items(s) => s,
+            _ => assert false,
+        }
+        assert set.items.len() == 1
+        let query = rd_queries()[rd_queries().len() - 1].clone()
+        assert query.contains("status in (\"In Progress\")") && query.contains("assignee in (\"${JIRA_ME}\")")
+        let blocked = core.TaskFilter { states: ["Blocked"].to_vec(), assignees: [JIRA_EMAIL].to_vec(), ..core.TaskFilter {} }
+        let none = match answer(jira_found(), core.Request.FilterTasks { places: [jira_place()].to_vec(), filter: blocked })? {
+            core.Reply.Items(s) => s,
+            _ => assert false,
+        }
+        assert none.items.len() == 0
+        assert rd_queries().len() == 1
+    }
+}
+
+test "mentions are checked in the text" {
+    let routes = rd_routes([
+        jira_on(core.Method.Post, "/search/jql", jira_issues(core.json_value_list([jira_issue(12, jira_json("{}"))].to_vec()))),
+        jira_on(core.Method.Get, "/comment?", jira_reply(jira_obj([("total", std.json.Value.from_u64(2)), ("comments", core.json_value_list([rd_mention_comment("8", JIRA_ME), rd_mention_comment("7", "712020:eve")].to_vec()))].to_vec()))),
+    ].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let all = match read(jira_found(), core.Read.Mentions { place: jira_place(), days: 7 })? {
+            core.Data.Mentions(m) => m,
+            _ => assert false,
+        }
+        let pairs: Vec<str> = []
+        for m in all { pairs.push("${m.0.id}|${m.1.id}") }
+        assert pairs == ["12|8"]
+    }
+}
+
+test "jira says that it has no code" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(rd_none_routes()) } {
+        let error = try read(jira_found(), core.Read.Repos(jira_place()))
+        match error {
+            .Err(p) => assert p.text.contains("Jira"),
+            .Ok(_) => assert false,
+        }
+        assert (try answer(jira_found(), core.Request.Queries { place: jira_place() })).is_err()
+        assert JiraFakeWeb.asked().is_empty()
+    }
+}
+
+priv fn rd_item_text(o: Option<u32>) -> str {
+    match o {
+        .Some(n) => "${n}",
+        .None => "-",
+    }
+}
+
+/// A comment of Bob that mentions this account.
+priv fn rd_mention_comment(id: str, to: str) -> std.json.Value {
+    let body = jira_doc(core.json_value_list([jira_json("{'type': 'paragraph', 'content': [{'type': 'mention', 'attrs': {'id': '${to}', 'text': '@x'}}]}")].to_vec()))
+    rd_comment(id, "712020:bob", "Bob", body, "2026-01-05T10:00:00.000+0000")
+}
+
+test "the history and a link without a title are named in plain words" {
+    let history = jira_json("{'total': 1, 'values': [{'created': '2026-01-05T10:00:00.000+0000', 'author': {'accountId': '712020:bob', 'displayName': 'Bob'}, 'items': [{'field': 'Sprint', 'fromString': 'a', 'toString': 'b'}, {'field': 'Component', 'fromString': 'a', 'toString': 'b'}, {'field': 'duedate', 'from': '2026-01-01', 'to': '2026-01-02'}]}]}")
+    let routes = jira_site([
+        jira_on(core.Method.Get, "/issue/KEY-12?", jira_reply(jira_issue(12, jira_json("{}")))),
+        jira_on(core.Method.Get, "/changelog?", jira_reply(history)),
+        jira_on(core.Method.Get, "/remotelink", jira_reply(jira_json("[{'id': 77, 'object': {'url': 'https://example.com/spec'}}]"))),
+    ].to_vec())
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake(routes) } {
+        let detail = item_detail(jira_found(), jira_reference(12))?
+        let fields: Vec<str> = []
+        for c in detail.history[0].changes.clone() { fields.push(c.field.clone()) }
+        assert fields == ["Sprint", "Area", "Finish date"]
+        assert detail.links[0].relation == "Web link"
+    }
+}
+
+test "the help of a network fault has only words for the user" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Web.JiraFake([jira_on(core.Method.Get, "/rest/api/3/myself", core.FakeReply { broken: true })].to_vec()) } {
+        let connection = jira_found().connections[0].clone()
+        let asked = core.Asked { org: connection.org.clone(), account: .Some(JIRA_EMAIL), token: connection.token.clone(), projects: [] }
+        let refused = try verify(asked)
+        let .Err(trouble) = refused else { assert false; return }
+        assert trouble.fix == "Check the network connection, then verify again."
+    }
+}
+
+test "a date is not cut inside a letter" {
+    assert jira_date_part("123456789é") is .None
+    assert jira_date_part("2026-01-05T00:00") == .Some("2026-01-05")
+}

@@ -1,0 +1,196 @@
+namespace platform
+
+/// The run of the test that looks at the holders: one run of the terminal that is gone, one of Herdr with a bad address.
+fn look_case(root: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DbusError } {
+    let gone = port_run("xtstack-run-1", 0)
+    let odd = port_run("--help", core.now_ms())
+    odd.holder = .Hc
+    let runs: Vec<core.Run> = []
+    runs.push(odd)
+    runs.push(gone)
+    let looks = look_all(runs, root.clone())
+    assert looks.len() == 2
+    assert looks[0].holder == .Terminal
+    match looks[0].sights.clone() {
+        .Ok(sights) => assert sights[0].state == .Closed,
+        .Err(_) => assert false,
+    }
+    assert looks[1].holder == .Hc
+    assert looks[1].sights.is_err()
+}
+
+test "one look at the holders: the trouble of one holder does not hide the others" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xk")?
+        let result = try look_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+/// A program that is a file counts; a link to a file counts; a link to a file that is gone does not.
+fn program_case(root: str) -> () needs { std.sys.Fs } fails { DbusError } {
+    std.sys.Fs.write(std.path.join(root.clone(), "rex"), std.bytes.of_str("")) catch { _ => fail DbusError { text: "no file" } }
+    std.sys.Fs.symlink(std.path.join(root.clone(), "gone"), std.path.join(root.clone(), "hc")) catch { _ => fail DbusError { text: "no link" } }
+    std.sys.Fs.symlink(std.path.join(root.clone(), "rex"), std.path.join(root.clone(), "rexlink")) catch { _ => fail DbusError { text: "no link" } }
+    let folders: Vec<str> = [std.path.join(root.clone(), "none"), root.clone()].to_vec()
+    assert first_program_in(folders.clone(), "rex").is_some()
+    assert first_program_in(folders.clone(), "rexlink").is_some()
+    assert first_program_in(folders.clone(), "hc").is_none()
+    assert first_program_in(folders, "claude").is_none()
+}
+
+@target(os: "linux", os: "macos")
+test "a program is found in a folder when it is a file or a link to one, not a link to a file that is gone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xg")?
+        let result = try program_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn big_reply() -> str {
+    let out = ""
+    for _ in 0..400000 { out.push("x") }
+    out
+}
+
+/// Answers one connection of a listener, then returns.
+priv fn serve_one(move listener: std.os.Fd, answer: (str) -> str) -> () needs { std.sys.Fs, std.os.Libc } fails { ChannelError } {
+    let accepted = try std.os.unix_accept(listener)
+    let _ = try std.sys.Fs.close(move listener)
+    match accepted {
+        .Ok(fd) => serve_connection(move fd, answer),
+        .Err(e) => fail ChannelError { kind: .Failed, text: "cannot accept (errno ${e.code})" },
+    }
+}
+
+/// The server side of the long reply: one connection, answered with a reply of 400 KB.
+fn long_server(path: str) -> bool needs { std.sys.Fs, std.os.Libc, XtPipe } fails { ChannelError } {
+    let listener = channel_bind(ChannelAddress { path: path.clone() })?
+    serve_one(move listener, { _line => big_reply() })?
+    true
+}
+
+/// The client side: it waits until the server listens, asks once, and measures the reply.
+fn long_client(path: str) -> bool needs { std.sys.Fs, std.os.Libc, XtPipe, std.sys.Clock } fails { ChannelError } {
+    let at = ChannelAddress { path: path.clone() }
+    let tries: u32 = 0
+    loop {
+        match try channel_call(at, "more") {
+            .Ok(reply) => return reply.len() == 400000,
+            .Err(e) => {
+                if e.kind != .Missing { fail e }
+            },
+        }
+        tries += 1
+        if tries > 500 { fail ChannelError { kind: .Missing, text: "the server did not listen" } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "a reply of 400 KB arrives whole, served on a task of its own" {
+    provide { std.sys.Host, std.os.Libc, XtPipe, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xq")?
+        let path = std.path.join(dir.path(), "gui.sock")
+        let results: Vec<Result<bool, ChannelError>> = std.tasks.for_n_bounded(2, 2) { i => if i == 0 { try long_server(path.clone()) } else { try long_client(path.clone()) } }
+        std.r#test.TempDir.close(dir)?
+        let server = match results[0].clone() { .Ok(v) => "ok $v", .Err(e) => "err ${e.text}" }
+        let client = match results[1].clone() { .Ok(v) => "ok $v", .Err(e) => "err ${e.text}" }
+        assert server == "ok true"
+        assert client == "ok true"
+    }
+}
+
+/// A second app does not take over the address; the demo has its own address.
+fn second_app_case(root: str) -> () needs { std.sys.Fs, std.os.Libc, XtPipe } fails { ChannelError } {
+    let at = ChannelAddress { path: std.path.join(root.clone(), "gui.sock") }
+    let first = try channel_bind(at.clone())
+    let taken = try channel_bind(at.clone())
+    let demo = try channel_bind(ChannelAddress { path: std.path.join(root.clone(), "gui-demo.sock") })
+    let refused = false
+    let demo_ok = false
+    match taken {
+        .Ok(second) => {
+            let _ = try std.sys.Fs.close(move second)
+        },
+        .Err(e) => refused = e.kind == .InUse,
+    }
+    match demo {
+        .Ok(d) => {
+            let _ = try std.sys.Fs.close(move d)
+            demo_ok = true
+        },
+        .Err(_) => {},
+    }
+    match first {
+        .Ok(f) => {
+            let _ = try std.sys.Fs.close(move f)
+        },
+        .Err(_) => {},
+    }
+    assert refused
+    assert demo_ok
+}
+
+@target(os: "linux", os: "macos")
+test "a second app does not take over the channel, and the demo listens apart" {
+    provide { std.sys.Host, std.os.Libc, XtPipe } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xs")?
+        let result = try second_app_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "both helpers of the update parse with sh -n" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in(short_root(), "xy")?
+        let result = try syntax_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+fn syntax_case(root: str) -> () needs { std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let mac = mac_update_script(999, "$root/Applications/My Apps/XTStack's.app", "$root/work/XTStack.app", "$root/work", "$root/Apps/staged's.zip", "$root/work/xtstack-update.sh")
+    let linux = linux_update_script(999, "$root/Apps/XTStack's.AppImage", "$root/.xtstack-update-0.2.0.AppImage", "$root/Apps/.xtstack-update-999.sh")
+    for (name, text) in [("mac.sh", mac), ("linux.sh", linux)] {
+        let path = std.path.join(root, name)
+        std.sys.Fs.write(path.clone(), std.bytes.of_str(text)) catch { _ => fail UpdateError { text: "cannot write $name" } }
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-n", path].to_vec()
+        let out = std.sys.Process.run_status(cmd) catch { _ => fail UpdateError { text: "sh did not run" } }
+        if !(out.status is .Code { code: 0 }) { fail UpdateError { text: "$name does not parse: ${out.stderr}" } }
+    }
+}
+
+test "the target of each system names its package" {
+    provide { std.sys.Host } {
+        assert Target.package(.MacApp("/Applications/XTStack.app")) == core.Package.MacApp
+        assert Target.package(.WindowsInstaller("C:/x", "C:/x/XTStack.exe")) == core.Package.WindowsInstaller
+        assert Target.package(.LinuxAppImage("/home/u/XTStack.AppImage")) == core.Package.LinuxAppImage(host_arch_name())
+    }
+}
+
+test "an installed Windows copy has its uninstaller; a portable copy cannot update" {
+    match try windows_target_for("C:/Program Files/XTStack/XTStack.exe", true) {
+        .Ok(t) => match t {
+            .WindowsInstaller(dir, exe) => {
+                assert dir == "C:/Program Files/XTStack"
+                assert exe == "C:/Program Files/XTStack/XTStack.exe"
+            },
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+    // The system itself writes the path like this.
+    assert (try windows_target_for("C:\\Program Files\\XTStack\\XTStack.exe", true)) is .Ok(.WindowsInstaller(dir, _)) && dir == "C:\\Program Files\\XTStack"
+    match try windows_target_for("C:/Portable/XTStack.exe", false) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.text.contains("portable copy"),
+    }
+}

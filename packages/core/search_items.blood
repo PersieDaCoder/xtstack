@@ -1,0 +1,412 @@
+namespace core
+
+@derive(Eq)
+pub enum Link {
+    Item { org: str, id: u32 },
+    Pr { org: str, id: u32 },
+    Bare(u32),
+}
+
+@derive(Eq)
+pub struct Matches {
+    pub items: Vec<WorkItem> = []
+    pub prs: Vec<PullRequest> = []
+    pub notes: Vec<str> = []
+}
+
+@derive(Eq)
+pub struct Remote {
+    pub org: str
+    pub project: str
+    pub repo: str
+}
+
+/// The work item ID a branch name starts with, as in `fix/25107-venue-check`.
+pub fn branch_item(branch: str) -> Option<u32> {
+    let segments = branch.split("/")
+    let last = segments[segments.len() - 1]
+    let end: u64 = last.len()
+    for i in 0..last.len() {
+        let b = last.byte(i)
+        if !(b >= '0' && b <= '9') {
+            end = i
+            break
+        }
+    }
+    // shortcut: 5 to 7 digits so years and dates are not read as IDs; widen for organizations with shorter IDs.
+    if end < 5 || end > 7 { return .None }
+    if end < last.len() {
+        let next = last.byte(end)
+        if next != '-' && next != '_' { return .None }
+    }
+    u32_text(last[0..end].clone())
+}
+
+/// Quotes a text for a WIQL string.
+pub fn quoted(text: str) -> str { text.replace("'", "''") }
+
+priv fn is_link_mark(b: u8) -> bool { b == '<' || b == '>' || b == '"' || b == '\'' }
+
+/// Takes the quote and bracket marks off both ends of a pasted text.
+priv fn strip_link_marks(text: str) -> str {
+    let from: u64 = 0
+    let to: u64 = text.len()
+    while from < to && is_link_mark(text.byte(from)) { from += 1 }
+    while to > from && is_link_mark(text.byte(to - 1)) { to -= 1 }
+    text[from..to].clone()
+}
+
+/// The segments of a URL path, empty ones included (a leading `/` is not a segment).
+priv fn url_segments(path: str) -> Vec<str> {
+    let raw = if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }
+    raw.split("/")
+}
+
+/// The number that follows the segment `name` (compared without case), when it fits a u32.
+priv fn segment_number_after(rest: [str], name: str) -> Option<u32> {
+    let found = rest.find_index({ p => same_text(p, name) })
+    let .Some(at) = found else { return .None }
+    if at + 1 >= rest.len() { return .None }
+    u32_text(rest[at + 1])
+}
+
+/// The work item named by a `workitem=` query parameter, when it is a number.
+priv fn query_workitem(query: Option<str>) -> Option<u32> {
+    let .Some(q) = query else { return .None }
+    for pair in q.split("&") {
+        let kv = pair.split("=")
+        if same_text(kv[0], "workitem") {
+            return u32_text(if kv.len() > 1 { kv[1] } else { "" })
+        }
+    }
+    .None
+}
+
+/// The organization that an Azure DevOps host and path name, and the segment where the rest of the path starts.
+/// `.None` for another host.
+priv fn azure_org(host: str, segs: [str]) -> Option<(str, u64)> {
+    if host.ends_with(".visualstudio.com") { return .Some((host[0..host.len() - 17].clone(), 0)) }
+    if host == "dev.azure.com" && !segs.is_empty() { return .Some((segs[0].clone(), 1)) }
+    .None
+}
+
+/// The work item ID and pull request of a typed address or number.
+pub fn parse_link(typed: str) -> Option<Link> {
+    let marked: str = strip_link_marks(typed.trim())
+    let bare = marked.clone()
+    while bare.starts_with("#") || bare.starts_with("!") { bare = bare[1..bare.len()].clone() }
+    if u32_text(bare) is .Some(id) { return .Some(Link.Bare(id)) }
+    let .Ok(url) = try std.url.parse(marked) else { return .None }
+    if url.scheme != "https" { return .None }
+    let host = url.host.lower()
+    let segs: Vec<str> = []
+    for p in url_segments(url.path) {
+        if !p.is_empty() { segs.push(p.clone()) }
+    }
+    let .Some((org, start)) = azure_org(host, segs) else {
+        let page = parse_page(marked)
+        if page is .Some((page_org, page_id, pr)) {
+            let id = u32_of(page_id)
+            if id is .Some(n) {
+                if pr { return .Some(Link.Pr { org: page_org, id: n }) }
+                return .Some(Link.Item { org: page_org, id: n })
+            }
+        }
+        return .None
+    }
+    let rest: Vec<str> = segs.slice(start, segs.len())
+    if segment_number_after(rest, "pullrequest") is .Some(id) { return .Some(Link.Pr { org, id }) }
+    let edit = rest.any { p => same_text(p, "_workitems") }
+    let picked: Option<u32> = query_workitem(url.query)
+    if picked is .None && edit { picked = segment_number_after(rest, "edit") }
+    if picked is .None { picked = segment_number_after(rest, "_workitems") }
+    if picked is .Some(id) { return .Some(Link.Item { org, id }) }
+    .None
+}
+
+/// A number of a u64 that fits a u32.
+priv fn u32_of(n: u64) -> Option<u32> {
+    if n <= std.u32.MAX.to_u64() { .Some(n.to_u32()) } else { .None }
+}
+
+/// Reads an Azure DevOps git remote, HTTPS or SSH. `.None` for anything else.
+pub fn parse_remote(remote: str) -> Option<Remote> {
+    let trimmed: str = remote.trim().clone()
+    while trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+    let .Some(p) = guess(trimmed) else { return .None }
+    if p is .AzureDevOps { return azure_remote(trimmed) }
+    if p is .Jira { return .None }
+    let r = try parse_spot(p, trimmed)
+    let .Ok(spot) = r else { return .None }
+    .Some(Remote { org: spot.org.clone(), repo: spot.project.clone(), project: spot.project.clone() })
+}
+
+/// The path after `ssh.dev.azure.com:v3/` or `vs-ssh.visualstudio.com:v3/` in an SSH remote.
+priv fn azure_ssh_path(bare: str) -> Option<str> {
+    let cut = bare.split("@")
+    if cut.len() < 2 { return .None }
+    let after = std.text.join(cut.slice(1, cut.len()), "@")
+    let path = if after.starts_with("ssh.dev.azure.com") {
+        after[17..after.len()].clone()
+    } else if after.starts_with("vs-ssh.visualstudio.com") {
+        after[23..after.len()].clone()
+    } else {
+        return .None
+    }
+    if !(path.starts_with(":") || path.starts_with("/")) { return .None }
+    let rest = path[1..path.len()].clone()
+    if !rest.starts_with("v3/") { return .None }
+    .Some(rest[3..rest.len()].clone())
+}
+
+priv fn azure_remote(remote: str) -> Option<Remote> {
+    let bare = if remote.starts_with("ssh://") { remote[6..remote.len()].clone() } else { remote.clone() }
+    let org: str = ""
+    let project: str = ""
+    let repo: str = ""
+    if azure_ssh_path(bare) is .Some(path) {
+        let parts = path.split("/")
+        if parts.len() != 3 { return .None }
+        org = parts[0].clone()
+        project = parts[1].clone()
+        repo = parts[2].clone()
+    } else {
+        let .Ok(url) = try std.url.parse(remote) else { return .None }
+        if url.scheme != "https" { return .None }
+        let host = url.host.lower()
+        let segs = url_segments(url.path)
+        let .Some((named, start)) = azure_org(host, segs) else { return .None }
+        org = named.clone()
+        let git: Option<u64> = .None
+        for i in start..segs.len() {
+            if git is .None && segs[i] == "_git" { git = .Some(i) }
+        }
+        let .Some(at) = git else { return .None }
+        if at + 1 >= segs.len() { return .None }
+        repo = segs[at + 1].clone()
+        // A repository named like its project has no project segment.
+        project = if at > start && segs[at - 1] != "DefaultCollection" { segs[at - 1].clone() } else { repo.clone() }
+    }
+    if org.is_empty() || project.is_empty() || repo.is_empty() { return .None }
+    .Some(Remote { org, project: decode_path_part(project), repo: decode_path_part(repo) })
+}
+
+/// True when the comment mentions the person or item with this id (the markup of a mention, in any form).
+pub fn mentions(comment: ItemComment, id: str) -> bool {
+    let html = comment.html.lower()
+    let wanted = id.lower()
+    !wanted.is_empty() && (html.contains("version:2.0,${wanted}") || html.contains("@<${wanted}>") || html.contains("@&lt;${wanted}&gt;"))
+}
+
+/// Most known ids that one changed-items query lists.
+pub const KNOWN_LIMIT: u64 = 1000
+
+/// Most search results that one search asks for before it says there may be more.
+pub const SEARCH_CUT: u64 = 200
+
+/// Most items whose comments one mention search reads.
+pub const MENTION_ITEMS: u64 = 50
+
+/// The items that match the words in the title or the description, in the project. A number is also looked for as an id.
+pub fn search_items_with(found: Import, place: Project, words: str) -> ItemSet needs { Web, std.tasks.Tasks } fails { Problem } {
+    let raw = words.trim().clone()
+    if raw.is_empty() { fail problem("Enter a word to search for.") }
+    let quoted_words = quoted(raw.clone())
+    let number: Option<u32> = if items_all_digits(raw.clone()) { u32_text(raw.clone()) } else { .None }
+    let by_id = if number is .Some(id) { " OR [System.Id] = ${id}" } else { "" }
+    let query = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND ([System.Title] CONTAINS WORDS '${quoted_words}' OR [System.Description] CONTAINS WORDS '${quoted_words}'${by_id}) ORDER BY [System.ChangedDate] DESC"
+    let out = run_query(found, place.clone(), .None, query)?
+    if out.items.is_empty() {
+        if number is .Some(id) {
+            out.notes.push("No work item ${id} was found in ${place.org}/${place.project}; use `xtstack item show ${id}` to open an ID in any project.")
+        }
+    }
+    if out.rows.len() == SEARCH_CUT {
+        out.notes.push("Azure DevOps gave ${SEARCH_CUT} results, so there can be more. Add a word.")
+    }
+    out
+}
+
+/// The reader of the place's own account, or a problem that names the account and the organization.
+priv fn own_reader(r: Readers, place: Project) -> Session fails { Problem } {
+    for s in r.sessions {
+        if same_text(s.identity.sign_in_name, place.account) { return s.clone() }
+    }
+    fail problem("no PAT of ${place.account} for organization ${place.org}")
+}
+
+/// The work item that a parent pair gives for an id.
+priv fn parent_of(pairs: Vec<(u32, u32)>, id: u32) -> Option<u32> {
+    for p in pairs {
+        if p.0 == id { return .Some(p.1) }
+    }
+    .None
+}
+
+/// The items of one organization for a link: the work item, the pull request, or both.
+priv fn one_org_matches(found: Import, org: str, id: u32, item: bool, pr: bool, only: Option<str>) -> Matches needs { Web, std.tasks.Tasks } {
+    let part = Matches {}
+    let place = Project { org: org.clone(), project: "", account: "" }
+    let opened: Result<Readers, Problem> = try Readers.open(found.clone(), place)
+    if opened is .Err(e) {
+        part.notes.push(e.text.clone())
+        return part
+    }
+    let readers = opened.ok() ?? Readers { sessions: [], failures: [] }
+    let failed: Vec<AdoError> = []
+    if item {
+        let got = Readers.first(readers, { s => try read_items(s, [id]) })
+        if got is .Ok(((items, _), _)) {
+            if !items.is_empty() { part.items = items.clone() }
+        } else if got is .Err(errs) {
+            for e in errs { failed.push(e.clone()) }
+        }
+    }
+    if pr {
+        let all: Vec<Session> = readers.sessions.clone()
+        let got = Readers.first(readers, { s => try raw_pr(s, id) })
+        if got is .Ok((value, session)) {
+            if pull_request(value.clone(), all, session.clone()) is .Some(p) { part.prs.push(p.clone()) }
+        } else if got is .Err(errs) {
+            for e in errs { failed.push(e.clone()) }
+        }
+    }
+    let serious: Vec<AdoError> = []
+    for e in failed {
+        if only.is_some() || !is_expected(e.clone()) { serious.push(e.clone()) }
+    }
+    if part.items.is_empty() && part.prs.is_empty() {
+        for n in notes(serious.clone()) { part.notes.push(n.clone()) }
+        if serious.is_empty() {
+            part.notes.push("${org} has no ${id}, or it is hidden from your accounts")
+        }
+    }
+    part
+}
+
+/// The work items and pull requests that a link names, in every organization of the connections (the one of the link when it has one).
+pub fn load_any_with(found: Import, link: Link) -> Matches needs { Web, std.tasks.Tasks } {
+    let only: Option<str> = .None
+    let id: u32 = 0
+    let item = true
+    let pr = false
+    if link is .Item { org, id: n } {
+        only = .Some(org.clone())
+        id = n
+        item = true
+        pr = false
+    } else if link is .Pr { org, id: n } {
+        only = .Some(org.clone())
+        id = n
+        item = false
+        pr = true
+    } else if link is .Bare(n) {
+        id = n
+        item = true
+        pr = true
+    }
+    let orgs: Vec<str> = []
+    for c in found.connections.clone() {
+        let wanted = match only.clone() { .Some(o) => same_text(o, c.org), .None => true }
+        let known = orgs.any { o => same_text(o, c.org) }
+        if wanted && !known { orgs.push(c.org.clone()) }
+    }
+    let out = Matches {}
+    if orgs.is_empty() {
+        out.notes.push("no PAT for organization ${only.clone() ?? ""}")
+    }
+    let parts: Vec<Matches> = std.tasks.for_n_bounded(orgs.len(), WIDTH) { i => one_org_matches(found.clone(), orgs[i].clone(), id, item, pr, only.clone()) }
+    for part in parts {
+        for it in part.items.clone() { out.items.push(it.clone()) }
+        for p in part.prs.clone() { out.prs.push(p.clone()) }
+        for n in part.notes.clone() { out.notes.push(n.clone()) }
+    }
+    out
+}
+
+/// The work items of a changed-items query with their parents, read by one session.
+priv fn changed_rows(session: Session, url: str, query: str) -> (Vec<WorkItem>, Vec<(u32, u32)>) needs { Web } fails { AdoError } {
+    let reply = session.client.post_read(url, json_object_of(["query"], [std.json.Value.Str { value: query.clone() }].to_vec()), "query changed work items", WORK)?
+    let ids: Vec<u32> = []
+    for w in list_at(reply, "workItems") {
+        if number_at(w, "id") is .Some(id) { ids.push(id) }
+    }
+    read_items(session, ids)?
+}
+
+/// The items that changed since a time, and the items that are known, in the place. The session is the place's own account.
+pub fn load_changed_with(found: Import, place: Project, since: str, known: [u32]) -> ItemSet needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, place.clone())?
+    let session = own_reader(readers, place.clone())?
+    let ids: Vec<str> = []
+    for k in known {
+        if ids.len() < KNOWN_LIMIT { ids.push("${k}") }
+    }
+    let listed = if ids.is_empty() { "" } else { " OR [System.Id] IN (${std.text.join(ids, ", ")})" }
+    let query = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.ChangedDate] > '${quoted(since)}' AND ([System.AssignedTo] = @Me${listed}) ORDER BY [System.ChangedDate] DESC"
+    let url = "${base(place.clone(), .None)}/_apis/wit/wiql?timePrecision=true&$$top=${RESULT_LIMIT}&api-version=7.1"
+    let got: Result<(Vec<WorkItem>, Vec<(u32, u32)>), AdoError> = try changed_rows(session.clone(), url, query)
+    match got {
+        .Ok((items, parents)) => {
+            let rows: Vec<(u32, Option<u32>)> = []
+            for i in items.clone() { rows.push((i.id, parent_of(parents, i.id))) }
+            ItemSet { items, rows, reader: session.identity.sign_in_name.clone(), notes: [] }
+        },
+        .Err(e) => fail problem(e.clone().text()),
+    }
+}
+
+/// The work items that mention the person of this place's account, and the comments that mention them.
+priv fn mention_items(session: Session, url: str, query: str) -> Vec<WorkItem> needs { Web } fails { AdoError } {
+    let reply = session.client.post_read(url, json_object_of(["query"], [std.json.Value.Str { value: query.clone() }].to_vec()), "find mentions", WORK)?
+    let ids: Vec<u32> = []
+    for w in list_at(reply, "workItems") {
+        if number_at(w, "id") is .Some(id) { ids.push(id) }
+    }
+    let (items, _) = read_items(session, ids)?
+    items
+}
+
+/// The newest first: a comment with a date comes before one without, and later dates before earlier ones.
+priv fn mention_order(ka: Option<i64>, kb: Option<i64>) -> Ordering {
+    if ka.is_none() && kb.is_none() { return .Equal }
+    if ka.is_none() { return .Greater }
+    if kb.is_none() { return .Less }
+    if ka is .Some(x) && kb is .Some(y) {
+        if x > y { return .Less }
+        if x < y { return .Greater }
+    }
+    .Equal
+}
+
+/// The comments that mention the signed-in account in the items of the last `days` days, newest first.
+pub fn load_mentions_with(found: Import, place: Project, days: u64) -> Vec<(ItemRef, ItemComment)> needs { Web, std.tasks.Tasks } fails { Problem } {
+    let readers = Readers.open(found, place.clone())?
+    let session = own_reader(readers, place.clone())?
+    let query = "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project AND [System.ChangedDate] >= @Today - ${days} AND [System.History] CONTAINS WORDS '${quoted(session.identity.display_name.clone())}' ORDER BY [System.ChangedDate] DESC"
+    let url = "${base(place.clone(), .None)}/_apis/wit/wiql?$$top=${MENTION_ITEMS}&api-version=7.1"
+    let got: Result<Vec<WorkItem>, AdoError> = try mention_items(session.clone(), url, query)
+    let items: Vec<WorkItem> = []
+    match got {
+        .Ok(v) => items = v.clone(),
+        .Err(e) => fail problem(e.clone().text()),
+    }
+    let comments: Vec<Result<Vec<ItemComment>, AdoError>> = std.tasks.for_n_bounded(items.len(), WIDTH) { i =>
+        try item_comments(session.clone(), items[i].project.clone(), items[i].id)
+    }
+    let out: Vec<(ItemRef, ItemComment)> = []
+    for i in 0..items.len() {
+        match comments[i].clone() {
+            .Ok(list) => {
+                for c in list {
+                    if !c.mine && mentions(c.clone(), session.identity.id) {
+                        out.push((items[i].reference(), c.clone()))
+                    }
+                }
+            },
+            .Err(e) => fail problem(e.clone().text()),
+        }
+    }
+    out.sort_by { a, b => mention_order(millis(a.1.when.clone()), millis(b.1.when.clone())) }
+    out
+}

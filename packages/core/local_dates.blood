@@ -1,0 +1,174 @@
+/// The local-time half. The zone offset comes from std.time.local, which needs the clock. Times without a zone are read
+/// as UTC (offset zero).
+namespace core
+
+/// A wall-clock time in the local zone; `offset` is the zone's offset from UTC in seconds.
+@derive(Eq, Copy)
+pub struct Local {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64
+    pub minute: i64
+    pub second: i64
+    pub offset: i64
+}
+
+priv fn local_timestamp(at: i64) -> std.time.Timestamp { std.time.Timestamp { ns: at * 1000000 } }
+
+/// Whether the ISO text names a zone after its clock (Z, or a plus or minus).
+priv fn local_zoned(iso: str) -> bool {
+    let i: u64 = 11
+    while i < iso.len() {
+        let b = iso.byte(i)
+        if b == 'Z' || b == 'z' || b == '+' || b == '-' { return true }
+        i += 1
+    }
+    false
+}
+
+/// Seconds from 1970 of a wall-clock time, read as if it were UTC.
+priv fn local_seconds(wall: std.time.DateTime) -> i64 {
+    let days: i64 = std.time.days_from_civil(wall.date)
+    days * 86400 + wall.time.hour.to_i64() * 3600 + wall.time.minute.to_i64() * 60 + wall.time.second.to_i64()
+}
+
+priv fn local_from(wall: std.time.DateTime, offset: i64) -> Local {
+    Local {
+        year: wall.date.year.to_i64(),
+        month: wall.date.month.to_i64(),
+        day: wall.date.day.to_i64(),
+        hour: wall.time.hour.to_i64(),
+        minute: wall.time.minute.to_i64(),
+        second: wall.time.second.to_i64(),
+        offset,
+    }
+}
+
+/// The offset of the local zone at the instant (milliseconds from 1970), in seconds east of UTC.
+priv fn local_offset_at(at: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let ts = local_timestamp(at)
+    let wall = std.time.local(ts)?
+    local_seconds(wall) - local_seconds(std.time.utc(local_timestamp(at)))
+}
+
+/// The local wall-clock time of an ISO text (milliseconds from 1970 through `millis`).
+pub fn local(iso: str) -> Option<Local> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(at) = millis(iso.clone()) else { return .None }
+    if local_zoned(iso) {
+        let wall = std.time.local(local_timestamp(at))?
+        let offset = local_seconds(wall) - local_seconds(std.time.utc(local_timestamp(at)))
+        .Some(local_from(wall, offset))
+    } else {
+        .Some(local_from(std.time.utc(local_timestamp(at)), 0))
+    }
+}
+
+/// The local time of an ISO text, as the day and the time (to the minute, or to the second when the text has seconds).
+pub fn local_iso(iso: str) -> str needs { std.sys.Clock } fails { std.sys.IoError } {
+    let found: Option<Local> = local(iso.clone())?
+    let .Some(time) = found else { return iso.clone() }
+    let date = match Day.new(time.year, time.month, time.day) {
+        .Some(day) => day.iso(),
+        .None => return iso.clone(),
+    }
+    if iso.len() < 11 { return date }
+    if iso.len() > 16 && iso.byte(16) == ':' {
+        return "${date}T${pad2(time.hour)}:${pad2(time.minute)}:${pad2(time.second)}"
+    }
+    "${date}T${pad2(time.hour)}:${pad2(time.minute)}"
+}
+
+/// The day of an instant (milliseconds from 1970) in the local zone.
+pub fn day_at(at: i64) -> Day needs { std.sys.Clock } fails { std.sys.IoError } {
+    let wall = std.time.local(local_timestamp(at))?
+    Day.new(wall.date.year.to_i64(), wall.date.month.to_i64(), wall.date.day.to_i64()) ?? Day { days: 0 }
+}
+
+/// The instant (milliseconds from 1970) at which the local day of `at` starts.
+pub fn day_start(at: i64) -> i64 needs { std.sys.Clock } fails { std.sys.IoError } {
+    let base = day_at(at)?.days * 86400000
+    let offset = local_offset_at(base)?
+    let start = base - offset * 1000
+    let again = local_offset_at(start)?
+    if again != offset { start = base - again * 1000 }
+    start
+}
+
+/// The instant (milliseconds from 1970) as UTC text, `2026-12-31T08:05:09.120Z`.
+pub fn utc(at: i64) -> str { iso_at(at) }
+
+/// Digits only (an optional plus) that are at most `max`, as a number.
+priv fn local_number(text: str, max: i64) -> Option<i64> {
+    let i: u64 = 0
+    if text.starts_with("+") { i = 1 }
+    if i >= text.len() { return .None }
+    let value: i64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10 + (b - '0').to_i64()
+        if value > max { return .None }
+        i += 1
+    }
+    .Some(value)
+}
+
+/// One part of a short date: one or two characters that are a number.
+priv fn local_part(part: str) -> Option<i64> {
+    if part.len() > 2 { return .None }
+    local_number(part, 4294967295)
+}
+
+/// Reads a short date: `today`, `+7` (days from today), `2026-12-31`, `28`, `28/11`. A day or a day and a month
+/// count as the nearest such day to today.
+pub fn typed(text: str, today: Day) -> Option<Day> {
+    let clean = text.trim().lower()
+    if clean == "today" { return .Some(today) }
+    if clean.starts_with("+") {
+        return match local_number(clean[1..].clone(), 65535) {
+            .Some(n) => .Some(today.plus(n)),
+            .None => .None,
+        }
+    }
+    if clean.len() == 10 && clean.contains("-") { return Day.from_iso(clean) }
+    let parts = clean.split("/")
+    if parts.len() > 2 { return .None }
+    let day = local_part(parts.get_cloned(0) ?? "") ?? return .None
+    let civil = today.civil()
+    let best: Option<Day> = .None
+    if parts.len() == 1 {
+        let step: i64 = -1
+        while step <= 1 {
+            let at = civil.year * 12 + civil.month - 1 + step
+            if Day.new(div_floor(at, 12), mod_floor(at, 12) + 1, day) is .Some(candidate) {
+                best = local_nearer(best, candidate, today)
+            }
+            step += 1
+        }
+    } else {
+        let month = local_part(parts.get_cloned(1) ?? "") ?? return .None
+        let year = civil.year - 1
+        while year <= civil.year + 1 {
+            if Day.new(year, month, day) is .Some(candidate) {
+                best = local_nearer(best, candidate, today)
+            }
+            year += 1
+        }
+    }
+    best
+}
+
+/// The day that is nearer to `today`; on a tie the first one stays.
+priv fn local_nearer(best: Option<Day>, candidate: Day, today: Day) -> Option<Day> {
+    let gap = candidate.since(today)
+    let distance = if gap < 0 { -gap } else { gap }
+    match best {
+        .Some(kept) => {
+            let was = kept.since(today)
+            let was_distance = if was < 0 { -was } else { was }
+            if distance < was_distance { .Some(candidate) } else { .Some(kept) }
+        }
+        .None => .Some(candidate),
+    }
+}

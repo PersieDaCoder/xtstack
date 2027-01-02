@@ -1,0 +1,127 @@
+/// Tests of desktop_calls.blood and desktop_run.blood. The text is hostile on purpose: quotes, a command
+/// substitution, a backtick, a line end. It must reach a program as data only.
+namespace platform
+
+priv fn hostile_text(dir: str) -> str {
+    "Q\"'$$$(touch ${dir}/pwned) `touch ${dir}/pwned` ; rm -rf ${dir}\nsecond line"
+}
+
+test "a notification on macOS keeps the text out of the script" {
+    let text = "Q\"'$$$(touch /tmp/x) `y`\nz"
+    let call = notify_call(std.os.Os.MacOs, ["PATH=/usr/bin"], text.clone(), text.clone())
+    assert call.program == "/usr/bin/osascript"
+    assert call.args.len() == 2
+    assert call.args[0] == "-e"
+    assert call.args[1] == NOTIFY_MAC
+    assert !NOTIFY_MAC.contains("touch")
+    assert call.env.contains("XT_TITLE=${text}")
+    assert call.env.contains("XT_BODY=${text}")
+    assert call.env.contains("PATH=/usr/bin")
+}
+
+test "a notification on Linux passes the title and the body as two arguments" {
+    let text = "a \"b\" $$$(id) \n c"
+    let call = notify_call(std.os.Os.Linux, [], text.clone(), "body")
+    assert call.program == "notify-send"
+    assert call.args.len() == 4
+    assert call.args[2] == text
+    assert call.args[3] == "body"
+    assert call.env.is_empty()
+}
+
+test "an opener refuses an empty target, an option and a line end" {
+    assert check_target("").is_err()
+    assert check_target("-a").is_err()
+    assert check_target("https://example.com/a\nb").is_err()
+    assert check_target("https://example.com/pull/7").is_ok()
+}
+
+test "a dialog on Linux asks for many paths with a newline separator" {
+    let call = pick_call(std.os.Os.Linux, [], PickKind.Many, "Pick", "")
+    assert call.args.contains("--multiple")
+    assert call.args.contains("--separator=\n")
+    assert call.answers
+}
+
+@target(os: "linux", os: "macos")
+test "hostile text is data: echo prints it and no command runs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-desk")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let text = hostile_text(dir.path())
+        let ran: Result<Ran, str> = run_desktop(DesktopCall { program: "/bin/echo", args: [text.clone()].to_vec(), env: Vec.new<str>(), answers: true })
+        assert ran.is_ok()
+        if ran.ok() is .Some(r) {
+            assert r.code == 0
+            assert r.out == "${text}\n"
+        }
+        assert !std.sys.Fs.exists("${dir.path()}/pwned")?
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "hostile text in an environment value stays one value" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-desk-env")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let text = hostile_text(dir.path())
+        let env = with_values([], [("XT_BODY", text.clone())])
+        let ran: Result<Ran, str> = run_desktop(DesktopCall { program: "/usr/bin/env", args: Vec.new<str>(), env: env, answers: false })
+        assert ran.is_ok()
+        if ran.ok() is .Some(r) {
+            assert r.code == 0
+            assert r.out == "XT_BODY=${text}\n"
+        }
+        assert !std.sys.Fs.exists("${dir.path()}/pwned")?
+    }
+}
+
+test "a notification on Windows gives its text as values" {
+    let text = "it's \"here\"; Remove-Item x"
+    let call = notify_call(std.os.Os.Windows, ["PATH=C:\\Windows"], text.clone(), "body")
+    assert call.args.contains(NOTIFY_WIN) && NOTIFY_WIN.contains("ShowBalloonTip")
+    assert !call.args.any({ arg => arg.contains("Remove-Item") })
+    assert call.env.contains("XT_TITLE=$text")
+    assert call.env.contains("XT_BODY=body")
+}
+
+/// The balloon stays for 6 seconds. A caller that waits for it stands still.
+@target(os: "windows")
+test "a notification on Windows does not keep its caller until the balloon goes away" {
+    provide { std.sys.Host } {
+        let begin = core.now_ms()
+        assert show_notice("XTStack", "A test of the notifications.") is .Ok(_)
+        assert core.now_ms() - begin < 6000
+    }
+}
+
+/// What the program that nobody waits for wrote to `note`, looked for until `patience_ms` are over. Such a program
+/// gives no event to wait on.
+priv fn note_of(note: str, patience_ms: i64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let end = core.now_ms() + patience_ms
+    let text = ""
+    while text.trim() != "done" && core.now_ms() < end {
+        std.sys.Clock.sleep(std.time.millis(20))
+        // The note is not there until the program wrote it.
+        let read: Option<str> = try std.sys.Fs.read_text(note)
+        if read is .Some(said) { text = said }
+    }
+    text
+}
+
+test "a program that nobody waits for still does its work" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-alone")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let note = std.path.join(dir.path(), "note")
+        let env = with_values(base_env(), [("XT_NOTE", note.clone())])
+        let call = if std.os.target() is .Windows {
+            DesktopCall { program: "powershell", args: ["-NoProfile", "-NonInteractive", "-Command", "Set-Content -Path $$env:XT_NOTE -Value done"].to_vec(), env, answers: false }
+        } else {
+            DesktopCall { program: "/bin/sh", args: ["-c", "echo done > \"$$XT_NOTE\""].to_vec(), env, answers: false }
+        }
+        assert start_desktop(call) is .Ok(_)
+        // PowerShell can need many seconds to start on a busy computer.
+        assert note_of(note, 120000).trim() == "done"
+    }
+}

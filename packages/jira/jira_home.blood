@@ -1,0 +1,389 @@
+/// Home: your issues with what other people did to them, mentions, and the current sprints. The parallel reads return
+/// their errors, and the trouble of the load is collected in order after them (Rust kept it behind a lock).
+namespace jira
+
+priv const JIRA_MENTION_DAYS: u64 = 7
+priv const JIRA_MENTIONED: u64 = 50
+
+/// The trouble of one load: the lines for the user, and the longest wait that Jira asked for.
+priv struct JiraTrouble {
+    pub lines: Vec<str> = []
+    pub retry: Option<u32> = .None
+}
+
+/// Adds an error. A quiet one only counts for the wait.
+priv fn jira_trouble_add(move t: JiraTrouble, error: core.AdoError, quiet: bool) -> JiraTrouble {
+    let next = t
+    if error.retry_after is .Some(wait) {
+        next.retry = match next.retry {
+            .Some(old) => if wait.to_u32() > old { .Some(wait.to_u32()) } else { .Some(old) },
+            .None => .Some(wait.to_u32()),
+        }
+    }
+    let line = error.text()
+    if !quiet && !next.lines.contains(line.clone()) { next.lines.push(line) }
+    next
+}
+
+/// What one parallel read of an account gives: its values, and the errors that it met.
+priv struct JiraWatchRead {
+    pub items: Vec<core.ItemWatch> = []
+    pub errors: Vec<core.AdoError> = []
+}
+
+/// An issue of the user with the raw issue, before its comments and history are read.
+priv struct JiraWatched {
+    pub watch: core.ItemWatch
+    pub issue: std.json.Value
+}
+
+/// The sites, the identities and the sources of the home page, and the items of the user with the mentions.
+pub fn jira_home(found: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let trouble = JiraTrouble { lines: found.problems.clone() }
+    let (sites, refused) = jira_open_all(found.connections.clone(), false)
+    for (_, error) in refused.clone() {
+        trouble = jira_trouble_add(trouble, error, false)
+    }
+    let data = core.HomeData { me: jira_identities(sites.clone(), ask.clone()) }
+    for connection in found.connections.clone() {
+        let known = false
+        for s in data.sources.clone() {
+            if s.org.eq_ignore_ascii_case(connection.org) { known = true }
+        }
+        if known { continue }
+        let accounts: Vec<str> = []
+        for site in sites {
+            if site.org.eq_ignore_ascii_case(connection.org) { accounts.push(site.account.clone()) }
+        }
+        let lost: Option<core.AdoError> = .None
+        for (c, error) in refused {
+            if c.org.eq_ignore_ascii_case(connection.org) && lost.is_none() && accounts.is_empty() { lost = .Some(error.clone()) }
+        }
+        let state = match lost {
+            .Some(error) => core.SourceState.Failed(error.text()),
+            .None => core.SourceState.NoCode,
+        }
+        data.sources.push(core.Source { org: connection.org.clone(), accounts, state })
+    }
+    if !ask.prs_only {
+        let work: Vec<Site> = []
+        for s in sites.clone() {
+            if jira_is_routed(found, s.connection.clone()) { work.push(s.clone()) }
+        }
+        let reuse = ask.before.is_some() && !ask.deep
+        let sprint_sites: Vec<Site> = if reuse { jira_no_sites() } else { work.clone() }
+        let sprint_reads = std.tasks.for_n_bounded(sprint_sites.len(), core.WIDTH) { i => try jira_current_sprints_of(sprint_sites[i].clone()) }
+        let watch_reads = std.tasks.for_n_bounded(work.len(), core.WIDTH) { i => jira_home_items(work[i].clone(), ask.clone()) }
+        let sprints: Vec<core.CurrentSprint> = []
+        for i in 0..sprint_sites.len() {
+            match sprint_reads[i].clone() {
+                .Ok(list) => {
+                    for sp in list { sprints.push(core.CurrentSprint { place: site_place(sprint_sites[i]), sprint: sp.clone() }) }
+                },
+                .Err(error) => {
+                    if error.kind == core.ErrorKind.Forbidden || error.kind == core.ErrorKind.NotFound {
+                        // A site or an account can be without the boards. That is no news at each load.
+                    } else {
+                        trouble = jira_trouble_add(trouble, error, false)
+                    }
+                },
+            }
+        }
+        data.sprints = jira_current_sprints_fix(ask.clone(), sprints)
+        for i in 0..work.len() {
+            for e in watch_reads[i].clone().errors { trouble = jira_trouble_add(trouble, e, false) }
+            for w in watch_reads[i].clone().items { data.items.push(w.clone()) }
+        }
+        let mention_reads = std.tasks.for_n_bounded(work.len(), core.WIDTH) { i => jira_mentioned_of(work[i].clone(), data.items.clone(), ask.clone()) }
+        for i in 0..work.len() {
+            let read = mention_reads[i].clone()
+            for e in read.errors { trouble = jira_trouble_add(trouble, e, true) }
+            for w in read.items { data.mentions.push(w.clone()) }
+        }
+    }
+    data.problems = trouble.lines.clone()
+    core.HomeLoad { data: data.clone(), retry_after: trouble.retry }
+}
+
+
+/// The identities of the sites, with the mail addresses that the app knows for each of them.
+priv fn jira_identities(sites: Vec<Site>, ask: core.HomeAsk) -> Vec<core.Me> {
+    let out: Vec<core.Me> = []
+    for site in sites {
+        let emails: Vec<str> = []
+        for pair in ask.emails {
+            if pair.0.eq_ignore_ascii_case(site.account) {
+                let e = pair.1.trim().lower()
+                if !e.is_empty() { emails.push(e) }
+            }
+        }
+        if emails.is_empty() { emails.push(site.account.lower()) }
+        out.push(core.Me { org: site.org.clone(), account: site.account.clone(), id: site.me.id.clone(), emails })
+    }
+    out
+}
+
+/// The current sprints of one site. The answer of the app before is used when the load is not deep.
+priv fn jira_current_sprints_of(s: Site) -> Vec<core.Sprint> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    site_project_sprints(s, "active")?
+}
+
+/// The sprints of the last load, when that is the answer to use. Only Jira places are kept.
+priv fn jira_current_sprints_fix(ask: core.HomeAsk, fresh: Vec<core.CurrentSprint>) -> Vec<core.CurrentSprint> {
+    match ask.before.clone() {
+        .Some(before) => if ask.deep { fresh } else {
+            let out: Vec<core.CurrentSprint> = []
+            for sp in before.sprints {
+                if core.Provider.of(sp.place.org.clone()) == core.Provider.Jira && !out.contains(sp.clone()) { out.push(sp.clone()) }
+            }
+            out
+        },
+        .None => fresh,
+    }
+}
+
+/// The items of the user in one site, each with its comments and history when they are new to the app.
+priv fn jira_home_items(s: Site, ask: core.HomeAsk) -> JiraWatchRead needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let out = JiraWatchRead {}
+    let recent = if ask.since.is_empty() { "" } else { " OR ${jira_updated_since(ask.since.clone())}" }
+    let jql = "${site_in_project(s.clone())} AND assignee = currentUser() AND (statusCategory != Done${recent}) ORDER BY updated DESC"
+    let read: Result<Vec<JiraWatched>, core.AdoError> = try jira_watched_read(s.clone(), jql, ask.clone())
+    match read {
+        .Ok(watched) => {
+            let reads = std.tasks.for_n_bounded(watched.len(), core.WIDTH) { i => jira_enrich(s.clone(), watched[i].clone(), ask.clone()) }
+            for r in reads {
+                out.items.push(r.0.clone())
+                for e in r.1 { out.errors.push(e.clone()) }
+            }
+        },
+        .Err(error) => out.errors.push(error),
+    }
+    out
+}
+
+priv fn jira_watched_read(s: Site, jql: str, ask: core.HomeAsk) -> Vec<JiraWatched> needs { core.Web } fails { core.AdoError } {
+    let shape = site_shape(s.clone())?
+    let found = site_sure(s.clone(), site_search(s.clone(), jql, jira_shape_fields(shape.clone(), ["comment"]), JIRA_RESULTS, "read your issues")?)?
+    let out: Vec<JiraWatched> = []
+    for issue in found.issues {
+        if jira_work_item(s, shape, issue.clone()) is .Some(item) {
+            if jira_watch(s, item, issue.clone(), ask) is .Some(w) {
+                out.push(JiraWatched { watch: w.clone(), issue: issue.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// The watch of an issue: its category, its comments, and whether it is done. Closed issues stay only for a recent change.
+priv fn jira_watch(s: Site, item: core.WorkItem, issue: std.json.Value, ask: core.HomeAsk) -> Option<core.ItemWatch> {
+    let category = jira_category(core.value_at(issue.clone(), "fields/status") ?? std.json.Value.Null)
+    let closed = category == "Completed"
+    let moved_text = jira_moment(core.text_at(issue.clone(), "fields/statuscategorychangedate"))
+    let moved: Option<str> = if moved_text.is_empty() { .None } else { .Some(moved_text) }
+    let moved_ms: Option<i64> = match moved.clone() {
+        .Some(m) => core.millis(m),
+        .None => .None,
+    }
+    let recent = match (moved_ms, core.millis(ask.since.clone())) {
+        (.Some(m), .Some(since)) => m >= since,
+        _ => false,
+    }
+    if (closed && !recent) || !item.org.eq_ignore_ascii_case(s.org.clone()) { return .None }
+    let done: Option<str> = if closed { moved.clone() } else { .None }
+    .Some(core.ItemWatch {
+        category: category.clone(),
+        comments: jira_comment_count(issue),
+        others: .None,
+        prs: .None,
+        screenshot: .None,
+        done,
+        changed_by: .None,
+        item: item.clone(),
+    })
+}
+
+/// The comments and the history of a watched issue that are new, so the app can show who did what.
+priv fn jira_enrich(s: Site, watched: JiraWatched, ask: core.HomeAsk) -> (core.ItemWatch, Vec<core.AdoError>) needs { core.Web, std.tasks.Tasks } {
+    let errors: Vec<core.AdoError> = []
+    let watch = watched.watch.clone()
+    let org = watch.item.org.clone()
+    let id = watch.item.id
+    let old = jira_before_watch(ask.before.clone(), org.clone(), id, false)
+    let known = ask.marks.comment_count(org.clone(), id)
+    let grew = match known {
+        .Some(k) => watch.comments > k,
+        .None => watch.comments > 0 && ask.marks.knows(org.clone()),
+    }
+    let known_others: Option<Vec<core.Said>> = match old.clone() {
+        .Some(o) if o.comments == watch.comments => o.others.clone(),
+        _ => .None,
+    }
+    watch.others = if known_others.is_some() {
+        known_others
+    } else if grew {
+        jira_others_now(s.clone(), id, watched.issue.clone(), mut errors)
+    } else {
+        .None
+    }
+    let changed_by: Option<str> = .None
+    match old {
+        .Some(o) if o.item.rev == watch.item.rev => changed_by = o.changed_by.clone(),
+        _ => {
+            if ask.marks.knows(org) {
+                let history: Result<Vec<std.json.Value>, core.AdoError> = try jira_raw_history(s.clone(), id)
+                match history {
+                    .Ok(all) => changed_by = jira_moved_by(s.clone(), all),
+                    .Err(e) => errors.push(e),
+                }
+            }
+        },
+    }
+    watch.changed_by = changed_by
+    (watch, errors)
+}
+
+/// The earlier watch of an issue from the load before. Mentions count too when asked.
+priv fn jira_before_watch(before: Option<core.HomeData>, org: str, id: u32, with_mentions: bool) -> Option<core.ItemWatch> {
+    let b = before?
+    for w in b.items.clone() {
+        if w.item.id == id && w.item.org.eq_ignore_ascii_case(org) { return .Some(w.clone()) }
+    }
+    if with_mentions {
+        for w in b.mentions.clone() {
+            if w.item.id == id && w.item.org.eq_ignore_ascii_case(org) { return .Some(w.clone()) }
+        }
+    }
+    .None
+}
+
+/// The comments of an issue: the ones the search gave, or a read of all of them.
+priv fn jira_comments_of(s: Site, id: u32, issue: std.json.Value) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let here = core.list_at(issue.clone(), "fields/comment/comments")
+    if here.len() >= jira_comment_count(issue).to_u64() { return here }
+    jira_raw_comments(s, id)?
+}
+
+/// The comments of other people, with the mention of the user in each.
+priv fn jira_said_by_others(s: Site, comments: Vec<std.json.Value>) -> Vec<core.Said> {
+    let out: Vec<core.Said> = []
+    for c in comments {
+        if core.text_at(c.clone(), "author/accountId") != s.me.id {
+            let mentions_me = match core.value_at(c.clone(), "body") {
+                .Some(b) => text_mentions(b.to_owned(), s.me.id),
+                .None => false,
+            }
+            out.push(core.Said { when: jira_moment(core.text_at(c.clone(), "created")), mentions_me, by: core.text_at(c, "author/displayName") })
+        }
+    }
+    out
+}
+
+/// Who gave the issue its state or its person last, when that was not you.
+priv fn jira_moved_by(s: Site, history: Vec<std.json.Value>) -> Option<str> {
+    let last: Option<std.json.Value> = .None
+    let last_millis: Option<i64> = .None
+    for entry in history {
+        let moves = false
+        for i in core.list_at(entry.clone(), "items") {
+            let f = core.text_at(i, "field")
+            if f == "status" || f == "assignee" { moves = true }
+        }
+        if !moves { continue }
+        let at = core.millis(jira_moment(core.text_at(entry.clone(), "created")))
+        let takes = match last_millis {
+            .Some(prev) => match at {
+                .Some(now) => now >= prev,
+                .None => false,
+            },
+            .None => true,
+        }
+        if takes {
+            last = .Some(entry.clone())
+            last_millis = at
+        }
+    }
+    let entry = last?
+    let name = core.text_at(entry.clone(), "author/displayName")
+    if core.text_at(entry.clone(), "author/accountId") != s.me.id && !name.is_empty() { .Some(name) } else { .None }
+}
+
+/// The issues of other people where somebody mentioned the user. Errors are quiet: only the wait counts.
+priv fn jira_mentioned_of(s: Site, mine: Vec<core.ItemWatch>, ask: core.HomeAsk) -> JiraWatchRead needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let out = JiraWatchRead {}
+    let read: Result<Vec<(core.WorkItem, std.json.Value)>, core.AdoError> = try jira_mention_issues(s.clone())
+    let found: Vec<(core.WorkItem, std.json.Value)> = []
+    match read {
+        .Ok(list) => found = list,
+        .Err(error) => out.errors.push(error),
+    }
+    for pair in found {
+        let mine_too = false
+        for w in mine {
+            if w.item.id == pair.0.id && w.item.org.eq_ignore_ascii_case(pair.0.org) { mine_too = true }
+        }
+        if !mine_too {
+            let done = jira_mention_one(s, pair.0, pair.1, ask)
+            out.items.push(done.0)
+            for e in done.1 { out.errors.push(e.clone()) }
+        }
+    }
+    out
+}
+
+/// What others wrote on the issue, read now. A failed read is kept for the screen.
+priv fn jira_others_now(s: Site, id: u32, issue: std.json.Value, mut errors: Vec<core.AdoError>) -> Option<Vec<core.Said>> needs { core.Web } {
+    let got: Result<Vec<std.json.Value>, core.AdoError> = try jira_comments_of(s.clone(), id, issue)
+    match got {
+        .Ok(all) => .Some(jira_said_by_others(s, all)),
+        .Err(e) => {
+            errors.push(e)
+            .None
+        },
+    }
+}
+
+priv fn jira_mention_issues(s: Site) -> Vec<(core.WorkItem, std.json.Value)> needs { core.Web } fails { core.AdoError } {
+    let shape = site_shape(s.clone())?
+    let fields: [str] = jira_shape_fields(shape.clone(), ["comment"])
+    let found = site_search(s.clone(), jira_mention_query(s.clone(), JIRA_MENTION_DAYS.to_u32()), fields, JIRA_MENTIONED, "find mentions")?
+    let out: Vec<(core.WorkItem, std.json.Value)> = []
+    for issue in found.issues {
+        if jira_work_item(s, shape, issue.clone()) is .Some(item) { out.push((item.clone(), issue.clone())) }
+    }
+    out
+}
+
+priv fn jira_mention_one(s: Site, item: core.WorkItem, issue: std.json.Value, ask: core.HomeAsk) -> (core.ItemWatch, Vec<core.AdoError>) needs { core.Web, std.tasks.Tasks } {
+    let errors: Vec<core.AdoError> = []
+    let org = item.org.clone()
+    let id = item.id
+    let comments = jira_comment_count(issue.clone())
+    let old = jira_before_mention(ask.before.clone(), org.clone(), id, comments)
+    let known = ask.marks.comment_count(org.clone(), id)
+    let new_comments = match known {
+        .Some(k) => comments > k,
+        .None => ask.marks.knows(org.clone()),
+    }
+    let others: Option<Vec<core.Said>> = match old {
+        .Some(o) => o.others.clone(),
+        .None => if new_comments { jira_others_now(s.clone(), id, issue.clone(), mut errors) } else { .None },
+    }
+    (core.ItemWatch { item: item.clone(), category: "", comments, others, prs: .None, screenshot: .None, done: .None, changed_by: .None }, errors)
+}
+
+priv fn jira_before_mention(before: Option<core.HomeData>, org: str, id: u32, comments: u32) -> Option<core.ItemWatch> {
+    let b = before?
+    for w in b.mentions.clone() {
+        if w.item.id == id && w.item.org.eq_ignore_ascii_case(org) && w.comments == comments && w.others.is_some() { return .Some(w.clone()) }
+    }
+    for w in b.items.clone() {
+        if w.item.id == id && w.item.org.eq_ignore_ascii_case(org) && w.comments == comments && w.others.is_some() { return .Some(w.clone()) }
+    }
+    .None
+}
+
+priv fn jira_no_sites() -> Vec<Site> {
+    let none: Vec<Site> = []
+    none
+}

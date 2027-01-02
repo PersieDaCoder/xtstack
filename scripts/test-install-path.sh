@@ -13,12 +13,12 @@ assert_no_block() { ! has_block "$1" || fail "leftover PATH block in $1"; }
 assert_installed() { [ -x "$1" ] || fail "missing executable $1"; }
 
 linux_stage="$tmp/linux"
-mkdir -p "$linux_stage/bin" "$linux_stage/share/applications" \
+mkdir -p "$linux_stage/bin" "$linux_stage/lib/xtstack/fonts" "$linux_stage/share/applications" \
   "$linux_stage/share/icons/hicolor/256x256/apps" \
   "$linux_stage/share/icons/hicolor/512x512/apps" \
   "$linux_stage/share/icons/hicolor/scalable/apps"
 cp "$root/packaging/linux/install.sh" "$linux_stage/install.sh"
-for file in bin/xtstack-gui bin/xtstack; do
+for file in lib/xtstack/xtstack-gui bin/xtstack; do
   printf '#!/bin/sh\necho xtstack test binary\n' > "$linux_stage/$file"
   chmod 755 "$linux_stage/$file"
 done
@@ -51,6 +51,8 @@ check_linux_profile() {
   mkdir -p "$home"
   env HOME="$home" SHELL="/bin/$shell" PREFIX="$home/.local" PATH="/usr/bin:/bin" sh "$linux_stage/install.sh" >/dev/null
   assert_installed "$home/.local/bin/xtstack"
+  assert_installed "$home/.local/bin/xtstack-gui"
+  [ -d "$home/.local/lib/xtstack/fonts" ] || fail "$shell install has no fonts"
   assert_block "$home/$profile" "Linux $shell profile"
   if [ "$shell" = bash ]; then assert_block "$home/.bash_profile" "Linux bash login profile"; fi
   if command -v "$shell" >/dev/null 2>&1; then
@@ -63,7 +65,7 @@ check_linux_profile() {
   [ "$(block_count "$home/$profile")" = 1 ] || fail "$shell profile has duplicate PATH blocks"
   if [ "$shell" = bash ]; then [ "$(block_count "$home/.bash_profile")" = 1 ] || fail "bash login profile has duplicate PATH blocks"; fi
   env HOME="$home" SHELL="/bin/$shell" PREFIX="$home/.local" PATH="/usr/bin:/bin" sh "$linux_stage/install.sh" --uninstall >/dev/null
-  [ ! -e "$home/.local/bin/xtstack" ] || fail "$shell uninstall kept the binary"
+  [ ! -e "$home/.local/bin/xtstack" ] && [ ! -L "$home/.local/bin/xtstack-gui" ] && [ ! -e "$home/.local/lib/xtstack" ] || fail "$shell uninstall kept the programs"
   assert_no_block "$home/$profile"
   if [ "$shell" = bash ]; then assert_no_block "$home/.bash_profile"; fi
 }

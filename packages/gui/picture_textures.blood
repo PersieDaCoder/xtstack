@@ -1,0 +1,176 @@
+/// Puts the pictures on the screen. A frame shows an empty box for a picture that the window does not have yet, and
+/// `want_pictures` asks a worker to read its pixels. `load_pictures` then gives the pixels to the window.
+namespace gui
+
+/// The most pixels of one picture on the screen, and its longest side. A larger picture is made smaller.
+const TEXTURE_PIXELS: f32 = 6000000.0
+const TEXTURE_SIDE: f32 = 8192.0
+/// A copy of half the size is made until one is this narrow, so that a small picture of a large one stays sharp.
+const TEXTURE_SMALL: u32 = 480
+/// With more pixels than this (about 240 MB), the pictures that are not on the screen are dropped.
+const TEXTURES_MOST: u64 = 60000000
+/// The key of the empty box of a picture that the window does not have yet.
+const SHOT_WAIT: str = "shot-wait"
+
+/// The pixels of a picture, four bytes each.
+pub struct Raster { pub w: u32, pub h: u32, pub pixels: Vec<u8> }
+
+/// A picture in the window.
+@derive(Copy)
+pub struct Texture { pub w: u32, pub h: u32, pub id: ui.ImageId }
+
+/// What the window has of a picture. `Ready` holds its sizes, the largest first.
+pub enum ShotPixels { Asked, Ready(Vec<Texture>), Bad }
+
+/// The pixels of a picture file in its sizes, the largest first. Nothing when the file cannot be read.
+pub fn read_rasters(bytes: [u8]) -> Vec<Raster> {
+    let out: Vec<Raster> = []
+    // No sizes is how a bad picture is reported: `receive_rasters` marks it `Bad`.
+    let .Ok(source) = try image.decode(bytes, image.Caps.default()) else { return out }
+    let (w, h) = (source.w.to_f32(), source.h.to_f32())
+    if w < 1.0 || h < 1.0 { return out }
+    let scale = std.f32.min(std.f32.min((TEXTURE_PIXELS / (w * h)).sqrt(), TEXTURE_SIDE / std.f32.max(w, h)), 1.0)
+    let now = move source
+    if scale < 1.0 {
+        let .Ok(smaller) = try image.resize(now, std.f32.max(w * scale, 1.0).to_u32(), std.f32.max(h * scale, 1.0).to_u32()) else { return out }
+        now = move smaller
+    }
+    loop {
+        let (wide, high) = (now.w, now.h)
+        if wide <= TEXTURE_SMALL || high < 2 {
+            out.push(Raster { w: wide, h: high, pixels: now.pixels.clone() })
+            return out
+        }
+        // The sizes made so far still show the picture.
+        let .Ok(half) = try image.resize(now, wide / 2, high / 2) else { return out }
+        out.push(Raster { w: wide, h: high, pixels: now.pixels.clone() })
+        now = move half
+    }
+}
+
+/// The element that holds a picture.
+priv fn shot_key(id: str) -> str { "shot:$id" }
+
+/// The texture of a picture for a box of `width` points: the smallest that has enough pixels for a sharp screen.
+pub fn App.texture(s: App, id: str, width: f32) -> Option<ui.ImageId> {
+    let .Some(.Ready(sizes)) = s.shots.shown.lookup(id) else { return .None }
+    let best: Option<ui.ImageId> = .None
+    for one in sizes {
+        if best.is_none() || one.w.to_f32() >= width * 2.0 { best = .Some(one.id) }
+    }
+    best
+}
+
+/// Asks for the pixels of the pictures that the frame has an empty box for. With too many pixels in the window, the
+/// pictures that the frame does not show go. The window calls it after a frame.
+pub fn want_pictures(mut s: App, scene: ui.Scene<Msg>, mut tx: Tx) {
+    let decl = scene.slab.v.decl
+    let missing: Vec<str> = []
+    for id in s.shots.pictures.keys_view() {
+        if !s.shots.shown.contains(id) { missing.push(id.clone()) }
+    }
+    if !missing.is_empty() {
+        for i in 0..decl.id.len() {
+            if decl.parent[i] == ui.NO_NODE { continue }
+            let holder = decl.parent[i].to_u64()
+            if decl.id[holder].child(SHOT_WAIT) != decl.id[i] || decl.parent[holder] == ui.NO_NODE { continue }
+            let above = decl.id[decl.parent[holder].to_u64()]
+            for id in missing {
+                if above.child(shot_key(id)) != decl.id[holder] || s.shots.shown.contains(id) { continue }
+                if s.shots.pictures.lookup(id) is .Some(p) {
+                    tx.effects.push(.ReadPicture { id: id.clone(), bytes: p.bytes.clone() })
+                    s.shots.shown.insert(id.clone(), .Asked)
+                }
+            }
+        }
+    }
+    let total: u64 = 0
+    let idle: Vec<str> = []
+    for id in s.shots.shown.keys_view() {
+        let .Some(.Ready(sizes)) = s.shots.shown.lookup(id) else { continue }
+        let drawn = false
+        for one in sizes {
+            total += one.w.to_u64() * one.h.to_u64()
+            for at in decl.images { if at.image.raw == one.id.raw { drawn = true } }
+        }
+        if !drawn { idle.push(id.clone()) }
+    }
+    if total <= TEXTURES_MOST { return }
+    for id in idle {
+        if s.shots.shown.lookup(id) is .Some(.Ready(sizes)) {
+            for one in sizes { s.shots.dropped.push(one.id) }
+        }
+        let _ = s.shots.shown.remove(id)
+    }
+}
+
+/// Keeps the pixels of a picture until the window takes them.
+pub fn App.receive_rasters(mut s: App, move id: str, move sizes: Vec<Raster>) {
+    if sizes.is_empty() {
+        s.shots.shown.insert(id, .Bad)
+        return
+    }
+    s.shots.rasters.push((id, sizes))
+}
+
+/// Gives the pixels that came to the window, and takes back the pictures that are dropped. The window calls it before
+/// a frame.
+pub fn load_pictures(mut s: App, mut sh: ui.Window) needs { ui.WindowHost } {
+    let gone = std.mem.take(mut s.shots.dropped)
+    for id in gone { sh.release_image(id) }
+    let came = std.mem.take(mut s.shots.rasters)
+    for (id, sizes) in came {
+        let kept: Vec<Texture> = []
+        for one in sizes {
+            let texture = sh.upload_image(one.pixels, one.w.to_u64(), one.h.to_u64())
+            if !texture.is_none() { kept.push(Texture { w: one.w, h: one.h, id: texture }) }
+        }
+        s.shots.shown.insert(id.clone(), if kept.is_empty() { .Bad } else { .Ready(kept) })
+    }
+}
+
+/// The size in points of a picture that fits in `width` by `height`, never larger than it is.
+pub fn picture_size(p: Picture, width: f32, height: f32) -> (f32, f32) {
+    let w = std.f32.max(p.w.to_f32(), 1.0)
+    let h = std.f32.max(p.h.to_f32(), 1.0)
+    let scale = std.f32.min(std.f32.min(width / w, height / h), 1.0)
+    (std.f32.max(w * scale, 1.0), std.f32.max(h * scale, 1.0))
+}
+
+/// The round picture of a person, `size` points wide, or the initials while the window has none.
+pub fn face_avatar(s: App, mut v: ui.View<Msg>, key: str, name: str, size: f32, theme: kit.Theme) {
+    if s.face(name) is .None {
+        kit.avatar(mut v, key, name, size, theme)
+        return
+    }
+    // The id of the picture, as `App.keep_avatar` files it.
+    let id = "avatar:${name.trim().lower()}"
+    let round = v.style(ui.Style { radius: size / 2.0, clip_children: true })
+    v.row(key, ui.Box { style: round, w: .Fixed { pt: size }, h: .Fixed { pt: size } }, |mut v| {
+        v.stack(shot_key(id), ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            if s.texture(id, size) is .Some(texture) {
+                v.image("shot", ui.Size.new(size, size), texture)
+            } else {
+                kit.avatar(mut v, "letters", name, size, theme)
+                let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                v.rect(SHOT_WAIT, ui.Box { style: clear, w: .Fill, h: .Fill })
+            }
+        })
+    })
+}
+
+/// The picture `id`, as large as fits in `width` by `height`.
+pub fn item_picture(s: App, mut v: ui.View<Msg>, key: str, id: str, p: Picture, width: f32, height: f32, name: str, theme: kit.Theme) {
+    let (w, h) = picture_size(p, width, height)
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+        v.col(shot_key(id), ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            if s.texture(id, w) is .Some(texture) {
+                v.image("shot", ui.Size.new(w, h), texture)
+            } else {
+                let st = v.style(ui.Style { bg: .Some(theme.tone.panel) })
+                v.rect(SHOT_WAIT, ui.Box { style: st, w: .Fill, h: .Fill })
+            }
+            v.describe_image(if name.trim().is_empty() { "Picture" } else { name })
+        })
+    })
+}

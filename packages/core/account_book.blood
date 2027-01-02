@@ -1,0 +1,587 @@
+namespace core
+
+priv const ADDRESS_OTHER: str = "This is not an Azure DevOps address. Use https://dev.azure.com/ and the organization name."
+priv const ADDRESS_NAME: str = "An organization name has letters, digits and hyphens only."
+priv const ADDRESS_LONG: str = "An organization name has 50 characters at most. Do not type the PAT here."
+priv const NAME_LIMIT: u64 = 50
+
+/// The scopes that an Azure DevOps PAT needs: name, access, use.
+pub fn account_scopes() -> Vec<(str, str, str)> {
+    [
+        ("Work Items", "Read & write", "My work, Sprint, Query"),
+        ("Code", "Read & write", "Pull requests"),
+        ("Build", "Read", "Pull request checks"),
+        ("Identity", "Read", "The name of the account"),
+        ("Project and Team", "Read", "The list of projects and teams"),
+    ].to_vec()
+}
+
+/// An organization, and the project if the address named one.
+@derive(Eq)
+pub struct Address {
+    pub org: str
+    pub project: Option<str> = .None
+}
+
+/// Reads an address of Azure DevOps: the organization name, or a URL that holds it.
+pub fn parse_address(text: str) -> Address fails { Problem } {
+    let text = text.trim()
+    let lower = text.lower()
+    let (org, rest) = if text.contains("://") || lower.starts_with("dev.azure.com") || lower.contains(".visualstudio.com") {
+        address_from_url(text)?
+    } else {
+        address_from_name(text)?
+    }
+    if count_chars(org) > NAME_LIMIT { fail problem(ADDRESS_LONG) }
+    if !name_is_valid(org) { fail problem(ADDRESS_NAME) }
+    let project: Option<str> = if rest.is_empty() {
+        .None
+    } else {
+        let p = rest[0].clone()
+        if !p.starts_with("_") && project_name(p) { .Some(p) } else { .None }
+    }
+    Address { org, project }
+}
+
+priv fn count_chars(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += 1 }
+    n
+}
+
+/// An organization name: letters, digits, hyphen and underscore, and a letter or digit at both ends.
+priv fn name_is_valid(org: str) -> bool {
+    if org.is_empty() { return false }
+    for i in 0..org.len() {
+        let b = org.byte(i)
+        if !(is_alnum(b) || b == '-' || b == '_') { return false }
+    }
+    is_alnum(org.byte(0)) && is_alnum(org.byte(org.len() - 1))
+}
+
+/// The organization and the project parts of a plain name such as `contoso/Alpha`.
+priv fn address_from_name(text: str) -> (str, Vec<str>) fails { Problem } {
+    let parts: Vec<str> = []
+    for part in text.split("/") {
+        let p = part.trim()
+        if !p.is_empty() { parts.push(p.clone()) }
+    }
+    if parts.is_empty() { fail problem("Enter the organization name or its URL.") }
+    (parts[0].clone(), parts.slice(1, parts.len()))
+}
+
+/// The organization and the path parts of a URL. Each part is decoded; the host says which service it is.
+priv fn address_from_url(text: str) -> (str, Vec<str>) fails { Problem } {
+    let full = if text.contains("://") { text.clone() } else { "https://$text" }
+    let .Ok(url) = try std.url.parse(full) else { fail problem(ADDRESS_OTHER) }
+    let host = url.host.lower()
+    let parts: Vec<str> = []
+    for part in url.path.split("/") {
+        if !part.is_empty() { parts.push(decode_path_part(part)) }
+    }
+    if host == "dev.azure.com" {
+        if parts.is_empty() { fail problem("The address has no organization name.") }
+        (parts[0].clone(), parts.slice(1, parts.len()))
+    } else if host.ends_with(".visualstudio.com") {
+        let org = host[0..host.len() - ".visualstudio.com".len()].clone()
+        parts.retain { p => p != "DefaultCollection" }
+        (org, parts)
+    } else {
+        fail problem(ADDRESS_OTHER)
+    }
+}
+
+/// Percent-decoding of one part of an address. An escape that is not two hex digits stays as it is.
+pub fn decode_path_part(part: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < part.len() {
+        let b = part.byte(at)
+        let code: Option<u8> = if b == '%' && at + 3 <= part.len() { hex_pair(part[at + 1..at + 3]) } else { .None }
+        if code is .Some(c) {
+            out.push_byte(c)
+            at += 3
+        } else {
+            out.push_byte(b)
+            at += 1
+        }
+    }
+    let .Ok(text) = try out.to_str() else { return part.clone() }
+    text
+}
+
+priv fn hex_pair(pair: str) -> Option<u8> {
+    let high = hex_digit(pair.byte(0))?
+    let low = hex_digit(pair.byte(1))?
+    .Some(high * 16 + low)
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// How much a token can read of a service. `Untested` until a test ran.
+@derive(Eq, Copy)
+pub enum Reach {
+    Reads,
+    NoAccess,
+    NotFound,
+    Failed,
+    Untested,
+}
+
+/// What a reach is called in the file and on the screen.
+pub fn Reach.name(r: Reach) -> str {
+    match r {
+        .Reads => "reads",
+        .NoAccess => "no access",
+        .NotFound => "not found",
+        .Failed => "failed",
+        .Untested => "not tested",
+    }
+}
+
+/// The reach with this name. Another name is `Untested`.
+pub fn Reach.from_name(text: str) -> Reach {
+    for r in [Reach.Reads, Reach.NoAccess, Reach.NotFound, Reach.Failed, Reach.Untested] {
+        if Reach.name(r) == text { return r }
+    }
+    .Untested
+}
+
+/// The result of one test, with a note for the user when it did not work.
+@derive(Eq)
+pub struct Finding {
+    pub reach: Reach = .Untested
+    pub note: str = ""
+}
+
+pub fn Finding.reads() -> Finding { Finding { reach: .Reads, note: "" } }
+
+pub fn Finding.untested(note: str) -> Finding { Finding { reach: .Untested, note: note.clone() } }
+
+pub fn Finding.ok(f: Finding) -> bool { f.reach == .Reads }
+
+/// The tests of one project: work items, code and build.
+@derive(Eq)
+pub struct Access {
+    pub project: str = ""
+    pub work: Finding = Finding {}
+    pub code: Finding = Finding {}
+    pub build: Finding = Finding {}
+}
+
+/// One account of a service, with the projects it can reach.
+@derive(Eq)
+pub struct Holder {
+    pub org: str = ""
+    pub account: str = ""
+    pub display_name: str = ""
+    pub expires: Option<str> = .None
+    pub enabled: bool = false
+    pub checked: str = ""
+    pub listing: Finding = Finding {}
+    pub access: Vec<Access> = []
+}
+
+/// The holder is this account on this organization, ignoring case.
+pub fn Holder.same_as(h: Holder, org: str, account: str) -> bool {
+    same_text(h.org, org) && same_text(h.account, account)
+}
+
+/// The access of this project, or nothing.
+pub fn Holder.access_on(h: Holder, project: str) -> Option<Access> {
+    for a in h.access { if same_text(a.project, project) { return .Some(a.clone()) } }
+    .None
+}
+
+/// The projects that this account has access to.
+pub fn Holder.projects(h: Holder) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in h.access { out.push(a.project.clone()) }
+    out
+}
+
+/// Takes the result of a check: the name, the listing and the tests. Each project is kept once.
+pub fn Holder.take(mut h: Holder, verdict: Verdict, now: str) {
+    h.display_name = verdict.display_name.clone()
+    h.listing = verdict.listing.clone()
+    h.checked = now.clone()
+    for access in verdict.access {
+        if access.project.is_empty() { continue }
+        let found = h.access.find_index { a => same_text(a.project, access.project) }
+        if found is .Some(i) {
+            h.access[i] = access.clone()
+        } else {
+            h.access.push(access.clone())
+        }
+    }
+}
+
+/// A place is a project of an organization, with the account that reads work items and the one for code.
+@derive(Eq)
+pub struct Place {
+    pub org: str = ""
+    pub project: str = ""
+    pub work: Option<str> = .None
+    pub code: Option<str> = .None
+    pub confirmed: bool = false
+}
+
+/// The place is this organization and project, ignoring case.
+pub fn Place.same_as(p: Place, org: str, project: str) -> bool {
+    same_text(p.org, org) && same_text(p.project, project)
+}
+
+/// All accounts and places, as the file has them.
+@derive(Eq)
+pub struct Book {
+    pub holders: Vec<Holder> = []
+    pub places: Vec<Place> = []
+    pub imported: bool = false
+}
+
+/// The account holder of this organization and account, or nothing.
+pub fn Book.holder(b: Book, org: str, account: str) -> Option<Holder> {
+    for h in b.holders { if h.same_as(org, account) { return .Some(h.clone()) } }
+    .None
+}
+
+/// The place of this organization and project, or nothing.
+pub fn Book.place(b: Book, org: str, project: str) -> Option<Place> {
+    for p in b.places { if p.same_as(org, project) { return .Some(p.clone()) } }
+    .None
+}
+
+/// The account that acts in a place for work items, or for code.
+pub fn Book.writer(b: Book, org: str, project: str, code: bool) -> Option<Acting> {
+    acting(b.places, org, project, code)
+}
+
+/// The enabled accounts that can read a project for work items, or for code.
+pub fn Book.readers(b: Book, org: str, project: str, code: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in b.holders {
+        if !h.enabled || !same_text(h.org, org) { continue }
+        let reach = h.access_on(project)
+        if reach is .Some(a) {
+            let finding = if code { a.code.clone() } else { a.work.clone() }
+            if Finding.ok(finding) { out.push(h.account.clone()) }
+        }
+    }
+    out
+}
+
+/// The place that a new route would choose: the account chosen before if it still reads, else the first reader.
+pub fn Book.suggest(b: Book, org: str, project: str) -> Place {
+    let old = b.place(org, project)
+    let work = suggested_reader(b, org, project, old.clone(), false)
+    let code = suggested_reader(b, org, project, old, true)
+    Place { org: org.clone(), project: project.clone(), work, code, confirmed: false }
+}
+
+priv fn suggested_reader(b: Book, org: str, project: str, old: Option<Place>, code: bool) -> Option<str> {
+    let readers = b.readers(org, project, code)
+    let now: Option<str> = if old is .Some(p) { if code { p.code.clone() } else { p.work.clone() } } else { .None }
+    if now is .Some(n) && (readers.any { r => same_text(r, n) }) { return .Some(n) }
+    if readers.is_empty() { .None } else { .Some(readers[0].clone()) }
+}
+
+/// Puts the route in its place: it replaces the route of the same project, or is added.
+pub fn Book.route(mut b: Book, move place: Place) {
+    let found = b.places.find_index { p => p.same_as(place.org, place.project) }
+    if found is .Some(i) {
+        b.places[i] = move place
+    } else {
+        b.places.push(move place)
+    }
+}
+
+/// Saves an account with its routes. A new token date goes to every account that uses the same token.
+pub fn Book.put(mut b: Book, move holder: Holder, move places: Vec<Place>) {
+    let token = vault_name(holder.org, holder.account)
+    for i in 0..b.holders.len() {
+        if vault_name(b.holders[i].org, b.holders[i].account) == token {
+            b.holders[i].expires = holder.expires.clone()
+        }
+    }
+    let found = b.holders.find_index { h => h.same_as(holder.org, holder.account) }
+    if found is .Some(i) {
+        b.holders[i] = move holder
+    } else {
+        b.holders.push(move holder)
+    }
+    for place in places { b.route(place.clone()) }
+    sort_holders(mut b)
+    sort_places(mut b)
+}
+
+/// Orders the accounts by organization, then by account, ignoring case.
+priv fn sort_holders(mut b: Book) {
+    for i in 1..b.holders.len() {
+        let j = i
+        while j > 0 && holder_key(b.holders[j - 1]) > holder_key(b.holders[j]) {
+            let tmp = b.holders[j - 1].clone()
+            b.holders[j - 1] = b.holders[j].clone()
+            b.holders[j] = tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn holder_key(h: Holder) -> str { "${h.org.lower()}\u{0}${h.account.lower()}" }
+
+/// Orders the places by organization, then by project, ignoring case.
+priv fn sort_places(mut b: Book) {
+    for i in 1..b.places.len() {
+        let j = i
+        while j > 0 && place_key(b.places[j - 1]) > place_key(b.places[j]) {
+            let tmp = b.places[j - 1].clone()
+            b.places[j - 1] = b.places[j].clone()
+            b.places[j] = tmp
+            j -= 1
+        }
+    }
+}
+
+priv fn place_key(p: Place) -> str { "${p.org.lower()}\u{0}${p.project.lower()}" }
+
+/// Checks the account again with a new verdict and the time of the check.
+pub fn Book.recheck(mut b: Book, org: str, account: str, verdict: Verdict, now: str) {
+    let found = b.holders.find_index { h => h.same_as(org, account) }
+    if found is .Some(i) {
+        b.holders[i].take(verdict, now)
+    }
+}
+
+/// Switches an account on or off. An account that is off is not used.
+pub fn Book.enable(mut b: Book, org: str, account: str, on: bool) {
+    let found = b.holders.find_index { h => h.same_as(org, account) }
+    if found is .Some(i) {
+        b.holders[i].enabled = on
+    }
+}
+
+/// Removes an account, and the places that it was the reader of.
+pub fn Book.remove(mut b: Book, org: str, account: str) {
+    b.holders.retain { h => !h.same_as(org, account) }
+    settle_places(mut b, org)
+}
+
+/// Removes a project of an organization from every account. On a service with one project per organization the account goes too.
+pub fn Book.drop_project(mut b: Book, org: str, project: str) {
+    for i in 0..b.holders.len() {
+        if same_text(b.holders[i].org, org) {
+            b.holders[i].access.retain { a => !same_text(a.project, project) }
+        }
+    }
+    if Provider.of(org) != Provider.AzureDevOps {
+        b.holders.retain { h => !same_text(h.org, org) || !h.access.is_empty() }
+    }
+    settle_places(mut b, org)
+}
+
+/// After a change, a place whose reader is gone gets a new suggestion; a place with no holder left is removed.
+priv fn settle_places(mut b: Book, org: str) {
+    let kept: Vec<Place> = []
+    for p in b.places {
+        let used = b.holders.any { h => same_text(h.org, org) && h.access_on(p.project) is .Some(_) }
+        if !same_text(p.org, org) || used { kept.push(p.clone()) }
+    }
+    b.places = kept
+    for at in 0..b.places.len() {
+        let place = b.places[at].clone()
+        if !same_text(place.org, org) { continue }
+        if gone_holder(b, org, place.work) || gone_holder(b, org, place.code) {
+            b.places[at] = Book.suggest(b, org, place.project)
+        }
+    }
+}
+
+/// True when a name is given and no holder of this organization has it any more.
+priv fn gone_holder(b: Book, org: str, who: Option<str>) -> bool {
+    if who is .Some(w) { return Book.holder(b, org, w) is .None }
+    false
+}
+
+priv fn finding_json(f: Finding) -> SavedFinding {
+    SavedFinding { reach: f.reach.name(), note: f.note.clone() }
+}
+
+/// A finding from a row of the file. What is missing reads as `not tested`.
+priv fn finding_from(row: std.json.Value, key: str) -> Finding {
+    let reach = Reach.from_name(text_at(row, "$key/reach"))
+    Finding { reach, note: text_at(row, "$key/note") }
+}
+
+/// The text at a path, or nothing when it is missing or not text.
+priv fn text_or_none(row: std.json.Value, key: str) -> Option<str> {
+    let .Some(found) = value_at(row, key) else { return .None }
+    found.as_str()
+}
+
+/// The true or false at a path, or the fallback when it is missing.
+priv fn bool_or(row: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(found) = value_at(row, key) else { return fallback }
+    found.as_bool() ?? fallback
+}
+
+priv fn is_list_at(root: std.json.Value, key: str) -> bool {
+    let .Some(found) = value_at(root, key) else { return false }
+    found.is_array()
+}
+
+/// The accounts and places of the book file. A file that does not exist is an empty book.
+pub fn load_book(path: str) -> Book needs { std.sys.Fs } fails { Problem } {
+    let exists = std.sys.Fs.exists(path) catch { e => fail problem("cannot read $path: ${e.kind}") }
+    if !exists { return Book {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail problem("cannot read $path: ${kind}"),
+        std.Malformed { .. } => fail problem("cannot read $path: invalid data"),
+    }
+    let root = std.json.Value.parse(text) catch { _ => fail problem("$path is not valid JSON") }
+    if !is_list_at(root, "accounts") { fail problem("$path has no account list") }
+    let holders: Vec<Holder> = []
+    for row in list_at(root, "accounts") {
+        let (.Some(org), .Some(account)) = (text_or_none(row, "org"), text_or_none(row, "account")) else { continue }
+        let access: Vec<Access> = []
+        for a in list_at(row, "access") {
+            let .Some(project) = text_or_none(a, "project") else { continue }
+            access.push(Access { project, work: finding_from(a, "work"), code: finding_from(a, "code"), build: finding_from(a, "build") })
+        }
+        holders.push(Holder {
+            org,
+            account,
+            display_name: text_at(row, "name"),
+            expires: text_or_none(row, "expires"),
+            enabled: bool_or(row, "enabled", true),
+            checked: text_at(row, "checked"),
+            listing: finding_from(row, "listing"),
+            access,
+        })
+    }
+    let places: Vec<Place> = []
+    for row in list_at(root, "projects") {
+        let (.Some(org), .Some(project)) = (text_or_none(row, "org"), text_or_none(row, "project")) else { continue }
+        places.push(Place { org, project, work: text_or_none(row, "work"), code: text_or_none(row, "code"), confirmed: bool_or(row, "confirmed", false) })
+    }
+    Book { holders, places, imported: bool_or(root, "imported", false) }
+}
+
+/// Saves the book as pretty JSON, with the shape of the app file. The file is written whole, then renamed.
+pub fn save_book(path: str, book: Book) needs { std.sys.Fs } fails { Problem } {
+    let holders: Vec<SavedHolder> = []
+    for h in book.holders {
+        let access: Vec<SavedAccess> = []
+        for a in h.access {
+            access.push(SavedAccess { project: a.project.clone(), work: finding_json(a.work.clone()), code: finding_json(a.code.clone()), build: finding_json(a.build.clone()) })
+        }
+        holders.push(SavedHolder {
+            org: h.org.clone(),
+            account: h.account.clone(),
+            name: h.display_name.clone(),
+            expires: h.expires.clone(),
+            enabled: h.enabled,
+            checked: h.checked.clone(),
+            listing: finding_json(h.listing.clone()),
+            access,
+        })
+    }
+    let places: Vec<SavedPlace> = []
+    for p in book.places {
+        places.push(SavedPlace { org: p.org.clone(), project: p.project.clone(), work: p.work.clone(), code: p.code.clone(), confirmed: p.confirmed })
+    }
+    let text = std.json.encode(SavedBook { accounts: holders, projects: places, imported: book.imported })
+    let pretty = std.json.format_pretty(text) catch { _ => fail problem("cannot write $path") }
+    write_book_file(path, pretty)?
+}
+
+/// Writes the text to the path. The folder is made first, as the app always did.
+priv fn write_book_file(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    make_folder_of(path) catch { e => fail problem("cannot write $path: ${e.kind}") }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) catch { e => fail problem("cannot write $path: ${e.kind}") }
+}
+
+@derive(std.Json)
+priv struct SavedFinding { reach: str, note: str }
+
+@derive(std.Json)
+priv struct SavedAccess { project: str, work: SavedFinding, code: SavedFinding, build: SavedFinding }
+
+@derive(std.Json)
+priv struct SavedHolder { org: str, account: str, name: str, expires: Option<str>, enabled: bool, checked: str, listing: SavedFinding, access: Vec<SavedAccess> }
+
+@derive(std.Json)
+priv struct SavedPlace { org: str, project: str, work: Option<str>, code: Option<str>, confirmed: bool }
+
+@derive(std.Json)
+priv struct SavedBook { accounts: Vec<SavedHolder>, projects: Vec<SavedPlace>, imported: bool }
+
+/// Checks that a verdict is the account that the user expects. Another account is a problem with a fix.
+pub fn same_account(verdict: Verdict, expect: Option<str>) fails { Trouble } {
+    let service = Provider.of(verdict.org)
+    let token = service.token_name()
+    if expect is .Some(want) && !same_text(want, verdict.account) {
+        fail Trouble.new(
+            "This $token belongs to ${verdict.account}, not to $want. Nothing was saved.",
+            "Sign in to ${service.name()} as $want, create a $token there and paste it. To use ${verdict.account}, add it as a new account.",
+        )
+    }
+}
+
+/// The holder after a check: the account's old row, with the new verdict, the expiry date and the account enabled.
+pub fn Book.holder_after(b: Book, verdict: Verdict, move expires: Option<str>, now: str) -> Holder {
+    let holder = match b.holder(verdict.org, verdict.account) {
+        .Some(old) => old,
+        .None => Holder { org: verdict.org.clone(), account: verdict.account.clone(), enabled: true },
+    }
+    holder.expires = move expires
+    holder.enabled = true
+    holder.take(verdict, now)
+    holder
+}
+
+/// The accounts that use the same token, except this one. In Azure DevOps there are none.
+pub fn Book.sharers(b: Book, org: str, account: str) -> Vec<Holder> {
+    let name = vault_name(org, account)
+    let out: Vec<Holder> = []
+    for h in b.holders {
+        if vault_name(h.org, h.account) == name && !h.same_as(org, account) { out.push(h.clone()) }
+    }
+    out
+}
+
+/// The expiry date of a saved token, also when only another repository has it so far.
+pub fn Book.token_expiry(b: Book, org: str, account: str) -> Option<str> {
+    let name = vault_name(org, account)
+    for h in b.holders {
+        if vault_name(h.org, h.account) == name && h.expires.clone() is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+
+/// The accounts whose saved token can read `org`, each one once.
+pub fn Book.accounts_for(b: Book, org: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in b.holders {
+        if !h.enabled { continue }
+        let known = out.any { a => same_text(a, h.account) }
+        if !known && token_scope(h.org) == token_scope(org) { out.push(h.account.clone()) }
+    }
+    out
+}
+
+/// What went wrong for the user, and what to do about it.
+@derive(Eq)
+pub struct Trouble {
+    pub cause: str
+    pub fix: str
+}
+
+pub fn Trouble.new(cause: str, fix: str) -> Trouble { Trouble { cause: cause.clone(), fix: fix.clone() } }
+
+/// The name of a token in the credential store. One GitHub token serves all repositories of its account.
+pub fn vault_name(org: str, account: str) -> str { "${token_scope(org)}/${account.lower()}" }

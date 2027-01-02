@@ -1,0 +1,416 @@
+namespace gui
+
+pub struct WorkFilter {
+    pub open: bool = false
+    pub assignees: Vec<str> = []
+    pub tags: Vec<str> = []
+    pub states: Vec<str> = []
+    pub kinds: Vec<str> = []
+    pub text: ui.TextField = ui.TextField {}
+    pub running: bool = false
+    pub error: Option<str> = .None
+    pub active: Option<str> = .None
+    pub keys: Option<std.BTreeSet<str>> = .None
+    pub wait: Option<u32> = .None
+    pub pending: Option<str> = .None
+    pub assignee_pick: ComboboxState = ComboboxState {}
+    pub tag_pick: ComboboxState = ComboboxState {}
+    pub people_open: bool = false
+    pub people_query: str = ""
+}
+
+/// Clears the results of the filter: the list shows all the items again.
+pub fn WorkFilter.reset_results(mut w: WorkFilter) {
+    w.running = false
+    w.error = .None
+    w.active = .None
+    w.keys = .None
+    w.wait = .None
+    w.pending = .None
+    w.assignee_pick.open = false
+    w.tag_pick.open = false
+    w.people_open = false
+    w.people_query = ""
+}
+
+/// Toggles one value in a list of the filter. Blank values are ignored.
+fn toggle_value(move values: Vec<str>, value: str) -> Vec<str> {
+    let v = value.trim().clone()
+    let out: Vec<str> = []
+    if v.is_empty() {
+        for x in move values { out.push(move x) }
+        return out
+    }
+    let found = false
+    for x in move values {
+        if x.trim() == v {
+            found = true
+        } else {
+            out.push(move x)
+        }
+    }
+    if !found { out.push(v.clone()) }
+    out
+}
+
+/// Where the filter searches people: the project of the list, or a directory per organization.
+fn work_people_places(s: App) -> Vec<core.Project> {
+    if s.place() is .Some(place) { return [place] }
+    let out: Vec<core.Project> = []
+    for at in 0..s.projects.len() {
+        if s.place_at(at) is .Some(place) {
+            let seen = false
+            for p in out.clone() {
+                if p.org.eq_ignore_ascii_case(place.org) { seen = true }
+            }
+            if !seen {
+                out.push(core.Project { org: place.org.clone(), project: "", account: place.account.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Whether the library asks the service for people of this place with these words.
+fn work_people_asked(s: App, place: core.Project, words: str, failed: bool) -> bool {
+    let at = (place.org.clone(), place.project.clone())
+    if failed {
+        return s.library.failed.contains(Want.People(at, words.clone()))
+    }
+    for k in s.library.asked.keys_view() {
+        if s.library.asked.lookup(k) is .Some(want) {
+            if work_want_is_people(want, at, words) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a request of the library is a search of people with these words in this place.
+fn work_want_is_people(want: Want, at: (str, str), words: str) -> bool {
+    match want {
+        .People(place, w) => place.0 == at.0 && place.1 == at.1 && w == words,
+        _ => false,
+    }
+}
+
+/// Whether the words are long enough for a search of people: two letters, and not two bytes of one letter.
+priv fn two_letters(words: str) -> bool {
+    let first = words.len() > 0
+    first && std.text.next_grapheme(words, 0) < words.len()
+}
+
+/// Asks for people whose name has the typed words, in each place, when the words are two letters or more.
+fn need_filter_people(mut s: App, query: str, mut tx: Tx) {
+    let words = query.trim().lower()
+    if !two_letters(words) { return }
+    for place in work_people_places(s) {
+        s.need_people(place, words, mut tx)
+    }
+}
+
+/// Toggles one person in the Assigned to filter.
+pub fn App.toggle_work_assignee(mut s: App, name: str, mut tx: Tx) {
+    let current = std.mem.take(mut s.work_filter.assignees)
+    s.work_filter.assignees = toggle_value(move current, name)
+}
+
+/// Toggles one tag in the Tags filter.
+pub fn App.toggle_work_tag(mut s: App, tag: str, mut tx: Tx) {
+    let current = std.mem.take(mut s.work_filter.tags)
+    s.work_filter.tags = toggle_value(move current, tag)
+}
+
+pub fn App.open_work_filter(mut s: App, mut tx: Tx) {
+    s.work_filter.open = true
+    s.work_filter.error = .None
+    s.open_menu = .None
+}
+
+pub fn App.toggle_work_filter(mut s: App, mut tx: Tx) {
+    s.work_filter.open = !s.work_filter.open
+    s.work_filter.error = .None
+    s.open_menu = .None
+    if !s.work_filter.open {
+        s.work_filter.assignee_pick.open = false
+        s.work_filter.tag_pick.open = false
+        s.work_filter.people_open = false
+        s.work_filter.people_query = ""
+    }
+}
+
+pub fn App.close_work_filter(mut s: App, mut tx: Tx) {
+    s.work_filter.open = false
+    s.work_filter.error = .None
+    s.work_filter.assignee_pick.open = false
+    s.work_filter.tag_pick.open = false
+    s.work_filter.people_open = false
+    s.work_filter.people_query = ""
+}
+
+/// Empties what the filter form holds.
+pub fn App.clear_work_filter_inputs(mut s: App, mut tx: Tx) {
+    s.work_filter.assignees = []
+    s.work_filter.tags = []
+    s.work_filter.states = []
+    s.work_filter.kinds = []
+    s.work_filter.text.set("")
+    s.work_filter.error = .None
+    s.work_filter.assignee_pick = ComboboxState {}
+    s.work_filter.tag_pick = ComboboxState {}
+    s.work_filter.people_open = false
+    s.work_filter.people_query = ""
+}
+
+/// The text of the Assigned to picker changed: the people are searched again when it is open.
+pub fn App.work_filter_people_changed(mut s: App, query: str, mut tx: Tx) {
+    let q = query.trim().lower()
+    s.work_filter.people_open = s.work_filter.assignee_pick.open
+    s.work_filter.people_query = q.clone()
+    if s.work_filter.people_open {
+        need_filter_people(mut s, q, mut tx)
+    }
+}
+
+/// Each frame: when the picker opens or its text changes, the people are searched.
+pub fn App.tick_work_people(mut s: App, mut tx: Tx) {
+    let open = s.work_filter.assignee_pick.open
+    let query = s.work_filter.assignee_pick.query.value.trim().lower()
+    if open != s.work_filter.people_open || (open && query != s.work_filter.people_query) {
+        s.work_filter.people_open = open
+        s.work_filter.people_query = query.clone()
+        if open {
+            need_filter_people(mut s, query, mut tx)
+        }
+    }
+}
+
+/// The people that the Assigned to picker offers: the ones the service knows, then the ones in the list, then the accounts.
+pub fn App.work_filter_people(s: App, query: str) -> Vec<(str, str)> {
+    let words = query.trim().clone()
+    let low = words.lower()
+    let found: std.BTreeMap<str, (str, str)> = std.BTreeMap.new()
+    for place in work_people_places(s) {
+        for person in s.match_people(place, words) {
+            work_add_person(mut found, person.name.clone(), person.unique.clone(), low)
+        }
+    }
+    for i in 0..s.listed {
+        if s.items[i].assigned_to.is_empty() { continue }
+        work_add_person(mut found, s.items[i].assigned_to.clone(), "", low)
+    }
+    for account in s.accounts.clone() {
+        let detail = "You, ${account.sign_in_name}"
+        work_add_person(mut found, account.display_name.clone(), detail, low)
+    }
+    let out: Vec<(str, str)> = []
+    for (_, v) in move found.entries_cloned() {
+        out.push(move v)
+    }
+    out.truncate(60)
+    out
+}
+
+/// Adds a person to the found ones, when the name is not blank, not nobody, and has the words.
+fn work_add_person(mut found: std.BTreeMap<str, (str, str)>, name: str, detail: str, low: str) {
+    let n = name.trim().clone()
+    let lname = n.lower()
+    if n.is_empty() || lname == "nobody" || lname == "unassigned" { return }
+    let hit = low.is_empty() || lname.contains(low.clone()) || detail.lower().contains(low.clone())
+    if !hit { return }
+    if !found.contains(lname.clone()) {
+        found.insert(move lname, (n.clone(), detail.clone()))
+    }
+}
+
+/// What the Assigned to picker says under its list.
+pub fn App.work_filter_people_note(s: App, query: str) -> str {
+    let words = query.trim().lower()
+    if !two_letters(words) { return "Type two letters of a name." }
+    let places = work_people_places(s)
+    if places.is_empty() { return "No project is configured to search people." }
+    for p in places.clone() {
+        if work_people_asked(s, p, words, false) { return "Looking for people." }
+    }
+    let all_failed = true
+    for p in places.clone() {
+        if !work_people_asked(s, p, words, true) { all_failed = false }
+    }
+    if all_failed {
+        return "The people search is not allowed for this account. Type a full sign-in name, or choose a person that the app has seen."
+    }
+    "Nobody matches."
+}
+
+/// The places of the filter of tasks: the project of the list, or each configured project.
+fn filter_places(s: App) -> Vec<core.Project> {
+    let places: Vec<core.Project> = []
+    if s.place() is .Some(place) {
+        if !place.project.is_empty() { places.push(place) }
+        return places
+    }
+    for at in 0..s.projects.len() {
+        if s.place_at(at) is .Some(place) {
+            if !place.project.is_empty() {
+                let seen = false
+                for p in places.clone() {
+                    if p.org.eq_ignore_ascii_case(place.org) && p.project.eq_ignore_ascii_case(place.project) { seen = true }
+                }
+                if !seen { places.push(place) }
+            }
+        }
+    }
+    places
+}
+
+/// The values of the filter without the blank ones, and trimmed.
+fn clean_values(move values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in move values {
+        let t = v.trim().clone()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+/// Sends the filter of tasks, with the values that are not blank.
+pub fn App.apply_work_filter(mut s: App, mut tx: Tx) {
+    let filter = core.TaskFilter {
+        assignees: clean_values(s.work_filter.assignees.clone()),
+        tags: clean_values(s.work_filter.tags.clone()),
+        states: clean_values(s.work_filter.states.clone()),
+        kinds: clean_values(s.work_filter.kinds.clone()),
+        text: s.work_filter.text.value.trim().clone(),
+    }
+    let empty = filter.assignees.is_empty() && filter.tags.is_empty() && filter.states.is_empty() && filter.kinds.is_empty() && filter.text.is_empty()
+    if empty {
+        if s.work_filter.active.is_some() || s.work_filter.keys.is_some() {
+            s.work_filter.reset_results()
+            s.refilter(mut tx)
+        }
+        s.close_work_filter(mut tx)
+        return
+    }
+    let places = filter_places(s)
+    if places.is_empty() {
+        s.work_filter.error = .Some("Choose a project first, or configure a project in Accounts.")
+        return
+    }
+    let parts: Vec<str> = []
+    if !filter.assignees.is_empty() { parts.push("Assigned to ${std.text.join(filter.assignees.clone(), ", ")}") }
+    if !filter.tags.is_empty() { parts.push("Tags ${std.text.join(filter.tags.clone(), ", ")}") }
+    if !filter.states.is_empty() { parts.push("State ${std.text.join(filter.states.clone(), ", ")}") }
+    if !filter.kinds.is_empty() { parts.push("Work item type ${std.text.join(filter.kinds.clone(), ", ")}") }
+    if !filter.text.is_empty() { parts.push("Title ${filter.text}") }
+    s.work_filter.pending = .Some(std.text.join(parts, " \u{00B7} "))
+    s.work_filter.error = .None
+    s.work_filter.running = true
+    let ticket = s.ask(core.Request.FilterTasks { places, filter }, mut tx)
+    s.work_filter.wait = .Some(ticket)
+}
+
+/// The answer of the filter of tasks: the items that match are kept, and the list shows them.
+pub fn App.receive_work_filter(mut s: App, move reply: Result<core.Reply, str>, mut tx: Tx) {
+    s.work_filter.wait = .None
+    s.work_filter.running = false
+    match reply {
+        .Ok(core.Reply.Items(set)) => {
+            let keys: std.BTreeSet<str> = std.BTreeSet.new()
+            for item in set.items.clone() {
+                keys.insert(key_of(item.org.clone(), item.id))
+            }
+            for item in move set.items {
+                let _ = s.adopt(item, mut tx)
+            }
+            s.work_filter.keys = .Some(keys)
+            s.work_filter.active = std.mem.take(mut s.work_filter.pending)
+            s.work_filter.open = false
+            s.work_filter.assignee_pick.open = false
+            s.work_filter.tag_pick.open = false
+            s.work_filter.people_open = false
+            s.work_filter.people_query = ""
+            s.work_filter.error = .None
+            if !set.notes.is_empty() { s.notice = .Some(std.text.join(set.notes.clone(), " ")) }
+            s.refilter(mut tx)
+            s.need_avatars(mut tx)
+            let in_view = match s.selected_index() {
+                .Some(i) => s.visible.contains(i),
+                .None => false,
+            }
+            if s.home == .Work && !in_view && s.visible.len() > 0 {
+                let first = s.visible[0]
+                s.select_item(first, mut tx)
+            }
+        },
+        .Ok(_) => {},
+        .Err(error) => {
+            s.work_filter.running = false
+            s.work_filter.wait = .None
+            s.work_filter.error = .Some(error)
+        },
+    }
+}
+
+/// A picker of the filter panel: its list opens or closes, takes the search, moves its highlight, or picks a value.
+/// Opening one picker closes the other. A pick toggles the value and keeps the list open (multi select).
+pub fn App.work_combo(mut s: App, which: u8, act: ComboAct, value: str, mut tx: Tx) {
+    match act {
+        .Toggle => {
+            if which == 0 {
+                s.work_filter.tag_pick = combobox_close(s.work_filter.tag_pick.clone())
+                s.work_filter.assignee_pick = combobox_toggle(s.work_filter.assignee_pick.clone())
+                let query = s.work_filter.assignee_pick.query.value.trim().clone()
+                s.work_filter_people_changed(query, mut tx)
+                combobox_focus("task-assignee", s.work_filter.assignee_pick, mut tx)
+            } else {
+                s.work_filter.assignee_pick = combobox_close(s.work_filter.assignee_pick.clone())
+                s.work_filter.tag_pick = combobox_toggle(s.work_filter.tag_pick.clone())
+                combobox_focus("task-tag", s.work_filter.tag_pick, mut tx)
+            }
+        },
+        .Close => {
+            if which == 0 {
+                s.work_filter.assignee_pick = combobox_close(s.work_filter.assignee_pick.clone())
+                s.work_filter.people_open = false
+                combobox_focus("task-assignee", s.work_filter.assignee_pick, mut tx)
+            } else {
+                s.work_filter.tag_pick = combobox_close(s.work_filter.tag_pick.clone())
+                combobox_focus("task-tag", s.work_filter.tag_pick, mut tx)
+            }
+        },
+        .Typed { change } => {
+            if which == 0 {
+                s.work_filter.assignee_pick = combobox_typed(s.work_filter.assignee_pick.clone(), change.clone())
+                let query = s.work_filter.assignee_pick.query.value.trim().clone()
+                s.work_filter_people_changed(query, mut tx)
+            } else {
+                s.work_filter.tag_pick = combobox_typed(s.work_filter.tag_pick.clone(), change.clone())
+            }
+        },
+        .Step { down, hits } => {
+            if which == 0 {
+                s.work_filter.assignee_pick = combobox_step(s.work_filter.assignee_pick.clone(), hits, down)
+                combobox_reveal("task-assignee", s.work_filter.assignee_pick.clone(), mut tx)
+            } else {
+                s.work_filter.tag_pick = combobox_step(s.work_filter.tag_pick.clone(), hits, down)
+                combobox_reveal("task-tag", s.work_filter.tag_pick.clone(), mut tx)
+            }
+        },
+        .Pick { at } => {
+            if which == 0 {
+                s.toggle_work_assignee(value.clone(), mut tx)
+                s.work_filter.assignee_pick = combobox_picked(s.work_filter.assignee_pick.clone(), true)
+            } else {
+                s.toggle_work_tag(value.clone(), mut tx)
+                s.work_filter.tag_pick = combobox_picked(s.work_filter.tag_pick.clone(), true)
+            }
+        },
+    }
+}
+
+/// Closes both pickers of the filter panel. A press on its buttons does this first, so that one press on Apply or Clear
+/// all acts at once.
+pub fn App.close_work_pickers(mut s: App) {
+    s.work_filter.assignee_pick = combobox_close(s.work_filter.assignee_pick.clone())
+    s.work_filter.tag_pick = combobox_close(s.work_filter.tag_pick.clone())
+    s.work_filter.people_open = false
+}

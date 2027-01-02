@@ -1,0 +1,443 @@
+namespace gui
+
+pub struct TaskForm {
+    pub kind: core.TaskKind
+    /// For this start only. The settings keep the usual one.
+    pub agent: core.RunAgent = .ClaudeCode
+    pub subjects: Vec<core.Subject> = []
+    /// One session for each subject. Off: one session for all of a project.
+    pub each: bool = false
+    /// What the user adds to the prompt.
+    pub extra: ui.TextField = ui.TextField {}
+    pub show_prompt: bool = false
+    /// Subjects that are not here, because an open run has them.
+    pub in_runs: u64 = 0
+    pub busy: bool = false
+    pub error: Option<str> = .None
+}
+
+/// The text area of the extra instructions. `App.areas` has its caret and undo history, and the form has its text.
+pub const TASK_EXTRA_KEY: str = "task-extra"
+/// The text area that shows the prompt.
+pub const TASK_PROMPT_KEY: str = "task-prompt"
+
+/// What the user can do in this area. Each worker adds the variants of its screens.
+pub enum TasksMsg {
+    /// Starts a task on what is selected on the open screen.
+    StartHere,
+    /// Opens the dialog for these subjects.
+    Open(Vec<core.Subject>),
+    Close,
+    Confirm,
+    /// Clears the boxes of the listed rows of a screen.
+    Clear(Screen),
+    /// The kind of a task, by its place in the three kinds for work items.
+    PickKind(u64),
+    /// One session for all, or one for each subject.
+    PickSessions(u64),
+    PickAgent(u64),
+    TogglePrompt,
+    /// A change of the extra instructions.
+    Extra(ui.FieldChange),
+    /// A change in the area of the prompt: only the caret and the selection are kept.
+    Prompt(ui.FieldChange),
+    /// Copies what is selected in the prompt.
+    CopyPrompt,
+}
+
+pub fn on_tasks(mut s: App, move msg: TasksMsg, mut tx: Tx) {
+    s.sync_clock(tx)
+    match msg {
+        .StartHere => s.start_task_here(mut tx),
+        .Open(subjects) => s.open_task(subjects, mut tx),
+        .Close => s.close_task(mut tx),
+        .Confirm => s.confirm_task(mut tx),
+        .Clear(home) => s.clear_marks(home, mut tx),
+        .PickKind(i) => s.pick_task_kind(i, mut tx),
+        .PickSessions(i) => s.pick_task_sessions(i, mut tx),
+        .PickAgent(i) => s.pick_task_agent(i, mut tx),
+        .TogglePrompt => s.toggle_task_prompt(mut tx),
+        .Extra(change) => s.change_task_extra(change, mut tx),
+        .Prompt(change) => s.select_in_prompt(change),
+        .CopyPrompt => s.copy_prompt(mut tx),
+    }
+}
+
+/// Rows that one click on the box in the header can select.
+const ALL_LIMIT: u64 = 200
+
+/// The subjects of each session. An agent works in one folder, so projects do not share one.
+pub fn TaskForm.groups(form: TaskForm) -> Vec<Vec<core.Subject>> {
+    let out: Vec<Vec<core.Subject>> = []
+    for subject in form.subjects {
+        let done = false
+        if !form.each {
+            for i in 0..out.len() {
+                let first = out[i][0].clone()
+                if !done && first.org.lower() == subject.org.lower() && first.project.lower() == subject.project.lower() {
+                    out[i].push(subject.clone())
+                    done = true
+                }
+            }
+        }
+        if !done {
+            out.push([subject.clone()])
+        }
+    }
+    out
+}
+
+pub fn TaskForm.jobs(form: TaskForm, room: u64, settings: core.RunSettings) -> Vec<core.Job> {
+    let out: Vec<core.Job> = []
+    let groups = TaskForm.groups(form.clone())
+    for i in 0..groups.len() {
+        if i < room {
+            let job = core.Job.new(form.kind, groups[i].clone(), form.extra.value)
+            out.push(core.Job.with(job, form.agent, settings))
+        }
+    }
+    out
+}
+
+pub fn TaskForm.has_many_projects(form: TaskForm) -> bool {
+    if form.subjects.is_empty() {
+        return false
+    }
+    let first = form.subjects[0].clone()
+    let many = false
+    for subject in form.subjects {
+        if !subject.org.eq_ignore_ascii_case(first.org) || !subject.project.eq_ignore_ascii_case(first.project) {
+            many = true
+        }
+    }
+    many
+}
+
+pub fn item_subject(item: core.WorkItem) -> core.Subject {
+    core.Subject {
+        org: item.org.clone(),
+        project: item.project.clone(),
+        repo: .None,
+        id: item.id,
+        kind: item.kind.clone(),
+        title: item.title.clone(),
+    }
+}
+
+pub fn pr_subject(pr: core.PullRequest) -> core.Subject {
+    core.Subject {
+        org: pr.org.clone(),
+        project: pr.project.clone(),
+        repo: .Some(pr.repo.clone()),
+        id: pr.id,
+        kind: "",
+        title: pr.title.clone(),
+    }
+}
+
+/// The key of a pull request in the boxes and in the lists: organization, repository and number.
+priv fn task_pr_key(pr: core.PullRequest) -> str {
+    "${pr.org}/${pr.repo}/${pr.id}"
+}
+
+/// The run of a job that the app starts in the demo: no session is opened. (Named apart from the demo file.)
+pub fn task_demo_run(move job: core.Job, holder: core.Multiplexer, now: i64) -> core.Run {
+    let label = core.Job.label(job.clone())
+    let org = if job.subjects.is_empty() { "" } else { job.subjects[0].org.clone() }
+    core.Job.started(job, holder, "session:${label}", "block:${org}/${label}", now)
+}
+
+/// Sets the busy flag and the error of the dialog that starts a task.
+priv fn task_set(mut s: App, busy: bool, move error: Option<str>) {
+    if s.runs.start.clone() is .Some(form) {
+        let next = form
+        next.busy = busy
+        next.error = error
+        s.runs.start = .Some(next)
+    }
+}
+
+pub fn App.flip_pr_mark(mut s: App, key: str, mut tx: Tx) {
+    let active = false
+    for pr in s.prs {
+        if pr.status == .Active && task_pr_key(pr) == key {
+            active = true
+        }
+    }
+    let removed = s.pr_marked.remove(key.clone())
+    if !removed && active {
+        let _ = s.pr_marked.insert(key.clone())
+    }
+}
+
+/// The keys of the listed rows that a box can select.
+priv fn task_markable(s: App, home: Screen) -> Vec<str> {
+    let out: Vec<str> = []
+    if home == .PrList {
+        for i in s.pr_visible.clone() {
+            if out.len() < ALL_LIMIT && s.prs[i].status == .Active {
+                out.push(task_pr_key(s.prs[i].clone()))
+            }
+        }
+        return out
+    }
+    let rows = std.num.min(s.rows_in(home), ALL_LIMIT)
+    for at in 0..rows {
+        out.push(s.item_key(s.row_in(home, at)))
+    }
+    out
+}
+
+pub fn App.all_marked(s: App, home: Screen) -> bool {
+    let empty = if home == .PrList { s.pr_marked.is_empty() } else { s.marked.is_empty() }
+    if empty {
+        return false
+    }
+    let keys = task_markable(s, home)
+    if keys.is_empty() {
+        return false
+    }
+    for key in keys {
+        let has = if home == .PrList { s.pr_marked.contains(key) } else { s.marked.contains(key) }
+        if !has {
+            return false
+        }
+    }
+    true
+}
+
+/// The box in the header of a table: selects the listed rows, or clears them.
+pub fn App.flip_all_marks(mut s: App, home: Screen, mut tx: Tx) {
+    let all = s.all_marked(home)
+    let keys = task_markable(s, home)
+    for key in keys {
+        if home == .PrList {
+            if all {
+                let _ = s.pr_marked.remove(key.clone())
+            } else {
+                let _ = s.pr_marked.insert(key.clone())
+            }
+        } else if all {
+            let _ = s.marked.remove(key.clone())
+        } else {
+            let _ = s.marked.insert(key.clone())
+        }
+    }
+}
+
+/// What a task on this screen is about: the selected rows, or else the open or current one.
+pub fn App.task_subjects(s: App) -> Vec<core.Subject> {
+    let out: Vec<core.Subject> = []
+    let marked_open = match s.screen {
+        .Work | .Sprint | .Query => !s.marked.is_empty(),
+        _ => false,
+    }
+    match s.screen {
+        .Work | .Sprint | .Query | .Item => {
+            let keys: Vec<str> = if marked_open { std.BTreeSet.to_vec_cloned(s.marked.clone()) } else { match s.selected.clone() { .Some(k) => [k], .None => [] } }
+            for key in keys {
+                if s.index_of(key) is .Some(i) {
+                    out.push(item_subject(s.items[i].clone()))
+                }
+            }
+        },
+        .PrList => {
+            let picked = s.picked_pr()
+            for pr in s.prs {
+                let key = task_pr_key(pr.clone())
+                let wanted = if s.pr_marked.is_empty() { picked == .Some(key.clone()) } else { s.pr_marked.contains(key) }
+                if wanted && pr.status == .Active {
+                    out.push(pr_subject(pr.clone()))
+                }
+            }
+        },
+        .PrReview => {
+            if s.open_pr is .Some(pr) {
+                if pr.status == .Active {
+                    out.push(pr_subject(pr.clone()))
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn App.start_task_here(mut s: App, mut tx: Tx) {
+    let subjects = s.task_subjects()
+    s.open_task(subjects, mut tx)
+}
+
+/// Opens the dialog for these subjects. All are work items, or all are pull requests.
+pub fn App.open_task(mut s: App, move subjects: Vec<core.Subject>, mut tx: Tx) {
+    s.open_menu = .None
+    let asked = subjects.len()
+    let kept: Vec<core.Subject> = []
+    for subject in subjects {
+        if !s.has_open_run(subject.clone()) {
+            kept.push(subject.clone())
+        }
+    }
+    if kept.is_empty() {
+        s.notice = .Some(if asked == 0 { "Select a row first." } else { "An open run has this already." })
+        return
+    }
+    if s.run_room() == 0 {
+        s.notice = .Some("${core.MAX_OPEN} runs are open. Close the session of one, or remove it from Runs.")
+        return
+    }
+    // The last dialog may have left its undo history.
+    let _ = s.areas.remove(TASK_EXTRA_KEY)
+    let kind = core.TaskKind.fit(kept.clone())
+    let agent = s.dash.settings.runs.agent
+    let in_runs = asked - kept.len()
+    s.runs.start = .Some(TaskForm {
+        kind,
+        agent,
+        in_runs,
+        subjects: kept,
+        each: false,
+        extra: ui.TextField {},
+        show_prompt: false,
+        busy: false,
+        error: .None,
+    })
+    s.runs.ready = .None
+    s.check_runs(mut tx)
+}
+
+pub fn App.close_task(mut s: App, mut tx: Tx) {
+    s.runs.start = .None
+    s.focus_screen(mut tx)
+}
+
+pub fn App.may_start_task(s: App) -> bool {
+    let free = match s.runs.start.clone() {
+        .Some(form) => !form.busy,
+        .None => false,
+    }
+    free && s.runs.ready.is_some() && s.run_problem().is_none()
+}
+
+pub fn App.confirm_task(mut s: App, mut tx: Tx) {
+    if !s.may_start_task() {
+        return
+    }
+    let room = s.run_room()
+    task_set(mut s, true, .None)
+    let .Some(form) = s.runs.start.clone() else {
+        return
+    }
+    let jobs = TaskForm.jobs(form, room, s.dash.settings.runs.clone())
+    if s.ask_runs(.Start(jobs.clone()), mut tx) {
+        return
+    }
+    let now = s.now()
+    let holder = match s.run_holder() {
+        .Some(m) => m,
+        .None => core.Multiplexer.Terminal,
+    }
+    let made: Vec<core.Run> = []
+    for job in move jobs {
+        made.push(task_demo_run(move job, holder, now))
+    }
+    s.receive_runs(.Started(made, .None), mut tx)
+    s.notice = .Some("DEMO: no session was opened.")
+}
+
+/// Clears the box of a subject that has a run now.
+pub fn App.unmark(mut s: App, subject: core.Subject, mut tx: Tx) {
+    match subject.repo.clone() {
+        .Some(repo) => {
+            let _ = s.pr_marked.remove("${subject.org}/${repo}/${subject.id}")
+        },
+        .None => {
+            let _ = s.marked.remove(core.mark_key(subject.org.clone(), subject.id))
+        },
+    }
+}
+
+/// Clears the boxes of the rows of a screen: the pull requests, or the work items.
+pub fn App.clear_marks(mut s: App, home: Screen, mut tx: Tx) {
+    if home == .PrList {
+        std.BTreeSet.clear(mut s.pr_marked)
+    } else {
+        std.BTreeSet.clear(mut s.marked)
+    }
+}
+
+pub fn App.pick_task_kind(mut s: App, move i: u64, mut tx: Tx) {
+    if s.runs.start.clone() is .Some(form) {
+        let next = form
+        next.kind = match i {
+            0 => .BuildFeature,
+            1 => .FixBug,
+            _ => .Refactor,
+        }
+        s.runs.start = .Some(next)
+    }
+}
+
+pub fn App.pick_task_sessions(mut s: App, move i: u64, mut tx: Tx) {
+    if s.runs.start.clone() is .Some(form) {
+        let next = form
+        next.each = i == 1
+        s.runs.start = .Some(next)
+        s.check_runs(mut tx)
+    }
+}
+
+pub fn App.pick_task_agent(mut s: App, move i: u64, mut tx: Tx) {
+    if s.runs.start.clone() is .Some(form) {
+        let next = form
+        next.agent = core.RunAgent.all()[i]
+        s.runs.start = .Some(next)
+        s.check_runs(mut tx)
+    }
+}
+
+pub fn App.toggle_task_prompt(mut s: App, mut tx: Tx) {
+    if s.runs.start.clone() is .Some(form) {
+        let shown = !form.show_prompt
+        let next = form.clone()
+        next.show_prompt = shown
+        s.runs.start = .Some(next)
+    }
+}
+
+/// The prompt of the first job of the open dialog, which the preview shows.
+pub fn App.shown_prompt(s: App) -> str {
+    let .Some(form) = s.runs.start.clone() else { return "" }
+    let jobs = TaskForm.jobs(form, s.run_room(), s.dash.settings.runs.clone())
+    if jobs.is_empty() { "" } else { jobs[0].prompt.clone() }
+}
+
+/// The preview of the prompt is a text area, so that its text can be selected. The text itself does not change: a change
+/// of it is taken back at once.
+priv fn App.select_in_prompt(mut s: App, move change: ui.FieldChange) {
+    let prompt = s.shown_prompt()
+    let area = area_of(s, TASK_PROMPT_KEY, prompt.clone())
+    let _ = area.apply(change)
+    if area.value().to_owned() != prompt {
+        let _ = area.apply(ui.FieldChange { operation: .Undo, selection: area.range(), text: "" })
+    }
+    s.areas.insert(TASK_PROMPT_KEY.clone(), move area)
+}
+
+priv fn App.copy_prompt(mut s: App, mut tx: Tx) {
+    let area = area_of(s, TASK_PROMPT_KEY, s.shown_prompt())
+    let sel = area.range()
+    let text = area.value()[std.num.min(sel.anchor, sel.caret)..std.num.max(sel.anchor, sel.caret)].clone()
+    if !text.is_empty() { tx.put_clipboard(text) }
+}
+
+pub fn App.change_task_extra(mut s: App, move change: ui.FieldChange, mut tx: Tx) {
+    if s.runs.start.clone() is .Some(form) {
+        let next = form
+        let area = area_of(s, TASK_EXTRA_KEY, next.extra.value.clone())
+        let _ = area.apply(change)
+        next.extra.value = area.value().to_owned()
+        s.areas.insert(TASK_EXTRA_KEY.clone(), move area)
+        s.runs.start = .Some(next)
+    }
+}

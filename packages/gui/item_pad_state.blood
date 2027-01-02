@@ -1,0 +1,306 @@
+/// The text of the pads of an item: the bodies and the comments, their formats and their editor state.
+/// The plain text of a pad is the truth of what the user typed; its document keeps the formats and follows it.
+namespace gui
+
+/// The place in the document at `offset` bytes of its plain text.
+priv fn item_doc_pos(d: kit.RichDoc, offset: u64) -> kit.RichPos {
+    let left = offset
+    for b in 0..d.blocks.len() {
+        let cells = d.blocks[b].cells.len()
+        for c in 0..cells {
+            if left == 0 { return kit.rich_pos(b, c) }
+            let cell = d.blocks[b].cells[c].clone()
+            let n = if kit.rich_is_atom(cell.clone()) { cell.label.len() } else { cell.ch.len() }
+            left = if n > left { 0 } else { left - n }
+        }
+        if left == 0 { return kit.rich_pos(b, cells) }
+        left -= 1
+    }
+    let last = d.blocks.len() - 1
+    kit.rich_pos(last, d.blocks[last].cells.len())
+}
+
+/// The first and last byte of the atom that `offset` stands inside of, in the plain text of a document.
+priv fn item_atom_around(d: kit.RichDoc, offset: u64) -> Option<(u64, u64)> {
+    let at: u64 = 0
+    for b in 0..d.blocks.len() {
+        for c in 0..d.blocks[b].cells.len() {
+            let cell = d.blocks[b].cells[c].clone()
+            let atom = kit.rich_is_atom(cell.clone())
+            let end = at + if atom { cell.label.len() } else { cell.ch.len() }
+            if atom && at < offset && offset < end { return .Some((at, end)) }
+            at = end
+        }
+        at += 1
+    }
+    .None
+}
+
+/// Turns the text of a document into `text` with one edit, so that the formats of the rest stay.
+pub fn item_sync_doc(mut d: kit.RichDoc, text: str) {
+    let old = kit.RichDoc.text(d.clone())
+    if old == text { return }
+    let a: u64 = 0
+    while a < old.len() && a < text.len() {
+        let n = std.text.next_grapheme(old, a)
+        if n > text.len() || !text.is_char_boundary(n) || old[a..n] != text[a..n] { break }
+        a = n
+    }
+    let b: u64 = 0
+    while b < old.len() - a && b < text.len() - a {
+        let from = old.floor_char_boundary(old.len() - b - 1)
+        let len = old.len() - from
+        if len > text.len() - a || !text.is_char_boundary(text.len() - len) { break }
+        if old[from..old.len() - b] != text[text.len() - len..text.len() - b] { break }
+        b = len
+    }
+    // New text that starts with the letters of a pill next to it was typed before or after the pill, not in it.
+    if a + b == old.len() && text.len() > old.len() {
+        if item_atom_around(d.clone(), a) is .Some((start, end)) {
+            let kept: str = old[start..old.len()].clone()
+            let head: str = old[0..end].clone()
+            if text.ends_with(kept) {
+                a = start
+                b = old.len() - start
+            } else if text.starts_with(head) {
+                a = end
+                b = old.len() - end
+            }
+        }
+    }
+    let from = item_doc_pos(d.clone(), a)
+    let to = item_doc_pos(d.clone(), old.len() - b)
+    // A format that was turned on at the caret is for the text that is typed there.
+    let armed = d.armed && from == to && d.anchor == from && d.focus == from
+    let style = d.style.clone()
+    kit.RichDoc.select(mut d, from, to)
+    if armed {
+        d.armed = true
+        d.style = style
+    }
+    let middle = text[a..text.len() - b].clone()
+    if middle.is_empty() {
+        kit.RichDoc.backspace(mut d)
+    } else {
+        kit.RichDoc.type_text(mut d, middle)
+    }
+}
+
+/// The text area of a pad: its text, caret and undo history.
+pub fn item_area(s: App, pad: Pad) -> poraui.TextAreaState {
+    let text = if s.pad_field(pad) is .Some(f) { f.value.clone() } else { "" }
+    area_of(s, Pad.tag(pad), text)
+}
+
+/// The document of a pad, in step with its text.
+pub fn item_doc(s: App, pad: Pad) -> kit.RichDoc {
+    let kept: Option<kit.RichDoc> = match pad {
+        .Body(body, piece) => match s.draft.clone() {
+            .Some(d) => match d.body(body) {
+                .Some(r) => .Some(kit.Rich.doc(r, piece)),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        .Comment => match s.talk() {
+            .Some(t) => t.marks.clone(),
+            .None => .None,
+        },
+        .OldComment => match s.talk() {
+            .Some(t) => t.edit_marks.clone(),
+            .None => .None,
+        },
+        .NewDescription => match s.create.clone() {
+            .Some(c) => c.description_marks.clone(),
+            .None => .None,
+        },
+        .NewCriteria => match s.create.clone() {
+            .Some(c) => c.criteria_marks.clone(),
+            .None => .None,
+        },
+    }
+    let doc = kept ?? kit.rich_doc_empty()
+    let text = if s.pad_field(pad) is .Some(f) { f.value.clone() } else { "" }
+    item_sync_doc(mut doc, text)
+    doc
+}
+
+/// Keeps the document of a pad and the text that it now has.
+priv fn item_keep_doc(mut s: App, pad: Pad, move doc: kit.RichDoc) {
+    let text = kit.RichDoc.text(doc.clone())
+    match pad {
+        .Body(body, piece) => {
+            if std.mem.take(mut s.draft) is .Some(got) {
+                let d = move got
+                d.pads.insert(Pad.tag(pad), area_field(text))
+                if d.body(body) is .Some(r) {
+                    let rich = r
+                    if piece < rich.pieces.len() && rich.pieces[piece].editable { rich.pieces[piece].doc = doc }
+                    Draft.set_body(mut d, body, rich)
+                }
+                s.draft = .Some(move d)
+            }
+        },
+        .Comment => {
+            s.talk_put_text(area_field(text))
+            if s.talk() is .Some(t) { s.talk_store(Talk { text: t.text.clone(), marks: .Some(doc), edit: t.edit.clone(), edit_marks: t.edit_marks.clone() }) }
+        },
+        .OldComment => {
+            s.talk_put_edit(area_field(text))
+            if s.talk() is .Some(t) { s.talk_store(Talk { text: t.text.clone(), marks: t.marks.clone(), edit: t.edit.clone(), edit_marks: .Some(doc) }) }
+        },
+        .NewDescription => {
+            if std.mem.take(mut s.create) is .Some(got) {
+                let form = move got
+                form.description = area_field(text)
+                form.description_marks = .Some(doc)
+                s.create = .Some(move form)
+            }
+        },
+        .NewCriteria => {
+            if std.mem.take(mut s.create) is .Some(got) {
+                let form = move got
+                form.criteria = area_field(text)
+                form.criteria_marks = .Some(doc)
+                s.create = .Some(move form)
+            }
+        },
+    }
+}
+
+/// Puts the text of a body piece or a comment in its document, after each change of the text, so that the formats stay
+/// where they are.
+pub fn item_store_body(mut s: App, pad: Pad, text: str) {
+    let doc = item_doc(s, pad)
+    item_sync_doc(mut doc, text)
+    item_keep_doc(mut s, pad, move doc)
+}
+
+/// Puts a picture at the caret of a pad: a pill with its name, which the screen draws as the picture.
+pub fn item_put_picture(mut s: App, pad: Pad, id: str, name: str) {
+    let area = item_area(s, pad)
+    let doc = item_doc(s, pad)
+    let (anchor, focus) = item_selection(s, pad, doc.clone())
+    kit.RichDoc.select(mut doc, anchor, focus)
+    kit.RichDoc.type_atom(mut doc, id, name.clone())
+    let _ = area.apply(ui.FieldChange { operation: .Paste, selection: area.range(), text: name.clone(), basis: .Some(area.revision()) })
+    item_keep_doc(mut s, pad, move doc)
+    s.areas.insert(Pad.tag(pad), move area)
+}
+
+/// A key, typed text or a paste in a pad.
+pub fn item_pad_change(mut s: App, pad: Pad, move change: ui.FieldChange) {
+    let area = item_area(s, pad)
+    if !area.apply(change) { return }
+    let text = area.value().to_owned()
+    s.pad_store(pad, area_field(text))
+    s.areas.insert(Pad.tag(pad), move area)
+}
+
+/// Copy, cut and paste. Only the window can read the clipboard, so a paste comes back as a message.
+pub fn item_pad_clip(mut s: App, pad: Pad, key: ui.EditKey, mut tx: Tx) {
+    if key is .Paste {
+        tx.window.push(.Paste(pad))
+        return
+    }
+    let area = item_area(s, pad)
+    let range = area.range()
+    let from = std.num.min(range.anchor, range.caret)
+    let to = std.num.max(range.anchor, range.caret)
+    if from == to { return }
+    let value = area.value().to_owned()
+    tx.put_clipboard(value[from..to].clone())
+    if key is .Cut { item_pad_change(mut s, pad, ui.FieldChange { operation: .Backspace, selection: range }) }
+}
+
+/// The selection of the text area, as places in the document.
+priv fn item_selection(s: App, pad: Pad, doc: kit.RichDoc) -> (kit.RichPos, kit.RichPos) {
+    let range = item_area(s, pad).range()
+    (item_doc_pos(doc.clone(), range.anchor), item_doc_pos(doc, range.caret))
+}
+
+priv fn item_has_mark(m: kit.RichMarks, which: u64) -> bool {
+    if which == 0 { m.bold } else if which == 1 { m.italic } else { m.code }
+}
+
+/// Whether the whole selection of a pad, or the text before the caret, has a mark: 0 bold, 1 italic, 2 code.
+pub fn item_marked(s: App, pad: Pad, which: u64) -> bool {
+    let doc = item_doc(s, pad)
+    let (anchor, focus) = item_selection(s, pad, doc.clone())
+    kit.RichDoc.select(mut doc, anchor, focus)
+    let (a, b) = kit.RichDoc.selection(doc.clone())
+    if a == b { return item_has_mark(kit.RichDoc.inherited(doc.clone(), a), which) }
+    let any = false
+    for block in a.block..b.block + 1 {
+        let cells = doc.blocks[block].cells.len()
+        let from = if block == a.block { a.at } else { 0 }
+        let to = if block == b.block { b.at } else { cells }
+        for c in from..to {
+            any = true
+            if !item_has_mark(doc.blocks[block].cells[c].marks.clone(), which) { return false }
+        }
+    }
+    any
+}
+
+/// A press of a tool of the toolbar: 0 bold, 1 italic, 2 code, 3 heading, 4 bullet list, 5 numbered list.
+pub fn item_format(mut s: App, pad: Pad, tool: u64, mut tx: Tx) {
+    let doc = item_doc(s, pad)
+    let (anchor, focus) = item_selection(s, pad, doc.clone())
+    kit.RichDoc.select(mut doc, anchor, focus)
+    if tool == 0 {
+        kit.RichDoc.format(mut doc, .Bold)
+    } else if tool == 1 {
+        kit.RichDoc.format(mut doc, .Italic)
+    } else if tool == 2 {
+        kit.RichDoc.format(mut doc, .Code)
+    } else if tool == 3 {
+        kit.RichDoc.toggle_kind(mut doc, kit.RichKind.Heading(3u8))
+    } else if tool == 4 {
+        kit.RichDoc.toggle_kind(mut doc, kit.RichKind.Bullet(0u8))
+    } else {
+        kit.RichDoc.toggle_kind(mut doc, kit.RichKind.Numbered(0u8))
+    }
+    item_keep_doc(mut s, pad, move doc)
+    tx.focus(s.pad_key(pad))
+}
+
+/// Sets the link of the selected text from the address field. An empty address takes the link away.
+pub fn item_set_link(mut s: App, pad: Pad, mut tx: Tx) {
+    let (at, typed) = match s.linking.clone() {
+        .Some(l) => l,
+        .None => return,
+    }
+    s.linking = .None
+    let address = typed.value.trim().clone()
+    if !address.is_empty() && !address.contains("://") && !address.starts_with("mailto:") { address = "https://${address}" }
+    let doc = item_doc(s, at)
+    let (anchor, focus) = item_selection(s, at, doc.clone())
+    kit.RichDoc.select(mut doc, anchor, focus)
+    if anchor == focus && !address.is_empty() {
+        kit.RichDoc.type_text(mut doc, address.clone())
+        let from = item_doc_pos(doc.clone(), item_area(s, at).range().caret)
+        let upto = doc.focus
+        kit.RichDoc.select(mut doc, from, upto)
+    }
+    kit.RichDoc.format(mut doc, .Link(address))
+    item_keep_doc(mut s, at, move doc)
+    tx.focus(s.pad_key(at))
+}
+
+/// Puts the mention of a person in a pad: a pill with the name, and a space after it.
+pub fn item_mention(mut s: App, pad: Pad, person: core.Person, mut tx: Tx) {
+    let doc = item_doc(s, pad)
+    let (anchor, focus) = item_selection(s, pad, doc.clone())
+    kit.RichDoc.select(mut doc, anchor, focus)
+    kit.RichDoc.type_atom(mut doc, "mention:${person.id}", "@${person.name}")
+    kit.RichDoc.type_text(mut doc, " ")
+    item_keep_doc(mut s, pad, move doc)
+    tx.focus(s.pad_key(pad))
+}
+
+/// The HTML of a comment as the service keeps it: the formats, and each mention as a link to the person.
+pub fn item_comment_html(doc: kit.RichDoc) -> str { kit.rich_mentions_out(kit.rich_to_html(doc)) }
+
+/// The document of the HTML of a comment.
+pub fn item_comment_doc(html: str) -> kit.RichDoc { kit.rich_doc_of(kit.rich_html_blocks(kit.rich_mentions_in(html))) }

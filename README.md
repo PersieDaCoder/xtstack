@@ -1,6 +1,6 @@
 # XTStack
 
-A native desktop app and command-line client for Azure DevOps work items and pull requests, across several accounts and organizations at the same time. Written in Rust with [Rune](https://github.com/anomalyco/rune). **No browser engine inside.**
+A native desktop app and command-line client for Azure DevOps work items and pull requests, across several accounts and organizations at the same time. Written in [Blood](https://github.com/anomalyco/blood). **No browser engine inside.**
 
 ![Home](screenshots/home.png)
 
@@ -16,7 +16,7 @@ The app follows the Night Ascent design system: [DESIGN.md](DESIGN.md) is the so
 | Time from start to usable | 0.24 s | 6.8 s |
 | Installed size | 100 MB | nothing to install |
 
-Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0.
+Measured on one Mac: Apple M4, 16 GB RAM, macOS 27.0, with version 0.1.6, which was written in Rust. The Blood version is not measured yet.
 
 **Features**
 
@@ -52,7 +52,7 @@ The files are not signed, so SmartScreen can stop the first start. Select **More
 
 ### macOS
 
-Open the `.dmg` and drag **XTStack** to **Applications**. The app is not notarized by Apple, so macOS stops the first start. Open **System Settings > Privacy & Security** and select **Open Anyway**, or run:
+Needs macOS 15 or later. Open the `.dmg` and drag **XTStack** to **Applications**. The app is not notarized by Apple, so macOS stops the first start. Open **System Settings > Privacy & Security** and select **Open Anyway**, or run:
 
 ```bash
 xattr -dr com.apple.quarantine "/Applications/XTStack.app"
@@ -99,7 +99,7 @@ chmod +x xtstack-*-linux-x86_64.AppImage
 ./xtstack-*-linux-x86_64.AppImage
 ```
 
-A `.tar.gz` with `install.sh` is also available; `install.sh` installs to `~/.local/bin` and adds it to your shell profile. Linux needs glibc 2.35 or later (not RHEL 9), a Vulkan driver, and a Secret Service (GNOME Keyring or KWallet) to save your PATs.
+A `.tar.gz` with `install.sh` is also available; `install.sh` installs to `~/.local/bin` and adds it to your shell profile. Linux needs glibc 2.35 or later (not RHEL 9), a Vulkan driver, and a Secret Service (GNOME Keyring or KWallet) to save your PATs. The session bus must have a path (`unix:path=`), as systemd gives it: an abstract socket does not work.
 
 ## First start
 
@@ -120,7 +120,7 @@ On macOS PATs are kept in a 0600 permission file in `~/.config/xtstack/secrets` 
 ## Current limits
 
 > [!WARNING]
-> Version 0.1.7. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
+> Version 0.2.0. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
 
 - **Sync** (top bar, Cmd+R on macOS, Ctrl+R elsewhere, or F5) reads the newest data now: lists, Home and the open work item or pull request. It does not use kept replies.
 - The app looks for changes by others every 2 seconds while its window has focus (every 5 seconds beside another window, every 30 seconds after 10 minutes, and at once when you come back) and reads only what changed: your work items, the items on the screen, and the open pull request. Votes, pushes and new pull requests show in about 8 seconds. Comments on pull requests that are not open are looked at in turns, so they can take a minute or two.
@@ -131,20 +131,12 @@ On macOS PATs are kept in a 0600 permission file in `~/.config/xtstack/secrets` 
 - A pull request with your commits shows only if you are also its author or a reviewer.
 - A deleted work item can be restored only from the message that appears after the delete.
 
-## API evals
+## Requests to Azure DevOps
 
-Offline Azure DevOps request evals live in [`crates/xtstack-core/EVAL.md`](crates/xtstack-core/EVAL.md) (request counts, bytes, simulated latency, limits) and [`crates/xtstack-core/PUSH.md`](crates/xtstack-core/PUSH.md) (Service Hooks/push options). No network or PATs.
-
-Merged `v0.1.2` vs `v0.1.1` on the invented 2-org / 3-project world (30 open items per project, 12 open PRs, simulated 50 ms round trip, invented payloads):
-
-- Common actions: **−45% requests**, **−59% bytes**, **−45% simulated wait**
-- Idle hour: **1536 -> 810 requests**, **17.8 -> 6.8 MB**; with `XTSTACK_SYNC=1`: **729 requests**
-- Best action: compare iterations **24 -> 3 requests**, **96.8 -> 8.8 KB**
-- Writes stay unchanged; **not near 1000x**. Real Azure DevOps latency, payload sizes and rate limits are not measured.
+Tests check the size of the main reads, the replies that are used again and the waits, with an invented server: no network and no PATs. The budget of requests for each action and for an idle hour has no test in Blood yet (see `packages/core/request_budget_tests.blood`). What push updates would need is in [docs/ado-push.md](docs/ado-push.md).
 
 ```bash
-cargo run -p xtstack-core --example ado_eval
-cargo test -p xtstack-core --test request_budget_tests --test reuse_tests --test request_count_tests --test request_traffic_tests --test request_size_tests
+blood test packages/core/request_budget_tests.blood packages/core/request_size_tests.blood packages/core/web_reuse_tests.blood
 ```
 
 ## Screens
@@ -240,26 +232,28 @@ The desktop packages include the CLI alongside the GUI:
 From source:
 
 ```bash
-cargo install --path crates/xtstack-cli
+blood build xtcli.main --release -o ~/.local/bin/xtstack
 xtstack completions bash > ~/.local/share/bash-completion/completions/xtstack
 ```
 
 ## Build from source
 
 ```bash
-cargo run -p xtstack-app -- --demo
-cargo run -p xtstack-cli -- --help
-cargo test --workspace
+blood run app.main -- --demo
+blood run xtcli.main -- --help
+blood test --timeout 500
 ```
 
-Set up the commit checks once for each clone. [prek](https://prek.j178.dev) is a Git hook manager written in Rust:
+`workspace.blood` names the version of Blood. On Linux, `scripts/linux-docker.sh test | smoke | package` does the work in a container, because the window needs `wgpu-native`.
+
+Set up the commit checks once for each clone. [prek](https://prek.j178.dev) is a Git hook manager:
 
 ```bash
-brew install prek   # or: cargo install --locked prek
+brew install prek
 prek install --allow-missing-config
 ```
 
-`git commit` then runs the checks in `prek.toml`: format, lint, type check, unused dependencies, file names and file length. If the formatter changes a file, stage the file and commit again.
+`git commit` then runs the checks in `prek.toml`. For files of `packages/` these are: type check, lint, dead code, copied code, file names and file length, then the builds and the tests. The type check reads all packages, because a change can break a caller in another file. The other checks look only at the staged files: breaks in them, the programs they are part of, and the tests next to them. To run all tests: `blood test --timeout 500`.
 
 A tag such as `v0.1.0` publishes a release from GitHub Actions.
 

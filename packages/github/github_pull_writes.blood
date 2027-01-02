@@ -1,0 +1,799 @@
+// Changes to pull requests of GitHub: comments, reviews, threads, reviewers, links and the merge.
+namespace github
+
+priv fn gh_list_checked(client: core.RestClient, path: str, operation: str) -> Vec<std.json.Value> needs { core.Web } fails { core.WriteError } {
+    let got: Result<Vec<std.json.Value>, core.AdoError> = try core.RestClient.list(client, path, operation)
+    match got {
+        .Ok(rows) => rows,
+        .Err(error) => fail gh_ado(error),
+    }
+}
+
+priv fn gh_now_checked(hub: Hub, id: u32) -> GhNow needs { core.Web } fails { core.WriteError } {
+    let got: Result<GhNow, core.AdoError> = try gh_now_of(hub.clone(), id)
+    match got {
+        .Ok(now) => now,
+        .Err(error) => fail gh_ado(error),
+    }
+}
+
+priv fn gh_talk_checked(hub: Hub, pr: u32) -> GhTalk needs { core.Web } fails { core.WriteError } {
+    let got: Result<GhTalk, core.AdoError> = try gh_talk_of(hub.clone(), pr)
+    match got {
+        .Ok(talk) => talk,
+        .Err(error) => fail gh_ado(error),
+    }
+}
+
+priv fn gh_checks_checked(hub: Hub, id: u32) -> Vec<core.Check> needs { core.Web } fails { core.WriteError } {
+    let got: Result<(Vec<core.Check>, Vec<str>), core.AdoError> = try gh_checks_of(hub.clone(), id)
+    match got {
+        .Ok(pair) => pair.0,
+        .Err(error) => fail gh_ado(error),
+    }
+}
+
+priv fn gh_own_refusal() -> core.WriteError {
+    gh_refuse("GitHub does not let you vote on your own pull request.")
+}
+
+/// The pull request as it is now. Only an active one can be changed.
+priv fn gh_pull_active(hub: Hub, key: core.PrKey) -> GhNow needs { core.Web } fails { core.WriteError } {
+    let now = gh_now_checked(hub.clone(), key.id)?
+    if now.pr.status != core.PrStatus.Active { fail core.WriteError.from_plan(core.PlanError.PrClosed) }
+    now
+}
+
+/// A change is refused when somebody pushed since the user saw the pull request.
+priv fn gh_same_push(now: GhNow, seen: u32) -> () fails { core.WriteError } {
+    let latest = gh_now_latest(now.clone())
+    if latest != seen {
+        let pushed: Vec<core.Iteration> = []
+        for p in now.pushes {
+            if p.id > seen { pushed.push(p.clone()) }
+        }
+        fail core.WriteError.NewPush(core.NewPush { seen: seen, latest: latest, pushed: pushed })
+    }
+}
+
+/// The state after a change with REST, from its reply.
+priv fn gh_saved_state(key: core.PrKey, saved: std.json.Value) -> core.PrState {
+    let id = match core.number_at(saved.clone(), "/number") {
+        .Some(n) => n,
+        .None => key.id,
+    }
+    let merged = core.bool_at(saved.clone(), "/merged") || !core.text_at(saved.clone(), "/merged_at").is_empty()
+    let state = core.text_at(saved.clone(), "/state")
+    let status = if merged { core.PrStatus.Completed } else if state == "closed" { core.PrStatus.Abandoned } else { core.PrStatus.Active }
+    let by = gh_part(saved.clone(), "/auto_merge/enabled_by")
+    let auto_complete: Option<core.Person> = if by.is_object() { .Some(gh_person(gh_login_of(by))) } else { .None }
+    let merge = match gh_part(saved.clone(), "/mergeable").as_bool() {
+        .Some(true) => "succeeded",
+        .Some(false) => "conflicts",
+        .None => "",
+    }
+    core.PrState {
+        place: key.place.clone(),
+        repo: key.repo.clone(),
+        id: id,
+        status: status,
+        draft: core.bool_at(saved.clone(), "/draft"),
+        auto_complete: auto_complete,
+        merge: merge,
+        url: core.pull_page(key.place.org.clone(), key.place.project.clone(), key.repo.clone(), id),
+    }
+}
+
+/// The state as it was read, for changes whose reply does not have it.
+priv fn gh_read_state(key: core.PrKey, now: GhNow) -> core.PrState {
+    core.PrState {
+        place: key.place.clone(),
+        repo: key.repo.clone(),
+        id: key.id,
+        status: now.pr.status,
+        draft: now.pr.draft,
+        auto_complete: now.extra.auto.clone(),
+        merge: gh_now_merge(now.clone()),
+        url: core.pull_page(key.place.org.clone(), key.place.project.clone(), key.repo.clone(), key.id),
+    }
+}
+
+priv fn gh_check_body(body: str) -> () fails { core.WriteError } {
+    if gh_char_count(body) > gh_text_limit() { fail core.WriteError.from_plan(core.PlanError.LongText(gh_text_limit())) }
+}
+
+priv fn gh_check_note(note: core.Note, review: core.Review) -> () fails { core.WriteError } {
+    if note.text.trim().is_empty() { fail core.WriteError.from_plan(core.PlanError.EmptyText) }
+    gh_check_body(note.text.clone())?
+    let base_from = review.compared_from.clone() ?? 0
+    match note.target.clone() {
+        .Lines { first, last, .. } if first == 0 || last < first => fail core.WriteError.from_plan(core.PlanError.BadValue("the line range")),
+        .Lines { side: .Old, .. } if base_from > 0 => fail gh_refuse("GitHub takes comments on old lines only when all changes are shown. Compare with the base first."),
+        _ => {}
+    }
+}
+
+/// The path of a note, without the slashes in front.
+priv fn gh_note_path(note: core.Note) -> Option<str> {
+    match note.target.clone() {
+        .File(path) => .Some(md_trim_start_set(path, "/")),
+        .Lines { path, .. } => .Some(md_trim_start_set(path, "/")),
+        _ => .None,
+    }
+}
+
+/// The new name of the changed file that has this path, as the old or the new name.
+priv fn gh_named_file(files: [(str, str)], path: str) -> Option<str> {
+    for f in files {
+        if f.1 == path || f.0 == path { return .Some(f.1.clone()) }
+    }
+    .None
+}
+
+priv fn gh_note_named(files: [(str, str)], note: core.Note) -> Option<str> {
+    match gh_note_path(note) {
+        .Some(p) => gh_named_file(files, p),
+        .None => .None,
+    }
+}
+
+/// The changed files: the old and the new name of each.
+priv fn gh_changed_files(hub: Hub, id: u32) -> Vec<(str, str)> needs { core.Web } fails { core.WriteError } {
+    let rows = gh_list_checked(hub.client.clone(), Hub.at(hub.clone(), "/pulls/${id}/files"), "read changed files")?
+    let out: Vec<(str, str)> = []
+    for row in rows {
+        out.push((core.text_at(row.clone(), "/previous_filename"), core.text_at(row.clone(), "/filename")))
+    }
+    out
+}
+
+/// Each comment is sent alone and is visible at once. The answer is the number of its thread.
+priv fn gh_send_note(hub: Hub, pr: u32, head: str, note: core.Note, path: Option<str>) -> u32 needs { core.Web } fails { core.WriteError } {
+    let words = with_logins(note.text.clone())
+    let general = match note.target.clone() {
+        .Pr => true,
+        .Reply(id) => id == gh_conversation_id(),
+        _ => false,
+    }
+    if general {
+        let body = core.json_object_of(["body"], [gh_text_value(words.clone())])
+        let _posted = gh_send_json(hub.client.clone(), core.Method.Post, Hub.at(hub.clone(), "/issues/${pr}/comments"), .Some(body), "comment on pull request")?
+        return gh_conversation_id()
+    }
+    let comments = Hub.at(hub.clone(), "/pulls/${pr}/comments")
+    match note.target.clone() {
+        .Reply(thread) => {
+            let (root, _status) = gh_thread_root(hub.clone(), pr, thread)?
+            let replies = "${comments}/${root.comment}/replies"
+            let _posted = gh_send_json(hub.client.clone(), core.Method.Post, replies, .Some(core.json_object_of(["body"], [gh_text_value(words.clone())])), "reply to thread")?
+            return thread
+        }
+        _ => {}
+    }
+    let pairs: Vec<(str, std.json.Value)> = []
+    pairs.push(("body", gh_text_value(words.clone())))
+    pairs.push(("commit_id", gh_text_value(head.clone())))
+    let path_value = match path {
+        .Some(p) => gh_text_value(p.clone()),
+        .None => std.json.Value.Null,
+    }
+    pairs.push(("path", path_value))
+    match note.target.clone() {
+        .Lines { side, first, last, .. } => {
+            let side_name = if side == core.Side.Old { "LEFT" } else { "RIGHT" }
+            pairs = gh_put(pairs, "line", std.json.Value.from_u64(last.to_u64()))
+            pairs = gh_put(pairs, "side", gh_text_value(side_name))
+            if first < last {
+                pairs = gh_put(pairs, "start_line", std.json.Value.from_u64(first.to_u64()))
+                pairs = gh_put(pairs, "start_side", gh_text_value(side_name))
+            }
+        }
+        _ => {
+            pairs = gh_put(pairs, "subject_type", gh_text_value("file"))
+        }
+    }
+    let saved = gh_send_json(hub.client.clone(), core.Method.Post, comments, .Some(gh_object(pairs)), "add review comment")?
+    match gh_whole(saved, "/id") {
+        .Some(n) => gh_fold(n),
+        .None => 0,
+    }
+}
+
+priv fn gh_said(c: core.PrComment, words: str) -> bool {
+    c.mine && c.body.trim() == words.trim()
+}
+
+/// Whether a thread is the one that a note made. A note made alone is the first comment of its thread.
+priv fn gh_thread_is_note(t: core.PrThread, note: core.Note, path: Option<str>, words: str) -> bool {
+    let any_said = false
+    for c in t.comments.clone() {
+        if gh_said(c, words) { any_said = true }
+    }
+    let first_said = t.comments.len() > 0 && gh_said(t.comments[0].clone(), words.clone())
+    match note.target.clone() {
+        .Pr => t.id == gh_conversation_id() && any_said,
+        .Reply(id) => t.id == id && any_said,
+        .File(_) => t.last.is_none() && t.path == path && first_said,
+        .Lines { side, first, last, .. } => t.side == side && t.first == Option.Some(first) && t.last == Option.Some(last) && t.path == path && first_said,
+    }
+}
+
+/// A comment whose result was not known: it is there when you said these words in this place.
+priv fn gh_find_note(hub: Hub, pr: u32, note: core.Note, path: Option<str>) -> Option<u32> needs { core.Web } fails { core.WriteError } {
+    let talk = gh_talk_checked(hub.clone(), pr)?
+    let words = with_logins(note.text.clone())
+    for t in talk.threads {
+        if gh_thread_is_note(t.clone(), note, path, words) { return .Some(t.id) }
+    }
+    .None
+}
+
+/// The first comment of a thread, by the number that the app has for it.
+priv fn gh_thread_root(hub: Hub, pr: u32, thread: u32) -> (GhRoot, core.ThreadStatus) needs { core.Web } fails { core.WriteError } {
+    let talk = gh_talk_checked(hub.clone(), pr)?
+    let same: Vec<GhRoot> = []
+    for r in talk.roots {
+        if r.thread == thread { same.push(r.clone()) }
+    }
+    if same.len() != 1 { fail gh_refuse("the thread is not on the pull request any more. Read it again.") }
+    let status = core.ThreadStatus.Active
+    let seen_thread = false
+    for t in talk.threads {
+        if !seen_thread && t.id == thread {
+            status = t.status
+            seen_thread = true
+        }
+    }
+    (same[0].clone(), status)
+}
+
+priv fn gh_is_my_review(hub: Hub, r: std.json.Value) -> bool {
+    hub.is_me(gh_login_of(gh_part(r.clone(), "/user"))) && gh_vote(core.text_at(r.clone(), "/state")) != core.Vote.NoVote
+}
+
+/// Sends the vote. A vote of no vote takes back the last vote of the account.
+priv fn gh_cast(hub: Hub, id: u32, now: GhNow, wanted: core.Vote) -> core.Vote needs { core.Web } fails { core.WriteError } {
+    if hub.is_me(now.extra.creator.clone()) { fail gh_own_refusal() }
+    let reviews = Hub.at(hub.clone(), "/pulls/${id}/reviews")
+    if wanted == core.Vote.NoVote {
+        let all = gh_list_checked(hub.client.clone(), reviews.clone(), "read reviews")?
+        let last: Option<u64> = .None
+        for r in all {
+            if gh_is_my_review(hub, r.clone()) {
+                let rid = gh_part(r.clone(), "/id")
+                last = rid.as_u64()
+            }
+        }
+        let number = match last {
+            .Some(n) => n,
+            .None => fail core.WriteError.from_plan(core.PlanError.NoChanges),
+        }
+        let body = core.json_object_of(["message", "event"], [gh_text_value("The reviewer took the vote back."), gh_text_value("DISMISS")])
+        let _dismissed = gh_send_json(hub.client.clone(), core.Method.Put, "${reviews}/${number}/dismissals", .Some(body), "take back the vote")?
+        return core.Vote.NoVote
+    }
+    let event = match wanted {
+        .Approved => "APPROVE",
+        .ApprovedWithSuggestions => "APPROVE",
+        .Waiting => "REQUEST_CHANGES",
+        .Rejected => "REQUEST_CHANGES",
+        .NoVote => "REQUEST_CHANGES",
+    }
+    let pairs: Vec<(str, std.json.Value)> = []
+    pairs.push(("commit_id", gh_text_value(now.extra.head.clone())))
+    pairs.push(("event", gh_text_value(event)))
+    if event == "REQUEST_CHANGES" {
+        // GitHub does not take this vote without words.
+        pairs = gh_put(pairs, "body", gh_text_value("Changes are needed. See the comments."))
+    }
+    let saved = gh_send_json(hub.client.clone(), core.Method.Post, reviews, .Some(gh_object(pairs)), "vote on pull request")?
+    let state = core.text_at(saved, "/state")
+    if state.is_empty() { wanted } else { gh_vote(state) }
+}
+
+/// The vote again, after the pull request is read once more.
+priv fn gh_vote_again(hub: Hub, key: core.PrKey, seen: u32, wanted: core.Vote) -> core.Vote needs { core.Web } fails { core.WriteError } {
+    let now = gh_pull_active(hub.clone(), key.clone())?
+    gh_same_push(now.clone(), seen)?
+    gh_cast(hub, key.id, now, wanted)?
+}
+
+/// The row of the vote in a review. A vote that is already done is not sent again.
+priv fn gh_review_vote_row(hub: Hub, key: core.PrKey, seen: u32, before_vote: Option<core.Row<core.Vote>>, wanted: core.Vote, notes: [core.Row<u32>]) -> core.Row<core.Vote> needs { core.Web } {
+    let same = match before_vote {
+        .Some(.Done(v)) => v == wanted,
+        _ => false,
+    }
+    if same { return core.Row.Done(wanted) }
+    let pending = false
+    for n in notes {
+        if !(n is .Done(_)) { pending = true }
+    }
+    if pending { return core.Row.NotSent }
+    let got: Result<core.Vote, core.WriteError> = try gh_vote_again(hub, key, seen, wanted)
+    match got {
+        .Ok(v) => core.Row.Done(v),
+        .Err(error) => {
+            if core.WriteError.unsure(error.clone()) { core.Row.Unsure(error) } else { core.Row.Failed(error) }
+        }
+    }
+}
+
+pub fn gh_pull_vote(found: core.Import, key: core.PrKey, seen: u32, wanted: core.Vote) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let hub = gh_pen(found, key.place.clone(), true)?
+    let now = gh_pull_active(hub.clone(), key.clone())?
+    gh_same_push(now.clone(), seen)?
+    core.Receipt.Vote(gh_cast(hub, key.id, now, wanted)?)
+}
+
+/// A review: the notes in order, then the vote. Each part gives its own row.
+pub fn gh_pull_review(found: core.Import, review: core.Review) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    if review.notes.is_empty() && review.vote.is_none() { fail core.WriteError.from_plan(core.PlanError.NoChanges) }
+    for note in review.notes {
+        gh_check_note(note, review)?
+    }
+    let hub = gh_pen(found, review.pr.place.clone(), true)?
+    let now = gh_pull_active(hub.clone(), review.pr.clone())?
+    gh_same_push(now.clone(), review.seen)?
+    let voting = (review.vote.clone() ?? core.Vote.NoVote) != core.Vote.NoVote
+    if voting && hub.is_me(now.extra.creator.clone()) { fail gh_own_refusal() }
+    let listing = false
+    for note in review.notes {
+        if gh_note_path(note.clone()).is_some() { listing = true }
+    }
+    let files: Vec<(str, str)> = []
+    if listing { files = gh_changed_files(hub.clone(), review.pr.id)? }
+    for note in review.notes {
+        match gh_note_path(note.clone()) {
+            .Some(p) => {
+                if gh_named_file(files.clone(), p.clone()).is_none() { fail core.WriteError.from_plan(core.PlanError.NoFile(p)) }
+            }
+            .None => {}
+        }
+    }
+    let before_notes: Vec<core.Row<u32>> = match review.before.clone() {
+        .Some(b) => b.notes,
+        .None => [],
+    }
+    let before_vote: Option<core.Row<core.Vote>> = match review.before.clone() {
+        .Some(b) => b.vote,
+        .None => .None,
+    }
+    let head = now.extra.head.clone()
+    let notes = core.each(review.notes.clone(), before_notes, { note => try gh_find_note(hub.clone(), review.pr.id, note.clone(), gh_note_named(files.clone(), note.clone())) }, { note => try gh_send_note(hub.clone(), review.pr.id, head.clone(), note.clone(), gh_note_named(files.clone(), note.clone())) })?
+    let vote: Option<core.Row<core.Vote>> = match review.vote.clone() {
+        .Some(wanted) => .Some(gh_review_vote_row(hub.clone(), review.pr.clone(), review.seen, before_vote, wanted, notes.clone())),
+        .None => .None,
+    }
+    core.Receipt.Review(core.ReviewReport { notes: notes, vote: vote })
+}
+
+/// Resolves or reopens a thread of the files. The conversation has no such state.
+pub fn gh_pull_thread(found: core.Import, key: core.PrKey, id: u32, wanted: core.ThreadStatus) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    if id == gh_conversation_id() { fail gh_refuse("GitHub cannot resolve the conversation of a pull request, only threads in the files.") }
+    let hub = gh_pen(found, key.place.clone(), true)?
+    let (root, old) = gh_thread_root(hub.clone(), key.id, id)?
+    let unresolve = wanted == core.ThreadStatus.Active || wanted == core.ThreadStatus.Pending
+    let goal = if unresolve { core.ThreadStatus.Active } else { core.ThreadStatus.Fixed }
+    if old != goal {
+        let name = if unresolve { "unresolveReviewThread" } else { "resolveReviewThread" }
+        let kind = if unresolve { "UnresolveReviewThread" } else { "ResolveReviewThread" }
+        let mutation = "mutation($$input:${kind}Input!){${name}(input:$$input){thread{isResolved}}}"
+        let input = core.json_object_of(["threadId"], [gh_text_value(root.node.clone())])
+        let _changed = gh_pull_change(hub.clone(), mutation, input, "set thread status")?
+    }
+    core.Receipt.Thread(goal)
+}
+
+/// A GraphQL change of the pull request. It is sent once.
+priv fn gh_pull_change(hub: Hub, mutation: str, move input: std.json.Value, operation: str) -> std.json.Value needs { core.Web } fails { core.WriteError } {
+    let got: Result<std.json.Value, core.AdoError> = try Hub.change(hub, mutation, move input, operation)
+    match got {
+        .Ok(v) => v,
+        .Err(error) => fail gh_ado(error),
+    }
+}
+
+/// The line that GitHub needs in the description to close an issue.
+priv fn gh_closes_line(key_org: str, spot: core.Spot) -> str {
+    if core.same_text(spot.place.org.clone(), key_org) { "Closes #${spot.id}" } else { "Closes ${core.bare(spot.place.org.clone())}#${spot.id}" }
+}
+
+priv fn gh_closing_verb(verb: str) -> bool {
+    verb == "close" || verb == "closes" || verb == "closed" || verb == "fix" || verb == "fixes" || verb == "fixed" || verb == "resolve" || verb == "resolves" || verb == "resolved"
+}
+
+/// The issue that a line of the description closes, when the line says nothing else. The target is in lower case.
+priv fn gh_closing_line(line: str) -> Option<str> {
+    let parts = md_words(md_trim_start_set(line.trim(), "-*"))
+    if parts.len() != 2 { return .None }
+    let verb = md_trim_end_set(parts[0].clone(), ":").lower()
+    let target = md_trim_end_set(parts[1].clone(), ".").lower()
+    if gh_closing_verb(verb) && target.contains("#") { .Some(target) } else { .None }
+}
+
+priv fn gh_is_closing_of(line: str, target: str, long: str) -> bool {
+    match gh_closing_line(line) {
+        .Some(t) => t == target || t == long,
+        .None => false,
+    }
+}
+
+/// The description with the line at its end, and a blank line before it unless the lines close issues.
+priv fn gh_with_line(body: str, line: str) -> str {
+    let text = body.trim_end()
+    if text.is_empty() { return line.clone() }
+    let lines = text.lines()
+    let last = lines[lines.len() - 1].clone()
+    let gap = if gh_closing_line(last).is_some() { "\n" } else { "\n\n" }
+    "${text}${gap}${line}"
+}
+
+/// The name of a branch, without the prefix of the full name.
+priv fn gh_branch_name(name: str) -> str {
+    let rest = name.trim().clone()
+    while rest.starts_with("refs/heads/") {
+        let next = rest[11..rest.len()].clone()
+        rest = next
+    }
+    rest
+}
+
+priv struct GhLinkJob {
+    pub spot: core.Spot
+    pub add: bool
+}
+
+/// Nothing is lost for a link: to send it again changes nothing when it is there.
+priv fn gh_link_lost(job: GhLinkJob) -> Result<Option<u32>, core.WriteError> {
+    let none: Option<u32> = .None
+    .Ok(none)
+}
+
+/// Adds or removes the line that closes an issue in the description of the pull request.
+priv fn gh_link_send(hub: Hub, key: core.PrKey, spot: core.Spot, add: bool) -> u32 needs { core.Web } fails { core.WriteError } {
+    let now = gh_pull_active(hub.clone(), key.clone())?
+    let line = gh_closes_line(key.place.org.clone(), spot.clone())
+    let target = line[7..line.len()].lower()
+    let long = "${core.bare(spot.place.org.clone())}#${spot.id}".lower()
+    let body = gh_now_body(now.clone())
+    let new_body = body.clone()
+    if add {
+        for l in body.lines() {
+            if gh_is_closing_of(l.clone(), target, long) { return spot.id }
+        }
+        new_body = gh_with_line(body.clone(), line.clone())
+    } else {
+        let listed = false
+        for l in body.lines() {
+            if gh_is_closing_of(l.clone(), target, long) { listed = true }
+        }
+        if !listed { fail gh_refuse("the description of the pull request has no line \"${line}\". Remove the link on GitHub, or change the description.") }
+        let kept: Vec<str> = []
+        for l in body.lines() {
+            if !gh_is_closing_of(l.clone(), target, long) { kept.push(l.clone()) }
+        }
+        new_body = std.text.join(kept, "\n").trim_end().clone()
+    }
+    gh_check_body(new_body.clone())?
+    let path = Hub.at(hub.clone(), "/pulls/${key.id}")
+    let _linked = gh_send_json(hub.client.clone(), core.Method.Patch, path, .Some(core.json_object_of(["body"], [gh_text_value(new_body)])), "link issues")?
+    spot.id
+}
+
+/// GitHub links an issue by the words "Closes #12" in the description of the pull request.
+pub fn gh_pull_links(found: core.Import, key: core.PrKey, add: [core.Spot], remove: [core.Spot], before: [core.Row<u32>]) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    if add.is_empty() && remove.is_empty() { fail core.WriteError.from_plan(core.PlanError.NoChanges) }
+    let hub = gh_pen(found, key.place.clone(), true)?
+    let work: Vec<GhLinkJob> = []
+    for s in add {
+        work.push(GhLinkJob { spot: s.clone(), add: true })
+    }
+    for s in remove {
+        work.push(GhLinkJob { spot: s.clone(), add: false })
+    }
+    let rows = core.each(work, before.to_vec(), { job => gh_link_lost(job.clone()) }, { job => try gh_link_send(hub.clone(), key.clone(), job.spot.clone(), job.add) })?
+    core.Receipt.Links(rows)
+}
+
+/// The reviewer as the body of the request: by unique name, or a team by its short name.
+priv fn gh_reviewer_pairs(person: core.Person) -> Vec<(str, std.json.Value)> fails { core.WriteError } {
+    let out: Vec<(str, std.json.Value)> = []
+    if person.unique.trim().is_empty() {
+        // A team has only the short name from the page of the pull request.
+        if person.id.trim().is_empty() || person.id == "team" {
+            fail core.WriteError.from_plan(core.PlanError.UnknownPerson(person.name.clone()))
+        }
+        out.push(("team_reviewers", core.json_text_list([person.id.clone()])))
+        return out
+    }
+    out.push(("reviewers", core.json_text_list([person.unique.clone()])))
+    out
+}
+
+pub fn gh_pull_create(found: core.Import, new: core.NewPr) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    core.check_title(new.title.clone()) catch { e => fail core.WriteError.from_plan(e) }
+    let source = gh_branch_name(new.source.clone())
+    let target = gh_branch_name(new.target.clone())
+    if source.is_empty() || target.is_empty() || source == target {
+        fail core.WriteError.from_plan(core.PlanError.BadValue("the branch"))
+    }
+    let hub = gh_pen(found, new.place.clone(), true)?
+    for r in new.reviewers.clone() {
+        if hub.is_me(r.0.unique.clone()) { fail gh_refuse("GitHub does not let you review your own pull request.") }
+    }
+    let people: Vec<str> = []
+    for r in new.reviewers.clone() {
+        let _checked = gh_reviewer_pairs(r.0.clone())?
+        people.push(r.0.unique.clone())
+    }
+    let key = core.PrKey { place: new.place.clone(), repo: new.repo.clone(), id: 0 }
+    let words = with_logins(new.description.clone())
+    for id in new.items.clone() {
+        words = gh_with_line(words.clone(), gh_closes_line(new.place.org, core.Spot { place: new.place.clone(), id: id }))
+    }
+    gh_check_body(words.clone())?
+    let body = core.json_object_of(["title", "head", "base", "body", "draft"], [gh_text_value(new.title.trim()), gh_text_value(source.clone()), gh_text_value(target.clone()), gh_text_value(words.clone()), std.json.Value.Bool { value: new.draft }])
+    let saved = gh_send_json(hub.client.clone(), core.Method.Post, Hub.at(hub.clone(), "/pulls"), .Some(body), "create pull request")?
+    let state = gh_saved_state(key, saved)
+    if state.id == 0 {
+        let error = core.RestClient.error(hub.client.clone(), core.ErrorKind.Unexpected, "create pull request", "the reply has no number")
+        fail hub.half(error, "The pull request can be there.")
+    }
+    if !people.is_empty() {
+        let path = Hub.at(hub.clone(), "/pulls/${state.id}/requested_reviewers")
+        let reviewers = core.json_object_of(["reviewers"], [core.json_text_list(people)])
+        let asked: Result<std.json.Value, core.AdoError> = try core.RestClient.write(hub.client.clone(), core.Method.Post, path, .Some(reviewers), "ask for reviews")
+        match asked {
+            .Ok(_) => {}
+            .Err(error) => fail hub.half(error, "Pull request ${state.id} is made."),
+        }
+    }
+    core.Receipt.Pr(state)
+}
+
+priv fn gh_set_draft(hub: Hub, now: GhNow, draft: bool) -> () needs { core.Web } fails { core.AdoError } {
+    let kind = if draft { "ConvertPullRequestToDraft" } else { "MarkPullRequestReadyForReview" }
+    let name = if draft { "convertPullRequestToDraft" } else { "markPullRequestReadyForReview" }
+    let mutation = "mutation($$input:${kind}Input!){${name}(input:$$input){pullRequest{isDraft}}}"
+    let input = core.json_object_of(["pullRequestId"], [gh_text_value(core.text_at(now.node.clone(), "/id"))])
+    let _changed = Hub.change(hub, mutation, input, "change draft")?
+}
+
+/// The title, the description, the target and the draft state. Each part that the user saw must still be there.
+pub fn gh_pull_edit(found: core.Import, key: core.PrKey, edit: core.PrEdit) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    if edit.title is .Some(swap) {
+        core.check_title(swap.new.clone()) catch { e => fail core.WriteError.from_plan(e) }
+    }
+    if edit.description is .Some(text) {
+        gh_check_body(text.new.clone())?
+    }
+    let hub = gh_pen(found, key.place.clone(), true)?
+    let now = gh_pull_active(hub.clone(), key.clone())?
+    let pairs: Vec<(str, std.json.Value)> = []
+    if edit.title is .Some(swap) {
+        if now.pr.title != swap.old { fail core.WriteError.from_plan(core.PlanError.Changed("title")) }
+        pairs.push(("title", gh_text_value(swap.new.trim())))
+    }
+    if edit.description is .Some(swap) {
+        if gh_now_body(now.clone()) != swap.old.replace("\r\n", "\n") { fail core.WriteError.from_plan(core.PlanError.Changed("description")) }
+        pairs.push(("body", gh_text_value(with_logins(swap.new.clone()))))
+    }
+    if edit.target is .Some(swap) {
+        if now.pr.target_branch != gh_branch_name(swap.old.clone()) { fail core.WriteError.from_plan(core.PlanError.Changed("target branch")) }
+        pairs.push(("base", gh_text_value(gh_branch_name(swap.new.clone()))))
+    }
+    let draft: Option<bool> = match edit.draft.clone() {
+        .Some(d) => {
+            if d != now.pr.draft { .Some(d) } else { .None }
+        }
+        .None => .None,
+    }
+    if pairs.is_empty() && draft.is_none() { fail core.WriteError.from_plan(core.PlanError.NoChanges) }
+    let saved = !pairs.is_empty()
+    let state = gh_read_state(key.clone(), now.clone())
+    if saved {
+        let path = Hub.at(hub.clone(), "/pulls/${key.id}")
+        let value = gh_send_json(hub.client.clone(), core.Method.Patch, path, .Some(gh_object(pairs)), "edit pull request")?
+        state = gh_saved_state(key.clone(), value)
+    }
+    if draft is .Some(d) {
+        let drafted: Result<(), core.AdoError> = try gh_set_draft(hub.clone(), now.clone(), d)
+        match drafted {
+            .Ok(_) => {}
+            .Err(error) => {
+                if saved { fail hub.half(error.clone(), "The text is saved.") }
+                fail core.WriteError.from_ado(error)
+            }
+        }
+        state.draft = d
+    }
+    core.Receipt.Pr(state)
+}
+
+/// GitHub has no optional reviewers: everyone who is asked shows as asked.
+pub fn gh_pull_add_reviewer(found: core.Import, key: core.PrKey, person: core.Person) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let pairs = gh_reviewer_pairs(person.clone())?
+    let hub = gh_pen(found, key.place.clone(), true)?
+    let now = gh_pull_active(hub.clone(), key.clone())?
+    if core.same_text(person.unique.clone(), now.extra.creator.clone()) {
+        fail gh_refuse("GitHub does not let the author review the pull request.")
+    }
+    for r in now.extra.reviewers.clone() {
+        if r.required && core.same_text(r.person.id.clone(), person.unique) { fail core.WriteError.from_plan(core.PlanError.NoChanges) }
+    }
+    let path = Hub.at(hub.clone(), "/pulls/${key.id}/requested_reviewers")
+    let _added = gh_send_json(hub.client.clone(), core.Method.Post, path, .Some(gh_object(pairs)), "add reviewer")?
+    core.Receipt.Pr(gh_read_state(key.clone(), now))
+}
+
+pub fn gh_pull_remove_reviewer(found: core.Import, key: core.PrKey, person: core.Person) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let pairs = gh_reviewer_pairs(person.clone())?
+    let hub = gh_pen(found, key.place.clone(), true)?
+    let now = gh_pull_active(hub.clone(), key.clone())?
+    let is_team = person.unique.trim().is_empty()
+    let row: Option<core.Reviewer> = .None
+    for r in now.extra.reviewers.clone() {
+        let same = if is_team { r.person.id == "team" } else { core.same_text(r.person.id.clone(), person.unique) }
+        if row.is_none() && same { row = .Some(r.clone()) }
+    }
+    let reviewer_row = match row {
+        .Some(r) => r,
+        .None => fail core.WriteError.from_plan(core.PlanError.NoChanges),
+    }
+    if !reviewer_row.required { fail gh_refuse("${person.name} gave a review already, and GitHub keeps it.") }
+    // GitHub asks for the list of people also when there are only teams.
+    let body = if is_team {
+        let none: Vec<str> = []
+        gh_put(pairs, "reviewers", core.json_text_list(none))
+    } else {
+        pairs
+    }
+    let path = Hub.at(hub.clone(), "/pulls/${key.id}/requested_reviewers")
+    let _removed = gh_send_json(hub.client.clone(), core.Method.Delete, path, .Some(gh_object(body)), "remove reviewer")?
+    core.Receipt.Pr(gh_read_state(key.clone(), now))
+}
+
+priv fn gh_merge_method(strategy: core.MergeStrategy) -> Option<str> {
+    match strategy {
+        .NoFastForward => .Some("merge"),
+        .Squash => .Some("squash"),
+        .Rebase => .Some("rebase"),
+        .RebaseMerge => .None,
+    }
+}
+
+/// The first line and the rest of the message of the merge commit.
+priv fn gh_merge_message(options: core.MergeOptions) -> Option<(str, str)> {
+    let .Some(raw) = options.message.clone() else { return .None }
+    let words = raw.trim()
+    if words.is_empty() || options.strategy == core.MergeStrategy.Rebase { return .None }
+    let parts = words.split("\n")
+    let title = parts[0].trim().clone()
+    let rest_lines: Vec<str> = []
+    let k: u64 = 1
+    while k < parts.len() {
+        rest_lines.push(parts[k].clone())
+        k += 1
+    }
+    let rest = std.text.join(rest_lines, "\n").trim().clone()
+    .Some((title, rest))
+}
+
+/// Checks that the merge can go on, and gives the name of the merge method.
+priv fn gh_merge_ready(hub: Hub, now: GhNow, seen: u32, wanted: core.MergeOptions) -> str fails { core.WriteError } {
+    if now.pr.draft { fail core.WriteError.from_plan(core.PlanError.PrDraft) }
+    gh_same_push(now.clone(), seen)?
+    let offered = gh_now_strategies(now.clone()).contains(wanted.strategy)
+    let picked: Option<str> = if offered { gh_merge_method(wanted.strategy) } else { .None }
+    let method = match picked {
+        .Some(m) => m,
+        .None => fail core.WriteError.from_plan(core.PlanError.Strategy(wanted.strategy)),
+    }
+    let issues = core.list_at(now.node.clone(), "/closingIssuesReferences/nodes").len()
+    if !wanted.close_items && issues > 0 && now.pr.target_branch == core.text_at(now.repo.clone(), "/defaultBranchRef/name") {
+        fail gh_refuse("GitHub closes the linked issues at this merge. Remove the links first, or allow it.")
+    }
+    if wanted.delete_source && !core.same_text(core.text_at(now.node.clone(), "/headRepository/nameWithOwner"), core.bare(hub.connection.org.clone())) {
+        fail gh_refuse("the source branch is in another repository, so it cannot be deleted here. Turn that off.")
+    }
+    method
+}
+
+priv fn gh_cleans_up(now: GhNow) -> bool {
+    core.bool_at(now.repo.clone(), "/deleteBranchOnMerge")
+}
+
+/// The merge now, with the commit of the head that the user saw. Then the source branch can go.
+priv fn gh_complete(hub: Hub, key: core.PrKey, seen: u32, options: core.MergeOptions) -> core.PrState needs { core.Web } fails { core.WriteError } {
+    let now = gh_pull_active(hub.clone(), key.clone())?
+    let method = gh_merge_ready(hub.clone(), now.clone(), seen, options.clone())?
+    if now.pr.conflicts { fail core.WriteError.from_plan(core.PlanError.PrConflict) }
+    let checks = gh_checks_checked(hub.clone(), key.id)?
+    let waiting: Vec<core.Check> = []
+    for c in checks {
+        if c.blocking && !c.passes() { waiting.push(c.clone()) }
+    }
+    if !waiting.is_empty() { fail core.WriteError.Policy(waiting) }
+    // With the commit, GitHub refuses the merge when somebody pushed in this moment.
+    let pairs: Vec<(str, std.json.Value)> = []
+    pairs.push(("sha", gh_text_value(now.extra.head.clone())))
+    pairs.push(("merge_method", gh_text_value(method)))
+    match gh_merge_message(options.clone()) {
+        .Some((title, rest)) => {
+            pairs = gh_put(pairs, "commit_title", gh_text_value(title))
+            pairs = gh_put(pairs, "commit_message", gh_text_value(rest))
+        }
+        .None => {}
+    }
+    let path = Hub.at(hub.clone(), "/pulls/${key.id}/merge")
+    let _merged = gh_send_json(hub.client.clone(), core.Method.Put, path, .Some(gh_object(pairs)), "complete pull request")?
+    if options.delete_source && !gh_cleans_up(now.clone()) {
+        let ref_path = Hub.at(hub.clone(), "/git/refs/heads/${gh_branch_path(now.pr.source_branch.clone())}")
+        let gone: Result<std.json.Value, core.AdoError> = try core.RestClient.write(hub.client.clone(), core.Method.Delete, ref_path, .None, "delete source branch")
+        match gone {
+            .Ok(_) => {}
+            .Err(error) => fail hub.half(error, "The pull request is merged."),
+        }
+    }
+    let base = gh_read_state(key.clone(), now.clone())
+    core.PrState { status: core.PrStatus.Completed, auto_complete: .None, merge: "succeeded", ..base }
+}
+
+/// Turns on the automatic merge: GitHub merges when the checks pass.
+priv fn gh_auto_complete(hub: Hub, key: core.PrKey, seen: u32, options: core.MergeOptions) -> core.PrState needs { core.Web } fails { core.WriteError } {
+    let now = gh_pull_active(hub.clone(), key.clone())?
+    let method = gh_merge_ready(hub.clone(), now.clone(), seen, options.clone())?
+    if options.delete_source && !gh_cleans_up(now.clone()) {
+        fail gh_refuse("GitHub deletes the branch after an automatic merge only when the repository is set so. Turn that off.")
+    }
+    let pairs: Vec<(str, std.json.Value)> = []
+    pairs.push(("pullRequestId", gh_text_value(core.text_at(now.node.clone(), "/id"))))
+    pairs.push(("mergeMethod", gh_text_value(method.upper())))
+    pairs.push(("expectedHeadOid", gh_text_value(now.extra.head.clone())))
+    match gh_merge_message(options.clone()) {
+        .Some((title, rest)) => {
+            pairs = gh_put(pairs, "commitHeadline", gh_text_value(title))
+            pairs = gh_put(pairs, "commitBody", gh_text_value(rest))
+        }
+        .None => {}
+    }
+    let mutation = "mutation($$input:EnablePullRequestAutoMergeInput!){enablePullRequestAutoMerge(input:$$input){pullRequest{autoMergeRequest{enabledBy{login}}}}}"
+    let _enabled = gh_pull_change(hub.clone(), mutation, gh_object(pairs), "set auto-complete")?
+    let base = gh_read_state(key.clone(), now.clone())
+    core.PrState { auto_complete: .Some(gh_person(hub.login.clone())), ..base }
+}
+
+priv fn gh_set_state(hub: Hub, key: core.PrKey, state: str, operation: str) -> core.PrState needs { core.Web } fails { core.WriteError } {
+    let body = core.json_object_of(["state"], [gh_text_value(state)])
+    let path = Hub.at(hub.clone(), "/pulls/${key.id}")
+    let saved = gh_send_json(hub.client.clone(), core.Method.Patch, path, .Some(body), operation)?
+    gh_saved_state(key.clone(), saved)
+}
+
+/// Merges, turns on the automatic merge, takes it back, closes or reopens the pull request.
+pub fn gh_pull_finish(found: core.Import, key: core.PrKey, how: core.Finish) -> core.Receipt needs { core.Web } fails { core.WriteError } {
+    let hub = gh_pen(found, key.place.clone(), true)?
+    let state = match how {
+        .Complete { seen, options } => gh_complete(hub.clone(), key.clone(), seen, options)?,
+        .AutoComplete { seen, options } => gh_auto_complete(hub.clone(), key.clone(), seen, options)?,
+        .CancelAutoComplete => {
+            let now = gh_pull_active(hub.clone(), key.clone())?
+            let input = core.json_object_of(["pullRequestId"], [gh_text_value(core.text_at(now.node.clone(), "/id"))])
+            let cancel = "mutation($$input:DisablePullRequestAutoMergeInput!){disablePullRequestAutoMerge(input:$$input){pullRequest{number}}}"
+            let _cancelled = gh_pull_change(hub.clone(), cancel, input, "cancel auto-complete")?
+            let base = gh_read_state(key.clone(), now.clone())
+            core.PrState { auto_complete: .None, ..base }
+        }
+        .Abandon => {
+            let _active = gh_pull_active(hub.clone(), key.clone())?
+            gh_set_state(hub.clone(), key.clone(), "closed", "close pull request")?
+        }
+        .Reactivate => {
+            let now = gh_now_checked(hub.clone(), key.id)?
+            if now.pr.status != core.PrStatus.Abandoned { fail core.WriteError.from_plan(core.PlanError.PrClosed) }
+            gh_set_state(hub.clone(), key.clone(), "open", "reopen pull request")?
+        }
+    }
+    core.Receipt.Pr(state)
+}

@@ -1,0 +1,435 @@
+/// The edit operations of a rich text and its undo history: typing, Enter and Shift+Enter, Backspace and
+/// Delete, caret movement, selection, the inline formats, the line kinds, list indent, and undo and redo.
+/// Every operation works on one RichDoc in place. An operation that changes text first records the
+/// state before the change (RichDoc.record), which opens a new undo step or joins the open one the way
+/// the rune editor's run table does: typed text joins typed text, deletions join deletions, and any
+/// other edit is a step of its own. A caret move closes the open step.
+namespace kit
+
+pub const RICH_RUN_CLOSED: u8 = 0
+pub const RICH_RUN_INSERTING: u8 = 1
+pub const RICH_RUN_DELETING: u8 = 2
+pub const RICH_EDIT_TEXT: u8 = 1
+pub const RICH_EDIT_LINE: u8 = 2
+pub const RICH_EDIT_DELETE: u8 = 3
+pub const RICH_EDIT_OTHER: u8 = 5
+
+/// An inline format. `Link` and `Color` with an empty value remove the link or the colour.
+@derive(Eq, Show)
+pub enum RichFormat { Bold, Italic, Underline, Strike, Code, Link { href: str }, Color { hex: str } }
+
+/// Whether an edit of kind `edit` opens a new undo step, and the run after it. Follows the rune run table.
+fn rich_run_step(run: u8, edit: u8) -> (bool, u8) {
+    if edit == kit.RICH_EDIT_OTHER { return (true, kit.RICH_RUN_CLOSED) }
+    if edit == kit.RICH_EDIT_DELETE {
+        if run == kit.RICH_RUN_DELETING { return (false, kit.RICH_RUN_DELETING) }
+        return (true, kit.RICH_RUN_DELETING)
+    }
+    if run == kit.RICH_RUN_CLOSED { return (true, kit.RICH_RUN_INSERTING) }
+    (false, kit.RICH_RUN_INSERTING)
+}
+
+/// Records the state before an edit of kind `edit` (one of the RICH_EDIT codes). `into_empty` is set when
+/// typed text lands in an empty document: that first character is a step of its own. Clears the redo steps.
+pub fn RichDoc.record(mut d: kit.RichDoc, edit: u8, into_empty: bool) {
+    let step = rich_run_step(d.run, edit)
+    let next = step.1
+    if step.0 {
+        d.undo.push(kit.RichSnap { blocks: d.blocks.clone(), anchor: d.anchor, focus: d.focus })
+        d.redo = Vec.new()
+        if d.undo.len() > 128 { d.undo.drop_front(1) }
+    }
+    if edit == kit.RICH_EDIT_TEXT && into_empty { next = kit.RICH_RUN_CLOSED }
+    d.run = next
+}
+
+/// Puts the caret at `anchor` and `focus` (clamped) and ends the armed style. The undo run is left as it is:
+/// an edit moves the caret through here and must keep its step open.
+fn rich_put(mut d: kit.RichDoc, anchor: kit.RichPos, focus: kit.RichPos) {
+    let a = kit.rich_clamp(d, anchor)
+    let f = kit.rich_clamp(d, focus)
+    d.anchor = a
+    d.focus = f
+    d.column = f.at
+    d.armed = false
+}
+
+/// A caret move by the user: as rich_put, and it ends the open undo step.
+fn rich_place(mut d: kit.RichDoc, anchor: kit.RichPos, focus: kit.RichPos) {
+    rich_put(mut d, anchor, focus)
+    d.run = kit.RICH_RUN_CLOSED
+}
+
+/// The caret collapsed at `p` after an edit (the undo step stays open).
+fn rich_caret(mut d: kit.RichDoc, p: kit.RichPos) {
+    rich_put(mut d, p, p)
+}
+
+/// Whether a cell of `kind` keeps the marks it had: a copy of `cells` without marks, for a code line or a rule.
+fn rich_cells_plain(cells: Vec<kit.RichCell>) -> Vec<kit.RichCell> {
+    let out: Vec<kit.RichCell> = Vec.new()
+    for c in cells {
+        if kit.rich_is_atom(c.clone()) {
+            out.push(c.clone())
+        } else {
+            out.push(kit.rich_char(c.ch.clone(), kit.rich_marks_none()))
+        }
+    }
+    out
+}
+
+/// The cells of `head`, then `mid`, then `tail`.
+fn rich_cells_join(head: Vec<kit.RichCell>, mid: Vec<kit.RichCell>, tail: Vec<kit.RichCell>) -> Vec<kit.RichCell> {
+    let out: Vec<kit.RichCell> = Vec.new()
+    for c in head { out.push(c.clone()) }
+    for c in mid { out.push(c.clone()) }
+    for c in tail { out.push(c.clone()) }
+    out
+}
+
+/// Sets the kind of line `b`; a kind without inline formats also drops the marks of its cells.
+fn rich_set_line_kind(mut d: kit.RichDoc, b: u64, kind: kit.RichKind) {
+    if !kit.rich_kind_takes_marks(kind.clone()) {
+        d.blocks[b].cells = rich_cells_plain(d.blocks[b].cells.clone())
+    }
+    d.blocks[b].kind = kind.clone()
+}
+
+/// The kind `cur` takes when it is toggled to `k`: a list keeps its nesting level when it changes list type.
+fn rich_toggle_target(cur: kit.RichKind, k: kit.RichKind) -> kit.RichKind {
+    if kit.rich_kind_is_list(k.clone()) {
+        let lvl = kit.rich_kind_level(cur)
+        if lvl is .Some(l) { return kit.rich_with_level(k.clone(), l) }
+    }
+    k
+}
+
+/// `kind` at nesting `level` (a list kind only; other kinds are returned as they are).
+pub fn rich_with_level(kind: kit.RichKind, level: u8) -> kit.RichKind {
+    match kind {
+        .Bullet(_) => kit.RichKind.Bullet(level),
+        .Numbered(_) => kit.RichKind.Numbered(level),
+        _ => kind,
+    }
+}
+
+/// Removes the text from `a` to `b` (in text order). Line `a` keeps its kind and takes the rest of line
+/// `b`; the lines between are removed. The caret is not moved.
+fn rich_cut(mut d: kit.RichDoc, a: kit.RichPos, b: kit.RichPos) {
+    let head = d.blocks[a.block].cells.slice(0, a.at)
+    let end = d.blocks[b.block].cells.len()
+    let tail = d.blocks[b.block].cells.slice(b.at, end)
+    let cells = rich_cells_join(head, Vec.new(), tail)
+    let kept: Vec<kit.RichBlock> = Vec.new()
+    let n = d.blocks.len()
+    for i in 0..n {
+        if i == a.block {
+            kept.push(kit.rich_line(d.blocks[i].kind.clone(), d.blocks[i].soft, cells))
+        } else if i > a.block && i <= b.block {
+            // a line between or the line `b` itself: its text is already in `a`
+        } else {
+            kept.push(d.blocks[i].clone())
+        }
+    }
+    d.blocks = kept
+}
+
+/// Splits the line at the caret: the cells before the caret stay on it, the rest go to a new line of
+/// `kind` after it (soft when `soft`). The caret goes to the start of the new line.
+fn rich_split(mut d: kit.RichDoc, kind: kit.RichKind, soft: bool) {
+    let p = d.focus
+    let line = d.blocks[p.block].clone()
+    let head = line.cells.slice(0, p.at)
+    let end = line.cells.len()
+    let rest = line.cells.slice(p.at, end)
+    let tail = if kit.rich_kind_takes_marks(kind.clone()) { rest } else { rich_cells_plain(rest) }
+    let kept: Vec<kit.RichBlock> = Vec.new()
+    let n = d.blocks.len()
+    for i in 0..n {
+        if i == p.block {
+            kept.push(kit.rich_line(line.kind.clone(), line.soft, head))
+            kept.push(kit.rich_line(kind.clone(), soft, tail))
+        } else {
+            kept.push(d.blocks[i].clone())
+        }
+    }
+    d.blocks = kept
+    rich_caret(mut d, kit.rich_pos(p.block + 1, 0))
+}
+
+/// Inserts `cells` at the caret and puts the caret after them. The caret's line must take these cells.
+fn rich_insert_at_caret(mut d: kit.RichDoc, cells: Vec<kit.RichCell>) {
+    let p = d.focus
+    let line = d.blocks[p.block].cells.clone()
+    let head = line.slice(0, p.at)
+    let end = line.len()
+    let tail = line.slice(p.at, end)
+    let n = cells.len()
+    d.blocks[p.block].cells = rich_cells_join(head, cells, tail)
+    rich_caret(mut d, kit.rich_pos(p.block, p.at + n))
+}
+
+/// Joins line `b` onto the line before it, at its end. The caret goes to the join.
+fn rich_join_prev(mut d: kit.RichDoc, b: u64) {
+    let at = kit.rich_pos(b - 1, d.blocks[b - 1].cells.len())
+    rich_cut(mut d, at, kit.rich_pos(b, 0))
+    rich_caret(mut d, at)
+}
+
+/// The first and last line of the selection. A selection that ends at the start of a line leaves that line out.
+fn rich_sel_lines(d: kit.RichDoc) -> (u64, u64) {
+    let sel = kit.RichDoc.selection(d)
+    let first = sel.0.block
+    let last = sel.1.block
+    if sel.1.at == 0 && sel.1.block > sel.0.block { return (first, last - 1) }
+    (first, last)
+}
+
+/// Typed text at the caret (insert_user): it replaces the selection, takes the armed style or the marks of
+/// the cell before the caret, and a line break in it (\n) starts a new line. Other control characters are dropped.
+pub fn RichDoc.type_text(mut d: kit.RichDoc, text: str) {
+    let sel = kit.RichDoc.selection(d)
+    let a = sel.0
+    let b = sel.1
+    let into_empty = d.blocks.len() == 1 && d.blocks[0].cells.len() == 0
+    let style = if d.armed { d.style.clone() } else { kit.RichDoc.inherited(d, a) }
+    let edit = if text.contains("\n") { kit.RICH_EDIT_LINE } else { kit.RICH_EDIT_TEXT }
+    d.record(edit, into_empty)
+    if a != b { rich_cut(mut d, a, b) }
+    rich_caret(mut d, a)
+    d.armed = false
+    if d.blocks[a.block].kind == kit.RichKind.Rule { d.blocks[a.block].kind = kit.RichKind.Paragraph }
+    let parts = text.split("\n")
+    let k: u64 = 0
+    while k < parts.len() {
+        if k > 0 {
+            let here = d.blocks[d.focus.block].kind.clone()
+            let next = if kit.rich_kind_is_heading(here.clone()) { kit.RichKind.Paragraph } else { here }
+            rich_split(mut d, next, false)
+        }
+        let kind_now = d.blocks[d.focus.block].kind.clone()
+        let marks = if kit.rich_kind_takes_marks(kind_now) { style } else { kit.rich_marks_none() }
+        let cells: Vec<kit.RichCell> = Vec.new()
+        for c in parts[k].chars() {
+            let u: u32 = c
+            if u == 9 || u >= 32 { cells.push(kit.rich_char(std.text.from_scalar(u), marks)) }
+        }
+        rich_insert_at_caret(mut d, cells)
+        k = k + 1
+    }
+}
+
+/// An atom at the caret (insert_pill): it replaces the selection as one step. An empty label inserts nothing.
+pub fn RichDoc.type_atom(mut d: kit.RichDoc, pill: str, label: str) {
+    if pill.len() == 0 || label.trim().len() == 0 { return }
+    let sel = kit.RichDoc.selection(d)
+    let a = sel.0
+    let b = sel.1
+    d.record(kit.RICH_EDIT_OTHER, false)
+    if a != b { rich_cut(mut d, a, b) }
+    rich_caret(mut d, a)
+    if d.blocks[a.block].kind == kit.RichKind.Rule { d.blocks[a.block].kind = kit.RichKind.Paragraph }
+    let clean = label.replace("\n", " ").replace("\r", " ")
+    let cells: Vec<kit.RichCell> = Vec.new()
+    cells.push(kit.rich_atom(pill, clean))
+    rich_insert_at_caret(mut d, cells)
+}
+
+/// Deletes the selection, when there is one, as one step of the kind `edit`. False when there is none.
+priv fn rich_drop_selection(mut d: kit.RichDoc, edit: u8) -> bool {
+    let sel = kit.RichDoc.selection(d)
+    let a = sel.0
+    let b = sel.1
+    if a == b { return false }
+    d.record(edit, false)
+    rich_cut(mut d, a, b)
+    rich_caret(mut d, a)
+    true
+}
+
+/// Backspace. A selection is deleted. At the start of a soft line, a list item, a heading or a rule, the
+/// line's kind goes first (a list item moves out one level, then becomes a paragraph). At the start of
+/// another line the line joins the one before it. Otherwise the cell before the caret is deleted.
+pub fn RichDoc.backspace(mut d: kit.RichDoc) {
+    if rich_drop_selection(mut d, kit.RICH_EDIT_DELETE) { return }
+    let p = d.focus
+    if p.at > 0 {
+        let before = kit.rich_pos(p.block, p.at - 1)
+        d.record(kit.RICH_EDIT_DELETE, false)
+        rich_cut(mut d, before, p)
+        rich_caret(mut d, before)
+        return
+    }
+    let line = d.blocks[p.block].clone()
+    if !line.soft && line.kind != kit.RichKind.Paragraph {
+        let lvl = kit.rich_kind_level(line.kind.clone())
+        if lvl is .Some(l) {
+            let next = if l > 0 { kit.rich_with_level(line.kind.clone(), l - 1) } else { kit.RichKind.Paragraph }
+            d.record(kit.RICH_EDIT_OTHER, false)
+            rich_set_line_kind(mut d, p.block, next)
+            d.run = kit.RICH_RUN_CLOSED
+            return
+        }
+        let quoted = line.kind == kit.RichKind.Quote || line.kind == kit.RichKind.Code
+        if quoted && (p.block == 0 || line.cells.len() == 0) {
+            d.record(kit.RICH_EDIT_OTHER, false)
+            rich_set_line_kind(mut d, p.block, kit.RichKind.Paragraph)
+            d.run = kit.RICH_RUN_CLOSED
+            return
+        }
+        if kit.rich_kind_is_heading(line.kind.clone()) || (line.kind == kit.RichKind.Rule && d.blocks.len() == 1) {
+            d.record(kit.RICH_EDIT_OTHER, false)
+            rich_set_line_kind(mut d, p.block, kit.RichKind.Paragraph)
+            d.run = kit.RICH_RUN_CLOSED
+            return
+        }
+    }
+    if p.block == 0 { return }
+    d.record(kit.RICH_EDIT_DELETE, false)
+    rich_join_prev(mut d, p.block)
+}
+
+/// Sets the selection (both ends, clamped). Ends the open undo step and the armed style.
+pub fn RichDoc.select(mut d: kit.RichDoc, anchor: kit.RichPos, focus: kit.RichPos) {
+    rich_place(mut d, anchor, focus)
+}
+
+/// Whether `m` has the format `fmt` (a link or colour: the same href or hex).
+fn rich_format_has(m: kit.RichMarks, fmt: kit.RichFormat) -> bool {
+    match fmt {
+        .Bold => m.bold,
+        .Italic => m.italic,
+        .Underline => m.underline,
+        .Strike => m.strike,
+        .Code => m.code,
+        .Link { href } => m.link == href,
+        .Color { hex } => m.color == hex,
+    }
+}
+
+/// `m` with the format `fmt` set (`on`) or removed. An empty link or colour is always removed.
+fn rich_format_with(m: kit.RichMarks, fmt: kit.RichFormat, on: bool) -> kit.RichMarks {
+    let out = kit.RichMarks { bold: m.bold, italic: m.italic, underline: m.underline, strike: m.strike, code: m.code, link: m.link.clone(), color: m.color.clone() }
+    match fmt {
+        .Bold => out.bold = on,
+        .Italic => out.italic = on,
+        .Underline => out.underline = on,
+        .Strike => out.strike = on,
+        .Code => out.code = on,
+        .Link { href } => out.link = if on && href.len() > 0 { href.clone() } else { "" },
+        .Color { hex } => out.color = if on && hex.len() > 0 { hex.clone() } else { "" },
+    }
+    out
+}
+
+/// Whether `fmt` only removes (an empty link or colour).
+fn rich_format_clears(fmt: kit.RichFormat) -> bool {
+    match fmt {
+        .Link { href } => href.len() == 0,
+        .Color { hex } => hex.len() == 0,
+        _ => false,
+    }
+}
+
+/// The cells a format covers: the characters (not the atoms) of the lines that take marks, from `a` to `b`.
+fn rich_format_targets(d: kit.RichDoc, a: kit.RichPos, b: kit.RichPos) -> Vec<kit.RichPos> {
+    let out: Vec<kit.RichPos> = Vec.new()
+    for bi in a.block..=b.block {
+        if !kit.rich_kind_takes_marks(d.blocks[bi].kind.clone()) { continue }
+        let from = if bi == a.block { a.at } else { 0 }
+        let n = d.blocks[bi].cells.len()
+        let to = if bi == b.block { b.at } else { n }
+        for ci in from..to {
+            if !kit.rich_is_atom(d.blocks[bi].cells[ci].clone()) { out.push(kit.rich_pos(bi, ci)) }
+        }
+    }
+    out
+}
+
+/// Toggles an inline format. With a selection, it is removed where every character has it, else set on the
+/// characters of the selection. With nothing selected, it arms the typed style: the next typed text takes it.
+pub fn RichDoc.format(mut d: kit.RichDoc, fmt: kit.RichFormat) {
+    let sel = kit.RichDoc.selection(d)
+    let a = sel.0
+    let b = sel.1
+    if a == b {
+        d.run = kit.RICH_RUN_CLOSED
+        if !kit.rich_kind_takes_marks(d.blocks[d.focus.block].kind.clone()) { return }
+        let base = if d.armed { d.style.clone() } else { kit.RichDoc.inherited(d, d.focus) }
+        let on = !rich_format_has(base.clone(), fmt.clone()) && !rich_format_clears(fmt.clone())
+        d.style = rich_format_with(base, fmt, on)
+        d.armed = true
+        return
+    }
+    let targets = rich_format_targets(d, a, b)
+    let all = targets.len() > 0
+    for t in targets.clone() {
+        if !rich_format_has(d.blocks[t.block].cells[t.at].marks.clone(), fmt) { all = false }
+    }
+    let on = !all && !rich_format_clears(fmt.clone())
+    d.record(kit.RICH_EDIT_OTHER, false)
+    for t in targets {
+        let m = d.blocks[t.block].cells[t.at].marks.clone()
+        d.blocks[t.block].cells[t.at].marks = rich_format_with(m, fmt, on)
+    }
+    d.run = kit.RICH_RUN_CLOSED
+}
+
+/// Sets the kind of the selected lines (a heading or list level is clamped). A rule replaces an empty line;
+/// on a line with text it is put after the caret's line.
+pub fn RichDoc.set_kind(mut d: kit.RichDoc, kind: kit.RichKind) {
+    let k = kit.rich_kind_clamp(kind)
+    let lines = rich_sel_lines(d)
+    let first = lines.0
+    let last = lines.1
+    d.record(kit.RICH_EDIT_OTHER, false)
+    if k == kit.RichKind.Rule {
+        if first == last && d.blocks[first].cells.len() == 0 {
+            rich_set_line_kind(mut d, first, kit.RichKind.Rule)
+        } else {
+            rich_split(mut d, kit.RichKind.Paragraph, false)
+            let at = d.focus.block
+            let out: Vec<kit.RichBlock> = Vec.new()
+            let n = d.blocks.len()
+            for i in 0..n {
+                if i == at { out.push(kit.rich_line(kit.RichKind.Rule, false, Vec.new())) }
+                out.push(d.blocks[i].clone())
+            }
+            d.blocks = out
+            rich_caret(mut d, kit.rich_pos(at + 1, 0))
+        }
+        d.run = kit.RICH_RUN_CLOSED
+        return
+    }
+    for i in first..=last {
+        rich_set_line_kind(mut d, i, k.clone())
+    }
+    d.run = kit.RICH_RUN_CLOSED
+}
+
+/// Toggles a line kind on the selected lines: when every one has it, they become paragraphs; otherwise they take it
+/// (a list keeps its nesting level when it changes list type).
+pub fn RichDoc.toggle_kind(mut d: kit.RichDoc, kind: kit.RichKind) {
+    let k = kit.rich_kind_clamp(kind)
+    let lines = rich_sel_lines(d)
+    let first = lines.0
+    let last = lines.1
+    let all = true
+    for i in first..=last {
+        if !kit.rich_kind_same(d.blocks[i].kind.clone(), k.clone()) { all = false }
+    }
+    if all {
+        d.set_kind(kit.RichKind.Paragraph)
+        return
+    }
+    if k == kit.RichKind.Rule {
+        d.set_kind(kit.RichKind.Rule)
+        return
+    }
+    d.record(kit.RICH_EDIT_OTHER, false)
+    for i in first..=last {
+        let next = rich_toggle_target(d.blocks[i].kind.clone(), k.clone())
+        rich_set_line_kind(mut d, i, next)
+    }
+    d.run = kit.RICH_RUN_CLOSED
+}

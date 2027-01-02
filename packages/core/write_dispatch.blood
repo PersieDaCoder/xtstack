@@ -1,0 +1,335 @@
+namespace core
+
+/// A review is good for 15 minutes.
+pub const REVIEW_LIFETIME_MS: i64 = 900000
+
+@derive(Eq)
+pub enum Write {
+    Update(ItemPatch),
+    UpdateMany { patches: Vec<ItemPatch>, before: Vec<Row<WorkItem>> },
+    Create { place: Project, items: Vec<NewItem>, before: Vec<Row<WorkItem>> },
+    Delete { spot: Spot, rev: u32, typed: u32 },
+    Restore(Spot),
+    Comment { spot: Spot, html: str },
+    EditComment { spot: Spot, comment: u32, version: u32, html: str },
+    DeleteComment { spot: Spot, comment: u32 },
+    UploadFile { place: Project, file: Upload },
+    AttachFiles { spot: Spot, rev: u32, files: Vec<Upload> },
+    Review(Review),
+    Vote { pr: PrKey, seen: u32, vote: Vote },
+    Thread { pr: PrKey, thread: u32, status: ThreadStatus },
+    UploadPrFile { pr: PrKey, file: Upload },
+    LinkItems { pr: PrKey, add: Vec<Spot>, remove: Vec<Spot>, before: Vec<Row<u32>> },
+    CreatePr(NewPr),
+    EditPr { pr: PrKey, edit: PrEdit },
+    AddReviewer { pr: PrKey, person: Person, required: bool },
+    RemoveReviewer { pr: PrKey, person: Person },
+    Finish { pr: PrKey, how: Finish },
+}
+
+@derive(Eq)
+pub enum Row<T> {
+    Done(T),
+    Failed(WriteError),
+    Unsure(WriteError),
+    NotSent,
+}
+
+@derive(Eq)
+pub struct ReviewReport {
+    pub notes: Vec<Row<u32>> = []
+    pub vote: Option<Row<Vote>> = .None
+}
+
+@derive(Eq)
+pub struct PrState {
+    pub place: Project
+    pub repo: str
+    pub id: u32
+    pub status: PrStatus
+    pub draft: bool
+    pub auto_complete: Option<Person>
+    pub merge: str
+    pub url: str
+}
+
+@derive(Eq)
+pub enum Receipt {
+    Item { item: WorkItem, notes: Vec<str> },
+    Items(Vec<Row<WorkItem>>),
+    Comment(ItemComment),
+    Gone(u32),
+    Restored(u32),
+    File(FileRef),
+    Review(ReviewReport),
+    Vote(Vote),
+    Thread(ThreadStatus),
+    Links(Vec<Row<u32>>),
+    Pr(PrState),
+}
+
+/// Signs in as the account that must write in a place.
+pub struct Pens {
+    pub found: Import
+}
+
+/// The value of a row that is done.
+pub fn Row.done<T: std.Clone>(r: Row<T>) -> Option<T> {
+    match r { .Done(value) => .Some(value.clone()), _ => .None }
+}
+
+pub fn ReviewReport.complete(r: ReviewReport) -> bool {
+    for n in r.notes { if !(n is .Done(_)) { return false } }
+    match r.vote { .Some(v) => v is .Done(_), .None => true }
+}
+
+/// The places that a write changes.
+pub fn Write.places(w: Write) -> Vec<Project> {
+    let out: Vec<Project> = []
+    match w {
+        .Update(patch) => out.push(patch.place.clone()),
+        .UpdateMany { patches, .. } => { for p in patches { out.push(p.place.clone()) } },
+        .Create { place, .. } => out.push(place.clone()),
+        .UploadFile { place, .. } => out.push(place.clone()),
+        .Delete { spot, .. } => out.push(spot.place.clone()),
+        .Restore(spot) => out.push(spot.place.clone()),
+        .Comment { spot, .. } => out.push(spot.place.clone()),
+        .EditComment { spot, .. } => out.push(spot.place.clone()),
+        .DeleteComment { spot, .. } => out.push(spot.place.clone()),
+        .AttachFiles { spot, .. } => out.push(spot.place.clone()),
+        .Review(review) => out.push(review.pr.place.clone()),
+        .LinkItems { add, remove, .. } => {
+            for s in add { out.push(s.place.clone()) }
+            for s in remove { out.push(s.place.clone()) }
+        },
+        .CreatePr(new) => out.push(new.place.clone()),
+        .Vote { pr, .. } => out.push(pr.place.clone()),
+        .Thread { pr, .. } => out.push(pr.place.clone()),
+        .UploadPrFile { pr, .. } => out.push(pr.place.clone()),
+        .EditPr { pr, .. } => out.push(pr.place.clone()),
+        .AddReviewer { pr, .. } => out.push(pr.place.clone()),
+        .RemoveReviewer { pr, .. } => out.push(pr.place.clone()),
+        .Finish { pr, .. } => out.push(pr.place.clone()),
+    }
+    out
+}
+
+/// The code account signs these writes. The others belong to work items.
+pub fn Write.is_code(w: Write) -> bool {
+    match w {
+        .Review(_) | .CreatePr(_) => true,
+        .Vote { .. } | .Thread { .. } | .UploadPrFile { .. } | .EditPr { .. } | .AddReviewer { .. } | .RemoveReviewer { .. } | .Finish { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn patched_names(patch: ItemPatch) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in patch.edits { out.push(e.field.clone()) }
+    if !patch.links.is_empty() { out.push("links") }
+    out
+}
+
+priv fn about_one(move target: str, move what: str) -> (str, Vec<str>) {
+    let names: Vec<str> = []
+    names.push(what)
+    (target, names)
+}
+
+priv fn about_item(spot: Spot, move what: str) -> (str, Vec<str>) { about_one("item ${spot.id}", what) }
+
+priv fn about_pr(key: PrKey, move what: str) -> (str, Vec<str>) { about_one("pull request ${key.id}", what) }
+
+/// The name of a variant without a value, as the files write it.
+priv fn bare_name<T: std.Json>(x: T) -> str { std.json.encode(x).replace("\"", "") }
+
+priv fn finish_name(how: Finish) -> str {
+    match how {
+        .Complete { .. } => "complete",
+        .AutoComplete { .. } => "set auto-complete",
+        .CancelAutoComplete => "cancel auto-complete",
+        .Abandon => "abandon",
+        .Reactivate => "reactivate",
+    }
+}
+
+/// What the write is about and which parts it changes, for the log. It holds no text of the user.
+pub fn Write.about(w: Write) -> (str, Vec<str>) {
+    match w {
+        .Update(patch) => ("item ${patch.id}", patched_names(patch)),
+        .UpdateMany { patches, .. } => {
+            let ids: Vec<str> = []
+            let all: std.BTreeSet<str> = std.BTreeSet.new()
+            for p in patches {
+                ids.push("${p.id}")
+                for name in patched_names(p) { let _new = all.insert(name.clone()) }
+            }
+            let names: Vec<str> = []
+            for name in all.to_vec_cloned() { names.push(name.clone()) }
+            ("items ${std.text.join(ids, ", ")}", names)
+        },
+        .Create { items, .. } => about_one("${items.len()} new items", "create"),
+        .Delete { spot, .. } => about_item(spot, "delete to the Recycle Bin"),
+        .Restore(spot) => about_item(spot, "restore"),
+        .Comment { spot, .. } => about_item(spot, "comment"),
+        .EditComment { spot, comment, .. } => about_item(spot, "edit comment $comment"),
+        .DeleteComment { spot, comment } => about_item(spot, "delete comment $comment"),
+        .UploadFile { .. } => about_one("attachment", "upload"),
+        .AttachFiles { spot, files, .. } => about_item(spot, "attach ${files.len()} files"),
+        .Review(review) => about_pr(review.pr, "${review.notes.len()} comments, vote ${review.vote.is_some()}"),
+        .Vote { pr, vote, .. } => about_pr(pr, "vote ${bare_name(vote)}"),
+        .Thread { pr, thread, status } => about_pr(pr, "thread $thread ${bare_name(status)}"),
+        .UploadPrFile { pr, .. } => about_pr(pr, "upload"),
+        .LinkItems { pr, add, remove, .. } => about_pr(pr, "link ${add.len()} and unlink ${remove.len()} items"),
+        .CreatePr(_) => about_one("new pull request", "create"),
+        .EditPr { pr, .. } => about_pr(pr, "edit"),
+        .AddReviewer { pr, .. } => about_pr(pr, "add reviewer"),
+        .RemoveReviewer { pr, .. } => about_pr(pr, "remove reviewer"),
+        .Finish { pr, how } => about_pr(pr, finish_name(how)),
+    }
+}
+
+/// The routes name another account for this place, so this one must not write.
+pub fn Pens.allowed(d: Pens, place: Project, code: bool) -> () fails { WriteError } {
+    if d.found.writer(place.org, place.project, code) is .Some(acting) && !same_text(acting.account, place.account) {
+        fail WriteError.Plan(.WrongAccount { project: place.project.clone(), account: acting.account.clone() })
+    }
+}
+
+/// The session that writes in a place, as the account of the place.
+pub fn Pens.pen(d: Pens, place: Project, code: bool) -> Session needs { Web } fails { WriteError } {
+    d.allowed(place, code)?
+    d.reader(place)?
+}
+
+/// The session of the account of a place. The connection of the same project comes first.
+pub fn Pens.reader(d: Pens, place: Project) -> Session needs { Web } fails { WriteError } {
+    let near: Vec<Connection> = []
+    let far: Vec<Connection> = []
+    for c in d.found.connections {
+        let named = match c.account { .Some(a) => same_text(a, place.account), .None => true }
+        if named && same_text(c.org, place.org) {
+            if same_text(c.project, place.project) { near.push(c.clone()) } else { far.push(c.clone()) }
+        }
+    }
+    near.append_move(move far)
+    let tried: Vec<Secret> = []
+    let failed: Option<AdoError> = .None
+    for c in near {
+        if tried.any({ t => t == c.token }) { continue }
+        tried.push(c.token.clone())
+        let attempt: Result<Session, AdoError> = try sign_in(c.clone())
+        match attempt {
+            .Ok(session) => { if same_text(session.identity.sign_in_name, place.account) { return session.clone() } },
+            .Err(error) => {
+                if c.account.is_some() { fail WriteError.Ado(error.clone()) }
+                failed = .Some(error.clone())
+            },
+        }
+    }
+    fail WriteError.Ado(failed ?? no_account(place))
+}
+
+/// No PAT of this account reaches the organization.
+pub fn no_account(place: Project) -> AdoError {
+    AdoError {
+        kind: .NoAccount,
+        status: .None,
+        account: place.account.clone(),
+        org: place.org.clone(),
+        key: "",
+        operation: "find the PAT",
+        target: place.project.clone(),
+        hint: "this account has no PAT for this organization. Add it in Accounts. Nothing was written",
+    }
+}
+
+/// Sends each job in order and gives one row for each. A row that is done is not sent again, and an unsure
+/// one is first looked for with `lost`. After an error that stops, the rest keeps its old row.
+pub fn each<J, T: std.Clone>(work: [J], move before: Vec<Row<T>>, lost: |J| -> Result<Option<T>, WriteError> from {}, send: |J| -> Result<T, WriteError> from {}) -> Vec<Row<T>> fails { WriteError } {
+    if !before.is_empty() && before.len() != work.len() { fail WriteError.Plan(.Rows) }
+    let rows: Vec<Row<T>> = []
+    let stopped = false
+    for i in 0..work.len() {
+        let old: Row<T> = if before.is_empty() { .NotSent } else { before[i].clone() }
+        if stopped || old is .Done(_) {
+            rows.push(old)
+            continue
+        }
+        let found: Option<T> = .None
+        if old is .Unsure(_) {
+            match lost(work[i]) {
+                .Ok(value) => { found = value.clone() },
+                .Err(error) => {
+                    stopped = error.stops()
+                    rows.push(.Unsure(error.clone()))
+                    continue
+                },
+            }
+        }
+        if found is .Some(value) {
+            rows.push(.Done(value.clone()))
+            continue
+        }
+        match send(work[i]) {
+            .Ok(value) => rows.push(.Done(value.clone())),
+            .Err(error) => {
+                stopped = error.stops()
+                rows.push(if error.unsure() { .Unsure(error.clone()) } else { .Failed(error.clone()) })
+            },
+        }
+    }
+    rows
+}
+
+/// Writes one change, after the review is checked. A review older than 15 minutes writes nothing.
+pub fn write_with(found: Import, write: Write, reviewed: i64) -> Receipt needs { Web, std.tasks.Tasks, std.sys.Clock } fails { WriteError } {
+    if now_ms() - reviewed > REVIEW_LIFETIME_MS { fail WriteError.Expired }
+    let desk = Pens { found: found.clone() }
+    match write {
+        .Update(patch) => update(desk.pen(patch.place.clone(), false)?, patch.clone())?,
+        .UpdateMany { patches, before } => update_many(desk.clone(), patches.clone(), before.clone())?,
+        .Create { place, items, before } => create(desk.pen(place.clone(), false)?, place.clone(), items.clone(), before.clone())?,
+        .Delete { spot, rev, typed } => delete(desk.pen(spot.place.clone(), false)?, spot.clone(), rev, typed)?,
+        .Restore(spot) => restore(desk.pen(spot.place.clone(), false)?, spot.clone())?,
+        .Comment { spot, html } => comment(desk.pen(spot.place.clone(), false)?, spot.clone(), html.clone())?,
+        .EditComment { spot, comment, version, html } => edit_comment(desk.pen(spot.place.clone(), false)?, spot.clone(), comment, version, html.clone())?,
+        .DeleteComment { spot, comment } => delete_comment(desk.pen(spot.place.clone(), false)?, spot.clone(), comment)?,
+        .UploadFile { place, file } => Receipt.File(upload(desk.pen(place.clone(), false)?, place.clone(), file.clone())?),
+        .AttachFiles { spot, rev, files } => attach(desk.pen(spot.place.clone(), false)?, spot.clone(), rev, files.clone())?,
+        .Review(rv) => review(desk.pen(rv.pr.place.clone(), true)?, rv.clone())?,
+        .Vote { pr, seen, vote } => send_vote(desk.pen(pr.place.clone(), true)?, pr.clone(), seen, vote)?,
+        .Thread { pr, thread, status } => send_thread(desk.pen(pr.place.clone(), true)?, pr.clone(), thread, status)?,
+        .UploadPrFile { pr, file } => upload_pr_file(desk.pen(pr.place.clone(), true)?, pr.clone(), file.clone())?,
+        .LinkItems { pr, add, remove, before } => link_pr_items(desk.clone(), pr.clone(), add.clone(), remove.clone(), before.clone())?,
+        .CreatePr(new) => create_pr(desk.pen(new.place.clone(), true)?, new.clone())?,
+        .EditPr { pr, edit } => edit_pr(desk.pen(pr.place.clone(), true)?, pr.clone(), edit.clone())?,
+        .AddReviewer { pr, person, required } => add_reviewer(desk.pen(pr.place.clone(), true)?, pr.clone(), person.clone(), required)?,
+        .RemoveReviewer { pr, person } => remove_reviewer(desk.pen(pr.place.clone(), true)?, pr.clone(), person.clone())?,
+        .Finish { pr, how } => finish_pr(desk.pen(pr.place.clone(), true)?, pr.clone(), how.clone())?,
+    }
+}
+
+/// Links the items of the organization to a pull request, and the others as web links, then unlinks the ones to remove.
+/// Each link is sent in order. A row that is done is not sent again.
+priv fn link_pr_items(desk: Pens, key: PrKey, add: [Spot], remove: [Spot], before: [Row<u32>]) -> Receipt needs { Web } fails { WriteError } {
+    if add.is_empty() && remove.is_empty() { fail WriteError.Plan(PlanError.NoChanges) }
+    let work: Vec<(Spot, bool)> = []
+    for s in add { work.push((s.clone(), true)) }
+    for s in remove { work.push((s.clone(), false)) }
+    for job in work.clone() { desk.allowed(job.0.place.clone(), false)? }
+    let (value, _) = open_pr(desk.reader(key.place.clone())?, key.clone())?
+    let rows = each(work, before.to_vec(), { _job => .Ok(.None) }, { job => try link_pr_item(desk.clone(), key.clone(), value.clone(), job.clone()) })?
+    Receipt.Links(rows)
+}
+
+/// Sends one link of a pull request to an item, or removes it.
+priv fn link_pr_item(desk: Pens, key: PrKey, value: std.json.Value, job: (Spot, bool)) -> u32 needs { Web } fails { WriteError } {
+    let (spot, add) = job
+    let link = if same_text(spot.place.org.clone(), key.place.org.clone()) {
+        LinkEdit.PullRequest { project_id: text_at(value.clone(), "/repository/project/id"), repo_id: text_at(value.clone(), "/repository/id"), id: key.id }
+    } else {
+        LinkEdit.Web { url: pr_state(key.clone(), key.place.org.clone(), value.clone()).url, comment: "Pull request ${key.id}" }
+    }
+    relink(desk.pen(spot.place.clone(), false)?, spot.clone(), link, add)?
+}

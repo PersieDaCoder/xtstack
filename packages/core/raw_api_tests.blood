@@ -1,0 +1,78 @@
+namespace core
+
+priv fn api_t_found() -> Import {
+    let list: Vec<Connection> = []
+    list.push(Connection { key: "work", org: "contoso", project: "Alpha", token: Secret.new("tok-work"), account: .Some("work@example.com") })
+    list.push(Connection { key: "code", org: "contoso", project: "Alpha", token: Secret.new("tok-code"), account: .Some("code@example.com") })
+    Import { connections: list }
+}
+
+priv fn api_t_request(method: Method, path: str, payload: Payload) -> ApiRequest {
+    ApiRequest { method, org: "contoso", project: .Some("Alpha"), account: .Some("work@example.com"), path: path.clone(), payload: payload.clone(), content_type: .None, api_version: .None, max_bytes: 1048576 }
+}
+
+/// The text of the error of a request, or nothing when it went well.
+priv fn api_t_text(found: Import, request: ApiRequest) -> str needs { Web } {
+    let got = try api_with(found, request)
+    match got { .Ok(_) => "", .Err(p) => p.text }
+}
+
+test "api reads any REST endpoint with the configured account" {
+    provide { Web.Fake([], [FakeRoute { part: "contoso/_apis/projects", reply: FakeReply { body: "{\"count\":1,\"value\":[{\"name\":\"Alpha\"}]}" } }]) } {
+        let reply = api_with(api_t_found(), api_t_request(.Get, "/_apis/projects?api-version=7.1", .Nothing))?
+        assert reply.status == 200
+        let asked = FakeWeb.asked()
+        assert asked.len() == 1
+        assert asked[0].url.starts_with("https://dev.azure.com/contoso/_apis/projects?api-version=7.1")
+    }
+}
+
+test "api refuses other hosts and other organizations" {
+    provide { Web.Fake([], []) } {
+        assert api_t_text(api_t_found(), api_t_request(.Get, "https://evil.example/contoso/_apis/projects", .Nothing)).contains("refused")
+        assert api_t_text(api_t_found(), api_t_request(.Get, "https://dev.azure.com/other/_apis/projects", .Nothing)).contains("refused")
+        assert FakeWeb.asked().is_empty()
+    }
+}
+
+test "api writes are not sent again and a 500 is marked as unsure" {
+    provide { Web.Fake([], [FakeRoute { part: "contoso/_apis/wit/workitems/$$Task", reply: FakeReply { status: 500 } }]) } {
+        let value = std.json.decode<std.json.Value>("[{\"op\":\"add\",\"path\":\"/fields/System.Title\",\"value\":\"x\"}]")?
+        let text = api_t_text(api_t_found(), api_t_request(.Post, "/_apis/wit/workitems/$$Task?api-version=7.1", .Json(value)))
+        assert text.contains("may have saved")
+        assert FakeWeb.asked().len() == 1
+    }
+}
+
+test "api 400 says nothing was written" {
+    provide { Web.Fake([], [FakeRoute { part: "contoso/_apis/wit/workitems/1", reply: FakeReply { status: 400, body: "{\"message\":\"bad value\"}" } }]) } {
+        let value = std.json.decode<std.json.Value>("{}")?
+        let text = api_t_text(api_t_found(), api_t_request(.Patch, "/_apis/wit/workitems/1?api-version=7.1", .Json(value)))
+        assert text.contains("Nothing was written")
+    }
+}
+
+test "build_url adds api-version only when it is absent" {
+    assert build_url("contoso", "/_apis/projects", .Some("7.1"))? == "https://dev.azure.com/contoso/_apis/projects?api-version=7.1"
+    assert build_url("contoso", "/_apis/projects?api-version=7.1-preview.1", .Some("7.1"))? == "https://dev.azure.com/contoso/_apis/projects?api-version=7.1-preview.1"
+    let plain = try build_url("contoso", "http://dev.azure.com/contoso/_apis/projects", .None)
+    assert plain.is_err()
+}
+
+test "api picks the named account and never sends its token to a trick path" {
+    provide { Web.Fake([], [FakeRoute { part: "contoso/_apis/connectionData", reply: FakeReply { body: "{\"ok\":true}" } }]) } {
+        let ask = HttpRequest { method: .Get, url: "https://x", headers: [], body: .None, max_bytes: 1 }
+        let request = ApiRequest { method: .Get, org: "contoso", project: .Some("Alpha"), account: .Some("code@example.com"), path: "/_apis/connectionData?api-version=7.1", payload: .Nothing, content_type: .None, api_version: .None, max_bytes: 1048576 }
+        api_with(api_t_found(), request)?
+        let want = "Basic ${std.enc.base64_str(std.bytes.of_str(":tok-code"), .Standard)}"
+        assert FakeWeb.asked()[0].header("authorization") == .Some(want)
+        let _unused = ask
+    }
+}
+
+test "a blocked error has the blocked kind and names the account" {
+    provide { Web.Fake([], []) } {
+        let request = ApiRequest { method: .Get, org: "other", project: .Some("Alpha"), account: .Some("work@example.com"), path: "/_apis/projects", payload: .Nothing, content_type: .None, api_version: .None, max_bytes: 1048576 }
+        assert api_t_text(api_t_found(), request).contains("no PAT for work@example.com on other")
+    }
+}

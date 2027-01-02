@@ -1,0 +1,299 @@
+// One signed-in account on one repository of GitHub, and the parts that all GitHub modules share. Most lists come from
+// the REST API. What needs many requests there, such as the review threads of all pull requests, comes from GraphQL.
+// Both are on `api.github.com`.
+namespace github
+
+priv const GH_WHO_KEPT: i64 = 600000
+pub fn gh_root() -> str { "https://api.github.com" }
+
+@derive(std.Json)
+priv struct GhWho {
+    pub login: str
+    pub name: str
+}
+
+/// A signed-in account on one repository. `login` and `name` are the account's own.
+pub struct Hub {
+    pub client: core.RestClient
+    pub connection: core.Connection
+    pub login: str
+    /// The full name of the account, or the login.
+    pub name: str
+}
+
+pub fn gh_client(move connection: core.Connection) -> core.RestClient {
+    let base = core.RestClient.new(connection, gh_root(), core.Sign.Bearer)
+    let accept = core.RestClient.with_header(base, "Accept", "application/vnd.github+json")
+    core.RestClient.with_header(accept, "X-GitHub-Api-Version", "2022-11-28")
+}
+
+priv fn gh_who_now(client: core.RestClient) -> GhWho needs { core.Web } fails { core.AdoError } {
+    let user = client.get("/user", "sign in")?
+    let login = core.text_at(user.clone(), "/login")
+    if login.is_empty() {
+        fail client.error(.Unauthorized, "sign in", "GitHub did not say who the token belongs to")
+    }
+    let shown = core.text_at(user, "/name")
+    let name = if shown.trim().is_empty() { login.clone() } else { shown }
+    GhWho { login, name }
+}
+
+pub fn gh_sign_in(move client: core.RestClient, move connection: core.Connection) -> Hub needs { core.Web } fails { core.AdoError } {
+    let who = core.RestClient.remembered(client.clone(), "github user", "", GH_WHO_KEPT, { => gh_who_now(client.clone())? })?
+    Hub { client, connection, login: who.login, name: who.name }
+}
+
+/// The connections that can sign in, and why the others cannot.
+pub fn gh_sign_in_all(all: [core.Connection]) -> (Vec<Hub>, Vec<(core.Connection, core.AdoError)>) needs { core.Web, std.tasks.Tasks } {
+    let results: Vec<Result<Hub, core.AdoError>> = std.tasks.for_n_bounded(all.len(), core.WIDTH) { i => try gh_sign_in(gh_client(all[i].clone()), all[i].clone()) }
+    let hubs: Vec<Hub> = []
+    let failed: Vec<(core.Connection, core.AdoError)> = []
+    let k: u64 = 0
+    while k < results.len() {
+        match results[k].clone() {
+            .Ok(hub) => hubs.push(hub),
+            .Err(error) => failed.push((all[k].clone(), error)),
+        }
+        k += 1
+    }
+    (hubs, failed)
+}
+
+/// Who can read this place, the account of the place first.
+pub fn gh_readers(found: core.Import, place: core.Project) -> Vec<Hub> needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let wanted: Vec<core.Connection> = []
+    for connection in found.connections {
+        if core.same_text(connection.org, place.org) && !wanted.any({ c => core.same_pat_of(c.clone(), connection.clone()) }) {
+            wanted.push(connection.clone())
+        }
+    }
+    let (signed, failed) = gh_sign_in_all(wanted)
+    if signed.is_empty() {
+        let why: Vec<str> = []
+        for f in failed { why.push(core.AdoError.text(f.1.clone())) }
+        let none = "There is no token for ${core.place_name(place.org, place.project)}. Add it in Accounts."
+        if why.is_empty() { fail core.problem(none) }
+        fail core.problem(std.text.join(why, "; "))
+    }
+    let matching: Vec<Hub> = []
+    let others: Vec<Hub> = []
+    for hub in signed {
+        if core.same_text(hub.login.clone(), place.account) { matching.push(hub.clone()) } else { others.push(hub.clone()) }
+    }
+    for hub in others { matching.push(hub.clone()) }
+    matching
+}
+
+/// The account that may write here. It must be the one that the user saw.
+pub fn gh_pen(found: core.Import, place: core.Project, code: bool) -> Hub needs { core.Web } fails { core.WriteError } {
+    if found.writer(place.org, place.project, code) is .Some(acting) {
+        if !core.same_text(acting.account, place.account) {
+            fail core.WriteError.from_plan(core.PlanError.WrongAccount { project: place.project.clone(), account: acting.account.clone() })
+        }
+    }
+    let failed: Option<core.AdoError> = .None
+    for connection in found.connections {
+        if !core.same_text(connection.org, place.org) { continue }
+        if connection.account.is_some() && !core.same_text(connection.account.clone() ?? "", place.account) { continue }
+        let signed: Result<Hub, core.AdoError> = try gh_sign_in(gh_client(connection.clone()), connection.clone())
+        match signed {
+            .Ok(hub) => {
+                if core.same_text(hub.login, place.account) { return hub }
+            }
+            .Err(error) => failed = .Some(error),
+        }
+    }
+    match failed {
+        .Some(error) => fail core.WriteError.from_ado(error),
+        .None => fail core.WriteError.from_ado(core.no_account(place)),
+    }
+}
+
+/// A path below the repository. `rest` starts with a slash, or is empty.
+pub fn Hub.at(h: Hub, rest: str) -> str {
+    let (owner, name) = Hub.names(h)
+    "/repos/${core.segment(owner)}/${core.segment(name)}${rest}"
+}
+
+pub fn Hub.names(h: Hub) -> (str, str) {
+    let bare = core.bare(h.connection.org)
+    let parts = std.text.split(bare, "/")
+    if parts.len() >= 2 { (parts[0].clone(), parts[1].clone()) } else { (bare.clone(), "") }
+}
+
+pub fn Hub.place(h: Hub) -> core.Project {
+    core.Project { org: h.connection.org.clone(), project: h.connection.project.clone(), account: h.login.clone() }
+}
+
+pub fn Hub.reader(h: Hub) -> str { core.reader(h.connection.org.clone(), h.connection.key.clone()) }
+
+pub fn Hub.is_me(h: Hub, login: str) -> bool { core.same_text(login, h.login) }
+
+/// Items and comments with the HTML that GitHub makes of the Markdown.
+pub fn Hub.full(h: Hub) -> core.RestClient {
+    core.RestClient.with_header(h.client.clone(), "Accept", "application/vnd.github.full+json")
+}
+
+/// The JSON object of GraphQL variables: `owner` and `name`, then the given keys and values.
+priv fn gh_variables(owner: str, name: str, keys: [str], move values: Vec<std.json.Value>) -> std.json.Value {
+    let all_keys: Vec<str> = []
+    let all_values: Vec<std.json.Value> = []
+    all_keys.push("owner")
+    all_values.push(std.json.Value.Str { value: owner.clone() })
+    all_keys.push("name")
+    all_values.push(std.json.Value.Str { value: name.clone() })
+    let k: u64 = 0
+    while k < keys.len() {
+        all_keys.push(keys[k].clone())
+        all_values.push(values[k].clone())
+        k += 1
+    }
+    core.json_object_of(all_keys, all_values)
+}
+
+priv fn gh_text_value(text: str) -> std.json.Value { std.json.Value.Str { value: text.clone() } }
+
+/// The text without the full stops at its end.
+priv fn gh_trim_dots(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == '.' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// Whether one of the kinds of error is one of `wanted`.
+priv fn gh_has_kind(kinds: [str], wanted: [str]) -> bool {
+    kinds.any { k => wanted.any { w => w == k } }
+}
+
+/// GraphQL answers with 200 also when it refuses. This reads its reasons.
+priv fn gh_problems(reply: std.json.Value) -> (core.ErrorKind, Vec<str>) {
+    let errors = core.list_at(reply.clone(), "/errors")
+    let kinds: Vec<str> = []
+    for e in errors.clone() { kinds.push(core.text_at(e, "/type")) }
+    let kind = if gh_has_kind(kinds.clone(), ["RATE_LIMITED", "RATE_LIMIT"]) {
+        core.ErrorKind.Throttled
+    } else if gh_has_kind(kinds.clone(), ["FORBIDDEN", "INSUFFICIENT_SCOPES"]) {
+        core.ErrorKind.Forbidden
+    } else if gh_has_kind(kinds, ["NOT_FOUND"]) {
+        core.ErrorKind.NotFound
+    } else if errors.is_empty() {
+        core.ErrorKind.Unexpected
+    } else {
+        core.ErrorKind.Rejected
+    }
+    let said: Vec<str> = []
+    for e in errors {
+        let line = gh_trim_dots(core.text_at(e, "/message").trim())
+        said.push(if line.is_empty() { "an error without words" } else { line })
+    }
+    // Only neighbours are dropped, as `dedup` does.
+    let unique: Vec<str> = []
+    for s in said {
+        if unique.is_empty() || unique[unique.len() - 1] != s { unique.push(s.clone()) }
+    }
+    if unique.len() > 3 { unique.truncate(3) }
+    (kind, unique)
+}
+
+/// The data part of a GraphQL answer, or null.
+priv fn gh_data_of(reply: std.json.Value) -> std.json.Value {
+    match core.value_at(reply, "/data") {
+        .Some(found) => found.to_owned(),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// Asks GraphQL about this repository. `query` gets `$owner` and `$name`. A part that the token may not
+/// read is null in the answer, and the reason is in the list.
+pub fn Hub.graph(h: Hub, query: str, keys: [str], move values: Vec<std.json.Value>, operation: str) -> (std.json.Value, Vec<str>) needs { core.Web } fails { core.AdoError } {
+    let (owner, name) = Hub.names(h.clone())
+    let variables = gh_variables(owner, name, keys, values)
+    let body = core.json_object_of(["query", "variables"], [gh_text_value(query), variables])
+    let reply = core.RestClient.ask(h.client.clone(), "/graphql", body, operation)?
+    let (kind, said) = gh_problems(reply.clone())
+    let data = gh_data_of(reply)
+    let has_repo = match core.value_at(data.clone(), "/repository") {
+        .Some(repo) => repo.is_object(),
+        .None => false,
+    }
+    let throttled = kind is .Throttled
+    if throttled || !has_repo {
+        let hint = if said.is_empty() { "the reply has no repository" } else { "GitHub says: ${std.text.join(said.clone(), ". ")}" }
+        fail core.RestClient.error(h.client.clone(), kind, operation, hint)
+    }
+    (data, said)
+}
+
+/// Changes something with GraphQL. It is sent once.
+pub fn Hub.change(h: Hub, mutation: str, move input: std.json.Value, operation: str) -> std.json.Value needs { core.Web } fails { core.AdoError } {
+    let inner = core.json_object_of(["input"], [input])
+    let body = core.json_object_of(["query", "variables"], [gh_text_value(mutation), inner])
+    let reply = core.RestClient.write(h.client.clone(), core.Method.Post, "/graphql", .Some(body), operation)?
+    let (kind, said) = gh_problems(reply.clone())
+    if !said.is_empty() {
+        fail core.RestClient.error(h.client.clone(), kind, operation, "GitHub says: ${std.text.join(said, ". ")}. Nothing was written")
+    }
+    gh_data_of(reply)
+}
+
+/// The first part of a change is saved, and the second is not.
+pub fn Hub.half(h: Hub, move error: core.AdoError, saved: str) -> core.WriteError {
+    let hint = error.hint.replace(". Nothing was written", "")
+    core.WriteError.from_ado(core.AdoError { hint: "${saved} The next step failed: ${hint}. Read it again before you go on", unsure: true, ..error })
+}
+
+pub fn gh_person(login: str) -> core.Person { core.Person { id: login.clone(), name: login.clone(), unique: login.clone() } }
+
+/// The login of an account. An account that was removed has none, and GitHub shows it as "ghost".
+pub fn gh_login_of(account: std.json.Value) -> str {
+    let login = core.text_at(account, "/login")
+    if login.is_empty() { "ghost" } else { login }
+}
+
+/// A number of GitHub can have 64 bits, and the app keeps 32. The low half still tells the comments of
+/// one conversation apart. Before a write the list is read again to find the whole number.
+pub fn gh_fold(id: u64) -> u32 { (id % 4294967296u64).to_u32() }
+
+/// A number, or a number in a text as GraphQL writes the large ones.
+pub fn gh_whole(value: std.json.Value, path: str) -> Option<u64> {
+    let .Some(found) = core.value_at(value, path) else { return .None }
+    if found.as_u64() is .Some(n) { return .Some(n) }
+    let .Some(text) = found.as_str() else { return .None }
+    let parsed: Option<u64> = try std.text.parse_u64(text)
+    parsed
+}
+
+/// The revision of something: the second of its last change.
+pub fn gh_revision(when: str) -> u32 {
+    let .Some(at) = core.millis(when) else { return 0 }
+    let secs = at / 1000
+    if secs >= 0 && secs <= 4294967295 { secs.to_u64().to_u32() } else { 0 }
+}
+
+/// A time as GitHub takes it, without a part of a second.
+pub fn gh_second(at: i64) -> str {
+    let full = core.iso_at(at)
+    let parts = std.text.split(full, ".")
+    "${parts[0]}Z"
+}
+
+/// Whether the reply of a switched-off part is the answer of GitHub: 410 means it is off.
+pub fn gh_is_off(error: core.AdoError) -> bool { error.status == .Some(410) }
+
+pub fn gh_assigned_to_me(hub: Hub, issue: std.json.Value) -> bool {
+    core.list_at(issue, "/assignees").any { a => hub.is_me(gh_login_of(a)) }
+}
+
+/// Whether the account is chosen for this place. Without a choice every account counts.
+pub fn gh_is_chosen(found: core.Import, hub: Hub, code: bool) -> bool {
+    for place in found.routes {
+        if core.same_text(place.org, hub.connection.org) && core.same_text(place.project, hub.connection.project) {
+            let account = if code { place.code.clone() } else { place.work.clone() }
+            return match account {
+                .Some(a) => hub.is_me(a),
+                .None => false,
+            }
+        }
+    }
+    true
+}

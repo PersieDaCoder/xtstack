@@ -1,0 +1,228 @@
+/// The words and the lines that changed between two texts.
+namespace gui
+
+/// One line of a diff: the same line, a run of folded lines, or a line that was removed or added with its changed spans.
+@derive(Eq)
+pub enum TextDiffLine {
+    Same(str),
+    Folded(u64),
+    Removed(str, Vec<(u64, u64)>),
+    Added(str, Vec<(u64, u64)>),
+}
+
+/// The largest table of the word comparison. A longer change is shown as a whole.
+pub const TDIFF_TABLE_LIMIT: u64 = 400000
+
+fn tdiff_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 11u8 || b == 12u8
+}
+
+/// The kind of a byte: 0 for a letter or a digit (and any non-ASCII byte), 1 for a space, 2 for the rest.
+fn tdiff_kind(b: u8) -> u64 {
+    if tdiff_is_space(b) { return 1 }
+    if b >= 128u8 { return 0 }
+    if b >= 48u8 && b <= 57u8 { return 0 }
+    if b >= 65u8 && b <= 90u8 { return 0 }
+    if b >= 97u8 && b <= 122u8 { return 0 }
+    2
+}
+
+/// The words, the spaces and the single marks of a text, as spans.
+pub fn tdiff_tokens(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let last: u64 = 9
+    for i in 0..text.len() {
+        let kind = tdiff_kind(text.byte(i))
+        let n = out.len()
+        if n > 0 && last == kind && kind != 2 {
+            out[n - 1] = (out[n - 1].0, i + 1)
+        } else {
+            out.push((i, i + 1))
+        }
+        last = kind
+    }
+    out
+}
+
+/// The positions of two lists of words that are the same, in order, as pairs of indexes.
+pub fn tdiff_kept(old: [str], new: [str]) -> Vec<(u64, u64)> {
+    let n = old.len()
+    let m = new.len()
+    let head: u64 = 0
+    while head < n && head < m && old[head] == new[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < n - head && tail < m - head && old[n - 1 - tail] == new[m - 1 - tail] { tail += 1 }
+    let out: Vec<(u64, u64)> = []
+    for i in 0..head { out.push((i, i)) }
+    let la = n - head - tail
+    let lb = m - head - tail
+    if la * lb <= TDIFF_TABLE_LIMIT {
+        let width = lb + 1
+        let best: Vec<u32> = Vec.filled((la + 1) * width, 0)
+        for k in 0..la {
+            let i = la - 1 - k
+            for kj in 0..lb {
+                let j = lb - 1 - kj
+                if old[head + i] == new[head + j] {
+                    best[i * width + j] = best[(i + 1) * width + j + 1] + 1
+                } else {
+                    best[i * width + j] = std.num.max(best[(i + 1) * width + j], best[i * width + j + 1])
+                }
+            }
+        }
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < la && j < lb {
+            if old[head + i] == new[head + j] {
+                out.push((head + i, head + j))
+                i += 1
+                j += 1
+            } else if best[(i + 1) * width + j] >= best[i * width + j + 1] {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+    }
+    for k in 0..tail { out.push((n - tail + k, m - tail + k)) }
+    out
+}
+
+/// Whether a part of a text is only spaces.
+fn tdiff_blank(text: str) -> bool {
+    for i in 0..text.len() {
+        if !tdiff_is_space(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// The number of spaces at the start of a text.
+fn tdiff_lead(text: str) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && tdiff_is_space(text.byte(n)) { n += 1 }
+    n
+}
+
+/// The number of spaces at the end of a text.
+fn tdiff_trail(text: str) -> u64 {
+    let n: u64 = 0
+    while n < text.len() && tdiff_is_space(text.byte(text.len() - 1 - n)) { n += 1 }
+    n
+}
+
+/// The spans of the words that are not kept. Spans that only a space keeps apart are joined, and blanks are cut off.
+fn tdiff_gaps(text: str, tokens: [(u64, u64)], same: [bool]) -> Vec<(u64, u64)> {
+    let joined: Vec<(u64, u64)> = []
+    for k in 0..tokens.len() {
+        if same[k] { continue }
+        let t = tokens[k]
+        let n = joined.len()
+        if n > 0 && tdiff_blank(text[joined[n - 1].1..t.0].clone()) {
+            joined[n - 1] = (joined[n - 1].0, t.1)
+        } else {
+            joined.push(t)
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    for r in joined {
+        let part = text[r.0..r.1].clone()
+        if tdiff_blank(part.clone()) {
+            out.push(r)
+        } else {
+            let start = r.0 + tdiff_lead(part.clone())
+            let end = r.1 - tdiff_trail(part.clone())
+            out.push((start, end))
+        }
+    }
+    out
+}
+
+/// The spans of the words that changed in the old text and in the new one.
+pub fn tdiff_words(old: str, new: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let a = tdiff_tokens(old)
+    let b = tdiff_tokens(new)
+    let left: Vec<str> = []
+    for t in a.clone() { left.push(old[t.0..t.1].clone()) }
+    let right: Vec<str> = []
+    for t in b.clone() { right.push(new[t.0..t.1].clone()) }
+    let pairs = tdiff_kept(left, right)
+    let same_a: Vec<bool> = Vec.filled(a.len(), false)
+    let same_b: Vec<bool> = Vec.filled(b.len(), false)
+    for p in pairs {
+        same_a[p.0] = true
+        same_b[p.1] = true
+    }
+    (tdiff_gaps(old, a, same_a), tdiff_gaps(new, b, same_b))
+}
+
+/// Adds the lines of a run of lines that did not change, folding the middle of a long run.
+fn tdiff_fold(same: [str], first: bool, last: bool, move out: Vec<TextDiffLine>) -> Vec<TextDiffLine> {
+    let before: u64 = if first { 0 } else { 1 }
+    let after: u64 = if last { 0 } else { 1 }
+    if same.len() <= before + after + 1 {
+        for l in same { out.push(TextDiffLine.Same(l.clone())) }
+        return out
+    }
+    for i in 0..before { out.push(TextDiffLine.Same(same[i].clone())) }
+    out.push(TextDiffLine.Folded(same.len() - before - after))
+    for i in (same.len() - after)..same.len() { out.push(TextDiffLine.Same(same[i].clone())) }
+    out
+}
+
+/// A whole text as one span, or none for an empty text.
+fn tdiff_whole(text: str) -> Vec<(u64, u64)> {
+    if text.is_empty() { return [] }
+    [(0, text.len())]
+}
+
+/// The lines of a text, without the empty text.
+fn tdiff_split(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    let out: Vec<str> = []
+    for l in text.split("\n") { out.push(l.clone()) }
+    out
+}
+
+/// The lines of the new text against the old one: the same lines, the folded runs, and the changed lines with their changed words.
+pub fn tdiff_lines(old: str, new: str) -> Vec<TextDiffLine> {
+    let a = tdiff_split(old)
+    let b = tdiff_split(new)
+    let same = tdiff_kept(a.clone(), b.clone())
+    same.push((a.len(), b.len()))
+    let out: Vec<TextDiffLine> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let run: Vec<str> = []
+    let first = true
+    for (x, y) in move same {
+        if i < x || j < y {
+            if run.len() > 0 {
+                out = tdiff_fold(run.clone(), first, false, move out)
+                run = []
+            }
+            first = false
+            let cut: Vec<str> = []
+            for k in i..x { cut.push(a[k].clone()) }
+            let add: Vec<str> = []
+            for k in j..y { add.push(b[k].clone()) }
+            let paired: Vec<(Vec<(u64, u64)>, Vec<(u64, u64)>)> = []
+            let both = std.num.min(cut.len(), add.len())
+            for k in 0..both { paired.push(tdiff_words(cut[k].clone(), add[k].clone())) }
+            for k in 0..cut.len() {
+                let spans = if k < paired.len() { paired[k].0.clone() } else { tdiff_whole(cut[k].clone()) }
+                out.push(TextDiffLine.Removed(cut[k].clone(), spans))
+            }
+            for k in 0..add.len() {
+                let spans = if k < paired.len() { paired[k].1.clone() } else { tdiff_whole(add[k].clone()) }
+                out.push(TextDiffLine.Added(add[k].clone(), spans))
+            }
+        }
+        if x < a.len() { run.push(a[x].clone()) }
+        i = x + 1
+        j = y + 1
+    }
+    if run.len() > 0 {
+        out = tdiff_fold(run, first, true, move out)
+    }
+    out
+}

@@ -1,0 +1,247 @@
+namespace gui
+
+/// The vote that the open pull request had when it was read. No vote when it is not read.
+pub fn App.old_vote(s: App) -> core.Vote {
+    if s.open_pr is .Some(pr) {
+        if pr.my_vote is .Some(v) { return v }
+    }
+    core.Vote.NoVote
+}
+
+/// True when something is kept to send: a draft, a comment being written, or a vote that changed.
+pub fn App.has_review(s: App) -> bool {
+    if s.drafts.len() > 0 || s.vote != s.old_vote() { return true }
+    if s.compose is .Some(c) { return !c.body.value.trim().is_empty() }
+    false
+}
+
+/// The text of the send button: what is sent and whether the vote is in it.
+pub fn App.submit_name(s: App) -> str {
+    let count = s.drafts.len()
+    let comments = if count == 1 { "1 comment" } else { "$count comments" }
+    let changed = s.vote != s.old_vote()
+    if count == 0 { return "Vote ${pr_vote_label(s.vote)}" }
+    if changed { return "Send $comments and vote" }
+    "Send $comments"
+}
+
+/// Opens the confirmation of the send, when something is kept to send.
+pub fn App.open_submit(mut s: App, mut tx: Tx) {
+    if s.can_write() && s.has_review() && s.detail is .Some(_) {
+        s.keep_compose(mut tx)
+        s.notice = .None
+        s.submit = .Some(.Confirm)
+        // The review is stamped and aged by one clock: `out.now`, the clock of the last message.
+        s.out.now = tx.now
+        s.submit_opened = tx.now
+        s.skew = 0
+        s.out.snag = .None
+        // The keyboard starts on Cancel, so Return alone never sends.
+        tx.focus("submit-cancel")
+    }
+}
+
+pub fn App.close_submit(mut s: App, mut tx: Tx) {
+    if !s.is_sending() {
+        s.submit = .None
+        s.out.snag = .None
+    }
+}
+
+/// True when the confirmation is older than the review lifetime, counting the time it was kept.
+pub fn App.submit_expired(s: App, now: i64) -> bool {
+    s.submit == Option.Some(Submit.Confirm) && now - s.submit_opened + s.skew > core.REVIEW_LIFETIME_MS
+}
+
+/// Starts the confirmation time again.
+pub fn App.renew_submit(mut s: App, mut tx: Tx) {
+    s.out.now = tx.now
+    s.submit_opened = tx.now
+    s.skew = 0
+}
+
+/// The key that the user writes with: the pull request, as the account that can write in its place.
+pub fn App.write_key(s: App) -> Option<core.PrKey> {
+    if s.open_pr is .Some(pr) {
+        if s.writes_as(pr.org.clone(), pr.project.clone(), true) is .Some(account) {
+            return .Some(core.PrKey.acting_as(pr.key(), account))
+        }
+    }
+    .None
+}
+
+/// The note that a draft becomes in the review that is sent.
+pub fn pr_note_of(draft: DraftComment) -> core.Note {
+    let target = match draft.target {
+        .Pr => core.NoteTarget.Pr,
+        .Reply(id) => core.NoteTarget.Reply(id),
+        .Lines(range) => core.NoteTarget.Lines {
+            path: draft.path.clone(),
+            side: range.side,
+            first: std.num.min(range.first, range.last),
+            last: std.num.max(range.first, range.last),
+            last_width: drafts_utf16_len(draft.quote.clone()),
+        },
+    }
+    core.Note { target, text: draft.body.clone() }
+}
+
+/// The review that the drafts, the vote and the time of the read make up.
+priv fn App.pr_review_write(s: App) -> Option<core.Write> {
+    let detail = s.detail ?? return .None
+    let again = false
+    for d in s.drafts {
+        if s.tried.contains(d.id) { again = true }
+    }
+    let notes: Vec<core.Note> = []
+    for d in s.drafts {
+        notes.push(pr_note_of(d.clone()))
+    }
+    let before: Option<core.ReviewReport> = .None
+    if again {
+        let old_rows: Vec<core.Row<u32>> = []
+        for d in s.drafts {
+            if s.tried.lookup(d.id) is .Some((body, error)) && body == d.body {
+                old_rows.push(core.Row.Unsure(error.clone()))
+            } else {
+                old_rows.push(core.Row.NotSent)
+            }
+        }
+        before = .Some(core.ReviewReport { notes: old_rows, vote: .None })
+    }
+    let pr = s.write_key() ?? return .None
+    .Some(core.Write.Review(core.Review {
+        pr,
+        seen: detail.seen,
+        compared_from: if detail.from > 0 { .Some(detail.from) } else { .None },
+        notes,
+        vote: if s.vote != s.old_vote() { .Some(s.vote) } else { .None },
+        before,
+    }))
+}
+
+/// The answer of the send. A review that failed stays kept; a new push asks to read it again.
+pub fn App.submitted_review(mut s: App, key: str, move result: Result<core.Receipt, core.WriteError>, mut tx: Tx) {
+    if s.open_key() != .Some(key.clone()) { return }
+    let report = match result {
+        .Ok(core.Receipt.Review(report)) => report,
+        .Ok(_) => return,
+        .Err(core.WriteError.NewPush(push)) => {
+            s.submit = .Some(Submit.Behind { seen: push.seen, latest: push.latest })
+            return
+        },
+        .Err(error) => {
+            s.snag(error, mut tx)
+            return
+        },
+    }
+    let drafts = s.drafts.clone()
+    s.drafts = []
+    let first: Option<core.WriteError> = .None
+    let sent: u64 = 0
+    for at in 0..drafts.len() {
+        let draft = drafts[at].clone()
+        let row: core.Row<u32> = if at < report.notes.len() { report.notes[at].clone() } else { core.Row.NotSent }
+        match row {
+            .Done(_) => {
+                let _ = s.tried.remove(draft.id)
+                sent += 1
+                continue
+            },
+            .Unsure(error) => {
+                s.tried.insert(draft.id, (draft.body.clone(), error.clone()))
+                if first.is_none() { first = .Some(error.clone()) }
+            },
+            .Failed(error) => {
+                if first.is_none() { first = .Some(error.clone()) }
+            },
+            .NotSent => {},
+        }
+        s.drafts.push(draft)
+    }
+    if report.vote is .Some(row) {
+        match row {
+            .Done(vote) => s.keep_vote(vote),
+            .Failed(error) => { if first.is_none() { first = .Some(error.clone()) } },
+            .Unsure(error) => { if first.is_none() { first = .Some(error.clone()) } },
+            .NotSent => {},
+        }
+    }
+    if first is .Some(core.WriteError.NewPush(push)) {
+        s.submit = .Some(Submit.Behind { seen: push.seen, latest: push.latest })
+        s.reread_threads(mut tx)
+        return
+    }
+    if first is .Some(error) {
+        let left = s.drafts.len()
+        let text = "$sent of ${sent + left} comments are sent. ${core.WriteError.text(error.clone())}"
+        s.out.snag = .Some(Snag { text, unsure: core.WriteError.unsure(error.clone()) })
+        s.renew_submit(mut tx)
+        return
+    }
+    let vote_text: Option<str> = if report.vote.is_some() { .Some("Your vote is ${pr_vote_label(s.vote)}.") } else { .None }
+    let comments_text: Option<str> = if sent > 0 { .Some("$sent ${if sent == 1 { "comment is" } else { "comments are" }} sent.") } else { .None }
+    let parts: Vec<str> = []
+    if comments_text is .Some(c) { parts.push(c.clone()) }
+    if vote_text is .Some(v) { parts.push(v.clone()) }
+    s.notice = .Some(std.text.join(parts, " "))
+    s.submit = .None
+    s.out.snag = .None
+    s.submitted = s.open_key()
+    s.acted_on_pr(mut tx)
+    s.reread_threads(mut tx)
+    s.refilter_prs(mut tx)
+    s.focus_screen(mut tx)
+}
+
+/// Sets the vote of the open pull request, and in the list and the store of the pull requests.
+priv fn App.keep_vote(mut s: App, vote: core.Vote) {
+    s.vote = vote
+    if s.open_pr is .Some(pr) {
+        let changed = pr.clone()
+        changed.my_vote = .Some(vote)
+        s.open_pr = .Some(changed.clone())
+        for i in 0..s.prs.len() {
+            let known = s.prs[i].clone()
+            if known.org == changed.org && known.repo == changed.repo && known.id == changed.id {
+                known.my_vote = .Some(vote)
+                s.prs[i] = known
+            }
+        }
+    }
+}
+
+/// Sends what is kept, once: the confirmation must not be old, and the author must not have pushed.
+pub fn App.confirm_submit(mut s: App, mut tx: Tx) {
+    if !s.can_write() || s.submit != Option.Some(Submit.Confirm) { return }
+    if s.is_sending() || s.submit_expired(tx.now) { return }
+    if s.pushed.len() > 0 {
+        s.submit = .Some(Submit.NewPush(s.pushed.clone()))
+        return
+    }
+    if s.sends() {
+        if s.open_key() is .Some(key) {
+            if s.open_pr is .Some(pr) {
+                if s.may_send(pr.org.clone(), pr.project.clone(), true) {
+                    if s.pr_review_write() is .Some(write) {
+                        s.transmit(.Submit(key), write, s.submit_opened, mut tx)
+                    }
+                }
+            }
+        }
+        return
+    }
+    s.notice = .Some("DEMO: nothing was sent. The draft was cleared in this window.")
+    let current = s.vote
+    s.keep_vote(current)
+    s.drafts.clear()
+    s.submit = .None
+    s.submitted = s.open_key()
+    s.refilter_prs(mut tx)
+}
+
+/// Sets the vote that the user picks. The menu closes.
+pub fn App.set_vote(mut s: App, move vote: core.Vote, mut tx: Tx) {
+    s.vote = vote
+    s.open_menu = .None
+}

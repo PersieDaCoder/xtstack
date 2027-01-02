@@ -2,7 +2,8 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 prefix=${PREFIX:-$HOME/.local}
-files="bin/xtstack-gui bin/xtstack share/applications/dev.xtstack.app.desktop share/icons/hicolor/256x256/apps/dev.xtstack.app.png share/icons/hicolor/512x512/apps/dev.xtstack.app.png share/icons/hicolor/scalable/apps/dev.xtstack.app.svg"
+# bin/xtstack-gui is a link to the program in lib/xtstack, which has its fonts beside it.
+files="bin/xtstack share/applications/dev.xtstack.app.desktop share/icons/hicolor/256x256/apps/dev.xtstack.app.png share/icons/hicolor/512x512/apps/dev.xtstack.app.png share/icons/hicolor/scalable/apps/dev.xtstack.app.svg"
 
 marker_start='# >>> xtstack PATH >>>'
 marker_end='# <<< xtstack PATH <<<'
@@ -124,7 +125,8 @@ remove_path_profiles() {
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
-  for file in $files; do rm -f "$prefix/$file"; done
+  for file in $files bin/xtstack-gui; do rm -f "$prefix/$file"; done
+  rm -rf "$prefix/lib/xtstack"
   remove_path_profiles
   echo "Removed XTStack from $prefix. Your settings and saved PATs stay."
   exit 0
@@ -134,7 +136,13 @@ for file in $files; do
   mkdir -p "$prefix/$(dirname "$file")"
   cp "$here/$file" "$prefix/$file"
 done
-chmod 755 "$prefix/bin/xtstack-gui" "$prefix/bin/xtstack"
+rm -rf "$prefix/lib/xtstack"
+mkdir -p "$prefix/lib"
+cp -R "$here/lib/xtstack" "$prefix/lib/xtstack"
+# An older version has a program here, not a link.
+rm -f "$prefix/bin/xtstack-gui"
+ln -s ../lib/xtstack/xtstack-gui "$prefix/bin/xtstack-gui"
+chmod 755 "$prefix/lib/xtstack/xtstack-gui" "$prefix/bin/xtstack"
 desktop="$prefix/share/applications/dev.xtstack.app.desktop"
 sed "s|^Exec=.*|Exec=\"$prefix/bin/xtstack-gui\"|" "$desktop" > "$desktop.tmp"
 mv "$desktop.tmp" "$desktop"

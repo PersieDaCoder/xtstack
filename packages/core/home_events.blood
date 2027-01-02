@@ -1,0 +1,531 @@
+namespace core
+
+@derive(std.Json, Eq)
+pub struct PrMark {
+    pub seen: PrFacts = PrFacts {}
+    pub told: PrFacts = PrFacts {}
+    pub sent: Option<i64> = .None
+    pub acted: i64 = 0
+    pub mine: bool = false
+    pub active: bool = false
+    pub viewed: str = ""
+    pub hidden: Option<str> = .None
+    pub last: i64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct ItemMark {
+    pub comments: u32 = 0
+    pub comments_at: i64 = 0
+    pub state: str = ""
+    pub reopened: bool = false
+    pub fresh: bool = false
+    pub viewed: str = ""
+    pub hidden: Option<str> = .None
+    pub last: i64 = 0
+    /// The newest comment that notifications know. `comments_at` is for what you opened.
+    pub told_at: Option<i64> = .None
+    /// The item was not yours at the last look.
+    pub away: bool = false
+}
+
+@derive(std.Json, Eq)
+pub struct Marks {
+    pub looked: Option<i64> = .None
+    pub orgs: Vec<str> = []
+    pub prs: std.BTreeMap<str, PrMark> = std.BTreeMap.new()
+    pub items: std.BTreeMap<str, ItemMark> = std.BTreeMap.new()
+    pub visited: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum EventKind {
+    Comments,
+    CheckFailed,
+    Merged,
+    ReviewNeeded,
+    AuthorAnswered,
+    Voted,
+    Mentioned,
+    Assigned,
+    ItemMoved,
+    ItemComments,
+}
+
+@derive(std.Json, Eq)
+pub struct Event {
+    pub kind: EventKind
+    pub text: str
+    /// What else happened to the same subject.
+    pub detail: str
+    /// The title of the pull request or work item.
+    pub title: str
+    pub target: Target
+    pub thread: Option<u32>
+}
+
+/// An event in the list of notifications.
+@derive(std.Json, Eq)
+pub struct Told {
+    pub event: Event
+    pub at: i64
+    pub read: bool
+}
+
+@derive(Eq)
+pub struct Look {
+    pub view: HomeView = HomeView {}
+    pub events: Vec<Event> = []
+    pub marks: Marks = Marks {}
+}
+
+pub struct News {
+    pub kind: EventKind
+    pub text: str
+    pub named: bool
+    pub thread: Option<u32>
+}
+
+priv const EVENTS_QUIET: i64 = 600000
+priv const EVENTS_FORGET: i64 = 5184000000
+/// A look is stamped when its reply arrives, by the clock of this computer.
+priv const EVENTS_SLACK: i64 = 60000
+
+pub fn mark_key(org: str, id: u32) -> str { "${org.lower()}/$id" }
+
+priv fn code_mark(org: str) -> str { "code:${org.lower()}" }
+
+priv fn split_mark_key(key: str) -> Option<(str, u32)> {
+    let parts = key.split("/")
+    if parts.len() < 2 { return .None }
+    let id_text = parts[parts.len() - 1].clone()
+    let .Some(id) = digits_at(id_text, 0, id_text.len()) else { return .None }
+    if id > 4294967295 { return .None }
+    let org = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 { org.push("/") }
+        org.push(parts[i])
+    }
+    .Some((org, id.to_u32()))
+}
+
+/// The pull requests that are active and mine, in the order of the keys.
+pub fn Marks.tracked(m: Marks) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for (key, mark) in m.prs.entries_cloned() {
+        if !mark.active || !mark.mine { continue }
+        if split_mark_key(key) is .Some(pair) { out.push(pair) }
+    }
+    out
+}
+
+/// This organization was read before, so what is new in it is news.
+pub fn Marks.knows(m: Marks, org: str) -> bool { m.orgs.contains(org.lower()) }
+
+pub fn Marks.comment_count(m: Marks, org: str, id: u32) -> Option<u32> {
+    match m.items.get_view(mark_key(org, id)) {
+        .Some(mark) => .Some(mark.comments),
+        .None => .None,
+    }
+}
+
+/// Marks a pull request as acted on now, so that its own change is not news.
+pub fn Marks.acted_on_pr(move m: Marks, key: PrKey, now: i64) -> Marks {
+    let k = mark_key(key.place.org, key.id)
+    match m.prs.get_cloned(k) {
+        .Some(mark) => {
+            mark.acted = std.num.max(mark.acted, now)
+            m.prs.insert(k, mark)
+        },
+        .None => {},
+    }
+    m
+}
+
+/// Hides a row until its stamp changes.
+pub fn Marks.hide(move m: Marks, row: HomeRow) -> Marks {
+    match row.target {
+        .Pr(key) => {
+            let k = mark_key(key.place.org, key.id)
+            match m.prs.get_cloned(k) {
+                .Some(mark) => {
+                    mark.hidden = .Some(row.stamp.clone())
+                    m.prs.insert(k, mark)
+                },
+                .None => {},
+            }
+        },
+        .Item(item) => {
+            let k = mark_key(item.org, item.id)
+            match m.items.get_cloned(k) {
+                .Some(mark) => {
+                    mark.hidden = .Some(row.stamp.clone())
+                    m.items.insert(k, mark)
+                },
+                .None => {},
+            }
+        },
+    }
+    m
+}
+
+/// What other people did to one work item since the last look, as one event.
+priv fn item_news(watch: ItemWatch, mark: ItemMark, told_at: i64, assigned: bool, on: Switches) -> Option<Event> {
+    let id = watch.item.id
+    let new: Vec<Said> = []
+    let mention: Option<Said> = .None
+    let mention_key: i64 = -1
+    if watch.others is .Some(list) {
+        for said in list {
+            let when = millis(said.when)
+            if (when ?? 0) > told_at { new.push(said.clone()) }
+        }
+    }
+    for said in new {
+        if !said.mentions_me { continue }
+        let key = (millis(said.when) ?? 0)
+        if mention.is_none() || key >= mention_key {
+            mention_key = key
+            mention = .Some(said.clone())
+        }
+    }
+    let found: Vec<(EventKind, str)> = []
+    if mention is .Some(said) {
+        if on.mentions {
+            let who = if said.by.is_empty() { "Somebody" } else { said.by.clone() }
+            found.push((EventKind.Mentioned, "$who mentioned you in $id"))
+        }
+    }
+    if watch.changed_by is .Some(who) {
+        if !mark.away {
+            if assigned && on.assigned {
+                found.push((EventKind.Assigned, "$who assigned $id to you"))
+            }
+            if !assigned && on.items && !mark.state.is_empty() && mark.state != watch.item.state {
+                found.push((EventKind.ItemMoved, "$who moved $id to ${watch.item.state}"))
+            }
+        }
+    }
+    let plain: u64 = 0
+    for said in new { if !said.mentions_me { plain += 1 } }
+    if plain > 0 && on.items && !mark.away {
+        found.push((EventKind.ItemComments, "${plural(plain, "new comment")} on $id"))
+    }
+    if found.is_empty() { return .None }
+    let (kind, text) = found[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..found.len() { rest.push(found[i].1.clone()) }
+    .Some(Event {
+        kind,
+        text,
+        detail: std.text.join(rest, ". "),
+        title: watch.item.title.clone(),
+        target: Target.Item(watch.item.reference()),
+        thread: .None,
+    })
+}
+
+/// The newest comment time of a work item, or 0.
+priv fn last_said(watch: ItemWatch) -> i64 {
+    let best: i64 = 0
+    if watch.others is .Some(list) {
+        for said in list {
+            let when = (millis(said.when) ?? 0)
+            if when > best { best = when }
+        }
+    }
+    best
+}
+
+
+priv fn events_find_pr(prs: [PrWatch], k: str) -> Option<PrWatch> {
+    for w in prs { if PrWatch.key(w) == k { return .Some(w.clone()) } }
+    .None
+}
+
+priv fn events_find_item(items: [ItemWatch], k: str) -> Option<ItemWatch> {
+    for w in items { if ItemWatch.key(w) == k { return .Some(w.clone()) } }
+    .None
+}
+
+/// A pull request was opened: what it shows is no longer news.
+pub fn Marks.opened_pr(move m: Marks, data: HomeData, key: PrKey) -> Marks {
+    let k = mark_key(key.place.org, key.id)
+    let found = events_find_pr(data.prs, k)
+    if found is .Some(watch) {
+        match m.prs.get_cloned(k) {
+            .Some(mark) => {
+                let seen = PrWatch.facts(watch, mark.seen.clone(), mark.acted)
+                let told = seen.clone()
+                let updated = PrMark { seen: seen.clone(), told: told, sent: mark.sent, acted: mark.acted, mine: mark.mine, active: mark.active, viewed: "", hidden: mark.hidden.clone(), last: mark.last }
+                let viewed = PrWatch.stamp(watch, PrWatch.reasons(watch, .Some(updated.clone())))
+                m.prs.insert(k, PrMark { viewed, ..updated })
+            },
+            .None => {},
+        }
+    }
+    m
+}
+
+/// An item was opened: its comments are read and it is no longer new.
+pub fn Marks.opened_item(move m: Marks, data: HomeData, org: str, id: u32) -> Marks {
+    let k = mark_key(org, id)
+    let found = events_find_item(data.items, k)
+    if found is .Some(watch) {
+        match m.items.get_cloned(k) {
+            .Some(mark) => {
+                let last: i64 = 0
+                if watch.others is .Some(list) {
+                    for said in list { if (millis(said.when) ?? 0) > last { last = millis(said.when) ?? 0 } }
+                }
+                let comments_at = std.num.max(mark.comments_at, last)
+                let comments = std.num.max(mark.comments, watch.comments)
+                let updated = ItemMark { comments, comments_at, state: mark.state.clone(), reopened: false, fresh: false, viewed: "", hidden: mark.hidden.clone(), last: mark.last, told_at: mark.told_at, away: mark.away }
+                let viewed = ItemWatch.stamp(watch, ItemWatch.reasons(watch, .Some(updated.clone()), data.sprints.clone()))
+                m.items.insert(k, ItemMark { viewed, ..updated })
+            },
+            .None => {},
+        }
+    }
+    m
+}
+
+/// The text of a merged pull request: its work item, when every pull request of the item is done.
+priv fn merged_text(watch: PrWatch, data: HomeData) -> Option<str> {
+    let name = PrWatch.name(watch)
+    let linked: Option<ItemWatch> = .None
+    for w in data.items {
+        if w.prs is .Some(list) {
+            for p in list {
+                if p.org.eq_ignore_ascii_case(watch.pr.org) && p.id == watch.pr.id && linked.is_none() { linked = .Some(w.clone()) }
+            }
+        }
+    }
+    let Some(item) = linked else { return .Some("Merged: $name") }
+    let all: Vec<LinkedPr> = []
+    if item.prs is .Some(list) {
+        for p in list { if p.status != .Some(PrStatus.Abandoned) { all.push(p.clone()) } }
+    }
+    for p in all { if p.status is .None { return .Some("Merged: $name") } }
+    let done: u64 = 0
+    for p in all { if p.status == .Some(PrStatus.Completed) { done += 1 } }
+    if done == all.len() { .Some("Merged: $done of ${all.len()} PRs of ${item.item.id}") } else { .None }
+}
+
+/// What is new for one pull request since the last look. `now` holds the facts of this look.
+priv fn news(watch: PrWatch, mark: PrMark, now: PrFacts, data: HomeData, on: Switches) -> Vec<News> {
+    let out: Vec<News> = []
+    let told = mark.told.clone()
+    if watch.mine && now.merged && !told.merged {
+        if merged_text(watch.clone(), data.clone()) is .Some(text) {
+            if on.merged { out.push(News { kind: EventKind.Merged, text, named: true, thread: .None }) }
+        }
+        return out
+    }
+    if watch.status != PrStatus.Active { return out }
+    let name = PrWatch.name(watch)
+    if watch.mine {
+        let (count, thread) = PrWatch.news(watch.clone(), told.clone())
+        if count > 0 {
+            if on.comments { out.push(News { kind: EventKind.Comments, text: "${plural(count, "new comment")} on $name", named: true, thread }) }
+        }
+        for c in PrWatch.failed(watch.clone()) {
+            if !told.failed.contains(c.id.clone()) {
+                if on.checks { out.push(News { kind: EventKind.CheckFailed, text: "Check failed: ${c.name}", named: false, thread: .None }) }
+                break
+            }
+        }
+        if told.votes is .Some(old) {
+            for r in watch.reviewers {
+                if r.me { continue }
+                if old.contains((r.person.id.clone(), r.vote)) { continue }
+                let did = match r.vote {
+                    .Approved => "approved",
+                    .ApprovedWithSuggestions => "approved",
+                    .Waiting => "asks for changes on",
+                    .Rejected => "rejected",
+                    .NoVote => "",
+                }
+                if did.is_empty() { continue }
+                if on.votes { out.push(News { kind: EventKind.Voted, text: "${r.person.name} $did $name", named: true, thread: .None }) }
+            }
+        }
+        if now.conflict && !told.conflict {
+            if on.checks { out.push(News { kind: EventKind.CheckFailed, text: "Merge conflict", named: false, thread: .None }) }
+        }
+        return out
+    }
+    if now.answered > told.answered {
+        let (_, thread) = PrWatch.answer(watch.clone(), mark.acted)
+        if on.answered { out.push(News { kind: EventKind.AuthorAnswered, text: "Author answered: $name", named: true, thread }) }
+    }
+    if now.asked && !told.asked {
+        if on.review { out.push(News { kind: EventKind.ReviewNeeded, text: "Review needed: $name", named: true, thread: .None }) }
+    }
+    out
+}
+
+priv fn events_keep_prs(m: std.BTreeMap<str, PrMark>, now: i64) -> std.BTreeMap<str, PrMark> {
+    let out: std.BTreeMap<str, PrMark> = std.BTreeMap.new()
+    for (key, mark) in m.entries_cloned() { if now - mark.last < EVENTS_FORGET { out.insert(key.clone(), mark.clone()) } }
+    out
+}
+
+priv fn events_keep_items(m: std.BTreeMap<str, ItemMark>, now: i64) -> std.BTreeMap<str, ItemMark> {
+    let out: std.BTreeMap<str, ItemMark> = std.BTreeMap.new()
+    for (key, mark) in m.entries_cloned() { if now - mark.last < EVENTS_FORGET { out.insert(key.clone(), mark.clone()) } }
+    out
+}
+
+/// One look at the data: the news since the last look, and the marks to keep. The first look only saves marks.
+pub fn look(data: HomeData, marks: Marks, lens: Lens) -> Look {
+    let next = marks.clone()
+    let events: Vec<Event> = []
+    let read: Vec<str> = []
+    for s in data.sources {
+        if !(s.state is .Failed(_)) { read.push(s.org.lower()) }
+    }
+    for s in data.sources {
+        if s.state is .Ok { let c = code_mark(s.org); if !read.contains(c.clone()) { read.push(c) } }
+    }
+    let focus: Option<str> = match lens.focus {
+        .Some(k) => .Some(mark_key(k.place.org, k.id)),
+        .None => .None,
+    }
+    for watch in data.prs {
+        let key = PrWatch.key(watch)
+        let known = marks.orgs.contains(code_mark(watch.pr.org))
+        let since = marks.looked ?? lens.now
+        let mk: PrMark = match next.prs.get_cloned(key) {
+            .Some(m) => m,
+            .None => {
+                let now0 = PrWatch.facts(watch, PrFacts {}, 0)
+                let created = millis(watch.pr.created) ?? 0
+                let new = known && created > since
+                let start = PrFacts {
+                    comments_at: if known { std.num.min(since, now0.comments_at) } else { now0.comments_at },
+                    failed: if new { [] } else { now0.failed.clone() },
+                    conflict: !new && now0.conflict,
+                    asked: !known && now0.asked,
+                    answered: if known { std.num.min(since, now0.answered) } else { now0.answered },
+                    merged: now0.merged,
+                    shut: now0.shut.clone(),
+                    votes: now0.votes.clone(),
+                }
+                let fresh_mark = PrMark { seen: start.clone(), told: start }
+                if !known {
+                    let viewed = PrWatch.stamp(watch, PrWatch.reasons(watch, .Some(fresh_mark.clone())))
+                    PrMark { viewed, ..fresh_mark }
+                } else {
+                    fresh_mark
+                }
+            },
+        }
+        let mine = watch.mine
+        let active = watch.status == PrStatus.Active
+        let last = lens.now
+        let now = PrWatch.facts(watch, mk.told.clone(), mk.acted)
+        if focus == .Some(key.clone()) {
+            let seen = PrWatch.facts(watch, mk.seen.clone(), mk.acted)
+            let updated = PrMark { seen, told: now, mine, active, last, ..mk }
+            let viewed = PrWatch.stamp(watch, PrWatch.reasons(watch, .Some(updated.clone())))
+            next.prs.insert(key, PrMark { viewed, ..updated })
+            continue
+        }
+        let found = news(watch, mk.clone(), now.clone(), data, lens.switches)
+        if found.is_empty() {
+            next.prs.insert(key, PrMark { told: now, mine, active, last, ..mk })
+            continue
+        }
+        let quiet = match mk.sent {
+            .Some(sent) => lens.now - sent < EVENTS_QUIET,
+            .None => false,
+        }
+        if quiet {
+            let active2 = active || (now.merged && !mk.told.merged)
+            next.prs.insert(key, PrMark { mine, active: active2, last, ..mk })
+            continue
+        }
+        let first = found[0].clone()
+        let name = PrWatch.name(watch)
+        let twin = events.any({ e => first.kind == EventKind.Merged && e.kind == EventKind.Merged && e.text == first.text })
+        let detail_parts: Vec<str> = []
+        if !first.named { detail_parts.push(name.clone()) }
+        for i in 1..found.len() { detail_parts.push(found[i].text.clone()) }
+        if !twin {
+            events.push(Event {
+                kind: first.kind,
+                text: first.text.clone(),
+                detail: std.text.join(detail_parts, ". "),
+                title: watch.pr.title.clone(),
+                target: Target.Pr(PullRequest.key(watch.pr)),
+                thread: first.thread,
+            })
+        }
+        next.prs.insert(key, PrMark { sent: .Some(lens.now), told: now, mine, active, last, ..mk })
+    }
+    for watch in data.items {
+        let known = marks.knows(watch.item.org)
+        let last_seen = last_said(watch.clone())
+        let old: Option<ItemMark> = marks.items.get_cloned(ItemWatch.key(watch))
+        let since = marks.looked ?? lens.now
+        let key = ItemWatch.key(watch)
+        let mk: ItemMark = match next.items.get_cloned(key) {
+            .Some(m) => m,
+            .None => {
+                let fresh_mark = ItemMark {
+                    comments: watch.comments,
+                    comments_at: if known { since } else { std.num.max(last_seen, since) },
+                    state: watch.item.state.clone(),
+                    fresh: known && watch.done.is_none(),
+                }
+                if !known {
+                    let viewed = ItemWatch.stamp(watch, ItemWatch.reasons(watch, .Some(fresh_mark.clone()), data.sprints))
+                    ItemMark { viewed, ..fresh_mark }
+                } else {
+                    fresh_mark
+                }
+            },
+        }
+        // It was in the list before, then it was not, and a change since then brought it back.
+        let back = match old.clone() {
+            .Some(m) => m.away || (marks.looked.is_some() && m.last < (marks.looked ?? 0) && (millis(watch.item.changed.clone()) ?? 0) > m.last - EVENTS_SLACK),
+            .None => false,
+        }
+        let assigned = (old.is_none() || back) && watch.done.is_none() && !home_is_closed(watch.category.clone())
+        let fresh = mk.fresh || (known && mk.away && watch.done.is_none())
+        let away = false
+        let told_at = mk.told_at ?? since
+        if known {
+            if item_news(watch.clone(), ItemMark { away: false, ..mk.clone() }, told_at, assigned, lens.switches) is .Some(e) { events.push(e) }
+        }
+        let told_at2: Option<i64> = Option.Some(std.num.max(told_at, last_seen))
+        let reopened = mk.reopened || (home_is_testing(mk.state.clone()) && !home_is_testing(watch.item.state.clone()) && !home_is_closed(watch.category.clone()))
+        let (reopened, fresh) = if watch.done.is_some() { (false, false) } else { (reopened, fresh) }
+        next.items.insert(key, ItemMark { comments: mk.comments, comments_at: mk.comments_at, state: watch.item.state.clone(), reopened, fresh, viewed: mk.viewed.clone(), hidden: mk.hidden.clone(), last: lens.now, told_at: told_at2, away })
+    }
+    for watch in data.mentions {
+        let known = marks.knows(watch.item.org)
+        let since = marks.looked ?? lens.now
+        let last_seen = last_said(watch.clone())
+        let key = ItemWatch.key(watch)
+        let mk: ItemMark = match next.items.get_cloned(key) {
+            .Some(m) => m,
+            .None => ItemMark {
+                comments: watch.comments,
+                comments_at: std.num.max(last_seen, since),
+                told_at: if known { .Some(since - LATE) } else { .None },
+            },
+        }
+        let told_at = mk.told_at ?? since
+        if known {
+            if item_news(watch.clone(), ItemMark { away: true, ..mk.clone() }, told_at, false, lens.switches) is .Some(e) { events.push(e) }
+        }
+        next.items.insert(key, ItemMark { told_at: .Some(std.num.max(told_at, last_seen)), state: watch.item.state.clone(), last: lens.now, away: true, ..mk })
+    }
+    for r in read { if !next.orgs.contains(r.clone()) { next.orgs.push(r.clone()) } }
+    next.looked = .Some(lens.now)
+    next.prs = events_keep_prs(next.prs.clone(), lens.now)
+    next.items = events_keep_items(next.items.clone(), lens.now)
+    Look { view: view(data, next.clone(), lens), events, marks: next }
+}

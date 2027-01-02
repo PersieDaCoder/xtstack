@@ -1,0 +1,350 @@
+namespace core
+
+/// Which pull requests a list asks for: active ones, all of them, or the completed ones.
+pub enum PrSearch { Active, All, Completed }
+
+/// One list request. `project` is `.None` for the whole organization.
+priv struct PrAsk { project: Option<str>, id: str, role: str }
+
+/// The text of a path as a number, as `i64`, or 0.
+pub fn pr_i64_at(v: std.json.Value, path: str) -> i64 {
+    let .Some(found) = value_at(v, path) else { return 0 }
+    found.as_i64() ?? 0
+}
+
+/// The text of a path as a number, as `u64`, or 0.
+pub fn pr_u64_at(v: std.json.Value, path: str) -> u64 {
+    let .Some(found) = value_at(v, path) else { return 0 }
+    found.as_u64() ?? 0
+}
+
+/// True when the value at the path is an object.
+pub fn pr_is_object_at(v: std.json.Value, path: str) -> bool {
+    let .Some(found) = value_at(v, path) else { return false }
+    found.is_object()
+}
+
+/// The address of the repository of a pull request.
+pub fn pr_url(org: str, project: str, repo: str) -> str {
+    "${BASE}/$org/${segment(project)}/_apis/git/repositories/${segment(repo)}"
+}
+
+pub fn status(name: str) -> ThreadStatus {
+    match name {
+        "active" => .Active,
+        "fixed" => .Fixed,
+        "wontFix" => .WontFix,
+        "byDesign" => .ByDesign,
+        "pending" => .Pending,
+        _ => .Closed,
+    }
+}
+
+/// The vote of a reviewer, from the number that Azure DevOps keeps.
+pub fn vote(value: i64) -> Vote {
+    if value == 10 { return .Approved }
+    if value == 5 { return .ApprovedWithSuggestions }
+    if value == -5 { return .Waiting }
+    if value == -10 { return .Rejected }
+    .NoVote
+}
+
+/// The later of two times, each an ISO text. A time that reads is kept over one that does not.
+pub fn keep_later(latest: str, candidate: str) -> str {
+    if candidate.is_empty() { return latest.clone() }
+    let newer = match (millis(latest), millis(candidate)) {
+        (.Some(have), .Some(want)) => want > have,
+        (.None, .Some(_)) => true,
+        _ => latest.is_empty(),
+    }
+    if newer { candidate.clone() } else { latest.clone() }
+}
+
+priv fn pr_branch(value: std.json.Value, path: str) -> str {
+    let name = text_at(value, path)
+    if name.starts_with("refs/heads/") { name["refs/heads/".len()..].clone() } else { name }
+}
+
+/// The pull request of a reply, for the sessions that can read it. `.None` when the reply has no id.
+pub fn pull_request(value: std.json.Value, sessions: [Session], finder: Session) -> Option<PullRequest> {
+    let reviewers = list_at(value, "reviewers")
+    let reviewer: Option<std.json.Value> = .None
+    let reviewer_name: Option<str> = .None
+    for s in sessions {
+        if reviewer is .None {
+            for r in reviewers {
+                if reviewer is .None && same_text(text_at(r, "id"), s.identity.id) {
+                    reviewer = .Some(r.clone())
+                    reviewer_name = .Some(s.identity.sign_in_name.clone())
+                }
+            }
+        }
+    }
+    let creator = text_at(value, "createdBy/id")
+    let author_name: Option<str> = .None
+    for s in sessions {
+        if author_name is .None && same_text(s.identity.id, creator) {
+            author_name = .Some(s.identity.sign_in_name.clone())
+        }
+    }
+    let account = reviewer_name ?? (author_name ?? finder.identity.sign_in_name.clone())
+    let created = text_at(value, "creationDate")
+    let updated = keep_later(keep_later(keep_later("", text_at(value, "lastUpdatedDate")), text_at(value, "closedDate")), created)
+    let .Some(id) = number_at(value, "pullRequestId") else { return .None }
+    let my_vote: Option<Vote> = .None
+    let required = false
+    if reviewer is .Some(r) {
+        my_vote = .Some(vote(pr_i64_at(r, "vote")))
+        required = bool_at(r, "isRequired")
+    }
+    .Some(PullRequest {
+        org: finder.connection.org.clone(),
+        project: text_at(value, "repository/project/name"),
+        repo: text_at(value, "repository/name"),
+        account,
+        id,
+        title: text_at(value, "title"),
+        author: text_at(value, "createdBy/displayName"),
+        source_branch: pr_branch(value, "sourceRefName"),
+        target_branch: pr_branch(value, "targetRefName"),
+        created,
+        updated,
+        status: pr_status(value),
+        draft: bool_at(value, "isDraft"),
+        auto_complete: pr_is_object_at(value, "autoCompleteSetBy"),
+        my_vote,
+        required,
+        conflicts: text_at(value, "mergeStatus") == "conflicts",
+        open_threads: 0,
+        threads_loaded: false,
+        main_contributor: "",
+        main_contributor_commits: 0,
+        contributors_loaded: false,
+    })
+}
+
+/// One page at a time, until a page is not full or the pages run out.
+pub fn pull_requests_in_status(session: Session, project: Option<str>, id: str, role: str, status: str) -> Vec<std.json.Value> needs { Web } fails { AdoError } {
+    let scope = match project { .Some(p) => "/${segment(p)}", .None => "" }
+    let found: Vec<std.json.Value> = []
+    for page in 0..PAGES {
+        let url = "${BASE}/${session.connection.org}$scope/_apis/git/pullrequests?searchCriteria.status=$status&searchCriteria.$role=${segment(id)}&$$top=${PAGE}&$$skip=${page * PAGE}&api-version=7.1"
+        let reply = session.client.get_json(url, "list pull requests", CODE)?
+        let values = list_at(reply, "value")
+        let more = values.len() >= PAGE
+        found.append_move(values)
+        if !more { break }
+    }
+    found
+}
+
+/// The completed pull requests, the first hundred only.
+pub fn completed_pull_requests_in(session: Session, project: Option<str>, id: str, role: str) -> Vec<std.json.Value> needs { Web } fails { AdoError } {
+    let scope = match project { .Some(p) => "/${segment(p)}", .None => "" }
+    let url = "${BASE}/${session.connection.org}$scope/_apis/git/pullrequests?searchCriteria.status=completed&searchCriteria.$role=${segment(id)}&$$top=100&api-version=7.1"
+    let reply = session.client.get_json(url, "list completed pull requests", CODE)?
+    list_at(reply, "value")
+}
+
+/// One list of pull requests, as the kind asks for it.
+pub fn pr_list_one(session: Session, kind: PrSearch, project: Option<str>, id: str, role: str) -> Vec<std.json.Value> needs { Web } fails { AdoError } {
+    match kind {
+        .Active => pull_requests_in_status(session, project, id, role, "active")?,
+        .All => pull_requests_in_status(session, project, id, role, "all")?,
+        .Completed => completed_pull_requests_in(session, project, id, role)?,
+    }
+}
+
+/// The reads of a list: for each target, each identity, as reviewer and as creator.
+priv fn pr_asks(ids: [str], targets: Vec<Option<str>>) -> Vec<PrAsk> {
+    let out: Vec<PrAsk> = []
+    for t in targets {
+        for id in ids {
+            for role in ["reviewerId", "creatorId"] {
+                out.push(PrAsk { project: t.clone(), id: id.clone(), role: role.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// One list of the whole organization for every identity. `.None` when one of the reads failed,
+/// so that the caller asks project by project. `only` keeps the pull requests of those projects.
+pub fn pr_list_org_wide(session: Session, ids: [str], only: [str], kind: PrSearch) -> Option<Vec<std.json.Value>> needs { Web, std.tasks.Tasks } {
+    let none: Vec<Option<str>> = []
+    none.push(.None)
+    let asks = pr_asks(ids, none)
+    let replies = std.tasks.for_n_bounded(asks.len(), WIDTH) { i => try pr_list_one(session, kind, asks[i].project.clone(), asks[i].id.clone(), asks[i].role.clone()) }
+    let found: Vec<std.json.Value> = []
+    for r in move replies {
+        match move r {
+            .Ok(values) => found.append_move(values),
+            .Err(_) => return .None,
+        }
+    }
+    found.retain { v => only.is_empty() || only.any { p => same_text(text_at(v, "repository/project/name"), p) } }
+    .Some(found)
+}
+
+/// The lists of each project. One project that fails gives one error and none of its rows.
+/// When every project fails the same way, one error is kept, without a project.
+pub fn pr_list_by_project(session: Session, ids: [str], names: [str], kind: PrSearch) -> (Vec<std.json.Value>, Vec<AdoError>) needs { Web, std.tasks.Tasks } {
+    let targets: Vec<Option<str>> = []
+    for n in names { targets.push(.Some(n.clone())) }
+    if targets.is_empty() { targets.push(.None) }
+    let per = ids.len() * 2
+    let asks = pr_asks(ids, targets.clone())
+    let replies = std.tasks.for_n_bounded(asks.len(), WIDTH) { i => try pr_list_one(session, kind, asks[i].project.clone(), asks[i].id.clone(), asks[i].role.clone()) }
+    let found: Vec<std.json.Value> = []
+    let errors: Vec<AdoError> = []
+    let group: Vec<std.json.Value> = []
+    let failed: Option<AdoError> = .None
+    let at: u64 = 0
+    let t: u64 = 0
+    for r in move replies {
+        match move r {
+            .Ok(values) => group.append_move(values),
+            .Err(e) => if failed is .None { failed = .Some(e) },
+        }
+        at += 1
+        if at == per {
+            match failed {
+                .Some(e) => errors.push(AdoError { target: targets[t].clone() ?? "", ..e }),
+                .None => found.append_move(group),
+            }
+            group = []
+            failed = .None
+            at = 0
+            t += 1
+        }
+    }
+    if errors.len() == targets.len() && !errors.is_empty() {
+        let same = true
+        for i in 1..errors.len() { if errors[i].kind != errors[0].kind { same = false } }
+        if same {
+            let only = AdoError { target: "", ..errors[0].clone() }
+            return (found, [only])
+        }
+    }
+    (found, errors)
+}
+
+/// The thread of a reply, with the comments that are not deleted or system notes. `.None` without comments.
+priv fn pr_thread_of(value: std.json.Value) -> Option<Thread> {
+    if bool_at(value, "isDeleted") { return .None }
+    let comments: Vec<Comment> = []
+    for c in list_at(value, "comments") {
+        if bool_at(c, "isDeleted") || text_at(c, "commentType") == "system" { continue }
+        comments.push(Comment { author: text_at(c, "author/displayName"), body: text_at(c, "content"), when: text_at(c, "publishedDate") })
+    }
+    if comments.is_empty() { return .None }
+    let right = number_at(value, "threadContext/rightFileStart/line")
+    let left = number_at(value, "threadContext/leftFileStart/line")
+    let path: Option<str> = .None
+    if value_at(value, "threadContext/filePath") is .Some(p) {
+        if p.as_str() is .Some(s) { path = .Some(pr_strip_slashes(s)) }
+    }
+    let .Some(id) = number_at(value, "id") else { return .None }
+    let old = right.is_none() && left.is_some()
+    let line = if right is .Some(_) { right } else { left }
+    .Some(Thread {
+        id,
+        path,
+        side: if old { .Old } else { .New },
+        line,
+        status: status(text_at(value, "status")),
+        comments,
+    })
+}
+
+/// Removes every `/` at the start.
+pub fn pr_strip_slashes(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() && text.byte(at) == '/' { at += 1 }
+    text[at..].clone()
+}
+
+/// Threads that are still open.
+pub fn open_threads(threads: [Thread]) -> u32 {
+    let n: u32 = 0
+    for t in threads { if t.status is .Active || t.status is .Pending { n += 1 } }
+    n
+}
+
+/// The threads of a reply, and the latest time of any of them, kept as text.
+pub fn threads_with_activity(client: Client, url: str) -> (Vec<Thread>, str) needs { Web } fails { AdoError } {
+    let reply = client.get_json(url, "read pull request threads", CODE)?
+    let values = list_at(reply, "value")
+    let latest = ""
+    let threads: Vec<Thread> = []
+    for value in values {
+        if !bool_at(value, "isDeleted") {
+            latest = keep_later(latest, text_at(value, "lastUpdatedDate"))
+            latest = keep_later(latest, text_at(value, "publishedDate"))
+            for comment in list_at(value, "comments") {
+                if !bool_at(comment, "isDeleted") { latest = keep_later(latest, text_at(comment, "publishedDate")) }
+            }
+        }
+        if pr_thread_of(value) is .Some(t) { threads.push(t) }
+    }
+    (threads, latest)
+}
+
+/// The pull requests that the identities of a list read, with the projects of the organization when the whole
+/// organization is refused. One project that fails gives one error and none of its rows.
+pub fn gather_pull_requests(session: Session, ids: [str], only: [str], kind: PrSearch) -> (Vec<std.json.Value>, Vec<AdoError>) needs { Web, std.tasks.Tasks } {
+    if only.len() != 1 {
+        if pr_list_org_wide(session.clone(), ids, only, kind) is .Some(found) {
+            let none: Vec<AdoError> = []
+            return (found, none)
+        }
+    }
+    let names: Vec<str> = if only.is_empty() { projects(session.clone()) catch { AdoError { .. } => [] } } else { only.to_vec() }
+    pr_list_by_project(session, ids, names, kind)
+}
+
+/// The pull requests that the signed-in identities review.
+pub fn my_pull_requests(session: Session, ids: [str], only: [str]) -> (Vec<std.json.Value>, Vec<AdoError>) needs { Web, std.tasks.Tasks } {
+    gather_pull_requests(session, ids, only, .Active)
+}
+
+/// The pull requests that the identities review or create, whatever their status.
+pub fn all_pull_requests(session: Session, ids: [str], only: [str]) -> (Vec<std.json.Value>, Vec<AdoError>) needs { Web, std.tasks.Tasks } {
+    gather_pull_requests(session, ids, only, .All)
+}
+
+/// The lists of one reader: each kind of list, for the identities of its organization.
+priv fn pr_reader_lists(session: Session, sessions: [Session], found: Import, kinds: [PrSearch]) -> (Vec<std.json.Value>, Vec<AdoError>) needs { Web, std.tasks.Tasks } {
+    let org = session.connection.org.clone()
+    let ids: Vec<str> = []
+    for s in sessions {
+        if same_text(s.connection.org, org) { ids.push(s.identity.id.clone()) }
+    }
+    ids.sort()
+    ids.dedup()
+    let only: Vec<str> = []
+    if !found.routes.is_empty() {
+        for s in same_pat(sessions, session.clone()) { only.push(s.connection.project.clone()) }
+    }
+    let lists = std.tasks.for_n_bounded(kinds.len(), WIDTH) { k => gather_pull_requests(session.clone(), ids.clone(), only.clone(), kinds[k]) }
+    let values: Vec<std.json.Value> = []
+    let failed: Vec<AdoError> = []
+    for (more, errors) in move lists {
+        values.append_move(more)
+        failed.append_move(errors)
+    }
+    (values, failed)
+}
+
+/// One reader for each PAT of the organizations, and the pull requests that it lists. The readers that the routes
+/// say read code come first.
+pub fn pull_request_lists(sessions: [Session], found: Import, kinds: [PrSearch]) -> (Vec<Session>, Vec<(Vec<std.json.Value>, Vec<AdoError>)>) needs { Web, std.tasks.Tasks } {
+    let readers: Vec<Session> = []
+    for s in sessions {
+        let again = readers.any { r => same_text(r.connection.org, s.connection.org) && Secret.same(r.connection.token.clone(), s.connection.token.clone()) }
+        if !again { readers.push(s.clone()) }
+    }
+    readers.sort_by_key { s => if reads_code(sessions, s.clone(), found.clone()) { 0u64 } else { 1u64 } }
+    let lists = std.tasks.for_n_bounded(readers.len(), WIDTH) { i => pr_reader_lists(readers[i].clone(), sessions, found.clone(), kinds) }
+    (readers, lists)
+}

@@ -1,20 +1,20 @@
 # Run tracker
 
-Starts a task on work items or pull requests in an agent, and shows its state. Read this before you change `tasks` or `runs` in `crates/xtstack-core/src` and `crates/xtstack-ui/src`, or `multiplexers.rs`, `rex_sessions.rs`, `hc_sessions.rs` and `terminal_sessions.rs` in `crates/xtstack-platform/src`.
+Starts a task on work items or pull requests in an agent, and shows its state. Read this before you change `tasks` or `runs` in `packages/core` and `packages/gui`, or `platform/multiplexers.blood`, `platform/rex_sessions.blood`, `platform/hc_sessions.blood` and `platform/terminal_sessions.blood`.
 
 ## Tasks
 
-A task is a general prompt, not a skill. All prompts are in `crates/xtstack-core/src/tasks/prompts`. To change one, edit its file and build the app.
+A task is a general prompt, not a skill. All prompts are in `packages/core/task_prompts.blood`. To change one, edit its text and build the app.
 
-| File | Used for |
+| Prompt | Used for |
 |---|---|
-| `build-feature.md`, `fix-bug.md`, `refactor.md` | Work items. The user chooses the kind |
-| `resolve.md` | Pull requests. There is no choice |
-| `rules.md` | Follows each prompt |
+| `PROMPT_BUILD_FEATURE`, `PROMPT_FIX_BUG`, `PROMPT_REFACTOR` | Work items. The user chooses the kind |
+| `PROMPT_RESOLVE` | Pull requests. There is no choice |
+| `PROMPT_RULES` | Follows each prompt |
 
-`{items}` in a prompt becomes the list of links. To add a kind, add it to `TaskKind` in `task_prompts.rs`, and to `KINDS` in `start_task_view.rs`.
+`{items}` in a prompt becomes the list of links. To add a kind, add it to `TaskKind` in `core/task_prompts.blood`, and to `KINDS` in `gui/start_task_view.blood`.
 
-To start a task from another screen, call `App::open_task` with a list of `Subject`. All must be work items, or all must be pull requests.
+To start a task from another screen, call `App.open_task` with a list of `Subject`. All must be work items, or all must be pull requests.
 
 ## Rules
 
@@ -33,7 +33,7 @@ Why: the [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) do not
 
 ## Agents
 
-`RunAgent` in `run_model.rs` holds the name, the command and the arguments. The user chooses the usual one in Settings, Tasks, and can change it for one start in the dialog.
+`RunAgent` in `core/run_model.blood` holds the name, the command and the arguments. The user chooses the usual one in Settings, Tasks, and can change it for one start in the dialog.
 
 | Agent | Command | State in Rex (Herdr: see below) |
 |---|---|---|
@@ -48,7 +48,7 @@ XTStack looks for a command in `PATH`, `~/.local/bin`, `~/.volta/bin`, `/opt/hom
 
 ## Folders
 
-Each session starts in one folder, so a start with items of several projects opens at least one session for each project. `project_folders.rs` in `crates/xtstack-platform/src` takes the first of these:
+Each session starts in one folder, so a start with items of several projects opens at least one session for each project. `platform/project_folders.blood` in `packages/platform` takes the first of these:
 
 1. The folder of the project in Settings, Tasks (`folders`, by `org/project`).
 2. A git clone whose `origin` is the project, directly in `~/coding`, `code`, `dev`, `projects`, `src`, `repos` or `Developer`. If there are more, step 3 decides, or the user must set one. Only `.git/config` is read. A sign-in in the address is dropped and never shown.
@@ -71,7 +71,7 @@ One that is not installed cannot be chosen in the settings. If the chosen one is
 
 Each run keeps its `holder`. A run without one was saved before there were others and is in Rex. A change of the setting affects only new runs. Each holder is looked at in its own thread, and the callout `runs-trouble` has one line for each one that does not answer.
 
-To add one: implement `Sessions` (`check`, `start`, `look`, `show`) in its own file, and add it to `Multiplexer` in `run_model.rs`, to `sessions` in `multiplexers.rs` and to `MULTIPLEXERS` in `settings_runs_view.rs`.
+To add one: implement `Sessions` (`check`, `start`, `look`, `show`) in its own file, and add it to `Multiplexer` in `core/run_model.blood`, to `sessions` in `platform/multiplexers.blood` and to `MULTIPLEXERS` in `gui/settings_runs_view.blood`.
 
 The step of a run comes from `<temp folder>/xt-rules-marks/<id>-*.json`, which xt-build writes. Only for a run with one work item, and only when the agent uses xt-build. XTStack looks every 3 s, or 10 s when another window has the focus. A run leaves the list when its session is closed. The runs are in `task-runs.json` in the data folder.
 

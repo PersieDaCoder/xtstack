@@ -1,0 +1,295 @@
+/// The columns of each table as the Settings and the Columns menu show them. The columns of Query results belong to the
+/// query; their widths are a setting.
+namespace gui
+
+priv fn tables_prefs(s: App, home: Screen) -> core.TablePrefs {
+    match home {
+        .Sprint => s.dash.settings.tables.sprint.clone(),
+        .Query => s.dash.settings.tables.query.clone(),
+        .PrList => s.dash.settings.tables.prs.clone(),
+        _ => s.dash.settings.tables.work.clone(),
+    }
+}
+
+priv fn App.put_table_prefs(mut s: App, home: Screen, move prefs: core.TablePrefs, mut tx: Tx) {
+    match home {
+        .Sprint => s.dash.settings.tables.sprint = prefs,
+        .Query => s.dash.settings.tables.query = prefs,
+        .PrList => s.dash.settings.tables.prs = prefs,
+        _ => s.dash.settings.tables.work = prefs,
+    }
+    s.keep_settings(mut tx)
+}
+
+/// True while the columns cannot change: the text of a query shows, or has a problem, and the text holds its columns.
+pub fn App.columns_locked(s: App, home: Screen) -> bool {
+    home == .Query && (s.queries.show_text || s.queries.text_only.is_some())
+}
+
+/// The ids of all columns in their order, with the hidden ones in their places. A query has only the columns that it shows.
+priv fn tables_order(s: App, home: Screen) -> Vec<str> {
+    if home == .Query { return effective_query_columns(s.queries.columns.clone()) }
+    let out: Vec<str> = []
+    for choice in s.table_columns(home) { out.push(choice.id.clone()) }
+    out
+}
+
+/// Gives the table on the screen this order.
+priv fn App.order_table(mut s: App, home: Screen, move order: Vec<str>) {
+    let table = s.list_table(home)
+    table.order = order
+    s.put_table(home, table)
+}
+
+priv fn tables_has(list: [str], id: str) -> bool {
+    for one in list {
+        if std.text.eq_ignore_ascii_case(one, id) { return true }
+    }
+    false
+}
+
+priv fn tables_push(mut order: Vec<str>, id: str) -> Vec<str> {
+    if !tables_has(order, id) { order.push(id.clone()) }
+    order.clone()
+}
+
+/// Every column of a table in its current order. Locked columns (ID and Title) are always visible;
+/// optional columns carry the user's visibility choice.
+pub fn App.table_columns(s: App, home: Screen) -> Vec<TableColumnChoice> {
+    let specs = column_specs(home)
+    let prefs = tables_prefs(s, home)
+    let order: Vec<str> = []
+    if home == .Query {
+        for id in effective_query_columns(s.queries.columns.clone()) { order = tables_push(mut order, id.clone()) }
+        for (id, _, _) in specs.clone() { order = tables_push(mut order, id.clone()) }
+    } else {
+        for id in prefs.order.clone() {
+            if specs.any({ spec => spec.0 == id }) { order = tables_push(mut order, id.clone()) }
+        }
+        for (id, _, _) in specs.clone() { order = tables_push(mut order, id.clone()) }
+    }
+    let out: Vec<TableColumnChoice> = []
+    for id in order {
+        if specs.find_index({ spec => spec.0 == id }) is .Some(at) {
+            let (_, label, note) = specs[at].clone()
+            let locked = is_identity(home, id)
+            let visible = locked || if home == .Query { tables_has(s.queries.columns, id) } else { !tables_has(prefs.hidden, id) }
+            out.push(TableColumnChoice { id: id.clone(), label: label.clone(), note: note.clone(), visible: visible, locked: locked })
+        }
+    }
+    out
+}
+
+pub fn App.table_column_visible(s: App, home: Screen, id: str) -> bool {
+    if is_identity(home, id.clone()) { return true }
+    if home == .Query { return tables_has(s.queries.columns, id) }
+    !tables_has(tables_prefs(s, home).hidden.clone(), id.clone())
+}
+
+/// How many columns the count of a table shows: the visible columns, less the ones this screen does not offer.
+pub fn App.table_visible_count(s: App, home: Screen) -> u64 {
+    let choices = s.table_columns(home)
+    let count: u64 = 0
+    for choice in choices.clone() {
+        if choice.visible { count += 1 }
+    }
+    if home == .PrList && s.project.is_some() && s.table_column_visible(home, "org") { count -= 1 }
+    if home == .Sprint && !s.has_plan() {
+        for choice in choices.clone() {
+            if choice.visible && is_plan(choice.id.clone()) { count -= 1 }
+        }
+    }
+    if home == .Work {
+        if s.project.is_some() && table_choice_visible(choices.clone(), "org") { count -= 1 }
+        if s.missing_plan {
+            if table_choice_visible(choices.clone(), "changed") { count -= 1 }
+        } else if table_choice_visible(choices.clone(), "missing") {
+            count -= 1
+        }
+    }
+    count
+}
+
+/// True when the column of this id is in the choices and shows.
+priv fn table_choice_visible(choices: [TableColumnChoice], id: str) -> bool {
+    for choice in choices {
+        if choice.id == id && choice.visible { return true }
+    }
+    false
+}
+
+pub fn App.table_has_hidden(s: App, home: Screen) -> bool {
+    for choice in s.table_columns(home) {
+        if !choice.locked && !choice.visible { return true }
+    }
+    false
+}
+
+/// Whether the table differs from the default columns, order and widths.
+pub fn App.table_customized(s: App, home: Screen) -> bool {
+    let prefs = tables_prefs(s, home)
+    if prefs.widths.len() > 0 { return true }
+    if home == .Query {
+        return effective_query_columns(s.queries.columns.clone()) != default_query_columns()
+    }
+    let current: Vec<str> = []
+    for choice in s.table_columns(home) { current.push(choice.id.clone()) }
+    let default: Vec<str> = []
+    for (id, _, _) in column_specs(home) { default.push(id.clone()) }
+    let hidden_default: Vec<str> = []
+    for one in hidden_by_default(home).to_vec_cloned() { hidden_default.push(one.clone()) }
+    let differs = prefs.hidden.len() != hidden_default.len()
+    for id in prefs.hidden.clone() {
+        if !tables_has(hidden_default, id) { differs = true }
+    }
+    differs || current != default
+}
+
+/// Whether a column can move one place up or down in the table.
+pub fn App.table_can_move(s: App, home: Screen, id: str, up: bool) -> bool {
+    let choices = s.table_columns(home)
+    let at: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < choices.len() {
+        if choices[i].id == id {
+            at = i
+            found = true
+        }
+        i += 1
+    }
+    if !found { return false }
+    if up {
+        if at == 0 { return false }
+    } else if at + 1 >= choices.len() {
+        return false
+    }
+    let target = if up { at - 1 } else { at + 1 }
+    if home == .Query { choices[at].visible && choices[target].visible } else { true }
+}
+
+priv fn tables_toggle(list: Vec<str>, id: str, visible: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in list {
+        if !std.text.eq_ignore_ascii_case(one, id) { out.push(one.clone()) }
+    }
+    if !visible { out.push(id.clone()) }
+    out
+}
+
+/// Shows or hides an optional column.
+pub fn App.set_table_column(mut s: App, home: Screen, id: str, visible: bool, mut tx: Tx) {
+    if is_identity(home, id.clone()) { return }
+    if s.table_column_visible(home, id.clone()) == visible { return }
+    if home == .Query {
+        if s.columns_locked(home) { return }
+        s.queries.toggle_column(id.clone())
+        s.queries.columns = effective_query_columns(s.queries.columns.clone())
+        s.order_table(home, s.queries.columns.clone())
+        return
+    }
+    let prefs = tables_prefs(s, home)
+    prefs.hidden = tables_toggle(prefs.hidden.clone(), id.clone(), visible)
+    s.put_table_prefs(home, prefs, mut tx)
+    s.order_table(home, tables_order(s, home))
+}
+
+/// Shows every optional column of the table.
+pub fn App.show_all_table_columns(mut s: App, home: Screen, mut tx: Tx) {
+    if home == .Query {
+        if s.columns_locked(home) { return }
+        let ids: Vec<str> = []
+        for (id, _, _) in column_specs(.Query) { ids.push(id.clone()) }
+        s.queries.columns = ids
+        s.queries.rows_changed()
+        s.apply_table_prefs(home)
+        return
+    }
+    let prefs = tables_prefs(s, home)
+    prefs.hidden = []
+    s.put_table_prefs(home, prefs, mut tx)
+}
+
+/// Restores the default columns, order and widths of the table.
+pub fn App.reset_table_layout(mut s: App, home: Screen, mut tx: Tx) {
+    if s.columns_locked(home) { return }
+    if home == .Query {
+        s.queries.columns = default_query_columns()
+        s.queries.rows_changed()
+    }
+    let table = s.list_table(home)
+    table.order = []
+    table.widths.clear()
+    s.put_table(home, table)
+    s.put_table_prefs(home, core.TablePrefs { hidden: hidden_by_default(home).to_vec_cloned() }, mut tx)
+}
+
+/// Moves a column one place up or down, and keeps the new order of the table.
+pub fn App.move_table_column(mut s: App, home: Screen, id: str, up: bool, mut tx: Tx) {
+    if !s.table_can_move(home, id.clone(), up) || s.columns_locked(home) { return }
+    let order = tables_order(s, home)
+    let .Some(at) = order.find_index({ one => std.text.eq_ignore_ascii_case(one, id) }) else { return }
+    s.set_table_order(home, table_moved(order, at, if up { at - 1 } else { at + 1 }), mut tx)
+}
+
+/// Keeps a full order of the columns: a query in its columns, each other table in the settings.
+priv fn App.set_table_order(mut s: App, home: Screen, move order: Vec<str>, mut tx: Tx) {
+    s.order_table(home, order.clone())
+    if home == .Query {
+        s.queries.columns = order
+        s.queries.rows_changed()
+        return
+    }
+    let prefs = tables_prefs(s, home)
+    prefs.order = order
+    s.put_table_prefs(home, prefs, mut tx)
+}
+
+/// A header was dropped: the table has the new order of the columns on the screen. They fill the places that they had in the
+/// full order, so a column that is hidden or has no room keeps its place.
+pub fn App.table_reordered(mut s: App, home: Screen, mut tx: Tx) {
+    if s.columns_locked(home) { return }
+    let moved = s.list_table(home).order
+    let full = tables_order(s, home)
+    let places: Vec<u64> = []
+    for i in 0..full.len() {
+        if tables_has(moved, full[i]) { places.push(i) }
+    }
+    if moved.is_empty() || places.len() != moved.len() { return }
+    for k in 0..places.len() { full[places[k]] = moved[k].clone() }
+    s.set_table_order(home, full, mut tx)
+}
+
+/// Keeps the widths that the user gave to columns.
+pub fn App.table_resized(mut s: App, home: Screen, widths: [(str, f32)], mut tx: Tx) {
+    if widths.len() == 0 { return }
+    let prefs = tables_prefs(s, home)
+    for (id, width) in widths { prefs.widths.insert(id.clone(), std.f32.max(width, 0.0)) }
+    s.put_table_prefs(home, prefs, mut tx)
+}
+
+/// Gives a column its default width, and forgets the one that was kept, so that a restart does not bring it back.
+pub fn App.table_width_reset(mut s: App, home: Screen, column: str, mut tx: Tx) {
+    s.put_table(home, table_reset_width(s.list_table(home), column))
+    let prefs = tables_prefs(s, home)
+    if prefs.widths.remove(column.clone()).is_some() { s.put_table_prefs(home, prefs, mut tx) }
+}
+
+/// Gives the table of a list the widths and the order that the settings keep: after a start, and when a query fills its table again.
+pub fn App.apply_table_prefs(mut s: App, home: Screen) {
+    let prefs = tables_prefs(s, home)
+    let table = s.list_table(home)
+    table.order = if home == .Query { tables_order(s, home) } else { prefs.order.clone() }
+    for (id, width) in prefs.widths.entries_cloned() { table.widths.insert(id.clone(), width) }
+    s.put_table(home, table)
+}
+
+/// Starts a list at its top with nothing selected. Its columns and its sort stay.
+pub fn App.fresh_table(mut s: App, home: Screen) {
+    s.put_table(home, TableState { sort: s.list_table(home).sort })
+    s.apply_table_prefs(home)
+}
+
+pub fn App.apply_all_table_prefs(mut s: App) {
+    for home in [Screen.Work, Screen.Sprint, Screen.Query, Screen.PrList] { s.apply_table_prefs(home) }
+}

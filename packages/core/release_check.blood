@@ -1,0 +1,424 @@
+///
+/// Reads the latest release of the app from GitHub, and the release files for an in-app update. The
+/// network goes through `Web`; a test gives its own `Web` and sends nothing.
+namespace core
+
+/// The version of this app.
+pub const CURRENT_VERSION: str = "0.2.0"
+pub const RELEASES_API: str = "https://api.github.com/repos/PersieDaCoder/xtstack/releases/latest"
+pub const RELEASES_PAGE: str = "https://github.com/PersieDaCoder/xtstack/releases"
+priv const RELEASE_HTTP_PREFIX: str = "https://github.com/PersieDaCoder/xtstack/releases/"
+priv const RELEASE_DOWNLOAD_PREFIX: str = "https://github.com/PersieDaCoder/xtstack/releases/download/"
+pub const CHECKSUMS_ASSET: str = "SHA256SUMS"
+/// The most a reply of the release check may hold.
+priv const UPDATE_LIMIT: u64 = 524288
+/// The most the checksums file may hold.
+priv const SUMS_LIMIT: u64 = 131072
+priv const RELEASE_REDIRECTS: u32 = 10
+pub const MAX_DOWNLOAD_BYTES: u64 = 314572800
+
+@derive(Eq)
+pub struct Asset {
+    pub name: str
+    pub url: str
+    pub size: u64
+}
+
+/// The release package a running copy of the app needs for an in-app update.
+@derive(Eq)
+pub enum Package {
+    MacApp,
+    WindowsInstaller,
+    LinuxAppImage(str),
+}
+
+@derive(Eq)
+pub struct Latest {
+    pub tag: str
+    pub version: str
+    pub name: str
+    pub url: str
+    pub assets: Vec<Asset>
+}
+
+@derive(Eq)
+pub struct Report {
+    pub current: str
+    pub latest: Latest
+    pub newer: bool
+}
+
+pub fn Package.asset_name(p: Package, version: str) -> str {
+    match p {
+        .MacApp => "xtstack-$version-macos-universal.zip",
+        .WindowsInstaller => "xtstack-$version-windows-x86_64-setup.exe",
+        .LinuxAppImage(arch) => "xtstack-$version-linux-$arch.AppImage",
+    }
+}
+
+/// One part of a version after the dash: a number, or a word.
+priv enum ReleasePreId {
+    Num(u64),
+    Word(str),
+}
+
+/// A version such as `v0.2.0-beta.1`: three numbers and the parts after the dash.
+priv struct ReleaseVersion {
+    major: u64
+    minor: u64
+    patch: u64
+    pre: Vec<ReleasePreId>
+}
+
+priv fn release_all_digits(text: str) -> bool {
+    if text.is_empty() {
+        return false
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= '0' && b <= '9') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn release_all_pre_bytes(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(is_alnum(b) || b == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// The number of a part that is all digits, or `.None` when it is too big.
+priv fn release_number_part(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}
+
+priv fn release_version_of(text0: str) -> Option<ReleaseVersion> {
+    let text = text0.trim()
+    let text1 = if text.starts_with("v") || text.starts_with("V") { text[1..].clone() } else { text.clone() }
+    let main = run_seg_first(text1, "+")
+    let head = main.clone()
+    let pre: Option<str> = .None
+    if folder_split_first(main.clone(), "-") is .Some((c, p)) {
+        head = c
+        pre = .Some(p)
+    }
+    let parts = head.split(".")
+    if parts.is_empty() || parts.len() > 3 {
+        return .None
+    }
+    for part in parts.clone() {
+        if !release_all_digits(part) {
+            return .None
+        }
+    }
+    let nums: Vec<u64> = []
+    for part in parts {
+        let .Some(n) = release_number_part(part) else { return .None }
+        nums.push(n)
+    }
+    let major = if nums.len() > 0 { nums[0] } else { 0 }
+    let minor = if nums.len() > 1 { nums[1] } else { 0 }
+    let patch = if nums.len() > 2 { nums[2] } else { 0 }
+    let ids: Vec<ReleasePreId> = []
+    if pre is .Some(text) {
+        if text.is_empty() {
+            return .None
+        }
+        for id in text.split(".") {
+            if id.is_empty() || !release_all_pre_bytes(id) {
+                return .None
+            }
+            if release_all_digits(id) {
+                ids.push(.Num(release_number_part(id) ?? std.u64.MAX))
+            } else {
+                ids.push(.Word(id.clone()))
+            }
+        }
+    }
+    .Some(ReleaseVersion { major, minor, patch, pre: ids })
+}
+
+priv fn release_number_order(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn release_pre_order(a: ReleasePreId, b: ReleasePreId) -> Ordering {
+    match (a, b) {
+        (.Num(x), .Num(y)) => release_number_order(x, y),
+        (.Num(_), .Word(_)) => .Less,
+        (.Word(_), .Num(_)) => .Greater,
+        (.Word(x), .Word(y)) => std.text.cmp(x, y),
+    }
+}
+
+priv fn release_version_order(a: ReleaseVersion, b: ReleaseVersion) -> Ordering {
+    let first = release_number_order(a.major, b.major)
+    if first != .Equal {
+        return first
+    }
+    let second = release_number_order(a.minor, b.minor)
+    if second != .Equal {
+        return second
+    }
+    let third = release_number_order(a.patch, b.patch)
+    if third != .Equal {
+        return third
+    }
+    if a.pre.is_empty() && b.pre.is_empty() {
+        return .Equal
+    }
+    if a.pre.is_empty() {
+        return .Greater
+    }
+    if b.pre.is_empty() {
+        return .Less
+    }
+    for i in 0..a.pre.len() {
+        if i < b.pre.len() {
+            let ordering = release_pre_order(a.pre[i].clone(), b.pre[i].clone())
+            if ordering != .Equal {
+                return ordering
+            }
+        }
+    }
+    release_number_order(a.pre.len(), b.pre.len())
+}
+
+priv fn release_version_text(v: ReleaseVersion) -> str {
+    let out = "${v.major}.${v.minor}.${v.patch}"
+    if v.pre.is_empty() {
+        return out
+    }
+    let parts: Vec<str> = []
+    for id in v.pre {
+        match id {
+            .Num(n) => parts.push("$n"),
+            .Word(w) => parts.push(w.clone()),
+        }
+    }
+    let joined = std.text.join(parts, ".")
+    "$out-$joined"
+}
+
+/// True when the release tag `latest` is a newer version than `current`. A text that is not a version is not newer.
+pub fn is_newer(latest: str, current: str) -> bool {
+    if release_version_of(latest) is .Some(l) {
+        if release_version_of(current) is .Some(c) {
+            return release_version_order(l, c) == .Greater
+        }
+    }
+    false
+}
+
+priv fn release_url(value: std.json.Value) -> str {
+    match run_text(value, "html_url") {
+        .Some(url) if url.starts_with(RELEASE_HTTP_PREFIX) => url,
+        _ => RELEASES_PAGE,
+    }
+}
+
+/// The files of the release that are from this project's download links, with a plain name.
+priv fn release_assets(value: std.json.Value) -> Vec<Asset> {
+    let out: Vec<Asset> = []
+    for item in list_at(value, "assets") {
+        if run_text(item.clone(), "name") is .Some(raw) {
+            let name = raw.trim()
+            let url = run_text(item.clone(), "browser_download_url") ?? ""
+            let size: u64 = match value_at(item.clone(), "size") {
+                .Some(v) => v.as_u64() ?? 0,
+                .None => 0,
+            }
+            if !name.is_empty() && !name.contains("/") && !name.contains("\\") && !name.contains("..") && url.starts_with(RELEASE_DOWNLOAD_PREFIX) {
+                out.push(Asset { name: name.clone(), url: url.clone(), size })
+            }
+        }
+    }
+    out
+}
+
+/// The report of the release that GitHub sent. `current` is the version that runs now.
+pub fn parse_release(body: [u8], current: str) -> Report fails { Problem } {
+    let value = std.json.Value.parse_bytes(body) catch { std.json.Bad { .. } => fail problem("GitHub sent a release that could not be read") }
+    let tag = (run_text(value.clone(), "tag_name") ?? "").trim()
+    if tag.is_empty() {
+        fail problem("the latest release has no tag")
+    }
+    let .Some(latest) = release_version_of(tag) else { fail problem("the latest release tag $tag is not a version") }
+    let .Some(current_version) = release_version_of(current) else { fail problem("the current version $current is not a version") }
+    let name = match run_text(value.clone(), "name") {
+        .Some(n) if !n.trim().is_empty() => n.trim(),
+        _ => tag,
+    }
+    let newer = release_version_order(latest.clone(), current_version.clone()) == .Greater
+    Report {
+        current: release_version_text(current_version),
+        newer,
+        latest: Latest {
+            tag: tag.clone(),
+            version: release_version_text(latest),
+            name: name.clone(),
+            url: release_url(value.clone()),
+            assets: release_assets(value),
+        },
+    }
+}
+
+pub fn find_asset(assets: [Asset], name: str) -> Option<Asset> {
+    for a in assets {
+        if a.name == name {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+/// The text split at spaces and tabs.
+priv fn release_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.replace("\t", " ").split(" ") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn release_is_hex_text(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    !text.is_empty()
+}
+
+/// Reads the matching SHA-256 from the release's `SHA256SUMS` file.
+pub fn checksum_for(sums: str, name: str) -> Option<str> {
+    for line in sums.lines() {
+        let parts = release_tokens(line)
+        if parts.len() < 2 {
+            continue
+        }
+        let hash = parts[0].clone()
+        let second = parts[1].clone()
+        let file = if second.starts_with("*") { second[1..].clone() } else { second }
+        if file == name && hash.len() == 64 && release_is_hex_text(hash) {
+            return .Some(hash.lower())
+        }
+    }
+    .None
+}
+
+/// One request to GitHub without a token. `failed` starts the words of a failure.
+priv fn release_send_to(request: HttpRequest, failed: str) -> HttpResponse needs { Web } fails { Problem } {
+    Web.send(request) catch { SendError { reason } => fail problem("$failed ($reason)") }
+}
+
+priv fn release_agent_header() -> Header {
+    Header { name: "User-Agent", value: "xtstack/$CURRENT_VERSION" }
+}
+
+/// Reads the small `SHA256SUMS` text from the release. GitHub redirects release
+/// asset links to its download host, so this follows redirects itself.
+pub fn fetch_checksums(asset: Asset) -> str needs { Web } fails { Problem } {
+    if !asset.url.starts_with(RELEASE_DOWNLOAD_PREFIX) {
+        fail problem("the release checksums link is not from this project")
+    }
+    let request = HttpRequest {
+        method: .Get,
+        url: asset.url.clone(),
+        headers: [release_agent_header(), Header { name: "Accept", value: "application/octet-stream" }],
+        body: .None,
+        max_bytes: SUMS_LIMIT,
+        redirects: RELEASE_REDIRECTS,
+    }
+    let response = release_send_to(request, "could not read the release checksums")?
+    if response.status < 200 || response.status > 299 {
+        fail problem("GitHub answered HTTP ${response.status} for the release checksums")
+    }
+    if response.too_large {
+        fail problem("the release checksums were too large")
+    }
+    response.body.to_str() catch { std.Malformed { .. } => fail problem("the release checksums were not text") }
+}
+
+/// Downloads a release package to `dest` and verifies its SHA-256 before returning.
+/// A failed or mismatched download removes the partial file.
+pub fn download_asset(url: str, expected: str, dest: str, max_bytes: u64) needs { Web, std.sys.Fs } fails { Problem } {
+    if !url.starts_with(RELEASE_DOWNLOAD_PREFIX) {
+        fail problem("the update download link is not from this project")
+    }
+    if expected.len() != 64 || !release_is_hex_text(expected) {
+        fail problem("the update checksum is not valid")
+    }
+    make_folder_of(dest) catch { std.sys.IoError { kind, .. } => fail problem("could not make the update folder (${std.sys.IoKind.message(kind)})") }
+    download_verified(url, expected, dest, max_bytes)?
+}
+
+/// The download without the check of the link: `download_asset` checks the link, then calls this.
+/// A download that fails or does not match its checksum removes the file. Tests serve the package from this machine.
+pub fn download_verified(url: str, expected: str, dest: str, max_bytes: u64) needs { Web, std.sys.Fs } fails { Problem } {
+    if (try release_download_verified(url, expected, dest, max_bytes)) is .Err(e) {
+        remove_quietly(dest)
+        fail e
+    }
+}
+
+priv fn release_download_verified(url: str, expected: str, dest: str, max_bytes: u64) needs { Web, std.sys.Fs } fails { Problem } {
+    let request = HttpRequest { method: .Get, url: url.clone(), headers: [release_agent_header()], body: .None, max_bytes, redirects: RELEASE_REDIRECTS }
+    let reply = release_stream_to(request, dest)?
+    if reply.status < 200 || reply.status > 299 {
+        fail problem("GitHub answered HTTP ${reply.status} for the update")
+    }
+    if reply.too_large {
+        fail problem("the update download was larger than expected")
+    }
+    if !reply.sha256.eq_ignore_ascii_case(expected) {
+        fail problem("the downloaded update did not match its checksum")
+    }
+}
+
+/// One download of the release package. The live layer writes `dest` as the body arrives.
+priv fn release_stream_to(request: HttpRequest, dest: str) -> DownloadReply needs { Web } fails { Problem } {
+    let max = request.max_bytes
+    Web.download(request, dest, max) catch { SendError { reason } => fail problem("could not reach GitHub ($reason)") }
+}
+
+/// The latest release of the app, as GitHub tells it. `current` is the version that runs now.
+pub fn check_with(current: str) -> Report needs { Web } fails { Problem } {
+    let request = HttpRequest {
+        method: .Get,
+        url: RELEASES_API,
+        headers: [
+            Header { name: "Accept", value: "application/vnd.github+json" },
+            release_agent_header(),
+            Header { name: "X-GitHub-Api-Version", value: "2022-11-28" },
+        ],
+        body: .None,
+        max_bytes: UPDATE_LIMIT,
+    }
+    let response = release_send_to(request, "could not reach GitHub")?
+    if response.status == 404 {
+        fail problem("no release has been published yet")
+    }
+    if response.status == 403 || response.status == 429 {
+        fail problem("GitHub refused the update check (HTTP ${response.status}). Try again later")
+    }
+    if response.status < 200 || response.status > 299 {
+        fail problem("GitHub answered HTTP ${response.status}")
+    }
+    if response.too_large {
+        fail problem("the GitHub reply was too large")
+    }
+    parse_release(response.body, current)?
+}
+
+/// The latest release of this running app.
+pub fn check() -> Report needs { Web } fails { Problem } {
+    check_with(CURRENT_VERSION)?
+}

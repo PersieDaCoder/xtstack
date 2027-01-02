@@ -1,0 +1,80 @@
+namespace xtcli
+
+// What the tests of the commands share: the credential store, the folder and the options of a test, and one command
+// run to its end.
+
+/// The credential store of a test: every name has the same made-up token (or none), and nothing is written.
+pub layer core.Vault.Fixed(move token: Option<core.Secret>): core.Vault {
+    fn read_secret(name: str) -> Option<core.Secret> fails { core.VaultError } {
+        token.clone()
+    }
+    fn write_secret(name: str, secret: core.Secret) fails { core.VaultError } {
+        fail core.VaultError { reason: "the test store keeps nothing" }
+    }
+    fn delete_secret(name: str) fails { core.VaultError } {
+        fail core.VaultError { reason: "the test store keeps nothing" }
+    }
+}
+
+/// A new folder for one test, under the temporary folder of the system. Nothing is removed afterwards.
+priv fn xt_temp(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let root: str = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let dir: str = std.path.join(root, "xtcli-${name}-${std.time.wall_ns()}")
+    std.sys.Fs.make_dir_all(dir.clone())?
+    dir
+}
+
+/// The options of a test run: both folders are `config`, and every flag is off.
+priv fn xt_options(config: str) -> Options {
+    Options {
+        org: .None,
+        project: .None,
+        account: .None,
+        team: .None,
+        config_dir: .Some(std.path.OsPath.from_str(config.clone())),
+        data_dir: .Some(std.path.OsPath.from_str(config)),
+        json: false,
+        quiet: false,
+        yes: false,
+        dry_run: false,
+    }
+}
+
+/// What one command did: the text of its failure (empty when it ended well), its standard output and its requests.
+struct TestRun {
+    outcome: str
+    out: str
+    asked: Vec<core.HttpRequest>
+}
+
+/// The reply of a command that ended well with --json: its outcome is empty and its "ok" is true.
+priv fn xt_ok(ran: TestRun) -> std.json.Value fails { std.json.Bad, std.NotFound } {
+    assert ran.outcome == ""
+    let value = std.json.Value.parse(ran.out)?
+    assert value.get("ok")?.as_bool() ?? false
+    value
+}
+
+/// Runs the command in the context and ends the context: the text of its failure, empty when it ended well.
+priv fn xt_outcome(move ctx: Context, command: Command) -> str needs { platform.XtPipe, std.sys.Process, std.os.Libc, platform.XtCred, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Clock, core.Desk, core.Web, core.Connector, core.Vault, std.tasks.Tasks } fails { core.Problem } {
+    let outcome: str = try {
+        run_command(command, ctx)?
+        ""
+    } catch {
+        core.Problem { text } => text,
+        std.sys.IoError { .. } => "io failure",
+        std.json.Bad { .. } => "json failure",
+    }
+    Context.close(move ctx)
+    outcome
+}
+
+/// One command with the book of the accounts in `config`, the replies of `routes` and the `token` of the store.
+priv fn xt_run(config: str, move routes: Vec<core.FakeRoute>, move token: Option<core.Secret>, move options: Options, command: Command) -> TestRun needs { platform.XtPipe, std.sys.Process, std.os.Libc, platform.XtCred, std.sys.Env, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Problem, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Stdio.Capture, core.Web.Fake([], move routes), core.Connector.Route, core.Vault.Fixed(move token) } {
+        provide { core.Desk.Live(config.clone(), .None) } {
+            let outcome: str = xt_outcome(Context.new(move options)?, command)?
+            TestRun { outcome: outcome, out: std.sys.Stdio.Capture.stdout_text()?, asked: core.FakeWeb.asked() }
+        }
+    }
+}

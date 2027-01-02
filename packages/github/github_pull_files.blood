@@ -1,0 +1,157 @@
+// The changed files of a pull request of GitHub, with the text before and after. The files are read at the same time
+// and share one byte counter.
+namespace github
+
+/// GitHub compares at most so many files.
+priv const GH_COMPARED: u64 = 300
+
+priv enum GhContent {
+    Text(str),
+    Not(str),
+}
+
+/// One side of a file. A picture and a file that is too large have no text. `total` is the bytes read so far.
+priv fn gh_content(hub: Hub, path: str, commit: str, limits: core.Limits, total: std.sync.Atomic<u64>) -> GhContent needs { core.Web } {
+    if total.load(.Relaxed) >= limits.max_total_bytes {
+        return GhContent.Not("total size limit reached, not loaded")
+    }
+    let client = core.RestClient.with_header(hub.client.clone(), "Accept", "application/vnd.github.raw+json")
+    let address = Hub.at(hub.clone(), "/contents/${gh_branch_path(path)}?ref=${core.segment(commit)}")
+    let got: Result<Option<Vec<u8>>, core.AdoError> = try core.RestClient.bytes(client, address, limits.max_file_bytes, "read file content")
+    match got {
+        .Ok(found) => match found {
+            .None => GhContent.Not("larger than ${limits.max_file_bytes / 1024} KB, not shown"),
+            .Some(bytes) => {
+                let _ = total.fetch_add(bytes.len(), .Relaxed)
+                let has_nul = bytes.any({ b => b == 0 })
+                let words: Option<str> = if has_nul { .None } else { try std.text.from_utf8_slice(bytes) }
+                match words {
+                    .Some(text) => GhContent.Text(text),
+                    .None => GhContent.Not("binary file, not shown"),
+                }
+            }
+        },
+        .Err(error) => GhContent.Not(core.AdoError.text(error)),
+    }
+}
+
+/// The two sides of one changed file, with its path.
+priv fn gh_sides(hub: Hub, row: std.json.Value, base: str, new: str, limits: core.Limits, total: std.sync.Atomic<u64>) -> (str, GhContent, GhContent) needs { core.Web } {
+    let path = core.text_at(row.clone(), "/filename")
+    let status = core.text_at(row.clone(), "/status")
+    let previous = core.text_at(row.clone(), "/previous_filename")
+    let before = if previous.is_empty() { path.clone() } else { previous }
+    let left = if status == "added" { GhContent.Text("") } else { gh_content(hub.clone(), before, base, limits, total) }
+    let right = if status == "removed" { GhContent.Text("") } else { gh_content(hub.clone(), path.clone(), new, limits, total) }
+    (path, left, right)
+}
+
+/// The changed files between two commits.
+priv fn gh_files(hub: Hub, rows: [std.json.Value], base: str, new: str, limits: core.Limits, move notes: Vec<str>) -> (Vec<core.ChangedFile>, Vec<str>) needs { core.Web, std.tasks.Tasks } {
+    let total = std.sync.Atomic.new(0u64)
+    let read = std.tasks.for_n_bounded(rows.len(), core.WIDTH) { i => gh_sides(hub.clone(), rows[i].clone(), base, new, limits, total) }
+    let out: Vec<core.ChangedFile> = []
+    let extra_notes: Vec<str> = []
+    for i in 0..read.len() {
+        let (path, left, right) = read[i].clone()
+        match (left, right) {
+            (GhContent.Text(old_text), GhContent.Text(new_text)) => out.push(core.ChangedFile { path: path, old_text: old_text, new_text: new_text }),
+            (GhContent.Not(why), _) => {
+                extra_notes.push("${path}: ${why}")
+                out.push(core.ChangedFile { path: path, old_text: "", new_text: "" })
+            }
+            (_, GhContent.Not(why)) => {
+                extra_notes.push("${path}: ${why}")
+                out.push(core.ChangedFile { path: path, old_text: "", new_text: "" })
+            }
+        }
+    }
+    let all_notes = notes
+    for n in extra_notes { all_notes.push(n.clone()) }
+    (out, all_notes)
+}
+
+/// The commit of a push. `0` is the base of the pull request.
+priv fn gh_commit_at(hub: Hub, now: GhNow, id: u32) -> str fails { core.AdoError } {
+    if id == 0 { return core.text_at(now.node, "/baseRefOid") }
+    for p in now.pushes.clone() {
+        if p.id == id { return p.commit.clone() }
+    }
+    fail core.RestClient.error(hub.client.clone(), core.ErrorKind.NotFound, "compare pushes", "this push is gone after a force push. Read all changes again")
+}
+
+/// The changes of the pull request, or of two of its pushes.
+priv fn gh_detail_now(hub: Hub, pr: core.PullRequest, range: Option<(u32, u32)>, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let now = gh_now_of(hub.clone(), pr.id)?
+    let last = gh_now_latest(now.clone())
+    let (from, to) = match range {
+        .Some((f, t)) => (f, if t < last { t } else { last }),
+        .None => (0u32, last),
+    }
+    let new = if to == last { now.extra.head.clone() } else { gh_commit_at(hub.clone(), now.clone(), to)? }
+    let old = gh_commit_at(hub.clone(), now.clone(), from)?
+    let whole = from == 0 && to == last
+    let id = pr.id
+    let (rows_result, talk_result) = scope {
+        let talk_task = fork { gh_talk_of(hub.clone(), id)? }
+        let compared: Result<std.json.Value, core.AdoError> = try core.RestClient.get(hub.client.clone(), Hub.at(hub.clone(), "/compare/${core.segment(old.clone())}...${core.segment(new.clone())}?per_page=1"), "compare commits")
+        // This list is longer than that of a comparison, and is right also after the merge.
+        let all: Option<Result<Vec<std.json.Value>, core.AdoError>> = if whole {
+            .Some(try core.RestClient.list(hub.client.clone(), Hub.at(hub.clone(), "/pulls/${id}/files"), "read changed files"))
+        } else {
+            .None
+        }
+        let rows: Result<(str, Vec<std.json.Value>), core.AdoError> = match compared {
+            .Err(error) => .Err(error),
+            .Ok(c) => {
+                let merged = core.text_at(c.clone(), "/merge_base_commit/sha")
+                let base = if merged.is_empty() { old.clone() } else { merged }
+                match all {
+                    .Some(Err(error)) => .Err(error),
+                    .Some(Ok(v)) => .Ok((base, v)),
+                    .None => .Ok((base, core.list_at(c, "/files"))),
+                }
+            }
+        }
+        let talk_joined = std.tasks.Task.join(move talk_task)
+        (rows, talk_joined)
+    }
+    let (base, rows0) = rows_result?
+    let notes: Vec<str> = []
+    let rows = rows0
+    if rows.len() > limits.max_files || (!whole && rows.len() >= GH_COMPARED) {
+        let shown = if limits.max_files < rows.len() { limits.max_files } else { rows.len() }
+        notes.push("showing the first ${shown} changed files; there can be more")
+        rows = rows.clone()
+        rows.truncate(limits.max_files)
+    }
+    let talk_ok = talk_result.is_ok()
+    let talk = gh_or_note(talk_result, mut notes) ?? GhTalk {}
+    let pr2 = pr.clone()
+    pr2.threads_loaded = talk_ok
+    pr2.open_threads = gh_talk_open(talk.clone())
+    pr2.updated = core.keep_later(pr2.updated.clone(), gh_talk_latest(talk.clone()))
+    let (files, all_notes) = gh_files(hub.clone(), rows, base, new, limits, notes)
+    let threads: Vec<core.Thread> = []
+    for t in talk.threads {
+        let comments: Vec<core.Comment> = []
+        for c in t.comments { comments.push(core.Comment { author: c.author.name.clone(), body: c.body.clone(), when: c.when.clone() }) }
+        threads.push(core.Thread { id: t.id, path: t.path.clone(), side: t.side, line: t.first, status: t.status, comments: comments })
+    }
+    core.PrDetail { pr: pr2, files: files, threads: threads, errors: all_notes, from: from, seen: to }
+}
+
+/// `range` is two pushes to compare. Without it all changes are read.
+pub fn gh_load_files(found: core.Import, pr: core.PullRequest, range: Option<(u32, u32)>, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    if range is .Some((from, to)) {
+        if from >= to { fail core.problem("Choose an older push on the left.") }
+    }
+    let hubs = gh_readers(found, core.PullRequest.key(pr.clone()).place)?
+    let (loaded, hub) = gh_first(hubs, { hub => try gh_detail_now(hub, pr.clone(), range, limits) })?
+    if !hub.is_me(pr.account.clone()) && !pr.account.is_empty() {
+        let with_note = gh_noted(loaded.errors.clone(), "read with ${hub.login}; ${pr.account} could not read it")
+        core.PrDetail { errors: with_note, ..loaded }
+    } else {
+        loaded
+    }
+}

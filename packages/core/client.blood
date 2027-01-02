@@ -1,0 +1,370 @@
+/// The client for the REST API of Azure DevOps.
+///
+/// It reads only from the hosts in `HOSTS`, and writes only to the routes that `allowed_write` names.
+/// A read is sent again after a network error or a throttle. A write is sent once.
+namespace core
+
+priv const ATTEMPTS: u64 = 3
+priv const LONGEST_PAUSE: u64 = 60
+pub const JSON_LIMIT: u64 = 33554432
+
+priv fn known_host(host: str) -> bool {
+    match host {
+        "dev.azure.com" | "vssps.dev.azure.com" | "app.vssps.visualstudio.com" | "almsearch.dev.azure.com" => true,
+        _ => false,
+    }
+}
+
+/// A POST that only reads.
+pub fn read_only_post(path: str) -> bool { path.ends_with("/_apis/wit/wiql") || path.ends_with("/_apis/wit/workitemsbatch") }
+
+pub enum Payload { Nothing, Json(std.json.Value), Patch(std.json.Value), Bytes(Vec<u8>) }
+
+@derive(Eq, Copy, Show)
+pub enum ErrorKind { NotSignedIn, Unauthorized, Forbidden, NotFound, Conflict, Rejected, NoAccount, Throttled, Http, Network, Blocked, Unexpected }
+
+@derive(Eq)
+pub struct AdoError {
+    pub kind: ErrorKind
+    pub status: Option<u16> = .None
+    pub account: str = ""
+    pub org: str = ""
+    pub key: str = ""
+    pub operation: str
+    pub target: str = ""
+    pub hint: str
+    pub retry_after: Option<u64> = .None
+    /// The change may be saved although no good reply came.
+    pub unsure: bool = false
+}
+
+/// One line for the user: who, where, what and why.
+pub fn AdoError.text(e: AdoError) -> str {
+    let out = ""
+    // Nobody is known yet when a new token is tested.
+    if !e.account.is_empty() { out.push("${e.account} on ") }
+    out.push(e.org)
+    if !e.key.is_empty() { out.push(" (PAT `${e.key}`)") }
+    out.push(": ${e.operation}")
+    if !e.target.is_empty() { out.push(" in ${e.target}") }
+    out.push(" failed: ${e.hint}")
+    out
+}
+
+pub struct Client {
+    pub org: str
+    pub account: str
+    pub key: str = ""
+    pub token: Secret
+    /// No kept reply is used, and nothing waits or is sent again: the caller asks again soon.
+    pub fresh: bool = false
+}
+
+pub fn Client.new(token: Secret, org: str, account: str) -> Client {
+    Client { org: org.clone(), account: account.clone(), token: token.clone() }
+}
+
+priv fn who(c: Client) -> str { "${c.org}|${c.account}|${c.key}" }
+
+/// The seconds that the server asked a `fresh` client to wait, once.
+pub fn Client.asked_to_wait(c: Client) -> Option<u64> needs { Web } { Web.take_wait(who(c)) }
+
+pub fn Client.error(c: Client, kind: ErrorKind, operation: str, hint: str) -> AdoError {
+    AdoError { kind, account: c.account.clone(), org: c.org.clone(), key: c.key.clone(), operation: operation.clone(), hint: hint.clone() }
+}
+
+priv struct Call { operation: str, scope: str }
+
+pub struct RawReply { pub status: u16, pub content_type: str, pub body: Vec<u8> }
+
+/// An address on a known host, with the organization of this client.
+priv fn checked_url(c: Client, url: str, any_org: str) -> Option<std.url.Url> {
+    let .Ok(u) = try std.url.parse(url) else { return .None }
+    if u.scheme != "https" || !known_host(u.host) || !u.userinfo.is_empty() || u.port is .Some(_) { return .None }
+    if u.host != any_org {
+        let first = before(after(u.path, "/") ?? "", "/")
+        if !same_text(first, c.org) { return .None }
+    }
+    .Some(u)
+}
+
+priv fn readable(c: Client, method: Method, url: str) -> bool {
+    let .Some(u) = checked_url(c, url, "app.vssps.visualstudio.com") else { return false }
+    !(method is .Post) || read_only_post(u.path)
+}
+
+priv fn api_url(c: Client, url: str) -> bool {
+    if checked_url(c, url, "vssps.dev.azure.com") is .Some(_) { return true }
+    checked_url(c, url, "app.vssps.visualstudio.com") is .Some(_)
+}
+
+pub fn is_number(text: str) -> bool { !text.is_empty() && digits_at(text, 0, text.len()) is .Some(_) }
+
+/// The routes that XTStack may write to, and nothing else.
+pub fn allowed_write(c: Client, method: Method, url: str) -> bool {
+    let .Some(u) = checked_url(c, url, "app.vssps.visualstudio.com") else { return false }
+    if u.host != "dev.azure.com" { return false }
+    for pair in (u.query ?? "").split("&") {
+        let name = before(pair, "=")
+        if !name.is_empty() && name != "api-version" && name != "fileName" && name != "uploadType" { return false }
+    }
+    let path = u.path.lower().split("/").filter { p => !p.is_empty() }
+    let .Some(at) = path.find_index({ p => p == "_apis" }) else { return false }
+    if at < 1 || at > 2 { return false }
+    let r = path.slice(at + 1, path.len())
+    let n = r.len()
+    if n >= 2 && r[0] == "wit" {
+        match (method, n) {
+            (.Patch, 3) => { return (r[1] == "workitems" || r[1] == "recyclebin") && is_number(r[2]) },
+            (.Delete, 3) => { return r[1] == "workitems" && is_number(r[2]) },
+            (.Post, 2) => { return r[1] == "attachments" },
+            (.Post, 3) => { return r[1] == "workitems" && r[2].starts_with("$") && r[2].len() > 1 },
+            (.Post, 4) => { return r[1] == "workitems" && is_number(r[2]) && r[3] == "comments" },
+            (.Patch, 5) | (.Delete, 5) => { return r[1] == "workitems" && is_number(r[2]) && r[3] == "comments" && is_number(r[4]) },
+            _ => { return false },
+        }
+    }
+    if n < 4 || r[0] != "git" || r[1] != "repositories" || r[3] != "pullrequests" { return false }
+    if n == 4 { return method is .Post }
+    if !is_number(r[4]) { return false }
+    match (method, n) {
+        (.Patch, 5) => true,
+        (.Put, 7) | (.Delete, 7) => r[5] == "reviewers" && !r[6].is_empty(),
+        (.Post, 6) => r[5] == "threads",
+        (.Patch, 7) => r[5] == "threads" && is_number(r[6]),
+        (.Post, 7) => r[5] == "attachments" && !r[6].is_empty(),
+        (.Post, 8) => r[5] == "threads" && is_number(r[6]) && r[7] == "comments",
+        _ => false,
+    }
+}
+
+priv fn headers(c: Client, accept: str, kind: Option<str>) -> Vec<Header> {
+    let out = [
+        Header { name: "Authorization", value: "Basic ${std.enc.base64_str(std.bytes.of_str(":${c.token.expose()}"), .Standard)}" }
+        Header { name: "X-TFS-FedAuthRedirect", value: "Suppress" }
+        Header { name: "Accept", value: accept.clone() }
+    ].to_vec()
+    if kind is .Some(k) { out.push(Header { name: "Content-Type", value: k.clone() }) }
+    if c.fresh { out.push(Header { name: "Cache-Control", value: "no-cache" }) }
+    out
+}
+
+priv fn signed_out(r: HttpResponse) -> bool {
+    r.status >= 300 && r.status < 400 || r.status == 203 || r.content_type.starts_with("text/html") && r.status < 400
+}
+
+priv fn not_signed_in(c: Client, status: u16, call: Call) -> AdoError needs { Web } {
+    Web.disown(c.token)
+    let hint = "not signed in (HTTP $status: redirect, 203 or HTML reply); replace the PAT"
+    AdoError { status: .Some(status), ..c.error(.NotSignedIn, call.operation, hint) }
+}
+
+/// The first `count` characters, with control characters as spaces.
+pub fn clean_start(text: str, count: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for ch in text.chars() {
+        if n == count { break }
+        let code: u32 = ch
+        if code < 32 || code >= 127 && code < 160 { out.push(" ") } else { out.push_char(ch) }
+        n += 1
+    }
+    out
+}
+
+priv fn body_json(r: HttpResponse) -> Option<std.json.Value> {
+    if (try std.json.decode_bytes<std.json.Value>(r.body)) is .Ok(v) { .Some(v.clone()) } else { .None }
+}
+
+priv fn status_error(c: Client, r: HttpResponse, call: Call) -> AdoError needs { Web } {
+    let status = r.status
+    if status == 401 { Web.disown(c.token) }
+    let scope = call.scope
+    let (kind, hint): (ErrorKind, str) = match status {
+        401 if scope.is_empty() => (.Unauthorized, "HTTP 401: the PAT is wrong or expired, or lacks the scope this command needs"),
+        401 => (.Unauthorized, "HTTP 401: the PAT is wrong or expired, or lacks scope $scope"),
+        403 if scope.is_empty() => (.Forbidden, "HTTP 403: no permission; check access rights and your PAT scope"),
+        403 => (.Forbidden, "HTTP 403: no permission; check access rights and scope $scope"),
+        404 => (.NotFound, "HTTP 404: missing, or hidden from this account"),
+        429 => (.Throttled, if r.retry_after is .Some(w) { "HTTP 429: throttled, retry after $w s" } else { "HTTP 429: throttled, retry later" }),
+        _ => (.Http, "HTTP $status"),
+    }
+    if body_json(r) is .Some(reply) {
+        if status == 400 && call.operation == "run query" {
+            let message = text_at(reply, "message")
+            if !message.is_empty() { hint.push(": ${clean_start(message, 300)}") }
+        }
+        let key = text_at(reply, "typeKey")
+        if !key.is_empty() && key.len() <= 80 && all_alnum(key) { hint.push(" [$key]") }
+    }
+    AdoError { status: .Some(status), retry_after: r.retry_after, ..c.error(kind, call.operation, hint) }
+}
+
+/// Without the full stops at the end.
+pub fn strip_dots(text: str) -> str {
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '.' { end -= 1 }
+    text[0..end].clone()
+}
+
+pub fn all_alnum(text: str) -> bool {
+    for i in 0..text.len() { if !is_alnum(text.byte(i)) { return false } }
+    true
+}
+
+pub fn is_alnum(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+
+priv fn refusal(c: Client, r: HttpResponse, call: Call) -> AdoError needs { Web } {
+    let e = status_error(c, r, call)
+    match r.status {
+        400 => { e.kind = .Rejected; e.hint = "HTTP 400: Azure DevOps did not accept the values" },
+        409 => { e.kind = .Conflict; e.hint = "HTTP 409: it conflicts with something that exists or changed" },
+        412 => { e.kind = .Conflict; e.hint = "HTTP 412: it changed on the server after you read it" },
+        413 => { e.kind = .Rejected; e.hint = "HTTP 413: the file is too large for this organization" },
+        _ => {},
+    }
+    if r.status != 401 && body_json(r) is .Some(reply) {
+        let why = text_at(reply, "message")
+        if !why.is_empty() && !why.contains(c.token.expose()) {
+            e.hint.push(". Azure DevOps says: ${strip_dots(clean_start(why, 300).trim())}")
+        }
+    }
+    e.hint.push(". Nothing was written")
+    e
+}
+
+priv fn unsure(c: Client, kind: ErrorKind, status: Option<u16>, operation: str, why: str) -> AdoError {
+    let hint = "$why. Azure DevOps may have saved this change. Read it again before you send it again"
+    AdoError { status, unsure: true, ..c.error(kind, operation, hint) }
+}
+
+priv fn starts_with_tag(body: Vec<u8>) -> bool {
+    for b in body { if b != ' ' && b != '\n' && b != '\r' && b != '\t' { return b == '<' } }
+    false
+}
+
+priv fn is_blank(body: Vec<u8>) -> bool {
+    for b in body { if b != ' ' && b != '\n' && b != '\r' && b != '\t' { return false } }
+    true
+}
+
+priv fn decoded(c: Client, r: HttpResponse, call: Call) -> std.json.Value needs { Web } fails { AdoError } {
+    if starts_with_tag(r.body) { fail not_signed_in(c, r.status, call) }
+    if r.too_large { fail c.error(.Unexpected, call.operation, "reply is too large") }
+    let .Some(value) = body_json(r) else { fail c.error(.Unexpected, call.operation, "reply is not JSON") }
+    value
+}
+
+/// Sends a request. While `again` holds, it is sent again after a network error or a throttle, at most `ATTEMPTS` times.
+priv fn send_again(request: HttpRequest, again: bool) -> HttpResponse needs { Web } fails { SendError } {
+    let attempt: u64 = 1
+    loop {
+        let sent = try Web.send(request)
+        match move sent {
+            .Err(e) => {
+                if !again || attempt >= ATTEMPTS { fail e }
+                Web.pause(1 << attempt)
+            },
+            .Ok(r) => {
+                let wait = r.retry_after ?? (1 << attempt)
+                if !((r.status == 429 || r.status == 503) && again && attempt < ATTEMPTS && wait <= LONGEST_PAUSE) { return move r }
+                Web.pause(wait)
+            },
+        }
+        attempt += 1
+    }
+}
+
+/// Sends a read. It tries again after a network error or a throttle, unless the client is `fresh`.
+priv fn run(c: Client, method: Method, url: str, body: Option<str>, accept: str, max_bytes: u64, call: Call) -> HttpResponse needs { Web } fails { AdoError } {
+    if !readable(c, method, url) { fail c.error(.Blocked, call.operation, "refused: not an allowed read-only Azure DevOps address") }
+    let kind: Option<str> = if body is .Some(_) { .Some("application/json") } else { .None }
+    let bytes: Option<Vec<u8>> = if body is .Some(b) { .Some(std.bytes.of_str(b)) } else { .None }
+    let request = HttpRequest { method, url: url.clone(), headers: headers(c, accept, kind), body: bytes, max_bytes }
+    let r = send_again(request, !c.fresh) catch { SendError { reason } => fail c.error(.Network, call.operation, "network error: $reason") }
+    if signed_out(r) { fail not_signed_in(c, r.status, call) }
+    if r.status < 200 || r.status >= 300 { fail status_error(c, r, call) }
+    if r.retry_after is .Some(w) {
+        if c.fresh { Web.note_wait(who(c), w) } else { Web.pause(std.num.min(w, LONGEST_PAUSE)) }
+    }
+    move r
+}
+
+pub fn Client.get_json(c: Client, url: str, operation: str, scope: str) -> std.json.Value needs { Web } fails { AdoError } {
+    let call = Call { operation: operation.clone(), scope: scope.clone() }
+    let r = run(c, .Get, url, .None, "application/json", JSON_LIMIT, call)?
+    decoded(c, r, call)?
+}
+
+pub fn Client.post_read(c: Client, url: str, body: std.json.Value, operation: str, scope: str) -> std.json.Value needs { Web } fails { AdoError } {
+    let call = Call { operation: operation.clone(), scope: scope.clone() }
+    let r = run(c, .Post, url, .Some(std.json.encode(body)), "application/json", JSON_LIMIT, call)?
+    decoded(c, r, call)?
+}
+
+/// `.None` when the file is larger than `max_bytes`.
+pub fn Client.get_bytes(c: Client, url: str, operation: str, scope: str, max_bytes: u64) -> Option<Vec<u8>> needs { Web } fails { AdoError } {
+    let call = Call { operation: operation.clone(), scope: scope.clone() }
+    let r = run(c, .Get, url, .None, "application/octet-stream", max_bytes, call)?
+    if r.too_large { .None } else { .Some(move r.body) }
+}
+
+priv struct Sent { kind: Option<str>, body: Option<Vec<u8>> }
+
+priv fn packed(payload: Payload) -> Sent {
+    match payload {
+        .Nothing => Sent { kind: .None, body: .None },
+        .Json(v) => Sent { kind: .Some("application/json"), body: .Some(std.bytes.of_str(std.json.encode(v))) },
+        .Patch(v) => Sent { kind: .Some("application/json-patch+json"), body: .Some(std.bytes.of_str(std.json.encode(v))) },
+        .Bytes(b) => Sent { kind: .Some("application/octet-stream"), body: .Some(b.clone()) },
+    }
+}
+
+/// Sends one change, once. An answer that does not say if it was saved is `unsure`.
+pub fn Client.write(c: Client, method: Method, url: str, payload: Payload, operation: str, scope: str) -> std.json.Value needs { Web } fails { AdoError } {
+    let call = Call { operation: operation.clone(), scope: scope.clone() }
+    if !allowed_write(c, method, url) { fail c.error(.Blocked, operation, "refused: not an allowed Azure DevOps write. Nothing was written") }
+    let p = packed(payload)
+    let request = HttpRequest { method, url: url.clone(), headers: headers(c, "application/json", p.kind), body: p.body.clone(), max_bytes: JSON_LIMIT }
+    let r = Web.send(request) catch { SendError { reason } => fail unsure(c, .Network, .None, operation, "the connection broke ($reason)") }
+    if signed_out(r) { fail not_signed_in(c, r.status, call) }
+    if r.status >= 500 {
+        fail AdoError { retry_after: r.retry_after, ..unsure(c, .Http, .Some(r.status), operation, "HTTP ${r.status}") }
+    }
+    if r.status < 200 || r.status >= 300 { fail refusal(c, r, call) }
+    let value: std.json.Value = if is_blank(r.body) { .Null } else {
+        decoded(c, r, call) catch { e => fail unsure(c, e.kind, .Some(r.status), operation, "the reply could not be read") }
+    }
+    if r.retry_after is .Some(w) { Web.pause(std.num.min(w, LONGEST_PAUSE)) }
+    value
+}
+
+/// Sends a request to any REST address of this organization. Only a safe read is sent again.
+pub fn Client.raw(c: Client, method: Method, url: str, payload: Payload, content_type: Option<str>, operation: str, scope: str, max_bytes: u64) -> RawReply needs { Web } fails { AdoError } {
+    let call = Call { operation: operation.clone(), scope: scope.clone() }
+    if !api_url(c, url) { fail c.error(.Blocked, operation, "refused: not an allowed Azure DevOps address") }
+    let p = packed(payload)
+    let kind = if content_type is .Some(k) { Option.Some(k.clone()) } else { p.kind.clone() }
+    let request = HttpRequest { method, url: url.clone(), headers: headers(c, "application/json", kind), body: p.body.clone(), max_bytes }
+    let safe = method is .Get || method is .Post && request.path().contains("/_apis/search/")
+    let r = send_again(request, safe) catch {
+        SendError { reason } => {
+            let why = "network error: $reason"
+            if !safe { fail unsure(c, .Network, .None, operation, why) }
+            fail c.error(.Network, operation, why)
+        },
+    }
+    if signed_out(r) { fail not_signed_in(c, r.status, call) }
+    if r.status >= 500 && !safe { fail unsure(c, .Http, .Some(r.status), operation, "HTTP ${r.status}") }
+    if r.status < 200 || r.status >= 300 { if safe { fail status_error(c, r, call) } else { fail refusal(c, r, call) } }
+    if r.too_large { fail c.error(.Unexpected, operation, "reply is too large") }
+    if r.retry_after is .Some(w) { Web.pause(std.num.min(w, LONGEST_PAUSE)) }
+    RawReply { status: r.status, content_type: r.content_type.clone(), body: r.body.clone() }
+}
+
+/// One part of a path, safe for an address.
+pub fn segment(value: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, value)
+    out
+}

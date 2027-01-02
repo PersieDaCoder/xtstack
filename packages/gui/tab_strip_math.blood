@@ -1,0 +1,145 @@
+/// The tab-strip arithmetic of the rune headless strip (`rune-headless/src/tab_strip.rs`), ported exactly.
+/// Pinned tabs and unpinned tabs are counted from 0; a `u64` stands for Rust's `usize`.
+namespace gui
+
+/// Fixes a number from a measure: a negative, NaN or infinite pitch counts as 0.
+priv fn tab_pitch(pitch: f32) -> f32 {
+    if pitch.is_finite() && pitch > 0.0 { pitch } else { 0.0 }
+}
+
+/// `f32::max` of Rust: a NaN is ignored when the other side is a number.
+pub fn tab_max(a: f32, b: f32) -> f32 {
+    if a.is_nan() { return b }
+    if b.is_nan() { return a }
+    if a > b { a } else { b }
+}
+
+/// `f32::min` of Rust: a NaN is ignored when the other side is a number.
+pub fn tab_min(a: f32, b: f32) -> f32 {
+    if a.is_nan() { return b }
+    if b.is_nan() { return a }
+    if a < b { a } else { b }
+}
+
+/// Computes the active tab index in the post-removal list after closing the tab at `closed` in a strip
+/// of length `len`. Closing an inactive tab keeps the active tab; closing the active tab activates the
+/// tab that slides into `closed`, or the one before it when the last tab closes. None when the last
+/// remaining tab closes or no tab was active.
+pub fn tab_next_active_after_close(len: u64, closed: u64, active: Option<u64>) -> Option<u64> {
+    if closed >= len {
+        return match active {
+            .Some(a) => if a < len { .Some(a) } else { .None },
+            .None => .None,
+        }
+    }
+    let remaining = len - 1
+    if remaining == 0 { return .None }
+    let a = match active {
+        .Some(a) => a,
+        .None => return .None,
+    }
+    if a >= len { return .None }
+    if a < closed {
+        .Some(a)
+    } else if a > closed {
+        .Some(a - 1)
+    } else if closed < remaining {
+        .Some(closed)
+    } else {
+        .Some(remaining - 1)
+    }
+}
+
+/// Moves the item at `from` to `to` in `items`. Returns true when the list changed.
+pub fn tab_reorder_apply<T>(mut items: Vec<T>, from: u64, to: u64) -> bool {
+    if from == to || from >= items.len() || to >= items.len() { return false }
+    if from < to {
+        for k in from..to {
+            items.swap(k, k + 1)
+        }
+    } else {
+        for t in 0..(from - to) {
+            let k = from - t
+            items.swap(k - 1, k)
+        }
+    }
+    true
+}
+
+/// The equal share of the width for `unpinned` tabs next to `pinned` pinned tabs of `pinned_width`,
+/// in `available` points, with `gap` between neighbouring tabs. When `min_width` is over `max_width`
+/// or `max_width` is NaN, `min_width` wins.
+pub fn tab_shrink_width(available: f32, unpinned: u64, pinned: u64, pinned_width: f32, min_width: f32, max_width: f32, gap: f32) -> f32 {
+    let hi = tab_max(max_width, min_width)
+    if unpinned == 0 { return hi }
+    let count = unpinned.saturating_add(pinned)
+    let count = if count > 0 { count - 1 } else { 0 }
+    let gaps = count.to_f32() * gap
+    let share = (available - pinned.to_f32() * pinned_width - gaps) / unpinned.to_f32()
+    tab_min(tab_max(share, min_width), hi)
+}
+
+/// The travel bounds `(min_delta, max_delta)` of the item `index` inside `lo..hi` across the spans `pitches`.
+pub fn tab_lane_bounds(pitches: [f32], index: u64, lo: u64, hi: u64) -> (f32, f32) {
+    let len = pitches.len()
+    let left_end = if index < len { index } else { len }
+    let left_start = if lo < left_end { lo } else { left_end }
+    let left_sum: f32 = 0.0
+    for i in left_start..left_end {
+        left_sum += tab_pitch(pitches[i])
+    }
+    let min_delta = if left_sum == 0.0 { 0.0 } else { 0.0 - left_sum }
+    let right_end = if hi < len { hi } else { len }
+    let right_start = if index == std.u64.MAX { right_end } else if index + 1 < right_end { index + 1 } else { right_end }
+    let max_delta: f32 = 0.0
+    for i in right_start..right_end {
+        max_delta += tab_pitch(pitches[i])
+    }
+    (min_delta, max_delta)
+}
+
+/// Resolves the pointer travel `along` for the item `index` inside `lo..hi` into `(target, clamped delta)`,
+/// by the midpoints of the neighbours. Items with no span are skipped.
+pub fn tab_resolve_slot(pitches: [f32], index: u64, lo: u64, hi: u64, along: f32) -> (u64, f32) {
+    if along.is_nan() { return (index, 0.0) }
+    let (min_d, max_d) = tab_lane_bounds(pitches, index, lo, hi)
+    let low = tab_min(min_d, 0.0)
+    let high = tab_max(max_d, 0.0)
+    let delta = if along < low { low } else if along > high { high } else { along }
+    let to = index
+    let len = pitches.len()
+    if delta > 0.0 {
+        let end = if hi < len { hi } else { len }
+        let start = if index + 1 < end { index + 1 } else { end }
+        let acc: f32 = 0.0
+        for j in start..end {
+            let span = tab_pitch(pitches[j])
+            if span == 0.0 { continue }
+            if delta >= acc + span * 0.5 {
+                acc += span
+                to = j
+            } else {
+                break
+            }
+        }
+    } else if delta < 0.0 {
+        let end = if index < len { index } else { len }
+        let start = if lo < end { lo } else { end }
+        let acc: f32 = 0.0
+        let t: u64 = 0
+        while t < end - start {
+            let j = end - 1 - t
+            let span = tab_pitch(pitches[j])
+            if span != 0.0 {
+                if delta <= 0.0 - (acc + span * 0.5) {
+                    acc += span
+                    to = j
+                } else {
+                    break
+                }
+            }
+            t += 1
+        }
+    }
+    (to, delta)
+}

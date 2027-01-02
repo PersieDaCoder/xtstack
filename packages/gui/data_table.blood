@@ -1,0 +1,709 @@
+/// The table of the app: column widths, order, sort, cursor, range selection and the visible rows.
+/// Port of `widgets/data_table.rs` and the table of rune that it draws. The logic is plain functions on
+/// `TableState`; the view takes its data, its state and a function that makes the message.
+namespace gui
+
+/// What the table tells its owner. The owner applies each one with `table_apply` (or `table_check` for the boxes).
+pub enum TableAct {
+    /// The pointer went down on the divider between two columns. The last column has nothing at its right.
+    Grip { left: TableEdge, right: Option<TableEdge> },
+    /// The divider is `dx` from its start.
+    Pull { dx: f32 },
+    /// The divider was let go `dx` from its start.
+    PullEnd { dx: f32 },
+    /// The drag of the divider ended without a release: the widths from before come back.
+    PullCancel,
+    /// A divider was double-pressed: the column at its left takes its default width.
+    Reset { column: str },
+    /// A header is `dx` from its place.
+    Lift { column: str, dx: f32 },
+    /// The header goes back to its place.
+    LiftCancel,
+    /// A header was dropped at a new place: the columns on the screen, in their new order.
+    Reorder { columns: Vec<str> },
+    /// A header was pressed: sort by it.
+    Sort { column: str },
+    /// A row was pressed. `extend` is Shift: the range from the anchor to this row.
+    Cursor { row: u64, extend: bool },
+    /// An arrow key moved the cursor by `delta` rows. `extend` is Shift.
+    Step { delta: i64, extend: bool },
+    /// Enter opened the row under the cursor.
+    OpenCursor,
+    /// A row was double-pressed (opened).
+    Open { row: u64 },
+    /// A checkbox was pressed: its row is checked or unchecked. `extend` is Shift: the range from the anchor.
+    Check { row: u64, extend: bool },
+    /// The box of the header was pressed: every row is checked, or none.
+    CheckAll,
+    /// The list scrolled to this offset.
+    Scroll { top: f32 },
+    /// A fold arrow of a nested row was pressed: open (true) or close the row at this index.
+    Fold { row: u64, open: bool },
+}
+
+/// The width of the checkbox column.
+pub const TABLE_BOX_W: f32 = 40.0
+
+/// The ids of the columns, in their order.
+pub fn table_col_ids(cols: [kit.Col]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < cols.len() {
+        out.push(cols[i].id.clone())
+        i += 1
+    }
+    out
+}
+
+/// The state after one act of the table. Checks take their own function: see `table_check`.
+pub fn table_apply(move s: TableState, act: TableAct, rows: u64) -> TableState {
+    match act {
+        .Grip { left, right } => {
+            s.grip = .Some(TableGrip { left: left.clone(), right: right.clone(), before: s.widths.clone() })
+            s
+        },
+        .Pull { dx } => table_pull(s, dx),
+        .PullEnd { dx } => {
+            let next = table_pull(s, dx)
+            next.grip = .None
+            next
+        },
+        .PullCancel => {
+            if s.grip.clone() is .Some(g) { s.widths = g.before.clone() }
+            s.grip = .None
+            s
+        },
+        .Reset { column } => table_reset_width(s, column),
+        .Lift { column, dx } => {
+            s.lift = .Some(TableLift { column: column.clone(), dx: dx })
+            s
+        },
+        .LiftCancel => {
+            s.lift = .None
+            s
+        },
+        .Reorder { columns } => {
+            s.lift = .None
+            s.order = columns.clone()
+            s
+        },
+        .Sort { column } => table_sort_press(s, column),
+        .Cursor { row, extend } => table_cursor(s, row, extend),
+        .Step { delta, extend } => {
+            let at = table_step(s.clone(), rows, delta).cursor ?? 0
+            table_cursor(s, at, extend)
+        }
+        .OpenCursor => s,
+        .Open { row } => table_cursor(s, row, false),
+        .Check { row, extend } => table_cursor(s, row, extend),
+        .CheckAll => s,
+        .Fold { row, open } => s,
+        .Scroll { top } => {
+            s.scroll = top
+            s
+        }
+    }
+}
+
+/// The width of a column: the width the user set, else the width the column has by default.
+pub fn table_width(s: TableState, col: kit.Col) -> f32 {
+    match s.widths.get_cloned(col.id.clone()) {
+        .Some(w) => if w > 0.0 { w } else { col.width },
+        .None => col.width,
+    }
+}
+
+/// Forgets the width the user set for the column, so it takes its default again.
+pub fn table_reset_width(move s: TableState, column: str) -> TableState {
+    let _ = s.widths.remove(column.clone())
+    // The same press also takes hold of the divider: its end must not bring the old width back.
+    s.grip = .None
+    s
+}
+
+/// Whether the list has this text.
+fn str_has(list: [str], x: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == x {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The column ids in the order the user set. Ids that the user did not order keep their usual order and follow.
+pub fn table_order(s: TableState, ids: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.order.len() {
+        let id = s.order[i].clone()
+        if str_has(ids, id.clone()) && !out.contains(id.clone()) {
+            out.push(id)
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < ids.len() {
+        let id = ids[j].clone()
+        if !out.contains(id.clone()) {
+            out.push(id)
+        }
+        j += 1
+    }
+    out
+}
+
+/// A press on a header. A new column sorts up first; the same column turns over.
+pub fn table_sort_press(move s: TableState, column: str) -> TableState {
+    let next: (str, bool) = (column.clone(), false)
+    if s.sort.clone() is .Some((c, d)) {
+        if c == column {
+            next = (column.clone(), !d)
+        }
+    }
+    s.sort = .Some(next)
+    s
+}
+
+/// The cursor moves by `delta` rows and stops at the ends. With no cursor it starts at the first row going down, or the last going up.
+pub fn table_step(move s: TableState, rows: u64, delta: i64) -> TableState {
+    if rows == 0 {
+        s.cursor = .None
+        return s
+    }
+    let last = rows.to_i64() - 1
+    let at: i64 = match s.cursor {
+        .Some(c) => c.to_i64() + delta,
+        .None => if delta < 0 { last } else { 0 },
+    }
+    s.cursor = .Some(std.num.clamp(at, 0, last).to_u64())
+    s
+}
+
+/// Moves the cursor to `row`. With `extend` the anchor stays where the range started; otherwise the anchor moves to `row`.
+pub fn table_cursor(move s: TableState, row: u64, extend: bool) -> TableState {
+    if !extend || s.anchor.is_none() {
+        s.anchor = .Some(row)
+    }
+    s.cursor = .Some(row)
+    s
+}
+
+/// The rows that a list of `count` rows needs in a viewport at offset `top`, with two rows kept
+/// above and three below so that a scroll does not show an empty gap. Returns `(first, end)`.
+pub fn table_window(top: f32, row_h: f32, viewport_h: f32, count: u64) -> (u64, u64) {
+    if count == 0 || row_h <= 0.0 {
+        return (0, 0)
+    }
+    let from = std.num.max(top, 0.0)
+    let raw_first = (from / row_h).to_u64()
+    let first: u64 = if raw_first > 2 { raw_first - 2 } else { 0 }
+    let end = std.num.min(((from + viewport_h) / row_h).to_u64() + 3, count)
+    if first > end {
+        return (end, end)
+    }
+    (first, end)
+}
+
+/// The rows that Page Up and Page Down move: those that fit, less one to read on from.
+pub fn table_page_rows(viewport_h: f32, row_h: f32) -> i64 {
+    let fit = (std.f32.max(viewport_h, 0.0) / row_h).to_u64()
+    if fit > 2 { fit.to_i64() - 1 } else { 1 }
+}
+
+/// How many rows Home, End, Page Up and Page Down move on a list screen when no row has the keyboard. The page is
+/// what the window has under the top bar, the head of the screen and the header of the list.
+pub fn App.list_jump(s: App, home: Screen, key: ui.KeyIn) -> i64 {
+    let all = if home == .PrList { s.pr_visible.len() } else { s.rows_in(home) }.to_i64()
+    let (row_h, head_h) = s.table_metrics()
+    let high = if s.window_h > 0.0 { s.window_h } else { 900.0 }
+    let page = table_page_rows(high - 200.0 - head_h, row_h)
+    // With no cursor, a move up starts at the last row and a move down at the first: Home and End turn round.
+    let none = s.list_table(home).cursor.is_none()
+    match key {
+        .Home => if none { all } else { 0 - all },
+        .End => if none { 0 - all } else { all },
+        .PageUp => 0 - page,
+        .PageDown => page,
+        _ => 0,
+    }
+}
+
+/// The offset that keeps `row` on the screen, moving as little as possible from `top`.
+pub fn table_scroll_for(row: u64, top: f32, row_h: f32, viewport_h: f32) -> f32 {
+    let at = row.to_f32() * row_h
+    if at < top {
+        return at
+    }
+    if at + row_h > top + viewport_h {
+        return at + row_h - viewport_h
+    }
+    top
+}
+
+/// The height of `count` rows.
+pub fn table_height(count: u64, row_h: f32) -> f32 {
+    count.to_f32() * row_h
+}
+
+/// The table with its nested rows: `nest` gives the depth of each row and its arrow (0 none, 1 open, 2 closed). The arrow of
+/// the title column sends `TableAct.Fold`. `face` draws a person, 22 points wide, from a key and a name.
+pub fn data_table_nest<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, cols: [kit.Col], inner: f32, rows: u64, row_h: f32, head_h: f32, viewport_h: f32, cell: |u64, str| -> str, face: |mut ui.View<Msg>, str, str| -> (), nested: bool, nest: |u64| -> (u32, u8), s: TableState, marked: std.BTreeSet<u64>, boxes: bool, theme: kit.Theme, send: |TableAct| -> Msg) {
+    let t = theme.tone
+    let edge_st = v.style(ui.Style { bg: .Some(t.hairline) })
+    let rule_st = v.style(ui.Style { bg: .Some(t.hairline) })
+    // The width that each column has of its own (0 takes the free room), and its width on the screen.
+    let widths: Vec<f32> = []
+    for i in 0..cols.len() { widths.push(table_width(s, cols[i].clone())) }
+    let laid = table_laid(s, cols, inner)
+    let ids = table_col_ids(cols.clone())
+    let all_on = rows > 0 && marked.len() == rows
+    let frame = v.style(ui.Style { border_w: 1.0, border: .Some(t.hairline), radius: kit.CORNER_CARD, clip_children: true })
+    let fill_h: ui.Sizing = if viewport_h > 0.0 { .Hug } else { .Fill }
+    v.col(key, ui.Box { w: .Fill, h: fill_h, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 12.0 } }, |mut v| {
+      v.col("${key}-card", ui.Box { style: frame, w: .Fill, h: fill_h }, |mut v| {
+        v.col("${key}-head-block", ui.Box { w: .Fill, h: .Fixed { pt: head_h }, gap: 0.0 }, |mut v| {
+            // The hairline takes no room: the 1 pt over the cells puts them in the middle of the whole head.
+            v.stack("${key}-head-layers", ui.Box { w: .Fill, h: .Fixed { pt: head_h - 1.0 } }, |mut v| {
+            v.row("${key}-head", ui.Box { w: .Fill, h: .Fixed { pt: head_h - 1.0 }, pad: ui.Insets { left: 0.0, top: 1.0, right: 0.0, bottom: 0.0, specified: true }, gap: 0.0, align: .Center }, |mut v| {
+                if boxes {
+                    v.row("${key}-head-box", ui.Box { w: .Fixed { pt: TABLE_BOX_W }, h: .Fill, gap: 0.0, align: .Center }, |mut v| {
+                        v.col("${key}-head-box-lead", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fill }, |mut _v| {})
+                        kit.table_box(mut v, "${key}-box-all", "Select all listed rows", all_on, theme, send(TableAct.CheckAll))
+                        v.col("${key}-head-box-grow", ui.Box { w: .Fill, h: .Fill }, |mut _v| {})
+                        v.row("${key}-head-box-edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 32.0 }, style: edge_st }, |mut _v| {})
+                    })
+                }
+                let c: u64 = 0
+                while c < cols.len() {
+                    let col = cols[c].clone()
+                    let j = c
+                    let size: ui.Sizing = if widths[j] > 0.0 { .Fixed { pt: widths[j] } } else { .Fill }
+                    let id = col.id.clone()
+                    v.row("${key}-col-${id}", ui.Box { w: size, h: .Fill, gap: 0.0, align: .Center }, |mut v| {
+                        let numeric = column_is_number(id.clone())
+                        v.row("${key}-title-cell-${id}", ui.Box { w: .Fill, h: .Fill, min_w: 0.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 2.0, bottom: 0.0, specified: true }, align: .Center, justify: if numeric { .End } else { .Start } }, |mut v| {
+                            let ink = v.style(ui.Style { font: kit.label_font(), color: .Some(table_title_ink(s, id.clone(), theme)) })
+                            v.text("${key}-title-${id}", col.title.clone(), ink)
+                        })
+                        v.row("${key}-grip-${id}", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fill, align: .Center }, |mut v| {
+                            v.spacer("${key}-grip-lead-${id}", ui.Sizing.Fixed { pt: 5.0 }, ui.Sizing.Fixed { pt: 36.0 })
+                            v.row("${key}-edge-${id}", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 36.0 }, style: edge_st }, |mut _v| {})
+                        })
+                        table_grip_on(mut v, cols, laid, j, send)
+                    })
+                    v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                        match table_head_act(s, cols, laid, j, ev) {
+                            .Some(act) => .Some(send(act)),
+                            .None => .None,
+                        }
+                    })
+                    c += 1
+                }
+            })
+            table_lift_layer(mut v, "${key}-head", s, cols, laid, if boxes { TABLE_BOX_W } else { 0.0 }, theme)
+            })
+            v.row("${key}-head-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }, |mut _v| {})
+        })
+        // A viewport of 0 takes the room that is left under the table, and windows the rows for a screen.
+        let window_h = if viewport_h > 0.0 { viewport_h } else { 1200.0 }
+        let list_h: ui.Sizing = if viewport_h > 0.0 { .Fixed { pt: viewport_h } } else { .Fill }
+        let (first, end) = table_window(s.scroll, row_h, window_h, rows)
+        let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * row_h - s.scroll, sticky: .None, count: rows }
+        v.list("${key}-rows", ui.Box { w: .Fill, h: list_h }, at, |mut v| {
+            let r = first
+            while r < end {
+                let row = r
+                let picked = s.cursor == .Some(row)
+                let bg = if picked { if theme.dark { t.chosen } else { t.lift } } else { ui.Color.clear() }
+                let row_st = v.style(ui.Style { bg: .Some(bg) })
+                v.col("${key}-row-${row}", ui.Box { w: .Fill, h: .Fixed { pt: row_h }, gap: 0.0, style: row_st }, |mut v| {
+                    let lead: f32 = if row + 1 < rows { 1.0 } else { 0.0 }
+                    v.row("${key}-row-${row}-cells", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: lead, right: 0.0, bottom: 0.0, specified: true }, gap: 0.0, align: .Center }, |mut v| {
+                        if boxes {
+                            let on = marked.contains(row)
+                            v.row("${key}-box-${row}", ui.Box { w: .Fixed { pt: TABLE_BOX_W }, h: .Fill, align: .Center }, |mut v| {
+                                v.col("${key}-box-lead-${row}", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fill }, |mut _v| {})
+                                kit.table_box(mut v, "${key}-tick-${row}", "Select ${cell(row, "System.Id")}", on, theme, send(TableAct.Check { row, extend: false }))
+                            })
+                        }
+                        let c: u64 = 0
+                        while c < cols.len() {
+                            let (depth, arrow) = if ids[c] == "System.Title" { nest(row) } else { (0u32, 0u8) }
+                            let fold: Option<Msg> = if arrow == 0u8 { .None } else { .Some(send(TableAct.Fold { row, open: arrow == 2u8 })) }
+                            table_cell_view(mut v, "${key}-cell-${row}-${ids[c]}", ids[c].clone(), cell(row, ids[c].clone()), widths[c], theme, face, nested, depth, arrow, fold)
+                            c += 1
+                        }
+                    })
+                    if row + 1 < rows {
+                        v.row("${key}-row-${row}-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st }, |mut _v| {})
+                    }
+                })
+                v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+                    match ev.kind {
+                        .Down { button, clicks } => press_reply(button == .Left, send(if clicks >= 2 { TableAct.Open { row } } else { TableAct.Cursor { row, extend: ev.mods.shift } })),
+                        .Key { key, .. } => match key {
+                            .Up => .Send(send(TableAct.Step { delta: -1, extend: ev.mods.shift })),
+                            .Down => .Send(send(TableAct.Step { delta: 1, extend: ev.mods.shift })),
+                            .Enter => .Send(send(TableAct.OpenCursor)),
+                            _ => .Pass,
+                        },
+                        _ => .Pass,
+                    }
+                })
+                r += 1
+            }
+        })
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+            // A page is the rows that the list shows, so the list and not the row answers these two keys.
+            if ev.kind is .Key { key, .. } {
+                if key == .PageUp || key == .PageDown {
+                    let page = table_page_rows(ev.rect.h, row_h)
+                    return .Send(send(TableAct.Step { delta: if key == .PageUp { 0 - page } else { page }, extend: ev.mods.shift }))
+                }
+            }
+            match table_list_input(ev, s.scroll, rows, row_h) {
+                .Some(act) => .Send(send(act)),
+                .None => .Pass,
+            }
+        })
+      })
+    })
+}
+
+/// One cell of a row: its text in the style of its column, 8 pt from each edge of the column. A state has its mark,
+/// a person has the face, and a number of hours is set in the data face.
+/// One cell. A title has its nesting first: the indent of each level, the arrow (0 none, 1 open, 2 closed) and the gap to the text.
+priv fn table_cell_view<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, id: str, text: str, width: f32, theme: kit.Theme, face: |mut ui.View<Msg>, str, str| -> (), nested: bool, depth: u32, arrow: u8, move fold: Option<Msg>) {
+    let t = theme.tone
+    let size: ui.Sizing = if width > 0.0 { .Fixed { pt: width } } else { .Fill }
+    let clip = v.style(ui.Style { clip_children: true })
+    let numeric = column_is_number(id.clone())
+    v.row(key, ui.Box { w: size, h: .Fill, min_w: 0.0, pad: ui.Insets.xy(8.0, 0.0), align: .Center, justify: if numeric { .End } else { .Start }, style: clip }, |mut v| {
+        if id == "System.State" {
+            let (g, h) = kit.state_style(text.clone())
+            let ink = if h == kit.Hue.Red { t.danger } else { t.ink }
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(ink) })
+            v.row("${key}-state", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                kit.icon(mut v, "${key}-state-mark", g, 13.0, kit.hue_color(h, theme))
+                v.text("${key}-state-name", text.clone(), st)
+            })
+        } else if id == "System.AssignedTo" {
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+            let name = if text.is_empty() { "Nobody" } else { text.clone() }
+            v.row("${key}-person", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                if !text.is_empty() { face(mut v, "${key}-avatar", name.clone()) }
+                v.text("${key}-person-name", name.clone(), st)
+            })
+        } else if id == "System.WorkItemType" {
+            v.row("${key}-kind", ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                kit.kind_chip(mut v, "${key}-kind-chip", text.clone(), theme)
+            })
+        } else if id == "System.Id" {
+            let st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
+            v.text("${key}-text", text.clone(), st)
+        } else if id == "System.Title" {
+            let st = v.style(ui.Style { font: kit.body_medium_font(), color: .Some(t.ink) })
+            let indent = 14.0 * depth.to_f32()
+            let lead: f32 = if nested { 20.0 } else { 0.0 }
+            let room = if width > 0.0 { width - lead - indent } else { 0.0 }
+            let shown = table_fit_text(mut v, text.clone(), kit.body_medium_font(), room)
+            let level: u32 = 0
+            while level < depth {
+                v.spacer("${key}-indent-${level}", ui.Sizing.Fixed { pt: 14.0 }, ui.Sizing.Fixed { pt: 20.0 })
+                level += 1
+            }
+            if !nested {
+                // Without a tree the title starts at the edge of its cell.
+            } else if arrow == 0u8 {
+                v.spacer("${key}-leaf", ui.Sizing.Fixed { pt: 16.0 }, ui.Sizing.Fixed { pt: 20.0 })
+            } else {
+                let arrow_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                v.stack("${key}-arrow", ui.Box { w: .Fixed { pt: 16.0 }, h: .Fixed { pt: 20.0 } }, |mut v| {
+                    v.row("${key}-arrow-body", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: arrow_st }, |mut v| {
+                        if arrow == 1u8 {
+                            kit.icon(mut v, "${key}-arrow-icon", .ChevronDown, 14.0, t.second)
+                        } else {
+                            kit.viewer_icon(mut v, "${key}-arrow-icon", .ChevronRight, 14.0, t.second)
+                        }
+                    })
+                    if fold is .Some(msg) {
+                        v.button_box("${key}-arrow-press", "", .Fill, .Fill, arrow_st, move msg)
+                    }
+                })
+            }
+            if nested { v.spacer("${key}-tree-gap", ui.Sizing.Fixed { pt: 4.0 }, ui.Sizing.Fixed { pt: 20.0 }) }
+            v.text("${key}-text", shown, st)
+        } else if text == "Missing" {
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.danger) })
+            v.text("${key}-text", text.clone(), st)
+        } else if id == "Microsoft.VSTS.Scheduling.RemainingWork" || id == "Microsoft.VSTS.Scheduling.OriginalEstimate" {
+            let st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.ink) })
+            let shown = if text.is_empty() { text.clone() } else { "${text} h" }
+            v.text("${key}-text", shown, st)
+        } else {
+            // A path is words. Every other field is data.
+            let font = if id == "System.IterationPath" || id == "System.AreaPath" { kit.body_font() } else { kit.data_font() }
+            let st = v.style(ui.Style { font, color: .Some(t.second) })
+            let shown = table_fit_text(mut v, text.clone(), font, width)
+            v.text("${key}-text", shown, st)
+        }
+    })
+}
+
+/// The text of a cell that the column cuts: one line, with an ellipsis when it is wider than the column.
+priv fn table_fit_text<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, move text: str, font: ui.Font, width: f32) -> str {
+    if width > 0.0 {
+        return kit.fit_line(mut v, text, font, width - 16.0)
+    }
+    text
+}
+
+
+/// Identity columns stay visible so every row remains recognisable in every table.
+pub fn work_identity() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("id")
+    out.push("title")
+    out
+}
+
+/// The identity columns of the sprint backlog and of query results.
+pub fn sprint_identity() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("System.Id")
+    out.push("System.Title")
+    out
+}
+
+/// The identity columns of the pull request list.
+pub fn pr_identity() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("id")
+    out.push("title")
+    out
+}
+
+/// The columns a new query shows, in their order.
+pub fn default_query_columns() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("System.Id")
+    out.push("System.WorkItemType")
+    out.push("System.Title")
+    out.push("System.State")
+    out.push("System.AssignedTo")
+    out.push("Microsoft.VSTS.Scheduling.RemainingWork")
+    out
+}
+
+/// The columns that a list starts with: where a row is from, and its number.
+priv fn identity_columns() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    out.push(("org", "Org", "Shown while viewing all projects. It stays hidden when one project is selected."))
+    out.push(("id", "ID", "Always shown: row identity."))
+    out
+}
+
+/// The known columns of the work list, in their default order: (stable id, menu label, help).
+pub fn work_columns() -> Vec<(str, str, str)> {
+    let out = identity_columns()
+    out.push(("type", "Type", "Work item type."))
+    out.push(("title", "Title", "Always shown: row identity."))
+    out.push(("assignee", "Assignee", "Person the item is assigned to."))
+    out.push(("state", "State", "Current work item state."))
+    out.push(("changed", "Changed", "Last update. Missing plan replaces it while the missing-plan filter is on."))
+    out.push(("missing", "Missing plan", "Plan gaps. Missing plan replaces Changed while the missing-plan filter is on."))
+    out
+}
+
+/// The known columns of the sprint backlog, in their default order.
+pub fn sprint_columns() -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    out.push(("System.Id", "ID", "Always shown: row identity."))
+    out.push(("System.Title", "Title", "Always shown: row identity."))
+    out.push(("System.State", "State", "Current work item state."))
+    out.push(("System.AssignedTo", "Assigned to", "Person the item is assigned to."))
+    out.push(("Microsoft.VSTS.Scheduling.RemainingWork", "Remaining", "Hours still remaining."))
+    out.push(("Microsoft.VSTS.Scheduling.OriginalEstimate", "Estimate", "Original hour estimate."))
+    out.push(("Microsoft.VSTS.Scheduling.StartDate", "Start date", "Planned start date."))
+    out.push(("Microsoft.VSTS.Scheduling.FinishDate", "Finish date", "Planned finish date."))
+    out
+}
+
+/// The known columns of the pull request list, in their default order.
+pub fn pr_columns() -> Vec<(str, str, str)> {
+    let out = identity_columns()
+    out.push(("title", "Title", "Always shown: row identity."))
+    out.push(("repo", "Repository", "Repository of the pull request."))
+    out.push(("author", "Author", "Person who opened the pull request."))
+    out.push(("contributor", "Main contributor", "Person with the most commits in the pull request."))
+    out.push(("target", "Target branch", "Branch the pull request merges into."))
+    out.push(("status", "Status", "Active, Draft, Auto-complete, Completed or Abandoned, and merge conflicts."))
+    out.push(("vote", "My vote", "Your vote on an active pull request."))
+    out.push(("threads", "Threads", "Unresolved comment threads."))
+    out.push(("updated", "Updated", "Last update."))
+    out
+}
+
+/// The columns that a table hides until the user shows them: the pull request list hides three.
+pub fn hidden_by_default(home: Screen) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    if home == .PrList {
+        let i: u64 = 0
+        while i < core.PR_COLUMNS_OFF.len() {
+            let _ = out.insert(core.PR_COLUMNS_OFF[i].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+/// Whether the column is one of the identity columns of the table, which the user cannot hide.
+pub fn is_identity(home: Screen, id: str) -> bool {
+    let list = match home {
+        .Work => work_identity(),
+        .Sprint => sprint_identity(),
+        .Query => sprint_identity(),
+        .PrList => pr_identity(),
+        _ => Vec.new(),
+    }
+    str_has(list, id)
+}
+
+/// All columns a table knows, in their canonical order: (stable id, label, help). A query's columns come from the field list.
+pub fn column_specs(home: Screen) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    match home {
+        .Work => return work_columns(),
+        .Sprint => return sprint_columns(),
+        .PrList => return pr_columns(),
+        .Query => {
+            for f in core.wiql_fields() {
+                out.push((f.reference.clone(), f.label.clone(), ""))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The position of a query field in the field list, or the largest number when the field is not known.
+fn wiql_position(reference: str) -> u64 {
+    let fields = core.wiql_fields()
+    let i: u64 = 0
+    while i < fields.len() {
+        if fields[i].reference.lower() == reference.lower() {
+            return i
+        }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+/// The query columns with ID and Title always there, in their canonical places when a saved query left one out.
+/// The order that the query kept stays. Columns that the field list does not know are dropped.
+pub fn effective_query_columns(columns: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < columns.len() {
+        let column = columns[i].clone()
+        if core.wiql_field(column.clone()).is_some() && !str_has_ci(out.clone(), column.clone()) {
+            out.push(column)
+        }
+        i += 1
+    }
+    let ids = sprint_identity()
+    let j: u64 = 0
+    while j < ids.len() {
+        let identity = ids[j].clone()
+        if !str_has_ci(out.clone(), identity.clone()) {
+            let rank = wiql_position(identity.clone())
+            let at: u64 = out.len()
+            let k: u64 = 0
+            while k < out.len() {
+                if wiql_position(out[k].clone()) > rank {
+                    at = k
+                    break
+                }
+                k += 1
+            }
+            out = str_insert_at(out, at, identity)
+        }
+        j += 1
+    }
+    out
+}
+
+/// The list with `x` put in front of the item at `at`; at the end when `at` is not in the list.
+fn str_insert_at(list: Vec<str>, at: u64, move x: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let k: u64 = 0
+    while k < list.len() {
+        if k == at {
+            out.push(x.clone())
+        }
+        out.push(list[k].clone())
+        k += 1
+    }
+    if at >= list.len() {
+        out.push(x)
+    }
+    out
+}
+
+/// Whether the list has the text, ignoring ASCII case.
+fn str_has_ci(list: Vec<str>, x: str) -> bool {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i].lower() == x.lower() {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// The column of a query field: its header, its width and how soon it goes when the room is small.
+pub fn query_col(reference: str) -> Option<kit.Col> {
+    match core.wiql_field(reference.clone()) {
+        .None => .None,
+        .Some(field) => {
+            let (width, drop): (f32, u8) = match reference {
+                "System.Id" => (64.0, 0),
+                "System.Title" => (0.0, 0),
+                "System.State" => (104.0, 1),
+                "System.WorkItemType" => (124.0, 4),
+                "System.AssignedTo" => (148.0, 5),
+                "Microsoft.VSTS.Scheduling.RemainingWork" => (92.0, 2),
+                "Microsoft.VSTS.Scheduling.OriginalEstimate" => (92.0, 3),
+                "Microsoft.VSTS.Common.Priority" => (80.0, 6),
+                "System.TeamProject" => (104.0, 10),
+                "System.IterationPath" => (116.0, 7),
+                "System.ChangedDate" | "System.CreatedDate" => (112.0, 9),
+                _ => (100.0, 8),
+            }
+            .Some(kit.Col.new(reference, kit.header_case(field.label), width, drop))
+        }
+    }
+}
+
+/// Whether a column holds a number (and is not the ID), so that its cells align to the end.
+pub fn column_is_number(id: str) -> bool {
+    match core.wiql_field(id) {
+        .Some(f) => f.kind == core.FieldKind.Number && f.reference != "System.Id",
+        .None => false,
+    }
+}
+
+/// The last part of a path with backslashes: the name of the folder or the file.
+pub fn last_part(path: str) -> str {
+    let parts = path.split("\\")
+    parts[parts.len() - 1].clone()
+}
+
+/// Hours and dates, which only some services have: the columns of the plan.
+pub fn is_plan(column: str) -> bool {
+    column.starts_with("Microsoft.VSTS.Scheduling.")
+}

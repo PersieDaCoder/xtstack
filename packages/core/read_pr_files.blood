@@ -1,0 +1,241 @@
+namespace core
+
+@derive(Eq)
+pub struct Change {
+    pub path: str
+    pub old: Option<str>
+    pub new: Option<str>
+}
+
+/// What a read of a file content came to.
+priv enum PrBlob { Text(str), Binary, TooLarge, OverBudget, Failed(str) }
+
+/// One of the two reads of an open pull request, which run at the same time.
+priv enum PrPart {
+    Talk(Result<(Vec<Thread>, str), AdoError>),
+    Files(Result<(Vec<ChangedFile>, Vec<str>), AdoError>),
+}
+
+/// A hexadecimal digit.
+priv fn pr_is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+/// The object id of a change, when it is a full hexadecimal id.
+priv fn pr_sha_of(item: std.json.Value, key: str) -> Option<str> {
+    let value = text_at(item, key)
+    if value.len() < 40 { return .None }
+    for i in 0..value.len() {
+        if !pr_is_hex(value.byte(i)) { return .None }
+    }
+    .Some(value)
+}
+
+/// One changed file of a pull request. `.None` for a folder, a tree or a commit.
+pub fn change(entry: std.json.Value) -> Option<Change> {
+    let .Some(item) = value_at(entry, "item") else { return .None }
+    if bool_at(item, "isFolder") { return .None }
+    let object = text_at(item, "gitObjectType")
+    if object == "tree" || object == "commit" { return .None }
+    let kind = text_at(entry, "changeType").lower()
+    let path = text_at(item, "path")
+    if path.is_empty() { path = text_at(entry, "originalPath") }
+    let kinds: Vec<str> = []
+    for k in kind.split(",") { kinds.push(k.trim()) }
+    let adds = kinds.contains("add")
+    let deletes = kinds.contains("delete")
+    let old: Option<str> = if adds { .None } else { pr_sha_of(item, "originalObjectId") }
+    let new: Option<str> = if deletes { .None } else { pr_sha_of(item, "objectId") }
+    if old is .None && kinds.len() == 1 && kinds[0] == "rename" { old = new.clone() }
+    .Some(Change { path: pr_strip_slashes(path), old, new })
+}
+
+/// The text of one side of a change, and why it is not shown when it is not.
+priv fn pr_side_text(sha: Option<str>, blobs: Map<str, PrBlob>, max_file_bytes: u64) -> (str, Option<str>) {
+    let .Some(s) = sha else { return ("", .None) }
+    match blobs.get_view(s) {
+        .Some(blob) => match blob {
+            PrBlob.Text(content) => (content.clone(), .None),
+            PrBlob.Binary => ("", .Some("binary file, not shown")),
+            PrBlob.TooLarge => ("", .Some("larger than ${max_file_bytes / 1024} KB, not shown")),
+            PrBlob.OverBudget => ("", .Some("total size limit reached, not loaded")),
+            PrBlob.Failed(error) => ("", .Some(error.clone())),
+        },
+        .None => ("", .None),
+    }
+}
+
+/// Reads one file content. The total of the bytes read is kept in `total`.
+priv fn pr_blob_of(client: Client, url: str, max_file_bytes: u64, total: std.sync.Atomic<u64>) -> PrBlob needs { Web } {
+    match try client.get_bytes(url, "read file content", CODE, max_file_bytes) {
+        .Ok(None) => PrBlob.TooLarge,
+        .Ok(Some(bytes)) => {
+            std.sync.Atomic.fetch_add(total, bytes.len(), std.sync.Ordering.Relaxed)
+            if bytes.contains(0) { return PrBlob.Binary }
+            match try std.text.from_utf8(bytes) {
+                .Ok(text) => PrBlob.Text(text),
+                .Err(_) => PrBlob.Binary,
+            }
+        },
+        .Err(error) => PrBlob.Failed(error.text()),
+    }
+}
+
+/// The files of a pull request with their text, in the order of the changes. Notes tell what is not shown.
+pub fn pr_files(client: Client, base: str, changes: [Change], limits: Limits) -> (Vec<ChangedFile>, Vec<str>) needs { Web, std.tasks.Tasks } {
+    let seen: Set<str> = Set.new()
+    for c in changes {
+        if c.old is .Some(s) { seen.insert(s.clone()) }
+        if c.new is .Some(s) { seen.insert(s.clone()) }
+    }
+    let shas: Vec<str> = seen.items_view().to_vec()
+    shas.sort()
+    let total = std.sync.Atomic.new(0u64)
+    let blobs: Vec<PrBlob> = std.tasks.for_n_bounded(shas.len(), WIDTH) { i =>
+        if std.sync.Atomic.load(total, std.sync.Ordering.Relaxed) >= limits.max_total_bytes {
+            PrBlob.OverBudget
+        } else {
+            pr_blob_of(client, "$base/blobs/${shas[i]}?$$format=octetstream&api-version=7.1", limits.max_file_bytes, total)
+        }
+    }
+    let by_sha: Map<str, PrBlob> = Map.new()
+    for i in 0..shas.len() { by_sha.insert(shas[i].clone(), blobs[i].clone()) }
+    let files: Vec<ChangedFile> = []
+    let notes: Vec<str> = []
+    for c in changes {
+        let (old_text, first) = pr_side_text(c.old.clone(), by_sha, limits.max_file_bytes)
+        let (new_text, second) = pr_side_text(c.new.clone(), by_sha, limits.max_file_bytes)
+        let problem: Option<str> = if second is .Some(p) { .Some(p) } else { first }
+        match problem {
+            .Some(p) => {
+                notes.push("${c.path}: $p")
+                files.push(ChangedFile { path: c.path.clone(), old_text: "", new_text: "" })
+            },
+            .None => files.push(ChangedFile { path: c.path.clone(), old_text, new_text }),
+        }
+    }
+    (files, notes)
+}
+
+/// The changed files of one iteration range, all pages of the list, and the notes about what is not shown.
+pub fn pr_changed_files(client: Client, base: str, id: u32, from: u32, last: u32, limits: Limits) -> (Vec<ChangedFile>, Vec<str>) needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let notes: Vec<str> = []
+    let changes: Vec<Change> = []
+    let skip: u64 = 0
+    loop {
+        let url = "$base/pullRequests/$id/iterations/$last/changes?$$compareTo=$from&$$top=2000&$$skip=$skip&api-version=7.1"
+        let reply = client.get_json(url, "read changed files", CODE)?
+        for entry in list_at(reply, "changeEntries") {
+            if change(entry) is .Some(c) { changes.push(c) }
+        }
+        let next = pr_u64_at(reply, "nextSkip")
+        if next <= skip || changes.len() > limits.max_files { break }
+        skip = next
+    }
+    if changes.len() > limits.max_files {
+        notes.push("showing the first ${limits.max_files} changed files; this pull request has more")
+        changes.truncate(limits.max_files)
+    }
+    let (files, more) = pr_files(client, base, changes, limits)
+    notes.append_move(more)
+    (files, notes)
+}
+
+/// The latest of the iterations of a pull request, with the ids that are known.
+priv fn pr_later_id(top: Option<u32>, n: u32) -> Option<u32> {
+    match top {
+        .Some(m) => .Some(if n > m { n } else { m }),
+        .None => .Some(n),
+    }
+}
+
+/// The detail of a pull request: its changed files and threads, for the whole pull request or for a range of iterations.
+pub fn pr_detail_of(session: Session, pr: PullRequest, range: Option<(u32, u32)>, limits: Limits) -> PrDetail needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let client = session.client.clone()
+    let base = pr_url(session.connection.org.clone(), pr.project.clone(), pr.repo.clone())
+    let url = "$base/pullRequests/${pr.id}/iterations?api-version=7.1"
+    let iterations = client.get_json(url, "read pull request iterations", CODE)?
+    let top: Option<u32> = .None
+    for i in list_at(iterations, "value") {
+        if number_at(i, "id") is .Some(n) { top = pr_later_id(top, n) }
+    }
+    let .Some(latest) = top else {
+        fail client.error(.Unexpected, "read pull request iterations", "the pull request has no iterations")
+    }
+    let (from, last): (u32, u32) = match range {
+        .Some((f, t)) => (f, std.num.min(t, latest)),
+        .None => (0, latest),
+    }
+    let threads_url = "$base/pullRequests/${pr.id}/threads?api-version=7.1&$$iteration=$last&$$baseIteration=$from"
+    let parts = std.tasks.for_n_bounded(2, 2) { i =>
+        if i == 0 {
+            PrPart.Talk(try threads_with_activity(client, threads_url))
+        } else {
+            PrPart.Files(try pr_changed_files(client, base, pr.id, from, last, limits))
+        }
+    }
+    let no_threads: Vec<Thread> = []
+    let no_files: Vec<ChangedFile> = []
+    let no_notes: Vec<str> = []
+    let talk_r: Result<(Vec<Thread>, str), AdoError> = .Ok((no_threads, ""))
+    let read_r: Result<(Vec<ChangedFile>, Vec<str>), AdoError> = .Ok((no_files, no_notes))
+    for p in move parts {
+        match move p {
+            PrPart.Talk(t) => talk_r = t,
+            PrPart.Files(f) => read_r = f,
+        }
+    }
+    let (files, notes) = read_r?
+    let pr = pr.clone()
+    let (threads, latest_talk) = match talk_r {
+        .Ok((threads, latest_talk)) => {
+            pr.threads_loaded = true
+            (threads, latest_talk)
+        },
+        .Err(error) => {
+            notes.push(error.text())
+            let none: Vec<Thread> = []
+            (none, "")
+        },
+    }
+    pr.open_threads = open_threads(threads)
+    pr.updated = keep_later(pr.updated.clone(), latest_talk)
+    PrDetail { pr, files, threads, errors: notes, from, seen: last }
+}
+
+/// The detail of a pull request, read by the first session that can read it, the account of the pull request first.
+/// A read by another account says so in the notes.
+pub fn pr_detail(found: Import, pr: PullRequest, range: Option<(u32, u32)>, limits: Limits) -> PrDetail needs { Web, std.tasks.Tasks } fails { Problem } {
+    let connections: Vec<Connection> = []
+    for c in found.connections {
+        if same_text(c.org, pr.org) { connections.push(c.clone()) }
+    }
+    if connections.is_empty() { fail problem("no PAT for organization ${pr.org} (account ${pr.account})") }
+    let failures: Vec<AdoError> = []
+    let all = sessions(connections, mut failures)
+    all.sort_by_key { s => (if same_text(s.identity.sign_in_name, pr.account) { 0u64 } else { 2u64 }) + (if is_routed(found.routes, s.clone(), true) { 0u64 } else { 1u64 }) }
+    let kept = one_per_pat(all)
+    for s in kept {
+        match try pr_detail_of(s.clone(), pr, range, limits) {
+            .Ok(loaded) => {
+                let got = loaded
+                if !same_text(s.identity.sign_in_name, pr.account) {
+                    got.errors.push("read with ${s.identity.sign_in_name}; ${pr.account} could not read it")
+                }
+                return got
+            },
+            .Err(error) => failures.push(error),
+        }
+    }
+    let texts: Vec<str> = []
+    for e in failures { texts.push(e.text()) }
+    fail problem("cannot read PR ${pr.id} for ${pr.account} on ${pr.org}: ${std.text.join(texts, "; ")}")
+}
+
+/// The detail of a pull request for all of its changes.
+pub fn load_pr_detail(found: Import, pr: PullRequest, limits: Limits) -> PrDetail needs { Web, std.tasks.Tasks } fails { Problem } {
+    pr_detail(found, pr, .None, limits)?
+}
+
+/// The detail of one pull request. Same as `load_pr_detail`, named for the dispatch.
+pub fn load_pr_detail_with(found: Import, pr: PullRequest, limits: Limits) -> PrDetail needs { Web, std.tasks.Tasks } fails { Problem } {
+    load_pr_detail(found, pr, limits)?
+}

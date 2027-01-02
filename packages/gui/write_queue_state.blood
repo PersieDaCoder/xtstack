@@ -1,0 +1,820 @@
+namespace gui
+
+@derive(Eq)
+pub enum Job {
+    Update(str),
+    Create,
+    Delete(str),
+    Submit(str),
+    Plan,
+    Upload(str),
+}
+
+@derive(Eq)
+pub enum Pen {
+    Ready(str),
+    Confirm(str),
+    Missing,
+}
+
+@derive(Eq)
+pub struct Snag {
+    pub text: str = ""
+    pub unsure: bool = false
+}
+
+@derive(Eq)
+pub enum Act {
+    Restore(core.Spot, str),
+    Open(str),
+    Pr(str),
+    Update,
+}
+
+pub struct Outbox {
+    /// A host does this work. Off in the demo.
+    pub writer: bool = false
+    pub sending: Option<(u32, Job)> = .None
+    pub snag: Option<Snag> = .None
+    pub unsure: Option<core.WriteError> = .None
+    pub bin: Vec<(core.Spot, str)> = []
+    pub act: Option<(str, Act)> = .None
+    pub queued: Option<(Job, core.Write, i64)> = .None
+    /// The time of the last message in milliseconds. `on_msg` sets it, so a view can see that a review expired.
+    pub now: i64 = 0
+}
+
+@derive(Eq)
+pub enum Then {
+    Nothing,
+    Item(str),
+    Restored(str),
+    Pr(str),
+    NewPr,
+    Many,
+    Split(str),
+}
+
+pub struct Plan {
+    pub title: str = ""
+    pub about: str = ""
+    pub rows: Vec<(str, str, str)> = []
+    pub texts: Vec<(str, str)> = []
+    pub warn: Option<str> = .None
+    pub button: str = ""
+    pub danger: bool = false
+    pub code: bool = false
+    pub names: Vec<str> = []
+    pub write: core.Write
+    pub then: Then = .Nothing
+    pub opened: i64 = 0
+}
+
+/// What the button of a notice says.
+pub fn Act.name(a: Act) -> str {
+    match a {
+        .Restore(_, _) => "Restore",
+        .Open(key) => "Open ${last_of_key(key)}",
+        .Pr(key) => "Open ${last_of_key(key)}",
+        .Update => "Restart",
+    }
+}
+
+/// The part of a key after its last slash.
+priv fn last_of_key(key: str) -> str {
+    let at: Option<u64> = try std.text.rfind(key, "/")
+    match at { .Some(i) => key[i + 1..key.len()].clone(), .None => key.clone() }
+}
+
+/// A plan to show before it is sent. `App.open_plan` sets the time of the review.
+pub fn Plan.new(title: str, move about: str, move button: str, move write: core.Write) -> Plan {
+    let code = write.is_code()
+    Plan { title: title.clone(), about, button, code, write }
+}
+
+pub fn Plan.row(move p: Plan, name: str, old: str, new: str) -> Plan {
+    let plan = p
+    plan.rows.push((name.clone(), old.clone(), new.clone()))
+    plan
+}
+
+pub fn Plan.then(move p: Plan, move then: Then) -> Plan {
+    let plan = p
+    plan.then = then
+    plan
+}
+
+/// How the rows that were sent before ended, up to the first one that was not sent. `None` is a row that is saved.
+pub fn Plan.before(p: Plan) -> Vec<Option<core.WriteError>> {
+    match p.write {
+        .UpdateMany { before, .. } => rows_sent(before),
+        .Create { before, .. } => rows_sent(before),
+        .LinkItems { before, .. } => rows_sent(before),
+        _ => [],
+    }
+}
+
+priv fn rows_sent<T>(rows: [core.Row<T>]) -> Vec<Option<core.WriteError>> {
+    let out: Vec<Option<core.WriteError>> = []
+    for row in rows {
+        match row {
+            .Done(_) => out.push(.None),
+            .Failed(e) => out.push(.Some(e.clone())),
+            .Unsure(e) => out.push(.Some(e.clone())),
+            .NotSent => return out,
+        }
+    }
+    out
+}
+
+/// The time of the review that the writer checks: `skew` makes the review older.
+pub fn reviewed_at(opened: i64, skew: i64) -> i64 { opened - skew }
+
+/// How many rows are saved, and the first error.
+priv fn count_saved<T>(rows: [core.Row<T>]) -> (u64, Option<core.WriteError>) {
+    let done: u64 = 0
+    let first: Option<core.WriteError> = .None
+    for row in rows {
+        match row {
+            .Done(_) => done += 1,
+            .Failed(e) => { if first.is_none() { first = .Some(e.clone()) } },
+            .Unsure(e) => { if first.is_none() { first = .Some(e.clone()) } },
+            .NotSent => {},
+        }
+    }
+    (done, first)
+}
+
+priv fn part_saved(done: u64, all: u64, first: Option<core.WriteError>) -> Snag {
+    let why = match first { .Some(e) => core.WriteError.text(e), .None => "" }
+    Snag { text: "$done of $all are saved. $why", unsure: false }
+}
+
+priv fn saved_line(item: core.WorkItem) -> str {
+    let rev = match core.revision(item.org, item.rev) { .Some(n) => ", revision $n", .None => "" }
+    "Saved ${item_tag(item.org, item.id)}$rev."
+}
+
+pub fn App.sends(s: App) -> bool { s.out.writer }
+
+pub fn App.is_sending(s: App) -> bool { s.out.sending.is_some() }
+
+/// The account that writes in a place, and if the user confirmed it.
+pub fn App.pen(s: App, org: str, project: str, code: bool) -> Pen {
+    match s.keyring.book.writer(org, project, code) {
+        .Some(acting) => if acting.confirmed { .Ready(acting.account.clone()) } else { .Confirm(acting.account.clone()) },
+        .None => .Missing,
+    }
+}
+
+pub fn App.writes_as(s: App, org: str, project: str, code: bool) -> Option<str> {
+    match s.pen(org, project, code) {
+        .Ready(account) => .Some(account.clone()),
+        .Confirm(account) => .Some(account.clone()),
+        .Missing => .None,
+    }
+}
+
+pub fn App.write_place(s: App, org: str, project: str, code: bool) -> Option<core.Project> {
+    match s.writes_as(org, project, code) {
+        .Some(account) => .Some(core.Project { org: org.clone(), project: project.clone(), account: account.clone() }),
+        .None => .None,
+    }
+}
+
+pub fn App.may_send(s: App, org: str, project: str, code: bool) -> bool {
+    if s.is_sending() { return false }
+    if s.sends() { s.pen(org, project, code) is .Ready(_) } else { s.mode == .Demo }
+}
+
+pub fn App.confirm_pen(mut s: App, org: str, project: str, mut tx: Tx) {
+    let place = s.keyring.book.place(org, project) ?? s.keyring.book.suggest(org, project)
+    place.confirmed = true
+    s.route(place, mut tx)
+}
+
+pub fn App.leave_for_accounts(mut s: App, mut tx: Tx) {
+    if s.is_sending() { return }
+    s.review = .None
+    s.plan = .None
+    s.delete = .None
+    s.submit = .None
+    s.close_create(mut tx)
+    s.out.snag = .None
+    s.open_accounts(mut tx)
+}
+
+/// Sends a write one time. A picture of its text that has no address yet goes first, and the write waits.
+pub fn App.transmit(mut s: App, move job: Job, move write: core.Write, move opened: i64, mut tx: Tx) {
+    if !s.out.writer { return }
+    s.out.snag = .None
+    let full = write
+    let now_job = job
+    let first: Result<Option<(str, core.Write)>, core.Problem> = try s.first_upload(mut full)
+    match move first {
+        .Ok(.None) => {},
+        .Ok(.Some((id, upload))) => {
+            s.out.queued = .Some((now_job, full, opened))
+            now_job = .Upload(id)
+            full = upload
+        },
+        .Err(problem) => {
+            s.recall_unsure(full)
+            s.out.snag = .Some(Snag { text: problem.text.clone(), unsure: false })
+            return
+        },
+    }
+    s.ticket += 1
+    s.out.sending = .Some((s.ticket, now_job))
+    tx.run(.Write { ticket: s.ticket, write: full, reviewed: reviewed_at(opened, s.skew) })
+}
+
+pub fn App.receive_write(mut s: App, ticket: u32, move result: Result<core.Receipt, core.WriteError>, mut tx: Tx) {
+    let .Some((sent, job)) = s.out.sending.clone() else { return }
+    if sent != ticket { return }
+    s.out.sending = .None
+    match job {
+        .Update(key) => s.item_updated(key, result, mut tx),
+        .Create => s.created(result, mut tx),
+        .Delete(key) => s.item_gone(key, result, mut tx),
+        .Submit(key) => s.submitted_review(key, result, mut tx),
+        .Plan => s.planned(result, mut tx),
+        .Upload(id) => s.picture_uploaded(id, result, mut tx),
+    }
+}
+
+priv fn App.picture_uploaded(mut s: App, id: str, move result: Result<core.Receipt, core.WriteError>, mut tx: Tx) {
+    let .Some((job, write, opened)) = s.out.queued.take() else { return }
+    match result {
+        .Ok(.File(file)) => {
+            s.sent_shot(id, file.url, mut tx)
+            s.transmit(job, write, opened, mut tx)
+        },
+        .Ok(_) => {},
+        .Err(error) => {
+            s.recall_unsure(write)
+            if error == .Expired {
+                s.snag(error.clone(), mut tx)
+            } else {
+                s.out.snag = .Some(Snag { text: "A picture was not sent, so nothing was saved: ${core.WriteError.text(error)}", unsure: false })
+            }
+        },
+    }
+}
+
+/// Keeps the unsure result of a write that was not sent again, so the next one still looks first.
+priv fn App.recall_unsure(mut s: App, write: core.Write) {
+    if write is .UpdateMany { before, .. } && !before.is_empty() {
+        if before[0] is .Unsure(error) { s.out.unsure = .Some(error.clone()) }
+    }
+}
+
+pub fn App.snag(mut s: App, move error: core.WriteError, mut _tx: Tx) {
+    if error == .Expired {
+        s.skew = core.REVIEW_LIFETIME_MS + 1000
+        return
+    }
+    let unsure = core.WriteError.unsure(error)
+    s.out.snag = .Some(Snag { text: core.WriteError.text(error), unsure })
+    s.out.unsure = if unsure { .Some(error) } else { .None }
+}
+
+pub fn App.send_update(mut s: App, index: u64, mut tx: Tx) {
+    let .Some(review) = s.review else { return }
+    let (key, opened) = (review.item.clone(), review.opened)
+    let .Ready(account) = s.pen(s.items[index].org, s.items[index].project, false) else { return }
+    let .Some(draft) = s.draft else { return }
+    let patch = draft.patch(s.items[index], account)
+    let write = match s.out.unsure.take() {
+        .Some(error) => core.Write.UpdateMany { patches: [patch], before: [core.Row.Unsure(error)] },
+        .None => core.Write.Update(patch),
+    }
+    s.transmit(.Update(key), write, opened, mut tx)
+}
+
+priv fn App.item_updated(mut s: App, key: str, move result: Result<core.Receipt, core.WriteError>, mut tx: Tx) {
+    let error = match result {
+        .Ok(.Item { item, notes }) => {
+            s.item_saved(key, item.clone(), notes, mut tx)
+            return
+        },
+        .Ok(.Items(rows)) => {
+            if rows.is_empty() { return }
+            match rows[0] {
+                .Done(item) => {
+                    s.item_saved(key, item.clone(), [], mut tx)
+                    return
+                },
+                .Failed(error) => error.clone(),
+                .Unsure(error) => error.clone(),
+                .NotSent => return,
+            }
+        },
+        .Ok(_) => return,
+        .Err(error) => error.clone(),
+    }
+    let .Stale(stale) = error else {
+        s.snag(error, mut tx)
+        return
+    }
+    let .Some(index) = s.index_of(key) else { return }
+    let server = stale.server.clone()
+    server.account = s.items[index].account.clone()
+    s.server.insert(key.clone(), server)
+    let _ = s.show_conflict(index, mut tx)
+    let .Some(review) = s.review.take() else { return }
+    review.by = .Some("${stale.by.name}, ${short_time(s.zone, stale.when)}")
+    for change in stale.changes {
+        if change.mine.is_none() && is_news(change.field) {
+            let old = change.before.clone() ?? ""
+            review.changes.push(Change {
+                field: last_of_name(change.field)
+                old: old.clone()
+                new: old
+                server: .Some(change.now.clone())
+                mine: false
+            })
+        }
+    }
+    s.review = .Some(review)
+}
+
+/// A field that the review does not show in another way.
+priv fn is_news(field: str) -> bool {
+    for start in ["Microsoft.VSTS.Scheduling.", "Microsoft.VSTS.Common.", "WEF_"] {
+        if field.starts_with(start) { return false }
+    }
+    for known in [
+        "System.Title",
+        "System.State",
+        "System.AssignedTo",
+        "System.AreaPath",
+        "System.IterationPath",
+        "System.Tags",
+        "System.Description",
+        "System.Reason",
+        "System.BoardColumn",
+        "System.BoardColumnDone",
+    ] {
+        if field == known { return false }
+    }
+    true
+}
+
+/// The part of a field name after its last dot.
+priv fn last_of_name(field: str) -> str {
+    let at: Option<u64> = try std.text.rfind(field, ".")
+    match at { .Some(i) => field[i + 1..field.len()].clone(), .None => field.clone() }
+}
+
+priv fn App.item_saved(mut s: App, key: str, move item: core.WorkItem, notes: [str], mut tx: Tx) {
+    let .Some(index) = s.index_of(key) else { return }
+    let fresh = item
+    fresh.account = s.items[index].account.clone()
+    let line = saved_line(fresh)
+    for note in notes { line.push(" $note.") }
+    s.settle_item(index, fresh, line, mut tx)
+    s.review = .None
+    s.reload_open_item(key, mut tx)
+    s.after_send(mut tx)
+}
+
+pub fn App.reload_open_item(mut s: App, key: str, mut tx: Tx) {
+    let .Some(index) = s.index_of(key) else { return }
+    let _ = s.forms.remove(key)
+    if s.screen == .Item && s.selected == .Some(key.clone()) {
+        s.load_item(index, mut tx)
+    } else {
+        let _ = s.details.remove(key)
+    }
+}
+
+priv fn typed_id(text: str) -> Option<u32> {
+    let n: Option<u64> = try std.num.parse_u64(text.trim())
+    match n {
+        .Some(id) => if id <= std.u32.MAX.to_u64() { .Some(id.to_u32()) } else { .None },
+        .None => .None,
+    }
+}
+
+pub fn App.send_delete(mut s: App, key: str, mut tx: Tx) {
+    let .Some(index) = s.index_of(key) else { return }
+    let (org, project) = (s.items[index].org.clone(), s.items[index].project.clone())
+    let (id, rev) = (s.items[index].id, s.items[index].rev)
+    let .Ready(account) = s.pen(org, project, false) else { return }
+    let .Some(dialog) = s.delete else { return }
+    let .Some(typed) = typed_id(dialog.typed.value) else { return }
+    let opened = dialog.opened
+    let spot = core.Spot { place: core.Project { org, project, account: account.clone() }, id }
+    s.transmit(.Delete(key.clone()), .Delete { spot, rev, typed }, opened, mut tx)
+}
+
+priv fn App.item_gone(mut s: App, key: str, move result: Result<core.Receipt, core.WriteError>, mut tx: Tx) {
+    match result {
+        .Ok(_) => {
+            s.delete = .None
+            let .Some(index) = s.index_of(key) else { return }
+            let item = s.items[index].clone()
+            s.hide_item(key, mut tx)
+            if s.write_place(item.org, item.project, false) is .Some(place) {
+                let spot = core.Spot { place: place.clone(), id: item.id }
+                s.out.bin.push((spot.clone(), item.title.clone()))
+                s.focus_screen(mut tx)
+                s.tell("Deleted ${item_tag(item.org, item.id)}. It is in the Recycle Bin.", .Restore(spot, item.title.clone()), mut tx)
+            }
+        },
+        .Err(.Stale(stale)) => {
+            let server = stale.server.clone()
+            let rev = server.rev
+            if s.index_of(key) is .Some(index) { server.account = s.items[index].account.clone() }
+            let _ = s.adopt(server, mut tx)
+            s.ask_id_again(tx.now)
+            s.out.snag = .Some(Snag {
+                text: "Nothing was deleted: ${stale.by.name} saved revision $rev. Read the item below, then type the ID again."
+                unsure: false
+            })
+        },
+        .Err(error) => {
+            if error == .Expired {
+                s.out.snag = .Some(Snag { text: core.WriteError.text(error), unsure: false })
+                s.ask_id_again(tx.now)
+                return
+            }
+            let unsure = core.WriteError.unsure(error)
+            s.snag(error.clone(), mut tx)
+            if unsure {
+                s.out.unsure = .None
+                s.refresh(mut tx)
+            }
+        },
+    }
+}
+
+/// Empties the field of the delete dialog and starts its review again.
+priv fn App.ask_id_again(mut s: App, now: i64) {
+    if s.delete.take() is .Some(dialog) {
+        let fresh = dialog
+        fresh.typed.set("")
+        fresh.opened = now
+        s.delete = .Some(fresh)
+    }
+}
+
+pub fn App.tell(mut s: App, move text: str, move act: Act, mut _tx: Tx) {
+    s.notice = .Some(text.clone())
+    s.out.act = .Some((text, act))
+}
+
+/// What the button of the notice does. Only the notice that came with the act has it.
+pub fn App.notice_act(s: App) -> Option<Act> {
+    let .Some((text, act)) = s.out.act else { return .None }
+    if s.notice == .Some(text.clone()) { .Some(act.clone()) } else { .None }
+}
+
+pub fn App.run_act(mut s: App, mut tx: Tx) {
+    let .Some(act) = s.notice_act() else { return }
+    s.notice = .None
+    match act {
+        .Restore(spot, title) => s.plan_restore(spot.clone(), title.clone(), mut tx),
+        .Open(key) => {
+            s.open_item_key(key, mut tx)
+            s.focus_screen(mut tx)
+        },
+        .Pr(key) => {
+            s.open_pr_key(key, mut tx)
+            s.focus_screen(mut tx)
+        },
+        .Update => s.restart_update(mut tx),
+    }
+}
+
+pub fn App.plan_restore(mut s: App, move spot: core.Spot, move title: str, mut tx: Tx) {
+    let (org, id) = (spot.place.org.clone(), spot.id)
+    let plan = Plan.new("Restore work item", "$org $id \u{00B7} $title", "Restore $id", .Restore(spot))
+        .row("Place", "Recycle Bin", "Project")
+        .then(.Restored(key_of(org, id)))
+    s.open_plan(plan, mut tx)
+}
+
+pub fn App.open_plan(mut s: App, move plan: Plan, mut tx: Tx) {
+    s.notice = .None
+    s.open_menu = .None
+    s.out.snag = .None
+    s.out.unsure = .None
+    s.skew = 0
+    s.out.now = tx.now
+    let fresh = plan
+    fresh.opened = tx.now
+    s.plan = .Some(fresh)
+}
+
+pub fn App.plan_expired(s: App) -> bool {
+    match s.plan {
+        .Some(plan) => s.out.now - plan.opened + s.skew > core.REVIEW_LIFETIME_MS,
+        .None => false,
+    }
+}
+
+pub fn App.renew_plan(mut s: App, mut tx: Tx) {
+    s.skew = 0
+    s.out.now = tx.now
+    s.reopen_plan(tx.now)
+}
+
+priv fn App.reopen_plan(mut s: App, now: i64) {
+    if s.plan.take() is .Some(plan) {
+        let fresh = plan
+        fresh.opened = now
+        s.plan = .Some(fresh)
+    }
+}
+
+pub fn App.close_plan(mut s: App, mut tx: Tx) {
+    if s.is_sending() { return }
+    s.drop_made(mut tx)
+    s.plan = .None
+    s.out.snag = .None
+    s.out.unsure = .None
+}
+
+pub fn App.plan_ready(s: App) -> bool {
+    let .Some(plan) = s.plan else { return false }
+    if s.plan_expired() { return false }
+    for at in plan.write.places() {
+        if !s.may_send(at.org, at.project, plan.code) { return false }
+    }
+    true
+}
+
+pub fn App.confirm_plan(mut s: App, mut tx: Tx) {
+    s.out.now = tx.now
+    if !s.plan_ready() || s.out.unsure.is_some() { return }
+    if s.sends() {
+        let .Some(plan) = s.plan else { return }
+        let (write, opened) = (plan.write.clone(), plan.opened)
+        s.transmit(.Plan, write, opened, mut tx)
+        return
+    }
+    let .Some(plan) = s.plan.take() else { return }
+    let line = s.pretend_plan(plan, mut tx)
+    s.notice = .Some("DEMO: nothing was sent. $line")
+}
+
+/// Does in this window what the demo does not send, and says so.
+priv fn App.pretend_plan(mut s: App, plan: Plan, mut tx: Tx) -> str {
+    if plan.then is .Restored(key) {
+        s.unhide_item(key, mut tx)
+        return "The item is back in this window only."
+    }
+    match plan.write {
+        .UpdateMany { patches, .. } => {
+            for patch in patches { s.pretend_patch(patch) }
+            s.many_done(mut tx)
+            s.relist(mut tx)
+            "The items changed in this window only."
+        },
+        .Update(patch) => {
+            s.pretend_patch(patch)
+            s.relist(mut tx)
+            "The item changed in this window only."
+        },
+        .Comment { .. } | .EditComment { .. } | .DeleteComment { .. } => {
+            s.pretend_comment(plan.write, mut tx)
+            if plan.then is .Item(key) { s.talk_sent(plan.write.clone(), key.clone(), mut tx) }
+            "The comment changed in this window only."
+        },
+        .Thread { thread, status, .. } => {
+            s.set_thread_status(thread, status)
+            "The thread changed in this window only."
+        },
+        _ => "The text is kept.",
+    }
+}
+
+priv fn App.set_thread_status(mut s: App, id: u32, status: core.ThreadStatus) {
+    for i in 0..s.threads.len() {
+        if s.threads[i].id == id {
+            s.threads[i].status = status
+            return
+        }
+    }
+}
+
+priv fn App.pretend_patch(mut s: App, patch: core.ItemPatch) {
+    let .Some(index) = s.index_of(key_of(patch.place.org, patch.id)) else { return }
+    s.items[index] = put(s.items[index].clone(), patch.clone())
+    s.items[index].rev += 1
+}
+
+priv fn App.planned(mut s: App, move result: Result<core.Receipt, core.WriteError>, mut tx: Tx) {
+    let error = match result {
+        .Ok(.Items(rows)) => {
+            s.batch_done(rows.clone(), mut tx)
+            return
+        },
+        .Ok(.Links(rows)) => {
+            s.links_done(rows.clone(), mut tx)
+            return
+        },
+        .Ok(receipt) => {
+            s.plan_done(receipt, mut tx)
+            return
+        },
+        .Err(error) => error.clone(),
+    }
+    let text = core.WriteError.text(error)
+    if error is .NewPush(_) {
+        let .Some(plan) = s.plan.take() else { return }
+        s.pulls.merge = .None
+        s.follow_up(plan.then, mut tx)
+        s.notice = .Some("$text Read the new push, then start again.")
+        return
+    }
+    if core.WriteError.unsure(error) {
+        let .Some(plan) = s.plan.take() else { return }
+        s.follow_up(plan.then, mut tx)
+        s.notice = .Some("$text The data is read again: look if it is there before you send it again.")
+        return
+    }
+    if error is .NotAttached { files, .. } { s.keep_files(files.clone()) }
+    s.snag(error, mut tx)
+}
+
+/// The files that are still to attach, with the address of each one that is sent.
+priv fn App.keep_files(mut s: App, move left: Vec<core.Upload>) {
+    let .Some(plan) = s.plan.take() else { return }
+    let next = plan
+    if next.write is .AttachFiles { spot, rev, .. } {
+        next.write = .AttachFiles { spot: spot.clone(), rev, files: left }
+    }
+    s.plan = .Some(next)
+}
+
+/// Keeps the plan open for the rows that are left.
+priv fn App.keep_rest(mut s: App, left: u64, now: i64, move write: Option<core.Write>) {
+    let .Some(plan) = s.plan.take() else { return }
+    let next = plan
+    next.opened = now
+    next.button = "Send the other $left"
+    if write is .Some(w) { next.write = w.clone() }
+    s.plan = .Some(next)
+}
+
+/// A write that was saved in part: says what stopped it, and gives the plan that is left on the screen.
+priv fn App.stopped_plan(mut s: App, done: u64, all: u64, first: Option<core.WriteError>) -> Option<Plan> {
+    s.out.snag = .Some(part_saved(done, all, first))
+    s.plan.clone()
+}
+
+priv fn App.links_done(mut s: App, move rows: Vec<core.Row<u32>>, mut tx: Tx) {
+    let (done, first) = count_saved(rows)
+    let all = rows.len()
+    if done == all {
+        let .Some(plan) = s.plan.take() else { return }
+        s.follow_up(plan.then, mut tx)
+        s.notice = .Some("The links are saved.")
+        return
+    }
+    let .Some(plan) = s.stopped_plan(done, all, first) else { return }
+    let write: Option<core.Write> = match plan.write {
+        .LinkItems { pr, add, remove, .. } => .Some(.LinkItems { pr: pr.clone(), add: add.clone(), remove: remove.clone(), before: rows }),
+        _ => .None,
+    }
+    s.keep_rest(all - done, tx.now, write)
+}
+
+priv fn App.batch_done(mut s: App, move rows: Vec<core.Row<core.WorkItem>>, mut tx: Tx) {
+    let (done, first) = count_saved(rows)
+    let all = rows.len()
+    for row in rows {
+        if row is .Done(item) {
+            let key = s.force_item(item.clone(), mut tx)
+            let _ = s.forms.remove(key)
+            let _ = s.details.remove(key)
+        }
+    }
+    s.relist(mut tx)
+    if done == all {
+        let .Some(plan) = s.plan.take() else { return }
+        match plan.then {
+            .Many => s.many_done(mut tx),
+            .Split(_) => s.split = .None,
+            _ => {},
+        }
+        s.follow_up(plan.then, mut tx)
+        let verb = if plan.write is .Create { .. } { "Created" } else { "Saved" }
+        let noun = if all == 1 { "item" } else { "items" }
+        s.notice = .Some("$verb $all $noun.")
+        return
+    }
+    let .Some(plan) = s.stopped_plan(done, all, first) else { return }
+    let write: Option<core.Write> = match plan.write {
+        .UpdateMany { patches, .. } => .Some(.UpdateMany { patches: patches.clone(), before: rows }),
+        .Create { place, items, .. } => .Some(.Create { place: place.clone(), items: items.clone(), before: rows }),
+        _ => .None,
+    }
+    s.keep_rest(all - done, tx.now, write)
+}
+
+priv fn App.plan_done(mut s: App, receipt: core.Receipt, mut tx: Tx) {
+    let .Some(plan) = s.plan.take() else { return }
+    s.out.snag = .None
+    if receipt is .Item { item, .. } {
+        let _ = s.force_item(item.clone(), mut tx)
+        s.relist(mut tx)
+    }
+    if receipt is .Pr(state) {
+        if plan.write is .CreatePr(new) {
+            s.pull_created(state, new.title.clone(), new.source.clone(), new.target.clone(), mut tx)
+            return
+        }
+        s.pr_changed(state, mut tx)
+    }
+    if receipt is .Thread(status) {
+        if plan.write is .Thread { thread, .. } { s.set_thread_status(thread, status) }
+    }
+    if plan.then is .Item(key) { s.talk_sent(plan.write.clone(), key.clone(), mut tx) }
+    if plan.then is .Restored(key) {
+        let left: Vec<(core.Spot, str)> = []
+        for entry in s.out.bin {
+            if key_of(entry.0.place.org, entry.0.id) != key { left.push(entry.clone()) }
+        }
+        s.out.bin = left
+        s.unhide_item(key, mut tx)
+    }
+    s.follow_up(plan.then, mut tx)
+    s.notice = .Some(match receipt {
+        .Restored(id) => "Restored $id.",
+        .Item { item, notes } => if notes.is_empty() { saved_line(item) } else { "${std.text.join(notes, ". ")}." },
+        _ => "Saved.",
+    })
+}
+
+/// Reads again what the write changed.
+priv fn App.follow_up(mut s: App, then: Then, mut tx: Tx) {
+    match then {
+        .Item(key) => s.reload_open_item(key, mut tx),
+        .Restored(key) => s.reload_open_item(key, mut tx),
+        .Split(key) => s.reload_open_item(key, mut tx),
+        .Pr(key) => {
+            s.pulls.person = field_of("")
+            s.pulls.link = field_of("")
+            if s.open_key() == .Some(key.clone()) { s.need_overview(mut tx) }
+        },
+        .Nothing | .NewPr | .Many => {},
+    }
+}
+
+/// Puts the item of the server in the list, whatever the user has open, and gives its key.
+pub fn App.force_item(mut s: App, move item: core.WorkItem, mut tx: Tx) -> str {
+    let key = key_of(item.org, item.id)
+    let _ = s.parked.remove(key)
+    let _ = s.server.remove(key)
+    let .Some(index) = s.index_of(key) else { return s.adopt(item, mut tx) }
+    let fresh = item
+    fresh.account = s.items[index].account.clone()
+    if s.selected == .Some(key.clone()) { s.draft = .Some(Draft.new(fresh)) }
+    s.haystack[index] = haystack(fresh)
+    s.items[index] = fresh
+    key
+}
+
+pub fn App.relist(mut s: App, mut tx: Tx) {
+    s.refilter(mut tx)
+    s.rebuild_board(mut tx)
+    s.rebuild_results(mut tx)
+}
+
+/// Shows the values of the server beside those of the review. False when the server has nothing that differs.
+pub fn App.show_conflict(mut s: App, index: u64, mut _tx: Tx) -> bool {
+    let .Some(review) = s.review.clone() else { return false }
+    let .Some(server) = s.server.lookup(review.item) else { return false }
+    let item = s.items[index].clone()
+    if server.rev == item.rev { return false }
+    let changes = differences(item, server)
+    if server.rev > item.rev && changes.is_empty() && review.by.is_none() {
+        s.items[index].rev = server.rev
+        s.items[index].changed = server.changed.clone()
+        let _ = s.server.remove(review.item)
+        return false
+    }
+    for change in changes {
+        let at: Option<u64> = .None
+        for i in 0..review.changes.len() {
+            if at.is_none() && review.changes[i].field == change.field { at = .Some(i) }
+        }
+        match at {
+            .Some(i) => review.changes[i].server = .Some(change.new.clone()),
+            .None => review.changes.push(Change {
+                field: change.field.clone()
+                old: change.old.clone()
+                new: change.old.clone()
+                server: .Some(change.new.clone())
+                mine: false
+            }),
+        }
+    }
+    review.conflict = .Some(server.rev)
+    s.review = .Some(review)
+    true
+}

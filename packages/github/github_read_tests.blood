@@ -1,0 +1,369 @@
+namespace github
+
+// The reads of the GitHub connector, from the Rust tests of `github_read_tests.blood`.
+// Each test answers from the fake web of `github_fake_web_tests.blood`. The connector entry points
+// (`verify`, `snapshot`, `read`, `answer`) are not wired yet, so these call the loaders that they use.
+
+priv fn rd_hub() -> Hub needs { core.Web } fails { core.AdoError } {
+    let conn = fx_connection(FX_ORG, "t-ana", "ana")
+    gh_sign_in(gh_client(conn.clone()), conn)?
+}
+
+priv fn rd_wanted(id: u32) -> core.ItemRef {
+    core.ItemRef { org: FX_ORG, project: "rocket", account: "ana", id: id, kind: "", title: "", state: "", assigned_to: "", remaining: .None }
+}
+
+priv fn rd_other(id: u32, when: str) -> str {
+    fx_issue(id, "Other", [("assignees", "[]"), ("updated_at", fx_s(when))])
+}
+
+test "a missing list of items is told" {
+    provide { core.Web.GhFake([fx_on(core.Method.Get, "/issues", "{}", 500)], false), std.tasks.Tasks.Deterministic } {
+        let lists = gh_load_items(fx_found(), [])
+        assert lists.missing.len() == 1
+        assert lists.missing[0] == (FX_ORG, "rocket")
+        assert lists.again
+    }
+    provide { core.Web.GhFake([fx_on(core.Method.Get, "/issues", fx_obj([("message", fx_s("Issues are disabled for this repo"))]), 410)], false), std.tasks.Tasks.Deterministic } {
+        let lists = gh_load_items(fx_found(), [])
+        assert lists.missing.is_empty() && lists.items.is_empty()
+    }
+}
+
+test "an item shows comments, history and links" {
+    let pr = fx_q("{'number': 12, 'pull_request': {}, 'repository': {'name': 'rocket'}, 'repository_url': 'https://api.github.com/repos/acme/rocket'}")
+    let events = fx_list([
+        fx_q("{'event': 'labeled', 'actor': {'login': 'bob'}, 'created_at': '2026-01-02T00:00:00Z', 'label': {'name': 'bug'}}"),
+        fx_q("{'event': 'assigned', 'actor': {'login': 'bob'}, 'created_at': '2026-01-02T00:00:00Z', 'assignee': {'login': 'ana'}}"),
+        fx_q("{'event': 'cross-referenced', 'actor': {'login': 'bob'}, 'created_at': '2026-01-03T00:00:00Z', 'source': {'issue': ${pr}}}"),
+        fx_q("{'event': 'closed', 'actor': null, 'created_at': '2026-01-04T00:00:00Z', 'state_reason': 'not_planned'}"),
+    ])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [("comments", "2"), ("sub_issues_summary", fx_q("{'total': 1}"))])))
+    routes.push(fx_get("/issues/7/comments", fx_list([fx_comment(1, "bob", "First"), fx_comment(2, "ana", "Second")])))
+    routes.push(fx_get("/issues/7/parent", fx_issue(2, "Space", [("repository_url", fx_s("https://api.github.com/repos/acme/plans"))])))
+    routes.push(fx_get("/issues/7/sub_issues", fx_list([fx_issue(8, "Wing", [])])))
+    routes.push(fx_get("/issues/7/timeline", events))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let detail = gh_load_detail(fx_found(), rd_wanted(7))?
+        assert detail.errors.is_empty()
+        assert detail.comments.len() == 2
+        assert detail.comments[0].body == "<p>Second</p>"
+        assert detail.comments[1].body == "<p>First</p>"
+        let parent = detail.parent.clone() ?? rd_wanted(0)
+        assert parent.org == "github:acme/plans" && parent.project == "plans" && parent.id == 2
+        assert detail.children[0].id == 8
+        assert detail.links[0].target == core.LinkTarget.PullRequest { project: "rocket", repo: "rocket", id: 12 }
+        assert detail.history.len() == 2
+        assert detail.history[0].author == "ghost"
+        assert detail.history[0].changes[0].new == "Closed as not planned"
+        assert detail.history[1].changes.len() == 2
+    }
+}
+
+test "a form says what the editor cannot keep" {
+    let table = fx_issue(7, "Fly", [("body", fx_s("|a|b|\n|---|---|\n|1|2|")), ("body_html", fx_s("<table><tr><td>1</td></tr></table>")), ("assignees", fx_q("[{'login': 'bob'}, {'login': 'ana'}]"))])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", table))
+    routes.push(fx_get("/issues/7/comments", fx_list([fx_comment((1 << 40) + 9, "ana", "Mine"), fx_comment(10, "bob", "<b>x</b>")])))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let form = gh_load_form(fx_found(), rd_wanted(7))?
+        assert form.markdown.len() == 1 && form.markdown[0] == core.FIELD_DESCRIPTION
+        assert form.value(core.FIELD_ITERATION) == "v2"
+        let .Some(who) = form.assignee else { assert false; return }
+        assert who.unique == "ana"
+        assert form.notes.any { n => n.contains("Also assigned to bob") }
+        assert form.comments[1].id == 9 && form.comments[1].mine
+        assert form.comments[1].source == .Some("<p>Mine</p>")
+        assert form.comments[0].source == .None
+    }
+}
+
+test "kinds come from the organization and every name has an answer" {
+    provide { core.Web.GhFake([fx_get("/orgs/acme/issue-types", fx_list([fx_obj([("name", fx_s("Bug")), ("is_enabled", "true")]), fx_obj([("name", fx_s("Old")), ("is_enabled", "false")])]))], false), std.tasks.Tasks.Deterministic } {
+        let kinds = gh_kinds(rd_hub()?)
+        assert kinds.len() == 2
+        assert kinds[0].name == "Issue" && kinds[1].name == "Bug"
+        assert fx_same(core.KindInfo.next_states(kinds[0].clone(), "Open"), ["Closed", "Closed as not planned"])
+    }
+    provide { core.Web.GhFake([], false), std.tasks.Tasks.Deterministic } {
+        let kind = gh_kind(rd_hub()?, "User Story")
+        assert kind.name == "User Story"
+        assert fx_same(core.KindInfo.next_states(kind, ""), ["Open"])
+    }
+}
+
+test "milestones are sprints" {
+    let milestones = fx_list([
+        fx_obj([("number", "3"), ("title", fx_s("v2")), ("state", fx_s("open")), ("created_at", fx_s("2026-01-01T00:00:00Z")), ("due_on", fx_s("2026-02-01T00:00:00Z")), ("closed_at", "null")]),
+        fx_obj([("number", "2"), ("title", fx_s("v1")), ("state", fx_s("closed")), ("created_at", fx_s("2025-01-01T00:00:00Z")), ("due_on", fx_s("2025-03-01T00:00:00Z")), ("closed_at", fx_s("2025-02-01T00:00:00Z"))]),
+    ])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/milestones", milestones))
+    routes.push(fx_get("/issues", fx_list([fx_issue(7, "Fly", [("parent_issue_url", fx_s("https://api.github.com/repos/acme/rocket/issues/2"))])])))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let .Sprints(plan) = gh_load_plan(fx_found(), fx_place())? else { assert false; return }
+        assert plan.sprints[0].id == "3" && plan.sprints[0].path == "v2"
+        assert plan.sprints[1].finish == .Some("2025-02-01T00:00:00Z")
+        let .Items(set) = gh_load_sprint_items(fx_found(), fx_place(), plan.sprints[0].clone())? else { assert false; return }
+        assert set.rows.len() == 1 && set.rows[0] == (7, .Some(2))
+        assert GhAsked.asked().len() > 0
+        assert fx_count(GhAsked.asked(), "milestone=3") == 1
+        let tree = gh_iteration_tree(rd_hub()?)?
+        assert tree.paths().len() == 2
+        let s = plan.sprints[0].clone()
+        let odd = core.Sprint { id: "x", name: s.name.clone(), path: s.path.clone(), start: s.start.clone(), finish: s.finish.clone() }
+        let bad = try gh_load_sprint_items(fx_found(), fx_place(), odd)
+        assert bad.is_err()
+    }
+}
+
+test "a filter reads only the states that it needs" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", fx_list([fx_issue(7, "Fly", []), fx_issue(8, "Dig", [("labels", "[]")])])))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let filter = core.TaskFilter { states: ["open"], tags: ["bug"] }
+        let .Items(set) = gh_load_filtered(fx_found(), [fx_place()], filter)? else { assert false; return }
+        assert set.items.len() == 1 && set.items[0].id == 7
+        assert set.rows.len() == 1
+        assert fx_count(GhAsked.asked(), "state=open") == 1
+        let empty = try gh_load_filtered(fx_found(), [fx_place()], core.TaskFilter {})
+        assert empty.is_err()
+    }
+}
+
+test "a search stays in the repository" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/search/issues", fx_obj([("total_count", "1"), ("items", fx_list([fx_issue(9, "Hit", [])]))])))
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let set = gh_load_words(fx_found(), fx_place(), "7")?
+        assert set.items.len() == 2 && set.items[0].id == 7 && set.items[1].id == 9
+        let _ = gh_load_words(fx_found(), fx_place(), "wing repo:evil/other")?
+        assert fx_count(GhAsked.asked(), "repo%3Aacme%2Frocket") == 2
+        assert fx_count(GhAsked.asked(), "repo%3Aevil") == 0
+    }
+}
+
+test "a number finds an issue or a pull request" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    routes.push(fx_get("/issues/12", fx_issue(12, "Add wings", [("pull_request", "{}")])))
+    routes.push(fx_graph("p12:pullRequest", fx_repo([("p12", fx_pull(12, []))])))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let seven = gh_load_any(fx_found(), core.Link.Bare(7))
+        assert seven.items[0].id == 7
+        let pr = gh_load_any(fx_found(), core.Link.Pr { org: FX_ORG, id: 12 })
+        assert pr.prs[0].title == "Add wings"
+        let none = gh_load_any(fx_found(), core.Link.Bare(99))
+        assert none.items.is_empty() && none.notes[0].contains("acme/rocket has no 99")
+        assert !none.notes[0].contains("github:")
+    }
+}
+
+test "changed issues are yours or known" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", fx_list([
+        fx_issue(7, "Fly", []),
+        rd_other(8, "2026-01-05T10:00:00Z"),
+        rd_other(9, "2026-01-05T10:00:00Z"),
+        rd_other(10, "2026-01-01T00:00:00Z"),
+    ])))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let set = gh_load_changed(fx_found(), fx_place(), "2026-01-01T00:00:00.000Z", [8, 10])?
+        assert set.items.len() == 2 && set.items[0].id == 7 && set.items[1].id == 8
+        assert fx_count(GhAsked.asked(), "since=2026-01-01T00:00:00Z") == 1
+    }
+}
+
+test "the pickers read labels, people, branches and runs" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/labels", fx_list([fx_obj([("name", fx_s("bug"))])])))
+    routes.push(fx_get("/assignees", fx_list([fx_obj([("login", fx_s("ana"))]), fx_obj([("login", fx_s("bob"))])])))
+    routes.push(fx_get("/branches", fx_list([fx_obj([("name", fx_s("main")), ("commit", fx_obj([("sha", fx_s("a"))]))])])))
+    routes.push(fx_get("/git/matching-refs/heads/feat/x", fx_list([fx_obj([("ref", fx_s("refs/heads/feat/x1")), ("object", fx_obj([("sha", fx_s("b"))]))])])))
+    routes.push(fx_get("/repos/acme/rocket", fx_obj([("id", "55"), ("name", fx_s("Rocket")), ("default_branch", fx_s("main"))])))
+    routes.push(fx_get("/pulls/12", fx_obj([("head", fx_obj([("sha", fx_s("sha2"))]))])))
+    let run = fx_obj([("id", "88"), ("name", fx_s("CI")), ("run_number", "4"), ("status", fx_s("completed")), ("conclusion", fx_s("failure")), ("updated_at", fx_s("2026-01-05T00:00:00Z")), ("html_url", fx_s("https://github.com/acme/rocket/actions/runs/88"))])
+    routes.push(fx_get("/actions/runs", fx_obj([("workflow_runs", fx_list([run]))])))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let hub = rd_hub()?
+        assert fx_same(gh_tags(hub.clone())?, ["bug"])
+        let people = gh_people(hub.clone(), "@BO")?
+        assert people.len() == 1 && people[0].unique == "bob"
+        let branches = gh_branches(hub.clone(), "feat/x")?
+        assert branches[0].name == "feat/x1" && branches[0].commit == "b"
+        let repos = gh_repos(hub.clone())?
+        assert repos[0].name == "rocket" && repos[0].default_branch == "main"
+        let runs = gh_builds(hub.clone(), fx_key(12))?
+        assert runs[0].id == 88 && runs[0].number == "4" && runs[0].result == "failed"
+    }
+}
+
+test "another account reads when yours may not" {
+    let found = core.Import {
+        connections: [fx_connection(FX_ORG, "t-ana", "ana"), fx_connection(FX_ORG, "t-bob", "bob")],
+        routes: [core.Place { org: FX_ORG, project: "rocket", work: .Some("ana"), code: .Some("ana"), confirmed: true }],
+    }
+    let routes: Vec<GhRoute> = []
+    routes.push(GhRoute { method: core.Method.Get, part: "/issues/7", replies: [GhReply { status: 404, body: "{}" }, GhReply { body: fx_issue(7, "Fly", []) }] })
+    routes.push(fx_get("/issues/7/comments", "[]"))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic } {
+        let form = gh_load_form(found, rd_wanted(7))?
+        assert form.item.account == "bob"
+        assert form.notes.any { n => n == "read with bob; ana could not read it" }
+    }
+}
+
+test "mentions name your login only" {
+    let when = "2026-01-06T11:00:00Z"
+    let said = fx_list([
+        fx_obj([("id", "1"), ("body", fx_s("@ana see")), ("user", fx_q("{'login': 'bob'}")), ("created_at", fx_s(when)), ("updated_at", fx_s(when))]),
+        fx_obj([("id", "2"), ("body", fx_s("@ana-lee see")), ("user", fx_q("{'login': 'bob'}")), ("created_at", fx_s(when)), ("updated_at", fx_s(when))]),
+        fx_obj([("id", "3"), ("body", fx_s("@ana me")), ("user", fx_q("{'login': 'ana'}")), ("created_at", fx_s(when)), ("updated_at", fx_s(when))]),
+        fx_obj([("id", "4"), ("body", fx_s("mail x@ana.test")), ("user", fx_q("{'login': 'bob'}")), ("created_at", fx_s(when)), ("updated_at", fx_s(when))]),
+    ])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", fx_list([fx_issue(20, "Theirs", [("comments", "4")])])))
+    routes.push(fx_get("/issues/20/comments", said))
+    provide { core.Web.GhFake(routes, false), std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let all = gh_load_mentions(fx_found(), fx_place(), 7)?
+        assert all.len() == 1
+        assert all[0].0.id == 20 && all[0].1.id == 1
+    }
+}
+
+test "verify says who it is and what the token reads" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/repos/acme/rocket", fx_obj([("id", "55"), ("name", fx_s("rocket")), ("has_issues", "true")])))
+    routes.push(fx_get("/issues", "[]"))
+    routes.push(fx_on(core.Method.Get, "/pulls", fx_obj([("message", fx_s("Resource not accessible by personal access token"))]), 403))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let asked = core.Asked { org: FX_ORG, token: core.Secret.new("t-ana"), account: .None, projects: [] }
+        let verdict = verify(asked)?
+        assert verdict.org == FX_ORG && verdict.account == "ana" && verdict.display_name == "ana of Acme"
+        assert fx_same(verdict.projects, ["rocket"])
+        assert verdict.access[0].work.reach == core.Reach.Reads
+        assert verdict.access[0].code.reach == core.Reach.NoAccess
+        assert verdict.access[0].code.note.contains("Pull requests: read")
+        for r in GhAsked.asked() { assert r.method == core.Method.Get }
+    }
+}
+
+test "verify refuses a wrong token" {
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake([], false) } {
+        let asked = core.Asked { org: FX_ORG, token: core.Secret.new("t-wrong"), account: .None, projects: [] }
+        let r = try verify(asked)
+        let .Err(trouble) = r else { assert false; return }
+        assert trouble.cause.contains("401") && !trouble.cause.contains("t-wrong")
+        assert trouble.cause.starts_with("acme/rocket: sign in failed")
+    }
+}
+
+test "a snapshot has your issues and pull requests" {
+    let p = fx_list([fx_pull(12, [])])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", fx_list([fx_issue(7, "Fly", []), fx_issue(12, "Add wings", [("pull_request", "{}")])])))
+    routes.push(fx_graph(FX_LISTS, "{\"repository\": {\"databaseId\": 55}, \"s0\": {\"nodes\": $p}, \"s1\": {\"nodes\": []}, \"s2\": {\"nodes\": $p}}"))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let snap = snapshot(fx_found(), .None)
+        assert snap.errors.is_empty()
+        assert snap.accounts[0].sign_in_name == "ana"
+        assert snap.projects.len() == 1 && snap.projects[0] == fx_place()
+        assert snap.work_items.len() == 1
+        let item = snap.work_items[0].clone()
+        assert item.id == 7 && item.rev == FX_REV && item.kind == "Issue" && item.state == "Open"
+        assert item.assigned_to == "ana" && item.iteration == "v2" && item.tags == "bug; urgent"
+        assert item.description_html == "<p>Old <strong>words</strong></p>"
+        assert snap.pull_requests.len() == 1
+        let pr = snap.pull_requests[0].clone()
+        assert pr.id == 12 && pr.author == "bob" && pr.required && pr.open_threads == 1
+        assert pr.main_contributor == "bob" && pr.main_contributor_commits == 2
+        assert fx_count(GhAsked.asked(), "assignee=ana") == 1
+    }
+}
+
+test "a snapshot has your merged pull requests too" {
+    let p9 = fx_list([fx_pull(9, [("state", fx_s("MERGED"))])])
+    let p12 = fx_list([fx_pull(12, [])])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", "[]"))
+    routes.push(fx_graph("is:merged", "{\"repository\": {\"databaseId\": 55}, \"s0\": {\"nodes\": $p9}}"))
+    routes.push(fx_graph(FX_LISTS, "{\"repository\": {\"databaseId\": 55}, \"s0\": {\"nodes\": $p12}}"))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let snap = snapshot(fx_found(), .None)
+        assert snap.errors.is_empty()
+        assert snap.pull_requests.len() == 2
+        let a = snap.pull_requests[0].clone()
+        let b = snap.pull_requests[1].clone()
+        let ordered = a.id == 9 && a.status == core.PrStatus.Completed && b.id == 12 && b.status == core.PrStatus.Active
+        let flipped = a.id == 12 && a.status == core.PrStatus.Active && b.id == 9 && b.status == core.PrStatus.Completed
+        assert ordered || flipped
+    }
+}
+
+test "a refused token is a fault of the connection" {
+    let found = core.Import { connections: [fx_connection(FX_ORG, "t-old", "ana")] }
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake([], false) } {
+        let snap = snapshot(found, .None)
+        assert snap.faults.len() == 1
+        assert snap.faults[0].org == FX_ORG && snap.faults[0].area == core.Area.SignIn && snap.faults[0].refused
+    }
+}
+
+test "a refusal of graphql is an error" {
+    let refused = "{\"data\": null, \"errors\": [{\"type\": \"RATE_LIMITED\", \"message\": \"API rate limit exceeded\"}]}"
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues", "[]"))
+    routes.push(GhRoute { method: core.Method.Post, part: "/graphql", words: FX_LISTS, replies: [GhReply { body: refused }] })
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let snap = snapshot(fx_found(), .None)
+        assert snap.faults.len() >= 1
+        assert snap.faults[0].area == core.Area.Code
+        assert snap.faults[0].text.contains("rate limit")
+        let checks: u64 = 0
+        for r in GhAsked.asked() {
+            let text = match r.body.clone() { .Some(b) => (std.text.from_utf8_slice(b.view_of()) ?? ""), .None => "" }
+            if text.contains("statusCheckRollup") { checks += 1 }
+        }
+        assert checks == 0
+    }
+}
+
+test "what github lacks has a plain reason" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, core.Web.GhFake([], false) } {
+        let reads: Vec<core.Read> = []
+        reads.push(core.Read.Areas(fx_place()))
+        reads.push(core.Read.Boards { place: fx_place(), team: .None })
+        reads.push(core.Read.File { place: fx_place(), url: "https://user-images.githubusercontent.com/1.png", max_bytes: 9 })
+        for rd in reads {
+            let r = try read(fx_found(), rd)
+            let .Err(e) = r else { assert false; return }
+            assert e.text.starts_with("GitHub has no ")
+        }
+        let q = try answer(fx_found(), core.Request.Queries { place: fx_place() })
+        let .Err(qe) = q else { assert false; return }
+        assert qe.text.starts_with("GitHub has no ")
+        let avatar = read(fx_found(), core.Read.Avatar { org: FX_ORG, wanted: "bob" })?
+        let .File(bytes) = avatar else { assert false; return }
+        assert bytes.is_empty()
+        assert GhAsked.asked().is_empty()
+    }
+}
+
+test "the query of the pull request search names the type of GitHub" {
+    provide { core.Web.GhFake([fx_graph(FX_LISTS, fx_lists("[]"))], false), std.tasks.Tasks.Deterministic } {
+        let _ = gh_find(rd_hub()?, [GhSearch { words: "is:open" }], GhWith {}, "list pull requests")?
+        let sent = GhAsked.asked()
+        let body = std.text.from_utf8(sent[sent.len() - 1].body ?? []) ?? ""
+        assert body.contains("fragment Pull on PullRequest{")
+    }
+}
+
+test "the date of a search is not cut inside a letter" {
+    provide { core.Web.GhFake([], false), std.tasks.Tasks.Deterministic } {
+        let searches = gh_my_done(rd_hub()?, false, "123456789é")
+        assert !searches[0].words.contains("closed:>=")
+        assert gh_my_done(rd_hub()?, false, "2026-01-05T00:00:00Z")[0].words.contains("closed:>=2026-01-05")
+    }
+}

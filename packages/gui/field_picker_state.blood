@@ -1,0 +1,714 @@
+namespace gui
+
+@derive(Eq, Ord, Copy)
+pub enum Slot {
+    Assignee,
+    Sprint,
+    Area,
+    Tag,
+    Priority,
+    Parent,
+    Extra(u64),
+    NewAssignee,
+    NewSprint,
+    NewArea,
+    NewTag,
+    NewPriority,
+    NewExtra(u64),
+    ManyState,
+    ManyAssignee,
+    ManySprint,
+    ManyArea,
+    ManyTag,
+    ManyPriority,
+    Mention(Pad),
+}
+
+@derive(Eq)
+pub struct Choice {
+    pub id: str = ""
+    pub name: str = ""
+    pub about: str = ""
+}
+
+@derive(Eq)
+pub struct Extra {
+    pub field: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub allowed: Vec<str> = []
+    pub number: bool = false
+    pub required: bool = false
+}
+
+/// Whether a field has a number.
+fn picker_is_number(name: str) -> bool {
+    name == core.FIELD_COMPLETED || name == "Microsoft.VSTS.Scheduling.StoryPoints" || name == "Microsoft.VSTS.Scheduling.Effort" || name == "Microsoft.VSTS.Scheduling.Size"
+}
+
+/// The fields that the item screen shows itself.
+fn picker_shown(name: str) -> bool {
+    name == core.FIELD_TITLE || name == core.FIELD_STATE || name == core.FIELD_ASSIGNEE || name == core.FIELD_AREA || name == core.FIELD_ITERATION || name == core.FIELD_TAGS || name == core.FIELD_PRIORITY || name == core.FIELD_REMAINING || name == core.FIELD_ESTIMATE || name == core.FIELD_DESCRIPTION
+}
+
+/// The key of a slot, as the screen names it.
+pub fn Slot.key(sl: Slot) -> str {
+    match sl {
+        .Assignee => "pick-assignee",
+        .Sprint => "pick-sprint",
+        .Area => "pick-area",
+        .Tag => "pick-tag",
+        .Priority => "pick-priority",
+        .Parent => "pick-parent",
+        .Extra(at) => "pick-extra-${at}",
+        .NewAssignee => "create-assignee",
+        .NewSprint => "create-sprint",
+        .NewArea => "create-area",
+        .NewTag => "create-tag",
+        .NewPriority => "create-priority",
+        .NewExtra(at) => "create-extra-${at}",
+        .ManyState => "many-state",
+        .ManyAssignee => "many-assignee",
+        .ManySprint => "many-sprint",
+        .ManyArea => "many-area",
+        .ManyTag => "many-tag",
+        .ManyPriority => "many-priority",
+        .Mention(pad) => "mention-${Pad.tag(pad)}",
+    }
+}
+
+/// The name of a slot, as the picker title shows it.
+pub fn Slot.name(sl: Slot) -> str {
+    match sl {
+        .Assignee => "Assignee",
+        .NewAssignee => "Assignee",
+        .ManyAssignee => "Assignee",
+        .Sprint => "Sprint",
+        .NewSprint => "Sprint",
+        .ManySprint => "Sprint",
+        .Area => "Area",
+        .NewArea => "Area",
+        .ManyArea => "Area",
+        .Tag => "Tags",
+        .NewTag => "Tags",
+        .ManyTag => "Tags",
+        .Priority => "Priority",
+        .NewPriority => "Priority",
+        .ManyPriority => "Priority",
+        .Parent => "Parent",
+        .ManyState => "State",
+        .Extra(_) => "Field",
+        .NewExtra(_) => "Field",
+        .Mention(_) => "Mention",
+    }
+}
+
+/// The hint of a slot, in the field of the picker.
+pub fn Slot.hint(sl: Slot) -> str {
+    match sl {
+        .Assignee => "Type a name or a sign-in name",
+        .NewAssignee => "Type a name or a sign-in name",
+        .ManyAssignee => "Type a name or a sign-in name",
+        .Mention(_) => "Type a name",
+        .Tag => "Type a tag, also a new one",
+        .NewTag => "Type a tag, also a new one",
+        .ManyTag => "Type a tag, also a new one",
+        .Parent => "Type an ID or a title",
+        _ => "Type to filter",
+    }
+}
+
+/// Whether a slot picks a person.
+pub fn Slot.is_person(sl: Slot) -> bool {
+    match sl {
+        .Assignee | .NewAssignee | .ManyAssignee | .Mention(_) => true,
+        _ => false,
+    }
+}
+
+/// A choice of one plain name.
+fn picker_plain(name: str) -> Choice { Choice { id: name.clone(), name: name.clone(), about: "" } }
+
+/// The words that the picker of a slot holds.
+pub fn App.chooser_words(s: App, slot: Slot) -> str {
+    match s.choosers.get_cloned(slot) {
+        .Some(c) => c.query.value.trim().clone(),
+        .None => "",
+    }
+}
+
+/// Whether a picker is open.
+pub fn App.is_choosing(s: App) -> bool {
+    for (_, c) in s.choosers.entries_cloned() {
+        if c.open { return true }
+    }
+    false
+}
+
+/// The item that the screen has open, as a project.
+fn App.item_place(s: App) -> Option<core.Project> {
+    let i = s.selected_index()?
+    let item = s.items[i].clone()
+    Option.Some(core.Project { org: item.org.clone(), project: item.project.clone(), account: item.account.clone() })
+}
+
+/// The project that a slot works in.
+pub fn App.slot_place(s: App, slot: Slot) -> Option<core.Project> {
+    match slot {
+        .NewAssignee | .NewSprint | .NewArea | .NewTag | .NewPriority | .NewExtra(_) | .Mention(.NewDescription) | .Mention(.NewCriteria) => {
+            match s.create.clone() {
+                .Some(c) => c.place.clone(),
+                .None => Option.None,
+            }
+        },
+        .ManyState | .ManyAssignee | .ManySprint | .ManyArea | .ManyTag | .ManyPriority => {
+            match s.many.clone() {
+                .Some(m) => m.place.clone(),
+                .None => .None,
+            }
+        },
+        _ => s.item_place(),
+    }
+}
+
+/// Opens the pickers that the user opened: their options are asked for from the service.
+pub fn App.tick_choosers(mut s: App, mut tx: Tx) {
+    let open: Option<Slot> = .None
+    for (sl, c) in s.choosers.entries_cloned() {
+        if open.is_none() && c.open { open = .Some(sl) }
+    }
+    if open != s.choosing {
+        s.choosing = open
+        if open is .Some(sl) { s.seek_choice(sl, mut tx) }
+    }
+}
+
+/// Asks for the options of a slot: the sprints, areas, tags or people of its project.
+pub fn App.seek_choice(mut s: App, slot: Slot, mut tx: Tx) {
+    let words = s.chooser_words(slot)
+    let place = match s.slot_place(slot) {
+        .Some(p) => p,
+        .None => return,
+    }
+    match slot {
+        .Sprint | .NewSprint | .ManySprint => s.need_sprints(place, mut tx),
+        .Area | .NewArea | .ManyArea => s.need_areas(place, mut tx),
+        .Tag | .NewTag | .ManyTag => s.need_tags(place, mut tx),
+        .Extra(_) => {
+            if s.selected_index() is .Some(index) { s.need_item_choices(index, mut tx) }
+        },
+        .ManyState => s.need_kinds(place.org.clone(), place.project.clone(), place.account.clone(), mut tx),
+        _ => {
+            if Slot.is_person(slot) { s.seek_people(place, words, mut tx) }
+        },
+    }
+}
+
+/// The paths that a sprint or an area can take in a project: the ones that were read, or the project and the ones the items use.
+fn picker_paths(s: App, place: core.Project, which: u64, move read: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in move read { out.push(move r) }
+    if out.len() > 0 { return out }
+    out.push(move place.project.clone())
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for item in s.items {
+        if !item.org.eq_ignore_ascii_case(place.org) || !item.project.eq_ignore_ascii_case(place.project) { continue }
+        let path = if which == 0 { item.iteration.clone() } else { item.area.clone() }
+        if !path.is_empty() && path != place.project { seen.insert(move path) }
+    }
+    let listed = seen.to_vec_cloned()
+    for i in 0..listed.len() { out.push(listed[i].clone()) }
+    out
+}
+
+/// The names that have every word of the filter, as plain choices.
+fn picker_filter(all: Vec<str>, words: str) -> Vec<Choice> {
+    let low = words.lower()
+    let out: Vec<Choice> = []
+    for name in all {
+        let lname = name.lower()
+        let fits = true
+        for w in std.text.split_whitespace(low) {
+            if !lname.contains(w) { fits = false }
+        }
+        if fits { out.push(move picker_plain(name)) }
+    }
+    out
+}
+
+/// The name of the slot, or of the extra field that the slot is.
+pub fn App.slot_name(s: App, slot: Slot) -> str {
+    match slot {
+        .Extra(at) => {
+            let extras = match s.selected_index() {
+                .Some(i) => s.extras(i),
+                .None => [],
+            }
+            if at < extras.len() { extras[at].name.clone() } else { "" }
+        },
+        .NewExtra(at) => {
+            let rules = s.needed_fields()
+            if at < rules.len() { rules[at].name.clone() } else { "" }
+        },
+        _ => Slot.name(slot).clone(),
+    }
+}
+
+/// The person that an id names: a name from the items, an account, or the id as a sign-in name.
+pub fn App.person_of(s: App, id: str) -> Option<core.Person> {
+    if id == "nobody" { return .None }
+    if id.starts_with("name:") {
+        return .Some(core.Person { id: "", name: id[5..id.len()].clone(), unique: "" })
+    }
+    if s.library.people.get_cloned(id.lower()) is .Some(known) { return .Some(known) }
+    let name = id.clone()
+    for a in s.accounts.clone() {
+        if a.sign_in_name.eq_ignore_ascii_case(id) { name = a.display_name.clone() }
+    }
+    .Some(core.Person { id: "", name, unique: id.clone() })
+}
+
+/// The parent of the open item, as the draft or the details or the form know it.
+pub fn App.parent_now(s: App) -> Option<u32> {
+    let key = s.selected.clone()?
+    if s.details.lookup(key.clone()) is .Some(d) {
+        if d.parent.clone() is .Some(p) { return .Some(p.id) }
+    }
+    let form = s.forms.get_cloned(key)?
+    for r in form.relations.clone() {
+        if r.rel.ends_with("Hierarchy-Reverse") {
+            if r.item is .Some(id) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+/// A choice of a picker is made: the value goes to the draft, the new item, the bulk edit or a mention.
+pub fn App.choose(mut s: App, slot: Slot, id: str, mut tx: Tx) {
+    if slot is .Mention(pad) {
+        s.mention(pad, id, mut tx)
+        return
+    }
+    let person: Option<core.Person> = if Slot.is_person(slot) { s.person_of(id.clone()) } else { .None }
+    let old_parent = s.parent_now()
+    let extra: Option<Extra> = match slot {
+        .Extra(at) => match s.selected_index() {
+            .Some(i) => {
+                let extras = s.extras(i)
+                if at < extras.len() { .Some(extras[at].clone()) } else { .None }
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let was = match s.selected_index() {
+        .Some(i) => s.items[i].assigned_to.clone(),
+        .None => "",
+    }
+    let needed: Option<core.FieldRule> = match slot {
+        .NewExtra(at) => {
+            let rules = s.needed_fields()
+            if at < rules.len() { .Some(rules[at].clone()) } else { .None }
+        },
+        _ => .None,
+    }
+    let create_done = false
+    let taken = std.mem.take(mut s.create)
+    match taken {
+        .Some(form) => {
+            let f = form
+            match slot {
+                .NewExtra(_) => {
+                    if needed is .Some(rule) { f.more.insert(move rule.field.clone(), field_of(id.clone())) }
+                },
+                .NewAssignee => {
+                    f.assignee = Option.Some(match person.clone() {
+                        .Some(p) => if p.unique.is_empty() { p.name.clone() } else { p.unique.clone() },
+                        .None => "Nobody",
+                    })
+                    create_done = true
+                },
+                .NewSprint => f.sprint = Option.Some(id.clone()),
+                .NewArea => f.area = Option.Some(id.clone()),
+                .NewPriority => f.priority = u32_text(id.clone()),
+                .NewTag => f.tags.push(move id.clone()),
+                _ => {},
+            }
+            s.create = .Some(f)
+        },
+        .None => {},
+    }
+    if create_done {
+        s.library_learn(person.clone())
+        return
+    }
+    let taken_many = std.mem.take(mut s.many)
+    match taken_many {
+        .Some(m) => {
+            let mm = m
+            match slot {
+                .ManyState => mm.state = Option.Some(id.clone()),
+                .ManyAssignee => mm.assignee = Option.Some(person.clone()),
+                .ManySprint => mm.sprint = Option.Some(id.clone()),
+                .ManyArea => mm.area = Option.Some(id.clone()),
+                .ManyPriority => mm.priority = u32_text(id.clone()),
+                .ManyTag => mm.tag = Option.Some(id.clone()),
+                _ => {},
+            }
+            s.many = .Some(mm)
+        },
+        .None => {},
+    }
+    let taken_draft = std.mem.take(mut s.draft)
+    match taken_draft {
+        .Some(d) => {
+            let dd = d
+            match slot {
+                .Assignee => {
+                    let same = match person.clone() {
+                        .Some(p) => p.name == was,
+                        .None => was.is_empty(),
+                    }
+                    dd.assignee = if same { .None } else { .Some(person.clone()) }
+                },
+                .Sprint => dd.sprint = id.clone(),
+                .Area => dd.area = id.clone(),
+                .Tag => dd.tags.push(move id.clone()),
+                .Priority => dd.priority = u32_text(id.clone()),
+                .Parent => {
+                    let new = u32_text(id.clone())
+                    dd.parent = if new != old_parent { .Some((old_parent, new)) } else { .None }
+                },
+                .Extra(_) => {
+                    if extra is .Some(ex) {
+                        let value = if id == "none" { "" } else { id.clone() }
+                        if value == ex.value {
+                            let _ = dd.picks.remove(ex.field.clone())
+                        } else {
+                            dd.picks.insert(move ex.field.clone(), Pick { name: ex.name.clone(), old: ex.value.clone(), new: value, number: false })
+                        }
+                    }
+                },
+                _ => {},
+            }
+            s.draft = .Some(dd)
+        },
+        .None => {},
+    }
+}
+
+/// Stores a person that the create form chose in the library, by its name.
+fn App.library_learn(mut s: App, move person: Option<core.Person>) {
+    match person {
+        .Some(p) => {
+            let key = if p.unique.is_empty() { p.name.lower() } else { p.unique.lower() }
+            s.library.people.insert(move key, move p)
+        },
+        .None => {},
+    }
+}
+
+/// A tag is taken off the list of a slot.
+pub fn App.drop_tag(mut s: App, slot: Slot, tag: str, mut tx: Tx) {
+    match slot {
+        .NewTag => {
+            let taken = std.mem.take(mut s.create)
+            match taken {
+                .Some(f) => {
+                    let kept: Vec<str> = []
+                    for i in 0..f.tags.len() {
+                        if f.tags[i] != tag { kept.push(f.tags[i].clone()) }
+                    }
+                    f.tags = kept
+                    s.create = .Some(f)
+                },
+                .None => {},
+            }
+        },
+        _ => {
+            let taken = std.mem.take(mut s.draft)
+            match taken {
+                .Some(d) => {
+                    let kept: Vec<str> = []
+                    for i in 0..d.tags.len() {
+                        if d.tags[i] != tag { kept.push(d.tags[i].clone()) }
+                    }
+                    d.tags = kept
+                    s.draft = .Some(d)
+                },
+                .None => {},
+            }
+        },
+    }
+}
+
+/// What a slot shows as its value now: the id that it chooses, and the text that the picker shows.
+pub fn App.chosen(s: App, slot: Slot) -> (str, str) {
+    match slot {
+        .Assignee => {
+            if s.draft.clone() is .Some(d) {
+                if d.assignee.clone() is .Some(p) {
+                    return match p {
+                        .Some(person) => (if person.unique.is_empty() { person.name.clone() } else { person.unique.clone() }, person.name.clone()),
+                        .None => ("nobody", "Nobody"),
+                    }
+                }
+            }
+            let now = match s.selected_index() {
+                .Some(i) => s.items[i].assigned_to.clone(),
+                .None => "",
+            }
+            if now.is_empty() { ("nobody", "Nobody") } else { ("", now) }
+        },
+        .Sprint => {
+            let v = match s.draft.clone() {
+                .Some(d) => d.sprint.clone(),
+                .None => "",
+            }
+            (v.clone(), v)
+        },
+        .Area => {
+            let v = match s.draft.clone() {
+                .Some(d) => d.area.clone(),
+                .None => "",
+            }
+            (v.clone(), v)
+        },
+        .Priority => (s.draft_priority(), s.draft_priority_text()),
+        .Parent => {
+            let now: Option<u32> = match s.draft.clone() {
+                .Some(d) => match d.parent {
+                    .Some((_, n)) => n,
+                    .None => s.parent_now(),
+                },
+                .None => s.parent_now(),
+            }
+            match now {
+                .Some(id) => {
+                    let title = ""
+                    if s.selected_index() is .Some(i) {
+                        if s.index_of(key_of(s.items[i].org.clone(), id)) is .Some(at) {
+                            title = s.items[at].title.clone()
+                        } else if s.details.get_cloned(s.item_key(i)) is .Some(d) {
+                            // The parent is often the item of another person, which no list has.
+                            if d.parent is .Some(up) {
+                                if up.id == id { title = up.title }
+                            }
+                        }
+                    }
+                    ("${id}", "${id} ${title}".trim().clone())
+                },
+                .None => ("none", "No parent"),
+            }
+        },
+        .Extra(at) => {
+            let .Some(extra) = s.extra_at(at) else { return ("", "") }
+            let now = match s.draft.clone() {
+                .Some(d) => match d.picks.get_cloned(extra.field.clone()) {
+                    .Some(p) => p.new.clone(),
+                    .None => extra.value.clone(),
+                },
+                .None => extra.value.clone(),
+            }
+            if now.is_empty() { ("none", "Not set") } else { (now.clone(), now) }
+        },
+        .Tag | .NewTag => ("", "Add a tag"),
+        .NewAssignee => {
+            let name = s.create_assignee()
+            let shown = match s.person(name.clone()) {
+                .Some(p) => p.name.clone(),
+                .None => name.clone(),
+            }
+            (name, shown)
+        },
+        .NewSprint => (s.create_sprint(), s.create_sprint()),
+        .NewArea => (s.create_area(), s.create_area()),
+        .NewExtra(at) => {
+            let rules = s.needed_fields()
+            let field = if at < rules.len() { rules[at].field.clone() } else { "" }
+            let now = match s.create.clone() {
+                .Some(c) => match c.more.get_cloned(field) {
+                    .Some(f) => f.value.clone(),
+                    .None => "",
+                },
+                .None => "",
+            }
+            if now.is_empty() { ("", "Choose") } else { (now.clone(), now) }
+        },
+        .NewPriority => {
+            let p: Option<u32> = match s.create.clone() {
+                .Some(c) => c.priority,
+                .None => Option.None,
+            }
+            match p {
+                .Some(v) => ("${v}", "${v}"),
+                .None => ("none", "Not set"),
+            }
+        },
+        .ManyState => match s.many.clone() {
+            .Some(m) => match m.state.clone() {
+                .Some(st) => (st.clone(), st),
+                .None => ("", "Keep"),
+            },
+            .None => ("", "Keep"),
+        },
+        .ManyAssignee => match s.many.clone() {
+            .Some(m) => match m.assignee.clone() {
+                .Some(p) => match p {
+                    .Some(person) => (if person.unique.is_empty() { person.name.clone() } else { person.unique.clone() }, person.name.clone()),
+                    .None => ("nobody", "Nobody"),
+                },
+                .None => ("", "Keep"),
+            },
+            .None => ("", "Keep"),
+        },
+        .ManySprint => match s.many.clone() {
+            .Some(m) => match m.sprint.clone() {
+                .Some(v) => (v.clone(), v),
+                .None => ("", "Keep"),
+            },
+            .None => ("", "Keep"),
+        },
+        .ManyArea => match s.many.clone() {
+            .Some(m) => match m.area.clone() {
+                .Some(v) => (v.clone(), v),
+                .None => ("", "Keep"),
+            },
+            .None => ("", "Keep"),
+        },
+        .ManyPriority => match s.many.clone() {
+            .Some(m) => match m.priority {
+                .Some(v) => ("${v}", "${v}"),
+                .None => ("", "Keep"),
+            },
+            .None => ("", "Keep"),
+        },
+        .ManyTag => match s.many.clone() {
+            .Some(m) => match m.tag.clone() {
+                .Some(v) => (v.clone(), v),
+                .None => ("", "Keep"),
+            },
+            .None => ("", "Keep"),
+        },
+        .Mention(_) => ("", "@"),
+    }
+}
+
+/// The priority of the draft as text, or none.
+fn App.draft_priority(s: App) -> str {
+    match s.draft.clone() {
+        .Some(d) => match d.priority {
+            .Some(v) => "${v}",
+            .None => "none",
+        },
+        .None => "none",
+    }
+}
+
+/// The priority of the draft as the picker shows it.
+fn App.draft_priority_text(s: App) -> str {
+    match s.draft.clone() {
+        .Some(d) => match d.priority {
+            .Some(v) => "${v}",
+            .None => "Not set",
+        },
+        .None => "Not set",
+    }
+}
+
+/// The extra field at position `at` of the selected item.
+pub fn App.extra_at(s: App, at: u64) -> Option<Extra> {
+    let .Some(i) = s.selected_index() else { return .None }
+    let extras = s.extras(i)
+    if at < extras.len() { .Some(extras[at].clone()) } else { .None }
+}
+
+/// The extra fields of an item that the picker can set: the ones with choices, a number, or a required value.
+pub fn App.extras(s: App, index: u64) -> Vec<Extra> {
+    let out: Vec<Extra> = []
+    let item = s.items[index].clone()
+    let rules = s.kind_rules_fields(item.org.clone(), item.project.clone(), item.kind.clone())
+    let form = match s.forms.get_cloned(s.item_key(index)) {
+        .Some(f) => f,
+        .None => return out,
+    }
+    for f in move rules {
+        if picker_shown(f.field) || f.field.starts_with("System.") || f.field.starts_with("WEF_") { continue }
+        let number = picker_is_number(f.field.clone())
+        let listed = !f.allowed.is_empty()
+        let dates = f.field == core.FIELD_START || f.field == core.FIELD_FINISH
+        let long = f.field == core.FIELD_DESCRIPTION || f.field == core.FIELD_CRITERIA || f.field == core.FIELD_REPRO
+        if !dates && !long && (listed || number || f.required) {
+            out.push(move Extra { field: f.field.clone(), name: f.name.clone(), value: core.ItemForm.value(form, f.field.clone()), allowed: f.allowed.clone(), number, required: f.required })
+        }
+    }
+    out.sort_by({ a, b => picker_extra_order(a.clone(), b.clone()) })
+    out
+}
+
+/// The order of the extra fields: the required ones first, then by name.
+fn picker_extra_order(a: Extra, b: Extra) -> std.Ordering {
+    if a.required != b.required {
+        return if a.required { .Less } else { .Greater }
+    }
+    if a.name < b.name { .Less } else if a.name == b.name { .Equal } else { .Greater }
+}
+
+/// The fields of a kind, from the rules that the library has read.
+fn App.kind_rules_fields(s: App, org: str, project: str, kind: str) -> Vec<core.FieldRule> {
+    match s.kind_rules(org, project, kind) {
+        .Some(info) => info.fields.clone(),
+        .None => [],
+    }
+}
+
+/// The text field of an extra field of the open item, as a copy. A new line of it is made when there is none.
+pub fn App.extra_edit(mut s: App, at: u64, mut tx: Tx) -> Option<ui.TextField> {
+    let index = s.selected_index()?
+    let extras = s.extras(index)
+    if at >= extras.len() { return .None }
+    let extra = extras[at].clone()
+    let d = std.mem.take(mut s.draft)
+    match d {
+        .Some(dd) => {
+            let next = dd
+            if !next.lines.contains(extra.field.clone()) {
+                next.lines.insert(move extra.field.clone(), Line { name: extra.name.clone(), old: extra.value.clone(), edit: field_of(extra.value.clone()), number: extra.number })
+            }
+            let f = match next.lines.get_cloned(extra.field.clone()) {
+                .Some(l) => l.edit.clone(),
+                .None => field_of(extra.value.clone()),
+            }
+            s.draft = .Some(next)
+            .Some(f)
+        },
+        .None => .None,
+    }
+}
+
+/// Stores the text field of an extra field of the open item after a change.
+pub fn App.extra_store(mut s: App, at: u64, move f: ui.TextField) {
+    let index = match s.selected_index() {
+        .Some(i) => i,
+        .None => return,
+    }
+    let extras = s.extras(index)
+    if at >= extras.len() { return }
+    let extra = extras[at].clone()
+    let d = std.mem.take(mut s.draft)
+    match d {
+        .Some(dd) => {
+            let next = dd
+            match next.lines.get_cloned(extra.field.clone()) {
+                .Some(l) => {
+                    let line = l
+                    line.edit = f
+                    next.lines.insert(move extra.field.clone(), line)
+                },
+                .None => {},
+            }
+            s.draft = .Some(next)
+        },
+        .None => {},
+    }
+}

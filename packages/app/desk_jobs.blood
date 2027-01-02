@@ -1,0 +1,198 @@
+/// The system takes banners and dialogs only from the window's thread. What it does not have goes on to a worker.
+namespace app
+
+/// What the window's thread did with an effect: the answers for the state, and the effect when a worker must do it.
+pub struct DeskStep {
+    pub replies: Vec<gui.HostReply> = []
+    pub rest: Option<gui.Effect> = .None
+}
+
+const TEST_TITLE: str = "XTStack can reach you"
+const TEST_BODY: str = "This is a test banner."
+const ATTACH_TITLE: str = "Attach files"
+const SAVE_TITLE: str = "Save the file"
+
+/// What a banner names, in the order of its identifier: organization, project, account, repository and ID. A work item
+/// has no repository. The same subject has the same name, so a new banner replaces the old one.
+pub fn banner_name(target: core.Target) -> str {
+    let parts: Vec<str> = match target {
+        .Pr(key) => [key.place.org.clone(), key.place.project.clone(), key.place.account.clone(), key.repo.clone(), "${key.id}"],
+        .Item(item) => [item.org.clone(), item.project.clone(), item.account.clone(), "", "${item.id}"],
+    }
+    std.json.encode(parts)
+}
+
+/// The banner of an event.
+pub fn toast(event: core.Event) -> ui.desktop.Notification {
+    let lines: Vec<str> = []
+    if !event.title.is_empty() { lines.push(event.title.clone()) }
+    if !event.detail.is_empty() { lines.push(event.detail.clone()) }
+    ui.desktop.Notification { title: event.text.clone(), body: std.text.join(lines, "\n"), identifier: .Some(banner_name(event.target)) }
+}
+
+/// What a click on a banner opens. `None` for the test banner. The newest event of the same subject knows the thread:
+/// its banner replaced the others.
+pub fn clicked(name: str, told: [core.Told]) -> Option<(core.Target, Option<u32>)> {
+    let read: Result<Vec<str>, std.json.Bad> = try std.json.decode<Vec<str>>(name)
+    let .Ok(parts) = read else { return .None }
+    if parts.len() != 5 { return .None }
+    // A name that is not one of ours opens nothing.
+    let id = std.num.parse_u32(parts[4]) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let place = core.Project { org: parts[0].clone(), project: parts[1].clone(), account: parts[2].clone() }
+    let target = if parts[3].is_empty() {
+        core.Target.Item(core.ItemRef { org: place.org.clone(), project: place.project.clone(), account: place.account.clone(), id, kind: "", title: "", state: "", assigned_to: "", remaining: .None })
+    } else {
+        core.Target.Pr(core.PrKey { place, repo: parts[3].clone(), id })
+    }
+    let thread: Option<u32> = .None
+    for one in told {
+        if core.Target.is_same(one.event.target.clone(), target) {
+            thread = one.event.thread
+            break
+        }
+    }
+    .Some((target, thread))
+}
+
+/// The reason of the system, as words for the user.
+priv fn desk_words(error: ui.desktop.Error) -> str {
+    match error {
+        .Unsupported => "this system has none",
+        .InvalidUrl { message } | .InvalidInput { message } | .Failed { message } => message.clone(),
+    }
+}
+
+/// The answer of a file dialog. A dialog that did not open answers too, so that nothing waits for it.
+pub fn picked_replies(ticket: u32, got: Result<Vec<str>, str>) -> Vec<gui.HostReply> {
+    match got {
+        .Ok(files) => [gui.HostReply.Picked { ticket, files: files.clone() }],
+        .Err(error) => [gui.HostReply.Picked { ticket, files: [] }, gui.HostReply.Trouble("The file dialog did not open: $error")],
+    }
+}
+
+priv fn posted(note: ui.desktop.Notification, move job: gui.Effect) -> DeskStep needs { ui.desktop.Host } {
+    // An app that is not installed has no banners. Only a system without the call needs a worker.
+    let sent: Result<(), ui.desktop.Error> = try ui.desktop.notify(note)
+    if sent is .Err(.Unsupported) { DeskStep { rest: .Some(move job) } } else { DeskStep {} }
+}
+
+/// Does an effect that only the window's thread may do.
+pub fn desk_job(move job: gui.Effect) -> DeskStep needs { ui.desktop.Host } {
+    match move job {
+        .Notify(event) => posted(toast(event), .Notify(event.clone())),
+        .TestBanner => posted(ui.desktop.Notification { title: TEST_TITLE, body: TEST_BODY, identifier: .Some("test") }, .TestBanner),
+        .PickFiles { ticket, many } => {
+            let got: Result<Option<Vec<str>>, ui.desktop.Error> = try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some(ATTACH_TITLE), allows_multiple: many })
+            match got {
+                .Ok(files) => DeskStep { replies: picked_replies(ticket, .Ok(files.clone() ?? [])) },
+                .Err(.Unsupported) => DeskStep { rest: .Some(.PickFiles { ticket, many }) },
+                .Err(error) => DeskStep { replies: picked_replies(ticket, .Err(desk_words(error))) },
+            }
+        },
+        .PickSave { ticket, name } => {
+            let got: Result<Option<str>, ui.desktop.Error> = try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some(SAVE_TITLE), default_name: .Some(name.clone()) })
+            match got {
+                .Ok(.Some(path)) => DeskStep { replies: picked_replies(ticket, .Ok([path.clone()])) },
+                .Ok(.None) => DeskStep { replies: picked_replies(ticket, .Ok([])) },
+                .Err(.Unsupported) => DeskStep { rest: .Some(.PickSave { ticket, name: name.clone() }) },
+                .Err(error) => DeskStep { replies: picked_replies(ticket, .Err(desk_words(error))) },
+            }
+        },
+        other => DeskStep { rest: .Some(move other) },
+    }
+}
+
+/// Whether `url` is a page where a token is made (see `core.token_page`).
+priv fn is_token_page(url: str) -> bool {
+    url.ends_with("/_usersSettings/tokens") || url.ends_with("/-/user_settings/personal_access_tokens")
+        || url == core.token_page("github:owner/repo") || url == core.token_page("jira:site")
+}
+
+/// What the user reads when the browser did not open. A page of a release or of a token is named, so that the user can
+/// type it.
+pub fn link_trouble(url: str, reason: str) -> str {
+    if url.starts_with(core.RELEASES_PAGE) { return "The browser did not open (${reason}). Go to ${url}" }
+    if is_token_page(url) { return "The browser did not open. Go to ${url}" }
+    "The browser did not open."
+}
+
+/// Opens a link in the browser. The answer comes back only when it failed.
+pub fn open_replies(url: str) -> Vec<gui.HostReply> needs { std.sys.Env, std.sys.Process } {
+    if platform.open_link(url) is .Err(reason) { [gui.HostReply.Trouble(link_trouble(url, reason))] } else { [] }
+}
+
+/// Whether the browser is opened by a worker. PowerShell needs a second to start, and `xdg-open` may wait for the
+/// browser that it starts: the window would stand still.
+pub fn opens_on_worker(os: std.os.Os) -> bool { !(os is .MacOs) }
+
+/// The same effects with the programs of the system, for a system without the calls, and the links. It waits for the
+/// program, and PowerShell alone needs a second to start, so the window's thread must not do it.
+pub fn program_job(job: gui.Effect) -> Vec<gui.HostReply> needs { std.sys.Env, std.sys.Process } {
+    match job {
+        .Notify(event) => {
+            let note = toast(event)
+            let _ = platform.show_notice(note.title, note.body)
+            []
+        },
+        .TestBanner => {
+            let _ = platform.show_notice(TEST_TITLE, TEST_BODY)
+            []
+        },
+        .OpenUrl(url) => open_replies(url),
+        // A large picture needs some time to read.
+        .ReadPicture { id, bytes } => [gui.HostReply.Rasters { id: id.clone(), sizes: gui.read_rasters(bytes) }],
+        .PickFiles { ticket, many } => picked_replies(ticket, platform.pick_paths(if many { .Many } else { .One }, ATTACH_TITLE, "")),
+        .PickSave { ticket, name } => picked_replies(ticket, platform.pick_paths(.Save, SAVE_TITLE, name)),
+        _ => [],
+    }
+}
+
+/// What the clipboard holds. A picture costs time to read, so a paste of words does not read one unless `any` says so.
+pub fn pasted_now(sh: ui.Window, any: bool) -> gui.Pasted needs { ui.WindowHost, ui.desktop.Host, std.sys.Process } {
+    let text = sh.clipboard_read() ?? ""
+    // `ui.desktop` has no files and no pictures on Linux: the programs of the desktop read them there.
+    let linux = std.os.target() is .Linux
+    // A clipboard that gives no files or no picture pastes what it has.
+    let files: Vec<str> = if linux { platform.linux_clipboard_files() } else {
+        ui.desktop.clipboard_read_files() catch { ui.desktop.Error.Unsupported => [], ui.desktop.Error.InvalidUrl { .. } => [], ui.desktop.Error.InvalidInput { .. } => [], ui.desktop.Error.Failed { .. } => [] }
+    }
+    let look = files.is_empty() && (any || text.trim().is_empty())
+    let image: Option<Vec<u8>> = if !look { .None } else if linux { platform.linux_clipboard_png() } else {
+        ui.desktop.clipboard_read_png() catch { ui.desktop.Error.Unsupported => .None, ui.desktop.Error.InvalidUrl { .. } => .None, ui.desktop.Error.InvalidInput { .. } => .None, ui.desktop.Error.Failed { .. } => .None }
+    }
+    gui.Pasted { text, image, files }
+}
+
+/// The banner that Linux gets for an effect, or `.None` for another effect.
+pub fn linux_banner(job: gui.Effect) -> Option<platform.Banner> {
+    match job {
+        .Notify(event) => {
+            let note = toast(event)
+            .Some(platform.Banner { name: note.identifier ?? "", title: note.title.clone(), body: note.body.clone() })
+        },
+        .TestBanner => .Some(platform.Banner { name: "test", title: TEST_TITLE, body: TEST_BODY }),
+        _ => .None,
+    }
+}
+
+/// Opens what the banner of `name` is about.
+pub fn Stage.open_banner(mut st: Stage, mut scene: ui.Scene<gui.Msg>, name: str) {
+    if clicked(name, st.app.dash.told) is .Some(found) { st.send(mut scene, .Host(.OpenEvent { target: found.0.clone(), thread: found.1 })) }
+}
+
+/// Opens what the user clicked in the banners of the system.
+pub fn Stage.take_clicks(mut st: Stage, mut scene: ui.Scene<gui.Msg>) needs { ui.desktop.Host } {
+    loop {
+        // A system that cannot tell the clicks has none to open.
+        let name = ui.desktop.poll_notification_click() catch { ui.desktop.Error.Unsupported => return, ui.desktop.Error.InvalidUrl { .. } => return, ui.desktop.Error.InvalidInput { .. } => return, ui.desktop.Error.Failed { .. } => return }
+        let .Some(banner) = name else { return }
+        st.open_banner(mut scene, banner)
+    }
+}
+
+/// Reads the files that the state asks for, such as the ones of a dialog.
+pub fn Stage.read_orders(mut st: Stage, mut scene: ui.Scene<gui.Msg>) needs { std.sys.Fs } {
+    if st.app.shots.orders.is_empty() { return }
+    st.app.read_file_orders(mut st.tx)
+    scene.invalidate()
+}

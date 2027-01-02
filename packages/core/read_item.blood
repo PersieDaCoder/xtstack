@@ -1,0 +1,300 @@
+namespace core
+
+/// Most history entries that one item shows.
+pub const HISTORY_LIMIT: u64 = 50
+
+/// The fields that a reference to a linked item reads.
+pub fn reference_fields() -> Vec<str> {
+    [
+        "System.WorkItemType",
+        "System.Title",
+        "System.State",
+        "System.TeamProject",
+        "System.AssignedTo",
+        "Microsoft.VSTS.Scheduling.RemainingWork",
+    ].to_vec()
+}
+
+/// The fields that the history shows, with the label of each.
+pub fn tracked_fields() -> Vec<(str, str)> {
+    [
+        ("System.State", "State"),
+        ("System.AssignedTo", "Assignee"),
+        ("System.Title", "Title"),
+        ("System.IterationPath", "Sprint"),
+        ("System.AreaPath", "Area"),
+        ("System.Tags", "Tags"),
+        ("Microsoft.VSTS.Common.Priority", "Priority"),
+        ("Microsoft.VSTS.Common.Severity", "Severity"),
+        ("Microsoft.VSTS.Scheduling.RemainingWork", "Remaining"),
+        ("Microsoft.VSTS.Scheduling.OriginalEstimate", "Estimate"),
+        ("Microsoft.VSTS.Scheduling.StartDate", "Start date"),
+        ("Microsoft.VSTS.Scheduling.FinishDate", "Finish date"),
+        ("System.Description", "Description"),
+        ("Microsoft.VSTS.Common.AcceptanceCriteria", "Acceptance criteria"),
+    ].to_vec()
+}
+
+priv fn long_text_label(label: str) -> bool { label == "Description" || label == "Acceptance criteria" }
+
+/// The number of a text that fits a u32 (whole numbers only).
+pub fn u32_text(text: str) -> Option<u32> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    let .Some(v) = n else { return .None }
+    if v <= std.u32.MAX.to_u64() { .Some(v.to_u32()) } else { .None }
+}
+
+/// The work item that a relation points to. `.None` for remote links and for links to other things.
+pub fn linked_item(relation: std.json.Value) -> Option<u32> {
+    let rel = text_at(relation, "rel")
+    if rel.starts_with("System.LinkTypes.Remote") { return .None }
+    let url = text_at(relation, "url")
+    let parts = url.split("/_apis/wit/workItems/")
+    if parts.len() < 2 { return .None }
+    u32_text(parts[parts.len() - 1])
+}
+
+/// The three parts after a prefix of an artifact address; the third keeps the rest of the address.
+priv fn git_three_parts(text: str, prefix: str) -> Option<(str, str, str)> {
+    if !text.starts_with(prefix) { return .None }
+    let rest = text[prefix.len()..text.len()].clone()
+    let parts = rest.split("/")
+    if parts.len() < 3 { return .None }
+    let tail = std.text.join(parts.slice(2, parts.len()), "/")
+    .Some((parts[0].clone(), parts[1].clone(), tail))
+}
+
+/// What an artifact link points to (a pull request, a commit, a branch, or else the address itself).
+pub fn artifact(url: str) -> LinkTarget {
+    let decoded = url.replace("%2F", "/").replace("%2f", "/")
+    if git_three_parts(decoded, "vstfs:///Git/PullRequestId/") is .Some((project, repo, id_text)) {
+        if u32_text(id_text) is .Some(id) { return LinkTarget.PullRequest { project, repo, id } }
+    }
+    if git_three_parts(decoded, "vstfs:///Git/Commit/") is .Some((project, repo, sha)) {
+        return LinkTarget.Commit { project, repo, sha }
+    }
+    if git_three_parts(decoded, "vstfs:///Git/Ref/") is .Some((_, _, name)) {
+        if name.starts_with("GB") { return LinkTarget.Branch(name[2..name.len()].clone()) }
+        return LinkTarget.Branch(name)
+    }
+    LinkTarget.Other(url.clone())
+}
+
+/// One link of an item. A link to an item has that item; another link is named by its relation.
+pub fn link(rel: str, relation: std.json.Value, target: Option<ItemRef>) -> ItemLink {
+    let name = text_at(relation, "attributes/name")
+    let url = text_at(relation, "url")
+    let segments = rel.split(".")
+    let shown_rel = if !name.is_empty() { name.clone() } else { segments[segments.len() - 1].clone() }
+    let goal: LinkTarget = if target is .Some(item) {
+        LinkTarget.Item(item.clone())
+    } else if rel == "ArtifactLink" {
+        artifact(url)
+    } else if rel == "AttachedFile" {
+        return ItemLink { relation: "Attachment", target: LinkTarget.File(name) }
+    } else {
+        LinkTarget.Address(url)
+    }
+    ItemLink { relation: shown_rel, target: goal }
+}
+
+/// The text of a value of a history change: a text, a number, or the name of a person. Empty for the rest.
+priv fn history_shown(v: std.json.Value, path: str) -> str {
+    let found = part_of(v, path)
+    if found.as_str() is .Some(s) { return s.clone() }
+    if found.as_f64() is .Some(n) { return plain_number(n) }
+    text_at(found, "displayName")
+}
+
+/// One revision of an item as the history shows it. `.None` when none of the tracked fields or links changed.
+pub fn history_entry(value: std.json.Value) -> Option<HistoryEntry> {
+    let changes: Vec<FieldChange> = []
+    for pair in tracked_fields() {
+        let (name, label) = pair
+        if value_at(value, "fields/${name}") is .None { continue }
+        let (old, new) = if long_text_label(label) {
+            ("", "")
+        } else {
+            (history_shown(value, "fields/${name}/oldValue"), history_shown(value, "fields/${name}/newValue"))
+        }
+        changes.push(FieldChange { field: label.clone(), old, new })
+    }
+    let added = list_at(value, "relations/added").len()
+    let removed = list_at(value, "relations/removed").len()
+    let words: Vec<str> = []
+    if added > 0 { words.push("${added} added") }
+    if removed > 0 { words.push("${removed} removed") }
+    if !words.is_empty() {
+        changes.push(FieldChange { field: "Links", old: "", new: std.text.join(words, ", ") })
+    }
+    if changes.is_empty() { return .None }
+    let when: str = str_at_opt(value, "fields/System.ChangedDate/newValue") ?? text_at(value, "revisedDate")
+    .Some(HistoryEntry { author: text_at(value, "revisedBy/displayName"), when, changes })
+}
+
+/// The history of an item, newest first, from the pages of its revisions. At most HISTORY_LIMIT entries.
+pub fn read_history(session: Session, base: str) -> Vec<HistoryEntry> needs { Web } fails { AdoError } {
+    let entries: Vec<HistoryEntry> = []
+    for page in 0..PAGES {
+        let url = "${base}/updates?$$top=${PAGE}&$$skip=${page * PAGE}&api-version=7.1"
+        let reply = session.client.get_json(url, "read history", WORK)?
+        let values = list_at(reply, "value")
+        let count = values.len()
+        for v in values {
+            if history_entry(v) is .Some(e) { entries.push(e) }
+        }
+        if count < PAGE { break }
+    }
+    // Newest first: the list is read oldest first, then reversed and cut.
+    let out: Vec<HistoryEntry> = []
+    let at = entries.len()
+    while at > 0 && out.len() < HISTORY_LIMIT {
+        at -= 1
+        out.push(entries[at].clone())
+    }
+    out
+}
+
+/// The linked work items, by id, as their references.
+pub fn references(session: Session, ids: [u32]) -> Map<u32, ItemRef> needs { Web } fails { AdoError } {
+    let wide: Vec<u64> = []
+    for id in ids { wide.push(id.to_u64()) }
+    let values = batch(session, wide, reference_fields(), "read linked work items")?
+    let out: Map<u32, ItemRef> = Map.new()
+    for v in values {
+        if work_item(session, v) is .Some(w) {
+            let r = w.reference()
+            out.insert(r.id, r)
+        }
+    }
+    out
+}
+
+/// Most comments that one item shows.
+pub const DETAIL_COMMENTS: u64 = 200
+
+/// The parts of an item that are read at the same time.
+priv enum DetailRead {
+    Refs(Map<u32, ItemRef>),
+    Notes(Vec<Comment>),
+    Past(Vec<HistoryEntry>),
+}
+
+/// The comments of an item, newest first, with the pictures of the work item attachments.
+pub fn read_comments(session: Session, base: str, project: str) -> Vec<Comment> needs { Web } fails { AdoError } {
+    let url = "${base}/comments?$$top=${DETAIL_COMMENTS}&$$expand=renderedText&order=desc&api-version=7.1-preview.4"
+    let reply = session.client.get_json(url, "read comments", WORK)?
+    let comments: Vec<Comment> = []
+    for c in list_at(reply, "comments") {
+        if bool_at(c, "isDeleted") { continue }
+        let rendered = text_at(c, "renderedText")
+        let body = if rendered.is_empty() { text_at(c, "text") } else { rendered }
+        comments.push(Comment {
+            author: text_at(c, "createdBy/displayName"),
+            body: html_resolve_attachments(body, session.connection.org, project),
+            when: text_at(c, "createdDate"),
+        })
+    }
+    comments.sort_by { a, b => if a.when > b.when { .Less } else if a.when == b.when { .Equal } else { .Greater } }
+    comments
+}
+
+/// The detail of one reference of an item: the references, the comments and the history, read at the same time.
+priv fn detail_part(session: Session, ids: Vec<u32>, base: str, project: str, which: u64) -> DetailRead needs { Web } fails { AdoError } {
+    if which == 0 { return DetailRead.Refs(references(session, ids)?) }
+    if which == 1 { return DetailRead.Notes(read_comments(session, base, project)?) }
+    DetailRead.Past(read_history(session, base)?)
+}
+
+
+/// The reference of a linked item: what the batch read said, or an empty reference when it did not come.
+priv fn reference_of(refs: Map<u32, ItemRef>, id: u32, move org: str, move project: str, move account: str) -> ItemRef {
+    if refs.lookup(id) is .Some(r) { return r }
+    ItemRef { org, project, account, id, kind: "", title: "", state: "", assigned_to: "", remaining: .None }
+}
+
+/// The detail of the work item as one session reads it: the item, its family, its links, comments and history.
+pub fn item_detail(session: Session, id: u32) -> ItemDetail needs { Web, std.tasks.Tasks } fails { AdoError } {
+    let org = session.connection.org.clone()
+    let url = "${BASE}/${org}/_apis/wit/workitems/${id}?$$expand=all&api-version=7.1"
+    let value = session.client.get_json(url, "read work item", WORK)?
+    let .Some(item) = work_item(session, value) else {
+        fail session.client.error(.Unexpected, "read work item", "the reply has no work item")
+    }
+    let relations = list_at(value, "relations")
+    let ids: Vec<u32> = []
+    for r in relations {
+        if linked_item(r) is .Some(rid) { ids.push(rid) }
+    }
+    ids.sort()
+    ids.dedup()
+    let base = "${BASE}/${org}/${segment(item.project)}/_apis/wit/workItems/${id}"
+    let project = item.project.clone()
+    let parts: Vec<Result<DetailRead, AdoError>> = std.tasks.for_n_bounded(3, WIDTH) { i =>
+        try detail_part(session.clone(), ids.clone(), base.clone(), project.clone(), i)
+    }
+    let errors: Vec<str> = []
+    let refs: Map<u32, ItemRef> = Map.new()
+    let comments: Vec<Comment> = []
+    let history: Vec<HistoryEntry> = []
+    for part in parts {
+        match part {
+            .Ok(DetailRead.Refs(m)) => refs = m.clone(),
+            .Ok(DetailRead.Notes(c)) => comments = c.clone(),
+            .Ok(DetailRead.Past(h)) => history = h.clone(),
+            .Err(e) => errors.push(e.clone().text()),
+        }
+    }
+    let parent: Option<ItemRef> = .None
+    let children: Vec<ItemRef> = []
+    let links: Vec<ItemLink> = []
+    for relation in relations {
+        let target: Option<ItemRef> = if linked_item(relation) is .Some(rid) { .Some(reference_of(refs.clone(), rid, org.clone(), item.project.clone(), item.account.clone())) } else { .None }
+        let rel = text_at(relation, "rel")
+        match target.clone() {
+            .Some(t) => {
+                if rel == "System.LinkTypes.Hierarchy-Reverse" {
+                    parent = .Some(t.clone())
+                } else if rel == "System.LinkTypes.Hierarchy-Forward" {
+                    children.push(t.clone())
+                } else {
+                    links.push(link(rel.clone(), relation, .Some(t.clone())))
+                }
+            },
+            .None => links.push(link(rel.clone(), relation, .None)),
+        }
+    }
+    children.sort_by { a, b => if a.id < b.id { .Less } else if a.id == b.id { .Equal } else { .Greater } }
+    ItemDetail { item: item.clone(), parent: parent.clone(), children: children.clone(), links: links.clone(), comments: comments.clone(), history: history.clone(), errors: errors.clone() }
+}
+
+/// The detail of a work item, read with the first PAT of its organization that can. The notes say what was not read.
+pub fn load_item_detail_with(found: Import, wanted: ItemRef) -> ItemDetail needs { Web, std.tasks.Tasks } fails { Problem } {
+    let connections: Vec<Connection> = []
+    for c in found.connections {
+        if same_text(c.org, wanted.org) { connections.push(c.clone()) }
+    }
+    if connections.is_empty() {
+        fail problem("no PAT for organization ${wanted.org} (account ${wanted.account})")
+    }
+    let failures: Vec<AdoError> = []
+    let all = sessions(connections, mut failures)
+    all.sort_by_key { s => !same_text(s.identity.sign_in_name, wanted.account) }
+    let kept = one_per_pat(all)
+    for session in kept {
+        let attempt: Result<ItemDetail, AdoError> = try item_detail(session.clone(), wanted.id)
+        match attempt {
+            .Ok(loaded) => {
+                let out = loaded.clone()
+                if !same_text(session.identity.sign_in_name, wanted.account) {
+                    out.errors.push("read with ${session.identity.sign_in_name}; ${wanted.account} could not read it")
+                }
+                return out
+            },
+            .Err(e) => failures.push(e.clone()),
+        }
+    }
+    let reasons: Vec<str> = []
+    for e in failures { reasons.push(e.text()) }
+    fail problem("cannot read work item ${wanted.id} for ${wanted.account} on ${wanted.org}: ${std.text.join(reasons, "; ")}")
+}

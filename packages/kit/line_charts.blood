@@ -1,0 +1,392 @@
+namespace kit
+
+/// One line of a line chart. A value that is not a number leaves a gap. A dashed line is a plan,
+/// a target or a forecast.
+pub struct ChartLine { pub name: str, pub values: Vec<f32>, pub dashed: bool }
+
+pub fn chart_line(name: str, values: [f32], dashed: bool) -> kit.ChartLine {
+    kit.ChartLine { name: name.clone(), values: kit.chart_series(name, values).values, dashed }
+}
+
+/// The colour of a line: grey when it is dashed, else its hue.
+fn chart_line_ink(p: kit.ChartPlot, line: kit.ChartLine, i: u64) -> ui.Color {
+    if line.dashed { p.t.second } else { p.hue(i).solid }
+}
+
+/// One or more lines over the same labels. A dashed line is a plan, so a burndown is two lines.
+pub fn lines<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, size: ui.Size, name: str, labels: [str], lines: [kit.ChartLine]) {
+    let p = kit.ChartPlot.new(size, theme)
+    let names: Vec<str> = Vec.new()
+    let hues: Vec<ui.Color> = Vec.new()
+    let all: Vec<f32> = Vec.new()
+    for i in 0..lines.len() {
+        names.push(lines[i].name.clone())
+        hues.push(chart_line_ink(p, lines[i].clone(), i))
+        for k2 in 0..lines[i].values.len() { all.push(lines[i].values[k2]) }
+    }
+    let top = if lines.len() > 1 { p.legend(mut v, names, hues) } else { kit.SPACE_MD }
+    let field = p.field(mut v, top, kit.chart_scale(all, true))
+    let n = labels.len()
+    for i in 0..lines.len() {
+        let ink = chart_line_ink(p, lines[i].clone(), i)
+        let run: Vec<kit.ChartPt> = Vec.new()
+        for at in 0..lines[i].values.len() + 1 {
+            let finite = at < lines[i].values.len() && std.f32.is_finite(lines[i].values[at])
+            if finite {
+                run.push(kit.chart_pt(field.x(at, n), field.y(lines[i].values[at])))
+            } else {
+                if lines[i].dashed {
+                    p.dashed(run, 1.5, ink)
+                } else {
+                    p.path(run, 2.0, ink)
+                    if run.len() > 0 { p.mark(run[run.len() - 1], 3.5, ink) }
+                }
+                run = Vec.new()
+            }
+        }
+    }
+    for at in 0..labels.len() {
+        let pairs: Vec<kit.ChartItem> = Vec.new()
+        for i in 0..lines.len() {
+            if at < lines[i].values.len() && std.f32.is_finite(lines[i].values[at]) {
+                pairs.push(kit.chart_item(lines[i].name, lines[i].values[at]))
+            }
+        }
+        p.band_hot(field, at, n, "${labels[at]}: ${kit.chart_read_items(pairs)}")
+    }
+    p.bands(mut v, field, labels)
+    let series: Vec<kit.ChartSeries> = Vec.new()
+    for i in 0..lines.len() { series.push(kit.chart_series(lines[i].name, lines[i].values)) }
+    kit.chart_done(move p, mut v, key, name, kit.chart_read_series(labels, series))
+}
+
+/// How the areas of an area chart stack.
+@derive(Copy)
+pub enum ChartStack { Sum, Share, Stream }
+
+/// The lower and the upper edge of each series at each label.
+pub struct ChartLayers { pub lows: Vec<Vec<f32>>, pub highs: Vec<Vec<f32>> }
+
+/// The value of series `s` at `at`: finite and not below zero, else 0.
+fn chart_layer_value(series: [kit.ChartSeries], s: u64, at: u64) -> f32 {
+    if at >= series[s].values.len() { return 0.0 }
+    let v = series[s].values[at]
+    if !std.f32.is_finite(v) { return 0.0 }
+    std.f32.max(v, 0.0)
+}
+
+/// The sum of the series at each of `n` labels.
+fn chart_label_totals(series: [kit.ChartSeries], n: u64) -> Vec<f32> {
+    let totals: Vec<f32> = Vec.new()
+    for at in 0..n {
+        let total = 0.0
+        for s in 0..series.len() { total = total + kit.chart_layer_value(series, s, at) }
+        totals.push(total)
+    }
+    totals
+}
+
+pub fn chart_layers(series: [kit.ChartSeries], n: u64, stack: kit.ChartStack) -> kit.ChartLayers {
+    let totals = kit.chart_label_totals(series, n)
+    let edge: Vec<f32> = Vec.new()
+    for at in 0..n {
+        let stream = match stack {
+            kit.ChartStack.Stream => true,
+            _ => false,
+        }
+        edge.push(if stream { -totals[at] / 2.0 } else { 0.0 })
+    }
+    let lows: Vec<Vec<f32>> = Vec.new()
+    let highs: Vec<Vec<f32>> = Vec.new()
+    for s in 0..series.len() {
+        let low_row: Vec<f32> = Vec.new()
+        let high_row: Vec<f32> = Vec.new()
+        for at in 0..n {
+            let unit = match stack {
+                kit.ChartStack.Share => 100.0 / std.f32.max(totals[at], std.f32.EPSILON),
+                _ => 1.0,
+            }
+            let low = edge[at]
+            edge[at] = edge[at] + kit.chart_layer_value(series, s, at) * unit
+            low_row.push(low)
+            high_row.push(edge[at])
+        }
+        lows.push(low_row)
+        highs.push(high_row)
+    }
+    kit.ChartLayers { lows, highs }
+}
+
+/// Filled areas over time. One series is a plain area chart.
+pub fn areas<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, size: ui.Size, name: str, labels: [str], series: [kit.ChartSeries], stack: kit.ChartStack) {
+    let p = kit.ChartPlot.new(size, theme)
+    let top = if series.len() > 1 { p.hue_legend(mut v, kit.chart_series_names(series)) } else { kit.SPACE_MD }
+    let n = labels.len()
+    let layers = kit.chart_layers(series, n, stack)
+    let edges: Vec<f32> = Vec.new()
+    for i in 0..layers.lows.len() {
+        for at in 0..n {
+            edges.push(layers.lows[i][at])
+            edges.push(layers.highs[i][at])
+        }
+    }
+    let is_stream = match stack {
+        kit.ChartStack.Stream => true,
+        _ => false,
+    }
+    let field = if is_stream {
+        // The middle line of a stream has no value, so it has no value axis.
+        let highest: Vec<f32> = Vec.new()
+        for i in 0..layers.highs.len() { for at in 0..n { highest.push(layers.highs[i][at]) } }
+        let biggest = std.f32.max(kit.chart_most(highest), std.f32.EPSILON)
+        kit.ChartField { area: ui.Rect.new(0.0, top + kit.SPACE_MD, size.w, size.h - top - 30.0), scale: kit.ChartScale { lo: -biggest, hi: biggest, ticks: Vec.new() } }
+    } else {
+        p.field(mut v, top, kit.chart_scale(edges, true))
+    }
+    for i in 0..layers.lows.len() {
+        let upper: Vec<kit.ChartPt> = Vec.new()
+        for at in 0..n { upper.push(kit.chart_pt(field.x(at, n), field.y(layers.highs[i][at]))) }
+        let points: Vec<kit.ChartPt> = Vec.new()
+        for at in 0..n { points.push(upper[at]) }
+        for k2 in 0..n { points.push(kit.chart_pt(field.x(n - 1 - k2, n), field.y(layers.lows[i][n - 1 - k2]))) }
+        let hue = p.hue(i).solid
+        if series.len() == 1 {
+            p.fill(points, kit.veil(p.t.panel, hue, 0.20))
+            p.path(upper, 2.0, hue)
+        } else {
+            p.slice(points, hue)
+        }
+    }
+    for at in 0..n {
+        let pairs: Vec<kit.ChartItem> = Vec.new()
+        for i in 0..series.len() {
+            if at < series[i].values.len() { pairs.push(kit.chart_item(series[i].name, series[i].values[at])) }
+        }
+        p.band_hot(field, at, n, "${labels[at]}: ${kit.chart_read_items(pairs)}")
+    }
+    p.bands(mut v, field, labels)
+    kit.chart_done(move p, mut v, key, name, kit.chart_read_series(labels, series))
+}
+
+/// A small line without axes for each name, with its last value and its change.
+pub fn sparklines<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, size: ui.Size, name: str, list: [kit.ChartSeries]) {
+    let p = kit.ChartPlot.new(size, theme)
+    let step = size.h / std.num.max(list.len(), 1).to_f32()
+    let names = std.f32.min(kit.chart_most(kit.chart_widths(mut v, kit.chart_series_names(list), kit.body_small_font())), size.w * 0.35) + kit.SPACE_LG
+    let side = 84.0
+    let reads: Vec<str> = Vec.new()
+    let second = p.t.second
+    let ink = p.t.ink
+    for i in 0..list.len() {
+        let values = list[i].values.clone()
+        if values.len() == 0 { continue }
+        let first = values[0]
+        let last = values[values.len() - 1]
+        let middle = step * (i.to_f32() + 0.5)
+        let scale = kit.chart_scale(values.clone(), false)
+        let high = std.f32.min(step * 0.64, 40.0)
+        let room = size.w - names - side - kit.SPACE_LG
+        let gap = room / (std.num.max(values.len(), 2) - 1).to_f32()
+        let points: Vec<kit.ChartPt> = Vec.new()
+        for at in 0..values.len() {
+            points.push(kit.chart_pt(names + gap * at.to_f32(), middle + high / 2.0 - high * kit.chart_part(scale, values[at])))
+        }
+        let change = (last - first) / std.f32.max(first.abs(), std.f32.EPSILON) * 100.0
+        let change_text = "${if change > 0.0 { "+" } else { "" }}${kit.chart_int(change)}%"
+        let end = points[points.len() - 1]
+        p.text_in(mut v, kit.chart_pt(0.0, middle), kit.ChartAt.Start, list[i].name, names - kit.SPACE_LG, second)
+        p.path(points, 1.5, p.hue(0).solid)
+        p.mark(end, 3.0, p.hue(0).solid)
+        p.number(mut v, kit.chart_pt(size.w - side + 34.0, middle), kit.ChartAt.End, kit.chart_short(last), ink)
+        p.number(mut v, kit.chart_pt(size.w, middle), kit.ChartAt.End, change_text, second)
+        if i > 0 { p.line(kit.chart_pt(0.0, step * i.to_f32()), kit.chart_pt(size.w, step * i.to_f32()), 1.0, p.t.hairline) }
+        let says = "${list[i].name}: ${kit.chart_short(first)} to ${kit.chart_short(last)}, ${change_text}"
+        p.hot(kit.chart_rect(0.0, step * i.to_f32(), size.w, step), says.clone())
+        reads.push(says)
+    }
+    kit.chart_done(move p, mut v, key, name, std.text.join(reads, "; "))
+}
+
+/// The names of a list of series.
+pub fn chart_series_names(list: [kit.ChartSeries]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for i in 0..list.len() { out.push(list[i].name.clone()) }
+    out
+}
+
+/// The places of texts that want to be at `want`, moved apart so that no two overlap.
+pub fn chart_apart(want: [f32], gap: f32, top: f32, foot: f32) -> Vec<f32> {
+    let order = kit.chart_order(want)
+    let out: Vec<f32> = Vec.new()
+    for i in 0..want.len() { out.push(want[i]) }
+    let last = top - gap
+    for k2 in 0..order.len() {
+        let at = order[k2]
+        out[at] = std.f32.max(out[at], last + gap)
+        last = out[at]
+    }
+    let next = foot + gap
+    for k2 in 0..order.len() {
+        let at = order[order.len() - 1 - k2]
+        out[at] = std.f32.min(out[at], next - gap)
+        next = out[at]
+    }
+    out
+}
+
+/// A name with its value at two moments.
+pub struct ChartPair { pub name: str, pub from: f32, pub to: f32 }
+
+/// Each name at two moments: the slope of its line is its change.
+pub fn slopes<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, size: ui.Size, name: str, moments: [str], list: [kit.ChartPair]) {
+    let p = kit.ChartPlot.new(size, theme)
+    let all: Vec<f32> = Vec.new()
+    let labels: Vec<str> = Vec.new()
+    let shorts: Vec<str> = Vec.new()
+    for i in 0..list.len() {
+        all.push(list[i].from)
+        all.push(list[i].to)
+        labels.push(list[i].name.clone())
+        shorts.push(kit.chart_short(list[i].from))
+        shorts.push(kit.chart_short(list[i].to))
+    }
+    let scale = kit.chart_scale(all, false)
+    let top = 30.0
+    let foot = size.h - 10.0
+    let names = std.f32.min(kit.chart_most(kit.chart_widths(mut v, labels, kit.body_small_font())), size.w * 0.3)
+    let value = kit.chart_most(kit.chart_widths(mut v, shorts, kit.data_font()))
+    let left = names + value + kit.SPACE_XL
+    let right = size.w - value - kit.SPACE_DENSE
+    let second = p.t.second
+    let ink = p.t.ink
+    let sides = [left, right]
+    for k2 in 0..2 {
+        p.text(mut v, kit.chart_pt(sides[k2], 9.0), kit.ChartAt.Middle, moments[k2], second)
+        p.line(kit.chart_pt(sides[k2], 20.0), kit.chart_pt(sides[k2], size.h), 1.0, p.t.hairline)
+    }
+    let froms: Vec<f32> = Vec.new()
+    let tos: Vec<f32> = Vec.new()
+    for i in 0..list.len() {
+        froms.push(foot - (foot - top) * kit.chart_part(scale, list[i].from))
+        tos.push(foot - (foot - top) * kit.chart_part(scale, list[i].to))
+    }
+    let starts = kit.chart_apart(froms, 16.0, top, foot)
+    let ends = kit.chart_apart(tos, 16.0, top, foot)
+    for i in 0..list.len() {
+        let line_ink = if list[i].to >= list[i].from { p.hue(0).solid } else { p.hue(1).solid }
+        let a = kit.chart_pt(left, starts[i])
+        let b = kit.chart_pt(right, ends[i])
+        p.path([a, b], 2.0, line_ink)
+        p.mark(a, 3.5, line_ink)
+        p.mark(b, 3.5, line_ink)
+        p.text_in(mut v, kit.chart_pt(0.0, starts[i]), kit.ChartAt.Start, list[i].name, names, ink)
+        p.number(mut v, kit.chart_pt(left - kit.SPACE_MD, starts[i]), kit.ChartAt.End, kit.chart_short(list[i].from), second)
+        p.number(mut v, kit.chart_pt(right + kit.SPACE_MD, ends[i]), kit.ChartAt.Start, kit.chart_short(list[i].to), ink)
+    }
+    let reads: Vec<str> = Vec.new()
+    for i in 0..list.len() { reads.push("${list[i].name} ${kit.chart_short(list[i].from)} to ${kit.chart_short(list[i].to)}") }
+    kit.chart_done(move p, mut v, key, name, std.text.join(reads, ", "))
+}
+
+/// The first, highest, lowest and last value of one period.
+pub struct ChartCandle { pub name: str, pub open: f32, pub high: f32, pub low: f32, pub close: f32 }
+
+/// The range of each period. A hollow body went up and a full body went down.
+pub fn candles<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, size: ui.Size, name: str, list: [kit.ChartCandle]) {
+    let p = kit.ChartPlot.new(size, theme)
+    let named = kit.ChartNamed {}
+    for i in 0..list.len() { named.add(list[i].name, [list[i].high, list[i].low]) }
+    let field = p.field(mut v, kit.SPACE_MD, kit.chart_scale(named.all, false))
+    let n = list.len()
+    let wide = std.f32.clamp(field.band(n) * 0.56, 3.0, 16.0)
+    let reads: Vec<str> = Vec.new()
+    for i in 0..n {
+        let c = list[i].clone()
+        let x = field.x(i, n)
+        let up = c.close >= c.open
+        let ink = if up { p.hue(2).solid } else { p.hue(1).solid }
+        let high = field.y(std.f32.max(c.open, c.close))
+        let low = field.y(std.f32.min(c.open, c.close))
+        let body = kit.chart_rect(x - wide / 2.0, high, wide, std.f32.max(low - high, 2.0))
+        p.line(kit.chart_pt(x, field.y(c.high)), kit.chart_pt(x, field.y(c.low)), 1.5, ink)
+        p.block(body, 0.0, ink)
+        if up && body.h > 4.0 {
+            p.block(kit.chart_rect(body.x + 1.5, body.y + 1.5, wide - 3.0, body.h - 3.0), 0.0, p.t.panel)
+        }
+        let says = "${c.name}: open ${kit.chart_short(c.open)}, high ${kit.chart_short(c.high)}, low ${kit.chart_short(c.low)}, close ${kit.chart_short(c.close)}"
+        p.band_hot(field, i, n, says)
+        reads.push(says)
+    }
+    kit.chart_done_bands(move p, mut v, key, name, field, named.labels, reads)
+}
+
+/// One row of a parallel chart: its group and its value on each axis.
+pub struct ChartRow { pub group: u64, pub values: Vec<f32> }
+
+/// One line for each row through many axes, each with its own scale. The colour is the group.
+pub fn parallels<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, size: ui.Size, name: str, axes: [str], groups: [str], list: [kit.ChartRow]) {
+    let p = kit.ChartPlot.new(size, theme)
+    let top = p.hue_legend(mut v, groups) + 14.0
+    let foot = size.h - 40.0
+    let scales: Vec<kit.ChartScale> = Vec.new()
+    for at in 0..axes.len() {
+        let column: Vec<f32> = Vec.new()
+        for r in 0..list.len() {
+            if at < list[r].values.len() { column.push(list[r].values[at]) }
+        }
+        scales.push(kit.chart_scale(column, false))
+    }
+    let inset = 24.0
+    let gap = (size.w - 2.0 * inset) / (std.num.max(axes.len(), 2) - 1).to_f32()
+    let second = p.t.second
+    let ink = p.t.ink
+    for at in 0..axes.len() {
+        let x = inset + gap * at.to_f32()
+        p.line(kit.chart_pt(x, top), kit.chart_pt(x, foot), 1.0, p.t.outline)
+        p.number(mut v, kit.chart_pt(x, top - 9.0), kit.ChartAt.Middle, kit.chart_short(scales[at].hi), second)
+        p.number(mut v, kit.chart_pt(x, foot + 10.0), kit.ChartAt.Middle, kit.chart_short(scales[at].lo), second)
+        p.text_in(mut v, kit.chart_pt(x, foot + 28.0), kit.ChartAt.Middle, axes[at], gap - kit.SPACE_XS, ink)
+    }
+    for r in 0..list.len() {
+        let points: Vec<kit.ChartPt> = Vec.new()
+        for at in 0..list[r].values.len() {
+            if at >= scales.len() { break }
+            points.push(kit.chart_pt(inset + gap * at.to_f32(), foot - (foot - top) * kit.chart_part(scales[at].clone(), list[r].values[at])))
+        }
+        p.path(points, 1.5, kit.veil(p.t.panel, p.hue(list[r].group).solid, 0.8))
+    }
+    let reads: Vec<str> = Vec.new()
+    for r in 0..list.len() {
+        let pairs: Vec<kit.ChartItem> = Vec.new()
+        for at in 0..list[r].values.len() {
+            if at < axes.len() { pairs.push(kit.chart_item(axes[at], list[r].values[at])) }
+        }
+        let who = if list[r].group < groups.len() { groups[list[r].group] } else { "" }
+        reads.push("${who}: ${kit.chart_read_items(pairs)}")
+    }
+    kit.chart_done(move p, mut v, key, name, std.text.join(reads, "; "))
+}
+
+/// A progress line: how much of a whole is done, with its parts.
+pub fn progress<Msg>(mut v: ui.View<Msg>, key: str, theme: kit.Theme, size: ui.Size, name: str, items: [kit.ChartItem]) {
+    let p = kit.ChartPlot.new(size, theme)
+    let total = std.f32.max(kit.chart_sum(kit.chart_item_values(items)), std.f32.EPSILON)
+    let high = 20.0
+    let x: f32 = 0.0
+    for i in 0..items.len() {
+        let wide = size.w * items[i].value / total
+        p.block(kit.chart_rect(x, 0.0, wide - 1.5, high), kit.CORNER_MARK, p.hue(i).solid)
+        p.hot(kit.chart_rect(x, 0.0, wide, high), "${items[i].name}: ${kit.chart_short(items[i].value)}")
+        x = x + wide
+    }
+    let step = std.f32.min((size.h - high - kit.SPACE_LG) / std.num.max(items.len(), 1).to_f32(), 26.0)
+    let ink = p.t.ink
+    for i in 0..items.len() {
+        let y = high + kit.SPACE_LG + step * (i.to_f32() + 0.5)
+        p.block(kit.chart_rect(0.0, y - 5.0, 10.0, 10.0), kit.CORNER_MARK, p.hue(i).solid)
+        p.text(mut v, kit.chart_pt(16.0, y), kit.ChartAt.Start, items[i].name, ink)
+        p.number(mut v, kit.chart_pt(size.w - 56.0, y), kit.ChartAt.End, kit.chart_short(items[i].value), ink)
+        p.number(mut v, kit.chart_pt(size.w, y), kit.ChartAt.End, "${kit.chart_int(items[i].value / total * 100.0)}%", p.t.second)
+    }
+    kit.chart_done(move p, mut v, key, name, kit.chart_read_items(items))
+}

@@ -1,0 +1,84 @@
+namespace core
+
+priv fn test_audit_line(at: str, target: str, result: str) -> str {
+    "{\"at\":\"$at\",\"places\":[{\"org\":\"contoso\",\"project\":\"Alpha\",\"account\":\"work@example.com\"}],\"target\":\"$target\",\"what\":[\"System.State\"],\"result\":$result}"
+}
+
+test "the newest writes come first and a broken line is skipped" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-core-log")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("audit.jsonl")?
+        let lines: Vec<str> = []
+        lines.push(test_audit_line("1", "item 7", "\"done\""))
+        lines.push("not json")
+        lines.push(test_audit_line("2", "item 8", "{\"failed\":\"403\"}"))
+        lines.push(test_audit_line("3", "item 9", "{\"failed\":\"no reply\",\"unsure\":true}"))
+        std.sys.write_text(file, std.text.join(lines, "\n"))?
+        let rows = last_writes(file, 10)
+        assert rows.len() == 3
+        assert rows[0].at == "3" && rows[0].target == "item 9" && rows[0].result == "not sure: no reply"
+        assert rows[1].at == "2" && rows[1].target == "item 8" && rows[1].result == "failed: 403"
+        assert rows[2].at == "1" && rows[2].target == "item 7" && rows[2].result == "done"
+        let one = last_writes(file, 1)
+        assert one.len() == 1
+        assert one[0].who == "work@example.com on contoso"
+        assert one[0].what == "System.State"
+        std.sys.Fs.remove(file)?
+        assert last_writes(file, 10).is_empty()
+    }
+}
+
+test "an audit line is added at the end of the file, one per line" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-core-audit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("audit.jsonl")?
+        record_audit(file, std.json.Value.parse("{\"at\":\"1\",\"places\":[],\"target\":\"t\",\"what\":[],\"result\":\"done\"}")?)?
+        record_audit(file, std.json.Value.parse("{\"at\":\"2\",\"places\":[],\"target\":\"u\",\"what\":[],\"result\":[\"a\",\"b\"]}")?)?
+        let rows = last_writes(file, 10)
+        assert rows.len() == 2
+        assert rows[0].at == "2" && rows[0].result == "a, b"
+        assert rows[1].at == "1" && rows[1].result == "done"
+    }
+}
+
+priv fn test_audit_write() -> Write {
+    Write.Restore(Spot { place: Project { org: "contoso", project: "Alpha", account: "work@example.com" }, id: 5 })
+}
+
+test "writes at the same time all reach the audit file" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-core-together")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path()
+        let done = std.tasks.for_n_bounded(80, 8) { _ =>
+            audit_write(folder.clone(), test_audit_write(), .Err(WriteError.Setup("no")), "at")
+            true
+        }
+        assert done.len() == 80
+        assert last_writes(std.path.join(folder, "audit.jsonl"), 200).len() == 80
+    }
+}
+
+test "a full audit file is moved aside by a write" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-core-full")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("audit.jsonl")?
+        std.sys.write_text(file, std.text.repeat("x", AUDIT_LIMIT + 1))?
+        audit_write(dir.path(), test_audit_write(), .Err(WriteError.Setup("no")), "at")
+        assert std.sys.Fs.exists(dir.join("audit.old.jsonl")?)?
+        assert last_writes(file, 10).len() == 1
+    }
+}
+
+test "a result that is an object is shown with its keys in order, also inside" {
+    provide { std.sys.Env.Empty, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-core-order")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = dir.join("audit.jsonl")?
+        std.sys.write_text(file, test_audit_line("1", "item 7", "{\"rev\":4,\"id\":7,\"links\":[{\"b\":1,\"a\":2}]}"))?
+        assert last_writes(file, 10)[0].result == "{\"id\":7,\"links\":[{\"a\":2,\"b\":1}],\"rev\":4}"
+    }
+}

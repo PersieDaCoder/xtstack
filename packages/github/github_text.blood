@@ -1,0 +1,841 @@
+// GitHub stores Markdown, and the editor of the app works with HTML. This turns one into the other. Only text that
+// comes back the same is given to the editor (`editable`), so an edit never changes a part that the user did not touch.
+// Everything else is only shown.
+namespace github
+
+/// Something was left out or simplified, so the Markdown cannot be made again from the HTML.
+priv struct MdReader {
+    pub lossy: bool = false
+}
+
+priv struct MdMarker {
+    pub indent: u64
+    pub ordered: bool
+    pub text: u64
+    pub rest: str
+}
+
+
+// ---- small helpers over bytes and scalars ----
+
+priv fn md_ws(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+priv fn md_alnum(c: u32) -> bool {
+    if c < 128 { md_ascii_alnum(c.to_u8()) } else { std.text.is_alphanumeric(std.text.Char(c)) }
+}
+
+priv fn md_ascii_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn md_ascii_punct(b: u8) -> bool { (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126) }
+
+priv fn md_ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The scalar that ends at byte `end` (the last one before `end`), or a space when there is none.
+priv fn md_char_ending(text: str, end: u64) -> u32 {
+    if end == 0 { return 32 }
+    let start = end - 1
+    while start > 0 && !text.is_char_boundary(start) { start -= 1 }
+    std.text.scalar_at(text, start)
+}
+
+/// The scalar that starts at byte `at`, if there is one.
+priv fn md_char_at(text: str, at: u64) -> Option<u32> {
+    if at < text.len() { .Some(std.text.scalar_at(text, at)) } else { .None }
+}
+
+/// The scalar before byte `at`, if there is one.
+priv fn md_char_before(text: str, at: u64) -> Option<u32> {
+    if at == 0 { .None } else { .Some(md_char_ending(text, at)) }
+}
+
+priv fn md_in_set(c: u32, set: str) -> bool { c < 128 && set.contains(std.text.from_scalar(c)) }
+
+priv fn md_last_char_is_alnum(s: str) -> bool {
+    if s.is_empty() { false } else { md_alnum(md_char_ending(s, s.len())) }
+}
+
+priv fn md_last_char_is_ws_or_none(s: str, before: str) -> bool {
+    if !s.is_empty() {
+        md_ws(md_char_ending(s, s.len()))
+    } else if !before.is_empty() {
+        md_ws(md_char_ending(before, before.len()))
+    } else {
+        false
+    }
+}
+
+priv fn md_join(parts: Vec<str>, sep: str) -> str { std.text.join(parts, sep) }
+
+priv fn md_range_join(lines: [str], from: u64, to: u64) -> str {
+    let out = ""
+    let i = from
+    while i < to {
+        if i > from { out.push("\n") }
+        out.push(lines[i])
+        i += 1
+    }
+    out
+}
+
+/// Removes the characters of `set` (ASCII) from the end.
+priv fn md_trim_end_set(s: str, set: str) -> str {
+    let n = s.len()
+    while n > 0 && md_in_set(s.byte(n - 1).to_u32(), set) { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn md_trim_start_set(s: str, set: str) -> str {
+    let n: u64 = 0
+    while n < s.len() && md_in_set(s.byte(n).to_u32(), set) { n += 1 }
+    s[n..s.len()].clone()
+}
+
+/// The number of leading spaces.
+priv fn md_indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+priv fn md_digits(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && md_ascii_digit(line.byte(n)) { n += 1 }
+    n
+}
+
+priv fn md_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn md_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn md_clamp(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// Every char of `s` is the byte `b`.
+priv fn md_only(s: str, b: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != b { return false }
+        i += 1
+    }
+    true
+}
+
+/// Every char of `s` is in `set` (ASCII). An empty text counts as true.
+priv fn md_all_in(s: str, set: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if !md_in_set(s.byte(i).to_u32(), set) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The position of `needle` in `s` from `from`, as a byte index.
+priv fn md_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    let found: Option<u64> = try s.find_from(needle, from)
+    found
+}
+
+priv fn md_find(s: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = try s.find(needle)
+    found
+}
+
+priv fn md_unix(text: str) -> str { text.replace("\r\n", "\n").replace("\r", "\n") }
+
+// ---- reading Markdown ----
+
+/// The HTML to show. It can leave out what the app does not know, such as tables.
+pub fn shown(markdown: str) -> str {
+    let rd = MdReader {}
+    let text = md_unix(markdown)
+    let lines = text.lines()
+    md_blocks(mut rd, lines)
+}
+
+/// The HTML for the editor. `None`: the text holds something that an edit would lose.
+pub fn editable(markdown: str) -> Option<str> {
+    let text = md_unix(markdown)
+    let rd = MdReader {}
+    let lines = text.lines()
+    let html = md_blocks(mut rd, lines)
+    if rd.lossy || !core.html_can_write(html) {
+        return .None
+    }
+    let .Some(back) = to_markdown(html) else { return .None }
+    if md_plain_form(back) == md_plain_form(text) {
+        .Some(html)
+    } else {
+        .None
+    }
+}
+
+/// Two ways to write the same Markdown look the same here: bullets, numbers, emphasis and empty lines.
+priv fn md_plain_form(markdown: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let items: Vec<bool> = Vec.new()
+    let lines = markdown.lines()
+    for line in lines {
+        let row = line.trim_end()
+        let item = false
+        if md_marker(line) is .Some(m) {
+            let kind = if m.ordered { "1." } else { "-" }
+            row = "${kind} ${m.rest.trim()}"
+            item = true
+        }
+        let n = out.len()
+        if row.is_empty() && (n == 0 || out[n - 1].is_empty()) {
+            continue
+        }
+        if item && n > 1 && out[n - 1].is_empty() && items[n - 2] {
+            out.truncate(n - 1)
+            items.truncate(n - 1)
+        }
+        out.push(row.replace("__", "**").replace("_", "*"))
+        items.push(item)
+    }
+    while out.len() > 0 && out[out.len() - 1].is_empty() {
+        let n = out.len()
+        out.truncate(n - 1)
+        items.truncate(n - 1)
+    }
+    out
+}
+
+priv fn md_marker(line: str) -> Option<MdMarker> {
+    let indent = md_indent(line)
+    let body: view str = line[indent..line.len()]
+    let digits = md_digits(body)
+    let sign: u64 = 0
+    let ordered = false
+    if digits > 0 && digits < 10 && body.len() > digits && (body.byte(digits) == '.' || body.byte(digits) == ')') {
+        sign = digits + 1
+        ordered = true
+    } else if body.starts_with("-") || body.starts_with("*") || body.starts_with("+") {
+        sign = 1
+    } else {
+        return .None
+    }
+    let rest: view str = body[sign..body.len()]
+    if md_rule(body) || !(rest.is_empty() || rest.starts_with(" ")) {
+        return .None
+    }
+    let gap = md_clamp(md_indent(rest), 1, 4)
+    let trimmed: view str = rest[md_indent(rest)..rest.len()]
+    .Some(MdMarker { indent: indent, ordered: ordered, text: indent + sign + gap, rest: trimmed.to_owned() })
+}
+
+priv fn md_rule(line: str) -> bool {
+    let s = ""
+    for c in line.chars() {
+        if !md_ws(c) { s.push_scalar(c) }
+    }
+    s.len() > 2 && (md_only(s, '-') || md_only(s, '*') || md_only(s, '_'))
+}
+
+/// The run of the fence sign that opens the line (``` or ~~~), if the line starts with one.
+priv fn md_fence(line: str) -> Option<str> {
+    let t = line.trim_start()
+    if t.starts_with("```") { return .Some(md_run(t, '`')) }
+    if t.starts_with("~~~") { return .Some(md_run(t, '~')) }
+    .None
+}
+
+priv fn md_run(t: str, sign: u8) -> str {
+    let n: u64 = 0
+    while n < t.len() && t.byte(n) == sign { n += 1 }
+    t[0..n].clone()
+}
+
+priv fn md_heading(line: str) -> Option<(u64, str)> {
+    let level: u64 = 0
+    while level < line.len() && line.byte(level) == '#' { level += 1 }
+    if level < 1 || level > 6 { return .None }
+    if level < line.len() && line.byte(level) != ' ' { return .None }
+    let rest: view str = line[level..line.len()]
+    .Some((level, rest.trim()))
+}
+
+/// The line starts something else than more text of a paragraph.
+priv fn md_starts_block(line: str) -> bool {
+    if line.trim().is_empty() { return true }
+    if md_fence(line).is_some() || md_heading(line).is_some() || md_rule(line) { return true }
+    if line.trim_start().starts_with(">") { return true }
+    if md_marker(line) is .Some(m) {
+        return !m.rest.is_empty() && (!m.ordered || line.trim_start().starts_with("1."))
+    }
+    false
+}
+
+priv fn md_starts_indent(line: str) -> bool { line.starts_with(" ") || line.starts_with("\t") }
+
+priv fn md_fence_end(lines: [str], from: u64, open: str) -> Option<u64> {
+    let i = from
+    while i < lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with(open) && md_fence(lines[i]) is .Some(f) && f == t {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Converts the Markdown lines of a block run.
+priv fn md_blocks(mut rd: MdReader, lines: [str]) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < lines.len() {
+        let line = lines[at].clone()
+        if line.trim().is_empty() {
+            at += 1
+        } else if md_fence(line) is .Some(open) {
+            let t = line.trim()
+            let tail = t[open.len()..t.len()].trim()
+            if !tail.is_empty() { rd.lossy = true }
+            let end = md_fence_end(lines, at + 1, open)
+            if end.is_none() { rd.lossy = true }
+            let stop = end.unwrap_or(lines.len())
+            let body = core.html_escape(md_range_join(lines, at + 1, stop))
+            out = "${out}<pre><code>${body}</code></pre>"
+            at = stop + 1
+        } else if md_heading(line) is .Some(hd) {
+            let (level, text) = hd
+            let inner = md_inline(mut rd, text)
+            out = "${out}<h${level}>${inner}</h${level}>"
+            at += 1
+        } else if md_rule(line) {
+            out.push("<hr>")
+            at += 1
+        } else if line.trim_start().starts_with(">") {
+            let end = at
+            while end < lines.len() && lines[end].trim_start().starts_with(">") { end += 1 }
+            let inner: Vec<str> = Vec.new()
+            let i = at
+            while i < end {
+                inner.push(md_strip_quote(lines[i]))
+                i += 1
+            }
+            let body = md_blocks(mut rd, inner)
+            out = "${out}<blockquote>${body}</blockquote>"
+            at = end
+        } else if md_marker(line) is .Some(first) {
+            let (html, next) = md_list(mut rd, lines, at, first)
+            out.push(html)
+            at = next
+        } else if line.starts_with("    ") || line.starts_with("\t") {
+            rd.lossy = true
+            let end = at
+            while end < lines.len() && md_starts_indent(lines[end]) { end += 1 }
+            let body = core.html_escape(md_range_join(lines, at, end))
+            out = "${out}<pre><code>${body}</code></pre>"
+            at = end
+        } else if line.trim_start().starts_with("<!--") {
+            rd.lossy = true
+            let found = lines.len()
+            let i = at
+            while i < lines.len() {
+                if lines[i].contains("-->") {
+                    found = i + 1
+                    break
+                }
+                i += 1
+            }
+            at = found
+        } else {
+            let end = at + 1
+            while end < lines.len() && !md_starts_block(lines[end]) { end += 1 }
+            let under = end == at + 1 && end < lines.len() && md_dashes(lines[end])
+            let table = under
+            let i = at
+            while i < end {
+                if md_all_in(lines[i].trim(), "=-|: ") { table = true }
+                i += 1
+            }
+            if table { rd.lossy = true }
+            let parts: Vec<str> = Vec.new()
+            let j = at
+            while j < end {
+                parts.push(lines[j].trim())
+                j += 1
+            }
+            let text = md_join(parts, "\n")
+            let inner = md_inline(mut rd, text)
+            let name = if under { "h2" } else { "p" }
+            out = "${out}<${name}>${inner}</${name}>"
+            if under { end += 1 }
+            at = end
+        }
+    }
+    out
+}
+
+/// A line of dashes under a paragraph, at least three.
+priv fn md_dashes(line: str) -> bool {
+    let t = line.trim()
+    t.len() > 2 && md_only(t, '-')
+}
+
+priv fn md_strip_quote(line: str) -> str {
+    let t: str = line.trim_start()
+    if t.len() > 1 && t.byte(1) == ' ' { t[2..t.len()].clone() } else { t[1..t.len()].clone() }
+}
+
+/// The siblings of `first`: a list item of the same kind, at most one step deeper.
+priv fn md_sibling(line: str, first: MdMarker) -> Option<MdMarker> {
+    let .Some(m) = md_marker(line) else { return .None }
+    if m.ordered == first.ordered && m.indent <= first.indent + 1 { .Some(m) } else { .None }
+}
+
+priv fn md_next_nonblank(lines: [str], from: u64) -> Option<u64> {
+    let i = from
+    while i < lines.len() {
+        if !lines[i].trim().is_empty() { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Converts a list that starts at `start`. Returns the HTML and the line where the list ends.
+priv fn md_list(mut rd: MdReader, lines: [str], start: u64, first: MdMarker) -> (str, u64) {
+    let name = if first.ordered { "ol" } else { "ul" }
+    let out = "<${name}>"
+    let at = start
+    while at < lines.len() {
+        let .Some(own) = md_sibling(lines[at], first) else { break }
+        let inside: Vec<str> = Vec.new()
+        inside.push(own.rest.clone())
+        at += 1
+        let limit = md_min(own.text, own.indent + 2)
+        while at < lines.len() {
+            let line = lines[at].clone()
+            let indent = md_indent(line)
+            if line.trim().is_empty() {
+                let deeper = false
+                let text_next = false
+                if md_next_nonblank(lines, at) is .Some(j) {
+                    deeper = md_indent(lines[j]) >= limit
+                    text_next = md_marker(lines[j]).is_none()
+                }
+                if !deeper { break }
+                if text_next { rd.lossy = true }
+                at += 1
+                continue
+            }
+            if indent >= limit {
+                inside.push(line[md_min(indent, own.text)..line.len()].clone())
+            } else if md_starts_block(line) || md_marker(line).is_some() {
+                break
+            } else {
+                inside.push(line.trim())
+            }
+            at += 1
+        }
+        let split: u64 = 1
+        while split < inside.len() && !md_starts_block(inside[split]) { split += 1 }
+        let head: Vec<str> = Vec.new()
+        let k: u64 = 0
+        while k < split {
+            head.push(inside[k].trim())
+            k += 1
+        }
+        let tail: Vec<str> = Vec.new()
+        let m = split
+        while m < inside.len() {
+            tail.push(inside[m].clone())
+            m += 1
+        }
+        let head_text = md_join(head, "\n")
+        let inline_html = md_inline(mut rd, head_text)
+        let tail_html = md_blocks(mut rd, tail)
+        out = "${out}<li>${inline_html}${tail_html}</li>"
+        // An empty line between two items of one list.
+        if md_next_nonblank(lines, at) is .Some(nx) {
+            if md_sibling(lines[nx], first).is_some() { at = nx }
+        }
+    }
+    out = "${out}</${name}>"
+    (out, at)
+}
+
+priv fn md_inline(mut rd: MdReader, text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let before: u32 = 32
+    while at < text.len() {
+        let c = std.text.scalar_at(text, at)
+        let (html, len) = md_piece(mut rd, text[at..text.len()], c, before)
+        out.push(html)
+        before = md_char_ending(text, at + len)
+        at += len
+    }
+    out
+}
+
+priv fn md_esc(c: u32) -> str { core.html_escape(std.text.from_scalar(c)) }
+
+priv fn md_default(c: u32, rest: str) -> (str, u64) {
+    (md_esc(c), std.text.scalar_len(rest.byte(0)))
+}
+
+/// The HTML of what stands at the start of `rest`, and how much of `rest` it took.
+priv fn md_piece(mut rd: MdReader, rest: str, c: u32, before: u32) -> (str, u64) {
+    let word = md_alnum(before)
+    if c == '\n' { return ("<br>", 1) }
+    if c == '\\' {
+        if rest.len() > 1 {
+            let next = std.text.scalar_at(rest, 1)
+            if next < 128 && md_ascii_punct(next.to_u8()) {
+                return (md_esc(next), 2)
+            }
+        }
+        return md_default(c, rest)
+    }
+    if c == '`' {
+        if md_code(rest) is .Some(found) { return found }
+        return md_default(c, rest)
+    }
+    if c == '!' && rest.starts_with("![") {
+        if md_link(mut rd, rest[1..rest.len()]) is .Some(l) {
+            let (alt, url, len) = l
+            return ("<img src=\"${core.html_escape(url)}\" alt=\"${core.html_escape(alt)}\">", len + 1)
+        }
+        return md_default(c, rest)
+    }
+    if c == '[' {
+        if md_link(mut rd, rest) is .Some(l) {
+            let (text, url, len) = l
+            let inner = md_inline(mut rd, text)
+            return ("<a href=\"${core.html_escape(url)}\">${inner}</a>", len)
+        }
+        return md_default(c, rest)
+    }
+    if c == '<' {
+        if md_angle(mut rd, rest) is .Some(found) { return found }
+        return md_default(c, rest)
+    }
+    if c == '*' || c == '_' || c == '~' {
+        if md_emphasis(mut rd, rest, before) is .Some(found) { return found }
+        return md_default(c, rest)
+    }
+    if c == '&' {
+        let semi = md_find(rest, ";")
+        if semi is .Some(e) && e > 1 && e < 12 && md_entity_body(rest, e) {
+            rd.lossy = true
+            return (rest[0..e + 1].clone(), e + 1)
+        }
+        return md_default(c, rest)
+    }
+    if c == '@' && !word && !md_in_set(before, "_-./") {
+        if md_login(rest[1..rest.len()]) is .Some(name) {
+            return (core.html_mention(name, name), name.len() + 1)
+        }
+        return md_default(c, rest)
+    }
+    if c == 'h' && !word {
+        if md_address(rest) is .Some(url) {
+            let esc = core.html_escape(url)
+            return ("<a href=\"${esc}\">${esc}</a>", url.len())
+        }
+        return md_default(c, rest)
+    }
+    md_default(c, rest)
+}
+
+/// The characters between `&` and the `;` at `e` are letters, digits or `#`.
+priv fn md_entity_body(rest: str, e: u64) -> bool {
+    let i: u64 = 1
+    while i < e {
+        let b = rest.byte(i)
+        if !(md_ascii_alnum(b) || b == '#') { return false }
+        i += 1
+    }
+    true
+}
+
+/// `[text](address)`: the text, the address and the length.
+priv fn md_link(mut rd: MdReader, rest: str) -> Option<(str, str, u64)> {
+    let depth: i64 = 0
+    let close: u64 = 0
+    let found = false
+    let at: u64 = 0
+    while at < rest.len() && !found {
+        let b = rest.byte(at)
+        if b == '[' { depth += 1 } else if b == ']' { depth -= 1 }
+        if depth == 0 {
+            close = at
+            found = true
+        }
+        at += 1
+    }
+    if !found { return .None }
+    let after: view str = rest[close + 1..rest.len()]
+    if after.starts_with("[") || after.starts_with(":") { rd.lossy = true }
+    if !after.starts_with("(") { return .None }
+    let inside: view str = after[1..after.len()]
+    let d: i64 = 1
+    let end: u64 = 0
+    let done = false
+    let j: u64 = 0
+    while j < inside.len() && !done {
+        let b = inside.byte(j)
+        if b == '(' { d += 1 } else if b == ')' { d -= 1 }
+        if d == 0 {
+            end = j
+            done = true
+        }
+        j += 1
+    }
+    if !done { return .None }
+    let words = md_words(inside[0..end])
+    if words.len() == 0 { return .None }
+    let url = words[0].clone()
+    if md_scheme(url) is .Some(scheme) {
+        if scheme != "http" && scheme != "https" && scheme != "mailto" { return .None }
+    }
+    if words.len() > 1 || url.starts_with("<") { rd.lossy = true }
+    .Some((rest[1..close].clone(), url, close + end + 3))
+}
+
+/// The whitespace-separated words of `s`.
+priv fn md_words(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = ""
+    for c in s.chars() {
+        if md_ws(c) {
+            if !cur.is_empty() {
+                out.push(cur)
+                cur = ""
+            }
+        } else {
+            cur.push_scalar(c)
+        }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+/// The scheme of an address: the text before a `:` in the first part before `/`, `?` or `#`, in lower case.
+priv fn md_scheme(url: str) -> Option<str> {
+    let end: u64 = 0
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1 }
+    let part: view str = url[0..end]
+    let colon = md_find(part, ":")
+    if colon is .Some(c) { .Some(part[0..c].lower()) } else { .None }
+}
+
+priv fn md_angle(mut rd: MdReader, rest: str) -> Option<(str, u64)> {
+    if rest.starts_with("<ins>") {
+        let inner: view str = rest[5..rest.len()]
+        if md_find(inner, "</ins>") is .Some(end) {
+            let inside = md_inline(mut rd, inner[0..end].clone())
+            return .Some(("<u>${inside}</u>", end + 11))
+        }
+    }
+    if rest.starts_with("<!--") {
+        rd.lossy = true
+        if md_find(rest, "-->") is .Some(end) {
+            return .Some(("", end + 3))
+        }
+        return .None
+    }
+    let end = md_find(rest, ">")?
+    let inner: str = rest[1..end].clone()
+    if md_address(inner) is .Some(a) && a == inner {
+        rd.lossy = true
+        let esc = core.html_escape(inner)
+        return .Some(("<a href=\"${esc}\">${esc}</a>", end + 1))
+    }
+    if inner.is_empty() || !(md_ascii_alpha(inner.byte(0)) || inner.byte(0) == '/') { return .None }
+    rd.lossy = true
+    let line = md_trim_end_set(inner, "/ ").lower() == "br"
+    .Some((if line { "<br>" } else { "" }, end + 1))
+}
+
+priv fn md_emphasis(mut rd: MdReader, rest: str, before: u32) -> Option<(str, u64)> {
+    if rest.starts_with("***") {
+        let inner: view str = rest[3..rest.len()]
+        if md_find(inner, "***") is .Some(end) {
+            if end > 0 && !inner.starts_with(" ") {
+                let inside = md_inline(mut rd, inner[0..end].clone())
+                return .Some(("<strong><em>${inside}</em></strong>", end + 6))
+            }
+        }
+    }
+    let marks: [(str, str)] = [("**", "strong"), ("__", "strong"), ("~~", "del"), ("*", "em"), ("_", "em")]
+    let k: u64 = 0
+    while k < 5 {
+        let mark = marks[k].0
+        let name = marks[k].1
+        k += 1
+        if !rest.starts_with(mark) { continue }
+        let inner: view str = rest[mark.len()..rest.len()]
+        let sign: u32 = mark.byte(0).to_u32()
+        let first = md_char_at(inner, 0)
+        if first.is_some() && (md_ws(first.unwrap_or(0)) || first == .Some(sign)) { return .None }
+        if sign == '_' && md_alnum(before) { return .None }
+        let p: u64 = 0
+        let end: u64 = 0
+        let ok = false
+        while !ok {
+            let at = md_find_from(inner, mark, p)
+            if at is .None { return .None }
+            let a = at.unwrap_or(0)
+            if md_emph_ends_here(inner, a, mark.len(), sign) {
+                end = a
+                ok = true
+            } else {
+                p = a + mark.len()
+            }
+        }
+        let inside = md_inline(mut rd, inner[0..end].clone())
+        return .Some(("<${name}>${inside}</${name}>", end + 2 * mark.len()))
+    }
+    .None
+}
+
+/// Whether the mark at `at` in `inner` can close the emphasis.
+priv fn md_emph_ends_here(inner: str, at: u64, mark_len: u64, sign: u32) -> bool {
+    let left = md_char_before(inner, at)
+    let right = md_char_at(inner, at + mark_len)
+    let left_ok = match left {
+        .Some(c) => !md_ws(c) && (c != sign || mark_len == 2) && c != '\\',
+        .None => false,
+    }
+    let right_is_sign = match right {
+        .Some(c) => c == sign,
+        .None => false,
+    }
+    let right_word = sign == '_' && match right {
+        .Some(c) => md_alnum(c),
+        .None => false,
+    }
+    left_ok && !right_is_sign && !right_word
+}
+
+priv fn md_code(rest: str) -> Option<(str, u64)> {
+    let count: u64 = 0
+    while count < rest.len() && rest.byte(count) == '`' { count += 1 }
+    let sign = rest[0..count].clone()
+    let inner: view str = rest[count..rest.len()]
+    let p: u64 = 0
+    let end: u64 = 0
+    let ok = false
+    while !ok {
+        let at = md_find_from(inner, sign, p)
+        if at is .None { return .None }
+        let a = at.unwrap_or(0)
+        let after_ticks = a + count < inner.len() && inner.byte(a + count) == '`'
+        let before_ticks = a > 0 && inner.byte(a - 1) == '`'
+        if !after_ticks && !before_ticks {
+            end = a
+            ok = true
+        } else {
+            p = a + count
+        }
+    }
+    let whole: str = inner[0..end].clone()
+    let text: str = if whole.len() > 2 && whole.starts_with(" ") && whole.ends_with(" ") && !whole.trim().is_empty() {
+        whole[1..whole.len() - 1].clone()
+    } else {
+        whole
+    }
+    .Some(("<code>${core.html_escape(text.replace("\n", " "))}</code>", end + 2 * count))
+}
+
+/// The login at the start of the text.
+priv fn md_login(text: str) -> Option<str> {
+    let end: u64 = 0
+    while end < text.len() && (md_ascii_alnum(text.byte(end)) || text.byte(end) == '-') { end += 1 }
+    let name = md_trim_end_set(text[0..end], "-")
+    let next: view str = text[end..text.len()]
+    let whole = name.len() == end && !next.starts_with("/") && !next.starts_with("_") && !next.starts_with("@")
+    if whole && name.len() >= 1 && name.len() < 40 && !name.starts_with("-") && !name.contains("--") {
+        .Some(name)
+    } else {
+        .None
+    }
+}
+
+/// The web address at the start of the text, without the punctuation of the sentence.
+priv fn md_address(text: str) -> Option<str> {
+    if !text.starts_with("https://") && !text.starts_with("http://") { return .None }
+    let end: u64 = 0
+    let stop = false
+    while end < text.len() && !stop {
+        let c = std.text.scalar_at(text, end)
+        if md_ws(c) || md_in_set(c, "<>\"`") {
+            stop = true
+        } else {
+            end += std.text.scalar_len(text.byte(end))
+        }
+    }
+    let url = text[0..end].clone()
+    loop {
+        let shorter = md_trim_end_set(url, ".,;:!?'*_~]")
+        let shorter2 = if shorter.ends_with(")") && !shorter.contains("(") {
+            shorter[0..shorter.len() - 1].clone()
+        } else {
+            shorter
+        }
+        if shorter2 == url { break }
+        url = shorter2
+    }
+    if url.len() > 8 { .Some(url) } else { .None }
+}
+
+/// Whether the text names this account, as in `@login`.
+pub fn names(markdown: str, account: str) -> bool {
+    if account.is_empty() { return false }
+    let text = markdown.lower()
+    let wanted = "@${account.lower()}"
+    let p: u64 = 0
+    while p <= text.len() {
+        let at = md_find_from(text, wanted, p)
+        if at is .None { return false }
+        let a = at.unwrap_or(0)
+        let left_ok = match md_char_before(text, a) {
+            .Some(c) => !(md_alnum(c) || c == '-'),
+            .None => true,
+        }
+        let right_ok = match md_char_at(text, a + wanted.len()) {
+            .Some(c) => !(md_alnum(c) || c == '-'),
+            .None => true,
+        }
+        if left_ok && right_ok { return true }
+        p = a + wanted.len()
+    }
+    false
+}
+
+/// A mention from the editor of a pull request, `@<login>`, as GitHub writes it.
+pub fn with_logins(markdown: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    loop {
+        let at = md_find_from(markdown, "@<", pos)
+        if at is .None { break }
+        let a = at.unwrap_or(0)
+        let after_start = a + 2
+        let after: view str = markdown[after_start..markdown.len()]
+        let name: str = match md_find(after, ">") {
+            .Some(gt) => after[0..gt].clone(),
+            .None => after.to_owned(),
+        }
+        out.push(markdown[pos..a])
+        let login_ok = match md_login(name) {
+            .Some(l) => l == name,
+            .None => false,
+        }
+        if after.len() > name.len() && login_ok {
+            out.push("@${name}")
+            pos = after_start + name.len() + 1
+        } else {
+            out.push("@<")
+            pos = after_start
+        }
+    }
+    out.push(markdown[pos..markdown.len()])
+    out
+}
+

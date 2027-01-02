@@ -1,0 +1,377 @@
+namespace gitlab
+
+// Reviews of merge requests: comments on lines, the vote, and the state of a thread.
+
+/// A comment that is ready to send: the note, its text for GitLab, and the place for a line or a file.
+pub struct GlReady {
+    pub note: core.Note
+    pub body: str
+    pub position: Option<std.json.Value>
+}
+
+/// Checks the text and the lines of a comment before anything is sent.
+pub fn gl_check_note(note: core.Note) fails { core.WriteError } {
+    if note.text.trim().is_empty() { fail core.WriteError.Plan(core.PlanError.EmptyText) }
+    if tx_chars(note.text.clone()).len() > GL_TEXT_LIMIT { fail core.WriteError.Plan(core.PlanError.LongText(GL_TEXT_LIMIT)) }
+    match note.target.clone() {
+        core.NoteTarget.Lines { first, last, .. } => {
+            if first == 0 || last < first { fail core.WriteError.Plan(core.PlanError.BadValue("the line range")) }
+        }
+        _ => {}
+    }
+}
+
+/// A vote that GitLab can take. Approval with suggestions and rejection have no form in GitLab.
+pub fn gl_check_vote(vote: core.Vote) fails { core.WriteError } {
+    if vote == core.Vote.ApprovedWithSuggestions {
+        fail core.WriteError.Setup("GitLab has no approval with suggestions. Approve, and write the suggestions as comments.")
+    }
+    if vote == core.Vote.Rejected {
+        fail core.WriteError.Setup("GitLab has no rejection. Vote to wait for the author, which asks for changes.")
+    }
+}
+
+/// The discussions of a merge request, for the write path: a failure is a write error.
+pub fn gl_discussions_w(pen: Desk, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.WriteError } {
+    let read: Result<Vec<std.json.Value>, core.AdoError> = try raw_discussions(pen, id)
+    match read {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+}
+
+/// A thread by its short number. Its long name is needed to write.
+pub fn gl_discussion(pen: Desk, id: u32, thread: u32) -> (std.json.Value, str) needs { core.Web } fails { core.WriteError } {
+    let found: Vec<std.json.Value> = []
+    for d in gl_discussions_w(pen.clone(), id)? {
+        let same = thread_id(d.clone()) == Option.Some(thread)
+        if !same {
+            match pr_thread(pen, d.clone()) {
+                .Some(t) => same = t.id == thread,
+                .None => {}
+            }
+        }
+        if same { found.push(d.clone()) }
+    }
+    if found.len() != 1 {
+        fail core.WriteError.Setup("the thread is not on the merge request any more. Read it again.")
+    }
+    let one = found[0].clone()
+    let name = core.text_at(one.clone(), "/id")
+    let plain = !name.is_empty()
+    for i in 0..name.len() { if !gl_is_alnum_byte(name.byte(i)) { plain = false } }
+    if !plain { fail core.WriteError.Setup("GitLab gave no name for this thread. Read it again.") }
+    (one, name)
+}
+
+/// Sends one comment: a reply to a thread, or a new thread, with its place when it has one.
+pub fn gl_send_note(pen: Desk, id: u32, ready: GlReady) -> u32 needs { core.Web } fails { core.WriteError } {
+    match ready.note.target.clone() {
+        core.NoteTarget.Reply(thread) => {
+            let (_, name) = gl_discussion(pen.clone(), id, thread)?
+            let path = pen.at("/merge_requests/${id}/discussions/${name}/notes")
+            let body = gl_obj_text(ready.body.clone())
+            let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Post, path, Option.Some(body), "reply to the thread")
+            match sent {
+                .Ok(_) => {}
+                .Err(e) => fail core.WriteError.Ado(e),
+            }
+            thread
+        }
+        _ => {
+            let body = match ready.position.clone() {
+                .Some(p) => gl_body_with_position(ready.body.clone(), p),
+                .None => gl_obj_text(ready.body.clone()),
+            }
+            let path = pen.at("/merge_requests/${id}/discussions")
+            let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Post, path, Option.Some(body), "add the review comment")
+            match sent {
+                .Ok(saved) => thread_id(saved) ?? 0,
+                .Err(e) => fail core.WriteError.Ado(e),
+            }
+        }
+    }
+}
+
+/// An object with one text member, `body`.
+pub fn gl_obj_text(body: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("body", gl_jstr(body))
+    b.finish()
+}
+
+/// The body of a comment with its position.
+pub fn gl_body_with_position(body: str, position: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    b.push("body", gl_jstr(body))
+    b.push("position", position)
+    b.finish()
+}
+
+/// The comment of an earlier try whose result was not known: the same text at the same place.
+pub fn gl_find_note(pen: Desk, id: u32, ready: GlReady) -> Option<u32> needs { core.Web } fails { core.WriteError } {
+    let mine_body = ready.body.trim()
+    let out: Option<u32> = Option.None
+    for d in gl_discussions_w(pen.clone(), id)? {
+        if out is .Some(_) { break }
+        let notes = core.list_at(d.clone(), "notes")
+
+        let matched = false
+        match ready.note.target {
+            core.NoteTarget.Reply(thread) => {
+                let rest_said = false
+                let ni: u64 = 1
+                while ni < notes.len() {
+                    if gl_said(pen, notes[ni].clone(), mine_body) { rest_said = true }
+                    ni += 1
+                }
+                matched = thread_id(d.clone()) == Option.Some(thread) && rest_said
+            }
+            _ => {
+                if !notes.is_empty() && gl_said(pen, notes[0].clone(), mine_body) {
+                    let place: Option<std.json.Value> = match gl_sub(notes[0].clone(), "position") {
+                        .Some(p) => if p.is_object() { Option.Some(p) } else { Option.None },
+                        .None => Option.None,
+                    }
+                    matched = match (ready.position, place) {
+                        (Option.None, Option.None) => true,
+                        (Option.Some(wanted), Option.Some(p)) => {
+                            let same_kind = core.text_at(wanted.clone(), "/position_type") == core.text_at(p.clone(), "/position_type")
+                            let same_parts = true
+                            for name in ["old_path", "new_path", "old_line", "new_line"] {
+                                if gl_part_text(wanted, name) != gl_part_text(p, name) { same_parts = false }
+                            }
+                            same_kind && same_parts
+                        }
+                        _ => false,
+                    }
+                }
+            }
+        }
+        if matched { out = thread_id(d) }
+    }
+    out
+}
+
+/// A part of a position as text: empty when it is missing or null.
+/// An ASCII letter or digit.
+pub fn gl_is_alnum_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Whether a comment of the user has this text, at the place of a note.
+pub fn gl_said(pen: Desk, n: std.json.Value, body: str) -> bool {
+    pen.is_me(gl_sub(n.clone(), "author")) && core.text_at(n, "/body").trim() == body
+}
+
+/// A part of a position as text: empty when it is missing or null.
+pub fn gl_part_text(p: std.json.Value, name: str) -> str {
+    match gl_sub(p, name) {
+        .Some(v) => if v.is_null() { "" } else { std.json.Value.encode(v) },
+        .None => "",
+    }
+}
+
+/// The vote of your account on a merge request, as GitLab shows it after a read.
+pub fn gl_my_state(pen: Desk, key: core.PrKey) -> core.Vote needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let read: Result<std.json.Value, core.AdoError> = try gl_raw_merge_request(pen.clone(), key.id)
+    let value = match read {
+        .Ok(v) => v,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+    let (reviewers, _, failed) = gl_votes(pen, value)
+    if !failed.is_empty() { fail core.WriteError.Ado(failed[0].clone()) }
+    for r in reviewers { if r.me { return r.vote } }
+    core.Vote.NoVote
+}
+
+/// Sets the vote of your account: approves, takes the approval back, or asks for changes.
+pub fn gl_cast(pen: Desk, key: core.PrKey, head: Option<str>, wanted: core.Vote) -> core.Vote needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    gl_check_vote(wanted)?
+    let now = gl_my_state(pen.clone(), key.clone())?
+    if now == wanted { return wanted }
+    let base = "/merge_requests/${key.id}/"
+    match (wanted.clone(), now) {
+        (core.Vote.Approved, _) => {
+            let sha = match head.clone() {
+                .Some(h) => gl_jstr(h),
+                .None => std.json.Value.Null,
+            }
+            let b = std.json.object()
+            b.push("sha", sha)
+            let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Post, pen.at("${base}approve"), Option.Some(b.finish()), "approve the merge request")
+            match sent {
+                .Ok(_) => {}
+                .Err(e) => fail core.WriteError.Ado(e),
+            }
+        }
+        (core.Vote.Waiting, _) => gl_ask_changes(pen.clone(), key.clone(), "mergeRequestRequestChanges")?,
+        (_, core.Vote.Waiting) => gl_ask_changes(pen.clone(), key.clone(), "mergeRequestDestroyRequestedChanges")?,
+        _ => {
+            let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Post, pen.at("${base}unapprove"), Option.None, "take the approval back")
+            match sent {
+                .Ok(_) => {}
+                .Err(e) => fail core.WriteError.Ado(e),
+            }
+        }
+    }
+    forget_vote(pen, key.id)
+    wanted
+}
+
+/// Asks for changes, with GraphQL: it answers 200 also when it refuses.
+pub fn gl_ask_changes(pen: Desk, key: core.PrKey, name: str) needs { core.Web } fails { core.WriteError } {
+    let query = "mutation($$path: ID!, $$iid: String!) { ${name}(input: {projectPath: $$path, iid: $$iid}) { errors } }"
+    let path = core.host_and_path(pen.org()).1
+    let vars = std.json.object()
+    vars.push("path", gl_jstr(path))
+    vars.push("iid", gl_jstr("${key.id}"))
+    let top = std.json.object()
+    top.push("query", gl_jstr(query))
+    top.push("variables", vars.finish())
+    let sent: Result<std.json.Value, core.AdoError> = try gl_host_client(pen.connection.clone()).write(core.Method.Post, "/api/graphql", Option.Some(top.finish()), "ask for changes")
+    let reply = match sent {
+        .Ok(r) => r,
+        .Err(e) => fail core.WriteError.Ado(e),
+    }
+    let result = core.value_at(reply.clone(), "data/${name}")
+    let found: Option<std.json.Value> = match result {
+        .Some(r) => if r.is_object() { Option.Some(r.to_owned()) } else { Option.None },
+        .None => Option.None,
+    }
+    let errors: Vec<str> = []
+    for e in core.list_at(reply.clone(), "errors") { errors.push(gl_error_text(e)) }
+    match found.clone() {
+        .Some(r) => {
+            for e in core.list_at(r, "errors") { errors.push(gl_error_text(e)) }
+        }
+        .None => {}
+    }
+    if !errors.is_empty() {
+        fail core.WriteError.Setup("GitLab refused the vote: ${std.text.join(errors, "; ")}. Only a reviewer can ask for changes.")
+    }
+    if found is .None {
+        let e = pen.rest.error(core.ErrorKind.Unexpected, "ask for changes", "the reply has no result. Read the merge request again")
+        fail core.WriteError.Ado(core.AdoError { unsure: true, ..e })
+    }
+}
+
+/// The text of one error of GraphQL: a text, or its message.
+pub fn gl_error_text(e: std.json.Value) -> str {
+    match e.as_str() {
+        .Some(s) => s,
+        .None => core.text_at(e, "/message"),
+    }
+}
+
+/// The head of a list of versions: the commit of the last one.
+pub fn gl_last_head(all: Vec<Version>) -> Option<str> {
+    if all.is_empty() { Option.None } else { Option.Some(all[all.len() - 1].head.clone()) }
+}
+
+/// Sets the vote after the version that was read is still the last one.
+pub fn gl_cast_after_push(pen: Desk, key: core.PrKey, seen: u32, wanted: core.Vote) -> core.Vote needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let all = same_push(pen.clone(), key.id, seen)?
+    gl_cast(pen, key, gl_last_head(all), wanted)?
+}
+
+/// A review: comments on lines and files, and the vote. Each comment is sent once.
+pub fn gl_review(pen: Desk, review: core.Review) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    if review.notes.is_empty() && review.vote is .None {
+        fail core.WriteError.Plan(core.PlanError.NoChanges)
+    }
+    for n in review.notes.clone() { gl_check_note(n)? }
+    match review.vote.clone() {
+        .Some(v) => gl_check_vote(v)?,
+        .None => {}
+    }
+    let before = match review.before.clone() {
+        .Some(b) => b,
+        .None => core.ReviewReport {},
+    }
+    let id = review.pr.id
+    gl_open_active(pen.clone(), review.pr.clone())?
+    let all = same_push(pen.clone(), id, review.seen)?
+    let on_file = false
+    for n in review.notes.clone() {
+        match n.target.clone() {
+            core.NoteTarget.File(_) => on_file = true,
+            core.NoteTarget.Lines { .. } => on_file = true,
+            _ => {}
+        }
+    }
+    let changes: Option<Diff> = if on_file {
+        Option.Some(gl_w(try diff(pen.clone(), id, all, review.compared_from ?? 0, review.seen))?)
+    } else { Option.None }
+    // Every place is found before the first comment is sent.
+    let work: Vec<GlReady> = []
+    for note in review.notes.clone() {
+        let position: Option<std.json.Value> = match (note.target.clone(), changes) {
+            (core.NoteTarget.File(path), Option.Some(c)) => Option.Some(diff_on_file(c, path)?),
+            (core.NoteTarget.Lines { path, side, first, last, .. }, Option.Some(c)) => Option.Some(diff_on_lines(c, path, side, first, last)?),
+            _ => Option.None,
+        }
+        work.push(GlReady { note: note.clone(), body: no_commands(without_addresses(pen, note.text.trim())), position: position })
+    }
+    let notes = core.each(work, before.notes.clone(), { r => try gl_find_note(pen.clone(), id, r) }, { r => try gl_send_note(pen.clone(), id, r) })?
+    let vote: Option<core.Row<core.Vote>> = match review.vote.clone() {
+        .None => Option.None,
+        .Some(wanted) => Option.Some(gl_vote_row(pen, review.pr.clone(), review.seen, wanted, before.vote.clone(), notes.clone())),
+    }
+    core.Receipt.Review(core.ReviewReport { notes: notes, vote: vote })
+}
+
+/// The row of the vote in the report: done, not sent, or unsure or failed.
+pub fn gl_vote_row(pen: Desk, key: core.PrKey, seen: u32, wanted: core.Vote, old: Option<core.Row<core.Vote>>, notes: Vec<core.Row<u32>>) -> core.Row<core.Vote> needs { core.Web, std.tasks.Tasks } {
+    match old.clone() {
+        Option.Some(core.Row.Done(v)) => if v == wanted { return core.Row.Done(wanted) },
+        _ => {}
+    }
+    for n in notes.clone() {
+        if core.Row.done(n).is_none() { return core.Row.NotSent }
+    }
+    let r: Result<core.Vote, core.WriteError> = try gl_cast_after_push(pen, key, seen, wanted)
+    match r {
+        .Ok(v) => core.Row.Done(v),
+        .Err(e) => if core.WriteError.unsure(e.clone()) { core.Row.Unsure(e) } else { core.Row.Failed(e) },
+    }
+}
+
+/// A vote of your account, after the version that was read is still the last one.
+pub fn gl_vote(pen: Desk, key: core.PrKey, seen: u32, wanted: core.Vote) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    gl_check_vote(wanted)?
+    gl_open_active(pen.clone(), key.clone())?
+    let all = same_push(pen.clone(), key.id, seen)?
+    core.Receipt.Vote(gl_cast(pen, key.clone(), gl_last_head(all), wanted)?)
+}
+
+/// Resolves or reopens a thread of a merge request.
+pub fn gl_thread(pen: Desk, key: core.PrKey, id: u32, wanted: core.ThreadStatus) -> core.Receipt needs { core.Web, std.tasks.Tasks } fails { core.WriteError } {
+    let resolved = false
+    if wanted == core.ThreadStatus.Fixed || wanted == core.ThreadStatus.Closed {
+        resolved = true
+    } else if wanted == core.ThreadStatus.Active {
+        resolved = false
+    } else {
+        fail core.WriteError.Setup("a thread of GitLab is only open or resolved. Choose Active or Fixed.")
+    }
+    gl_open_any(pen.clone(), key.clone())?
+    let (found, name) = gl_discussion(pen.clone(), key.id, id)?
+    let open: Vec<std.json.Value> = []
+    for n in core.list_at(found.clone(), "notes") {
+        if core.bool_at(n.clone(), "resolvable") { open.push(n.clone()) }
+    }
+    if open.is_empty() { fail core.WriteError.Setup("this comment is not a thread that can be resolved.") }
+    let differs = false
+    for n in open { if core.bool_at(n.clone(), "resolved") != resolved { differs = true } }
+    if differs {
+        let flag_text = if resolved { "{\"resolved\":true}" } else { "{\"resolved\":false}" }
+        let body = std.json.Value.parse(flag_text) ?? std.json.Value.Null
+        let sent: Result<std.json.Value, core.AdoError> = try pen.rest.write(core.Method.Put, pen.at("/merge_requests/${key.id}/discussions/${name}"), Option.Some(body), "resolve the thread")
+        match sent {
+            .Ok(_) => {}
+            .Err(e) => fail core.WriteError.Ado(e),
+        }
+    }
+    core.Receipt.Thread(if resolved { core.ThreadStatus.Fixed } else { core.ThreadStatus.Active })
+}

@@ -1,0 +1,324 @@
+/// Edges from a node to itself: a port of `layout/layered/loops.rs` and of `self_loop` in `layout/connector.rs`.
+/// Each loop takes a free side of its node, extra loops stack outward, and the layout keeps room for them.
+namespace kit
+
+/// Where a loop is: its side on screen (0 right, 1 left, 2 top, 3 bottom), how far past the node it starts, and
+/// the distance from the node's centre to its outer rail.
+@derive(Copy)
+pub struct MmdLoop { pub side: u8, pub offset: f32, pub rail: f32 }
+
+/// The padding of a node in the axes of the layout: before it across, before it along, after it across, after it
+/// along.
+@derive(Copy)
+pub struct MmdPad { pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32 }
+
+priv struct MmdEntry {
+    edge: u64
+    node: u64
+    side: u8
+    /// The size of the label on screen; zero without one.
+    bw: f32
+    bh: f32
+    offset: f32
+    rail: f32
+    curve_cross: f32
+}
+
+const MMD_LOOP_OUT: f32 = 28.0
+const MMD_LOOP_CURVE: f32 = 26.0
+const MMD_LOOP_STACK: f32 = 10.0
+const MMD_LOOP_CLEAR: f32 = 4.0
+
+priv fn mmd_side_flat(side: u8) -> bool { side <= 1u8 }
+
+/// The face of a side in the layout: 0 before across, 1 before along, 2 after across, 3 after along.
+priv fn mmd_loop_face(side: u8, across: bool) -> u64 {
+    if side == 0u8 { return if across { 3 } else { 2 } }
+    if side == 1u8 { return if across { 1 } else { 0 } }
+    if side == 2u8 { return if across { 0 } else { 1 } }
+    if across { 2 } else { 3 }
+}
+
+priv fn mmd_loop_gap(side: u8) -> f32 { if mmd_side_flat(side) { 30.0 } else { 28.0 } }
+
+/// Half the distance between the two ends of a loop on `side` of a node of `w` by `h` on screen.
+pub fn mmd_loop_span(side: u8, w: f32, h: f32) -> f32 {
+    if mmd_side_flat(side) { h / 4.0 } else { std.f32.min(w / 4.0, 18.0) }
+}
+
+/// The centre of the label of a loop, for a node centred on `ctr` of `w` by `h` and a label of `bw` by `bh`.
+pub fn mmd_loop_label(ctr: ui.canvas.Pt, w: f32, h: f32, slot: kit.MmdLoop, bw: f32, bh: f32) -> ui.canvas.Pt {
+    let gap = mmd_loop_gap(slot.side)
+    if slot.side == 0u8 { return kit.mmd_pt(ctr.x + w / 2.0 + slot.offset + gap + bw / 2.0, ctr.y) }
+    if slot.side == 1u8 { return kit.mmd_pt(ctr.x - w / 2.0 - slot.offset - gap - bw / 2.0, ctr.y) }
+    if slot.side == 3u8 { return kit.mmd_pt(ctr.x, ctr.y + h / 2.0 + slot.offset + gap + bh / 2.0) }
+    kit.mmd_pt(ctr.x, ctr.y - h / 2.0 - slot.offset - gap - bh / 2.0)
+}
+
+/// How far the label reaches outward, and half its size across; nothing without a label.
+priv fn mmd_entry_out(e: MmdEntry) -> f32 { if mmd_side_flat(e.side) { e.bw } else { e.bh } }
+priv fn mmd_entry_half(e: MmdEntry) -> f32 { (if mmd_side_flat(e.side) { e.bh } else { e.bw }) / 2.0 }
+priv fn mmd_entry_reach(e: MmdEntry) -> f32 { e.offset + (if e.bw > 0.0 { mmd_loop_gap(e.side) + mmd_entry_out(e) } else { MMD_LOOP_OUT }) }
+
+/// A rect from `lo` to `hi` outward of `side`, and from `c0` to `c1` across it, round a node of half size `hw`, `hh`.
+priv fn mmd_loop_rect(side: u8, hw: f32, hh: f32, lo: f32, hi: f32, c0: f32, c1: f32) -> ui.Rect {
+    if side == 0u8 { return ui.Rect.new(hw + lo, c0, hi - lo, c1 - c0) }
+    if side == 1u8 { return ui.Rect.new(-hw - hi, c0, hi - lo, c1 - c0) }
+    if side == 3u8 { return ui.Rect.new(c0, hh + lo, c1 - c0, hi - lo) }
+    ui.Rect.new(c0, -hh - hi, c1 - c0, hi - lo)
+}
+
+priv fn mmd_curve_rect(e: MmdEntry, hw: f32, hh: f32) -> ui.Rect { mmd_loop_rect(e.side, hw, hh, 0.0, e.offset + MMD_LOOP_CURVE, -e.curve_cross, e.curve_cross) }
+
+priv fn mmd_label_rect(e: MmdEntry, hw: f32, hh: f32) -> ui.Rect {
+    let lo = e.offset + mmd_loop_gap(e.side)
+    let half = mmd_entry_half(e)
+    mmd_loop_rect(e.side, hw, hh, lo, lo + mmd_entry_out(e), -half, half)
+}
+
+priv fn mmd_rects_touch(a: ui.Rect, b: ui.Rect, gap: f32) -> bool {
+    a.x < b.x + b.w + gap - 0.001 && a.x + a.w > b.x - gap + 0.001 && a.y < b.y + b.h + gap - 0.001 && a.y + a.h > b.y - gap + 0.001
+}
+
+priv fn mmd_shift_past(side: u8, r: ui.Rect, obs: ui.Rect, gap: f32) -> f32 {
+    if side == 0u8 { return obs.x + obs.w + gap - r.x }
+    if side == 1u8 { return r.x + r.w - (obs.x - gap) }
+    if side == 3u8 { return obs.y + obs.h + gap - r.y }
+    r.y + r.h - (obs.y - gap)
+}
+
+/// Pushes the loops of one node outward until no labels or curves overlap and each stacked loop is past the one
+/// inside it.
+priv fn mmd_relax(mut list: Vec<MmdEntry>, mine: [u64], hw: f32, hh: f32) {
+    let passes = std.num.min(mine.len() * 4 + 8, 64)
+    for _pass in 0..passes {
+        let changed = false
+        for i in 0..mine.len() {
+            let a = mine[i]
+            for j in i + 1..mine.len() {
+                let b = mine[j]
+                if list[a].side == list[b].side {
+                    let need = mmd_entry_reach(list[a]) + MMD_LOOP_STACK
+                    if list[b].offset < need - 0.001 {
+                        list[b].offset = need
+                        changed = true
+                    }
+                    continue
+                }
+                if mmd_side_flat(list[a].side) == mmd_side_flat(list[b].side) { continue }
+                if list[a].bw > 0.0 && list[b].bw > 0.0 {
+                    let la = mmd_label_rect(list[a], hw, hh)
+                    let lb = mmd_label_rect(list[b], hw, hh)
+                    if mmd_rects_touch(la, lb, MMD_LOOP_CLEAR) {
+                        let da = mmd_shift_past(list[a].side, la, lb, MMD_LOOP_CLEAR)
+                        let db = mmd_shift_past(list[b].side, lb, la, MMD_LOOP_CLEAR)
+                        if da < db { list[a].offset = list[a].offset + da } else { list[b].offset = list[b].offset + db }
+                        changed = true
+                    }
+                }
+                let ca = mmd_curve_rect(list[a], hw, hh)
+                if list[b].bw > 0.0 {
+                    let lb = mmd_label_rect(list[b], hw, hh)
+                    if mmd_rects_touch(ca, lb, MMD_LOOP_CLEAR) {
+                        list[b].offset = list[b].offset + mmd_shift_past(list[b].side, lb, ca, MMD_LOOP_CLEAR)
+                        changed = true
+                    }
+                }
+                let cb = mmd_curve_rect(list[b], hw, hh)
+                if list[a].bw > 0.0 {
+                    let la = mmd_label_rect(list[a], hw, hh)
+                    if mmd_rects_touch(la, cb, MMD_LOOP_CLEAR) {
+                        list[a].offset = list[a].offset + mmd_shift_past(list[a].side, la, cb, MMD_LOOP_CLEAR)
+                        changed = true
+                    }
+                }
+            }
+        }
+        if !changed { break }
+    }
+}
+
+/// What the layout knows of each node when loops are placed: its size in the axes of the layout, its rank, its
+/// place in the rank, the length of that rank, and whether a subgraph title is before it on either axis.
+pub struct MmdSeat { pub w: f32, pub h: f32, pub rank: u64, pub pos: u64, pub row: u64, pub lead_x: bool, pub lead_y: bool }
+
+/// The loop of each edge, and the padding of each node. Both are empty without an edge from a node to itself.
+pub struct MmdLoops { pub slots: Vec<Option<kit.MmdLoop>>, pub pads: Vec<kit.MmdPad> }
+
+/// `links` are the edges as given, their label sizes in the axes of the layout; `ranked` as the ranks took them.
+pub fn mmd_loops(seats: [kit.MmdSeat], links: [kit.MmdLink2], ranked_from: [u64], ranked_to: [u64], ranks: u64, across: bool, flip: bool) -> kit.MmdLoops {
+    let slots: Vec<Option<kit.MmdLoop>> = Vec.new()
+    let pads: Vec<kit.MmdPad> = Vec.new()
+    let any = false
+    for i in 0..links.len() { if links[i].from == links[i].to { any = true } }
+    if !any { return kit.MmdLoops { slots, pads } }
+    let n = seats.len()
+    // The edges that meet each face, the loops taken on each side, and how far and wide they are.
+    let ports: Vec<u64> = Vec.filled(n * 4, 0)
+    for i in 0..links.len() {
+        if links[i].from == links[i].to { continue }
+        ports[ranked_from[i] * 4 + 3] = ports[ranked_from[i] * 4 + 3] + 1
+        ports[ranked_to[i] * 4 + 1] = ports[ranked_to[i] * 4 + 1] + 1
+    }
+    let count: Vec<u64> = Vec.filled(n * 4, 0)
+    let extent: Vec<f32> = Vec.filled(n * 4, 0.0)
+    let cross: Vec<f32> = Vec.filled(n * 4, 0.0)
+    let list: Vec<MmdEntry> = Vec.new()
+    for i in 0..links.len() {
+        slots.push(.None)
+        if links[i].from != links[i].to { continue }
+        let v = links[i].from
+        let crowded: Vec<u64> = Vec.new()
+        crowded.push(if seats[v].pos > 0 || seats[v].lead_x { 1 } else { 0 })
+        crowded.push(if seats[v].rank > 0 || seats[v].lead_y { 1 } else { 0 })
+        crowded.push(if seats[v].pos + 1 < seats[v].row { 1 } else { 0 })
+        crowded.push(if seats[v].rank + 1 < ranks { 1 } else { 0 })
+        let prefs: [u8] = if across && flip { [1u8, 0u8, 2u8, 3u8] } else { [0u8, 1u8, 2u8, 3u8] }
+        // The side with the fewest edges, then the fewest loops, then the fewest neighbours.
+        let side = prefs[0]
+        let best: u64 = 1000000000000
+        for k in 0..4u64 {
+            let s = prefs[k]
+            let face = mmd_loop_face(s, across)
+            let score = ports[v * 4 + face] * 100000000 + count[v * 4 + s.to_u64()] * 100000 + crowded[face] * 100 + k
+            if score < best {
+                best = score
+                side = s
+            }
+        }
+        let at = v * 4 + side.to_u64()
+        let w = if across { seats[v].h } else { seats[v].w }
+        let h = if across { seats[v].w } else { seats[v].h }
+        let span = kit.mmd_loop_span(side, w, h)
+        let offset: f32 = 0.0
+        let rail = span + 4.0
+        let curve_cross = span + 5.0
+        if count[at] > 0 {
+            rail = cross[at] + 8.0
+            curve_cross = rail
+            offset = extent[at] + MMD_LOOP_STACK
+        }
+        let bw = if across { links[i].lh } else { links[i].lw }
+        let bh = if across { links[i].lw } else { links[i].lh }
+        let entry = MmdEntry { edge: i, node: v, side, bw, bh, offset, rail, curve_cross }
+        count[at] = count[at] + 1
+        extent[at] = mmd_entry_reach(entry)
+        cross[at] = std.f32.max(entry.curve_cross, mmd_entry_half(entry))
+        list.push(entry)
+    }
+    for v in 0..n {
+        pads.push(kit.MmdPad { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 })
+        let mine: Vec<u64> = Vec.new()
+        for k in 0..list.len() { if list[k].node == v { mine.push(k) } }
+        if mine.len() == 0 { continue }
+        let w = if across { seats[v].h } else { seats[v].w }
+        let h = if across { seats[v].w } else { seats[v].h }
+        if mine.len() > 1 { mmd_relax(mut list, mine, w / 2.0, h / 2.0) }
+        let room: Vec<f32> = Vec.filled(4, 0.0)
+        for m in 0..mine.len() {
+            let k = mine[m]
+            let side = list[k].side
+            let node_half = if mmd_side_flat(side) { h / 2.0 } else { w / 2.0 }
+            let overhang = std.f32.max(std.f32.max(list[k].curve_cross, mmd_entry_half(list[k])) - node_half, 0.0)
+            let face = mmd_loop_face(side, across)
+            room[face] = std.f32.max(room[face], mmd_entry_reach(list[k]))
+            room[(face + 1) % 4] = std.f32.max(room[(face + 1) % 4], overhang)
+            room[(face + 3) % 4] = std.f32.max(room[(face + 3) % 4], overhang)
+            slots[list[k].edge] = .Some(kit.MmdLoop { side, offset: list[k].offset, rail: list[k].rail })
+        }
+        pads[v] = kit.MmdPad { x0: room[0], y0: room[1], x1: room[2], y1: room[3] }
+    }
+    kit.MmdLoops { slots, pads }
+}
+
+/// Where the outline of a node is on `side`, at `cross` along that side.
+priv fn mmd_outline_at(line: [ui.canvas.Pt], side: u8, cross: f32, fallback: f32) -> f32 {
+    let flat = mmd_side_flat(side)
+    let sign: f32 = if side == 0u8 || side == 3u8 { 1.0 } else { -1.0 }
+    let found = false
+    let best: f32 = fallback
+    for i in 0..line.len() {
+        let a = line[i]
+        let b = line[(i + 1) % line.len()]
+        let ac = if flat { a.y } else { a.x }
+        let bc = if flat { b.y } else { b.x }
+        if (ac - cross) * (bc - cross) > 0.0 || std.f32.abs(ac - bc) < 0.0001 { continue }
+        let ao = if flat { a.x } else { a.y }
+        let bo = if flat { b.x } else { b.y }
+        let val = ao + (bo - ao) * (cross - ac) / (bc - ac)
+        if !found || (val - best) * sign > 0.0 {
+            best = val
+            found = true
+        }
+    }
+    best
+}
+
+priv fn mmd_toward(from: ui.canvas.Pt, to: ui.canvas.Pt) -> ui.canvas.Pt {
+    let d = std.f32.max(kit.mmd_dist(from, to), 0.0001)
+    kit.mmd_pt((to.x - from.x) / d, (to.y - from.y) / d)
+}
+
+priv fn mmd_push_cubic(mut out: Vec<ui.canvas.Pt>, a: ui.canvas.Pt, c1: ui.canvas.Pt, c2: ui.canvas.Pt, b: ui.canvas.Pt) {
+    let len = kit.mmd_dist(a, c1) + kit.mmd_dist(c1, c2) + kit.mmd_dist(c2, b)
+    let steps = std.f32.clamp(std.f32.ceil(len / 4.0), 2.0, 48.0).to_u64()
+    for s in 1..steps + 1 { out.push(kit.mmd_bezier(a, c1, c2, b, s.to_f32() / steps.to_f32())) }
+}
+
+/// A point `out` past the side of the node and `cross` along it.
+priv fn mmd_loop_pt(ctr: ui.canvas.Pt, edge: f32, side: u8, out: f32, cross: f32) -> ui.canvas.Pt {
+    let sign: f32 = if side == 0u8 || side == 3u8 { 1.0 } else { -1.0 }
+    if mmd_side_flat(side) { kit.mmd_pt(edge + sign * out, ctr.y + cross) } else { kit.mmd_pt(ctr.x + cross, edge + sign * out) }
+}
+
+/// The curve of a loop on screen round a node of `w` by `h` with the outline `line`: the curve, the tips of its
+/// two ends and the ways they point.
+pub fn mmd_loop_route(ctr: ui.canvas.Pt, w: f32, h: f32, line: [ui.canvas.Pt], slot: kit.MmdLoop, inset_start: f32, inset_end: f32) -> kit.MmdRoute {
+    let side = slot.side
+    let flat = mmd_side_flat(side)
+    let span = kit.mmd_loop_span(side, w, h)
+    let sign: f32 = if side == 0u8 || side == 3u8 { 1.0 } else { -1.0 }
+    let edge = if flat { ctr.x + sign * w / 2.0 } else { ctr.y + sign * h / 2.0 }
+    let mid = if flat { ctr.y } else { ctr.x }
+    let first = mmd_outline_at(line, side, mid - span, edge)
+    let second = mmd_outline_at(line, side, mid + span, edge)
+    let a = if flat { kit.mmd_pt(first, ctr.y - span) } else { kit.mmd_pt(ctr.x - span, first) }
+    let b = if flat { kit.mmd_pt(second, ctr.y + span) } else { kit.mmd_pt(ctr.x + span, second) }
+    if slot.offset == 0.0 {
+        let path: Vec<ui.canvas.Pt> = Vec.new()
+        path.push(a)
+        path.push(mmd_loop_pt(ctr, edge, side, 18.0, -span - 4.0))
+        path.push(mmd_loop_pt(ctr, edge, side, 26.0, 0.0))
+        path.push(mmd_loop_pt(ctr, edge, side, 18.0, span + 4.0))
+        path.push(b)
+        let dir_start = mmd_toward(path[1], path[0])
+        let dir_end = mmd_toward(path[3], path[4])
+        path[0] = kit.mmd_pt(a.x - dir_start.x * inset_start, a.y - dir_start.y * inset_start)
+        path[4] = kit.mmd_pt(b.x - dir_end.x * inset_end, b.y - dir_end.y * inset_end)
+        return kit.MmdRoute { curve: kit.mmd_smooth(path), tip_start: a, tip_end: b, dir_start, dir_end, label: .None }
+    }
+    let tip = slot.offset + 26.0
+    let knee: f32 = 14.0
+    let r = std.f32.min(std.f32.min(slot.rail, 12.0), std.f32.max(tip - knee, 0.0))
+    let reach = std.f32.min(tip - r, 22.0)
+    let k0 = mmd_loop_pt(ctr, edge, side, knee, -slot.rail)
+    let k1 = mmd_loop_pt(ctr, edge, side, knee, slot.rail)
+    let f0 = mmd_loop_pt(ctr, edge, side, reach, -slot.rail)
+    let f1 = mmd_loop_pt(ctr, edge, side, reach, slot.rail)
+    let dir_start = mmd_toward(k0, a)
+    let dir_end = mmd_toward(k1, b)
+    let start = kit.mmd_pt(a.x - dir_start.x * inset_start, a.y - dir_start.y * inset_start)
+    let end = kit.mmd_pt(b.x - dir_end.x * inset_end, b.y - dir_end.y * inset_end)
+    let t0 = mmd_loop_pt(ctr, edge, side, tip - r, -slot.rail)
+    let apex = mmd_loop_pt(ctr, edge, side, tip, 0.0)
+    let t1 = mmd_loop_pt(ctr, edge, side, tip - r, slot.rail)
+    let curve: Vec<ui.canvas.Pt> = Vec.new()
+    curve.push(start)
+    mmd_push_cubic(mut curve, start, k0, k0, f0)
+    if tip - r > reach { curve.push(t0) }
+    mmd_push_cubic(mut curve, t0, mmd_loop_pt(ctr, edge, side, tip, -slot.rail), mmd_loop_pt(ctr, edge, side, tip, -r), apex)
+    mmd_push_cubic(mut curve, apex, mmd_loop_pt(ctr, edge, side, tip, r), mmd_loop_pt(ctr, edge, side, tip, slot.rail), t1)
+    if tip - r > reach { curve.push(f1) }
+    mmd_push_cubic(mut curve, f1, k1, k1, end)
+    kit.MmdRoute { curve, tip_start: a, tip_end: b, dir_start, dir_end, label: .None }
+}

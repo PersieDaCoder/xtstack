@@ -1,0 +1,242 @@
+/// Reads the state of a run from what its holder and xt-build report. It does not use the text of the agent.
+///
+/// Claude Code reports its state to the terminal. agy can do it too. Codex and dsh do not, so for them
+/// only the process tells something: that the agent is open, or how it exited.
+namespace core
+
+/// The text at a path of a JSON reply, or nothing.
+priv fn run_text(v: std.json.Value, path: str) -> Option<str> {
+    let .Some(found) = value_at(v, path) else { return .None }
+    found.as_str()
+}
+
+/// The whole number at a path of a JSON reply, or nothing.
+priv fn run_number(v: std.json.Value, path: str) -> Option<i64> {
+    let .Some(found) = value_at(v, path) else { return .None }
+    found.as_i64()
+}
+
+/// The number at a path of a JSON reply, or nothing.
+priv fn run_float(v: std.json.Value, path: str) -> Option<f64> {
+    let .Some(found) = value_at(v, path) else { return .None }
+    found.as_f64()
+}
+
+/// The part of `text` before the first `sep`: all of it without one.
+priv fn run_seg_first(text: str, sep: str) -> str {
+    let parts = text.split(sep)
+    if parts.is_empty() { "" } else { parts[0].clone() }
+}
+
+/// The part of `text` after the last `sep`: all of it without one.
+priv fn run_seg_last(text: str, sep: str) -> str {
+    let parts = text.split(sep)
+    if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// The part of `text` at `index` between `sep`s.
+priv fn run_seg_at(text: str, sep: str, index: u64) -> Option<str> {
+    let parts = text.split(sep)
+    if index < parts.len() { .Some(parts[index].clone()) } else { .None }
+}
+
+/// The text after the last `mark`, or nothing when there is no `mark`.
+priv fn run_seg_after_last(text: str, mark: str) -> Option<str> {
+    let parts = text.split(mark)
+    if parts.len() < 2 { .None } else { .Some(parts[parts.len() - 1].clone()) }
+}
+
+/// A record names its program with `app`, or else by the process that it belongs to.
+priv fn run_reported_by(record: std.json.Value, agent: RunAgent) -> bool {
+    match run_text(record.clone(), "app") {
+        .Some(app) => run_app_is(agent, app),
+        .None => run_text(record, "owner/name") == .Some(RunAgent.command(agent)),
+    }
+}
+
+priv fn run_app_is(agent: RunAgent, app: str) -> bool {
+    match agent {
+        .ClaudeCode => app == "claude-code",
+        .Codex => app == "codex",
+        .Agy => app == "agy" || app == "antigravity" || app == "antigravity-cli",
+        .Dsh => app == "dsh",
+    }
+}
+
+/// The agent can run under node, so the script counts too: `codex.js`, or a file of the package.
+priv fn run_is_agent(process: std.json.Value, agent: RunAgent) -> bool {
+    let command = RunAgent.command(agent)
+    if run_text(process.clone(), "script") is .Some(path) {
+        if run_script_is(path, command) {
+            return true
+        }
+    }
+    for field in ["argv0", "invoked_path", "path"] {
+        if run_text(process, field) is .Some(path) {
+            if run_seg_last(path, "/") == command {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True for a script of the agent: `codex.js`, or `node_modules/codex/...`, or `node_modules/@scope/codex/...`.
+priv fn run_script_is(path: str, command: str) -> bool {
+    let file = run_seg_last(path, "/")
+    let package = run_seg_after_last(path, "node_modules/") ?? ""
+    let named = if package.starts_with("@") { run_seg_at(package, "/", 1) == .Some(command.clone()) } else { run_seg_first(package, "/") == command.clone() }
+    run_seg_first(file, ".") == command.clone() || named
+}
+
+/// The agent is the program of the foreground process, or of one of its parents.
+priv fn run_any_agent(processes: Vec<std.json.Value>, agent: RunAgent) -> bool {
+    for p in processes {
+        if run_is_agent(p, agent) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_foreground_is_agent(process: std.json.Value, agent: RunAgent) -> bool {
+    if value_at(process, "foreground") is .Some(fg) {
+        return run_is_agent(fg.to_owned(), agent)
+    }
+    false
+}
+
+priv fn run_exited(agent: RunAgent, code: i64) -> RunState {
+    if agent.stays_open() {
+        .Ended
+    } else if code == 0 {
+        .Finished
+    } else {
+        .Broken
+    }
+}
+
+priv fn run_wait_of(kind: Option<str>) -> Wait {
+    match kind {
+        .Some("permission") => .Permission,
+        .Some("question") => .Question,
+        .Some("auth") => .SignIn,
+        _ => .Other,
+    }
+}
+
+/// `record` is what the agent said with the Program Status Protocol.
+priv fn run_said(record: std.json.Value, seen: bool, late: bool) -> RunState {
+    match run_text(record.clone(), "state") {
+        .Some("working") => .Working,
+        .Some("blocked") => .NeedsYou(run_wait_of(run_text(record.clone(), "kind"))),
+        .Some("error") => .Failed,
+        // A short answer can end between two looks.
+        _ => if seen || late { .YourTurn } else { .Starting },
+    }
+}
+
+/// The state in Rex. `status` is the reply of `program_status`, `process` the reply of `process`.
+/// `seen`: the agent worked in this terminal before. `late`: a start takes less time than this run is open.
+pub fn state_of(agent: RunAgent, status: std.json.Value, process: std.json.Value, seen: bool, late: bool) -> RunState {
+    if run_number(process.clone(), "last_exit/exit_code") is .Some(code) {
+        return run_exited(agent, code)
+    }
+    for record in list_at(status, "records") {
+        let unnamed = match run_text(record.clone(), "id") {
+            .None => true,
+            .Some(id) => id.is_empty(),
+        }
+        if unnamed && run_reported_by(record.clone(), agent) {
+            return run_said(record, seen, late)
+        }
+    }
+    let running = run_foreground_is_agent(process.clone(), agent) || run_any_agent(list_at(process.clone(), "ancestors"), agent)
+    if running {
+        // Claude Code always reports. If it does not, it asks something first, such as if it may
+        // trust the folder.
+        if agent != .ClaudeCode {
+            return .Running
+        }
+        if seen {
+            return .Working
+        }
+        if late {
+            return .NeedsYou(.Other)
+        }
+        return .Starting
+    }
+    // The login shell of the session runs before the agent.
+    if seen || late { .Ended } else { .Starting }
+}
+
+/// The state in `hc`. `terminal` is the reply of `hc get`. The agent is the program of the terminal, so
+/// there is no shell around it and the record needs no check of its name.
+pub fn state_in_hc(agent: RunAgent, terminal: std.json.Value, seen: bool, late: bool) -> RunState {
+    if run_text(terminal.clone(), "state") == .Some("finished") {
+        if run_text(terminal.clone(), "reason") == .Some("killed") {
+            // The user ended it, such as with its pane in Herdr.
+            return .Closed
+        }
+        if run_number(terminal.clone(), "exit_code") is .Some(code) {
+            return run_exited(agent, code)
+        }
+        // A signal or a restart ended it.
+        return run_exited(agent, -1)
+    }
+    if value_at(terminal.clone(), "status") is .Some(status) {
+        if status.is_object() {
+            return run_said(status.to_owned(), seen, late)
+        }
+    }
+    // No agent was seen in `hc`, so one that says nothing is only known to be open.
+    if run_text(terminal.clone(), "reason") == .Some("spawn_pending") || (agent == .ClaudeCode && !seen && !late) {
+        return .Starting
+    }
+    .Running
+}
+
+/// The newest step in the step file of xt-build. Steps of an older run of the same item do not count.
+pub fn step_of(marks: std.json.Value, since: i64) -> Option<str> {
+    let .Some(steps) = value_at(marks, "steps") else { return .None }
+    if !steps.is_object() {
+        return .None
+    }
+    let all = steps.to_owned()
+    let best: Option<(i64, str)> = .None
+    match all {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let step = keys[i].clone()
+                for event in list_at(values[i].clone(), "events") {
+                    if run_float(event, "at") is .Some(at) {
+                        let ms = (at * 1000.0).to_i64()
+                        if ms >= since {
+                            let better = match best {
+                                .None => true,
+                                .Some((best_ms, best_step)) => ms > best_ms || (ms == best_ms && step > best_step),
+                            }
+                            if better {
+                                best = .Some((ms, step.clone()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    match best {
+        .Some((_, step)) => .Some(step),
+        .None => .None,
+    }
+}
+
+/// True for the step file of this work item: `123-some-title.json`.
+pub fn is_step_file(name: str, id: u32) -> bool {
+    if !name.ends_with(".json") {
+        return false
+    }
+    let stem = name[0..name.len() - 5].clone()
+    run_seg_first(stem, "-") == "$id"
+}

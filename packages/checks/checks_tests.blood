@@ -1,0 +1,103 @@
+namespace checks
+
+// The checks find each kind of break in a small made-up source, and stay silent on the right form of it.
+
+priv fn source(path: str, text: str) -> Source { Source { path: path.clone(), text: text.clone() } }
+
+priv fn rules_in(text: str) -> Vec<str> { find_breaks([source("gui/a.blood", text)]).map({ f => "${f.line} ${f.rule}" }) }
+
+/// A function of `lines` lines that are all different.
+priv fn long_function(name: str, lines: u64) -> str {
+    let out = "pub fn $name(a: u64) -> u64 {\n"
+    for i in 0..lines { out.push("    let step_$i = a * ${i + 2} + other_$i(a)\n") }
+    out.push("}\n")
+    out
+}
+
+test "the same code in two files is a copy, with its two places" {
+    let report = find_copies([source("a.blood", long_function("one", 9)), source("b.blood", "\n\n${long_function("two", 9)}")])
+    assert report.copies.len() == 2
+    assert report.copies[0].path == "a.blood" && report.copies[0].other == "b.blood"
+    assert report.copies[0].from == 1 && report.copies[0].to == 11 && report.copies[0].other_from == 3
+    assert report.copied > 2 * COPY_TOKENS
+}
+
+test "another layout and other comments do not hide a copy" {
+    let spaced = long_function("one", 9).replace("    let", "  // a note\n\n        let").replace(" + ", "\n            + ")
+    assert find_copies([source("a.blood", long_function("one", 9)), source("b.blood", spaced)]).copies.len() == 2
+}
+
+test "a short row of equal tokens, and a table of equal rows, are no copies" {
+    assert find_copies([source("a.blood", long_function("one", 3)), source("b.blood", long_function("two", 3))]).copies.is_empty()
+    let table = "pub const ROWS: [u64; 20] = [\n"
+    for _ in 0..20 { table.push("    7, 7,\n") }
+    assert find_copies([source("a.blood", "$table]\n")]).copies.is_empty()
+}
+
+test "a copy inside one file is found" {
+    let both = "${long_function("one", 9)}${long_function("two", 9)}"
+    assert find_copies([source("a.blood", both)]).copies.len() == 2
+}
+
+test "the name of a package in a text is found, in code it is not" {
+    assert rules_in("let q = \"fragment Pull on core.PullRequest{\"") == ["1 package_in_text"]
+    assert rules_in("let q = \"fragment Pull on PullRequest{ score.Total }\"\nlet p = core.PullRequest {}").is_empty()
+    assert rules_in("let q = \"see $${core.Name.of(x)} now\"").is_empty()
+}
+
+test "a cut at a fixed byte is found, a safe one is not" {
+    assert rules_in("let a = text[i..i + 1]\nlet b = text[0..10]") == ["1 byte_cut", "2 byte_cut"]
+    assert rules_in("let a = text[0..text.floor_char_boundary(10)]\nlet b = text[i..end]").is_empty()
+    assert rules_in("let a = hex[0..8] // allow byte_cut: hex digits").is_empty()
+    assert rules_in("let a = \"$${name[0..1].upper()} x\"") == ["1 byte_cut"]
+}
+
+test "a function that does nothing and a part that is not ported are found" {
+    assert rules_in("pub fn App.tick_shots(mut s: App) {}\n// Not ported yet: the rows") == ["1 empty_function", "2 not_ported"]
+}
+
+test "words of macOS are found when no system is asked" {
+    assert rules_in("let a = \"Press Cmd+K\"") == ["1 mac_words"]
+    assert rules_in("let a = if std.os.target() is .MacOs { \"Cmd+K\" } else { \"Ctrl+K\" }").is_empty()
+}
+
+test "a message that is handled but never sent is found" {
+    let text = "pub enum ListMsg {\n    Open { id: u32 }\n    Close, Drop(u32)\n}\nfn on(m: ListMsg) {\n    match m {\n        .Open { id } => go(id),\n        .Close | .Drop(_) => stop(),\n    }\n    if m is .Drop(n) { stop() }\n    send(.Open { id: 4 })\n    send(ListMsg.Close)\n}\n"
+    assert rules_in(text) == ["3 unsent_message"]
+    let found = find_breaks([source("gui/a.blood", text)])
+    assert found[0].message == "nothing sends ListMsg.Drop"
+}
+
+test "a message that only a test sends is not sent" {
+    let app = source("gui/a.blood", "pub enum ListMsg { Open }\n")
+    assert find_breaks([app, source("gui/a_tests.blood", "send(ListMsg.Open)\n")]).len() == 1
+}
+
+test "the lint report gives its warnings, the dead code, and the code that only tests use" {
+    let report = "{\"findings\":[{\"rule\":\"silent_catch\",\"severity\":\"warning\",\"message\":\"lost\",\"span\":{\"file\":\"gui/a.blood\",\"line\":2}},{\"rule\":\"needless_clone\",\"severity\":\"advice\",\"message\":\"m\",\"span\":{\"file\":\"gui/a.blood\",\"line\":1}}],\"dead\":{\"dead\":[{\"name\":\"gui.gone\",\"file\":\"gui/a.blood\",\"line\":3}],\"test_only\":[{\"name\":\"gui.App.edit_folder\",\"file\":\"gui/a.blood\",\"line\":4},{\"name\":\"gui.App.demo\",\"file\":\"gui/a.blood\",\"line\":5},{\"name\":\"gui.Page\",\"file\":\"gui/a_tests.blood\",\"line\":1}]}}"
+    let files = [source("gui/a.blood", "1\n2\n3\n4\n5 // allow only_tests: the state that tests start from\n"), source("gui/a_tests.blood", "1\n")]
+    let found = lint_breaks(report, files)?
+    assert found.map({ f => "${f.line} ${f.rule}" }) == ["2 silent_catch", "3 dead", "4 only_tests"]
+}
+
+test "a report that is not complete is an error, not a pass" {
+    assert (try lint_breaks("no json", [])) is .Err(_)
+    assert (try lint_breaks("{\"findings\":[]}", [])) is .Err(_)
+}
+
+test "a file that is too long is found, also a test, and one at the limit is not" {
+    let found = find_breaks([source("gui/a.blood", "// x\n".repeat(900)), source("gui/b_tests.blood", "// x\n".repeat(901))])
+    assert found.map({ f => "${f.path} ${f.rule}" }) == ["gui/b_tests.blood long_file"]
+}
+
+test "two files with one name are found, with the place of the other" {
+    let found = find_breaks([source("gui/a.blood", ""), source("kit/b.blood", ""), source("kit/a.blood", "")])
+    assert found.len() == 1
+    assert found[0].path == "kit/a.blood" && found[0].rule == "same_file_name" && found[0].message.starts_with("gui/a.blood")
+}
+
+test "only the files that were asked for are in the scope, and with none each file is" {
+    assert in_scope("gui/a.blood", [])
+    assert in_scope("gui/a.blood", ["kit/b.blood", "gui/a.blood"])
+    assert !in_scope("gui/a.blood", ["kit/b.blood"])
+}

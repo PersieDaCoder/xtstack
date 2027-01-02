@@ -1,0 +1,671 @@
+/// The fields and operators the rows of the app know, the query text (written and read back), and the rule that decides
+/// whether a work item matches a query.
+namespace core
+
+@derive(Eq, Copy)
+pub enum FieldKind {
+    Text,
+    Choice,
+    Person,
+    Path,
+    Number,
+    Date,
+}
+
+@derive(Eq)
+pub struct FieldDef {
+    pub label: str
+    pub reference: str
+    pub kind: FieldKind
+}
+
+@derive(Eq, Copy)
+pub enum Op {
+    Is,
+    IsNot,
+    Contains,
+    NotContains,
+    Under,
+    NotUnder,
+    In,
+    NotIn,
+    Greater,
+    AtLeast,
+    Less,
+    AtMost,
+    Empty,
+    NotEmpty,
+}
+
+@derive(Eq)
+pub struct Clause {
+    pub or: bool
+    pub grouped: bool
+    pub field: str
+    pub op: Op
+    pub value: str
+}
+
+@derive(Eq)
+pub struct WiqlQuery {
+    pub tree: bool
+    pub columns: Vec<str>
+    pub clauses: Vec<Clause>
+    pub order: Vec<(str, bool)>
+}
+
+pub struct WiqlContext {
+    pub me: Vec<str>
+    pub project: str
+    pub iteration: str
+    pub today: Day
+}
+
+/// The signs the query text may use.
+pub const WIQL_SIGNS: str = "<> >= <= != = < > ( ) , ."
+
+/// The link type that a tree query follows (parent to child).
+pub const WIQL_CHILDREN: str = "System.LinkTypes.Hierarchy-Forward"
+
+priv fn wiql_def(label: str, reference: str, kind: FieldKind) -> FieldDef {
+    FieldDef { label: label.clone(), reference: reference.clone(), kind }
+}
+
+/// The fields the app knows, in the order of the field list.
+pub fn wiql_fields() -> Vec<FieldDef> {
+    let out: Vec<FieldDef> = []
+    out.push(wiql_def("ID", "System.Id", .Number))
+    out.push(wiql_def("Type", "System.WorkItemType", .Choice))
+    out.push(wiql_def("Title", "System.Title", .Text))
+    out.push(wiql_def("State", "System.State", .Choice))
+    out.push(wiql_def("Assigned to", "System.AssignedTo", .Person))
+    out.push(wiql_def("Project", "System.TeamProject", .Choice))
+    out.push(wiql_def("Sprint", "System.IterationPath", .Path))
+    out.push(wiql_def("Area", "System.AreaPath", .Path))
+    out.push(wiql_def("Tags", "System.Tags", .Text))
+    out.push(wiql_def("Priority", "Microsoft.VSTS.Common.Priority", .Number))
+    out.push(wiql_def("Remaining", "Microsoft.VSTS.Scheduling.RemainingWork", .Number))
+    out.push(wiql_def("Estimate", "Microsoft.VSTS.Scheduling.OriginalEstimate", .Number))
+    out.push(wiql_def("Start date", "Microsoft.VSTS.Scheduling.StartDate", .Date))
+    out.push(wiql_def("Finish date", "Microsoft.VSTS.Scheduling.FinishDate", .Date))
+    out.push(wiql_def("Changed", "System.ChangedDate", .Date))
+    out.push(wiql_def("Created", "System.CreatedDate", .Date))
+    out
+}
+
+/// The field with this reference (ASCII case does not count), or none.
+pub fn wiql_field(reference: str) -> Option<FieldDef> {
+    for f in wiql_fields() {
+        if same_text(f.reference.clone(), reference) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// The field's reference when it is a known field, else the name as it was typed.
+priv fn wiql_known(name: str) -> str {
+    match wiql_field(name) {
+        .Some(f) => f.reference,
+        .None => name,
+    }
+}
+
+pub fn Op.label(op: Op) -> str {
+    match op {
+        .Is => "is",
+        .IsNot => "is not",
+        .Contains => "contains",
+        .NotContains => "does not contain",
+        .Under => "under",
+        .NotUnder => "not under",
+        .In => "in list",
+        .NotIn => "not in list",
+        .Greater => ">",
+        .AtLeast => ">=",
+        .Less => "<",
+        .AtMost => "<=",
+        .Empty => "is empty",
+        .NotEmpty => "is not empty",
+    }
+}
+
+/// The operator as the query text writes it.
+pub fn Op.symbol(op: Op) -> str {
+    match op {
+        .Is => "=",
+        .IsNot => "<>",
+        .Contains => "CONTAINS",
+        .NotContains => "NOT CONTAINS",
+        .Under => "UNDER",
+        .NotUnder => "NOT UNDER",
+        .In => "IN",
+        .NotIn => "NOT IN",
+        .Greater => ">",
+        .AtLeast => ">=",
+        .Less => "<",
+        .AtMost => "<=",
+        .Empty => "IS EMPTY",
+        .NotEmpty => "IS NOT EMPTY",
+    }
+}
+
+pub fn Op.takes_value(op: Op) -> bool {
+    match op {
+        .Empty | .NotEmpty => false,
+        _ => true,
+    }
+}
+
+/// The operators that make sense for a kind of field.
+pub fn Op.for_kind(kind: FieldKind) -> Vec<Op> {
+    match kind {
+        .Text => [.Contains, .NotContains, .Is, .IsNot],
+        .Choice => [.Is, .IsNot, .In, .NotIn],
+        .Person => [.Is, .IsNot, .In, .NotIn],
+        .Path => [.Under, .NotUnder, .Is, .IsNot],
+        .Number | .Date => [.Is, .IsNot, .Greater, .AtLeast, .Less, .AtMost],
+    }
+}
+
+pub fn Clause.new(field: str, op: Op, value: str) -> Clause {
+    Clause { or: false, grouped: false, field: field.clone(), op, value: value.clone() }
+}
+
+priv fn wiql_blank_clause() -> Clause {
+    Clause { or: false, grouped: false, field: "", op: .Is, value: "" }
+}
+
+priv fn wiql_parses_f64(text: str) -> bool {
+    let parsed: Option<f64> = try std.num.parse_f64(text)
+    parsed is .Some(_)
+}
+
+/// A value as the query text writes it: numbers and macros plain, text in single quotes.
+priv fn wiql_literal(value: str, kind: FieldKind) -> str {
+    let number = kind is .Number && wiql_parses_f64(value)
+    let plain = value.starts_with("@") || number
+    if plain { return value.clone() }
+    let doubled = value.replace("'", "''")
+    "'${doubled}'"
+}
+
+/// One condition as the query text writes it, with the prefix of the linked item when it is a tree.
+pub fn Clause.text(c: Clause, prefix: str) -> str {
+    let kind = match wiql_field(c.field.clone()) {
+        .Some(f) => f.kind,
+        .None => FieldKind.Text,
+    }
+    let head = "${prefix}[${c.field}] ${c.op.symbol()}"
+    match c.op {
+        .Empty | .NotEmpty => head,
+        .In | .NotIn => {
+            let list: Vec<str> = []
+            for v in c.value.split(",") { list.push(wiql_literal(v.trim(), kind)) }
+            "${head} (${std.text.join(list, ", ")})"
+        }
+        _ => "${head} ${wiql_literal(c.value.trim(), kind)}",
+    }
+}
+
+/// The group of clauses from `at` on is continued (the clause at `at` is grouped).
+priv fn wiql_grouped_at(clauses: Vec<Clause>, at: u64) -> bool {
+    match clauses.get_view(at) {
+        .Some(c) => c.grouped,
+        .None => false,
+    }
+}
+
+/// The query text, as the app writes it: rows of work items, or the tree of links.
+pub fn WiqlQuery.to_text(q: WiqlQuery) -> str {
+    let columns: Vec<str> = []
+    let i: u64 = 0
+    while i < q.columns.len() {
+        columns.push("[${q.columns.get_cloned(i) ?? ""}]")
+        i += 1
+    }
+    let prefix = if q.tree { "[Source]." } else { "" }
+    let filter = ""
+    i = 0
+    while i < q.clauses.len() {
+        let clause = q.clauses.get_cloned(i) ?? wiql_blank_clause()
+        let next_grouped = wiql_grouped_at(q.clauses, i + 1)
+        let opens = !clause.grouped && next_grouped
+        let closes = clause.grouped && !next_grouped
+        if i > 0 { filter.push(if clause.or { "\n    OR " } else { "\n    AND " }) }
+        if opens { filter.push("(") }
+        filter.push(Clause.text(clause.clone(), prefix))
+        if closes { filter.push(")") }
+        i += 1
+    }
+    let table = if q.tree { "workitemLinks" } else { "workitems" }
+    let out = "SELECT ${std.text.join(columns, ", ")}\nFROM ${table}"
+    if q.tree {
+        let source = if filter.is_empty() { "[Source].[System.WorkItemType] <> ''" } else { filter.clone() }
+        out.push("\nWHERE (${source})\n    AND ([System.Links.LinkType] = '${WIQL_CHILDREN}')\n    AND ([Target].[System.WorkItemType] <> '')")
+    } else if !filter.is_empty() {
+        out.push("\nWHERE ${filter}")
+    }
+    if q.order.len() > 0 {
+        let order: Vec<str> = []
+        let k: u64 = 0
+        while k < q.order.len() {
+            let pair = q.order.get_cloned(k) ?? ("", false)
+            let suffix = if pair.1 { " DESC" } else { "" }
+            order.push("${prefix}[${pair.0}]${suffix}")
+            k += 1
+        }
+        out.push("\nORDER BY ${std.text.join(order, ", ")}")
+    }
+    if q.tree { out.push("\nMODE (Recursive)") }
+    out
+}
+
+/// A token of the query text.
+pub enum WiqlToken {
+    Word(str),
+    Name(str),
+    Text(str),
+    Macro(str),
+    Sign(str),
+}
+
+/// The white space of Unicode above Latin-1.
+priv fn is_wide_space(c: u32) -> bool {
+    c == 5760 || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+/// White space.
+priv fn wiql_is_space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 133 || c == 160 || is_wide_space(c)
+}
+
+/// A letter or a digit. Non-ASCII letters are counted by their blocks (an approximation of Unicode).
+priv fn wiql_is_alnum(c: u32) -> bool {
+    if c < 128 { return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+    (c >= 170 && c <= 186 && c != 171 && c != 175 && c != 180) || c == 181 || (c >= 192 && c <= 591 && c != 215 && c != 247)
+        || (c >= 880 && c <= 8191) || (c >= 12352 && c <= 55215) || (c >= 63744 && c <= 64255)
+}
+
+/// Whether the character goes on a run that `kind` names: 0 is not ']', 1 is not ')', 2 is a space,
+/// 3 is a digit, 4 is a letter or a digit, 5 is a letter, a digit, '-', '_' or '.'.
+priv fn wiql_run_ok(c: u32, kind: u8) -> bool {
+    if kind == 0 { return c != ']' }
+    if kind == 1 { return c != ')' }
+    if kind == 2 { return c == ' ' }
+    if kind == 3 { return c >= 48 && c <= 57 }
+    if kind == 4 { return wiql_is_alnum(c) }
+    wiql_is_alnum(c) || c == '-' || c == '_' || c == '.'
+}
+
+/// The index of the first character from `from` that does not go on the run.
+priv fn wiql_run(chars: Vec<u32>, from: u64, kind: u8) -> u64 {
+    let j = from
+    while j < chars.len() && wiql_run_ok(chars[j], kind) { j += 1 }
+    j
+}
+
+/// The text of the code points from `from` to `to`.
+priv fn wiql_text_of(chars: Vec<u32>, from: u64, to: u64) -> str {
+    let s = ""
+    let k = from
+    while k < to {
+        s.push_scalar(chars[k])
+        k += 1
+    }
+    s
+}
+
+/// Splits the query text into tokens. A quote is doubled to be put inside a text.
+pub fn wiql_tokens(text: str) -> Vec<WiqlToken> fails { Problem } {
+    let chars: Vec<u32> = []
+    for c in text.chars() {
+        let cp: u32 = c
+        chars.push(cp)
+    }
+    let n = chars.len()
+    let out: Vec<WiqlToken> = []
+    let i: u64 = 0
+    while i < n {
+        let c = chars[i]
+        if wiql_is_space(c) {
+            i += 1
+        } else if c == '[' {
+            let end = wiql_run(chars, i + 1, 0)
+            if end >= n { fail Problem { text: "A [ is not closed." } }
+            out.push(WiqlToken.Name(wiql_text_of(chars, i + 1, end).trim()))
+            i = end + 1
+        } else if c == '\'' || c == '"' {
+            let value = ""
+            let j = i + 1
+            let closed = false
+            while j < n && !closed {
+                if chars[j] != c {
+                    value.push_scalar(chars[j])
+                    j += 1
+                } else if j + 1 < n && chars[j + 1] == c {
+                    value.push_scalar(c)
+                    j += 2
+                } else {
+                    closed = true
+                }
+            }
+            if !closed { fail Problem { text: "A quote is not closed." } }
+            out.push(WiqlToken.Text(value))
+            i = j + 1
+        } else if c == '@' {
+            let end = wiql_run(chars, i + 1, 4)
+            let value = "@${wiql_text_of(chars, i + 1, end)}"
+            if end < n && chars[end] == '(' {
+                let close = wiql_run(chars, end, 1)
+                if close >= n { fail Problem { text: "A ( is not closed." } }
+                value.push(wiql_text_of(chars, end, close + 1))
+                end = close + 1
+            }
+            let sign = wiql_run(chars, end, 2)
+            if sign < n && (chars[sign] == '+' || chars[sign] == '-') {
+                let digits = wiql_run(chars, sign + 1, 2)
+                let stop = wiql_run(chars, digits, 3)
+                if stop > digits {
+                    value.push(" ${wiql_text_of(chars, sign, sign + 1)} ${wiql_text_of(chars, digits, stop)}")
+                    end = stop
+                }
+            }
+            out.push(WiqlToken.Macro(value))
+            i = end
+        } else if wiql_is_alnum(c) || c == '-' || c == '_' {
+            let end = wiql_run(chars, i, 5)
+            out.push(WiqlToken.Word(wiql_text_of(chars, i, end)))
+            i = end
+        } else {
+            let two = wiql_text_of(chars.clone(), i, if i + 2 < n { i + 2 } else { n })
+            let sign = if two == "<>" || two == ">=" || two == "<=" || two == "!=" { two } else { wiql_text_of(chars, i, i + 1) }
+            if !WIQL_SIGNS.split(" ").contains(sign.clone()) { fail Problem { text: "The character ${sign} is not known." } }
+            i += sign.len()
+            out.push(WiqlToken.Sign(sign))
+        }
+    }
+    out
+}
+
+pub struct WiqlParser { pub tokens: Vec<WiqlToken>, pub at: u64 }
+
+pub enum WiqlNode {
+    One(str, Clause),
+    Many(Vec<(bool, WiqlNode)>),
+}
+
+priv fn wiql_blank_node() -> WiqlNode { WiqlNode.One("", wiql_blank_clause()) }
+
+priv fn wiql_peek(p: WiqlParser) -> Option<WiqlToken> { p.tokens.get_cloned(p.at) }
+
+priv fn wiql_next(mut p: WiqlParser) -> Option<WiqlToken> {
+    let token = p.tokens.get_cloned(p.at)
+    p.at += 1
+    token
+}
+
+/// Takes the next token when it is the word `want` (any case).
+priv fn wiql_word(mut p: WiqlParser, want: str) -> bool {
+    let found = match p.tokens.get_cloned(p.at) {
+        .Some(WiqlToken.Word(w)) => same_text(w, want),
+        _ => false,
+    }
+    if found { p.at += 1 }
+    found
+}
+
+/// Takes the next token when it is the sign `want`.
+priv fn wiql_sign(mut p: WiqlParser, want: str) -> bool {
+    let found = match p.tokens.get_cloned(p.at) {
+        .Some(WiqlToken.Sign(s)) => s == want,
+        _ => false,
+    }
+    if found { p.at += 1 }
+    found
+}
+
+/// A field name, with its scope (`source` or `target`) when it has one.
+priv fn wiql_name(mut p: WiqlParser) -> (str, str) fails { Problem } {
+    let first = match wiql_next(mut p) {
+        .Some(WiqlToken.Name(n)) => n,
+        .Some(WiqlToken.Word(n)) => n,
+        _ => fail Problem { text: "A field name is missing." },
+    }
+    if wiql_sign(mut p, ".") {
+        return match wiql_next(mut p) {
+            .Some(WiqlToken.Name(n)) => (first.lower(), n),
+            _ => fail Problem { text: "A field name is missing after the dot." },
+        }
+    }
+    ("", first)
+}
+
+priv fn wiql_value_of(mut p: WiqlParser) -> str fails { Problem } {
+    match wiql_next(mut p) {
+        .Some(WiqlToken.Text(v)) => v,
+        .Some(WiqlToken.Word(v)) => v,
+        .Some(WiqlToken.Macro(v)) => v,
+        .Some(WiqlToken.Name(_)) => fail Problem { text: "A comparison of two fields cannot show as a row." },
+        _ => fail Problem { text: "A value is missing." },
+    }
+}
+
+priv fn wiql_op(mut p: WiqlParser) -> Op fails { Problem } {
+    let not = wiql_word(mut p, "not")
+    if wiql_word(mut p, "contains") {
+        if wiql_word(mut p, "words") { fail Problem { text: "CONTAINS WORDS cannot show as a row." } }
+        return if not { .NotContains } else { .Contains }
+    }
+    if wiql_word(mut p, "under") { return if not { .NotUnder } else { .Under } }
+    if wiql_word(mut p, "in") {
+        if wiql_word(mut p, "group") { fail Problem { text: "IN GROUP cannot show as a row." } }
+        return if not { .NotIn } else { .In }
+    }
+    if not { fail Problem { text: "The operator after NOT is not known." } }
+    if wiql_word(mut p, "is") {
+        let not_empty = wiql_word(mut p, "not")
+        if !wiql_word(mut p, "empty") { fail Problem { text: "IS needs EMPTY or NOT EMPTY." } }
+        return if not_empty { .NotEmpty } else { .Empty }
+    }
+    match wiql_next(mut p) {
+        .Some(WiqlToken.Sign(s)) => {
+            if s == "=" { return .Is }
+            if s == "<>" || s == "!=" { return .IsNot }
+            if s == ">" { return .Greater }
+            if s == ">=" { return .AtLeast }
+            if s == "<" { return .Less }
+            if s == "<=" { return .AtMost }
+            fail Problem { text: "An operator is missing." }
+        }
+        .Some(WiqlToken.Word(w)) => fail Problem { text: "The operator ${w.upper()} cannot show as a row." },
+        _ => fail Problem { text: "An operator is missing." },
+    }
+}
+
+priv fn wiql_node(mut p: WiqlParser) -> WiqlNode fails { Problem } {
+    if wiql_sign(mut p, "(") {
+        let inner = wiql_nodes(mut p)?
+        if !wiql_sign(mut p, ")") { fail Problem { text: "A ) is missing." } }
+        return .Many(inner)
+    }
+    let (scope, name) = wiql_name(mut p)?
+    let op = wiql_op(mut p)?
+    let value = ""
+    match op {
+        .Empty | .NotEmpty => {}
+        .In | .NotIn => {
+            if !wiql_sign(mut p, "(") { fail Problem { text: "A list needs ( and )." } }
+            let list: Vec<str> = []
+            loop {
+                list.push(wiql_value_of(mut p)?)
+                if !wiql_sign(mut p, ",") { break }
+            }
+            if !wiql_sign(mut p, ")") { fail Problem { text: "A ) is missing." } }
+            value = std.text.join(list, ", ")
+        }
+        _ => value = wiql_value_of(mut p)?,
+    }
+    .One(scope, Clause { or: false, grouped: false, field: wiql_known(name), op, value })
+}
+
+priv fn wiql_nodes(mut p: WiqlParser) -> Vec<(bool, WiqlNode)> fails { Problem } {
+    let out: Vec<(bool, WiqlNode)> = []
+    out.push((false, wiql_node(mut p)?))
+    loop {
+        let joined: Option<bool> = if wiql_word(mut p, "and") { .Some(false) } else if wiql_word(mut p, "or") { .Some(true) } else { .None }
+        let .Some(or) = joined else { break }
+        out.push((or, wiql_node(mut p)?))
+    }
+    out
+}
+
+/// Every condition with its scope, in order.
+priv fn wiql_collect(move node: WiqlNode, move out: Vec<(str, Clause)>) -> Vec<(str, Clause)> {
+    match node {
+        .One(scope, clause) => {
+            out.push((scope, clause))
+            out
+        }
+        .Many(inner) => {
+            let acc = out
+            for pair in inner { acc = wiql_collect(pair.1.clone(), acc) }
+            acc
+        }
+    }
+}
+
+/// The only node of a group of one, taken out of its group.
+priv fn wiql_single(move node: WiqlNode) -> WiqlNode {
+    match node {
+        .Many(inner) if inner.len() == 1 => {
+            let only = (inner.pop() ?? (false, wiql_blank_node())).1
+            wiql_single(only)
+        }
+        other => other,
+    }
+}
+
+/// Whether the nodes are a single condition that is an empty NOT, such as "is not empty" on the link type.
+priv fn wiql_is_only_not_empty(nodes: Vec<(bool, WiqlNode)>) -> bool {
+    if nodes.len() != 1 { return false }
+    let pair = nodes.get_cloned(0) ?? (false, wiql_blank_node())
+    match pair.1 {
+        .One(_, c) => c.op is .IsNot && c.value.is_empty(),
+        _ => false,
+    }
+}
+
+/// The conditions of a tree query: the scope of each is source, target or (for the link type) none.
+priv fn wiql_source(nodes: Vec<(bool, WiqlNode)>) -> Vec<(bool, WiqlNode)> fails { Problem } {
+    let out: Vec<(bool, WiqlNode)> = []
+    for pair in nodes.clone() {
+        let or = pair.0
+        let node = pair.1.clone()
+        if or { fail Problem { text: "Links joined with OR cannot show as rows." } }
+        let scopes = wiql_collect(node.clone(), [])
+        let all_source = scopes.all { s => s.0 == "source" }
+        let only_link = scopes.all { s => s.0.is_empty() && same_text(s.1.field, "System.Links.LinkType") }
+        let link_ok = scopes.all { s => s.1.op is .Is && same_text(s.1.value, WIQL_CHILDREN) }
+        let target_ok = scopes.all { s => s.0 == "target" && s.1.op is .IsNot && s.1.value.is_empty() }
+        if all_source {
+            match node {
+                .Many(inner) if out.is_empty() => {
+                    for item in inner.clone() { out.push(item.clone()) }
+                }
+                other => out.push((false, other)),
+            }
+        } else if only_link {
+            if !link_ok { fail Problem { text: "Only parent and child links can show as rows." } }
+        } else if !target_ok {
+            fail Problem { text: "Conditions on linked items cannot show as rows." }
+        }
+    }
+    if wiql_is_only_not_empty(out) { out.clear() }
+    out
+}
+
+/// The clauses of the nodes, with the OR and the groups as the flat list keeps them.
+priv fn wiql_flat(move nodes: Vec<(bool, WiqlNode)>) -> Vec<Clause> fails { Problem } {
+    if nodes.len() == 1 {
+        let pair = nodes.get_cloned(0) ?? (false, wiql_blank_node())
+        match pair.1 {
+            .Many(inner) => return wiql_flat(move inner)?,
+            _ => {}
+        }
+    }
+    let out: Vec<Clause> = []
+    for pair in nodes.clone() {
+        let or = pair.0
+        match wiql_single(pair.1.clone()) {
+            .One(_, clause) => out.push(Clause { or, grouped: clause.grouped, field: clause.field, op: clause.op, value: clause.value }),
+            .Many(inner) => {
+                let i: u64 = 0
+                for item in inner.clone() {
+                    let joined = item.0
+                    match wiql_single(item.1.clone()) {
+                        .One(_, c) => {
+                            let group_or = if i == 0 { or } else { joined }
+                            out.push(Clause { or: group_or, grouped: i > 0, field: c.field, op: c.op, value: c.value })
+                        }
+                        _ => fail Problem { text: "A group inside a group cannot show as rows." },
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads the query text. The text must be a SELECT of WorkItems, or of WorkItemLinks in the tree mode.
+pub fn WiqlQuery.parse(text: str) -> WiqlQuery fails { Problem } {
+    let p = WiqlParser { tokens: wiql_tokens(text)?, at: 0 }
+    wiql_query(mut p)?
+}
+
+priv fn wiql_query(mut p: WiqlParser) -> WiqlQuery fails { Problem } {
+    if !wiql_word(mut p, "select") { fail Problem { text: "The text must start with SELECT." } }
+    let columns: Vec<str> = []
+    loop {
+        let (_, col) = wiql_name(mut p)?
+        columns.push(wiql_known(col))
+        if !wiql_sign(mut p, ",") { break }
+    }
+    if !wiql_word(mut p, "from") { fail Problem { text: "FROM is missing." } }
+    let links = false
+    match wiql_next(mut p) {
+        .Some(WiqlToken.Word(w)) => {
+            if same_text(w, "workitems") {
+                links = false
+            } else if same_text(w, "workitemlinks") {
+                links = true
+            } else {
+                fail Problem { text: "FROM must name WorkItems or WorkItemLinks." }
+            }
+        }
+        _ => fail Problem { text: "FROM must name WorkItems or WorkItemLinks." },
+    }
+    let nodes: Vec<(bool, WiqlNode)> = []
+    if wiql_word(mut p, "where") { nodes = wiql_nodes(mut p)? }
+    let order: Vec<(str, bool)> = []
+    if wiql_word(mut p, "order") {
+        if !wiql_word(mut p, "by") { fail Problem { text: "BY is missing after ORDER." } }
+        loop {
+            let (_, name) = wiql_name(mut p)?
+            let down = wiql_word(mut p, "desc")
+            if !down {
+                let _ = wiql_word(mut p, "asc")
+            }
+            order.push((wiql_known(name), down))
+            if !wiql_sign(mut p, ",") { break }
+        }
+    }
+    if wiql_word(mut p, "mode") {
+        let ok = wiql_sign(mut p, "(") && wiql_word(mut p, "recursive") && wiql_sign(mut p, ")")
+        if !ok || !links { fail Problem { text: "Only the tree mode (Recursive) can show as rows." } }
+    } else if links {
+        fail Problem { text: "Only the tree mode (Recursive) can show as rows." }
+    }
+    if wiql_peek(p) is .Some(_) { fail Problem { text: "The end of the text is not known." } }
+    let clauses = if links { wiql_flat(wiql_source(nodes)?)? } else { wiql_flat(nodes)? }
+    WiqlQuery { tree: links, columns, clauses, order }
+}

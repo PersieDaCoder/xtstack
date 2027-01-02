@@ -1,0 +1,262 @@
+namespace xtcli
+
+// Tests of the sprint, board, backlog, query and home commands, in process: each runs the command with a fake web
+// (no server), a temporary config folder with one made-up Azure DevOps account, and a vault that gives a made-up token.
+
+/// The JSON of a test reply: single quotes stand for double quotes.
+priv fn crt_json(text: str) -> str {
+    text.replace("'", "\"")
+}
+
+/// A new folder for one test with one Azure DevOps account (contoso, project Web App) in its accounts file.
+priv fn crt_setup(name: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir: str = xt_temp("rest-${name}")?
+    let read = "{'reach': 'reads', 'note': ''}"
+    let book = "{'accounts': [{'org': 'contoso', 'account': 'code@example.com', 'name': 'Code', 'expires': null, 'enabled': true, 'checked': '', 'listing': ${read}, 'access': [{'project': 'Web App', 'work': ${read}, 'code': ${read}, 'build': ${read}}]}], 'projects': [{'org': 'contoso', 'project': 'Web App', 'work': 'code@example.com', 'code': 'code@example.com', 'confirmed': true}], 'imported': false}"
+    std.sys.write_text(std.path.join(dir.clone(), "accounts.json"), crt_json(book))?
+    dir
+}
+
+/// One command in the folder with the replies of `routes`, a made-up token, the team of the sprints and --json.
+priv fn crt_run(config: str, move routes: Vec<core.FakeRoute>, team: Option<str>, json: bool, command: Command) -> TestRun needs { platform.XtPipe, std.sys.Process, std.os.Libc, platform.XtCred, std.sys.Env, std.sys.Tty, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { core.Problem, std.sys.IoError, std.Malformed } {
+    let options: Options = Options { team: team.clone(), json: json, ..xt_options(config.clone()) }
+    xt_run(config, move routes, .Some(core.Secret.new("tok-code")), move options, command)?
+}
+
+/// A work item of a batch reply, with its parent when there is one.
+priv fn crt_item(id: u32, title: str, parent: str) -> str {
+    let text: str = "{'id': ${id}, 'rev': 1, 'fields': {'System.WorkItemType': 'Task', 'System.Title': '${title}', 'System.State': 'New', 'System.AreaPath': 'Web App'"
+    if parent.len() > 0 {
+        text.push(", 'System.Parent': ${parent}")
+    }
+    text.push("}}")
+    text
+}
+
+/// The routes of the team and the sprints of the project.
+priv fn crt_sprint_routes() -> Vec<core.FakeRoute> {
+    let routes: Vec<core.FakeRoute> = []
+    routes.push(core.FakeRoute { part: "connectionData", reply: core.FakeReply { body: crt_json("{'authenticatedUser': {'id': 'id-code', 'providerDisplayName': 'Code', 'properties': {'Account': {'$$value': 'code@example.com'}}}}") } })
+    routes.push(core.FakeRoute { part: "teams?", reply: core.FakeReply { body: crt_json("{'value': [{'id': 't1', 'name': 'Web App Team'}]}") } })
+    routes.push(core.FakeRoute { part: "teamsettings/iterations", reply: core.FakeReply { body: crt_json("{'value': [{'id': 's1', 'name': 'Sprint 1', 'path': 'Web App\\\\Sprint 1', 'attributes': {'startDate': '2026-01-05T00:00:00Z', 'finishDate': '2026-01-18T00:00:00Z'}}, {'id': 's2', 'name': 'Sprint 2', 'path': 'Web App\\\\Sprint 2', 'attributes': {}}]}") } })
+    routes.push(core.FakeRoute { part: "workitemtypes", reply: core.FakeReply { body: crt_json("{'value': [{'name': 'Task', 'states': [{'name': 'New', 'category': 'Proposed'}, {'name': 'Closed', 'category': 'Completed'}]}]}") } })
+    routes
+}
+
+/// The reply that names the signed-in user of the made-up account.
+priv fn crt_connection() -> core.FakeRoute {
+    core.FakeRoute { part: "connectionData", reply: core.FakeReply { body: crt_json("{'authenticatedUser': {'id': 'id-code', 'providerDisplayName': 'Code', 'properties': {'Account': {'$$value': 'code@example.com'}}}}") } }
+}
+
+/// The routes of the team, the sprints and two work items of Sprint 1.
+priv fn crt_sprint_item_routes() -> Vec<core.FakeRoute> {
+    let routes: Vec<core.FakeRoute> = []
+    routes.push(core.FakeRoute { part: "iterations/s1/workitems", reply: core.FakeReply { body: crt_json("{'workItemRelations': [{'target': {'id': 7}}, {'target': {'id': 8}}]}") } })
+    routes.push(core.FakeRoute { part: "workitemsbatch", reply: core.FakeReply { body: crt_json("{'value': [${crt_item(7, "first", "")}, ${crt_item(8, "second", "")}]}") } })
+    for r in crt_sprint_routes() {
+        routes.push(r.clone())
+    }
+    routes
+}
+
+/// The routes of a query run: two work items, the second one a child of the first.
+priv fn crt_query_routes() -> Vec<core.FakeRoute> {
+    let routes: Vec<core.FakeRoute> = []
+    routes.push(crt_connection())
+    routes.push(core.FakeRoute { part: "_apis/wit/wiql", reply: core.FakeReply { body: crt_json("{'workItemRelations': [{'target': {'id': 7}}, {'source': {'id': 7}, 'target': {'id': 8}}]}") } })
+    routes.push(core.FakeRoute { part: "workitemsbatch", reply: core.FakeReply { body: crt_json("{'value': [${crt_item(7, "first", "")}, ${crt_item(8, "second", "7")}]}") } })
+    routes
+}
+
+test "sprint list prints the team and the sprints as a table" {
+    provide { services.Host } {
+        let config = crt_setup("sprint-list")?
+        let ran = crt_run(config.clone(), crt_sprint_routes(), .Some("Web App Team"), false, Command.Sprint(SprintCmd.List))?
+        assert ran.outcome == ""
+        let text = ran.out
+        assert text == "team: Web App Team\nID    NAME        PATH                START                   FINISH\ns1    Sprint 1    Web App\\Sprint 1    2026-01-05T00:00:00Z    2026-01-18T00:00:00Z\ns2    Sprint 2    Web App\\Sprint 2\n"
+    }
+}
+
+test "sprint list --json prints the plan" {
+    provide { services.Host } {
+        let config = crt_setup("sprint-json")?
+        let ran = crt_run(config.clone(), crt_sprint_routes(), .Some("Web App Team"), true, Command.Sprint(SprintCmd.List))?
+        let value = xt_ok(ran)?
+        assert value.get("data")?.get("sprints")?.len() == 2
+        assert (value.get("data")?.get("sprints")?.at(0)?.get("name")?.as_str() ?? "") == "Sprint 1"
+    }
+}
+
+test "sprint items reads the sprint that is named" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = crt_sprint_item_routes()
+        let config = crt_setup("sprint-items")?
+        let ran = crt_run(config.clone(), routes, .Some("Web App Team"), false, Command.Sprint(SprintCmd.Items { sprint: .Some("Sprint 1") }))?
+        assert ran.outcome == ""
+        let text = ran.out
+        assert text == "sprint: Sprint 1 (Web App\\Sprint 1)\nID    TYPE    STATE    ASSIGNEE    TITLE     REMAINING\n7     Task    New                  first\n8     Task    New                  second\n"
+    }
+}
+
+test "the backlog of a team needs --team before any request" {
+    provide { services.Host } {
+        let config = crt_setup("backlog-team")?
+        let ran = crt_run(config.clone(), [], .None, false, Command.Backlog(BacklogCmd.List))?
+        assert ran.outcome == "--team is required for backlog commands"
+        assert ran.asked.len() == 0
+    }
+}
+
+test "backlog list sends the team's request and prints the reply" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = []
+        routes.push(core.FakeRoute { part: "backlogs?", reply: core.FakeReply { body: crt_json("{'count': 1, 'value': [{'id': 'Stories', 'name': 'Stories'}]}") } })
+        let config = crt_setup("backlog-list")?
+        let ran = crt_run(config.clone(), routes, .Some("Web Team"), false, Command.Backlog(BacklogCmd.List))?
+        assert ran.outcome == ""
+        let asked = ran.asked
+        assert asked.len() == 1
+        assert asked[0].url == "https://dev.azure.com/contoso/Web%20App/Web%20Team/_apis/work/backlogs?api-version=7.1"
+        assert ran.out == "{\n  \"count\": 1,\n  \"value\": [\n    {\n      \"id\": \"Stories\",\n      \"name\": \"Stories\"\n    }\n  ]\n}\n"
+    }
+}
+
+test "board list prints each board with its columns, and --json prints the boards" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = []
+        routes.push(crt_connection())
+        routes.push(core.FakeRoute { part: "work/boards/b1", reply: core.FakeReply { body: crt_json("{'id': 'b1', 'name': 'Stories', 'columns': [{'name': 'New', 'itemLimit': 5, 'stateMappings': {'Task': 'Doing', 'Bug': 'Open'}}, {'name': 'Done'}]}") } })
+        routes.push(core.FakeRoute { part: "work/boards?", reply: core.FakeReply { body: crt_json("{'value': [{'id': 'b1', 'name': 'Stories'}]}") } })
+        let config = crt_setup("board")?
+        let ran = crt_run(config.clone(), routes.clone(), .None, false, Command.Board(BoardCmd.List))?
+        assert ran.outcome == ""
+        assert ran.out == "BOARD      COLUMNS\nStories    New (limit 5) [Open/Doing], Done\n"
+        let as_json = crt_run(config.clone(), routes.clone(), .None, true, Command.Board(BoardCmd.List))?
+        assert as_json.outcome == ""
+        let value = std.json.Value.parse(as_json.out)?
+        assert (value.get("data")?.at(0)?.get("name")?.as_str() ?? "") == "Stories"
+    }
+}
+
+test "query save keeps the query here, query local lists it and query remove forgets it" {
+    provide { services.Host } {
+        let config = crt_setup("query-local")?
+        let saved = crt_run(config.clone(), [], .None, false, Command.Query(QueryCmd.Save { name: "Mine", wiql: .Some("SELECT 1"), file: .None }))?
+        assert saved.outcome == ""
+        assert saved.out == "Saved query Mine for contoso/Web App\n"
+        let local = crt_run(config.clone(), [], .None, false, Command.Query(QueryCmd.Local))?
+        assert local.outcome == ""
+        assert local.out == "NAME    WIQL\nMine    SELECT 1\n"
+        let removed = crt_run(config.clone(), [], .None, true, Command.Query(QueryCmd.Remove { name: "Mine" }))?
+        assert removed.outcome == ""
+        assert removed.out == "{\n  \"data\": {\n    \"removed\": \"Mine\"\n  },\n  \"ok\": true\n}\n"
+    }
+}
+
+test "query run sends the WIQL and prints the items with their parents" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = crt_query_routes()
+        let config = crt_setup("query-run")?
+        let ran = crt_run(config.clone(), routes, .None, false, Command.Query(QueryCmd.Run { wiql: .Some("SELECT [System.Id] FROM WorkItems"), file: .None, saved: .None, id: .None, top: .None }))?
+        assert ran.outcome == ""
+        assert ran.out == "ORG        ID    PARENT    TYPE    STATE    ASSIGNEE    TITLE\ncontoso    7               Task    New                  first\ncontoso    8     7         Task    New                    second\n"
+        let asked = ran.asked
+        let sent: str = ""
+        for r in asked {
+            if r.url.contains("_apis/wit/wiql") {
+                sent = (r.body.clone() ?? []).into_str_lossy()
+            }
+        }
+        assert sent.contains("SELECT [System.Id] FROM WorkItems")
+    }
+}
+
+test "home prints its summary line, and --json prints the view" {
+    provide { services.Host } {
+        let config = crt_setup("home")?
+        let ran = crt_run(config.clone(), [], .None, false, Command.Home { deep: false })?
+        assert ran.outcome == ""
+        assert ran.out.starts_with("Home: 0 need you, 0 fresh, 0 elsewhere\n")
+    }
+}
+
+test "sprint items --json prints the items, and an unknown sprint is named" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = crt_sprint_item_routes()
+        let config = crt_setup("sprint-items-json")?
+        let ran = crt_run(config.clone(), routes.clone(), .Some("Web App Team"), true, Command.Sprint(SprintCmd.Items { sprint: .Some("Sprint 1") }))?
+        let value = xt_ok(ran)?
+        assert value.get("data")?.get("items")?.len() == 2
+        let missing = crt_run(config.clone(), routes.clone(), .Some("Web App Team"), false, Command.Sprint(SprintCmd.Items { sprint: .Some("Nope") }))?
+        assert missing.outcome == "sprint Nope was not found"
+    }
+}
+
+test "backlog items --json prints the reply of the backlog as it comes" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = []
+        routes.push(core.FakeRoute { part: "backlogs/Stories/workItems", reply: core.FakeReply { body: crt_json("{'workItems': [{'target': {'id': 7}}]}") } })
+        let config = crt_setup("backlog-items")?
+        let ran = crt_run(config.clone(), routes, .Some("Web Team"), true, Command.Backlog(BacklogCmd.Items { id: "Stories" }))?
+        assert ran.outcome == ""
+        let asked = ran.asked
+        assert asked.len() == 1
+        assert asked[0].url == "https://dev.azure.com/contoso/Web%20App/Web%20Team/_apis/work/backlogs/Stories/workItems?api-version=7.1"
+        let value = std.json.Value.parse(ran.out)?
+        assert value.get("ok")?.as_bool() ?? false
+        assert value.get("data")?.get("workItems")?.len() == 1
+    }
+}
+
+test "query list prints the saved queries, and --json prints the tree" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = []
+        routes.push(crt_connection())
+        routes.push(core.FakeRoute { part: "queries?", reply: core.FakeReply { body: crt_json("{'value': [{'id': 'q-1', 'name': 'Mine', 'isFolder': false, 'wiql': 'SELECT 1'}]}") } })
+        let config = crt_setup("query-list")?
+        let ran = crt_run(config.clone(), routes.clone(), .None, false, Command.Query(QueryCmd.List))?
+        assert ran.outcome == ""
+        assert ran.out == "ID     NAME    WIQL\nq-1    Mine    SELECT 1\n"
+        let as_json = crt_run(config.clone(), routes.clone(), .None, true, Command.Query(QueryCmd.List))?
+        assert as_json.outcome == ""
+        let value = std.json.Value.parse(as_json.out)?
+        assert (value.get("data")?.get("roots")?.at(0)?.get("name")?.as_str() ?? "") == "Mine"
+    }
+}
+
+test "query run --top keeps the first items and the rows of those items" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = crt_query_routes()
+        let config = crt_setup("query-top")?
+        let ran = crt_run(config.clone(), routes.clone(), .None, false, Command.Query(QueryCmd.Run { wiql: .Some("SELECT 1"), file: .None, saved: .None, id: .None, top: .Some(1) }))?
+        assert ran.outcome == ""
+        assert ran.out == "ORG        ID    TYPE    STATE    ASSIGNEE    TITLE\ncontoso    7     Task    New                  first\n"
+        let none = crt_run(config.clone(), routes.clone(), .None, false, Command.Query(QueryCmd.Run { wiql: .None, file: .None, saved: .None, id: .None, top: .None }))?
+        assert none.outcome == "query run needs --wiql, --file, --saved, or --id"
+    }
+}
+
+test "home --json prints the data, the view and the problem" {
+    provide { services.Host } {
+        let config = crt_setup("home-json")?
+        let ran = crt_run(config.clone(), [], .None, true, Command.Home { deep: false })?
+        let value = xt_ok(ran)?
+        assert (value.get("data")?.get("view")?.get("need_you")?.as_u64() ?? 9) == 0
+    }
+}
+
+test "sprint items without a sprint name takes the first sprint when none is today" {
+    provide { services.Host } {
+        let routes: Vec<core.FakeRoute> = []
+        routes.push(core.FakeRoute { part: "iterations/s1/workitems", reply: core.FakeReply { body: crt_json("{'workItemRelations': [{'target': {'id': 7}}]}") } })
+        routes.push(core.FakeRoute { part: "workitemsbatch", reply: core.FakeReply { body: crt_json("{'value': [${crt_item(7, "first", "")}]}") } })
+        for r in crt_sprint_routes() {
+            routes.push(r.clone())
+        }
+        let config = crt_setup("sprint-default")?
+        let ran = crt_run(config.clone(), routes, .Some("Web App Team"), false, Command.Sprint(SprintCmd.Items { sprint: .None }))?
+        assert ran.outcome == ""
+        assert ran.out.starts_with("sprint: Sprint 1 (Web App\\Sprint 1)\n")
+    }
+}

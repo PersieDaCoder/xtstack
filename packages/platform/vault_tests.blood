@@ -1,0 +1,100 @@
+namespace platform
+
+test "hex names are lowercase bytes" {
+    assert hex_name("ab") == "6162"
+    assert hex_name("") == ""
+}
+
+test "a saved PAT is a file in the secrets folder" {
+    let path = mac_secret_path("/home/a/.config/xtstack", "dev.xtstack.pat", "contoso")
+    assert path.starts_with("/home/a/.config/xtstack/secrets/")
+    assert path.ends_with("-${hex_name("contoso")}")
+}
+
+test "line ends of the keychain output are stripped" {
+    assert strip_line_ends("token\r\n") == "token"
+    assert strip_line_ends("token\n\n") == "token"
+    assert strip_line_ends("to\nken") == "to\nken"
+}
+
+test "a saved PAT must be text" {
+    let bad = try secret_text([0xff, 0xfe])
+    assert bad is .Err(_)
+    let good = try secret_text([0x61, 0x62])
+    let .Ok(s) = good else { assert false; return }
+    assert s.expose() == "ab"
+}
+
+fn vault_round_trip(config: str) -> () needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.VaultError } {
+    assert mac_file_read(config, SERVICE, "contoso")? is .None
+    mac_file_write(config, SERVICE, "contoso", core.Secret.new("first"))?
+    let .Some(one) = mac_file_read(config, SERVICE, "contoso")? else { assert false; return }
+    assert one.expose() == "first"
+    mac_file_write(config, SERVICE, "contoso", core.Secret.new("second"))?
+    let .Some(two) = mac_file_read(config, SERVICE, "contoso")? else { assert false; return }
+    assert two.expose() == "second"
+    assert mac_file_read(config, SERVICE, "fabrikam")? is .None
+    mac_file_delete(config, SERVICE, "contoso")?
+    assert mac_file_read(config, SERVICE, "contoso")? is .None
+    mac_file_delete(config, SERVICE, "contoso")?
+}
+
+fn private_file_case(config: str) -> () needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.VaultError } {
+    mac_file_write(config, SERVICE, "contoso", core.Secret.new("secret"))?
+    let path = mac_secret_path(config, SERVICE, "contoso")
+    let st = std.sys.Fs.stat(path) catch { e => fail core.VaultError { reason: "$e" } }
+    assert st.mode & 0o777 == 0o600
+    let parent = std.path.parent(path) catch { _ => fail core.VaultError { reason: "no parent" } }
+    let folder = std.sys.Fs.stat(parent) catch { e => fail core.VaultError { reason: "$e" } }
+    assert folder.mode & 0o777 == 0o700
+}
+
+test "a PAT is written, read back, replaced and removed" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-vault")?
+        let result = try vault_round_trip(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+@target(os: "linux", os: "macos")
+test "the file of a PAT is private" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-mode")?
+        let result = try private_file_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}
+
+test "the target of an item of Rune hashes each length as eight bytes" {
+    let hashed = std.bytes.Bytes.new()
+    hashed.push_str("rune:credentials:account:v1\0")
+    hashed.push_u64_le(15)
+    hashed.push_str("dev.xtstack.pat")
+    hashed.push_u64_le(7)
+    hashed.push_str("contoso")
+    let h = std.hash.Blake3.new()
+    h.update(hashed.view_of())
+    let tag = std.enc.hex_str(h.finish())
+    assert win_legacy_target(SERVICE, "contoso") == "rune:acct:15:dev.xtstack.pat:contoso#${tag[0..32]}"
+}
+
+fn open_folder_case(config: str) -> () needs { std.sys.Fs, std.sys.Process, std.os.Libc } fails { core.VaultError } {
+    let folder = std.path.join(config, "secrets")
+    std.sys.Fs.create_dir_mode(folder.clone(), 0o755) catch { e => fail core.VaultError { reason: "$e" } }
+    mac_file_write(config, SERVICE, "contoso", core.Secret.new("secret"))?
+    let found = std.sys.Fs.stat(folder) catch { e => fail core.VaultError { reason: "$e" } }
+    assert found.mode & 0o777 == 0o700
+}
+
+@target(os: "linux", os: "macos")
+test "a folder of secrets that others could read is closed at a write" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-open-mode")?
+        let result = try open_folder_case(dir.path())
+        std.r#test.TempDir.close(dir)?
+        result?
+    }
+}

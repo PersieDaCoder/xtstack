@@ -1,0 +1,158 @@
+/// Sessions in herdr-core, with the `hc` command. Herdr shows them.
+///
+/// Written from the documents of herdr-core 0.1.23 and not tried with a real `hc`.
+namespace platform
+
+/// The label that XTStack gives its terminals. An address alone could be of another program.
+const HC_LABEL: str = "xtstack"
+
+/// A failure of `hc`: its kind (such as `not_found`) and its message.
+pub struct HcTrouble {
+    pub kind: str
+    pub message: str
+}
+
+/// The message of a text that is not JSON: its first line without the `error: ` word.
+fn hc_plain_message(said: str) -> str {
+    let lines = said.lines()
+    if lines.len() == 0 { return "Herdr reported an error" }
+    lines[0].replace("error: ", "").clone()
+}
+
+/// `hc` writes `{"error": {"kind", "message", "hint"}}` on the first line that is JSON.
+fn hc_trouble_in(said: str) -> HcTrouble {
+    let kind = ""
+    let text = ""
+    let found = false
+    for line in said.lines() {
+        if !found {
+            match try std.json.Value.parse(line) {
+                .Ok(v) => {
+                    found = true
+                    kind = core.text_at(v.clone(), "error/kind")
+                    text = core.text_at(v, "error/message")
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    let message = if text != "" { text } else { hc_plain_message(said) }
+    HcTrouble { kind: kind, message: message }
+}
+
+/// Runs `hc` and reads its JSON reply.
+fn hc(move args: Vec<str>) -> Result<std.json.Value, HcTrouble> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = match find_program("hc") {
+        .Some(p) => p,
+        .None => return .Err(hc_trouble_in(not_found("Herdr", "hc"))),
+    }
+    // The session belongs to the user and not to the terminal that started XTStack.
+    let removed: Vec<str> = ["HC_TERMINAL_ID"].to_vec()
+    let out = run_without(path.clone(), args, removed, "Herdr")
+    let text = match out {
+        .Ok(t) => t,
+        .Err(said) => return .Err(hc_trouble_in(said)),
+    }
+    match try std.json.Value.parse(text) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err(hc_trouble_in("Herdr sent a reply that XTStack cannot read.")),
+    }
+}
+
+/// What follows `hc`. The program and its arguments are at least two words, so `hc` runs them as they are.
+pub fn hc_command(launch: Launch, named: bool) -> Vec<str> {
+    let label = "$HC_LABEL=${launch.label}"
+    let args: Vec<str> = ["run", "--json", "--bg", "--no-parent", "--cwd", launch.folder.clone(), "--label", label].to_vec()
+    // A longer name is not allowed.
+    if named && launch.label.len() <= 32 {
+        args.push("--name")
+        args.push(launch.label.clone())
+    }
+    args.push("--")
+    args.push(launch.program.clone())
+    for a in launch.args { args.push(a.clone()) }
+    args
+}
+
+/// True for `t7`. Anything else could be read as an option or as another computer.
+pub fn is_hc_address(text: str) -> bool {
+    if !text.starts_with("t") { return false }
+    for i in 0..text.len() {
+        if !core.is_alnum(text.byte(i)) { return false }
+    }
+    true
+}
+
+/// The address of the new terminal in the reply.
+fn hc_address_in(reply: std.json.Value) -> Result<str, str> {
+    let address = core.text_at(reply, "address")
+    if is_hc_address(address.clone()) { .Ok(address) } else { .Err("Herdr did not name the new terminal.") }
+}
+
+/// The state of a run from `hc get`. `found` is the answer to it.
+fn hc_state(run: core.Run, found: Result<std.json.Value, HcTrouble>) -> Result<core.RunState, str> needs { std.sys.Clock } {
+    match found {
+        .Ok(terminal) => {
+            if core.text_at(terminal.clone(), "labels/xtstack") == run.label {
+                return .Ok(core.state_in_hc(run.agent, terminal, run.seen, is_late(run.clone())))
+            }
+            if core.text_at(terminal.clone(), "address") != "" { return .Ok(.Closed) }
+            .Err("Herdr sent a reply that XTStack cannot read.")
+        },
+        .Err(trouble) => {
+            if trouble.kind == "not_found" { return .Ok(.Closed) }
+            .Err(trouble.message.clone())
+        },
+    }
+}
+
+pub fn hc_check() -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    match find_program("hc") {
+        .Some(_) => .Ok(()),
+        .None => .Err(not_found("Herdr", "hc")),
+    }
+}
+
+/// Starts a run in Herdr. An older terminal that has the name is started without it.
+pub fn hc_start(launch: Launch) -> Result<(str, str), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let first = hc(hc_command(launch.clone(), true))
+    let made: Result<std.json.Value, HcTrouble> = match first {
+        .Ok(v) => .Ok(v),
+        .Err(t) => if t.kind == "name_taken" { hc(hc_command(launch, false)) } else { .Err(t) },
+    }
+    let address = match made {
+        .Ok(v) => hc_address_in(v)?,
+        .Err(t) => return .Err(t.message),
+    }
+    .Ok((address.clone(), address))
+}
+
+/// The states of the runs, each from `hc get`.
+pub fn hc_look(runs: [core.Run]) -> Result<Vec<core.RunState>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<core.RunState> = []
+    for run in runs {
+        if !is_hc_address(run.block.clone()) { return .Err("${run.block} is not a terminal of Herdr.") }
+        let get_args: Vec<str> = ["get", "--json", run.block.clone()].to_vec()
+        let found = hc(get_args)
+        out.push(hc_state(run.clone(), found)?)
+    }
+    .Ok(out)
+}
+
+/// Shows the terminal in the window of Herdr, when it is open.
+pub fn hc_show(run: core.Run) -> Result<(), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if is_hc_address(run.block.clone()) {
+        if find_program("herdr-app") is .Some(app) {
+            let focus_args: Vec<str> = ["do", "agent.focus", "--terminal", run.block.clone()].to_vec()
+            let focused = run_quiet(app.clone(), focus_args)
+            if focused {
+                // A second start only brings the open window to the front.
+                let none: Vec<str> = []
+                let front = run_quiet_background(app, none)
+                return if front { .Ok(()) } else { .Err("Herdr did not open.") }
+            }
+        }
+    }
+    let command = if core.RunState.is_open(run.state) { "attach" } else { "read" }
+    .Err("Open Herdr and choose ${run.label}, or use `hc $command ${run.block}` in a terminal.")
+}

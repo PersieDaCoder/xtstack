@@ -1,6 +1,6 @@
 # Live updates and faster reads from Azure DevOps
 
-Date: 2026-12-30. Branch `perf/azure-fetch`. Measured against `f076846`.
+Date: 2026-12-30. Branch `perf/azure-fetch`. Measured against `f076846`, with the version in Rust. The Blood version reads in the same way; its times are not measured.
 
 ## Problem
 
@@ -8,7 +8,7 @@ Teammates work in Azure DevOps in the browser. Their changes showed late in XTSt
 
 ## Causes
 
-1. **Changes were looked for too rarely.** Home lists every 2 min; Work, Inbox and PR threads every 5 min (`LISTS_EVERY`, `DEEP_EVERY` in `core/src/home/home_schedule.rs`). The quiet list refresh was skipped on the Review screen. A comment on the open PR waited for a manual sync.
+1. **Changes were looked for too rarely.** Home lists every 2 min; Work, Inbox and PR threads every 5 min (`LISTS_EVERY`, `DEEP_EVERY` in `core/home_schedule.blood`). The quiet list refresh was skipped on the Review screen. A comment on the open PR waited for a manual sync.
 2. **Reads ran in series.** Sign-in, then work items, then active PRs, then completed PRs, then one threads read for each active PR. Home did the same with PRs, sprints and items.
 3. **Only 8 reads at a time.** A round trip takes about 150 to 200 ms however small the reply is, so 137 threads reads took about 4 s.
 4. **Nothing showed until the last reply.** The lists waited for every PR thread.
@@ -21,7 +21,7 @@ Drawing is not the main cause: 2 to 32 ms for each frame on the saved lists (38 
 
 ### Live pulse (new)
 
-`core/src/data/live_pulse.rs` asks what changed. `ui/src/data/live_pulse_state.rs` decides when to ask and what to update.
+`core/live_pulse.blood` asks what changed. `gui/live_pulse_state.blood` decides when to ask and what to update.
 
 | Look | Every | Requests |
 |---|---|---|
@@ -36,18 +36,22 @@ Drawing is not the main cause: 2 to 32 ms for each frame on the saved lists (38 
 - The time runs from the end of one look to the start of the next. Only one look runs at a time.
 - The WIQL uses `timePrecision=true` and `ChangedDate >= since`. `since` is the newest change seen, by the clock of the server, minus 10 s. Until the first change it stays at 5 min before the first look. A repeat is dropped by its revision, and an item is never replaced by an older revision.
 - A PR has a mark: a hash of status, title, reviewers and votes, head commit, target, merge status, draft and auto-complete.
-- A known item is replaced in place. A new item, a new state or a new assignee reads the work item lists again, without the PRs (`load_items_with`). A list that does not come keeps its old items and is asked for again after 30 s. The filter stays. A new or closed PR reads all of the lists. A changed PR reads only its own threads and checks for Home (`HomeAsk::changed`).
+- A known item is replaced in place. A new item, a new state or a new assignee reads the work item lists again, without the PRs (`load_items_with`). A list that does not come keeps its old items and is asked for again after 30 s. The filter stays. A new or closed PR reads all of the lists. A changed PR reads only its own threads and checks for Home (`HomeAsk.changed`).
 - Pulse requests carry `Cache-Control: no-cache`, and `Reuse` lets them pass. `Reuse`, `Cached` and `Shared` are all cleared before the reads that follow a change.
 - The first look at a PR is compared with what the app shows. A change during an overview read starts one more read after it.
 - An edit that is not saved stays, and so does a vote that is not sent.
 - The 2 and 5 min refreshes stay as a safety net.
 
+### The preview beside a list (Blood app)
+
+The list rows do not have the parent or the children. When the selection rests on an item for 250 ms (`PEEK_MS` in `packages/gui/item_open_state.blood`), the preview reads the details of that item: 1 request, plus up to 3 for linked items, comments and history. Each item is read one time, and again after the pulse sees a change. Nothing is read while the preview is hidden or while `Retry-After` runs. Pictures of comments are read only when the item opens.
+
 ### Faster reads
 
-- Items, PR lists and sprints are read at the same time (`core/src/data/read_snapshot.rs`, `core/src/home/read_home.rs`).
+- Items, PR lists and sprints are read at the same time (`core/read_snapshot.blood`, `core/read_home.blood`).
 - `WIDTH` is 24, was 8. The connection pool keeps 48 for each host, was 16.
-- `load_snapshot_early` gives the lists before the threads. `App::receive_early` keeps the known thread counts until the rest arrives.
-- `Org::first_from` starts with the PAT that listed the PR.
+- `load_snapshot_early` gives the lists before the threads. `App.receive_early` keeps the known thread counts until the rest arrives.
+- `Org.first_from` starts with the PAT that listed the PR.
 - PR files and threads are read at the same time. The last 12 opened PRs show from memory at once and are then read again.
 - A refresh by hand uses `stale`, not `forget`, and work item types stay.
 
@@ -77,13 +81,7 @@ Time until a change shows. **Calculated** from the interval and the measured rep
 | Vote, push, new PR | 2 to 5 min | about 9 s |
 | Comment on another PR | up to 5 min | about 75 s |
 
-Measure again (reads only; prints counts and times, no names):
-
-```bash
-cargo run --release -p xtstack-app --example live_perf            # one of each action
-cargo run --release -p xtstack-app --example live_perf -- --soak  # adds 5 minutes of pulses
-cargo run --release -p xtstack-app --example ui_perf              # frame times, no network
-```
+The programs that measured this (`live_perf`, `ui_perf`) were in Rust and have no Blood version.
 
 ## Notifications
 
@@ -91,19 +89,19 @@ Most mails from Azure DevOps are about work items: mentions, assignments and cha
 
 - The pulse WIQL has `OR [System.Id] IN (@RecentMentions)`, so a mention on an item of somebody else is seen too. The macro works over REST on both organizations that were tried.
 - A change makes a Home read. That read has one more WIQL for each PAT and organization (`list_mentions`, items changed in the last 7 days), and one batch read when an item is not in your own list. Comments are read only for an item whose comment count grew, or that is new to the app.
-- `home::look` compares the reply with the marks and gives the events. `System.ChangedBy` leaves out your own changes. Only the last revision is known: if you change the state and somebody edits the item before the next look, the state change counts as theirs.
-- `App::take_events` posts the banners and fills the list behind the bell (`notifications.json`: titles and names, no comment text).
+- `look` compares the reply with the marks and gives the events. `System.ChangedBy` leaves out your own changes. Only the last revision is known: if you change the state and somebody edits the item before the next look, the state change counts as theirs.
+- `App.take_events` posts the banners and fills the list behind the bell (`notifications.json`: titles and names, no comment text).
 - The measured request counts above are from before this change.
 
 ## Tests
 
-`cargo test --workspace`: 656 passed, 0 failed, after the merge with `main`. New: `core/tests/live_pulse_tests.rs`, `ui/tests/live_pulse_screen_tests.rs`, `ui/tests/early_lists_tests.rs` and one test in `core/tests/request_count_tests.rs`.
+`packages/core/live_pulse_tests.blood`, `packages/gui/live_pulse_screen_tests.blood`, `packages/gui/early_lists_tests.blood` and `packages/core/request_budget_tests.blood`.
 
 ## Other options
 
 | Option | Delay | Why not now |
 |---|---|---|
-| Service Hooks with a relay | seconds (assumed) | Needs project admin rights and a public HTTPS server. See `crates/xtstack-core/PUSH.md`. |
+| Service Hooks with a relay | seconds (assumed) | Needs project admin rights and a public HTTPS server. See `docs/ado-push.md`. |
 | Service Hooks to Azure Service Bus or a Storage queue | seconds (assumed) | No server, but needs admin rights, an Azure resource and a key for each user. Not tested. |
 | SignalR hubs of the web UI | about 1 s (assumed) | Internal and undocumented. No known support for PATs. |
 | Reporting work item revisions | as the poll interval | Work items only, for the whole project. Exists behind `XTSTACK_SYNC=1`. Not compared with the WIQL. |

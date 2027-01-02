@@ -1,0 +1,791 @@
+namespace gui
+
+@derive(Eq)
+pub struct Totals {
+    pub items: u64 = 0
+    pub remaining: f64 = 0.0
+    pub missing: u64 = 0
+}
+
+pub struct Board {
+    pub place: Option<core.Project> = .None
+    pub plan: core.SprintPlan = core.SprintPlan {}
+    pub sprint: Option<u64> = .None
+    pub loading: bool = false
+    pub error: Option<str> = .None
+    pub notes: Vec<str> = []
+    pub reader: str = ""
+    pub taskboard: bool = false
+    pub everyone: bool = true
+    pub missing: bool = false
+    pub states: std.BTreeSet<str> = std.BTreeSet.new()
+    pub totals: Totals = Totals {}
+    pub rows: Vec<Row> = []
+    pub cards: Vec<u64> = []
+    pub over: Option<str> = .None
+    pub table: TableState = TableState {}
+    pub sort: Option<(str, bool)> = .None
+    pub members: Vec<(str, Option<str>)> = []
+    pub closed: std.BTreeSet<str> = std.BTreeSet.new()
+    pub wait: Option<u32> = .None
+}
+
+/// The rows of a walk over the board, filled in by `App.board_walk`.
+pub struct BoardWalk {
+    pub rows: Vec<Row> = []
+    pub cards: Vec<u64> = []
+}
+
+/// What the user can do on the sprint screen.
+pub enum SprintMsg {
+    /// Opens or closes the menu with this key.
+    Menu(str),
+    Team(str),
+    PickSprint(u64),
+    /// Forward (true) or back (false).
+    Step(bool),
+    Backlog,
+    Taskboard,
+    AllStatuses,
+    Status(str),
+    Missing,
+    Sort { column: str, down: bool },
+    /// Opens (true) or closes a story of the list.
+    Fold { key: str, open: bool },
+    OpenCard(u64),
+    AddTask,
+    Retry,
+    MoveCard { index: u64, state: str },
+    /// A dragged card is over this lane, or over no lane.
+    CardOver { state: Option<str> },
+    /// The backlog table: a press, a drag, a key.
+    Table(TableAct),
+}
+
+/// The messages of the sprint screen: each one calls the method that the Rust handler called.
+pub fn on_sprint(mut s: App, move msg: SprintMsg, mut tx: Tx) {
+    match msg {
+        .Menu(key) => {
+            s.open_menu = if s.open_menu == .Some(key.clone()) { .None } else { .Some(key.clone()) }
+            if s.open_menu == .Some(key.clone()) { s.reveal_choice(key, mut tx) }
+        },
+        .Team(team) => s.choose_team(move team, mut tx),
+        .PickSprint(index) => s.choose_sprint(index, mut tx),
+        .Step(forward) => s.step_sprint(forward, mut tx),
+        .Backlog => s.board.taskboard = false,
+        .Taskboard => s.board.taskboard = true,
+        .AllStatuses => {
+            s.board.states.clear()
+            s.open_menu = .None
+        },
+        .Status(state) => s.toggle_board_state(state, mut tx),
+        .Missing => s.toggle_board_missing(mut tx),
+        .Sort { column, down } => s.sort_board(column, down, mut tx),
+        .Fold { key, open } => s.toggle_row(key, open, mut tx),
+        .OpenCard(index) => {
+            s.board.over = .None
+            s.open_item(index, mut tx)
+            s.focus_screen(mut tx)
+        },
+        .AddTask => s.start_new_item(mut tx),
+        .Retry => s.reload_board(mut tx),
+        .MoveCard { index, state } => s.move_card(index, state, mut tx),
+        .CardOver { state } => s.board.over = state,
+        .Table(act) => s.board_table(act, mut tx),
+    }
+}
+
+/// The backlog table acts: a sort rebuilds the rows, a press on a row selects its item.
+pub fn App.board_table(mut s: App, act: TableAct, mut tx: Tx) {
+    if s.list_act(.Sprint, act.clone(), mut tx) { return }
+    let rows = s.board.rows.len()
+    s.board.table = table_apply(s.board.table.clone(), act.clone(), rows)
+    match act {
+        .Sort { .. } => {
+            s.board.sort = s.board.table.sort.clone()
+            s.rebuild_board(mut tx)
+        },
+        _ => {},
+    }
+}
+
+/// A sprint is done when its work is closed.
+pub fn is_done(state: str) -> bool {
+    match state {
+        "Closed" | "Done" | "Completed" | "Removed" => true,
+        _ => false,
+    }
+}
+
+/// The first and the last day of a sprint, when its dates are days.
+priv fn sprint_days(sprint: core.Sprint) -> (Option<core.Day>, Option<core.Day>) {
+    let first: Option<core.Day> = match sprint.start.clone() {
+        .Some(text) => core.Day.from_iso(text),
+        .None => .None,
+    }
+    let last: Option<core.Day> = match sprint.finish.clone() {
+        .Some(text) => core.Day.from_iso(text),
+        .None => .None,
+    }
+    (first, last)
+}
+
+/// The sprint of today: the last one that holds today, else the last one that started, else the first.
+priv fn sprint_current(sprints: [core.Sprint], today: core.Day) -> Option<u64> {
+    let inside: Option<u64> = .None
+    let started: Option<u64> = .None
+    for i in 0..sprints.len() {
+        let (first, last) = sprint_days(sprints[i].clone())
+        if first is .Some(a) && last is .Some(b) && a <= today && today <= b {
+            inside = .Some(i)
+        }
+        if first is .Some(a) && a <= today {
+            started = .Some(i)
+        }
+    }
+    if inside is .Some(i) { return .Some(i) }
+    if started is .Some(i) { return .Some(i) }
+    if sprints.is_empty() { .None } else { .Some(0) }
+}
+
+/// Sprints with a start first, the latest start first, then by name.
+priv fn sprint_order(a: core.Sprint, b: core.Sprint) -> Ordering {
+    let no_a = a.start.is_none()
+    let no_b = b.start.is_none()
+    if no_a != no_b {
+        if no_a { return .Greater }
+        return .Less
+    }
+    let start_a: str = a.start.clone() ?? ""
+    let start_b: str = b.start.clone() ?? ""
+    if start_a != start_b {
+        if start_a < start_b { return .Less }
+        return .Greater
+    }
+    if a.name == b.name { return .Equal }
+    if a.name < b.name { return .Less }
+    .Greater
+}
+
+pub fn Board.waits_for(b: Board, ticket: u32) -> bool { b.wait == .Some(ticket) }
+
+pub fn Board.current(b: Board) -> Option<core.Sprint> {
+    match b.sprint {
+        .Some(at) => b.plan.sprints.get_cloned(at),
+        .None => .None,
+    }
+}
+
+pub fn Board.parent_of(b: Board, key: str) -> Option<str> {
+    match b.members.find_index({ m => m.0 == key }) {
+        .Some(at) => b.members[at].1.clone(),
+        .None => .None,
+    }
+}
+
+/// What the demo answers to a sprint request, from the items of its list.
+priv fn sprint_demo_answer(s: App, request: core.Request) -> Result<core.Reply, str> {
+    let items = s.items.slice(0, s.listed)
+    let got = try answer(items, s.today, request)
+    match got {
+        .Ok(reply) => .Ok(reply),
+        .Err(p) => .Err(p.text.clone()),
+    }
+}
+
+pub fn App.read_send(mut s: App, move request: core.Request, mut tx: Tx) -> (u32, Option<Result<core.Reply, str>>) {
+    let ready: Option<Result<core.Reply, str>> = if s.asker {
+        .None
+    } else if s.mode == .Demo {
+        .Some(sprint_demo_answer(s, request.clone()))
+    } else {
+        .Some(.Err("No loader for this screen."))
+    }
+    let ticket = s.ask(move request, mut tx)
+    (ticket, ready)
+}
+
+/// Asks for the board: the loading flag is on until the reply comes.
+priv fn App.board_ask(mut s: App, move request: core.Request, mut tx: Tx) {
+    s.board.loading = true
+    s.board.error = .None
+    let (ticket, ready) = s.read_send(move request, mut tx)
+    s.board.wait = .Some(ticket)
+    if ready is .Some(reply) {
+        s.answer(ticket, move reply, mut tx)
+    }
+}
+
+/// Asks again for the reply that came while another tab was in front.
+pub fn App.resume_board(mut s: App, mut tx: Tx) {
+    if s.board.wait.is_some() {
+        s.reload_board(mut tx)
+    }
+}
+
+pub fn App.open_board(mut s: App, mut tx: Tx) {
+    let .Some(place) = s.place() else { return }
+    if s.board.place.is_none() && s.gap_on(.Sprint).is_none() {
+        s.board.place = .Some(place.clone())
+        s.board_ask(move core.Request.Sprints { place, team: .None }, mut tx)
+    }
+}
+
+pub fn App.reload_board(mut s: App, mut tx: Tx) {
+    let .Some(place) = s.board.place.clone() else { return }
+    let team = s.board.plan.team.clone()
+    s.board_ask(move core.Request.Sprints { place, team }, mut tx)
+}
+
+pub fn App.choose_team(mut s: App, move team: str, mut tx: Tx) {
+    s.open_menu = .None
+    let .Some(place) = s.board.place.clone() else { return }
+    s.clear_members(mut tx)
+    s.board_ask(move core.Request.Sprints { place, team: .Some(team) }, mut tx)
+}
+
+priv fn App.clear_members(mut s: App, mut tx: Tx) {
+    s.leave_selection(mut tx)
+    s.board.members.clear()
+    s.fresh_table(.Sprint)
+    s.rebuild_board(mut tx)
+}
+
+priv fn App.leave_selection(mut s: App, mut tx: Tx) {
+    if s.home != .Sprint { return }
+    s.park(mut tx)
+    s.selected = .None
+}
+
+pub fn App.choose_sprint(mut s: App, index: u64, mut tx: Tx) {
+    s.open_menu = .None
+    let .Some(place) = s.board.place.clone() else { return }
+    let .Some(sprint) = s.board.plan.sprints.get_cloned(index) else { return }
+    if s.board.sprint != .Some(index) {
+        s.clear_members(mut tx)
+    }
+    s.board.sprint = .Some(index)
+    let team = s.board.plan.team.clone()
+    s.board_ask(move core.Request.SprintItems { place, team, sprint }, mut tx)
+}
+
+pub fn App.can_step_sprint(s: App, forward: bool) -> bool {
+    match s.board.sprint {
+        .Some(at) => if forward { at + 1 < s.board.plan.sprints.len() } else { at > 0 },
+        .None => false,
+    }
+}
+
+pub fn App.step_sprint(mut s: App, forward: bool, mut tx: Tx) {
+    if !s.can_step_sprint(forward) { return }
+    let .Some(at) = s.board.sprint else { return }
+    if forward {
+        s.choose_sprint(at + 1, mut tx)
+    } else {
+        s.choose_sprint(at - 1, mut tx)
+    }
+}
+
+pub fn App.receive_board(mut s: App, move reply: Result<core.Reply, str>, mut tx: Tx) {
+    s.board.wait = .None
+    s.board.loading = false
+    match reply {
+        .Ok(got) => s.board_got(move got, mut tx),
+        .Err(error) => {
+            s.board.error = .Some(error)
+            s.board.totals = Totals {}
+            s.board.rows.clear()
+            s.board.cards.clear()
+            s.board.over = .None
+        },
+    }
+}
+
+priv fn App.board_got(mut s: App, move got: core.Reply, mut tx: Tx) {
+    match got {
+        .Sprints(plan) => s.board_take_plan(move plan, mut tx),
+        .Items(set) => s.board_take_items(move set, mut tx),
+        .Queries(_) => {},
+    }
+}
+
+priv fn App.board_take_plan(mut s: App, move plan: core.SprintPlan, mut tx: Tx) {
+    plan.sprints.sort_by({ a, b => sprint_order(a, b) })
+    let kept: Option<u64> = match s.board.current() {
+        .Some(cur) => plan.sprints.find_index({ x => x.id == cur.id }),
+        .None => .None,
+    }
+    s.board.notes = plan.notes.clone()
+    s.board.reader = plan.reader.clone()
+    s.board.sprint = match kept {
+        .Some(k) => .Some(k),
+        .None => sprint_current(plan.sprints, s.today),
+    }
+    s.board.plan = plan
+    if s.board.sprint is .Some(index) {
+        s.choose_sprint(index, mut tx)
+    }
+}
+
+priv fn App.board_take_items(mut s: App, move set: core.ItemSet, mut tx: Tx) {
+    let .Some(place) = s.board.place.clone() else { return }
+    let members = member_keys(place.org, set.rows)
+    s.board.members = members
+    s.board.reader = set.reader.clone()
+    for i in 0..set.notes.len() {
+        s.board.notes.push(set.notes[i].clone())
+    }
+    for i in 0..set.items.len() {
+        let _ = s.adopt(set.items[i].clone(), mut tx)
+    }
+    s.rebuild_board(mut tx)
+    s.need_avatars(mut tx)
+}
+
+/// The members of the board that are here, not deleted and not removed, with the index of their parent.
+priv fn board_member_rows(s: App) -> Vec<(u64, Option<u64>)> {
+    let out: Vec<(u64, Option<u64>)> = []
+    for i in 0..s.board.members.len() {
+        let (key, up) = s.board.members[i].clone()
+        if s.deleted.contains(key.clone()) { continue }
+        let .Some(index) = s.index_of(key) else { continue }
+        if s.items[index].state == "Removed" { continue }
+        let parent: Option<u64> = match up {
+            .Some(u) => s.index_of(u),
+            .None => .None,
+        }
+        out.push((index, parent))
+    }
+    out
+}
+
+/// Newest changed first, then by id and organization.
+priv fn board_newest(items: [core.WorkItem], a: u64, b: u64) -> Ordering {
+    let ta: i64 = core.millis(items[a].changed.clone()) ?? 0
+    let tb: i64 = core.millis(items[b].changed.clone()) ?? 0
+    if ta != tb {
+        if tb < ta { return .Less }
+        return .Greater
+    }
+    if items[a].id != items[b].id {
+        if items[a].id < items[b].id { return .Less }
+        return .Greater
+    }
+    if items[a].org == items[b].org { return .Equal }
+    if items[a].org < items[b].org { return .Less }
+    .Greater
+}
+
+priv fn board_reverse(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+priv fn board_then(first: Ordering, next: Ordering) -> Ordering {
+    match first {
+        .Equal => next,
+        _ => first,
+    }
+}
+
+/// A column sort orders the stories, and the tasks inside each story. Without one, the newest first.
+priv fn board_order(items: [core.WorkItem], sort: Option<(str, bool)>, a: u64, b: u64) -> Ordering {
+    match sort {
+        .Some((column, down)) => {
+            let o = core.wiql_compare(items[a].clone(), items[b].clone(), column)
+            let o2 = if down { board_reverse(o) } else { o }
+            board_then(o2, board_newest(items, a, b))
+        },
+        .None => board_newest(items, a, b),
+    }
+}
+
+/// Whether the item is in the sprint (or has no sprint) and passes the missing-plan filter.
+priv fn board_wanted(item: core.WorkItem, path: Option<str>, missing: bool) -> bool {
+    let in_sprint = match path {
+        .Some(p) => item.iteration.is_empty() || p == item.iteration,
+        .None => true,
+    }
+    in_sprint && (!missing || (!is_done(item.state.clone()) && missing_plan(item.clone())))
+}
+
+/// Walks one story and its tasks, and fills the rows and the cards. Returns whether anything of it shows.
+priv fn App.board_walk(s: App, index: u64, depth: u32, below: Map<u64, Vec<u64>>, path: Option<str>, missing: bool, mut walk: BoardWalk) -> bool {
+    let children: Vec<u64> = below.lookup(index) ?? []
+    let closed = s.board.closed.contains(s.item_key(index))
+    let at = walk.rows.len()
+    walk.rows.push(Row { index, depth, open: .None })
+    let inside = false
+    if depth < 8 {
+        for i in 0..children.len() {
+            if s.board_walk(children[i], depth + 1, below, path, missing, mut walk) {
+                inside = true
+            }
+        }
+    }
+    let mine = board_wanted(s.items[index].clone(), path.clone(), missing)
+    if !mine && !inside {
+        walk.rows = walk.rows.slice(0, at)
+        return false
+    }
+    if inside {
+        walk.rows[at].open = .Some(!closed)
+        if closed {
+            walk.rows = walk.rows.slice(0, at + 1)
+        }
+    }
+    if mine && (children.is_empty() || s.items[index].kind == "Task") {
+        walk.cards.push(index)
+    }
+    true
+}
+
+/// Builds the rows of the board, the cards of the taskboard and the totals from the members.
+pub fn App.rebuild_board(mut s: App, mut tx: Tx) {
+    let members = board_member_rows(s)
+    let present: std.BTreeSet<u64> = std.BTreeSet.new()
+    for m in members.clone() {
+        let _ = present.insert(m.0)
+    }
+    // A link to an item that the run does not hold gives a root.
+    let linked: Vec<(u64, Option<u64>)> = []
+    for (index, up) in members {
+        let parent: Option<u64> = match up {
+            .Some(u) if present.contains(u) => .Some(u),
+            _ => .None,
+        }
+        linked.push((index, parent))
+    }
+    let (tops, parents, below) = member_tree(linked)
+    let sort = s.board.sort.clone()
+    let items = s.items
+    tops.sort_by({ a, b => board_order(items, sort.clone(), a, b) })
+    for p in parents {
+        let kids: Vec<u64> = below.lookup(p) ?? []
+        kids.sort_by({ a, b => board_order(items, sort.clone(), a, b) })
+        let _ = below.insert(p, kids)
+    }
+    let path: Option<str> = match s.board.current() {
+        .Some(cur) => .Some(cur.path.clone()),
+        .None => .None,
+    }
+    let missing = s.board.missing
+    let walk = BoardWalk {}
+    for top in tops {
+        let _ = s.board_walk(top, 0, below, path, missing, mut walk)
+    }
+    let totals = Totals {}
+    for index in 0..s.items.len() {
+        if present.contains(index) && board_wanted(s.items[index].clone(), path, missing) {
+            totals.items += 1
+            if !is_done(s.items[index].state.clone()) {
+                totals.remaining += match s.items[index].remaining_work.clone() {
+                    .Some(h) => h.get(),
+                    .None => 0.0,
+                }
+                if missing_plan(s.items[index].clone()) { totals.missing += 1 }
+            }
+        }
+    }
+    let cards = walk.cards
+    cards.sort_by({ a, b => board_newest(items, a, b) })
+    s.board.totals = totals
+    let held = s.cursor_item(.Sprint)
+    s.board.rows = walk.rows
+    s.follow_cursor(.Sprint, held)
+    s.board.cards = cards
+}
+
+pub fn App.sort_board(mut s: App, column: str, down: bool, mut tx: Tx) {
+    s.board.sort = .Some((column.clone(), down))
+    s.rebuild_board(mut tx)
+}
+
+pub fn App.toggle_row(mut s: App, key: str, open: bool, mut tx: Tx) {
+    if open {
+        let _ = s.board.closed.remove(key)
+    } else {
+        let _ = s.board.closed.insert(key.clone())
+    }
+    s.rebuild_board(mut tx)
+}
+
+pub fn App.set_everyone(mut s: App, _everyone: bool, mut tx: Tx) {
+    s.board.everyone = true
+    s.rebuild_board(mut tx)
+}
+
+pub fn App.toggle_board_state(mut s: App, state: str, mut tx: Tx) {
+    if !s.board.states.remove(state) {
+        let _ = s.board.states.insert(state.clone())
+    }
+}
+
+pub fn App.board_lanes(s: App) -> Vec<str> {
+    let all = s.board_columns()
+    let out: Vec<str> = []
+    for state in all {
+        let shown = if s.board.states.is_empty() {
+            !s.column_cards(state).is_empty()
+        } else {
+            s.board.states.contains(state)
+        }
+        if shown { out.push(state.clone()) }
+    }
+    out
+}
+
+pub fn App.toggle_board_missing(mut s: App, mut tx: Tx) {
+    s.board.missing = !s.board.missing
+    s.rebuild_board(mut tx)
+}
+
+/// The dates of the sprint and how long is left: the text the board shows under the sprint name.
+pub fn App.board_dates(s: App) -> Option<(str, str)> {
+    let .Some(sprint) = s.board.current() else { return .None }
+    let (start, finish) = sprint_days(sprint)
+    let .Some(first) = start else { return .None }
+    let .Some(last) = finish else { return .None }
+    let left: str = if s.today > last {
+        "finished"
+    } else if s.today < first {
+        let n = first.since(s.today)
+        if n == 1 { "starts tomorrow" } else { "starts in ${n} days" }
+    } else {
+        let n = s.today.work_days_to(last)
+        if n == 1 { "1 work day left" } else { "${n} work days left" }
+    }
+    // The sprint dates are days, so the zone does not move them.
+    let from = short_time(Zone {}, first.iso())
+    let to = short_time(Zone {}, last.iso())
+    .Some(("$from – $to", left))
+}
+
+/// The states of the cards, in the order of the board.
+pub fn App.board_columns(s: App) -> Vec<str> {
+    let on_cards: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..s.board.cards.len() {
+        let _ = on_cards.insert(s.items[s.board.cards[i]].kind.clone())
+    }
+    let found: Vec<(u64, str)> = []
+    for k in 0..s.board.plan.kinds.len() {
+        let kind = s.board.plan.kinds[k].clone()
+        if !on_cards.contains(kind.kind.clone()) { continue }
+        for st in 0..kind.states.len() {
+            let (name, category) = kind.states[st].clone()
+            let .Some(rank) = board_rank(category) else { continue }
+            if !board_named(found, name.clone()) {
+                found.push((rank, name.clone()))
+            }
+        }
+    }
+    for c in 0..s.board.cards.len() {
+        let state = s.shown_state(s.board.cards[c])
+        if !board_named(found, state.clone()) {
+            let rank: u64 = match state {
+                "New" | "To Do" | "Proposed" | "Approved" => 0,
+                "Resolved" => 2,
+                _ => if is_done(state) { 3 } else { 1 },
+            }
+            found.push((rank, state.clone()))
+        }
+    }
+    let out: Vec<str> = []
+    for rank in 0..4 {
+        for f in found {
+            if f.0 == rank { out.push(f.1.clone()) }
+        }
+    }
+    out
+}
+
+/// The rank of a category of the plan on the board, when it has one.
+priv fn board_rank(category: str) -> Option<u64> {
+    match category {
+        "Proposed" => .Some(0),
+        "InProgress" => .Some(1),
+        "Resolved" => .Some(2),
+        "Completed" => .Some(3),
+        _ => .None,
+    }
+}
+
+priv fn board_named(found: [(u64, str)], name: str) -> bool {
+    for f in found {
+        if f.1 == name { return true }
+    }
+    false
+}
+
+pub fn App.column_cards(s: App, state: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.board.cards.len() {
+        let index = s.board.cards[i]
+        if s.shown_state(index) == state { out.push(index) }
+    }
+    out
+}
+
+pub fn App.card_parent(s: App, index: u64) -> Option<u64> {
+    match Board.parent_of(s.board, s.item_key(index)) {
+        .Some(key) => s.index_of(key),
+        .None => .None,
+    }
+}
+
+pub fn App.can_move(s: App, index: u64, state: str) -> bool {
+    if !s.can_write() { return false }
+    if s.items[index].state == state { return true }
+    for next in s.next_states(index) {
+        if next == state { return true }
+    }
+    false
+}
+
+/// Moves a card to another column. Nothing is sent: the change waits in the draft until it is reviewed.
+pub fn App.move_card(mut s: App, index: u64, state: str, mut tx: Tx) {
+    s.board.over = .None
+    if s.shown_state(index) == state { return }
+    if !s.can_write() {
+        s.notice = .Some("This data is read-only. The card did not move.")
+        return
+    }
+    let kind = s.items[index].kind.clone()
+    let saved = s.items[index].state.clone()
+    if !s.knows_states(index) {
+        s.need_item_choices(index, mut tx)
+        let text: str = match s.states_problem(index) {
+            .Some(e) => "The allowed states were not read: $e",
+            .None => "The allowed states are not read yet. Move the card again in a moment.",
+        }
+        s.notice = .Some(text)
+        return
+    }
+    if !s.can_move(index, state.clone()) {
+        let allowed: Vec<str> = []
+        for next in s.next_states(index) {
+            if next != saved { allowed.push(next.clone()) }
+        }
+        let options = std.text.join(allowed, " or ")
+        s.notice = .Some("A $kind cannot go from $saved to $state. It can go to $options.")
+        return
+    }
+    s.select_item(index, mut tx)
+    match s.draft.clone() {
+        .Some(draft) => {
+            let moved = draft
+            moved.state = state.clone()
+            s.draft = .Some(moved)
+        },
+        .None => {},
+    }
+}
+
+/// The states after (forward) or before a column, nearest first.
+priv fn board_ahead(columns: [str], at: u64, forward: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if forward {
+        let i: u64 = at + 1
+        while i < columns.len() {
+            out.push(columns[i].clone())
+            i += 1
+        }
+    } else {
+        let i: u64 = at
+        while i > 0 {
+            i -= 1
+            out.push(columns[i].clone())
+        }
+    }
+    out
+}
+
+/// The arrow keys of the taskboard: up and down inside a column, left and right to the next column with cards.
+/// Gives the keyboard to the card of an item and brings it into view in its lane.
+priv fn App.show_card(mut s: App, index: u64, mut tx: Tx) {
+    let key = "card-${s.item_key(index)}"
+    // The window gives the keyboard only to an element that is on the screen, so the card comes into view first.
+    tx.reveal(key.clone())
+    tx.focus(key)
+}
+
+/// A menu of the sprints or the teams opens at the top of its list: the chosen row comes into view.
+priv fn App.reveal_choice(mut s: App, key: str, mut tx: Tx) {
+    let at: Option<u64> = if key == "sprint-picker" {
+        s.board.sprint
+    } else if key == "team-picker" {
+        s.board.plan.teams.find_index({ t => s.board.plan.team == .Some(t.name.clone()) })
+    } else {
+        .None
+    }
+    if at is .Some(i) { tx.reveal("${key}-${i}") }
+}
+
+priv fn App.board_step_card(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    let .Some(index) = s.selected_index() else { return false }
+    let columns = s.board_columns()
+    let here = s.shown_state(index)
+    let .Some(at) = columns.find_index({ c => c == here }) else { return false }
+    let forward = ev.key is .Right || ev.key is .Down
+    if ev.mods.shift && (ev.key is .Left || ev.key is .Right) {
+        for state in board_ahead(columns, at, forward) {
+            if s.can_move(index, state.clone()) {
+                s.move_card(index, state.clone(), mut tx)
+                s.show_card(index, mut tx)
+                return true
+            }
+        }
+        return true
+    }
+    let cards = s.column_cards(columns[at].clone())
+    let row: u64 = match cards.find_index({ c => c == index }) {
+        .Some(r) => r,
+        .None => 0,
+    }
+    let next: Option<u64> = match ev.key {
+        .Down => cards.get_cloned(row + 1),
+        .Up => if row > 0 { cards.get_cloned(row - 1) } else { .None },
+        .Left | .Right => {
+            let found: Option<u64> = .None
+            for state in board_ahead(columns, at, forward) {
+                let more = s.column_cards(state)
+                if found.is_none() && !more.is_empty() {
+                    let pick = if row < more.len() - 1 { row } else { more.len() - 1 }
+                    found = .Some(more[pick])
+                }
+            }
+            found
+        },
+        _ => return false,
+    }
+    if next is .Some(n) {
+        s.select_item(n, mut tx)
+        s.show_card(n, mut tx)
+    }
+    true
+}
+
+pub fn App.on_board_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    if tx.typing || ev.mods.opt || ev.mods.ctrl || ev.mods.cmd { return false }
+    match ev.key {
+        .Char { ch } if ch == 91 => s.step_sprint(false, mut tx),
+        .Char { ch } if ch == 93 => s.step_sprint(true, mut tx),
+        .Char { ch } if ch == 98 => {
+            s.board.taskboard = !s.board.taskboard
+            s.focus_screen(mut tx)
+        },
+        .Char { ch } if ch == 97 => s.start_new_item(mut tx),
+        .Enter if s.board.taskboard => {
+            if s.selected_index() is .Some(index) {
+                s.open_item(index, mut tx)
+                s.focus_screen(mut tx)
+            }
+        },
+        .Left | .Right | .Up | .Down if s.board.taskboard => return s.board_step_card(ev, mut tx),
+        _ => return false,
+    }
+    true
+}

@@ -1,0 +1,277 @@
+/// The tabs of the top band, All projects first, then one tab for each open project.
+namespace gui
+
+/// The label of the option that adds an account.
+pub const ADD_LABEL: str = "Add account or project"
+/// From this width on, a tab shows the organization too.
+const FULL_W: f32 = TABS_FULL_W
+const GAP: f32 = TABS_GAP
+
+/// What a tab draws. The strip calls the drawing later, so this holds its own copy.
+pub struct Face {
+    pub id: str = ""
+    pub full: str = ""
+    pub chip: TabFace
+    /// How far a drag moves this tab from its place.
+    pub shift: f32 = 0.0
+    pub held: bool = false
+}
+
+/// The glyph of the service of a tab.
+priv fn tabs_glyph(org: str) -> kit.Glyph {
+    match core.Provider.of(org) {
+        core.Provider.AzureDevOps => kit.Glyph.AzureDevOps,
+        core.Provider.GitHub => kit.Glyph.GitHub,
+        core.Provider.GitLab => kit.Glyph.GitLab,
+        core.Provider.Jira => kit.Glyph.Jira,
+    }
+}
+
+/// The faces of the strip.
+priv fn tabs_faces(s: App) -> Vec<Face> {
+    let counts = s.project_counts()
+    let strip = s.tabs.strip()
+    let (all_w, width, icon_only) = s.tabs_widths()
+    let drag = s.tabs.drag.clone()
+    let faces: Vec<Face> = []
+    for at in 0..strip.len() {
+        let id = strip[at].clone()
+        let service: Option<core.Provider> = match split_id(id.clone()) {
+            .Some((org, _)) => .Some(core.Provider.of(org)),
+            .None => .None,
+        }
+        let reviews: u64 = 0
+        match service {
+            .Some(_) => {
+                if s.project_at(id.clone()) is .Some(p) { reviews = counts[p].1 }
+            },
+            .None => {
+                for c in counts { reviews += c.1 }
+            },
+        }
+        let (full, short) = tab_names(id.clone())
+        let label = match service {
+            .Some(p) => "${full}, ${core.Provider.name(p)}",
+            .None => full.clone(),
+        }
+        if reviews > 0 {
+            label = "${label}, ${reviews} to review"
+        }
+        let glyph = match split_id(id.clone()) {
+            .Some((org, _)) => tabs_glyph(org),
+            .None => kit.Glyph.Grid,
+        }
+        faces.push(Face {
+            id: id.clone(),
+            full: full.clone(),
+            chip: TabFace {
+                glyph,
+                name: if width >= FULL_W { full.clone() } else { short },
+                label,
+                count: reviews,
+                width: if service.is_some() { width } else { all_w },
+                icon_only: icon_only && service.is_none(),
+            },
+            // The held tab follows the pointer, and the tabs that it passed make room for it.
+            shift: if !drag.active { 0.0 } else if at == drag.from { drag.delta } else if at > drag.from && at <= drag.to { 0.0 - width - GAP } else if at < drag.from && at >= drag.to { width + GAP } else { 0.0 },
+            held: drag.active && at == drag.from,
+        })
+    }
+    faces
+}
+
+/// The strip with its tabs and the "+" button that opens one more project, in the top band. All projects stays at
+/// the left edge. When the other tabs need more room than the strip has, they scroll behind it, and the "+" stays in view.
+pub fn tabs_strip(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let faces = tabs_faces(s)
+    let view_w = s.tabs_view_w()
+    let all_w = faces[0].chip.width
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("project-strip", ui.Box { w: .Hug, h: .Fixed { pt: kit.TAB_H }, gap: GAP, align: .Center }, |mut v| {
+        v.row(TABS_SCROLL, ui.Box { w: .Fixed { pt: view_w }, h: .Fixed { pt: kit.TAB_H } }, |mut v| {
+            strip_tab(s, cx, faces[0], 0, 0.0, mut v)
+            if faces.len() > 1 {
+                v.stack("project-tabs-moving", ui.Box { style: clip, w: .Fixed { pt: std.f32.max(view_w - all_w, 0.0) }, h: .Fill }, |mut v| {
+                    // The held tab is drawn last, so it goes over the tabs that it passes.
+                    for over in [false, true] {
+                        let x = GAP - s.tabs.scroll
+                        for n in 1..faces.len() {
+                            if faces[n].held == over { strip_tab(s, cx, faces[n], n, x + faces[n].shift, mut v) }
+                            x += faces[n].chip.width + GAP
+                        }
+                    }
+                })
+            }
+        })
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+            match ev.kind {
+                // A wheel that turns only up and down moves the tabs too.
+                .Wheel { dx, dy, .. } => if s.tabs_content_w() > view_w { .Send(Msg.Tabs(TabsMsg.Scroll { by: if dx == 0.0 { dy } else { dx } })) } else { .Pass },
+                _ => .Pass,
+            }
+        })
+        tabs_trigger(s, cx, mut v)
+    })
+}
+
+/// What the button of a project tab does besides the press: the drag, the middle button and the keys that close it.
+/// A control that takes the pointer down gets no press, so a drag that did not move chooses the tab.
+priv fn strip_wire(s: App, id: str, mut v: ui.View<Msg>) {
+    v.on_key(ui.KeyIn.Delete, ui.Mods {}, Msg.Tabs(TabsMsg.Close(id.clone())))
+    v.on_key(ui.KeyIn.Backspace, ui.Mods {}, Msg.Tabs(TabsMsg.Close(id.clone())))
+    let holds = s.tabs.drag.held.is_some()
+    // The place in the event counts from the tab, which moves with the pointer.
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        match ev.kind {
+            .Down { button, .. } => match button {
+                .Left => .Send(Msg.Tabs(TabsMsg.DragPress { id: id.clone(), x: ev.rect.x + ev.x })),
+                .Middle => .Send(Msg.Tabs(TabsMsg.Close(id.clone()))),
+                .Right => .Pass,
+            },
+            .Move if holds => .Send(Msg.Tabs(TabsMsg.DragMove { x: ev.rect.x + ev.x })),
+            .Up { .. } if holds => .Send(Msg.Tabs(TabsMsg.DragRelease)),
+            .Cancel if holds => .Send(Msg.Tabs(TabsMsg.DragCancel)),
+            _ => .Pass,
+        }
+    })
+}
+
+/// One tab at `x`, with its cross. A project tab can be dragged; the middle button, Delete and Backspace close it.
+priv fn strip_tab(s: App, cx: Cx, face: Face, n: u64, x: f32, mut v: ui.View<Msg>) {
+    let selected = n == s.tabs.active_at()
+    let closable = face.id != ALL_PROJECTS
+    let glyph = face.chip.glyph
+    let t = cx.theme.tone
+    let chip_w = face.chip.width
+    let st = v.style(if face.held { ui.Style { bg: .Some(t.canvas), radius: kit.CORNER_ROW } } else { ui.Style {} })
+    v.stack("tab-${n}", ui.Box { style: st, w: .Fixed { pt: chip_w }, h: .Fixed { pt: kit.TAB_H } }, |mut v| {
+        kit.tab_chip(mut v, tab_key(n), face.chip.label.clone(), face.chip.name.clone(), face.chip.count, chip_w, face.chip.icon_only, selected, closable, cx.theme, |mut mv| {
+            kit.icon(mut mv, "mark", glyph, 14.0, if selected { t.ink } else { t.second })
+        }, |mut bv| { if closable { strip_wire(s, face.id, mut bv) } }, Msg.Tabs(TabsMsg.Go(face.id.clone())))
+        if closable {
+            // Only as wide as the cross: a wider cell would take the press of the tab.
+            v.row("close-${n}", ui.Box { w: .Fixed { pt: kit.TAB_CLOSE_W }, h: .Fill, align: .Center }, |mut v| {
+                kit.tab_close(mut v, "${TABS_KEY}-close-${n}", face.full.clone(), selected, cx.theme, Msg.Tabs(TabsMsg.Close(face.id.clone())))
+            })
+            v.margin_x(chip_w - kit.TAB_CLOSE_IN - kit.TAB_CLOSE_W, 0.0)
+        }
+    })
+    if x != 0.0 { v.margin_x(x, 0.0) }
+}
+
+/// The "+" button of the strip: it opens the list of the projects.
+priv fn tabs_trigger(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), radius: kit.CORNER_ROW, focus_for: v.scope_id().child(PROJECT_KEY) })
+    v.stack(PROJECT_KEY, ui.Box { w: .Fixed { pt: kit.TAB_H }, h: .Fixed { pt: kit.TAB_H } }, |mut v| {
+        v.button_box("press", "", .Fill, .Fill, st, Msg.Tabs(TabsMsg.Picker))
+        v.describe_label("Open a project in a tab")
+        kit.help(mut v, "project-tip", "Open a project in a tab (${combo_text("T")} or ${combo_text("P")})", cx.theme)
+        v.row("cells", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            kit.icon(mut v, "plus", .Plus, 14.0, t.second)
+        })
+        picker_anchor(s, cx, mut v)
+    })
+}
+
+/// Whether a page takes the place of the screen: a tab that waits for its project, or a screen that
+/// the service of the tab lacks. As the Rust `instead`: never for the accounts, the runs or the components.
+pub fn tabs_instead_shows(s: App) -> bool {
+    if s.screen == Screen.Accounts || s.screen == Screen.Runs || s.screen == Screen.Components || s.needs_account() { return false }
+    if s.scope() is .None { return false }
+    s.waits_for_project() || s.gap_on(s.screen) is .Some(_)
+}
+
+/// One line of a page: the title in the item face, or the hint in the body face, centred.
+priv fn page_line(mut v: ui.View<Msg>, key: str, text: str, font: ui.Font, ink: ui.Color, height: f32) {
+    let st = v.style(ui.Style { font, color: .Some(ink) })
+    v.text_box(key, text, .Hug, .Fixed { pt: height }, st)
+}
+
+/// The page that takes the place of a screen that the tab cannot show. Draws nothing when the screen is shown as it is.
+pub fn tabs_instead(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let t = cx.theme.tone
+    let scope = s.scope()
+    let (org, project) = scope.unwrap_or(("", ""))
+    let name = core.place_name(org.clone(), project.clone())
+    let service = core.Provider.name(core.Provider.of(org.clone()))
+    if s.waits_for_project() {
+        let reading = s.loading || s.refreshing
+        let title: str = if reading { "Reading ${name}" } else { "${name} is not in your projects" }
+        let hint: str = if reading { "The tab opens when ${service} answers." } else { "No account that is on gives this ${service} project." }
+        let id = s.tabs.active.clone()
+        v.col("tab-waits", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_MD, align: .Center, justify: .Center }, |mut v| {
+            page_line(mut v, "tab-waits-title", title, kit.item_title_font(), t.ink, 28.0)
+            page_line(mut v, "tab-waits-hint", hint, kit.body_font(), t.second, 20.0)
+            if !reading {
+                v.row("tab-waits-actions", ui.Box { w: .Hug, h: .Fixed { pt: 28.0 }, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                    kit.pill(mut v, "tab-accounts", "Open accounts", kit.Look.Outline, cx.theme, Msg.Tabs(TabsMsg.OpenAccounts))
+                    kit.pill(mut v, "tab-close", "Close tab", kit.Look.Quiet, cx.theme, Msg.Tabs(TabsMsg.CloseWaiting(id.clone())))
+                })
+            }
+        })
+        return
+    }
+    if s.gap_on(s.screen) is .Some(lacks) {
+        let title: str = "${service} has no ${lacks}"
+        let hint: str = "This screen shows nothing for ${name}."
+        v.col("tab-gap", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_MD, align: .Center, justify: .Center }, |mut v| {
+            page_line(mut v, "tab-gap-title", title, kit.item_title_font(), t.ink, 28.0)
+            page_line(mut v, "tab-gap-hint", hint, kit.body_font(), t.second, 20.0)
+            kit.pill(mut v, "tab-gap-work", "Show the work items", kit.Look.Outline, cx.theme, Msg.Tabs(TabsMsg.ShowWork))
+        })
+    }
+}
+
+/// The list of the projects that the picker of the "+" button offers: All projects, then the projects
+/// that were used last, then the way to add an account. Its rows carry the name and the detail.
+priv fn picker_row(mut v: ui.View<Msg>, cx: Cx, at: u64, id: str, name: str, detail: str, on: bool, current: bool, move msg: Msg) {
+    let t = cx.theme.tone
+    let st = v.style(ui.Style { bg: if on { .Some(t.veil(t.ink, 0.06)) } else { .Some(ui.Color.clear()) }, hover_bg: .Some(t.veil(t.ink, 0.04)), radius: kit.CORNER_ROW, focus_for: v.scope_id().child("project-option-${at}") })
+    let label = "${name}, ${detail}"
+    v.stack("project-option-${at}", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }, |mut v| {
+        v.button_box("press", "", .Fill, .Fill, st, move msg)
+        v.describe_label(label)
+        v.row("cells", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: kit.SPACE_MD, pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }, |mut v| {
+            let name_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+            v.text_box("name", name.clone(), .Hug, .Fixed { pt: 18.0 }, name_st)
+            // Each row keeps the room of the tick, so the details end on one line.
+            let room = 752.0 - 4.0 * kit.SPACE_MD - 14.0 - kit.measure(mut v, name.clone(), kit.body_font())
+            let shown = kit.fit_line(mut v, detail.clone(), kit.body_font(), room)
+            let detail_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+            v.text_box("description", shown, .Fill, .Fixed { pt: 18.0 }, detail_st)
+            v.row("mark", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: 14.0 } }, |mut v| {
+                if current { kit.icon(mut v, "project-tick-${at}", .Check, 14.0, t.ink) }
+            })
+        })
+    })
+}
+
+/// Whether the picker, 760 pt wide from the "+" button, runs past the right edge of the window. Then it ends at the
+/// button instead.
+priv fn picker_at_end(s: App, cx: Cx) -> bool {
+    s.rail_w(cx.w) + s.top_lead(cx.w) + s.tabs_view_w() + GAP + 760.0 > cx.w
+}
+
+/// The picker of the "+" button. It hangs under the button, starting or ending at it, and is drawn inside the
+/// button so that it follows the button.
+pub fn picker_anchor(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    if !s.switcher.open { return }
+    let at_end = picker_at_end(s, cx)
+    let t = cx.theme.tone
+    let panel = v.style(ui.Style { bg: .Some(t.panel), border: .Some(picker_edge(t)), border_w: 1.0, radius: kit.CORNER_CARD, clip_children: true, overlay: true })
+    v.col("project-menu-anchor", ui.Box { w: .Fixed { pt: kit.TAB_H }, h: .Fixed { pt: 0.0 }, align: if at_end { .End } else { .Start }, pad: ui.Insets { left: 0.0, top: 36.0, right: 0.0, bottom: 0.0, specified: true } }, |mut v| {
+        v.col("project-content", ui.Box { w: .Fixed { pt: 760.0 }, h: .Hug, style: panel }, |mut v| {
+            let options = s.project_options()
+            let hits = project_hits(options, s.switcher.query.value.clone())
+            combobox_search(mut v, "project-search", "Search Project", "Type a project, organization, account or service", s.switcher.query.clone(), cx.theme, hits.len(), combobox_current(s.switcher, hits), |act: ComboAct| -> Msg { Msg.Tabs(TabsMsg.Switch(act.clone())) })
+            kit.rule(mut v, "project-divider", cx.theme)
+            v.scroll("project-scroll-area", ui.Box { w: .Fill, h: .Hug, max_h: 291.0, pad: ui.Insets.all(4.0) }, |mut v| {
+                for k in 0..hits.len() {
+                    let option = options[hits[k]].clone()
+                    picker_row(mut v, cx, k, option.id.clone(), option.name, option.detail, k == s.switcher.at, s.tabs.active == option.id, Msg.Tabs(TabsMsg.Pick(option.id.clone())))
+                }
+            })
+        })
+    })
+}

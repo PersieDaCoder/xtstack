@@ -1,0 +1,99 @@
+namespace gui
+
+test "the table acts change the widths, the order, the sort and the cursor" {
+    let left = TableEdge { column: "b", width: 100.0, least: 56.0 }
+    let right = TableEdge { column: "c", width: 80.0, least: 56.0 }
+    let held = table_apply(TableState {}, TableAct.Grip { left: left.clone(), right: .Some(right) }, 5)
+    let pulled = table_apply(held.clone(), TableAct.Pull { dx: 10.0 }, 5)
+    assert pulled.widths.get_cloned("b") == .Some(110.0) && pulled.widths.get_cloned("c") == .Some(70.0)
+    // The neighbour stops at its least width, and the two keep their sum.
+    let most = table_apply(pulled.clone(), TableAct.Pull { dx: 500.0 }, 5)
+    assert most.widths.get_cloned("b") == .Some(124.0) && most.widths.get_cloned("c") == .Some(56.0)
+    assert table_apply(most.clone(), TableAct.Pull { dx: 0.0 }, 5).widths.is_empty()
+    let stopped = table_apply(most.clone(), TableAct.PullCancel, 5)
+    assert stopped.widths.is_empty() && stopped.grip.is_none()
+    let s = table_apply(most, TableAct.PullEnd { dx: -500.0 }, 5)
+    assert s.widths.get_cloned("b") == .Some(56.0) && s.widths.get_cloned("c") == .Some(124.0) && s.grip.is_none()
+    // A double press takes hold of the divider too. Its end does not bring the old width back.
+    let s1 = table_apply(s, TableAct.Grip { left, right: .None }, 5)
+    let s2 = table_apply(table_apply(s1, TableAct.Reset { column: "b" }, 5), TableAct.PullEnd { dx: 0.0 }, 5)
+    assert s2.widths.get_cloned("b").is_none()
+    let lifted = table_apply(s2, TableAct.Lift { column: "a", dx: 30.0 }, 5)
+    assert lifted.lift.is_some()
+    let s3 = table_apply(lifted, TableAct.Reorder { columns: ["b", "c", "a"] }, 5)
+    assert s3.lift.is_none() && std.text.join(table_order(s3.clone(), ["a", "b", "c"]), ",") == "b,c,a"
+    let s4 = table_apply(s3, TableAct.Sort { column: "c" }, 5)
+    assert s4.sort.is_some()
+    // with no cursor the first step goes to the first row, and the next one is kept inside the rows
+    let s5 = table_apply(s4, TableAct.Step { delta: 9, extend: false }, 5)
+    assert (s5.cursor ?? 99) == 0
+    let s5b = table_apply(s5, TableAct.Step { delta: 9, extend: false }, 5)
+    assert (s5b.cursor ?? 99) == 4
+    let s5 = s5b
+    let s6 = table_apply(s5, TableAct.Scroll { top: 30.0 }, 5)
+    assert s6.scroll == 30.0
+}
+
+test "a dropped header lands past the middles that it crossed" {
+    let w = [100.0f32, 100.0, 100.0]
+    assert table_slot(w, 0, 40.0) == 0 && table_slot(w, 0, 90.0) == 0
+    assert table_slot(w, 0, 110.0) == 1 && table_slot(w, 0, 260.0) == 2
+    assert table_slot(w, 2, -160.0) == 1 && table_slot(w, 2, -210.0) == 0
+    assert table_slot(w, 1, -1000.0) == 0
+}
+
+test "the zoom acts zoom around the point, drag the place and fit the content" {
+    let z = zoom_apply(ZoomPan {}, ZoomAct.ZoomIn { x: 0.0, y: 0.0 })
+    assert z.scale == ZOOM_STEP
+    let back = zoom_apply(z, ZoomAct.ZoomOut { x: 0.0, y: 0.0 })
+    assert std.f32.max(back.scale - 1.0, 1.0 - back.scale) < 0.0001
+    let up = zoom_apply(ZoomPan {}, ZoomAct.Wheel { x: 0.0, y: 0.0, dy: -2.0 })
+    assert up.scale == ZOOM_STEP
+    let still = zoom_apply(ZoomPan {}, ZoomAct.Wheel { x: 0.0, y: 0.0, dy: 0.0 })
+    assert still.scale == 1.0
+    let g = zoom_apply(ZoomPan { x: 5.0, y: 6.0 }, ZoomAct.Grab)
+    let d = zoom_apply(g, ZoomAct.Drag { dx: 10.0, dy: 1.0 })
+    assert d.x == 15.0 && d.y == 7.0
+    let f = zoom_apply(ZoomPan {}, ZoomAct.Fit { w: 300.0, h: 200.0, cw: 60.0, ch: 30.0 })
+    assert f.scale == ZOOM_MAX && f.x == 90.0
+}
+
+test "the diff items show the headers, the hunk of the lines, the pairs of a split" {
+    let blocks: Vec<DiffBlock> = []
+    blocks.push(DiffBlock { path: "a", rows: diff_rows("a\nb\nc", "a\nx\nc") })
+    let threads: Vec<DiffThread> = []
+    let unified = diff_items(DiffState {}, blocks.clone(), threads.clone())
+    // the header, then the one hunk: its four rows
+    assert unified.len() == 5
+    assert unified[1].left == 0 && !unified[1].header
+    let split = diff_items(DiffState { mode: .Split }, blocks.clone(), threads.clone())
+    // header, then a pair for each row of the hunk
+    assert split.len() == 4
+    assert split[2].left == 1 && split[2].right == 2
+    let closed = diff_items(diff_collapse(DiffState {}, "a"), blocks, threads)
+    assert closed.len() == 1 && closed[0].header
+}
+
+test "a reveal opens the file, scrolls to the line and clears itself" {
+    let blocks = diff_long_blocks("long")
+    let threads: Vec<DiffThread> = []
+    let state = DiffState { reveal: .Some(("long", .Some(50))), collapsed: std.BTreeSet.new() }
+    let s = diff_reveal_scroll(state, blocks.clone(), threads.clone(), 20.0, 200.0)
+    assert s.reveal.is_none()
+    assert s.scroll > 0.0
+    let head = diff_reveal_scroll(DiffState { reveal: .Some(("long", .None)) }, blocks, threads, 20.0, 200.0)
+    assert head.scroll == 0.0
+}
+
+test "the column context keeps Org for all projects, and swaps Changed and Missing plan with the filter" {
+    let app = App.empty(.Live, core.Day { days: 20514 })
+    assert column_in_context(app.clone(), .Work, "org")
+    assert column_in_context(app.clone(), .Work, "changed")
+    assert !column_in_context(app.clone(), .Work, "missing")
+    app.project = .Some(4)
+    assert !column_in_context(app.clone(), .Work, "org")
+    app.missing_plan = true
+    assert !column_in_context(app.clone(), .Work, "changed")
+    assert column_in_context(app.clone(), .Work, "missing")
+    assert column_in_context(app, .Query, "anything")
+}

@@ -1,0 +1,256 @@
+/// The editing model of a rich text (the port of the rune text editor's document): the lines of a
+/// description or a comment, the cells of each line, the caret and the selection, and the undo history.
+/// A line (`RichBlock`) holds cells; a cell is a character with its marks, or an atom (a picture or a
+/// mention) that the caret steps over as one unit. Positions are a line index and a cell index.
+namespace kit
+
+/// The inline formats of a cell. `link` is the href and `color` the `#rrggbb` hex; both are empty when absent.
+@derive(Eq, Show)
+pub struct RichMarks {
+    pub bold: bool
+    pub italic: bool
+    pub underline: bool
+    pub strike: bool
+    pub code: bool
+    pub link: str
+    pub color: str
+}
+
+/// One cell of a line. A character has `pill` empty. An atom has `ch` empty, `pill` set to its id
+/// (`mention:ID` for a person, else the source of a picture) and `label` set to its text.
+@derive(Eq, Show)
+pub struct RichCell {
+    pub ch: str
+    pub marks: kit.RichMarks
+    pub pill: str
+    pub label: str
+}
+
+/// The kind of a line. `Bullet` and `Numbered` carry their nesting level (0 to 3), `Heading` its level (1 to 6).
+@derive(Eq, Show)
+pub enum RichKind { Paragraph, Bullet(u8), Numbered(u8), Quote, Code, Heading(u8), Rule }
+
+/// One line: its kind, whether it continues the line before it in the same block (a soft break,
+/// Shift+Return) and its cells. A rule has no cells.
+@derive(Eq, Show)
+pub struct RichBlock {
+    pub kind: kit.RichKind
+    pub soft: bool
+    pub cells: Vec<kit.RichCell>
+}
+
+/// A caret position: the line (block index) and the cell index inside it, from 0 to the cell count.
+@derive(Eq, Show, Copy)
+pub struct RichPos {
+    pub block: u64
+    pub at: u64
+}
+
+/// The lines and the caret before an edit: one undo step.
+@derive(Eq, Show)
+pub struct RichSnap {
+    pub blocks: Vec<kit.RichBlock>
+    pub anchor: kit.RichPos
+    pub focus: kit.RichPos
+}
+
+/// The editing state of one rich text. `anchor` and `focus` are the selection ends (equal when the
+/// caret is collapsed). `column` is the column Up and Down keep. `armed` means a format was toggled
+/// with nothing selected: the next typed text takes `style`. `run` is the open undo step (see rich_edit).
+@derive(Eq, Show)
+pub struct RichDoc {
+    pub blocks: Vec<kit.RichBlock>
+    pub anchor: kit.RichPos
+    pub focus: kit.RichPos
+    pub column: u64
+    pub armed: bool
+    pub style: kit.RichMarks
+    pub run: u8
+    pub undo: Vec<kit.RichSnap>
+    pub redo: Vec<kit.RichSnap>
+}
+
+/// No format on a cell.
+pub fn rich_marks_none() -> kit.RichMarks {
+    kit.RichMarks { bold: false, italic: false, underline: false, strike: false, code: false, link: "", color: "" }
+}
+
+/// A character cell with `marks`.
+pub fn rich_char(ch: str, marks: kit.RichMarks) -> kit.RichCell {
+    kit.RichCell { ch: ch.clone(), marks: marks.clone(), pill: "", label: "" }
+}
+
+/// An atom cell: `pill` is its id and `label` its text.
+pub fn rich_atom(pill: str, label: str) -> kit.RichCell {
+    kit.RichCell { ch: "", marks: kit.rich_marks_none(), pill: pill.clone(), label: label.clone() }
+}
+
+/// A line of `kind` with `cells`.
+pub fn rich_line(kind: kit.RichKind, soft: bool, cells: Vec<kit.RichCell>) -> kit.RichBlock {
+    kit.RichBlock { kind: kind.clone(), soft: soft, cells: cells.clone() }
+}
+
+/// The position at cell `at` of line `block`.
+pub fn rich_pos(block: u64, at: u64) -> kit.RichPos {
+    kit.RichPos { block: block, at: at }
+}
+
+/// A document of `blocks`, with the caret at its start. No line gives one empty paragraph.
+pub fn rich_doc_of(blocks: Vec<kit.RichBlock>) -> kit.RichDoc {
+    let lines = blocks.clone()
+    if lines.len() == 0 {
+        lines.push(kit.rich_line(kit.RichKind.Paragraph, false, Vec.new()))
+    }
+    kit.RichDoc {
+        blocks: lines.clone(),
+        anchor: kit.rich_pos(0, 0),
+        focus: kit.rich_pos(0, 0),
+        column: 0,
+        armed: false,
+        style: kit.rich_marks_none(),
+        run: 0,
+        undo: Vec.new(),
+        redo: Vec.new(),
+    }
+}
+
+/// An empty document: one empty paragraph.
+pub fn rich_doc_empty() -> kit.RichDoc {
+    kit.rich_doc_of(Vec.new())
+}
+
+/// Whether a cell is an atom (a picture or a mention).
+pub fn rich_is_atom(c: kit.RichCell) -> bool { c.pill.len() > 0 }
+
+/// Whether a line of `kind` takes inline formats: code lines and rules do not.
+pub fn rich_kind_takes_marks(kind: kit.RichKind) -> bool {
+    match kind {
+        .Code => false,
+        .Rule => false,
+        _ => true,
+    }
+}
+
+/// Whether `kind` is a bullet or a numbered item.
+pub fn rich_kind_is_list(kind: kit.RichKind) -> bool {
+    match kind {
+        .Bullet(_) => true,
+        .Numbered(_) => true,
+        _ => false,
+    }
+}
+
+/// The nesting level of a list item, or `.None` for any other kind.
+pub fn rich_kind_level(kind: kit.RichKind) -> Option<u8> {
+    match kind {
+        .Bullet(l) => .Some(l),
+        .Numbered(l) => .Some(l),
+        _ => .None,
+    }
+}
+
+/// The kind with its levels in range: list levels 0 to 3, heading levels 1 to 6.
+pub fn rich_kind_clamp(kind: kit.RichKind) -> kit.RichKind {
+    match kind {
+        .Bullet(l) => kit.RichKind.Bullet(if l > 3 { 3 } else { l }),
+        .Numbered(l) => kit.RichKind.Numbered(if l > 3 { 3 } else { l }),
+        .Heading(l) => kit.RichKind.Heading(if l < 1 { 1 } else if l > 6 { 6 } else { l }),
+        _ => kind,
+    }
+}
+
+/// Whether two kinds are the same block kind: list levels do not count, heading levels do.
+pub fn rich_kind_same(a: kit.RichKind, b: kit.RichKind) -> bool {
+    match a {
+        .Paragraph => b == kit.RichKind.Paragraph,
+        .Bullet(_) => rich_kind_is_bullet(b),
+        .Numbered(_) => match b {
+            .Numbered(_) => true,
+            _ => false,
+        },
+        .Quote => b == kit.RichKind.Quote,
+        .Code => b == kit.RichKind.Code,
+        .Heading(x) => match b {
+            .Heading(y) => x == y,
+            _ => false,
+        },
+        .Rule => b == kit.RichKind.Rule,
+    }
+}
+
+/// Whether `kind` is a heading, at any level.
+pub fn rich_kind_is_heading(kind: kit.RichKind) -> bool {
+    match kind {
+        .Heading(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `kind` is a bullet item, at any level.
+pub fn rich_kind_is_bullet(kind: kit.RichKind) -> bool {
+    match kind {
+        .Bullet(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether the caret position `a` comes before `b` in the text.
+pub fn rich_pos_before(a: kit.RichPos, b: kit.RichPos) -> bool {
+    a.block < b.block || (a.block == b.block && a.at < b.at)
+}
+
+/// The position moved into the document: the line in range, the cell index at most the cell count.
+pub fn rich_clamp(d: kit.RichDoc, p: kit.RichPos) -> kit.RichPos {
+    let last = d.blocks.len() - 1
+    let b = if p.block > last { last } else { p.block }
+    let n = d.blocks[b].cells.len()
+    let at = if p.at > n { n } else { p.at }
+    kit.rich_pos(b, at)
+}
+
+/// The selection as (start, end), in text order.
+pub fn RichDoc.selection(d: kit.RichDoc) -> (kit.RichPos, kit.RichPos) {
+    if kit.rich_pos_before(d.focus, d.anchor) {
+        return (d.focus, d.anchor)
+    }
+    (d.anchor, d.focus)
+}
+
+/// The marks that typed text at `p` inherits: those of the cell before it. A line start takes
+/// none, and neither does a code line, a rule or an atom.
+pub fn RichDoc.inherited(d: kit.RichDoc, p: kit.RichPos) -> kit.RichMarks {
+    if p.at == 0 || !kit.rich_kind_takes_marks(d.blocks[p.block].kind.clone()) {
+        return kit.rich_marks_none()
+    }
+    let before = d.blocks[p.block].cells[p.at - 1].clone()
+    if kit.rich_is_atom(before.clone()) {
+        return kit.rich_marks_none()
+    }
+    before.marks
+}
+
+/// The plain text of the document: the lines joined by a line feed, an atom as its label.
+pub fn RichDoc.text(d: kit.RichDoc) -> str {
+    let out: str = ""
+    let first = true
+    for b in d.blocks {
+        if !first { out.push("\n") }
+        first = false
+        for c in b.cells {
+            if kit.rich_is_atom(c.clone()) { out.push(c.label) } else { out.push(c.ch) }
+        }
+    }
+    out
+}
+
+/// Whether the document holds nothing but white space: no atom, no rule and no other character.
+pub fn rich_is_blank(d: kit.RichDoc) -> bool {
+    for b in d.blocks {
+        if b.kind == kit.RichKind.Rule { return false }
+        for c in b.cells {
+            if kit.rich_is_atom(c.clone()) { return false }
+            if c.ch.trim().len() > 0 { return false }
+        }
+    }
+    true
+}

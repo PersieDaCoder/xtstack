@@ -1,0 +1,571 @@
+namespace gitlab
+
+// Issues of GitLab as work items: the lists, one issue with its comments and history, and the form.
+
+/// The state of an open issue, as XTStack shows it.
+pub const GL_OPEN: str = "Open"
+pub const GL_CLOSED: str = "Closed"
+/// The most history lines of one issue.
+pub const GL_HISTORY_LIMIT: u64 = 200
+/// A time that is before every real time, for a missing date.
+pub const GL_NO_TIME: i64 = -9223372036854775807
+
+/// The types of GitLab, by the name that XTStack shows and the key of GitLab.
+pub fn gl_kinds() -> Vec<(str, str)> {
+    [("Issue", "issue"), ("Task", "task"), ("Incident", "incident"), ("Test case", "test_case")].to_vec()
+}
+
+/// The category of an issue by its state.
+pub fn gl_category(state: str) -> str {
+    if state == GL_CLOSED { "Completed" } else { "InProgress" }
+}
+
+/// The state of an issue as XTStack names it.
+pub fn gl_state_name(value: std.json.Value) -> str {
+    if core.text_at(value, "/state") == "closed" { GL_CLOSED } else { GL_OPEN }
+}
+
+/// The value at a JSON path, owned, or nothing.
+pub fn gl_sub(value: std.json.Value, path: str) -> Option<std.json.Value> {
+    match core.value_at(value, path) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// The position of the last `#` or `!` of the text.
+pub fn gl_last_mark(text: str) -> Option<u64> {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        let b = text.byte(i)
+        if b == '#' || b == '!' { return .Some(i) }
+    }
+    .None
+}
+
+/// The place of an issue or merge request, which can be another project than the one that was asked.
+pub fn gl_org_of(d: Desk, value: std.json.Value) -> str {
+    let full = core.text_at(value, "/references/full")
+    match gl_last_mark(full.clone()) {
+        .Some(at) => {
+            let path = full[0..at].clone()
+            let (host, own) = core.host_and_path(d.org())
+            if !path.is_empty() && !core.same_text(own, path.clone()) {
+                return "gitlab:$host/$path"
+            }
+            d.org()
+        }
+        .None => d.org(),
+    }
+}
+
+/// The person that a work item shows: you first when an issue has more people.
+pub fn gl_assignee(d: Desk, value: std.json.Value) -> Option<std.json.Value> {
+    let all = core.list_at(value, "assignees")
+    for a in all {
+        if d.is_me(.Some(a.clone())) { return .Some(a.clone()) }
+    }
+    if all.len() > 0 { .Some(all[0].clone()) } else { .None }
+}
+
+/// Hours at a JSON path, from seconds.
+pub fn gl_hours(value: std.json.Value, path: str) -> Option<f64> {
+    match gl_sub(value, path) {
+        .Some(v) => match v.as_f64() {
+            .Some(seconds) => .Some(seconds / 3600.0),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// The work item of an issue reply, or nothing when the reply has no number.
+pub fn gl_work_item(d: Desk, value: std.json.Value) -> Option<core.WorkItem> {
+    let org = gl_org_of(d.clone(), value.clone())
+    let project = if org == d.org() { d.project() } else { gl_last_name(org.clone()) }
+    let key = core.text_at(value.clone(), "/issue_type")
+    let kind = "Issue"
+    let found = false
+    for k in move gl_kinds() {
+        if !found && k.1 == key {
+            kind = k.0.clone()
+            found = true
+        }
+    }
+    let labels: Vec<str> = []
+    for l in core.list_at(value.clone(), "labels") {
+        match l.as_str() {
+            .Some(s) => labels.push(s.clone()),
+            .None => {}
+        }
+    }
+    let estimate: Option<f64> = match gl_hours(value.clone(), "/time_stats/time_estimate") {
+        Option.Some(h) => if h > 0.0 { Option.Some(h) } else { Option.None },
+        Option.None => Option.None,
+    }
+    let spent = gl_hours(value.clone(), "/time_stats/total_time_spent") ?? 0.0
+    let changed = core.text_at(value.clone(), "/updated_at")
+    let (host, own) = core.host_and_path(org.clone())
+    let base = "https://$host/$own"
+    let id = match core.number_at(value.clone(), "/iid") {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let assigned = match gl_assignee(d.clone(), value.clone()) {
+        .Some(a) => core.text_at(a, "/name"),
+        .None => "",
+    }
+    let remaining: Option<core.Hours> = match estimate {
+        .Some(h) => core.Hours.new(if h - spent > 0.0 { h - spent } else { 0.0 }),
+        .None => .None,
+    }
+    let original: Option<core.Hours> = match estimate {
+        .Some(h) => core.Hours.new(h),
+        .None => .None,
+    }
+    .Some(core.WorkItem {
+        org: org,
+        project: project,
+        account: d.me.username.clone(),
+        id: id,
+        rev: gl_seconds(changed.clone()),
+        kind: kind,
+        title: core.text_at(value.clone(), "/title"),
+        state: gl_state_name(value.clone()),
+        assigned_to: assigned,
+        iteration: core.text_at(value.clone(), "/milestone/title"),
+        area: "",
+        tags: std.text.join(labels, "; "),
+        priority: .None,
+        created: core.text_at(value.clone(), "/created_at"),
+        changed: changed,
+        description_html: to_html(core.text_at(value.clone(), "/description"), base),
+        acceptance_html: "",
+        remaining_work: remaining,
+        original_estimate: original,
+        start_date: gl_day(value.clone(), "/start_date"),
+        finish_date: gl_day(value, "/due_date"),
+    })
+}
+
+/// The work items of several issue replies, in order.
+pub fn gl_work_items(d: Desk, values: Vec<std.json.Value>) -> Vec<core.WorkItem> {
+    let out: Vec<core.WorkItem> = []
+    for v in values {
+        match gl_work_item(d, v) {
+            .Some(w) => out.push(w.clone()),
+            .None => {}
+        }
+    }
+    out
+}
+
+/// The open issues that are assigned to you.
+pub fn gl_my_issues(d: Desk) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    d.list("/issues?scope=all&state=opened&assignee_id=${d.me.id}&order_by=updated_at", "list your issues")?
+}
+
+/// One issue as GitLab replies, checked to be the one asked for.
+pub fn gl_raw_issue(d: Desk, id: u32) -> std.json.Value needs { core.Web } fails { core.AdoError } {
+    let value = d.get("/issues/${id}", "read the issue")?
+    if core.number_at(value.clone(), "/iid") != .Some(id) {
+        fail d.rest.error(core.ErrorKind.Unexpected, "read the issue", "the reply has no issue")
+    }
+    value
+}
+
+/// Comments and what GitLab noted itself, the newest first.
+pub fn gl_raw_notes(d: Desk, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    d.list("/issues/${id}/notes?sort=desc&order_by=created_at", "read comments")?
+}
+
+/// Whether a note was written by GitLab itself.
+pub fn gl_is_system(note: std.json.Value) -> bool {
+    core.bool_at(note, "/system")
+}
+
+/// The id of a note, or 0.
+pub fn gl_note_id(note: std.json.Value) -> u64 {
+    core.u64_at(note, "/id") ?? 0
+}
+
+/// A comment as XTStack shows it.
+pub fn gl_item_comment(d: Desk, note: std.json.Value) -> core.ItemComment {
+    let html = to_html(core.text_at(note.clone(), "/body"), d.page())
+    let mine = d.is_me(gl_sub(note.clone(), "/author"))
+    let author = match gl_sub(note.clone(), "/author") {
+        .Some(a) => gl_person(a),
+        .None => core.Person {},
+    }
+    let source: Option<str> = if core.html_can_write(html.clone()) { Option.Some(html.clone()) } else { Option.None }
+    core.ItemComment {
+        id: gl_short(gl_note_id(note.clone())),
+        version: gl_seconds(core.text_at(note.clone(), "/updated_at")),
+        author: author,
+        html: html,
+        source: source,
+        mine: mine,
+        when: core.text_at(note, "/created_at"),
+    }
+}
+
+/// The comments of the notes, without what GitLab noted itself.
+pub fn gl_item_comments(d: Desk, notes: Vec<std.json.Value>) -> Vec<core.ItemComment> {
+    let out: Vec<core.ItemComment> = []
+    for n in notes {
+        if !gl_is_system(n.clone()) { out.push(gl_item_comment(d, n)) }
+    }
+    out
+}
+
+/// Whether a lowercase character can be in a user name.
+pub fn gl_name_part(c: u32) -> bool {
+    tx_is_alnum(c) || c == '_' || c == '-' || c == '.'
+}
+
+/// `@name` as a word of its own.
+pub fn gl_names(body: str, username: str) -> bool {
+    let lower = body.lower()
+    let name = "@${username.lower()}"
+    let from: u64 = 0
+    let found = false
+    while !found {
+        let at: Option<u64> = try lower.find_from(name, from)
+        if at is .None { break }
+        let pos = at ?? 0
+        let after = tx_chars(lower[pos + name.len()..].clone())
+        let goes_on = false
+        if after.len() > 0 {
+            let next = after[0]
+            if gl_name_part(next) && next != '.' { goes_on = true }
+            if next == '.' && after.len() > 1 && gl_name_part(after[1]) { goes_on = true }
+        }
+        let before_ok = true
+        if pos > 0 {
+            let prefix = tx_chars(lower[0..pos].clone())
+            if gl_name_part(prefix[prefix.len() - 1]) { before_ok = false }
+        }
+        if before_ok && !goes_on { found = true }
+        from = pos + name.len()
+    }
+    found
+}
+
+/// A history line of one field.
+pub fn gl_event(value: std.json.Value, field: str, old: str, new: str) -> core.HistoryEntry {
+    core.HistoryEntry {
+        author: core.text_at(value.clone(), "/user/name"),
+        when: core.text_at(value, "/created_at"),
+        changes: [core.FieldChange { field: field.clone(), old: old.clone(), new: new.clone() }].to_vec(),
+    }
+}
+
+/// The three lists of the history of an issue.
+pub fn gl_history_lists() -> Vec<str> {
+    ["resource_label_events", "resource_milestone_events", "resource_state_events"].to_vec()
+}
+
+/// The history of an issue from its lists. Returns the lines and the failures that are not expected.
+pub fn gl_read_history(d: Desk, id: u32) -> (Vec<core.HistoryEntry>, Vec<core.AdoError>) needs { core.Web, std.tasks.Tasks } {
+    let lists = gl_history_lists()
+    let reads: Vec<Result<Vec<std.json.Value>, core.AdoError>> = std.tasks.for_n_bounded(3, core.WIDTH) { i => try d.list("/issues/${id}/${lists[i]}", "read the history") }
+    let out: Vec<core.HistoryEntry> = []
+    let failed: Vec<core.AdoError> = []
+    for i in 0..3 {
+        match reads[i].clone() {
+            .Ok(events) => {
+                for e in events {
+                    if i == 2 {
+                        if core.text_at(e.clone(), "/state") == "closed" {
+                            out.push(gl_event(e, "State", GL_OPEN, GL_CLOSED))
+                        } else {
+                            out.push(gl_event(e, "State", GL_CLOSED, GL_OPEN))
+                        }
+                    } else {
+                        let label = if i == 0 { "Tags" } else { "Sprint" }
+                        let value = if i == 0 { core.text_at(e.clone(), "/label/name") } else { core.text_at(e.clone(), "/milestone/title") }
+                        let (old, new) = if core.text_at(e.clone(), "/action") == "remove" { (value, "") } else { ("", value) }
+                        out.push(gl_event(e, label, old, new))
+                    }
+                }
+            }
+            .Err(error) => {
+                if !core.is_expected(error.clone()) { failed.push(error.clone()) }
+            }
+        }
+    }
+    (out, failed)
+}
+
+/// A note of GitLab as a line of the history.
+pub fn gl_noted(d: Desk, note: std.json.Value) -> core.HistoryEntry {
+    let words = core.html_to_text(to_html(core.text_at(note.clone(), "/body"), d.page()))
+    core.HistoryEntry {
+        author: core.text_at(note.clone(), "/author/name"),
+        when: core.text_at(note.clone(), "/created_at"),
+        changes: [core.FieldChange { field: "Activity", old: "", new: words }].to_vec(),
+    }
+}
+
+/// The link types of GitLab: their key, their name in XTStack and their relation.
+pub fn gl_links() -> Vec<(str, str, core.ItemRel)> {
+    [("relates_to", "Related", core.ItemRel.Related), ("blocks", "Blocks", core.ItemRel.Successor), ("is_blocked_by", "Blocked by", core.ItemRel.Predecessor)].to_vec()
+}
+
+/// The name of a link type, and the same type in the words of an edit.
+pub fn gl_link_kind(value: std.json.Value) -> (str, core.ItemRel) {
+    let key = core.text_at(value, "/link_type")
+    for l in move gl_links() {
+        if l.0 == key { return (l.1, l.2) }
+    }
+    ("Related", core.ItemRel.Related)
+}
+
+/// The key of GitLab for a relation of XTStack, if GitLab has one.
+pub fn gl_link_type(rel: core.ItemRel) -> Option<str> {
+    for l in move gl_links() {
+        if l.2 == rel { return Option.Some(l.0) }
+    }
+    .None
+}
+
+/// The links of an issue, as GitLab replies.
+pub fn gl_raw_links(d: Desk, id: u32) -> Vec<std.json.Value> needs { core.Web } fails { core.AdoError } {
+    let reply = d.get("/issues/${id}/links", "read the links")?
+    core.list_at(reply, "")
+}
+
+/// The merge requests of an issue: in this project as items, and in others as addresses.
+pub fn gl_merge_requests(d: Desk, id: u32) -> Vec<core.ItemLink> needs { core.Web } fails { core.AdoError } {
+    let found = d.list("/issues/${id}/related_merge_requests", "read the merge requests")?
+    let out: Vec<core.ItemLink> = []
+    for m in found {
+        let own = gl_org_of(d, m.clone()) == d.org()
+        if own {
+            match core.number_at(m.clone(), "/iid") {
+                .Some(n) => out.push(core.ItemLink { relation: "Merge request", target: core.LinkTarget.PullRequest { project: d.project(), repo: d.project(), id: n } }),
+                .None => {}
+            }
+        } else {
+            out.push(core.ItemLink { relation: "Merge request", target: core.LinkTarget.Address(core.text_at(m, "/web_url")) })
+        }
+    }
+    out
+}
+
+/// One part of an issue that is read at the same time as the others: 0 the notes, 1 the history, 2 the links.
+pub enum GlIssuePart {
+    Notes(Result<Vec<std.json.Value>, core.AdoError>),
+    History((Vec<core.HistoryEntry>, Vec<core.AdoError>)),
+    Links(Result<Vec<std.json.Value>, core.AdoError>),
+}
+
+/// Reads one part of an issue, as a value: a failure is kept for the caller.
+pub fn gl_issue_part(d: Desk, id: u32, which: u64) -> GlIssuePart needs { core.Web, std.tasks.Tasks } {
+    if which == 0 { return GlIssuePart.Notes(try gl_raw_notes(d, id)) }
+    if which == 1 { return GlIssuePart.History(gl_read_history(d, id)) }
+    GlIssuePart.Links(try gl_raw_links(d, id))
+}
+
+/// One issue as GitLab sends it, and as a work item.
+priv fn gl_issue_of(d: Desk, id: u32) -> (std.json.Value, core.WorkItem) needs { core.Web } fails { core.AdoError } {
+    let value = gl_raw_issue(d.clone(), id)?
+    let item = gl_work_item(d.clone(), value.clone()) ?? fail d.rest.error(core.ErrorKind.Unexpected, "read the issue", "the reply has no issue")
+    (value, item)
+}
+
+/// One issue with its comments, history, links and merge requests. Errors of the parts are listed, not raised.
+pub fn gl_item_detail(d: Desk, id: u32) -> core.ItemDetail needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let (value, item) = gl_issue_of(d.clone(), id)?
+    let parts = std.tasks.for_n_bounded(3, core.WIDTH) { i => gl_issue_part(d.clone(), id, i) }
+    let notes: Result<Vec<std.json.Value>, core.AdoError> = match parts[0].clone() {
+        .Notes(r) => r,
+        _ => .Ok([]),
+    }
+    let history: (Vec<core.HistoryEntry>, Vec<core.AdoError>) = match parts[1].clone() {
+        .History(h) => h,
+        _ => ([], []),
+    }
+    let links: Result<Vec<std.json.Value>, core.AdoError> = match parts[2].clone() {
+        .Links(r) => r,
+        _ => .Ok([]),
+    }
+    let errors: Vec<str> = []
+    for f in history.1 { errors.push(core.AdoError.text(f)) }
+    let notes_list: Vec<std.json.Value> = []
+    match notes {
+        .Ok(n) => notes_list = n,
+        .Err(e) => errors.push(core.AdoError.text(e)),
+    }
+    let shown: Vec<core.ItemLink> = []
+    let epic = core.text_at(value.clone(), "/epic/url")
+    if !epic.is_empty() {
+        let (host, own) = core.host_and_path(d.org())
+        shown.push(core.ItemLink { relation: "Epic", target: core.LinkTarget.Address("https://${host}${epic}") })
+    }
+    match links {
+        .Ok(ls) => {
+            for l in ls {
+                match gl_work_item(d, l.clone()) {
+                    .Some(w) => shown.push(core.ItemLink { relation: gl_link_kind(l).0, target: core.LinkTarget.Item(w.reference()) }),
+                    .None => {}
+                }
+            }
+        }
+        .Err(e) => errors.push(core.AdoError.text(e)),
+    }
+    match try gl_merge_requests(d.clone(), id) {
+        .Ok(merges) => {
+            for m in move merges { shown.push(m.clone()) }
+        }
+        .Err(e) => {
+            if !core.is_expected(e.clone()) { errors.push(core.AdoError.text(e)) }
+        }
+    }
+    let sorted: Vec<core.HistoryEntry> = []
+    for n in notes_list.clone() {
+        if gl_is_system(n.clone()) { sorted.push(gl_noted(d, n)) }
+    }
+    for e in history.0.clone() { sorted.push(e.clone()) }
+    sorted.sort_by { a, b => std.text.cmp(b.when.clone(), a.when.clone()) }
+    let history_out: Vec<core.HistoryEntry> = []
+    for i in 0..sorted.len() {
+        if i < GL_HISTORY_LIMIT { history_out.push(sorted[i].clone()) }
+    }
+    let comments: Vec<core.Comment> = []
+    for c in gl_item_comments(d.clone(), notes_list) {
+        comments.push(core.Comment { author: c.author.name.clone(), body: c.html.clone(), when: c.when.clone() })
+    }
+    core.ItemDetail { item: item, parent: .None, children: [], links: shown, comments: comments, history: history_out, errors: errors }
+}
+
+/// The files that a text shows or links, added to `out` once each.
+pub fn gl_add_files(html: str, move out: Vec<core.FileRef>) -> Vec<core.FileRef> {
+    for part in html.replace("\"", " ").split(" ") {
+        if part.starts_with("https://") && part.contains("/uploads/") {
+            let seen = false
+            for f in out { if f.url == part { seen = true } }
+            if !seen { out.push(core.FileRef { url: part.clone(), name: gl_last_name(part.clone()), size: 0 }) }
+        }
+    }
+    out
+}
+
+/// The values of an issue under the names of an edit.
+pub fn gl_fields(item: core.WorkItem, value: std.json.Value) -> std.BTreeMap<str, str> {
+    let severity = core.text_at(value, "/severity").lower()
+    let pairs: Vec<(str, str)> = [
+        (core.FIELD_TITLE, item.title.clone()),
+        (core.FIELD_STATE, item.state.clone()),
+        (core.FIELD_ASSIGNEE, item.assigned_to.clone()),
+        (core.FIELD_ITERATION, item.iteration.clone()),
+        (core.FIELD_TAGS, item.tags.clone()),
+        (core.FIELD_DESCRIPTION, item.description_html.clone()),
+        (core.FIELD_START, item.start_date.clone() ?? ""),
+        (core.FIELD_FINISH, item.finish_date.clone() ?? ""),
+        (core.FIELD_SEVERITY, if item.kind == "Incident" { severity } else { "" }),
+        ("System.WorkItemType", item.kind.clone()),
+    ].to_vec()
+    let m: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for p in pairs {
+        if !p.1.is_empty() { m.insert(p.0.clone(), p.1.clone()) }
+    }
+    m
+}
+
+/// The form of one issue for the editor.
+pub fn gl_item_form(d: Desk, wanted: core.ItemRef) -> core.ItemForm needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let (value, item) = gl_issue_of(d.clone(), wanted.id)?
+    let reads = std.tasks.for_n_bounded(2, core.WIDTH) { i => gl_issue_part(d.clone(), wanted.id, if i == 0 { 0 } else { 2 }) }
+    let notes: Vec<str> = []
+    let said: Vec<std.json.Value> = []
+    match reads[0].clone() {
+        .Notes(r) => match r {
+            .Ok(n) => said = n,
+            .Err(e) => notes.push(core.AdoError.text(e)),
+        },
+        _ => {}
+    }
+    let links: Vec<std.json.Value> = []
+    match reads[1].clone() {
+        .Links(r) => match r {
+            .Ok(l) => links = l,
+            .Err(e) => notes.push(core.AdoError.text(e)),
+        },
+        _ => {}
+    }
+    let more = core.list_at(value.clone(), "assignees").len()
+    if more > 1 {
+        notes.push("This issue has ${more - 1} more assignees. A new assignee replaces only the one that you see.")
+    }
+    let relations: Vec<core.Relation> = []
+    for l in links {
+        let (name, rel) = gl_link_kind(l.clone())
+        let linked: Option<u32> = if gl_org_of(d, l.clone()) == d.org() { core.number_at(l.clone(), "/iid") } else { Option.None }
+        relations.push(core.Relation { rel: core.ItemRel.name(rel), url: core.text_at(l.clone(), "/web_url"), name: name, comment: core.text_at(l, "/title"), item: linked })
+    }
+    let comments = gl_item_comments(d.clone(), said)
+    let found = gl_add_files(item.description_html.clone(), [])
+    for c in comments.clone() { found = gl_add_files(c.html.clone(), found) }
+    let assignee: Option<core.Person> = match gl_assignee(d.clone(), value.clone()) {
+        Option.Some(a) => Option.Some(gl_person(a)),
+        Option.None => Option.None,
+    }
+    core.ItemForm {
+        assignee: assignee,
+        fields: gl_fields(item.clone(), value),
+        markdown: [],
+        relations: relations,
+        files: found,
+        comments: comments,
+        notes: notes,
+        item: item,
+    }
+}
+
+/// Who did the last thing of a kind in an issue, from its newest reply of the list at `path`.
+pub fn gl_newest(d: Desk, path: str, who: str) -> Option<(core.Person, str)> needs { core.Web } {
+    let all = try d.get(path, "read who changed it")
+    let reply = match all {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let items = core.list_at(reply, "")
+    if items.is_empty() { return .None }
+    let best: u64 = 0
+    let best_key: i64 = GL_NO_TIME
+    for i in 0..items.len() {
+        let key = gl_time_key(core.text_at(items[i].clone(), "/created_at"))
+        if i == 0 || key >= best_key {
+            best = i
+            best_key = key
+        }
+    }
+    let last = items[best].clone()
+    match gl_sub(last.clone(), who) {
+        .Some(person) => .Some((gl_person(person), core.text_at(last, "/created_at"))),
+        .None => .None,
+    }
+}
+
+/// A time of an ISO text as a number of milliseconds, or the earliest time for none.
+pub fn gl_time_key(text: str) -> i64 {
+    match core.millis(text) {
+        .Some(m) => m,
+        .None => GL_NO_TIME,
+    }
+}
+
+/// Who did the last thing on an issue. GitLab does not say who changed it.
+pub fn gl_last_actor(d: Desk, id: u32) -> Option<(core.Person, str)> needs { core.Web } {
+    let note = gl_newest(d.clone(), "/issues/${id}/notes?sort=desc&order_by=created_at&per_page=5", "author")
+    let state = gl_newest(d.clone(), "/issues/${id}/resource_state_events?per_page=100", "user")
+    match note {
+        .Some(n) => match state {
+            .Some(s) => if gl_time_key(s.1.clone()) >= gl_time_key(n.1.clone()) { .Some(s) } else { .Some(n) },
+            .None => .Some(n),
+        },
+        .None => state,
+    }
+}

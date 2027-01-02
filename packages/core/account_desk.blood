@@ -1,0 +1,628 @@
+namespace core
+
+priv const STORE_WORD: str = STORE
+
+/// The files of the desk: the folder, the book inside it, and the old PAT file to import from when there is one.
+priv struct DeskPaths {
+    pub folder: str
+    pub file: str
+    pub old_file: Option<str>
+}
+
+priv fn desk_paths(folder: str, move old_file: Option<str>) -> DeskPaths {
+    DeskPaths { folder: folder.clone(), file: std.path.join(folder, "accounts.json"), old_file }
+}
+
+/// One order of the accounts screen. Each changes the book, or asks Azure DevOps and keeps nothing.
+pub enum Order {
+    Load,
+    Verify { org: str, projects: Vec<str>, token: Option<Secret>, expect: Option<str> },
+    Save { holder: Holder, places: Vec<Place>, token: Option<Secret> },
+    Check { org: str, account: str },
+    Enable { org: str, account: str, on: bool },
+    Route(Place),
+    Remove { org: str, account: str },
+    DropProject { org: str, project: str },
+    Import,
+}
+
+/// What an order answers: a verdict of a PAT, or the book with the notes for the user.
+@derive(Eq)
+pub enum Done {
+    Verdict(Verdict),
+    Book { book: Book, notes: Vec<str>, can_import: bool },
+}
+
+/// The time of the desk, to the minute, in the local zone, as the book keeps it.
+priv fn desk_now() -> str needs { std.sys.Clock } {
+    let utc_text = utc(now_ms())
+    let local_text = local_iso(utc_text.clone()) catch { std.sys.IoError { .. } => utc_text.clone() }
+    local_text[0..local_text.floor_char_boundary(16)].clone()
+}
+
+/// `PAT` or `token`, for the service of an `org` or the name of a token in the store.
+priv fn word(org: str) -> str { Provider.of(org).token_name() }
+
+/// The service of the desk: the book of accounts, the tokens in the vault, and the writes that it sends.
+pub shareable service Desk {
+    fn connections() -> Import fails { Problem }
+    fn writer(org: str, project: str, code: bool) -> Option<Acting>
+    fn read(read: Read) -> Data fails { Problem }
+    fn write(write: Write, reviewed: i64) -> Receipt fails { WriteError }
+    fn run(move order: Order) -> Done fails { Trouble }
+}
+
+/// The connections last read from the book file, with the time of the file they came from.
+priv struct DeskCache { stamp: Option<i64>, found: Option<Import> }
+
+/// Whether a run of the desk is under way. One run at a time in this process.
+priv struct TurnState { held: bool }
+
+/// The desk of the app, with the book in `folder`. `old_file` is the file of the version before, if any.
+pub layer Desk.Live(move folder: str, move old_file: Option<str>): Desk needs { Web, Vault, std.sys.Fs, std.sys.Clock, Connector, std.tasks.Tasks } {
+    let paths: DeskPaths = desk_paths(folder, move old_file)
+    let cache: std.sync.Mutex<DeskCache> = std.sync.Mutex.new(DeskCache { stamp: .None, found: .None })
+    let turn: std.sync.Mutex<TurnState> = std.sync.Mutex.new(TurnState { held: false })
+
+    fn connections() -> Import fails { Problem } {
+        desk_connections(paths.clone(), cache)?
+    }
+
+    fn writer(org: str, project: str, code: bool) -> Option<Acting> {
+        let attempt: Result<Import, Problem> = try desk_connections(paths.clone(), cache)
+        match attempt {
+            .Ok(found) => found.writer(org, project, code),
+            .Err(_) => .None,
+        }
+    }
+
+    fn read(read: Read) -> Data fails { Problem } {
+        let found = desk_connections(paths.clone(), cache)?
+        Connector.read(found, read)?
+    }
+
+    fn write(write: Write, reviewed: i64) -> Receipt fails { WriteError } {
+        let attempt: Result<Import, Problem> = try desk_connections(paths.clone(), cache)
+        let found = match attempt {
+            .Ok(f) => f,
+            .Err(p) => fail WriteError.Setup(p.text),
+        }
+        // The checks before a write must see the server as it is now.
+        Web.forget()
+        let attempt: Result<Receipt, WriteError> = try Connector.write(found, write.clone(), reviewed)
+        audit_write(paths.folder, write, attempt.clone(), desk_now())
+        match attempt {
+            .Ok(receipt) => receipt,
+            .Err(error) => fail error,
+        }
+    }
+
+    fn run(move order: Order) -> Done fails { Trouble } {
+        desk_turn_take(turn)
+        let change = !(order is .Load)
+        // Anything but a look at the list may change who is signed in, so it forgets before and after.
+        if change { Web.forget() }
+        let attempt: Result<Done, Trouble> = try desk_run_locked(paths.clone(), cache, move order)
+        if change { Web.forget() }
+        desk_turn_give(turn)
+        match attempt {
+            .Ok(done) => done,
+            .Err(trouble) => fail trouble,
+        }
+    }
+}
+
+/// Waits until no other run of this desk is under way, then takes the turn.
+priv fn desk_turn_take(turn: std.sync.Mutex<TurnState>) needs { std.sys.Clock } {
+    while !desk_turn_try(turn) {
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+priv fn desk_turn_try(turn: std.sync.Mutex<TurnState>) -> bool {
+    turn.with { mut s => if s.held { false } else { s.held = true; true } }
+}
+
+priv fn desk_turn_give(turn: std.sync.Mutex<TurnState>) {
+    turn.with { mut s => s.held = false }
+}
+
+/// One run under the file lock of the book. A check of a PAT asks Azure DevOps and takes no lock.
+priv fn desk_run_locked(paths: DeskPaths, cache: std.sync.Mutex<DeskCache>, move order: Order) -> Done needs { Web, Vault, std.sys.Fs, std.sys.Clock, Connector, std.tasks.Tasks } fails { Trouble } {
+    if order is .Verify {
+        return desk_verify_order(move order)?
+    }
+    desk_ensure_folder(paths.clone())?
+    // The Rust app locks this file too, so that of both only one changes the book at a time.
+    let lock = std.sys.Fs.open(std.path.join(paths.folder, "accounts.lock"), .ReadWriteCreate) catch { e => fail desk_no_lock(paths.clone(), e) }
+    // Closing the file gives up its lock.
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive) catch { e => fail desk_no_lock(paths.clone(), e) }
+    desk_run_book(paths.clone(), cache, move order)?
+}
+
+priv fn desk_no_lock(paths: DeskPaths, e: std.sys.IoError) -> Trouble {
+    Trouble.new("cannot lock ${paths.file}: ${e.kind}", "Check that the folder is writable, then try again.")
+}
+
+/// The folder of the book is made before the lock, as the app always did.
+priv fn desk_ensure_folder(paths: DeskPaths) needs { std.sys.Fs } fails { Trouble } {
+    let attempt: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(paths.folder)
+    match attempt {
+        .Ok(_) => {},
+        .Err(e) => fail desk_no_lock(paths.clone(), e),
+    }
+}
+
+/// The accounts of the book file, with their tokens read from the vault. The answer is kept while the file does not change.
+priv fn desk_connections(paths: DeskPaths, cache: std.sync.Mutex<DeskCache>) -> Import needs { Vault, std.sys.Fs } fails { Problem } {
+    let stamp = desk_stamp(paths.file)
+    if desk_cache_hit(cache, stamp) is .Some(found) { return found }
+    let book = load_book(paths.file)?
+    let found = desk_connect(book)
+    if found.problems.is_empty() {
+        cache.with { mut c =>
+            c.stamp = stamp
+            c.found = .Some(found.clone())
+        }
+    }
+    found
+}
+
+/// The modification time of the file, in nanoseconds, or nothing when the file is not there.
+priv fn desk_stamp(file: str) -> Option<i64> needs { std.sys.Fs } {
+    let attempt: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(file)
+    match attempt {
+        .Ok(st) => .Some(st.modified.ns),
+        .Err(_) => .None,
+    }
+}
+
+priv fn desk_cache_hit(cache: std.sync.Mutex<DeskCache>, stamp: Option<i64>) -> Option<Import> {
+    cache.with { mut c => if c.stamp == stamp { c.found.clone() } else { .None } }
+}
+
+/// The accounts of the book, with their tokens read from the vault. A token that cannot be read is a problem for the user.
+priv fn desk_connect(book: Book) -> Import needs { Vault } {
+    let found = Import { routes: book.places.clone() }
+    for holder in book.holders {
+        if !holder.enabled { continue }
+        let name = vault_name(holder.org, holder.account)
+        let attempt: Result<Option<Secret>, VaultError> = try Vault.read_secret(name)
+        let read = match attempt {
+            .Ok(v) => v,
+            .Err(e) => {
+                found.problems.push("${holder.account} on ${org_name(holder.org)}: cannot read the $STORE_WORD: ${e.reason}")
+                continue
+            },
+        }
+        let token = match read {
+            .Some(t) => t,
+            .None => {
+                let token = word(holder.org)
+                found.problems.push("${holder.account} on ${org_name(holder.org)}: the $STORE_WORD has no $token. Open Accounts and replace the $token.")
+                continue
+            },
+        }
+        for a in holder.access {
+            found.connections.push(Connection {
+                key: holder.org.clone(),
+                org: holder.org.clone(),
+                project: a.project.clone(),
+                token: token.clone(),
+                account: .Some(holder.account.clone()),
+            })
+        }
+    }
+    // The connections whose account is the work account of their place come first.
+    let first: Vec<Connection> = []
+    let rest: Vec<Connection> = []
+    for c in found.connections {
+        let work: Option<str> = match book.place(c.org, c.project) {
+            .Some(p) => p.work,
+            .None => .None,
+        }
+        if prefers_work(work, c.account) { first.push(c.clone()) } else { rest.push(c.clone()) }
+    }
+    for c in rest { first.push(c.clone()) }
+    found.connections = first
+    found
+}
+
+/// True when the account is the work account of the place.
+priv fn prefers_work(work: Option<str>, account: Option<str>) -> bool {
+    if work is .Some(w) && account is .Some(a) { return same_text(a, w) }
+    false
+}
+
+/// The token of an account, as the vault has it. A missing token is a problem with a fix.
+priv fn desk_stored(org: str, account: str) -> Secret needs { Vault } fails { Trouble } {
+    let name = vault_name(org, account)
+    let attempt: Result<Option<Secret>, VaultError> = try Vault.read_secret(name)
+    match attempt {
+        .Ok(.Some(token)) => token,
+        .Ok(.None) => fail Trouble.new("The $STORE_WORD has no ${word(org)} for $account on ${org_name(org)}.", "Replace the ${word(org)}."),
+        .Err(e) => fail Trouble.new("The $STORE_WORD did not give the ${word(org)}: ${e.reason}", "Unlock the $STORE_WORD and try again."),
+    }
+}
+
+/// Saves a token under its name. A vault that refuses says so, with the way out.
+priv fn desk_keep(name: str, token: Secret) needs { Vault } fails { Trouble } {
+    let attempt: Result<(), VaultError> = try Vault.write_secret(name, token)
+    match attempt {
+        .Ok(_) => {},
+        .Err(e) => fail Trouble.new("The $STORE_WORD did not save the ${word(name)}: ${e.reason}", "Unlock the $STORE_WORD and try again."),
+    }
+}
+
+/// Deletes these tokens, but not one that an account in the book still uses.
+priv fn drop_unused(book: Book, names: Vec<str>) needs { Vault } fails { Trouble } {
+    let used: Vec<str> = []
+    for h in book.holders { used.push(vault_name(h.org, h.account)) }
+    for name in names {
+        if used.contains(name) { continue }
+        let attempt: Result<(), VaultError> = try Vault.delete_secret(name)
+        match attempt {
+            .Ok(_) => {},
+            .Err(e) => fail Trouble.new(
+                "The $STORE_WORD did not remove the ${word(name)}: ${e.reason}",
+                "Unlock the $STORE_WORD and try again. The account is still here.",
+            ),
+        }
+    }
+}
+
+/// A note when the same PAT is saved for another Azure DevOps organization too.
+priv fn shared_pat(book: Book, name: str, token: Secret) -> Option<str> needs { Vault } {
+    let org = name.split("/")[0]
+    if Provider.of(org) != Provider.AzureDevOps { return .None }
+    let others: Vec<str> = []
+    for h in book.holders {
+        if Provider.of(h.org) != Provider.AzureDevOps || same_text(h.org, org) { continue }
+        let attempt: Result<Option<Secret>, VaultError> = try Vault.read_secret(vault_name(h.org, h.account))
+        if attempt is .Ok(.Some(other)) && other == token { others.push(h.org.clone()) }
+    }
+    if others.is_empty() { return .None }
+    .Some("The same PAT is used for $org and ${std.text.join(others, ", ")}, so it is a PAT for all organizations. Create one PAT for each organization and replace it here.")
+}
+
+/// The book of the desk after a change, with the notes for the user.
+priv fn done(paths: DeskPaths, book: Book, notes: Vec<str>) -> Done needs { std.sys.Fs } {
+    let can_import = false
+    if !book.imported && paths.old_file is .Some(p) {
+        can_import = std.sys.Fs.exists(p) ?? false
+    }
+    Done.Book { book: book.clone(), notes: notes.clone(), can_import }
+}
+
+/// Saves the book to its file.
+priv fn desk_save(paths: DeskPaths, cache: std.sync.Mutex<DeskCache>, book: Book) needs { std.sys.Fs } fails { Trouble } {
+    cache.with { mut c => c.found = .None }
+    let attempt: Result<(), Problem> = try save_book(paths.file, book)
+    match attempt {
+        .Ok(_) => {},
+        .Err(p) => fail Trouble.new(p.text, "Check that the folder is writable, then try again."),
+    }
+}
+
+/// Runs one order on the book. The check of an account, the verify and the import ask Azure DevOps; the rest changes the file.
+priv fn desk_run_book(paths: DeskPaths, cache: std.sync.Mutex<DeskCache>, move order: Order) -> Done needs { Web, Vault, std.sys.Fs, std.sys.Clock, Connector, std.tasks.Tasks } fails { Trouble } {
+    let loaded: Result<Book, Problem> = try load_book(paths.file)
+    let book = match loaded {
+        .Ok(b) => b,
+        .Err(p) => fail Trouble.new(p.text, "Correct or move the file, then try again. The tokens in the $STORE_WORD are safe."),
+    }
+    match order {
+        .Load => {},
+        .Save { holder, places, token } => {
+            let name = vault_name(holder.org, holder.account)
+            let old: Option<Secret> = if token is .Some(_) { vault_current(name) } else { .None }
+            if token is .Some(t) { desk_keep(name, t.clone())? }
+            book.put(holder, places)
+            let saved: Result<(), Trouble> = try desk_save(paths.clone(), cache, book.clone())
+            if saved is .Err(trouble) {
+                if token is .Some(_) { restore_token(name, old) }
+                fail trouble
+            }
+            let notes: Vec<str> = []
+            if token is .Some(t) {
+                if shared_pat(book.clone(), name, t) is .Some(note) { notes.push(note) }
+            }
+            return done(paths, book, notes)
+        },
+        .Check { org, account } => {
+            let token = desk_stored(org, account)?
+            let projects = match book.holder(org, account) {
+                .Some(h) => h.projects(),
+                .None => [],
+            }
+            let attempt: Result<Verdict, Trouble> = try Connector.verify(Asked { org: org.clone(), token, account: .Some(account.clone()), projects })
+            let verdict = attempt?
+            same_account(verdict.clone(), .Some(account.clone()))?
+            book.recheck(org, account, verdict, desk_now())
+        },
+        .Enable { org, account, on } => book.enable(org, account, on),
+        .Route(place) => book.route(place),
+        .Remove { org, account } => {
+            book.remove(org.clone(), account.clone())
+            drop_unused(book.clone(), [vault_name(org, account)])?
+        },
+        .DropProject { org, project } => {
+            let before: Vec<str> = []
+            for h in book.holders { before.push(vault_name(h.org, h.account)) }
+            book.drop_project(org, project)
+            drop_unused(book.clone(), before)?
+        },
+        .Verify { .. } => {},
+        .Import => {
+            let taken: Vec<str> = []
+            let result: Result<(Book, Vec<str>), Trouble> = desk_import(paths.clone(), cache, book, taken)
+            return match result {
+                .Ok((imported, notes)) => done(paths, imported, notes),
+                .Err(trouble) => fail trouble,
+            }
+        },
+    }
+    desk_save(paths.clone(), cache, book.clone())?
+    done(paths, book, [])
+}
+
+/// The verify order: the PAT that the user typed, or the one saved for the account.
+priv fn desk_verify_order(move order: Order) -> Done needs { Vault, Connector, std.sys.Fs } fails { Trouble } {
+    match order {
+        .Verify { org, projects, token, expect } => desk_verify(org, projects, token, expect)?,
+        _ => fail Trouble.new("The order is not a check of a PAT.", "Try again."),
+    }
+}
+
+/// The token that the vault holds under this name now, if any.
+priv fn vault_current(name: str) -> Option<Secret> needs { Vault } {
+    let attempt: Result<Option<Secret>, VaultError> = try Vault.read_secret(name)
+    if attempt is .Ok(v) { v } else { .None }
+}
+
+/// Puts back the token that was there before a change that failed.
+priv fn restore_token(name: str, old: Option<Secret>) needs { Vault } {
+    if old is .Some(o) {
+        let attempt: Result<(), VaultError> = try Vault.write_secret(name, o)
+        let _ = attempt
+    } else {
+        forget_token(name)
+    }
+}
+
+/// Deletes a token that a failed change had saved. A vault that refuses here leaves it behind.
+priv fn forget_token(name: str) needs { Vault } {
+    let attempt: Result<(), VaultError> = try Vault.delete_secret(name)
+    let _ = attempt
+}
+
+/// Checks a PAT that the user typed, or the saved one, and says who it is.
+priv fn desk_verify(org: str, move projects: Vec<str>, move token: Option<Secret>, move expect: Option<str>) -> Done needs { Vault, Connector, std.sys.Fs } fails { Trouble } {
+    let secret = if token is .Some(t) {
+        t
+    } else if expect is .Some(account) {
+        desk_stored(org, account)?
+    } else {
+        fail Trouble.new("There is no ${word(org)}.", "Paste the ${word(org)}.")
+    }
+    let asked = Asked { org: org.clone(), token: secret, account: expect.clone(), projects }
+    let verdict = Connector.verify(asked)?
+    same_account(verdict.clone(), expect)?
+    Done.Verdict(verdict)
+}
+
+/// Imports the PATs of the old file, one account for each organization, and never changes the old file.
+priv fn desk_import(paths: DeskPaths, cache: std.sync.Mutex<DeskCache>, move book: Book, move taken: Vec<str>) -> Result<(Book, Vec<str>), Trouble> needs { Web, Vault, std.sys.Fs, std.sys.Clock, Connector, std.tasks.Tasks } {
+    let old_file = match paths.old_file {
+        .Some(p) => p,
+        .None => return .Err(Trouble.new("There is no old PAT file to import.", "Add the account by hand.")),
+    }
+    let attempt: Result<Import, Problem> = try import(old_file)
+    let old = match attempt {
+        .Ok(found) => found,
+        .Err(p) => return .Err(Trouble.new(p.text, "Add the account by hand.")),
+    }
+    let notes = old.problems.clone()
+    // Each token is verified once, with all the projects that use it.
+    let tokens: Vec<(Connection, Vec<str>)> = []
+    for connection in old.connections {
+        let at = tokens.find_index { t => same_pat_of(t.0, connection) }
+        if at is .Some(i) { tokens[i].1.push(connection.project.clone()) } else { tokens.push((connection.clone(), [connection.project.clone()].to_vec())) }
+    }
+    let found: Vec<(Connection, Vec<str>, Verdict)> = []
+    for pair in tokens.clone() {
+        let connection = pair.0.clone()
+        let projects = pair.1.clone()
+        let attempt: Result<Verdict, Trouble> = try verify_pat(connection.org.clone(), connection.token.clone(), projects.clone())
+        match attempt {
+            .Ok(verdict) => found.push((connection.clone(), projects.clone(), verdict)),
+            .Err(trouble) => notes.push("PAT `${connection.key}` for ${connection.org} was not imported. ${trouble.cause}"),
+        }
+    }
+    found = sorted_by_score(found)
+    let known: Vec<str> = []
+    for h in book.holders { known.push(vault_name(h.org, h.account)) }
+    for at in 0..found.len() {
+        let connection = found[at].0.clone()
+        let verdict = found[at].2.clone()
+        let name = vault_name(connection.org, verdict.account)
+        if known.contains(name) {
+            notes.push("PAT `${connection.key}` was not imported: ${verdict.account} on ${connection.org} already has a PAT.")
+            continue
+        }
+        if taken.contains(name) {
+            notes.push("PAT `${connection.key}` was not imported: an account has one PAT for each organization, and another PAT of ${verdict.account} on ${connection.org} reads the same or more.")
+            continue
+        }
+        let union: Vec<str> = []
+        for other in found.clone() {
+            if vault_name(other.0.org, other.2.account) == name { for p in other.1 { union.push(p.clone()) } }
+        }
+        let union = sorted_unique(union)
+        let ids: Vec<str> = []
+        for other in found.clone() { if same_text(other.0.org, connection.org) { ids.push(other.2.id.clone()) } }
+        let ids = sorted_unique(ids)
+        let others: Vec<str> = []
+        for p in verdict.projects { if !(union.any { u => same_text(u, p) }) { others.push(p.clone()) } }
+        let busy = projects_with_pull_requests(connection.org.clone(), connection.token.clone(), others, ids)
+        if !busy.is_empty() {
+            notes.push("Added ${std.text.join(busy.clone(), ", ")} on ${connection.org} too, because it has open pull requests of your accounts.")
+        }
+        for b in busy.clone() { union.push(b.clone()) }
+        let union = sorted_unique(union)
+        let checked = if union.len() > found[at].1.len() {
+            let attempt: Result<Verdict, Trouble> = try verify_pat(connection.org.clone(), connection.token.clone(), union.clone())
+            match attempt {
+                .Ok(v) => v,
+                .Err(_) => verdict.clone(),
+            }
+        } else {
+            verdict.clone()
+        }
+        let kept: Result<(), Trouble> = try desk_keep(name, connection.token.clone())
+        if kept is .Err(trouble) {
+            for saved in taken { forget_token(saved) }
+            return .Err(trouble)
+        }
+        taken.push(name.clone())
+        let holder = Holder { org: connection.org.clone(), account: checked.account.clone(), enabled: true }
+        holder.take(checked, desk_now())
+        book.put(holder, [])
+        for project in union {
+            let place = book.suggest(connection.org, project)
+            book.route(place)
+        }
+    }
+    if taken.is_empty() {
+        let cause = if notes.is_empty() { "The old file has no PAT." } else { std.text.join(notes, " ") }
+        return .Err(Trouble.new(cause, "Add the account by hand."))
+    }
+    book.imported = true
+    let saved: Result<(), Trouble> = try desk_save(paths.clone(), cache, book.clone())
+    match saved {
+        .Ok(_) => .Ok((book, notes)),
+        .Err(trouble) => {
+            for name in taken { forget_token(name) }
+            .Err(trouble)
+        },
+    }
+}
+
+/// The verdict of a PAT for these projects, or why it was not accepted.
+priv fn verify_pat(org: str, token: Secret, projects: Vec<str>) -> Verdict needs { Web, std.tasks.Tasks } fails { Trouble } {
+    verify_with(org, token, projects)?
+}
+
+/// Sorts the checked PATs by their score, the best first. The sort keeps the order of equal scores.
+priv fn sorted_by_score(move items: Vec<(Connection, Vec<str>, Verdict)>) -> Vec<(Connection, Vec<str>, Verdict)> {
+    let out = items
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j].2.score() > out[j - 1].2.score() {
+            let tmp = out[j - 1].clone()
+            out[j - 1] = out[j].clone()
+            out[j] = tmp
+            j -= 1
+        }
+    }
+    out
+}
+
+/// The text of the list in order, each text once.
+priv fn sorted_unique(move items: Vec<str>) -> Vec<str> {
+    let out = items
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// One row of a list of writes, as the audit line says it: done with its id, failed, unsure, or not sent.
+priv fn item_row_text(row: Row<WorkItem>) -> str {
+    match row {
+        .Done(item) => "done ${item.id}",
+        .Failed(_) => "failed",
+        .Unsure(_) => "unsure",
+        .NotSent => "not sent",
+    }
+}
+
+priv fn id_row_text(row: Row<u32>) -> str {
+    match row {
+        .Done(id) => "done $id",
+        .Failed(_) => "failed",
+        .Unsure(_) => "unsure",
+        .NotSent => "not sent",
+    }
+}
+
+/// A text as JSON.
+priv fn json_text(s: str) -> str { std.json.encode(s) }
+
+/// The JSON of a list of texts that are already JSON.
+priv fn json_list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+/// What the write answered, as JSON.
+priv fn audit_outcome(result: Result<Receipt, WriteError>) -> str {
+    match result {
+        .Ok(receipt) => receipt_outcome(receipt),
+        .Err(error) => match error {
+            .Ado(e) => {
+                let status = match e.status {
+                    .Some(n) => "${n}",
+                    .None => "null",
+                }
+                let unsure = if e.unsure { "true" } else { "false" }
+                "{\"failed\":${json_text("${e.kind}")},\"status\":$status,\"unsure\":$unsure}"
+            },
+            other => {
+                let unsure = if WriteError.unsure(other.clone()) { "true" } else { "false" }
+                "{\"failed\":${json_text(WriteError.text(other))},\"unsure\":$unsure}"
+            },
+        },
+    }
+}
+
+priv fn receipt_outcome(receipt: Receipt) -> str {
+    match receipt {
+        .Items(rows) => {
+            let texts: Vec<str> = []
+            for r in rows { texts.push(json_text(item_row_text(r))) }
+            json_list(texts)
+        },
+        .Links(rows) => {
+            let texts: Vec<str> = []
+            for r in rows { texts.push(json_text(id_row_text(r))) }
+            json_list(texts)
+        },
+        .Review(report) => {
+            let texts: Vec<str> = []
+            for r in report.notes { texts.push(json_text(id_row_text(r))) }
+            let vote = match report.vote {
+                .Some(.Done(_)) => "true",
+                .Some(_) => "false",
+                .None => "null",
+            }
+            "{\"comments\":${json_list(texts)},\"vote\":$vote}"
+        },
+        .Item { item, .. } => json_text("done, revision ${item.rev}"),
+        .Pr(pr) => json_text("done ${pr.id}"),
+        _ => json_text("done"),
+    }
+}
+
+/// Appends one line of JSON to the audit file of the folder. A write that cannot be logged is not undone.
+pub fn audit_write(folder: str, write: Write, result: Result<Receipt, WriteError>, at: str) needs { std.sys.Fs } {
+    let (target, what) = Write.about(write.clone())
+    let what_list: Vec<str> = []
+    for w in what { what_list.push(json_text(w)) }
+    let places: Vec<str> = []
+    for p in Write.places(write) {
+        let row = "{\"org\":${json_text(p.org)},\"project\":${json_text(p.project)},\"account\":${json_text(p.account)}}"
+        if !places.contains(row.clone()) { places.push(row) }
+    }
+    let line = "{\"at\":${json_text(at)},\"places\":${json_list(places)},\"target\":${json_text(target)},\"what\":${json_list(what_list)},\"result\":${audit_outcome(result)}}"
+    let value: Option<std.json.Value> = try std.json.Value.parse(line)
+    let .Some(value) = value else { return }
+    let _ = try add_line(std.path.join(folder, "audit.jsonl"), value)
+}

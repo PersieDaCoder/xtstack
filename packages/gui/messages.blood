@@ -1,0 +1,180 @@
+/// What the user did, and what came back. Each area has its own messages and its own `on_<area>`.
+namespace gui
+
+pub enum Msg {
+    Nothing,
+    Accounts(AccountsMsg),
+    Board(BoardMsg),
+    Home(HomeMsg),
+    Pulls(PullsMsg),
+    Query(QueryMsg),
+    Runs(RunsMsg),
+    Settings(SettingsMsg),
+    Shell(ShellMsg),
+    Tabs(TabsMsg),
+    Sprint(SprintMsg),
+    Tasks(TasksMsg),
+    Items(ItemsMsg),
+    Work(WorkMsg),
+    Menu(MenuMsg),
+    Demo(DemoMsg),
+    /// A text area that finds its text by its key.
+    Area(AreaMsg),
+    Host(HostReply),
+    Key(KeyPress),
+    /// The clock of the app, each second while the window is open.
+    Tick,
+    /// The size of the window, in points.
+    Size { w: f32, h: f32 },
+    /// The window has the keyboard, or lost it.
+    Active(bool),
+    /// The system is dark.
+    Dark(bool),
+}
+
+/// How long an act of `xtstack gui` rests before it looks again, in milliseconds.
+const LOOK_MS: u64 = 60
+
+/// The only way from a message to the state.
+pub fn on_msg(mut s: App, move msg: Msg, mut tx: Tx) {
+    s.out.now = tx.now
+    match msg {
+        .Nothing => {},
+        .Accounts(m) => on_accounts(mut s, m, mut tx),
+        .Board(m) => on_board(mut s, m, mut tx),
+        .Home(m) => on_home(mut s, m, mut tx),
+        .Pulls(m) => on_pulls(mut s, m, mut tx),
+        .Query(m) => on_query(mut s, m, mut tx),
+        .Runs(m) => on_runs(mut s, m, mut tx),
+        .Settings(m) => on_settings(mut s, m, mut tx),
+        .Shell(m) => on_shell(mut s, m, mut tx),
+        .Tabs(m) => on_tabs(mut s, m, mut tx),
+        .Sprint(m) => on_sprint(mut s, m, mut tx),
+        .Tasks(m) => on_tasks(mut s, m, mut tx),
+        .Items(m) => on_items(mut s, m, mut tx),
+        .Work(m) => on_work(mut s, m, mut tx),
+        .Menu(m) => on_menu(mut s, m, mut tx),
+        .Demo(m) => on_demo(mut s, m, mut tx),
+        .Area(m) => on_area(mut s, m, mut tx),
+        .Host(reply) => on_host(mut s, reply, mut tx),
+        .Key(press) => { let _ = s.on_key(press, mut tx) },
+        // `App.tick` takes seconds, and `tx.now` is in milliseconds.
+        .Tick => { let _ = s.tick(tx.now.to_f64() / 1000.0, mut tx) },
+        .Size { w, h } => {
+            s.window = w
+            s.window_h = h
+        },
+        .Active(on) => s.look_live(on, mut tx),
+        .Dark(dark) => s.was_dark = dark,
+    }
+    s.refresh_menu()
+}
+
+/// Each answer of the hub goes to the method that waits for it.
+priv fn on_host(mut s: App, move reply: HostReply, mut tx: Tx) {
+    match move reply {
+        .Stored(stored) => s.restore(move stored, mut tx),
+        .Queries(got) => keep_queries(mut s, move got),
+        .Detail { key, got } => {
+            s.receive_detail(key, move got, mut tx)
+            settle_focus(mut s, .PrReview, mut tx)
+        },
+        .Item { org, id, got } => s.receive_item(org, id, move got, mut tx),
+        .Answer { ticket, got } => s.answer(ticket, move got, mut tx),
+        .Early(snapshot) => {
+            let first = s.loading
+            s.receive_early(move snapshot, mut tx)
+            if first { settle_focus(mut s, s.screen, mut tx) }
+        },
+        .Snapshot(snapshot) => {
+            let first = s.loading
+            s.receive(move snapshot, mut tx)
+            if first { settle_focus(mut s, s.screen, mut tx) }
+        },
+        .Lists(got) => s.receive_items(move got, mut tx),
+        .Data { ticket, got } => s.receive_read(ticket, move got, mut tx),
+        .Home(got) => s.receive_home(move got, mut tx),
+        .Pulse(got) => s.receive_pulse(move got, mut tx),
+        .Written { ticket, got } => s.receive_write(ticket, move got, mut tx),
+        .Account { ticket, got, gone } => {
+            if gone is .Some(left) {
+                let (org, account) = (left.0.clone(), left.1.clone())
+                s.drop_told(org, account, mut tx)
+            }
+            s.receive_account(ticket, move got, mut tx)
+        },
+        .Runs(got) => s.receive_runs(move got, mut tx),
+        .QueriesSaved(got) => if got is .Err(error) { s.notice = .Some(error.clone()) },
+        .Log(lines) => keep_log(mut s, move lines),
+        .Update(got) => s.receive_update(move got, mut tx),
+        .Staged { version, got } => s.receive_update_staged(version, move got, mut tx),
+        .Restart { version, staged, error } => s.restart_update_failed(move version, move staged, error),
+        .LinkFailed { url, error } => s.link_failed(url, error, mut tx),
+        .Banners(shown) => s.dash.banners = shown,
+        .Picked { ticket, files } => s.picked(ticket, files, mut tx),
+        .Rasters { id, sizes } => s.receive_rasters(move id, move sizes),
+        .OpenEvent { target, thread } => {
+            tx.window.push(.Raise)
+            s.open_event(target, thread, mut tx)
+        },
+        .Gui { ticket, ask } => {
+            let end = tx.now + core.WAIT_SECS.to_i64() * 1000
+            gui_step(mut s, ticket, move ask, end, false, mut tx)
+        },
+        .GuiWait { ticket, ask, end, obeyed } => gui_step(mut s, ticket, move ask, end, obeyed, mut tx),
+        .Trouble(text) => s.notice = .Some(move text),
+    }
+}
+
+/// The saved queries of this computer. Only a file that was read is written again.
+priv fn keep_queries(mut s: App, move got: Result<Vec<core.LocalQuery>, str>) {
+    match move got {
+        .Ok(queries) => {
+            s.queries.locals = move queries
+            s.queries.saver = true
+        },
+        .Err(error) => s.notice = .Some(move error),
+    }
+}
+
+/// The last writes, for the settings that are open.
+priv fn keep_log(mut s: App, move lines: Vec<core.WriteLog>) {
+    if s.settings.take() is .Some(form) {
+        let open = move form
+        open.log = move lines
+        s.settings = .Some(move open)
+    }
+}
+
+/// The keyboard goes to the screen that got its data, unless the user does something else.
+priv fn settle_focus(mut s: App, screen: Screen, mut tx: Tx) {
+    if s.screen == screen && !s.has_dialog() && s.open_menu.is_none() && !tx.typing {
+        s.focus_screen(mut tx)
+    }
+}
+
+/// One look of `xtstack gui`. A timer of the window waits: first
+/// the act waits for the first load, then the answer waits for the data. Both end after `core.WAIT_SECS`.
+priv fn gui_step(mut s: App, ticket: u32, move ask: core.GuiAsk, end: i64, obeyed: bool, mut tx: Tx) {
+    let late = !ask.wait || tx.now >= end
+    if !obeyed {
+        if !late && !s.agent_ready(ask.act) {
+            tx.after(LOOK_MS, Msg.Host(.GuiWait { ticket, ask: move ask, end, obeyed: false }))
+            return
+        }
+        if s.obey(ask.act, mut tx) is .Err(error) {
+            tx.gui.push((ticket, .Error(error.clone())))
+            return
+        }
+        if ask.focus { tx.window.push(.Raise) }
+    }
+    s.tick_agent(mut tx)
+    match s.agent_reply() {
+        .Ok(view) => if !view.loading || late {
+            tx.gui.push((ticket, .Ok(move view)))
+        } else {
+            tx.after(LOOK_MS, Msg.Host(.GuiWait { ticket, ask: move ask, end, obeyed: true }))
+        },
+        .Err(error) => tx.gui.push((ticket, .Error(move error))),
+    }
+}

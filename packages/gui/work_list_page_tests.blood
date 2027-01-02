@@ -1,0 +1,161 @@
+namespace gui
+
+/// My work of the demo, at this size.
+priv fn wlp_page(w: f32, h: f32, filter: bool) -> Page needs { std.sys.Clock } {
+    let app = App.demo()
+    let tx = Tx {}
+    app.go(.Work, mut tx)
+    if filter { app.open_work_filter(mut tx) }
+    let page = Page.sized(app, w, h)
+    page
+}
+
+priv fn wlp_cursor(page: Page) -> u64 { page.seat.app.table.cursor ?? 999999 }
+
+priv fn wlp_below_the_foot(page: Page) -> bool {
+    let sync = page.rect("sync")
+    sync.y + sync.h > page.rect("work-foot-frame").y + 0.5
+}
+
+test "Home, End, Page Up and Page Down move over the list without a press first" {
+    provide { std.sys.Clock.Fixed } {
+        let page = wlp_page(1440.0, 900.0, false)
+        let last = page.seat.app.visible.len() - 1
+        page.press(.End)
+        assert wlp_cursor(page) == last
+        page.press(.Home)
+        assert wlp_cursor(page) == 0
+        page.press(.PageDown)
+        let first = wlp_cursor(page)
+        assert first > 5 && first < 60
+        page.press(.PageUp)
+        assert wlp_cursor(page) == 0
+    }
+}
+
+test "on a row that has the keyboard Page Down moves by the rows that the list shows, and End and Home reach the ends" {
+    provide { std.sys.Clock.Fixed } {
+        let page = wlp_page(1440.0, 900.0, false)
+        let last = page.seat.app.visible.len() - 1
+        // A press on a row opens its item, so the row gets the keyboard the way Tab gives it.
+        page.seat.tx.focus("row-0")
+        page.settle()
+        assert page.focused("row-0")
+        page.press(.Home)
+        assert wlp_cursor(page) == 0
+        let shows = (page.rect("work-rows").h / page.seat.app.table_metrics().0).to_u64()
+        page.press(.PageDown)
+        assert wlp_cursor(page) == shows - 1
+        page.press(.End)
+        assert wlp_cursor(page) == last && page.seat.app.screen == .Work
+        page.press(.Home)
+        assert wlp_cursor(page) == 0
+    }
+}
+
+test "the slash key gives the keyboard to the search of My work" {
+    provide { std.sys.Clock.Fixed } {
+        let page = wlp_page(1440.0, 900.0, false)
+        page.press(.Char(47))
+        assert page.focused("search")
+    }
+}
+
+test "a menu of a facet is capped, and Escape or a press outside closes it" {
+    provide { std.sys.Clock.Fixed } {
+        let page = wlp_page(1440.0, 900.0, true)
+        for i in 0..40 { page.seat.app.items[i].iteration = "Orchard\\Sprint ${i + 10}" }
+        page.settle()
+        page.click("filter-sprint-press")
+        let menu = page.rect("filter-sprint-menu")
+        assert menu.y + menu.h <= 900.0 && menu.h > 300.0
+        page.press(.Escape)
+        assert page.seat.app.open_menu.is_none() && page.seat.app.work_filter.open
+        page.click("filter-sprint-press")
+        assert page.seat.app.open_menu.is_some()
+        let at = page.rect("work-foot")
+        page.scene.input_with(mut page.seat, ui.Input.Move { x: at.x + 20.0, y: at.y + 10.0 }, seat_draw, seat_on)
+        page.scene.input_with(mut page.seat, ui.Input.Down { x: at.x + 20.0, y: at.y + 10.0 }, seat_draw, seat_on)
+        page.scene.input_with(mut page.seat, ui.Input.Up { x: at.x + 20.0, y: at.y + 10.0 }, seat_draw, seat_on)
+        page.settle()
+        assert page.seat.app.open_menu.is_none()
+    }
+}
+
+test "the open filter panel never pushes the line under the list off its place" {
+    provide { std.sys.Clock.Fixed } {
+        for (w, h) in [(1100.0f32, 640.0f32), (1000.0, 700.0), (1440.0, 900.0)] {
+            let page = wlp_page(w, h, true)
+            page.seat.app.open_menu = .None
+            page.settle()
+            assert !wlp_below_the_foot(page)
+            let rows = page.rect("work-rows")
+            let body = page.rect("work-list-body")
+            assert rows.y + rows.h <= body.y + body.h + 0.5
+            page.seat.app.work_filter.error = .Some("DEMO: summit-demo did not answer in 30 seconds.")
+            page.settle()
+            assert !wlp_below_the_foot(page)
+            let rows = page.rect("work-rows")
+            let body = page.rect("work-list-body")
+            assert rows.y + rows.h <= body.y + body.h + 0.5
+        }
+    }
+}
+
+test "Enter in the title field of the filter applies it" {
+    provide { std.sys.Clock.Fixed } {
+        let page = wlp_page(1440.0, 900.0, true)
+        page.seat.app.open_menu = .None
+        page.settle()
+        page.click("task-title")
+        page.typed("invoice")
+        page.press(.Enter)
+        assert page.seat.app.work_filter.running || page.seat.app.work_filter.pending.is_some() || page.seat.app.work_filter.error.is_some()
+    }
+}
+
+test "with no account the page keeps its head, its filter bar and its foot" {
+    provide { std.sys.Clock.Fixed } {
+        let page = Page.sized(App.empty(.Live, core.Day { days: 20000 }), 1440.0, 900.0)
+        page.seat.app.keyring.loaded = true
+        page.seat.app.go(.Work, mut page.seat.tx)
+        page.settle()
+        assert page.says("No account is on")
+        assert page.has("work-search") && page.has("work-foot") && page.has("task-filter")
+    }
+}
+
+test "the search for people needs two letters and not two bytes" {
+    provide { std.sys.Clock.Fixed } {
+        let s = App.demo()
+        assert s.work_filter_people_note("é") == "Type two letters of a name."
+        assert s.work_filter_people_note("él") != "Type two letters of a name."
+    }
+}
+
+test "the State column has room for the longest state word" {
+    provide { std.sys.Clock.Fixed } {
+        let s = App.demo()
+        let states = work_all_cols(s, 1440.0).filter({ col => col.id == "state" })
+        assert states.len() == 1
+        // The cell keeps 35 pt for its mark and its edges, and "Removed" is 56 pt wide.
+        assert states[0].width >= 92.0
+    }
+}
+
+test "the divider of the preview beside My work can be dragged" {
+    provide { std.sys.Clock.Fixed } {
+        let page = wlp_page(1440.0, 900.0, false)
+        let before = Widths.get(page.seat.app.widths.clone(), Pane.Preview, 1440.0)
+        let grip = page.rect("grip")
+        let (x, y) = (grip.x + grip.w / 2.0, grip.y + grip.h / 2.0)
+        page.scene.input_with(mut page.seat, ui.Input.Move { x, y }, seat_draw, seat_on)
+        page.scene.input_with(mut page.seat, ui.Input.Down { x, y }, seat_draw, seat_on)
+        page.settle()
+        page.scene.input_with(mut page.seat, ui.Input.Move { x: x - 60.0, y }, seat_draw, seat_on)
+        page.settle()
+        page.scene.input_with(mut page.seat, ui.Input.Up { x: x - 60.0, y }, seat_draw, seat_on)
+        page.settle()
+        assert Widths.get(page.seat.app.widths.clone(), Pane.Preview, 1440.0) > before + 40.0
+    }
+}

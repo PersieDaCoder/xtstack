@@ -8,7 +8,7 @@ Demo data:  ./bin/xtstack-gui --demo
 CLI:        ./bin/xtstack --help
 
 Needs:
-- Wayland or X11, with libxkbcommon and libwayland-client or libX11/libxcb
+- Wayland or X11, with libxkbcommon and libwayland-client, libX11 and libxcb, fontconfig, freetype and harfbuzz
 - a Vulkan driver (mesa-vulkan-drivers on Debian and Ubuntu, mesa-vulkan-drivers on Fedora, vulkan-radeon, vulkan-intel or nvidia-utils on Arch)
 - a running Secret Service for the PATs: GNOME Keyring or KWallet. Without one the app starts, but it cannot save a PAT.
 - xdg-open, to open links

@@ -1,0 +1,670 @@
+/// The due dates, the cells of the rows, the waiting, talk and progress panels.
+namespace gui
+
+pub const CELL_WHO_W: f32 = 112.0
+pub const CELL_FACT_W: f32 = 56.0
+pub const CELL_REASON_W: f32 = 158.0
+pub const CELL_AGE_W: f32 = 32.0
+const CELL_STALE: i64 = 3
+
+priv fn cell_here(s: App, org: str, project: str) -> bool {
+    match s.current_project() {
+        .None => true,
+        .Some(p) => p.org.lower() == org.lower() && p.project.lower() == project.lower(),
+    }
+}
+
+/// The items that are open and in the project that is shown.
+priv fn cell_open_items(s: App) -> Vec<core.ItemWatch> {
+    let out: Vec<core.ItemWatch> = []
+    if s.dash.data is .Some(data) {
+        for watch in data.items {
+            let category = watch.category.lower()
+            let closed = category == "completed" || category == "resolved" || category == "removed"
+            if watch.done.is_none() && !closed && cell_here(s, watch.item.org.clone(), watch.item.project.clone()) {
+                out.push(watch.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn cell_watch_of(s: App, key: core.PrKey) -> Option<core.PrWatch> {
+    if s.dash.data is .Some(data) {
+        for watch in data.prs {
+            if watch.pr.id == key.id && watch.pr.org.lower() == key.place.org.lower() {
+                return .Some(watch.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// The due date in words, from the days until it.
+priv fn cell_when(days: i64) -> str {
+    if days == 0 {
+        "Today"
+    } else if days == 1 {
+        "Tomorrow"
+    } else if days < 0 {
+        if days == -1 { "1 day late" } else { "${-days} days late" }
+    } else {
+        "In ${days} days"
+    }
+}
+
+/// The name that the user knows an item by: its key in Jira, its number elsewhere.
+priv fn cell_item_name(org: str, id: u32) -> str {
+    match core.Provider.of(org) {
+        .Jira => "${core.host_and_path(org).1}-${id}",
+        _ => "${id}",
+    }
+}
+
+/// The due dates of Home: three counts (late, today, the next 7 days), and the items due in the next 7 days.
+/// `content` is the width of the column, which the titles are cut to.
+pub fn home_due(s: App, theme: kit.Theme, mut v: ui.View<Msg>, content: f32) {
+    let t = theme.tone
+    let dated: Vec<(i64, core.ItemWatch)> = []
+    for watch in cell_open_items(s) {
+        if watch.item.finish_date is .Some(finish) {
+            if core.Day.from_iso(finish) is .Some(day) {
+                dated.push((core.Day.since(day, s.today), watch.clone()))
+            }
+        }
+    }
+    dated.sort_by { a, b => if cell_due_before(a.clone(), b.clone()) { .Less } else if cell_due_before(b.clone(), a.clone()) { .Greater } else { .Equal } }
+    let late: u64 = 0
+    let today: u64 = 0
+    let next: u64 = 0
+    let due: Vec<(i64, core.ItemWatch)> = []
+    for entry in dated {
+        if entry.0 < 0 {
+            late += 1
+        } else if entry.0 == 0 {
+            today += 1
+        } else if entry.0 <= 7 {
+            next += 1
+        }
+        if entry.0 <= 7 {
+            due.push(entry.clone())
+        }
+    }
+    v.col("home-due", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: kit.SPACE_MD }, |mut v| {
+        let title = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.ink) })
+        v.text_box("home-due-title", "Due dates", .Hug, .Hug, title)
+        v.row("home-due-counts", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            let figure = v.style(ui.Style { font: kit.figure_small_font(), color: .Some(if late == 0 { t.second } else { t.danger }) })
+            let quiet = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.second) })
+            let today_figure = v.style(ui.Style { font: kit.figure_small_font(), color: .Some(if today == 0 { t.second } else { t.marker }) })
+            let next_figure = v.style(ui.Style { font: kit.figure_small_font(), color: .Some(if next == 0 { t.second } else { t.ink }) })
+            v.col("due-late", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.text_box("due-late-count", "${late}", .Hug, .Hug, figure)
+                v.text_box("due-late-name", "Late", .Hug, .Hug, quiet)
+            })
+            v.col("due-today", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.text_box("due-today-count", "${today}", .Hug, .Hug, today_figure)
+                v.text_box("due-today-name", "Today", .Hug, .Hug, quiet)
+            })
+            v.col("due-next", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.text_box("due-next-count", "${next}", .Hug, .Hug, next_figure)
+                v.text_box("due-next-name", "Next 7 days", .Hug, .Hug, quiet)
+            })
+        })
+        if due.is_empty() {
+            let body = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+            v.text_box("home-due-none", "No open item is due in the next 7 days.", .Fill, .Hug, body)
+        } else {
+            v.scroll("home-due-list", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 0.0 }, |mut v| {
+                for entry in move due {
+                    let (days, w) = entry
+                    let id = w.item.id
+                    let text = cell_when(days)
+                    let item = w.item.reference()
+                    let label = "${id} ${w.item.title} ${text}"
+                    let ink = if days < 0 { t.danger } else if days == 0 { t.marker } else { t.second }
+                    let data = kit.data_font()
+                    let id_text = "${id}"
+                    let id_w = kit.measure(mut v, id_text, data)
+                    let when_w = kit.measure(mut v, text, kit.body_font())
+                    let room = std.f32.max(content - id_w - when_w - 2.0 * kit.SPACE_DENSE, 0.0)
+                    let shown = kit.fit_line(mut v, w.item.title.clone(), kit.body_font(), room)
+                    let data_st = v.style(ui.Style { font: data, color: .Some(t.second) })
+                    let body_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+                    let when_st = v.style(ui.Style { font: kit.body_font(), color: .Some(ink) })
+                    home_press(s, mut v, "due-${w.item.org}-${id}", label, 36.0, 0.0, kit.SPACE_DENSE, false, theme, Msg.Home(.OpenItem(item)), |mut v| {
+                        v.text_box("due-id", id_text.clone(), .Hug, .Hug, data_st)
+                        v.col("due-title", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                            v.text_box("due-title-text", shown.clone(), .Fill, .Hug, body_st)
+                        })
+                        v.text_box("due-when", text.clone(), .Hug, .Hug, when_st)
+                    })
+                }
+            })
+        }
+    })
+}
+
+/// A row that presses: its cells (in a row with `px` padding and `gap`) over a hairline rule at the foot, and a press over all.
+/// `chosen` fills the row.
+pub fn home_press(s: App, mut v: ui.View<Msg>, key: str, label: str, h: f32, px: f32, gap: f32, chosen: bool, theme: kit.Theme, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let t = theme.tone
+    let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.04)), pressed_bg: .Some(t.veil(t.ink, 0.06)), focus_for: v.scope_id().child(key) })
+    let shell = v.style(ui.Style { bg: if chosen { .Some(t.veil(t.ink, if theme.dark { 0.10 } else { 0.06 })) } else { .None } })
+    let rule = v.style(ui.Style { bg: .Some(t.hairline) })
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: h } }, |mut v| {
+        v.col("body", ui.Box { style: shell, w: .Fill, h: .Fill, gap: 0.0 }, |mut v| {
+            // The hairline takes no room: the 1 pt over the cells puts them in the middle of the row.
+            v.row("cells", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: px, top: 1.0, right: px, bottom: 0.0, specified: true }, gap: gap, align: .Center }, |mut v| {
+                body(mut v)
+            })
+            v.rect("rule", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+        })
+        // The button has its own key, so that a method can give it the focus: Return then opens the row.
+        v.button_box("$key-press", "", .Fill, .Fill, press, move msg)
+        v.describe_label(label)
+        home_tab_keys(s, mut v)
+    })
+}
+
+/// Tab and Shift+Tab on the control that was just declared go to the next and the previous group of Home. At the
+/// first and the last group the keys move through the controls as usual.
+pub fn home_tab_keys(s: App, mut v: ui.View<Msg>) {
+    for forward in [true, false] {
+        if s.group_step(forward).is_some() {
+            v.on_key(.Tab, ui.Mods { shift: !forward }, Msg.Home(.Step(forward)))
+        }
+    }
+}
+
+/// Whether a row of Home has the cells of its pull request: its watch is here.
+pub fn home_has_cells(s: App, entry: core.HomeRow) -> bool {
+    match entry.target {
+        .Pr(key) => cell_watch_of(s, key).is_some(),
+        .Item(_) => false,
+    }
+}
+
+/// Whether the first item sorts before the second: by days, then priority, then id.
+priv fn cell_due_before(a: (i64, core.ItemWatch), b: (i64, core.ItemWatch)) -> bool {
+    if a.0 != b.0 {
+        return a.0 < b.0
+    }
+    let pa: u32 = match a.1.item.priority {
+        .Some(p) => p,
+        .None => 9,
+    }
+    let pb: u32 = match b.1.item.priority {
+        .Some(p) => p,
+        .None => 9,
+    }
+    if pa != pb {
+        return pa < pb
+    }
+    a.1.item.id < b.1.item.id
+}
+
+/// The column names of the detail row of a group on the wide layout.
+pub fn home_columns(theme: kit.Theme, mine: bool, mut v: ui.View<Msg>) {
+    let t = theme.tone
+    let label = v.style(ui.Style { font: kit.label_font(), color: .Some(t.second) })
+    v.row("home-columns", ui.Box { w: .Fixed { pt: 248.0 }, h: .Hug, gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        v.row("home-col-who", ui.Box { w: .Fixed { pt: CELL_WHO_W }, h: .Hug }, |mut v| {
+            v.text_box("home-col-who-name", if mine { "Approved" } else { "Author" }, .Hug, .Hug, label)
+        })
+        v.row("home-col-builds", ui.Box { w: .Fixed { pt: CELL_FACT_W }, h: .Hug }, |mut v| {
+            v.text_box("home-col-builds-name", "Builds", .Hug, .Hug, label)
+        })
+        v.row("home-col-threads", ui.Box { w: .Fixed { pt: CELL_FACT_W }, h: .Hug }, |mut v| {
+            v.text_box("home-col-threads-name", "Threads", .Hug, .Hug, label)
+        })
+    })
+}
+
+/// Draws the author, the build and the thread cells of a pull request row. Returns what a screen reader says for them,
+/// or `None` when the row is not a pull request whose watch is here.
+pub fn home_cells(s: App, theme: kit.Theme, mut v: ui.View<Msg>, entry: core.HomeRow) -> Option<str> {
+    let t = theme.tone
+    let key = match entry.target {
+        .Pr(key) => key,
+        .Item(_) => return .None,
+    }
+    let watch = cell_watch_of(s, key)?
+    let voters: Vec<core.Reviewer> = []
+    for reviewer in watch.reviewers.clone() {
+        if !reviewer.declined {
+            voters.push(reviewer.clone())
+        }
+    }
+    let yes: u64 = 0
+    let against = false
+    for reviewer in voters.clone() {
+        if reviewer.vote == .Approved || reviewer.vote == .ApprovedWithSuggestions {
+            yes += 1
+        }
+        if reviewer.vote == .Rejected {
+            against = true
+        }
+    }
+    let all: u64 = voters.len()
+    let who: str = if !watch.mine {
+        watch.pr.author.clone()
+    } else if all == 0 {
+        "No reviewer"
+    } else {
+        "${yes} of ${all}"
+    }
+    let who_ink = if !watch.mine {
+        t.second
+    } else if all == 0 {
+        t.second
+    } else if against {
+        t.danger
+    } else if yes == all {
+        t.active
+    } else {
+        t.second
+    }
+    let checks: Vec<core.Check> = match watch.checks.clone() {
+        .Some(list) => list,
+        .None => [],
+    }
+    let builds: Vec<core.Check> = []
+    for check in checks {
+        if check.build.is_some() {
+            builds.push(check.clone())
+        }
+    }
+    let passed: u64 = 0
+    let any_failed = false
+    let all_failed = true
+    let any_running = false
+    for check in builds.clone() {
+        if check.passes() {
+            passed += 1
+        }
+        if check.failed() {
+            any_failed = true
+        } else {
+            all_failed = false
+        }
+        if check.state == .Running {
+            any_running = true
+        }
+    }
+    let build: str = if builds.is_empty() {
+        "\u{2013}"
+    } else if passed == 0 && all_failed {
+        if any_running { "Running" } else { "Not run" }
+    } else {
+        "${passed}/${builds.len()}"
+    }
+    let build_ink = if builds.is_empty() {
+        t.second
+    } else if any_failed {
+        t.danger
+    } else {
+        t.second
+    }
+    let threads_list: Vec<core.PrThread> = match watch.threads.clone() {
+        .Some(list) => list,
+        .None => [],
+    }
+    let open: u64 = 0
+    for thread in threads_list.clone() {
+        if thread.status == .Active || thread.status == .Pending {
+            open += 1
+        }
+    }
+    let threads: str = if watch.threads.is_none() { "\u{2013}" } else { "${open} open" }
+    let spoken = "${who} ${build} ${threads} "
+    v.row("home-cells", ui.Box { w: .Fixed { pt: 248.0 }, h: .Hug, gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        v.row("home-cell-who", ui.Box { w: .Fixed { pt: CELL_WHO_W }, h: .Hug, min_w: 0.0 }, |mut v| {
+            if watch.mine {
+                let st = v.style(ui.Style { font: kit.body_font(), color: .Some(who_ink) })
+                v.text_box("home-who", who.clone(), .Hug, .Hug, st)
+            } else {
+                v.row("home-who-row", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                    face_avatar(s, mut v, "home-who", watch.pr.author.clone(), 22.0, theme)
+                    let author_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+                    let author_room = std.f32.max(CELL_WHO_W - 22.0 - kit.SPACE_SM, 0.0)
+                    let author_shown = kit.fit_line(mut v, watch.pr.author.clone(), kit.body_font(), author_room)
+                    v.text_box("home-who-name", author_shown, .Fill, .Hug, author_st)
+                })
+            }
+        })
+        v.row("home-cell-builds", ui.Box { w: .Fixed { pt: CELL_FACT_W }, h: .Hug, min_w: 0.0 }, |mut v| {
+            let st = v.style(ui.Style { font: kit.data_font(), color: .Some(build_ink) })
+            v.text_box("home-builds", build.clone(), .Hug, .Hug, st)
+        })
+        v.row("home-cell-threads", ui.Box { w: .Fixed { pt: CELL_FACT_W }, h: .Hug, min_w: 0.0 }, |mut v| {
+            let st = v.style(ui.Style { font: kit.body_font(), color: .Some(if open > 0 { t.ink } else { t.second }) })
+            v.text_box("home-threads", threads.clone(), .Hug, .Hug, st)
+        })
+    })
+    .Some(spoken)
+}
+
+/// The name of a row: the repository and the number, with the number always in view. The repository is cut to the room that the number leaves.
+pub fn home_name(theme: kit.Theme, mut v: ui.View<Msg>, text: str, width: f32, ink: ui.Color) {
+    let _ = theme
+    let data = kit.data_font()
+    let parts: Vec<str> = text.split(" ")
+    let data_st = v.style(ui.Style { font: data, color: .Some(ink) })
+    if parts.len() < 2 {
+        let shown = kit.fit_line(mut v, text.clone(), data, width)
+        v.text_box("home-name-text", shown, .Fixed { pt: width }, .Hug, data_st)
+        return
+    }
+    let last = parts.len() - 1
+    let id = parts[last].clone()
+    let repo = std.text.join(parts.slice(0, last), " ")
+    let id_w = kit.measure(mut v, id.clone(), data)
+    let room = std.f32.max(width - id_w - kit.SPACE_SM, 0.0)
+    let shown = kit.fit_line(mut v, repo, data, room)
+    v.row("home-name", ui.Box { w: .Fixed { pt: width }, h: .Hug, min_w: 0.0, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+        v.text_box("home-name-repo", shown.clone(), .Hug, .Hug, data_st)
+        v.text_box("home-name-id", id.clone(), .Hug, .Hug, data_st)
+    })
+}
+
+/// The text of who holds a pull request: a person who has not voted (with the name), or a status.
+priv fn cell_held(watch: core.PrWatch) -> (bool, str, str) {
+    let first: Option<core.Reviewer> = .None
+    let quiet: u64 = 0
+    for reviewer in watch.reviewers.clone() {
+        if !reviewer.declined && reviewer.vote == .NoVote {
+            quiet += 1
+            let needs = match first.clone() {
+                .Some(f) => f.required,
+                .None => true,
+            }
+            if first.is_none() || (reviewer.required && !needs) {
+                first = .Some(reviewer.clone())
+            }
+        }
+    }
+    if first is .Some(who) {
+        let more = if quiet > 1 { " +${quiet - 1}" } else { "" }
+        return (true, who.person.name.clone(), "${who.person.name}${more}")
+    }
+    for reviewer in watch.reviewers.clone() {
+        if reviewer.vote == .Waiting || reviewer.vote == .Rejected {
+            return (true, reviewer.person.name.clone(), "${reviewer.person.name} wants changes")
+        }
+    }
+    let declined = true
+    for reviewer in watch.reviewers.clone() {
+        if !reviewer.declined {
+            declined = false
+        }
+    }
+    if watch.reviewers.is_empty() || declined {
+        return (false, "", "No reviewer")
+    }
+    if watch.check_state() is .Some(text) {
+        return (false, "", text)
+    }
+    if watch.auto_complete {
+        return (false, "", "Auto-complete is on")
+    }
+    (false, "", "Waiting")
+}
+
+/// The height of a row of a panel that has one line of text.
+const HOME_ROW_H: f32 = 40.0
+/// The indent of the body of a comment under its name.
+const CARD_INDENT: f32 = 14.0
+
+/// Whether the waiting panel has a row: the same test as `home_waiting`.
+pub fn home_waiting_any(s: App) -> bool {
+    for key in s.dash.view.waiting.clone() {
+        if cell_watch_of(s, key) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+/// The threads of a watched pull request that shows on Home: an open one of the chosen projects.
+priv fn cell_threads(s: App, watch: core.PrWatch) -> Vec<core.PrThread> {
+    if watch.status != .Active || !cell_here(s, watch.pr.org.clone(), watch.pr.project.clone()) { return [] }
+    match watch.threads.clone() {
+        .Some(list) => list,
+        .None => [],
+    }
+}
+
+/// Whether the latest comments panel has a comment: the same test as `home_talk`.
+pub fn home_talk_any(s: App) -> bool {
+    if s.dash.data is .Some(data) {
+        for watch in data.prs {
+            for thread in cell_threads(s, watch) {
+                for comment in thread.comments.clone() {
+                    if !comment.mine && core.millis(comment.when.clone()).is_some() {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The hours of an item as the panel shows them: a whole number without its decimals.
+priv fn home_hours_text(value: f64) -> str {
+    let whole = value.to_u64()
+    if whole.to_f64() == value {
+        "${whole} h"
+    } else {
+        "${value} h"
+    }
+}
+
+/// The pull requests that wait for others, newest first, with who holds them: a panel of six at most.
+pub fn home_waiting(s: App, theme: kit.Theme, mut v: ui.View<Msg>, card_w: f32) {
+    let t = theme.tone
+    let held: Vec<core.PrWatch> = []
+    for key in s.dash.view.waiting.clone() {
+        if cell_watch_of(s, key) is .Some(watch) {
+            held.push(watch.clone())
+        }
+    }
+    held.sort_by { a, b => if core.millis(a.pr.last_updated()).unwrap_or(0) > core.millis(b.pr.last_updated()).unwrap_or(0) { .Less } else if core.millis(a.pr.last_updated()).unwrap_or(0) == core.millis(b.pr.last_updated()).unwrap_or(0) { .Equal } else { .Greater } }
+    if held.is_empty() {
+        return
+    }
+    let inner = card_w - 2.0 * home_pad()
+    kit.panel(mut v, "home-waiting", "Waiting for others", held.len(), theme, |mut v| {
+        for i in 0..held.len() {
+            if i < 6 {
+                let watch = held[i].clone()
+                let (person, name, text) = cell_held(watch.clone())
+                let since = home_age(s.now(), .Some(watch.pr.last_updated()))
+                let key = watch.pr.key()
+                let label = "${watch.pr.repo} ${watch.pr.id}"
+                let since_w = kit.measure(mut v, since, kit.data_font())
+                let label_w = kit.measure(mut v, label, kit.data_font())
+                let name_room = std.f32.max(inner - 200.0 - CELL_AGE_W - 2.0 * kit.SPACE_MD - 0.0, 0.0)
+                let label_shown = kit.fit_line(mut v, label.clone(), kit.data_font(), name_room)
+                let title_shown = kit.fit_line(mut v, watch.pr.title.clone(), kit.body_font(), inner)
+                let data_st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+                let title_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+                let _ = (label_w, since_w)
+                home_press(s, mut v, "waiting-${watch.pr.org}-${watch.pr.id}", "${label} ${watch.pr.title} ${text} ${since}", 56.0, home_pad(), kit.SPACE_XS, false, theme, Msg.Home(.OpenPr { key: key, thread: .None, page: .Overview }), |mut v| {
+                    v.col("waiting-lines", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_XS, justify: .Center }, |mut v| {
+                        v.row("waiting-line", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                            v.text_box("waiting-label", label_shown.clone(), .Hug, .Hug, data_st)
+                            v.row("waiting-fill", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut _v| {})
+                            home_held_cell(s, theme, mut v, person, name.clone(), text.clone())
+                            v.row("waiting-since-slot", ui.Box { w: .Fixed { pt: CELL_AGE_W }, h: .Hug, justify: .End }, |mut v| {
+                                v.text_box("waiting-since", since.clone(), .Hug, .Hug, data_st)
+                            })
+                        })
+                        v.text_box("waiting-title", title_shown.clone(), .Fill, .Hug, title_st)
+                    })
+                })
+            }
+        }
+    })
+}
+
+/// Who holds a waiting pull request: a person (avatar and name) or a status with a dot, in a cell of 200 points.
+priv fn home_held_cell(s: App, theme: kit.Theme, mut v: ui.View<Msg>, person: bool, name: str, text: str) {
+    let t = theme.tone
+    let st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+    v.row("held-cell", ui.Box { w: .Fixed { pt: 200.0 }, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+        if person {
+            face_avatar(s, mut v, "held-who", name.clone(), 22.0, theme)
+        } else {
+            kit.dot(mut v, "held-dot", t.outline)
+        }
+        v.text_box("held-text", text.clone(), .Fill, .Hug, st)
+    })
+}
+
+/// The latest comments that the user did not write, on the open pull requests here, newest first. Five at most.
+pub fn home_talk(s: App, theme: kit.Theme, mut v: ui.View<Msg>, card_w: f32) {
+    let t = theme.tone
+    let said: Vec<(i64, core.PrWatch, core.PrThread, core.PrComment)> = []
+    if s.dash.data is .Some(data) {
+        for watch in data.prs {
+            for thread in cell_threads(s, watch) {
+                let best_at: i64 = -1
+                let best: Option<core.PrComment> = .None
+                for comment in thread.comments.clone() {
+                    if !comment.mine {
+                        if core.millis(comment.when.clone()) is .Some(at) {
+                            if at >= best_at {
+                                best_at = at
+                                best = .Some(comment.clone())
+                            }
+                        }
+                    }
+                }
+                if best is .Some(comment) {
+                    said.push((best_at, watch.clone(), thread.clone(), comment))
+                }
+            }
+        }
+    }
+    let any = !said.is_empty()
+    let shown: Vec<(i64, core.PrWatch, core.PrThread, core.PrComment)> = []
+    for entry in said {
+        if !entry.3.body.trim().is_empty() {
+            shown.push(entry.clone())
+        }
+    }
+    shown.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 == b.0 { .Equal } else { .Greater } }
+    if !any {
+        return
+    }
+    let inner = card_w - 2.0 * home_pad()
+    kit.panel(mut v, "home-talk", "Latest comments", 0, theme, |mut v| {
+        for i in 0..shown.len() {
+            if i < 5 {
+                let (_, watch, thread, comment) = shown[i].clone()
+                let body = s.name_mentions(comment.body.clone())
+                let words = std.text.split_whitespace(body)
+                words.truncate(40)
+                let short = std.text.join(words, " ")
+                let name = "${watch.pr.repo} ${watch.pr.id}"
+                let since = home_age(s.now(), .Some(comment.when.clone()))
+                let who = comment.author.name.clone()
+                let key = watch.pr.key()
+                let id = thread.id
+                let data = kit.data_font()
+                let data_st = v.style(ui.Style { font: data, color: .Some(t.second) })
+                let who_st = v.style(ui.Style { font: kit.body_semibold_font(), color: .Some(t.ink) })
+                let body_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+                let dot = if thread.is_open() { t.active_dot } else { t.outline }
+                let since_w = kit.measure(mut v, since.clone(), data)
+                let who_w = kit.measure(mut v, who.clone(), kit.body_semibold_font())
+                let name_room = std.f32.max(inner - 6.0 - 24.0 - kit.SPACE_SM - 3.0 * kit.SPACE_MD - who_w - since_w, 0.0)
+                let name_shown = kit.fit_line(mut v, name.clone(), data, name_room)
+                let body_shown = kit.fit_line(mut v, short.clone(), kit.body_font(), inner - CARD_INDENT)
+                home_press(s, mut v, "talk-${watch.pr.org}-${watch.pr.id}-${id}", "${who} ${name} ${since} ${short}", 56.0, home_pad(), kit.SPACE_XS, false, theme, Msg.Home(.OpenPr { key: key, thread: .Some(id), page: .Overview }), |mut v| {
+                    v.col("talk-lines", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_XS, justify: .Center }, |mut v| {
+                        v.row("talk-line", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                            kit.dot(mut v, "talk-dot", dot)
+                            v.row("talk-person", ui.Box { w: .Hug, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                                face_avatar(s, mut v, "talk-who-mark", who.clone(), 24.0, theme)
+                                v.text_box("talk-who", who.clone(), .Hug, .Hug, who_st)
+                            })
+                            v.col("talk-name", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                                v.text_box("talk-name-text", name_shown.clone(), .Fill, .Hug, data_st)
+                            })
+                            v.text_box("talk-since", since.clone(), .Hug, .Hug, data_st)
+                        })
+                        v.row("talk-body-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: CARD_INDENT, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+                            v.text_box("talk-body", body_shown.clone(), .Fill, .Hug, body_st)
+                        })
+                    })
+                })
+            }
+        }
+        if shown.is_empty() {
+            let quiet = v.style(ui.Style { font: kit.body_font(), color: .Some(t.second) })
+            v.row("talk-reading-row", ui.Box { w: .Fill, h: .Fixed { pt: HOME_ROW_H }, pad: ui.Insets.xy(home_pad(), 0.0), align: .Center }, |mut v| {
+                v.text_box("talk-reading", "Reading the comments", .Hug, .Hug, quiet)
+            })
+        }
+    })
+}
+
+/// The items in progress, the ones that changed last first. An item that did not change for 3 days says so.
+pub fn home_progress(s: App, theme: kit.Theme, mut v: ui.View<Msg>, card_w: f32) {
+    let t = theme.tone
+    let items: Vec<core.ItemWatch> = []
+    for watch in cell_open_items(s) {
+        if watch.category.eq_ignore_ascii_case("InProgress") {
+            items.push(watch.clone())
+        }
+    }
+    if items.is_empty() {
+        return
+    }
+    items.sort_by { a, b => if core.millis(a.item.changed.clone()).unwrap_or(0) > core.millis(b.item.changed.clone()).unwrap_or(0) { .Less } else if core.millis(a.item.changed.clone()).unwrap_or(0) == core.millis(b.item.changed.clone()).unwrap_or(0) { .Equal } else { .Greater } }
+    let count: u64 = items.len()
+    let inner = card_w - 2.0 * home_pad()
+    kit.panel(mut v, "home-progress", "In progress", count, theme, |mut v| {
+        for i in 0..items.len() {
+            if i < 5 {
+                let watch = items[i].clone()
+                let still: i64 = match core.millis(watch.item.changed.clone()) {
+                    .Some(at) => (s.now() - at) / 86400000,
+                    .None => 0,
+                }
+                let text: str = if still >= CELL_STALE { "No change ${still}d" } else { watch.item.state.clone() }
+                let hours: str = match watch.item.remaining_work {
+                    .Some(h) => home_hours_text(core.Hours.get(h)),
+                    .None => "",
+                }
+                let item = watch.item.reference()
+                let id_text = cell_item_name(watch.item.org.clone(), watch.item.id)
+                let id_w = kit.measure(mut v, id_text.clone(), kit.data_font())
+                let text_w = kit.measure(mut v, text.clone(), kit.body_font())
+                let hours_w = if hours.is_empty() { 0.0 } else { kit.measure(mut v, hours.clone(), kit.data_font()) }
+                let gaps: f32 = if hours.is_empty() { 2.0 } else { 3.0 }
+                let title_room = std.f32.max(inner - 44.0 - text_w - hours_w - gaps * kit.SPACE_LG, 0.0)
+                let title_shown = kit.fit_line(mut v, watch.item.title.clone(), kit.body_font(), title_room)
+                let data_st = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+                let title_st = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+                let text_st = v.style(ui.Style { font: kit.body_font(), color: .Some(if still >= CELL_STALE { t.danger } else { t.second }) })
+                let _ = id_w
+                home_press(s, mut v, "progress-${watch.item.org}-${watch.item.id}", "${id_text} ${watch.item.title} ${text} ${hours}", HOME_LINE_H, home_pad(), kit.SPACE_LG, false, theme, Msg.Home(.OpenItem(item)), |mut v| {
+                    v.row("progress-id-slot", ui.Box { w: .Fixed { pt: 44.0 }, h: .Hug }, |mut v| {
+                        v.text_box("progress-id", id_text.clone(), .Hug, .Hug, data_st)
+                    })
+                    v.col("progress-title", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                        v.text_box("progress-title-text", title_shown.clone(), .Fill, .Hug, title_st)
+                    })
+                    v.text_box("progress-text", text.clone(), .Hug, .Hug, text_st)
+                    if !hours.is_empty() {
+                        v.text_box("progress-hours", hours.clone(), .Hug, .Hug, data_st)
+                    }
+                })
+            }
+        }
+    })
+}

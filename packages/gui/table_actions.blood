@@ -1,0 +1,137 @@
+/// The routing of a table's acts to the app, and the rules that decide which optional columns a screen offers.
+/// No drawing here: the Columns menu itself is drawn by the view, from `column_in_context`.
+namespace gui
+
+/// Whether an optional column shows in the context of the screen: Org only with all projects, Missing plan instead of
+/// Changed while the missing-plan filter is on, and plan columns only with a plan.
+pub fn column_in_context(s: App, home: Screen, id: str) -> bool {
+    match home {
+        .Work | .PrList => if id == "org" {
+            s.project.is_none()
+        } else if home == .Work && id == "changed" {
+            !s.missing_plan
+        } else if home == .Work && id == "missing" {
+            s.missing_plan
+        } else {
+            true
+        },
+        .Sprint => s.has_plan() || !is_plan(id),
+        _ => true,
+    }
+}
+
+/// The columns of a screen that the Columns menu offers: the ones the user can change, in the context of the screen.
+pub fn column_choices(s: App, home: Screen) -> Vec<TableColumnChoice> {
+    let out: Vec<TableColumnChoice> = []
+    for choice in s.table_columns(home) {
+        if !choice.locked && column_in_context(s, home, choice.id.clone()) {
+            out.push(choice.clone())
+        }
+    }
+    out
+}
+
+/// The widths and the order of the columns of a list, the same on each screen that has one. They go to the settings when the
+/// pointer lets go. True when the act is done.
+pub fn App.list_layout(mut s: App, home: Screen, act: TableAct, mut tx: Tx) -> bool {
+    let table = s.list_table(home)
+    match act {
+        .Grip { .. } | .Pull { .. } | .PullCancel | .LiftCancel => s.put_table(home, table_apply(table, act, 0)),
+        // The columns of a query come from its text while the text shows, so a header does not move there.
+        .Lift { .. } => if !s.columns_locked(home) { s.put_table(home, table_apply(table, act, 0)) },
+        .PullEnd { .. } => {
+            let held = table.grip.clone()
+            let next = table_apply(table, act, 0)
+            s.put_table(home, next.clone())
+            if held is .Some(g) { s.table_resized(home, table_pulled(next, g), mut tx) }
+        },
+        .Reset { column } => s.table_width_reset(home, column.clone(), mut tx),
+        .Reorder { .. } => if !s.columns_locked(home) {
+            s.put_table(home, table_apply(table, act, 0))
+            s.table_reordered(home, mut tx)
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// The press, the keys, the boxes and the layout of a list, the same on each screen that has one. True when the act is done:
+/// the sort stays with the screen.
+pub fn App.list_act(mut s: App, home: Screen, act: TableAct, mut tx: Tx) -> bool {
+    match act {
+        .Cursor { row, .. } => s.open_list_row(home, row, mut tx),
+        .Open { row } => s.open_list_row(home, row, mut tx),
+        .OpenCursor => {
+            if s.list_table(home).cursor is .Some(row) { s.open_list_row(home, row, mut tx) }
+        },
+        .Step { delta, .. } => s.step_row(home, delta, mut tx),
+        .Check { row, .. } => {
+            if row < s.rows_in(home) {
+                let key = s.item_key(s.row_in(home, row))
+                s.flip_mark(key, mut tx)
+            }
+        },
+        .CheckAll => s.flip_all_marks(home, mut tx),
+        .Scroll { top } => s.list_scroll(home, top),
+        _ => return s.list_layout(home, act, mut tx),
+    }
+    true
+}
+
+/// The rows of a list whose items are selected.
+pub fn App.marked_rows(s: App, home: Screen) -> std.BTreeSet<u64> {
+    let out: std.BTreeSet<u64> = std.BTreeSet.new()
+    if s.marked.is_empty() { return out }
+    for at in 0..s.rows_in(home) {
+        if s.marked.contains(s.item_key(s.row_in(home, at))) { let _ = out.insert(at) }
+    }
+    out
+}
+
+/// The text of a cell: the name of an ID in its service, the state with its unsent change, short dates and short paths.
+pub fn list_cell_text(s: App, index: u64, col: str) -> str {
+    let item = s.items[index].clone()
+    match col {
+        "System.Id" => core.item_name_of(item.org, item.id),
+        "System.State" => s.shown_state(index),
+        "System.IterationPath" => last_part(item.iteration),
+        "System.AreaPath" => last_part(item.area),
+        _ => {
+            let value = core.wiql_value(item, col)
+            let is_date = match core.wiql_field(col) {
+                .Some(f) => f.kind == core.FieldKind.Date,
+                .None => false,
+            }
+            if is_date && !value.is_empty() { short_time(s.zone, value) } else { value }
+        },
+    }
+}
+
+/// Opens the item or the pull request of a row.
+pub fn App.open_list_row(mut s: App, home: Screen, row: u64, mut tx: Tx) {
+    if home == .PrList {
+        if row < s.pr_visible.len() {
+            let key = s.pr_key(s.pr_visible[row])
+            on_msg(mut s, Msg.Pulls(.OpenPr(key)), mut tx)
+        }
+        return
+    }
+    if row >= s.rows_in(home) { return }
+    let key = s.item_key(s.row_in(home, row))
+    s.open_item_key(key, mut tx)
+    s.focus_screen(mut tx)
+}
+
+/// Moves the cursor of a list by ${delta} rows, and selects the item that it is on.
+pub fn App.step_row(mut s: App, home: Screen, delta: i64, mut tx: Tx) {
+    let rows = if home == .PrList { s.pr_visible.len() } else { s.rows_in(home) }
+    let at = table_step(s.list_table(home), rows, delta).cursor
+    s.list_cursor(home, at)
+    if home == .PrList { return }
+    if at is .Some(row) {
+        let index = s.row_in(home, row)
+        s.select_item(index, mut tx)
+        // The same item can have two rows in a tree: the cursor stays on the row that the key moved to.
+        s.list_cursor(home, at)
+    }
+}

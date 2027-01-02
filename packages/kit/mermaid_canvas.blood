@@ -1,0 +1,536 @@
+/// The canvas of a diagram and the finished picture: a port of `canvas/builder.rs`, `ink.rs` and `scene.rs`.
+namespace kit
+
+pub enum MmdOp {
+    Fill { pts: Vec<ui.canvas.Pt>, col: ui.Color },
+    Stroke { pts: Vec<ui.canvas.Pt>, closed: bool, width: f32, col: ui.Color, butt: bool },
+}
+
+/// A label: its top left corner, its box, and where its lines sit in the box (0 start, 1 centre, 2 end).
+pub struct MmdLabel { pub text: str, pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub font: kit.MmdFont, pub col: ui.Color, pub align: u8 }
+
+/// Drawing in the own points of a diagram, in paint order.
+pub struct MmdCanvas {
+    pub ops: Vec<kit.MmdOp>
+    pub labels: Vec<kit.MmdLabel>
+    /// The edges that hovering can light.
+    pub traces: Vec<kit.MmdTrace>
+    /// The boxes of the nodes that hovering lights the edges of.
+    pub regions: Vec<kit.MmdRegion>
+}
+
+/// An edge: its ends, the ops that drew it (from `first` up to `end`), the colour of its line, and the box of its
+/// label with the colour behind it.
+pub struct MmdTrace { pub from: u64, pub to: u64, pub first: u64, pub end: u64, pub ink: ui.Color, pub label: Option<ui.Rect>, pub back: ui.Color }
+
+/// The box of a node.
+@derive(Copy)
+pub struct MmdRegion { pub node: u64, pub box_of: ui.Rect }
+
+/// Where the pointer lights something, and the edges (indexes in `MmdScene.lit`) that light there.
+pub struct MmdSpot { pub rects: Vec<ui.Rect>, pub traces: Vec<u64> }
+
+pub fn mmd_canvas() -> kit.MmdCanvas { kit.MmdCanvas { ops: Vec.new(), labels: Vec.new(), traces: Vec.new(), regions: Vec.new() } }
+
+pub fn MmdCanvas.fill(mut c: kit.MmdCanvas, pts: [ui.canvas.Pt], col: ui.Color) {
+    if pts.len() >= 3 { c.ops.push(kit.MmdOp.Fill { pts: kit.mmd_points(pts), col }) }
+}
+
+pub fn MmdCanvas.stroke(mut c: kit.MmdCanvas, pts: [ui.canvas.Pt], closed: bool, width: f32, col: ui.Color) {
+    if pts.len() >= 2 { c.ops.push(kit.MmdOp.Stroke { pts: kit.mmd_points(pts), closed, width, col, butt: false }) }
+}
+
+/// A straight line.
+pub fn MmdCanvas.line(mut c: kit.MmdCanvas, a: ui.canvas.Pt, b: ui.canvas.Pt, width: f32, col: ui.Color) {
+    c.stroke([a, b], false, width, col)
+}
+
+/// A filled outline.
+pub fn MmdCanvas.shape(mut c: kit.MmdCanvas, pts: [ui.canvas.Pt], fill: ui.Color, border: ui.Color, width: f32) {
+    c.fill(pts, fill)
+    c.stroke(pts, true, width, border)
+}
+
+/// A line of dashes, `on` points long with `off` points between them.
+pub fn MmdCanvas.dashed(mut c: kit.MmdCanvas, pts: [ui.canvas.Pt], width: f32, col: ui.Color, on: f32, off: f32) {
+    if pts.len() < 2 { return }
+    let dash: Vec<ui.canvas.Pt> = Vec.new()
+    let drawing = true
+    let left = on
+    for i in 0..pts.len() - 1 {
+        let a = pts[i]
+        let b = pts[i + 1]
+        let len = kit.mmd_dist(a, b)
+        let t: f32 = 0.0
+        let budget: u64 = 2000
+        while t < len && budget > 0 {
+            budget = budget - 1
+            let step = std.f32.min(left, len - t)
+            let p0 = kit.mmd_lerp(a, b, t / len)
+            let p1 = kit.mmd_lerp(a, b, (t + step) / len)
+            if drawing {
+                if dash.len() == 0 { dash.push(p0) }
+                dash.push(p1)
+            }
+            t = t + step
+            left = left - step
+            if left <= 0.001 {
+                if drawing && dash.len() >= 2 {
+                    c.ops.push(kit.MmdOp.Stroke { pts: kit.mmd_points(dash), closed: false, width, col, butt: true })
+                }
+                dash = Vec.new()
+                drawing = !drawing
+                left = if drawing { on } else { off }
+            }
+        }
+    }
+    if dash.len() >= 2 { c.ops.push(kit.MmdOp.Stroke { pts: kit.mmd_points(dash), closed: false, width, col, butt: true }) }
+}
+
+/// `m` with its top left corner at `at`.
+pub fn MmdCanvas.label_at(mut c: kit.MmdCanvas, m: kit.MmdText, at: ui.canvas.Pt, font: kit.MmdFont, col: ui.Color, align: u8) {
+    if m.text.len() > 0 {
+        c.labels.push(kit.MmdLabel { text: m.text.clone(), x: at.x, y: at.y, w: m.w, h: m.h, font, col, align })
+    }
+}
+
+/// `m` centred on `centre`.
+pub fn MmdCanvas.label(mut c: kit.MmdCanvas, m: kit.MmdText, centre: ui.canvas.Pt, font: kit.MmdFont, col: ui.Color, align: u8) {
+    c.label_at(m, kit.mmd_pt(centre.x - m.w / 2.0, centre.y - m.h / 2.0), font, col, align)
+}
+
+/// The box of everything drawn.
+pub fn MmdCanvas.bounds(c: kit.MmdCanvas) -> ui.Rect {
+    let x0: f32 = 1000000000.0
+    let y0: f32 = 1000000000.0
+    let x1: f32 = -1000000000.0
+    let y1: f32 = -1000000000.0
+    for i in 0..c.ops.len() {
+        match c.ops[i].clone() {
+            kit.MmdOp.Fill { pts, .. } => {
+                for j in 0..pts.len() {
+                    x0 = std.f32.min(x0, pts[j].x)
+                    y0 = std.f32.min(y0, pts[j].y)
+                    x1 = std.f32.max(x1, pts[j].x)
+                    y1 = std.f32.max(y1, pts[j].y)
+                }
+            }
+            kit.MmdOp.Stroke { pts, width, .. } => {
+                let r = width / 2.0
+                for j in 0..pts.len() {
+                    x0 = std.f32.min(x0, pts[j].x - r)
+                    y0 = std.f32.min(y0, pts[j].y - r)
+                    x1 = std.f32.max(x1, pts[j].x + r)
+                    y1 = std.f32.max(y1, pts[j].y + r)
+                }
+            }
+        }
+    }
+    for i in 0..c.labels.len() {
+        let l = c.labels[i].clone()
+        x0 = std.f32.min(x0, l.x)
+        y0 = std.f32.min(y0, l.y)
+        x1 = std.f32.max(x1, l.x + l.w)
+        y1 = std.f32.max(y1, l.y + l.h)
+    }
+    if x0 > x1 { return ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    ui.Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+// ---- The finished picture ----
+
+/// One thing on a canvas: a triangle, or a line.
+@derive(Copy)
+pub enum MmdPrim {
+    Tri(kit.ChartTri),
+    Line { a: ui.canvas.Pt, b: ui.canvas.Pt, width: f32, col: ui.Color, butt: bool },
+}
+
+/// A laid out diagram: the box of the drawing, its title over it, its lines and triangles and its words.
+pub struct MmdScene {
+    pub w: f32
+    pub h: f32
+    pub box_w: f32
+    pub box_h: f32
+    pub scale: f32
+    pub title: kit.MmdText
+    pub title_ink: ui.Color
+    pub prims: Vec<kit.MmdPrim>
+    pub labels: Vec<kit.MmdLabel>
+    /// The lit drawing of each edge, and the places that light them.
+    pub lit: Vec<Vec<kit.MmdPrim>>
+    pub spots: Vec<kit.MmdSpot>
+}
+
+/// The colour at `p` from the fills drawn before the op `at`, over the surface.
+priv fn mmd_under(c: kit.MmdCanvas, p: ui.canvas.Pt, at: u64, own: [ui.canvas.Pt], inks: [ui.Color], surface: ui.Color) -> ui.Color {
+    let under = surface
+    for i in 0..at {
+        match c.ops[i].clone() {
+            kit.MmdOp.Fill { pts, col } => {
+                if !mmd_is_ink(col, inks) && !mmd_same_outline(pts, own) && kit.mmd_in_polygon(p, pts) { under = kit.mmd_over(col, under) }
+            }
+            _ => {}
+        }
+    }
+    under
+}
+
+priv fn mmd_same_outline(a: [ui.canvas.Pt], b: [ui.canvas.Pt]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].x != b[i].x || a[i].y != b[i].y { return false } }
+    true
+}
+
+priv fn mmd_is_ink(col: ui.Color, inks: [ui.Color]) -> bool {
+    for i in 0..inks.len() {
+        if inks[i].r == col.r && inks[i].g == col.g && inks[i].b == col.b && inks[i].a == col.a { return true }
+    }
+    false
+}
+
+priv fn mmd_centroid(pts: [ui.canvas.Pt]) -> ui.canvas.Pt {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    for i in 0..pts.len() {
+        x = x + pts[i].x
+        y = y + pts[i].y
+    }
+    let n = std.num.max(pts.len(), 1).to_f32()
+    kit.mmd_pt(x / n, y / n)
+}
+
+/// The middle point of a line.
+pub fn mmd_midpoint(pts: [ui.canvas.Pt]) -> ui.canvas.Pt {
+    let n = pts.len()
+    if n == 0 { return kit.mmd_pt(0.0, 0.0) }
+    let i = n / 2
+    if n % 2 == 0 { return kit.mmd_lerp(pts[i - 1], pts[i], 0.5) }
+    pts[i]
+}
+
+/// How much a drawing `width` points wide shrinks to fit its card.
+priv fn mmd_fit(width: f32, style: kit.MmdStyle) -> f32 {
+    let avail = kit.mmd_room(style)
+    if width <= 0.0 || width <= avail { return 1.0 }
+    std.f32.clamp(std.f32.max(avail, 0.0) / width, 0.001, 1.0)
+}
+
+pub fn MmdCanvas.finish_fit(c: kit.MmdCanvas, style: kit.MmdStyle) -> Option<kit.MmdScene> {
+    let scale = mmd_fit(c.bounds().w, style)
+    c.finish(scale, style)
+}
+
+/// Makes the lines opaque (and the fills in their colours, such as arrow heads), moves the drawing to the origin and scales it. Lines keep their width.
+pub fn MmdCanvas.finish(c: kit.MmdCanvas, scale: f32, style: kit.MmdStyle) -> Option<kit.MmdScene> {
+    if c.ops.len() == 0 && c.labels.len() == 0 { return .None }
+    let b = c.bounds()
+    let pad = 1.0 / scale
+    let ox = pad - b.x
+    let oy = pad - b.y
+    let w = (b.w + 2.0 * pad) * scale
+    let h = (b.h + 2.0 * pad) * scale
+    let plot = kit.ChartPlot.new(ui.Size.new(w, h), style.theme)
+    let prims: Vec<kit.MmdPrim> = Vec.new()
+    // The translucent colours of lines. Other fills keep their alpha.
+    let inks: Vec<ui.Color> = Vec.new()
+    for i in 0..c.ops.len() {
+        match c.ops[i].clone() {
+            kit.MmdOp.Stroke { col, .. } => { if col.a > 0.0 && col.a < 1.0 && !mmd_is_ink(col, inks) { inks.push(col) } }
+            _ => {}
+        }
+    }
+    let none: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..c.ops.len() {
+        match c.ops[i].clone() {
+            kit.MmdOp.Fill { pts, col } => {
+                if col.a <= 0.0 { continue }
+                // An area keeps an alpha, which is the one that the host must use to show the sRGB colour.
+                let ink = if col.a >= 1.0 {
+                    col
+                } else {
+                    let under = mmd_under(c, mmd_centroid(pts), i, none, inks, style.surface)
+                    if mmd_is_ink(col, inks) { kit.mmd_over(col, under) } else { kit.veil(under, ui.Color.with_alpha(col, 1.0), col.a) }
+                }
+                let moved: Vec<kit.ChartPt> = Vec.new()
+                for j in 0..pts.len() { moved.push(kit.chart_pt((pts[j].x + ox) * scale, (pts[j].y + oy) * scale)) }
+                let from = plot.tris.len()
+                plot.fill(moved, ink)
+                for t in from..plot.tris.len() { prims.push(kit.MmdPrim.Tri(plot.tris[t])) }
+            }
+            kit.MmdOp.Stroke { pts, closed, width, col, butt } => {
+                if col.a <= 0.0 { continue }
+                let ink = if col.a < 1.0 {
+                    let at = if closed { mmd_centroid(pts) } else { kit.mmd_midpoint(pts) }
+                    let own = if closed { kit.mmd_points(pts) } else { kit.mmd_points(none) }
+                    kit.mmd_over(col, mmd_under(c, at, i, own, inks, style.surface))
+                } else { col }
+                let n = pts.len()
+                let segs = if closed { n } else { n - 1 }
+                for j in 0..segs {
+                    let p = pts[j]
+                    let q = pts[(j + 1) % n]
+                    let a = kit.mmd_pt((p.x + ox) * scale, (p.y + oy) * scale)
+                    let z = kit.mmd_pt((q.x + ox) * scale, (q.y + oy) * scale)
+                    prims.push(kit.MmdPrim.Line { a, b: z, width, col: ink, butt })
+                }
+            }
+        }
+    }
+    let labels: Vec<kit.MmdLabel> = Vec.new()
+    for i in 0..c.labels.len() {
+        let l = c.labels[i].clone()
+        let col = if l.col.a < 1.0 { kit.mmd_over(l.col, style.surface) } else { l.col }
+        let nudge: f32 = if l.align == 0u8 { -1.0 } else if l.align == 2u8 { 1.0 } else { 0.0 }
+        labels.push(kit.MmdLabel { x: (l.x + ox + nudge) * scale, y: (l.y + oy) * scale, col, ..l })
+    }
+    // The lit drawing of each edge, and where the pointer lights it: `canvas/hover.rs` with `Hover::Edges`.
+    let lit: Vec<Vec<kit.MmdPrim>> = Vec.new()
+    let spots: Vec<kit.MmdSpot> = Vec.new()
+    let budget = MMD_ALL_HITS
+    for k in 0..c.traces.len() {
+        let tr = c.traces[k]
+        let lines: Vec<kit.MmdPrim> = Vec.new()
+        let path: Vec<ui.canvas.Pt> = Vec.new()
+        for i in tr.first..tr.end {
+            match c.ops[i].clone() {
+                kit.MmdOp.Fill { pts, col } => {
+                    if mmd_same_ink(col, tr.ink) { mmd_add_fill(mut lines, mut plot, mmd_moved(pts, ox, oy, scale), style.lit) }
+                }
+                kit.MmdOp.Stroke { pts, closed, width, col, butt } => {
+                    let own = mmd_same_ink(col, tr.ink)
+                    let moved = mmd_moved(pts, ox, oy, scale)
+                    if own && !closed { for j in 0..moved.len() { path.push(moved[j]) } }
+                    if own { mmd_add_lines(mut lines, moved, closed, width + 0.5, style.lit, butt) }
+                }
+            }
+        }
+        if tr.label is .Some(g) {
+            let x0 = (g.x + ox) * scale
+            let y0 = (g.y + oy) * scale
+            let x1 = (g.x + g.w + ox) * scale
+            let y1 = (g.y + g.h + oy) * scale
+            let pill = kit.mmd_rounded_rect(x0, y0, x1, y1, 4.0)
+            mmd_add_fill(mut lines, mut plot, pill, tr.back)
+            mmd_add_fill(mut lines, mut plot, pill, kit.mmd_over_linear(kit.mmd_alpha(style.lit, style.lit.a * 0.14), tr.back))
+            mmd_add_lines(mut lines, pill, true, 1.0, style.lit, false)
+        }
+        lit.push(lines)
+        let rects = kit.mmd_line_hits(path, 8.0)
+        while rects.len() > budget { let _over = rects.pop() ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+        budget = budget - rects.len()
+        if tr.label is .Some(g) { rects.push(ui.Rect.new((g.x + ox) * scale, (g.y + oy) * scale, g.w * scale, g.h * scale)) }
+        if rects.len() > 0 {
+            let one: Vec<u64> = Vec.new()
+            one.push(k)
+            spots.push(kit.MmdSpot { rects, traces: one })
+        }
+    }
+    // The nodes come last, so a node under the pointer always wins.
+    for i in 0..c.regions.len() {
+        let spot = c.regions[i]
+        let mine: Vec<u64> = Vec.new()
+        for k in 0..c.traces.len() { if c.traces[k].from == spot.node || c.traces[k].to == spot.node { mine.push(k) } }
+        if mine.len() == 0 { continue }
+        let r = spot.box_of
+        let rects: Vec<ui.Rect> = Vec.new()
+        rects.push(ui.Rect.new((r.x + ox) * scale, (r.y + oy) * scale, r.w * scale, r.h * scale))
+        spots.push(kit.MmdSpot { rects, traces: mine })
+    }
+    .Some(kit.MmdScene { w, h, box_w: w, box_h: h, scale, title: kit.mmd_no_text(), title_ink: style.text, prims, labels, lit, spots })
+}
+
+/// The most hover rectangles of one diagram, and of one edge.
+const MMD_ALL_HITS: u64 = 1200
+const MMD_EDGE_HITS: u64 = 16
+
+priv fn mmd_same_ink(a: ui.Color, b: ui.Color) -> bool { a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a }
+
+priv fn mmd_moved(pts: [ui.canvas.Pt], ox: f32, oy: f32, scale: f32) -> Vec<ui.canvas.Pt> {
+    let out: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 0..pts.len() { out.push(kit.mmd_pt((pts[i].x + ox) * scale, (pts[i].y + oy) * scale)) }
+    out
+}
+
+priv fn mmd_add_fill(mut prims: Vec<kit.MmdPrim>, mut plot: kit.ChartPlot, pts: [ui.canvas.Pt], ink: ui.Color) {
+    let moved: Vec<kit.ChartPt> = Vec.new()
+    for j in 0..pts.len() { moved.push(kit.chart_pt(pts[j].x, pts[j].y)) }
+    let from = plot.tris.len()
+    plot.fill(moved, ink)
+    for t in from..plot.tris.len() { prims.push(kit.MmdPrim.Tri(plot.tris[t])) }
+}
+
+priv fn mmd_add_lines(mut prims: Vec<kit.MmdPrim>, pts: [ui.canvas.Pt], closed: bool, width: f32, col: ui.Color, butt: bool) {
+    let n = pts.len()
+    if n < 2 { return }
+    let segs = if closed { n } else { n - 1 }
+    for j in 0..segs { prims.push(kit.MmdPrim.Line { a: pts[j], b: pts[(j + 1) % n], width, col, butt }) }
+}
+
+/// Rectangles over `line`, `slop` points to each side: a run along it grows while its box stays thin, so a
+/// straight run takes one rectangle and a curve a few; at most 16.
+pub fn mmd_line_hits(line: [ui.canvas.Pt], slop: f32) -> Vec<ui.Rect> {
+    // Points at most a few points apart, so that a long slant splits too.
+    let pts: Vec<ui.canvas.Pt> = Vec.new()
+    for i in 1..std.num.max(line.len(), 1) {
+        let parts = std.f32.clamp(std.f32.ceil(kit.mmd_dist(line[i - 1], line[i]) / 4.0), 1.0, 200.0).to_u64()
+        for k in 0..parts { pts.push(kit.mmd_lerp(line[i - 1], line[i], k.to_f32() / parts.to_f32())) }
+    }
+    if line.len() > 0 { pts.push(line[line.len() - 1]) }
+    let out: Vec<ui.Rect> = Vec.new()
+    if pts.len() == 0 { return out }
+    let thin = slop
+    while true {
+        out = Vec.new()
+        let lx = pts[0].x
+        let ly = pts[0].y
+        let hx = pts[0].x
+        let hy = pts[0].y
+        for i in 1..pts.len() {
+            let p = pts[i]
+            let nlx = std.f32.min(lx, p.x)
+            let nly = std.f32.min(ly, p.y)
+            let nhx = std.f32.max(hx, p.x)
+            let nhy = std.f32.max(hy, p.y)
+            if std.f32.min(nhx - nlx, nhy - nly) > thin {
+                out.push(ui.Rect.new(lx - slop, ly - slop, hx - lx + 2.0 * slop, hy - ly + 2.0 * slop))
+                let q = pts[i - 1]
+                lx = std.f32.min(q.x, p.x)
+                ly = std.f32.min(q.y, p.y)
+                hx = std.f32.max(q.x, p.x)
+                hy = std.f32.max(q.y, p.y)
+            } else {
+                lx = nlx
+                ly = nly
+                hx = nhx
+                hy = nhy
+            }
+        }
+        out.push(ui.Rect.new(lx - slop, ly - slop, hx - lx + 2.0 * slop, hy - ly + 2.0 * slop))
+        if out.len() <= MMD_EDGE_HITS || thin > 4096.0 { break }
+        thin = thin * 2.0
+    }
+    out
+}
+
+/// The scene with a title over it.
+pub fn mmd_titled(move s: kit.MmdScene, title: str, measure: |str, ui.Font| -> f32) -> kit.MmdScene {
+    if title.trim().len() == 0 { return s }
+    let m = kit.mmd_measure_wrap(title, kit.mmd_title_font(), 10000.0, measure)
+    let w = std.f32.max(s.w, m.w + 2.0)
+    let h = s.h + m.h + 12.0
+    kit.MmdScene { w, h, title: m, ..s }
+}
+
+/// Draws the triangles and lines on canvases, keeping their order, then the words.
+pub fn mmd_draw<Msg>(mut v: ui.View<Msg>, key: str, s: kit.MmdScene, name: str) {
+    let label = "$name. Diagram"
+    let bounds = kit.mmd_chunks(s.prims)
+    let size = ui.Size.new(s.box_w, s.box_h)
+    v.col(key, ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: s.h }, align: .Center, gap: 12.0 }, |mut v| {
+        v.describe_image(label)
+        if s.title.text.len() > 0 {
+            let st = v.style(ui.Style { font: kit.MmdFont.face(kit.mmd_title_font()), color: .Some(s.title_ink) })
+            v.text_box("$key-title", s.title.text.clone(), .Hug, .Hug, st)
+        }
+        v.stack("$key-body", ui.Box { w: .Fixed { pt: s.box_w }, h: .Fixed { pt: s.box_h } }, |mut v| {
+            for ci in 0..bounds.len() - 1 {
+                let lo = bounds[ci]
+                let hi = bounds[ci + 1]
+                v.canvas("$key-paint-$ci", size, |mut c: ui.canvas.Ctx, _t: ui.Time| {
+                    for i in lo..hi { mmd_paint(mut c, s.prims[i]) }
+                })
+            }
+            // The pointer over a node or an edge draws its edges once more, lit, under the words. The places
+            // that take the pointer are declared last, so their ids are made here first.
+            let hovered = v.hovered()
+            let scope = v.scope_id()
+            let glow: Vec<kit.MmdPrim> = Vec.new()
+            for k in 0..s.spots.len() {
+                let on = false
+                for j in 0..s.spots[k].rects.len() {
+                    if hovered == scope.child("$key-h-$k-$j").child("hit") { on = true }
+                }
+                if !on { continue }
+                for t in 0..s.spots[k].traces.len() {
+                    let tr = s.spots[k].traces[t]
+                    for p in 0..s.lit[tr].len() { glow.push(s.lit[tr][p]) }
+                }
+            }
+            if glow.len() > 0 {
+                let lit_at = kit.mmd_chunks(glow)
+                for ci in 0..lit_at.len() - 1 {
+                    let lo = lit_at[ci]
+                    let hi = lit_at[ci + 1]
+                    v.canvas("$key-lit-$ci", size, |mut c: ui.canvas.Ctx, _t: ui.Time| {
+                        for i in lo..hi { mmd_paint(mut c, glow[i]) }
+                    })
+                }
+            }
+            for i in 0..s.labels.len() {
+                let l = s.labels[i].clone()
+                // The font has the size that shows: a style with a scale stretches the picture of the letters and breaks them.
+                // The letters of a small font are a little wider, so the box has the width of the words at that size.
+                let face = kit.MmdFont.face(l.font)
+                let small = ui.Font { size_pt: face.size_pt * s.scale, line_height: face.line_height * s.scale, ..face }
+                let wide: f32 = 0.0
+                for line in l.text.split("\n") { wide = std.f32.max(wide, kit.measure(mut v, line, small)) }
+                let spare = l.w * s.scale - wide
+                let left = if l.align == 0u8 { l.x } else if l.align == 1u8 { l.x + spare / 2.0 } else { l.x + spare }
+                v.row("$key-t-$i", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.max(left, 0.0), top: l.y, right: 0.0, bottom: 0.0 } }, |mut v| {
+                    let align = if l.align == 1u8 { ui.TextAlign.Center } else if l.align == 2u8 { ui.TextAlign.Right } else { ui.TextAlign.Left }
+                    let st = v.style(ui.Style { font: ui.Font { align, ..small }, color: .Some(l.col) })
+                    v.text_box("$key-tt-$i", l.text.clone(), .Fixed { pt: wide + 0.5 }, .Hug, st)
+                })
+            }
+            for k in 0..s.spots.len() {
+                for j in 0..s.spots[k].rects.len() {
+                    let r = s.spots[k].rects[j]
+                    v.row("$key-h-$k-$j", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.max(r.x, 0.0), top: std.f32.max(r.y, 0.0), right: 0.0, bottom: 0.0 } }, |mut v| {
+                        v.rect("hit", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } })
+                        // The place only says where the pointer is: each event goes on to what is below.
+                        v.on_input(|move _event: ui.InputEvent| -> ui.Reply<Msg> { .Pass })
+                    })
+                }
+            }
+        })
+    })
+}
+
+priv fn mmd_paint(mut c: ui.canvas.Ctx, prim: kit.MmdPrim) {
+    match prim {
+        kit.MmdPrim.Tri(t) => {
+            ui.canvas.Ctx.tri_solid(mut c, kit.mmd_pt(t.a.x, t.a.y), kit.mmd_pt(t.b.x, t.b.y), kit.mmd_pt(t.c.x, t.c.y), t.ink, t.sharp)
+        }
+        kit.MmdPrim.Line { a, b, width, col, butt } => {
+            let st = ui.canvas.StrokeStyle { ink: col, width, caps: if butt { 0u32 } else { ui.CAP_ROUND } }
+            ui.canvas.Ctx.line(mut c, a, b, st)
+        }
+    }
+}
+
+/// Where each canvas starts: a canvas takes at most 120 triangles and 250 lines, and no triangle comes
+/// after a line in one canvas, so the paint order holds.
+pub fn mmd_chunks(prims: [kit.MmdPrim]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    out.push(0)
+    let tris: u64 = 0
+    let lines: u64 = 0
+    for i in 0..prims.len() {
+        let is_tri = match prims[i] { kit.MmdPrim.Tri(_) => true, _ => false }
+        if (is_tri && (lines > 0 || tris >= 120)) || (!is_tri && lines >= 250) {
+            out.push(i)
+            tris = 0
+            lines = 0
+        }
+        if is_tri { tris = tris + 1 } else { lines = lines + 1 }
+    }
+    out.push(prims.len())
+    out
+}
+
+/// The scene under its title, when the layout made a scene.
+fn mmd_titled_some(move scene: Option<kit.MmdScene>, title: str, measure: |str, ui.Font| -> f32) -> Option<kit.MmdScene> {
+    if scene is .Some(s) { return .Some(kit.mmd_titled(s, title.clone(), measure)) }
+    .None
+}

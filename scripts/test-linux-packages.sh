@@ -4,7 +4,7 @@ source "$(dirname "$0")/common.sh"
 arch=${1:-x86_64}
 case "$arch" in x86_64) platform=linux/amd64;; aarch64) platform=linux/arm64;; *) echo "unknown architecture $arch" >&2; exit 2;; esac
 base="xtstack-$version-linux-$arch"
-check='xtstack-gui --paths >/dev/null && xtstack paths >/dev/null && xtstack --help >/dev/null && ! ldd "$(command -v xtstack-gui)" | grep -q "not found" && ! ldd "$(command -v xtstack)" | grep -q "not found" && echo ok'
+check='test -f "$(dirname "$(readlink -f "$(command -v xtstack-gui)")")/fonts/xtstack-icons.ttf" && xtstack-gui --paths >/dev/null && xtstack paths >/dev/null && xtstack --help >/dev/null && ! ldd "$(command -v xtstack-gui)" | grep -q "not found" && ! ldd "$(command -v xtstack)" | grep -q "not found" && echo ok'
 
 run() {
   local image=$1 script=$2

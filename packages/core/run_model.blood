@@ -1,0 +1,386 @@
+/// A run: one task on one or more work items or pull requests, in its own terminal session.
+///
+/// The user confirms each start. XTStack then opens the agent with the task as its first prompt.
+/// It sends nothing after that, never answers the agent and never reads its text. See
+/// `docs/run-tracker.md` before you change this.
+namespace core
+
+/// What holds the terminal session of a run. XTStack never turns on Rex or `hc` by itself.
+@std.Json(rename_all: "kebab-case")
+@derive(std.Json, Eq, Ord, Copy)
+pub enum Multiplexer {
+    /// The terminal app of the system. It needs nothing else.
+    Terminal,
+    Rex,
+    /// `hc`, the core of Herdr.
+    Hc,
+}
+
+/// The agent that does the task.
+@std.Json(rename_all: "kebab-case")
+@derive(std.Json, Eq, Copy)
+pub enum RunAgent {
+    ClaudeCode,
+    Codex,
+    Agy,
+    Dsh,
+}
+
+@derive(std.Json, Eq)
+pub struct RunSettings {
+    pub multiplexer: Multiplexer = .Terminal
+    pub agent: RunAgent = .ClaudeCode
+    /// Where the agents start for a project without its own folder and without a clone.
+    pub folder: str = ""
+    /// The folder of each project, by `org/project`.
+    pub folders: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// A project that needs a folder.
+@derive(Eq)
+pub struct RunPlace {
+    pub org: str = ""
+    pub project: str = ""
+    /// The repository of the pull requests, when all are in one.
+    pub repo: Option<str> = .None
+    /// From the settings. Empty: look for it.
+    pub folder: str = ""
+    /// From the settings, for a project that has no folder and no clone.
+    pub other_folder: str = ""
+}
+
+/// What a blocked agent waits for.
+@derive(std.Json, Eq, Copy)
+pub enum Wait {
+    Permission,
+    Question,
+    SignIn,
+    Other,
+}
+
+@derive(Eq, Copy)
+pub enum RunState {
+    /// The agent starts and has not worked yet.
+    Starting,
+    Working,
+    /// The agent is open, and does not report what it does.
+    Running,
+    NeedsYou(Wait),
+    /// The agent stopped and can take the next message.
+    YourTurn,
+    Failed,
+    /// An agent that exits after its task is done. The result is in its session.
+    Finished,
+    /// The same agent stopped with an error.
+    Broken,
+    /// The agent is closed. Its session is still there.
+    Ended,
+    /// The session is gone.
+    Closed,
+}
+
+@derive(std.Json, Eq)
+pub struct Run {
+    pub kind: TaskKind
+    pub agent: RunAgent = .ClaudeCode
+    /// Runs from before there was a choice were in Rex.
+    pub holder: Multiplexer = .Rex
+    /// At least one.
+    pub subjects: Vec<Subject>
+    pub session: str
+    /// The terminal in the session. It names the run.
+    pub block: str
+    pub label: str
+    /// Milliseconds since 1970.
+    pub started: i64
+    pub state: RunState = .Starting
+    /// The newest step that xt-build wrote: `02` to `05`, or `oneshot`.
+    pub step: Option<str> = .None
+    /// The agent worked at least once.
+    pub seen: bool = false
+}
+
+/// One session to open.
+@derive(Eq)
+pub struct Job {
+    pub kind: TaskKind
+    pub subjects: Vec<Subject>
+    pub prompt: str
+    pub agent: RunAgent
+    pub multiplexer: Multiplexer
+    /// From the settings. Empty: XTStack looks for it.
+    pub folder: str
+    /// From the settings, for a project that has no folder and no clone.
+    pub other_folder: str
+}
+
+/// What one look at a run found.
+@derive(Eq)
+pub struct Sight {
+    pub block: str
+    pub state: RunState
+    pub step: Option<str>
+}
+
+pub enum RunAsk {
+    /// Are the multiplexer and the agent here, and where does each project start?
+    Check { ticket: u32, multiplexer: Multiplexer, agent: RunAgent, places: Vec<RunPlace> },
+    Start(Vec<Job>),
+    Look(Vec<Run>),
+    /// Show the session in the app of its holder.
+    Show(Run),
+}
+
+/// The answer to [`RunAsk::Check`].
+@derive(Eq)
+pub struct Ready {
+    /// What holds a new session, or why nothing can.
+    pub holder: Result<Multiplexer, str>
+    /// `Err`: the agent cannot start anywhere.
+    pub folders: Result<Vec<Result<str, str>>, str>
+    /// Those that cannot be chosen now, and why.
+    pub missing: Vec<(Multiplexer, str)>
+}
+
+/// One look at the runs of one holder. The trouble of one holder does not hide the others.
+pub struct Looked {
+    pub holder: Multiplexer
+    pub sights: Result<Vec<Sight>, str>
+}
+
+pub enum RunReply {
+    /// With the ticket of the question, because a later one can be answered first.
+    Checked(u32, Ready),
+    /// The runs that are open now, and the first error.
+    Started(Vec<Run>, Option<str>),
+    /// For each holder that has a run.
+    Looked(Vec<Looked>),
+    Shown(Result<(), str>),
+}
+
+/// The most runs that may be open at the same time.
+pub const MAX_OPEN: u64 = 3
+
+/// The terminals that a run can be held in, in the order of the settings.
+pub fn Multiplexer.all() -> [Multiplexer; 3] {
+    [.Terminal, .Rex, .Hc]
+}
+
+pub fn Multiplexer.name(m: Multiplexer) -> str {
+    match m {
+        .Terminal => "Terminal",
+        .Rex => "Rex",
+        .Hc => "Herdr",
+    }
+}
+
+/// The button that shows a session.
+pub fn Multiplexer.open_name(m: Multiplexer) -> str {
+    match m {
+        .Terminal => "Open Terminal",
+        .Rex => "Open in Rex",
+        .Hc => "Open in Herdr",
+    }
+}
+
+/// An agent can report its state to it.
+pub fn Multiplexer.hears_agents(m: Multiplexer) -> bool {
+    m != .Terminal
+}
+
+/// Why nothing starts. The user must choose another one: XTStack does not do it silently.
+pub fn Multiplexer.refusal(m: Multiplexer, why: str) -> str {
+    if m is .Terminal { why.clone() } else { "$why Choose Terminal in Settings, Tasks." }
+}
+
+/// The agents in the order of the settings.
+pub fn RunAgent.all() -> [RunAgent; 4] {
+    [.ClaudeCode, .Codex, .Agy, .Dsh]
+}
+
+pub fn RunAgent.name(a: RunAgent) -> str {
+    match a {
+        .ClaudeCode => "Claude Code",
+        .Codex => "Codex",
+        .Agy => "agy",
+        .Dsh => "dsh",
+    }
+}
+
+pub fn RunAgent.command(a: RunAgent) -> str {
+    match a {
+        .ClaudeCode => "claude",
+        .Codex => "codex",
+        .Agy => "agy",
+        .Dsh => "dsh",
+    }
+}
+
+/// What follows the command. The prompt is one argument, and never looks like an option.
+pub fn RunAgent.arguments(a: RunAgent, prompt: str) -> Vec<str> {
+    let one = if prompt.starts_with("-") { " $prompt" } else { prompt.clone() }
+    match a {
+        .ClaudeCode => [one],
+        .Codex => [one],
+        .Agy => ["--prompt-interactive", one],
+        .Dsh => ["headless", one],
+    }
+}
+
+/// After the task the agent waits for the next message. `false`: it exits.
+pub fn RunAgent.stays_open(a: RunAgent) -> bool {
+    a != .Dsh
+}
+
+/// What the user must know before a start.
+pub fn RunAgent.advice(a: RunAgent) -> Option<str> {
+    match a {
+        .ClaudeCode => .None,
+        .Agy => .None,
+        .Codex => .Some("Codex does not report what it does. Look in its session if it needs you."),
+        .Dsh => .Some("dsh does the task once and exits. You cannot answer it. The result stays in its session."),
+    }
+}
+
+/// The folder that the user set for this project. Empty: it has none of its own.
+pub fn RunSettings.folder_of(s: RunSettings, org: str, project: str) -> str {
+    let id = "$org/$project"
+    for entry in s.folders.entries_cloned() {
+        if same_text(entry.0, id) && !entry.1.trim().is_empty() {
+            return entry.1.clone()
+        }
+    }
+    ""
+}
+
+/// Without text, the project has no folder of its own.
+pub fn RunSettings.set_folder(mut s: RunSettings, id: str, folder: str) {
+    let kept: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for entry in s.folders.entries_cloned() {
+        if !same_text(entry.0, id) {
+            kept.insert(entry.0.clone(), entry.1.clone())
+        }
+    }
+    if !folder.trim().is_empty() {
+        kept.insert(id.clone(), folder.trim())
+    }
+    s.folders = kept
+}
+
+pub fn RunState.name(s: RunState) -> str {
+    match s {
+        .Starting => "Starting",
+        .Working => "Working",
+        .Running => "Running",
+        .NeedsYou(.Permission) => "Needs a permission",
+        .NeedsYou(.Question) => "Has a question",
+        .NeedsYou(.SignIn) => "Needs a sign-in",
+        .NeedsYou(.Other) => "Needs you",
+        .YourTurn => "Your turn",
+        .Failed => "Error",
+        .Finished => "Finished",
+        .Broken => "Stopped with an error",
+        .Ended => "Agent closed",
+        .Closed => "Session closed",
+    }
+}
+
+pub fn RunState.waits_for_user(s: RunState) -> bool {
+    match s {
+        .NeedsYou(_) => true,
+        .YourTurn => true,
+        .Failed => true,
+        .Finished => true,
+        .Broken => true,
+        _ => false,
+    }
+}
+
+pub fn RunState.is_open(s: RunState) -> bool {
+    !(s is .Finished | .Broken | .Ended | .Closed)
+}
+
+/// The steps of xt-build, by the name in its step file.
+pub const STEPS: [(str, str); 5] = [("01", "Clarify"), ("02", "Plan"), ("03", "Implement"), ("04", "Review"), ("05", "Present")]
+
+/// The first subject, and how many more there are.
+pub fn Run.title(r: Run) -> str {
+    let first = match r.subjects.get_view(0) {
+        .Some(s) => "${s.name()} ${s.title}",
+        .None => "",
+    }
+    let many = r.subjects.len()
+    if many <= 1 {
+        first
+    } else {
+        "$first and ${many - 1} more"
+    }
+}
+
+/// The position in `STEPS`, from 1.
+pub fn Run.step_number(r: Run) -> Option<u64> {
+    let step = r.step ?? ""
+    for i in 0..STEPS.len() {
+        if STEPS[i].0 == step {
+            return .Some(i + 1)
+        }
+    }
+    .None
+}
+
+pub fn Run.step_line(r: Run) -> Option<str> {
+    if r.step_number() is .Some(number) {
+        return .Some("Step ${number} of ${STEPS.len()}: ${STEPS[number - 1].1}")
+    }
+    if r.step == .Some("oneshot") {
+        return .Some("One step: implement, review and present")
+    }
+    .None
+}
+
+/// A new job: the prompt of the kind for the subjects, with what the user added.
+pub fn Job.new(kind: TaskKind, subjects: Vec<Subject>, extra: str) -> Job {
+    let prompt = TaskKind.prompt(kind, subjects.clone(), extra)
+    Job { kind, subjects: subjects.clone(), prompt, agent: .ClaudeCode, multiplexer: .Terminal, folder: "", other_folder: "" }
+}
+
+/// The job with the agent, and the folders and terminal that the settings give.
+pub fn Job.with(job: Job, agent: RunAgent, settings: RunSettings) -> Job {
+    let folder = match job.subjects.get_view(0) {
+        .Some(s) => RunSettings.folder_of(settings.clone(), s.org.clone(), s.project.clone()),
+        .None => "",
+    }
+    Job { kind: job.kind, subjects: job.subjects.clone(), prompt: job.prompt.clone(), agent, multiplexer: settings.multiplexer, folder, other_folder: settings.folder.clone() }
+}
+
+/// The project of the first subject. The subjects of a job are in one project.
+pub fn Job.place(job: Job) -> RunPlace {
+    let folder = job.folder.clone()
+    let other_folder = job.other_folder.clone()
+    let .Some(first) = job.subjects.get_view(0) else {
+        return RunPlace { org: "", project: "", repo: .None, folder, other_folder }
+    }
+    let same_repo = job.subjects.all { s => s.repo == first.repo }
+    let repo: Option<str> = if same_repo { first.repo.clone() } else { .None }
+    RunPlace { org: first.org.clone(), project: first.project.clone(), repo, folder, other_folder }
+}
+
+/// The name of the session.
+pub fn Job.label(job: Job) -> str {
+    let first = match job.subjects.get_view(0) {
+        .Some(s) => s.id,
+        .None => 0,
+    }
+    let many = job.subjects.len()
+    if many <= 1 {
+        "${job.kind.key()}-$first"
+    } else {
+        "${job.kind.key()}-$first-and-${many - 1}-more"
+    }
+}
+
+/// The run of a job that has been started in `session` of `holder`.
+pub fn Job.started(job: Job, holder: Multiplexer, session: str, block: str, now: i64) -> Run {
+    let label = job.label()
+    Run { kind: job.kind, agent: job.agent, holder, subjects: job.subjects.clone(), session: session.clone(), block: block.clone(), label, started: now, state: .Starting, step: .None, seen: false }
+}

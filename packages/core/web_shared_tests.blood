@@ -1,0 +1,81 @@
+namespace core
+
+priv fn shared_t_projects() -> str { "https://dev.azure.com/contoso/_apis/projects?api-version=7.1" }
+
+priv fn shared_t_item() -> str { "https://dev.azure.com/contoso/_apis/wit/workitems/1?api-version=7.1" }
+
+/// The status of a read, or 0 when no reply came.
+priv fn shared_t_status(r: HttpRequest) -> u16 needs { Web } {
+    let got = try Web.send(r)
+    match got { .Ok(x) => x.status, .Err(_) => 0 }
+}
+
+test "one read is sent once for one PAT until a write or a forget" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "projects", reply: FakeReply { body: "{\"value\": []}" } }, FakeRoute { part: "workitems/1", reply: FakeReply { body: "{}" } }]), Web.Shared(60000) } {
+        let first = test_request(.Get, shared_t_projects(), "Basic one")
+        let second = test_request(.Get, shared_t_projects(), "Basic two")
+        Web.send(first)?
+        Web.send(first)?
+        assert FakeWeb.asked().len() == 1
+        Web.send(second)?
+        assert FakeWeb.asked().len() == 2
+        Web.send(test_request(.Patch, shared_t_item(), "Basic one"))?
+        Web.send(first)?
+        assert FakeWeb.asked().len() == 4
+        Web.forget()
+        Web.send(first)?
+        assert FakeWeb.asked().len() == 5
+    }
+}
+
+test "age zero is never shared" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "projects", reply: FakeReply { body: "{\"value\": []}" } }]), Web.Shared(0) } {
+        let first = test_request(.Get, shared_t_projects(), "Basic one")
+        Web.send(first)?
+        Web.send(first)?
+        assert FakeWeb.asked().len() == 2
+    }
+}
+
+test "a refusal is not shared" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "projects", reply: FakeReply { status: 403 } }]), Web.Shared(60000) } {
+        let first = test_request(.Get, shared_t_projects(), "Basic one")
+        assert shared_t_status(first) == 403
+        assert shared_t_status(first) == 403
+        assert FakeWeb.asked().len() == 2
+    }
+}
+
+test "overlapping reads of one PAT are sent once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "projects", reply: FakeReply { body: "{\"value\": []}" } }]), Web.TestNap, Web.Shared(60000) } {
+        let first = test_request(.Get, shared_t_projects(), "Basic one")
+        let codes = std.tasks.for_n_bounded(8, 8) { _i => shared_t_status(first) }
+        for c in codes { assert c == 200 }
+        assert FakeWeb.asked().len() == 1
+    }
+}
+
+test "after a refusal each overlapping caller asks for itself" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "projects", reply: FakeReply { status: 503 } }]), Web.TestNap, Web.Shared(60000) } {
+        let first = test_request(.Get, shared_t_projects(), "Basic one")
+        let codes = std.tasks.for_n_bounded(4, 4) { _i => shared_t_status(first) }
+        for c in codes { assert c == 503 }
+        assert FakeWeb.asked().len() == 4
+    }
+}
+
+test "a read after a forget does not join a read from before it" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "projects", reply: FakeReply { body: "{\"value\": []}" } }]), Web.TestNap, Web.Shared(60000) } {
+        let first = test_request(.Get, shared_t_projects(), "Basic one")
+        let codes = std.tasks.for_n_bounded(2, 2) { i =>
+            if i == 1 {
+                // The first read is out, and its reply is still on the way.
+                while FakeWeb.asked().is_empty() { std.tasks.fiber_yield() }
+                Web.forget()
+            }
+            shared_t_status(first)
+        }
+        for c in codes { assert c == 200 }
+        assert FakeWeb.asked().len() == 2
+    }
+}

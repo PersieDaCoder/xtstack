@@ -1,0 +1,127 @@
+namespace core
+
+priv fn refused_any(typed: str) -> bool {
+    let r: Result<TypedPlace, Problem> = try parse_any(typed)
+    r is .Err(_)
+}
+
+test "any address names its service" {
+    let cases: Vec<(str, str, str)> = [
+        ("contoso", "contoso", ""),
+        ("contoso/Alpha", "contoso", "Alpha"),
+        ("https://dev.azure.com/contoso/Alpha", "contoso", "Alpha"),
+        ("github:octo/web", "github:octo/web", "web"),
+        ("https://github.com/octo/web/pull/7", "github:octo/web", "web"),
+        ("git@github.com:octo/web.git", "github:octo/web", "web"),
+        ("github.com/octo/gitlab-runner", "github:octo/gitlab-runner", "gitlab-runner"),
+        ("gitlab:gitlab.com/group/sub/web", "gitlab:gitlab.com/group/sub/web", "web"),
+        ("https://gitlab.example.com/group/web/-/issues", "gitlab:gitlab.example.com/group/web", "web"),
+        ("gitlab:code.example.com/group/web", "gitlab:code.example.com/group/web", "web"),
+        ("jira:example.atlassian.net/key", "jira:example.atlassian.net/KEY", "KEY"),
+        ("https://example.atlassian.net/browse/KEY-12", "jira:example.atlassian.net/KEY", "KEY"),
+    ]
+    for (typed, org, project) in cases {
+        let spot = parse_any(typed)?
+        assert spot.org == org
+        assert spot.project == project
+        if Provider.of(org) != Provider.AzureDevOps {
+            let again = parse_spot(Provider.of(org), org)?
+            assert again == spot
+        }
+    }
+    assert refused_any("https://example.com/octo/web")
+    assert refused_any("github:octo")
+    assert refused_any("jira:example.atlassian.net")
+}
+
+test "only the host says the service" {
+    let cases: Vec<(str, Option<Provider>)> = [
+        ("owner/gitlab-runner", .None),
+        ("contoso/github.com", .None),
+        ("notgithub.com/a/b", .None),
+        ("git@gitlab.example.com:group/web.git", .Some(.GitLab)),
+        ("https://user:pass@github.com/octo/web", .Some(.GitHub)),
+        ("contoso.visualstudio.com", .Some(.AzureDevOps)),
+        ("example.atlassian.net/KEY", .Some(.Jira)),
+    ]
+    for (typed, wanted) in cases {
+        assert guess(typed) == wanted
+    }
+    for p in all_providers() {
+        assert !token_scopes(p).is_empty()
+    }
+}
+
+test "the service of each place reads back its names" {
+    assert Provider.of("github:octo/web") == Provider.GitHub
+    assert Provider.of("contoso") == Provider.AzureDevOps
+    assert place_name("github:octo/web", "web") == "octo/web"
+    assert place_name("contoso", "Alpha") == "contoso / Alpha"
+    assert item_name_of("jira:example.atlassian.net/KEY", 12) == "KEY-12"
+    assert item_name_of("contoso", 12) == "12"
+    assert revision("contoso", 4) == .Some(4)
+    assert revision("github:octo/web", 4) == .None
+    assert token_scope("Contoso") == "contoso"
+    assert token_scope("github:octo/web") == "github:github.com"
+}
+
+test "pages of the services name their items and pull requests" {
+    assert item_page("github:octo/web", "web", 12) == "https://github.com/octo/web/issues/12"
+    assert pull_page("github:octo/web", "web", "web", 9) == "https://github.com/octo/web/pull/9"
+    assert pull_page("gitlab:gitlab.com/group/sub/web", "web", "web", 3) == "https://gitlab.com/group/sub/web/-/merge_requests/3"
+    assert item_page("jira:example.atlassian.net/KEY", "KEY", 12) == "https://example.atlassian.net/browse/KEY-12"
+    assert token_page("contoso") == "https://dev.azure.com/contoso/_usersSettings/tokens"
+}
+
+test "parse_page names the item or the pull request of an address" {
+    assert parse_page("https://github.com/octo/web/pull/9") == .Some(("github:octo/web", 9, true))
+    assert parse_page("https://github.com/octo/web/issues/12") == .Some(("github:octo/web", 12, false))
+    assert parse_page("https://github.com/octo/pull/pull/4") == .Some(("github:octo/pull", 4, true))
+    assert parse_page("https://gitlab.com/group/sub/web/-/merge_requests/3") == .Some(("gitlab:gitlab.com/group/sub/web", 3, true))
+    assert parse_page("https://example.atlassian.net/browse/KEY-12") == .Some(("jira:example.atlassian.net/KEY", 12, false))
+    assert parse_page("https://example.atlassian.net/jira/software/c/projects/KEY/boards/1?selectedIssue=KEY-7") == .Some(("jira:example.atlassian.net/KEY", 7, false))
+    assert parse_page("https://github.com/octo/web") == .None
+    assert parse_page("https://dev.azure.com/contoso/Alpha/_workitems/edit/12") == .None
+}
+
+test "links and remotes of other services are understood" {
+    assert parse_link("https://github.com/octo/web/issues/12#note") == .Some(Link.Item { org: "github:octo/web", id: 12 })
+    assert parse_link("https://github.com/octo/issues/issues/12") == .Some(Link.Item { org: "github:octo/issues", id: 12 })
+    assert parse_link("https://github.com/octo/web/pull/9/files") == .Some(Link.Pr { org: "github:octo/web", id: 9 })
+    assert parse_link("https://gitlab.com/group/sub/web/-/merge_requests/3") == .Some(Link.Pr { org: "gitlab:gitlab.com/group/sub/web", id: 3 })
+    assert parse_link("https://example.atlassian.net/browse/KEY-12") == .Some(Link.Item { org: "jira:example.atlassian.net/KEY", id: 12 })
+    assert parse_link("https://github.com/octo/web") == .None
+    assert parse_remote("git@github.com:octo/web.git") == .Some(Remote { org: "github:octo/web", project: "web", repo: "web" })
+    assert parse_remote("https://gitlab.example.com/group/web.git") == .Some(Remote { org: "gitlab:gitlab.example.com/group/web", project: "web", repo: "web" })
+    assert parse_remote("https://example.com/octo/web.git") == .None
+}
+
+test "messages name the service and its token" {
+    let github = Verdict { org: "github:octo/web", account: "octo", ..Verdict {} }
+    let first: Result<(), Trouble> = try same_account(github, .Some("mona"))
+    if first is .Err(e) {
+        assert e.cause.starts_with("This token belongs to octo")
+        assert e.fix.contains("Sign in to GitHub")
+    } else {
+        assert false
+    }
+    let ado = Verdict { org: "contoso", account: "a@example.com", ..Verdict {} }
+    let second: Result<(), Trouble> = try same_account(ado, .Some("b@example.com"))
+    if second is .Err(e) {
+        assert e.cause.starts_with("This PAT belongs to")
+        assert e.fix.contains("Sign in to Azure DevOps")
+    } else {
+        assert false
+    }
+    let none: Vec<Route> = []
+    provide { Web.Scripted(none), Vault.Memory, Connector.AzureOnly, std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Desk.Live("/app", .None) } {
+        let order = Order.Verify { org: "github:octo/web", projects: Vec.new<str>(), token: .None, expect: .Some("octo") }
+        let refused: Result<Done, Trouble> = try Desk.run(order)
+        if refused is .Err(e) {
+            assert e.cause.contains("has no token for octo on octo/web")
+            assert e.fix == "Replace the token."
+        } else {
+            assert false
+        }
+    }
+}

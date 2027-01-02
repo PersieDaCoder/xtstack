@@ -1,0 +1,186 @@
+/// The keys of the review and of its diff, in the whole window.
+namespace gui
+
+/// The demo review on its files.
+fn dk_page() -> Page needs { std.sys.Clock } { pa_page(.Files) }
+
+fn dk_key(mut p: Page, ch: u32) { p.press(ui.KeyIn.Char { ch }, ui.Mods {}) }
+
+fn dk_shift(mut p: Page, ch: u32) { p.press(ui.KeyIn.Char { ch }, ui.Mods { shift: true }) }
+
+fn dk_line(p: Page) -> u32 { match p.seat.app.diff_nav.cursor { .Some(c) => c.line, .None => 0 } }
+
+fn dk_path(p: Page) -> str { (p.seat.app.diff.visible ?? "").clone() }
+
+fn dk_old(n: u64) -> str {
+    let out = ""
+    for i in 1..=n { out = "${out}fn line_${i}() {}\n" }
+    out
+}
+
+/// A review of two files with two changes each, far apart.
+fn dk_two(wide: u64) -> Page needs { std.sys.Clock } {
+    let p = dk_page()
+    let old = dk_old(120)
+    let tail = ""
+    for _ in 0..wide { tail = "${tail}w" }
+    let new = old.replace("line_5()", "first_5()${tail}").replace("line_30()", "x()").replace("line_55()", "y()").replace("line_80()", "z()").replace("line_100()", "last_100()")
+    let d = p.seat.app.detail.clone() ?? pr_demo_detail_of(p.seat.app.open_pr.clone() ?? p.seat.app.prs[0].clone())
+    d.files = [core.ChangedFile { path: "a.rs", old_text: old.clone(), new_text: new.clone() }, core.ChangedFile { path: "b.rs", old_text: old, new_text: new }]
+    let tx = Tx {}
+    let key = p.seat.app.open_key() ?? ""
+    p.seat.app.receive_detail(key, .Ok(d), mut tx)
+    p.settle()
+    p
+}
+
+test "V marks the shown file as read and goes on, and again for the next one" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_two(0)
+        dk_key(mut p, 'v')
+        assert p.seat.app.reviewed.contains(0) && dk_path(p) == "b.rs"
+        dk_key(mut p, 'v')
+        assert p.seat.app.reviewed.contains(1)
+        dk_shift(mut p, 'V')
+        assert !p.seat.app.reviewed.contains(1) && p.seat.app.reviewed.contains(0)
+    }
+}
+
+test "F, T, N and P work from the keyboard" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_page()
+        assert p.has("split-first")
+        dk_key(mut p, 'f')
+        assert !p.has("split-first")
+        dk_shift(mut p, 'F')
+        assert p.has("split-first")
+        let thread = p.seat.app.open_thread
+        dk_key(mut p, 't')
+        assert p.seat.app.open_thread != thread
+        let first = p.seat.app.open_key()
+        p.seat.app.show_page(.Files, mut p.seat.tx)
+        p.settle()
+        dk_key(mut p, 'n')
+        assert p.seat.app.open_key() != first
+        dk_key(mut p, 'p')
+        assert p.seat.app.open_key() == first
+    }
+}
+
+test "the arrows move a line cursor, Shift selects, Space toggles and Escape clears before it leaves" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_two(0)
+        p.press(ui.KeyIn.Down)
+        assert dk_line(p) == 2
+        assert p.has("diff-item-2-cursor")
+        p.press(ui.KeyIn.Down)
+        assert dk_line(p) == 3
+        p.press(ui.KeyIn.Down, ui.Mods { shift: true })
+        p.press(ui.KeyIn.Down, ui.Mods { shift: true })
+        // Unified, the removed line is a step of its own.
+        p.press(ui.KeyIn.Down, ui.Mods { shift: true })
+        assert (if p.seat.app.diff.selection is .Some(r) { r.first == 3 && r.last == 5 && r.side == .New } else { false })
+        p.cmd(ui.KeyIn.Char { ch: 'c' })
+        assert p.scene.clipboard == "fn line_3() {}\nfn line_4() {}\nfn first_5() {}"
+        p.press(ui.KeyIn.Escape)
+        assert p.seat.app.diff.selection.is_none() && p.seat.app.screen == .PrReview
+        p.press(ui.KeyIn.Space)
+        assert (if p.seat.app.diff.selection is .Some(r) { r.first == 5 && r.last == 5 } else { false })
+        p.press(ui.KeyIn.Space)
+        assert p.seat.app.diff.selection.is_none()
+        p.press(ui.KeyIn.Escape)
+        assert p.seat.app.screen == .PrList
+    }
+}
+
+test "Enter writes a comment on the cursor line" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_two(0)
+        p.press(ui.KeyIn.Down)
+        p.press(ui.KeyIn.Down)
+        p.press(ui.KeyIn.Enter)
+        assert (if p.seat.app.compose is .Some(c) { c.target == Target.Lines(LineRange { path: "a.rs", side: .New, first: 3, last: 3 }) } else { false })
+        // Letters go to the comment now.
+        let read = p.seat.app.reviewed.len()
+        dk_key(mut p, 'v')
+        assert p.seat.app.reviewed.len() == read
+    }
+}
+
+test "J and K jump between changes, the brackets between files" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_two(0)
+        dk_key(mut p, 'j')
+        let first = p.seat.app.diff.scroll
+        dk_key(mut p, 'j')
+        assert p.seat.app.diff.scroll > first
+        dk_key(mut p, 'k')
+        assert p.seat.app.diff.scroll <= first
+        dk_key(mut p, ']')
+        assert dk_path(p) == "b.rs"
+        dk_key(mut p, '[')
+        assert dk_path(p) == "a.rs" && p.seat.app.diff.scroll == 0.0
+    }
+}
+
+test "the cursor stays in view as it moves, and the jumps take it along" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_two(0)
+        p.press(ui.KeyIn.Down)
+        p.press(ui.KeyIn.End)
+        assert dk_line(p) == 103 && p.seat.app.diff.scroll > 0.0 && dk_path(p) == "b.rs"
+        p.press(ui.KeyIn.Home)
+        assert dk_line(p) == 2 && p.seat.app.diff.scroll <= 36.0 && dk_path(p) == "a.rs"
+        dk_key(mut p, ']')
+        assert dk_line(p) == 2 && (if p.seat.app.diff_nav.cursor is .Some(c) { c.path == "b.rs" } else { false })
+        p.press(ui.KeyIn.PageDown)
+        assert dk_line(p) > 3
+    }
+}
+
+test "Left and Right switch the half of a pair side by side" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_two(0)
+        p.seat.app.set_split(true, mut p.seat.tx)
+        p.settle()
+        for _ in 0..4 { p.press(ui.KeyIn.Down) }
+        assert (if p.seat.app.diff_nav.cursor is .Some(c) { c.side == .New && c.line == 5 } else { false })
+        p.press(ui.KeyIn.Left)
+        assert (if p.seat.app.diff_nav.cursor is .Some(c) { c.side == .Old && c.line == 5 } else { false })
+        p.press(ui.KeyIn.Right)
+        assert (if p.seat.app.diff_nav.cursor is .Some(c) { c.side == .New } else { false })
+    }
+}
+
+test "a long line scrolls sideways under its numbers" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_two(300)
+        let pane = p.rect("diff")
+        let code = p.rect("diff-item-6-c")
+        let (number, word) = (p.rect("diff-item-6-g-no"), p.rect("tok-0"))
+        p.scene.input_with(mut p.seat, ui.Input.Wheel { x: pane.x + 200.0, y: pane.y + 80.0, dx: 300.0, dy: 0.0 }, seat_draw, seat_on)
+        p.settle()
+        assert p.seat.app.diff_nav.x == 300.0
+        assert p.rect("diff-item-6-g-no").x == number.x && p.rect("diff-item-6-c").x == code.x
+        assert p.rect("tok-0").x == word.x - 300.0
+        // It stops where the longest line ends.
+        p.scene.input_with(mut p.seat, ui.Input.Wheel { x: pane.x + 200.0, y: pane.y + 80.0, dx: 100000.0, dy: 0.0 }, seat_draw, seat_on)
+        p.settle()
+        assert p.seat.app.diff_nav.x > 300.0 && p.seat.app.diff_nav.x < 4000.0
+    }
+}
+
+test "another pull request starts the diff fresh" {
+    provide { std.sys.Clock.Fixed } {
+        let p = dk_two(0)
+        p.seat.app.set_split(true, mut p.seat.tx)
+        p.press(ui.KeyIn.Down)
+        p.press(ui.KeyIn.Down, ui.Mods { shift: true })
+        assert p.seat.app.diff.selection.is_some()
+        p.seat.app.diff = diff_collapse(p.seat.app.diff.clone(), "b.rs")
+        dk_key(mut p, 'n')
+        let d = p.seat.app.diff.clone()
+        assert d.selection.is_none() && d.mode == .Unified && d.scroll == 0.0 && d.collapsed.len() == 0 && d.visible.is_none()
+        assert p.seat.app.diff_nav.cursor.is_none()
+    }
+}

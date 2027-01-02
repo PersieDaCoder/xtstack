@@ -1,0 +1,187 @@
+/// The change of many items, and the split of a story into tasks.
+namespace gui
+
+/// A cell of a row of the split.
+@derive(Copy, Eq)
+pub enum SplitCol { Title, Done, Hours }
+
+/// What the two dialogs of this file ask of the app.
+pub enum BulkMsg {
+    /// The bar under a table asks for the form that changes the selected items.
+    ManyOpen,
+    ManyCancel,
+    ManyRemaining(ui.FieldChange),
+    ManyEstimate(ui.FieldChange),
+    ManyReview,
+    SplitCell(u64, SplitCol, ui.FieldChange),
+    SplitDrop(u64),
+    SplitClose,
+    SplitReview,
+}
+
+pub fn on_bulk(mut s: App, move msg: BulkMsg, mut tx: Tx) {
+    match move msg {
+        .ManyOpen => s.open_many(mut tx),
+        .ManyCancel => s.many = .None,
+        .ManyRemaining(change) => {
+            if s.many.take() is .Some(got) {
+                let many = move got
+                let _ = many.remaining.apply_change(change)
+                s.many = .Some(move many)
+            }
+        },
+        .ManyEstimate(change) => {
+            if s.many.take() is .Some(got) {
+                let many = move got
+                let _ = many.estimate.apply_change(change)
+                s.many = .Some(move many)
+            }
+        },
+        .ManyReview => s.plan_many(mut tx),
+        .SplitCell(at, col, change) => {
+            let changed = false
+            if s.split.take() is .Some(got) {
+                let split = move got
+                if at < split.rows.len() {
+                    let row = split.rows[at].clone()
+                    match col {
+                        .Title => changed = bulk_apply(mut row.title, change),
+                        .Done => changed = bulk_apply(mut row.done, change),
+                        .Hours => changed = bulk_apply(mut row.hours, change),
+                    }
+                    split.rows[at] = row
+                }
+                s.split = .Some(move split)
+            }
+            if changed { s.grow_split(mut tx) }
+        },
+        .SplitDrop(at) => s.drop_split_row(at, mut tx),
+        .SplitClose => s.close_split(mut tx),
+        .SplitReview => s.plan_split(mut tx),
+    }
+}
+
+/// Applies a change to a field. True when its text is another one.
+priv fn bulk_apply(mut field: ui.TextField, change: ui.FieldChange) -> bool {
+    let before = field.value.clone()
+    let _ = field.apply_change(change)
+    field.value != before
+}
+
+pub fn many_dialog(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let .Some(many) = s.many.clone() else { return }
+    let t = cx.theme.tone
+    let problem = many.problem()
+    form_dialog(mut v, cx, "many", "Change ${many.items.len()} items", 640.0, Msg.Items(.Bulk(.ManyCancel)), |mut v| {
+        v.col("many-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 } }, |mut v| {
+            kit.note(mut v, "many-note", "Only the fields that you set here change. The next step shows each item.", cx.theme)
+            v.col("many-facts", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                let slots: Vec<Slot> = [.ManyState, .ManyAssignee, .ManySprint, .ManyArea, .ManyPriority, .ManyTag]
+                for slot in slots {
+                    let name: str = if slot == .ManyTag { "Add tag" } else { slot.name() }
+                    kit.fact(mut v, "${slot.key()}-fact", name, cx.theme, |mut v| {
+                        form_menu(s, cx, mut v, slot.key(), slot.name(), s.chosen(slot).1, slot.is_person())
+                    })
+                }
+                kit.fact(mut v, "many-remaining-fact", "Remaining", cx.theme, |mut v| {
+                    form_input(mut v, "many-remaining", "Remaining", "Keep", many.remaining, false, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Items(.Bulk(.ManyRemaining(change))) })
+                })
+                kit.fact(mut v, "many-estimate-fact", "Estimate", cx.theme, |mut v| {
+                    form_input(mut v, "many-estimate", "Estimate", "Keep", many.estimate, false, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Items(.Bulk(.ManyEstimate(change))) })
+                })
+            })
+            v.col("many-list", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_SM }, |mut v| {
+                form_text(mut v, "many-list-name", "Items", kit.section_title_font(), t.ink)
+                v.col("many-items", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                    for i in 0..std.num.min(many.items.len(), 12u64) {
+                        if s.index_of(many.items[i].clone()) is .Some(at) { many_item(s, cx, mut v, i, at) }
+                    }
+                    if many.items.len() > 12 { kit.note(mut v, "many-more", "${many.items.len() - 12} more", cx.theme) }
+                })
+            })
+        })
+    }, |mut v| {
+        if problem is .Some(text) { form_word(mut v, "many-problem", text.clone(), kit.body_font(), t.second) }
+        v.spacer("many-grow", .Fill, .Hug)
+        kit.pill(mut v, "many-cancel", "Cancel", .Quiet, cx.theme, Msg.Items(.Bulk(.ManyCancel)))
+        kit.pill_if(mut v, "many-review", "Review  ${pr_send_key()}", if problem.is_some() { kit.Look.Outline } else { kit.Look.Primary }, problem.is_none(), cx.theme, Msg.Items(.Bulk(.ManyReview)))
+    })
+}
+
+/// One of the items that change: its number and its title, with a rule below.
+priv fn many_item(s: App, cx: Cx, mut v: ui.View<Msg>, i: u64, at: u64) {
+    let t = cx.theme.tone
+    let box = v.style(ui.Style { border_w: 1.0, border: .Some(ui.Color.clear()) })
+    let rule = v.style(ui.Style { bg: .Some(t.hairline) })
+    let title = v.style(ui.Style { font: kit.body_font(), color: .Some(t.ink) })
+    v.col("many-item-${i}", ui.Box { style: box, w: .Fill, h: .Fixed { pt: 28.0 } }, |mut v| {
+        v.row("many-item-${i}-cells", ui.Box { w: .Fill, h: .Fixed { pt: 27.0 }, gap: kit.SPACE_LG, align: .Center, pad: ui.Insets { top: 1.0 } }, |mut v| {
+            v.row("many-item-${i}-id", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug }, |mut v| {
+                form_word(mut v, "many-item-${i}-number", core.item_name_of(s.items[at].org, s.items[at].id), kit.data_font(), t.second)
+            })
+            v.text_box("many-item-${i}-title", s.items[at].title, .Fill, .Fixed { pt: 20.0 }, title)
+        })
+        v.rect("many-item-${i}-rule", ui.Box { style: rule, w: .Fill, h: .Fixed { pt: 1.0 } })
+    })
+}
+
+pub fn split_dialog(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let .Some(split) = s.split.clone() else { return }
+    let .Some(at) = s.index_of(split.parent.clone()) else { return }
+    let t = cx.theme.tone
+    let problem = split.problem()
+    form_dialog(mut v, cx, "split", "Break down", 860.0, Msg.Items(.Bulk(.SplitClose)), |mut v| {
+        v.col("split-body", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, pad: ui.Insets { left: 20.0, right: 20.0, bottom: 20.0 } }, |mut v| {
+            form_text(mut v, "split-parent", "${work_item_tag(s.items[at].org, s.items[at].id)} \u{00B7} ${s.items[at].title}", kit.body_font(), t.second)
+            kit.note(mut v, "split-note", "Each row becomes a task. It takes the sprint and area of this item, and you as assignee. FE, BE or AI at the start of a title becomes a tag.", cx.theme)
+            v.col("split-rows", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_XS }, |mut v| {
+                v.row("split-head", ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, gap: kit.SPACE_LG, align: .Center }, |mut v| {
+                    split_name(mut v, cx, "split-head-task", "Task", .Fill)
+                    split_name(mut v, cx, "split-head-done", "Done when", .Fixed { pt: 220.0 })
+                    split_name(mut v, cx, "split-head-hours", "Hours", .Fixed { pt: 64.0 })
+                    v.spacer("split-head-end", .Fixed { pt: 24.0 }, .Hug)
+                })
+                for i in 0..split.rows.len() { split_line(cx, mut v, i, split.rows[i]) }
+            })
+        })
+    }, |mut v| {
+        form_word(mut v, "split-problem", problem.clone() ?? "${split.total()} h in total", kit.body_font(), t.second)
+        v.spacer("split-grow", .Fill, .Hug)
+        kit.pill(mut v, "split-close", "Close", .Quiet, cx.theme, Msg.Items(.Bulk(.SplitClose)))
+        kit.pill_if(mut v, "split-review", "Review  ${pr_send_key()}", if problem.is_some() { kit.Look.Outline } else { kit.Look.Primary }, problem.is_none(), cx.theme, Msg.Items(.Bulk(.SplitReview)))
+    })
+}
+
+/// The name of a column of the split.
+priv fn split_name(mut v: ui.View<Msg>, cx: Cx, key: str, name: str, w: ui.Sizing) {
+    v.col(key, ui.Box { w, h: .Hug }, |mut v| { form_text(mut v, "${key}-name", name, kit.label_font(), cx.theme.tone.second) })
+}
+
+/// One row of the split: the title with the tag of its side, what ends it, its hours, and the cross.
+priv fn split_line(cx: Cx, mut v: ui.View<Msg>, i: u64, line: SplitRow) {
+    let t = cx.theme.tone
+    let tag = side_tag(line.title.value)
+    v.row("split-row-${i}", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_LG, align: .Center }, |mut v| {
+        v.row("split-title-${i}-cell", ui.Box { w: .Fill, h: .Hug, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+            v.col("split-title-${i}-grow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                form_input(mut v, "split-title-${i}", "Title, task ${i + 1}", "FE: ..., BE: ... or AI: ...", line.title, false, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Items(.Bulk(.SplitCell(i, .Title, change))) })
+            })
+            if tag is .Some(name) { kit.chip(mut v, "split-tag-${i}", name.clone(), cx.theme) }
+        })
+        v.col("split-done-${i}-cell", ui.Box { w: .Fixed { pt: 220.0 }, h: .Hug }, |mut v| {
+            form_input(mut v, "split-done-${i}", "Done when, task ${i + 1}", "Optional", line.done, false, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Items(.Bulk(.SplitCell(i, .Done, change))) })
+        })
+        v.col("split-hours-${i}-cell", ui.Box { w: .Fixed { pt: 64.0 }, h: .Hug }, |mut v| {
+            form_input(mut v, "split-hours-${i}", "Hours, task ${i + 1}", "6", line.hours, false, cx.theme, |move change: ui.FieldChange| -> Msg { Msg.Items(.Bulk(.SplitCell(i, .Hours, change))) })
+        })
+        v.stack("split-drop-${i}-box", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 } }, |mut v| {
+            v.row("split-drop-${i}-mark", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                v.decorative()
+                form_word(mut v, "split-drop-${i}-cross", "\u{00D7}", kit.body_font(), t.second)
+            })
+            let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.08)), radius: kit.CORNER_PILL })
+            v.button_box("split-drop-${i}", "", .Fill, .Fill, press, Msg.Items(.Bulk(.SplitDrop(i))))
+            v.describe_label("Remove task ${i + 1}")
+        })
+    })
+}

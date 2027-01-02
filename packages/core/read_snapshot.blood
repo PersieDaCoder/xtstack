@@ -1,0 +1,155 @@
+namespace core
+
+/// Who is signed in, and where: one account for each sign-in name, and one project for each place.
+priv fn signed_in(sessions: [Session]) -> Snapshot {
+    let snapshot = Snapshot {}
+    let known: Set<str> = Set.new()
+    for session in sessions {
+        if known.insert(session.identity.sign_in_name.lower()) {
+            snapshot.accounts.push(Account { sign_in_name: session.identity.sign_in_name.clone(), display_name: session.identity.display_name.clone() })
+        }
+        let project = Project { org: session.connection.org.clone(), project: session.connection.project.clone(), account: session.identity.sign_in_name.clone() }
+        if !project.project.is_empty() && !snapshot.projects.contains(project) { snapshot.projects.push(project.clone()) }
+    }
+    snapshot
+}
+
+/// The sessions of one organization, in the order given.
+priv fn org_sessions(sessions: [Session], org: str) -> Vec<Session> {
+    let out: Vec<Session> = []
+    for s in sessions { if same_text(s.connection.org, org) { out.push(s.clone()) } }
+    out
+}
+
+/// Pull requests that need a review come first, then the newest.
+priv fn by_need(a: PullRequest, b: PullRequest) -> Ordering {
+    if a.required != b.required { return if a.required { .Less } else { .Greater } }
+    if a.created > b.created { .Less } else if a.created < b.created { .Greater } else { .Equal }
+}
+
+/// The open threads of one active pull request, and the time of its latest activity.
+priv fn pr_thread_count(row: (PullRequest, str, Session)) -> (u32, str) needs { Web } fails { AdoError } {
+    let (pr, repo_id, session) = row
+    if !(pr.status is .Active) { return (0, "") }
+    // The same address as Home uses, so that one read serves both. A name needs the project.
+    let base = if repo_id.is_empty() {
+        pr_url(pr.org.clone(), pr.project.clone(), pr.repo.clone())
+    } else {
+        "${BASE}/${pr.org}/_apis/git/repositories/${segment(repo_id.clone())}"
+    }
+    let url = "$base/pullRequests/${pr.id}/threads?api-version=7.1"
+    let (threads, latest) = threads_with_activity(session.client.clone(), url)?
+    (open_threads(threads), latest)
+}
+
+/// The lists of a snapshot, before the threads of its active pull requests are read.
+/// `pending` are the listed pull requests with their repository id and session. `errors` are what failed so far.
+pub struct ListedSnapshot {
+    pub lists: Snapshot
+    pub pending: Vec<(PullRequest, str, Session)>
+    pub errors: Vec<AdoError>
+    pub signed: u64
+    pub listed_items: u64
+}
+
+/// The lists that the early callback gets: the listed pull requests, with their threads not read yet. `.None` when
+/// something failed: the early lists are not shown then.
+pub fn early_lists(listed: ListedSnapshot) -> Option<Snapshot> {
+    if !listed.errors.is_empty() { return .None }
+    let pulls: Vec<PullRequest> = []
+    for row in listed.pending.clone() {
+        let pr = row.0.clone()
+        let threads_now = !(pr.status is .Active)
+        pulls.push(PullRequest { threads_loaded: threads_now, ..pr })
+    }
+    pulls.sort_by({ a, b => by_need(a.clone(), b.clone()) })
+    let out = listed.lists.clone()
+    out.pull_requests = pulls
+    out.errors = listed.lists.errors.clone()
+    .Some(out)
+}
+
+/// Lists everything signed in and the pull requests, but reads no thread yet.
+pub fn list_snapshot(found: Import) -> ListedSnapshot needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let errors: Vec<AdoError> = []
+    let signed_sessions = sessions(found.connections.clone(), mut errors)
+    let signed = errors.len()
+    let snapshot = signed_in(signed_sessions.clone())
+
+    let (work, picked) = all { work_per_session(signed_sessions.clone()), pull_request_lists(signed_sessions.clone(), found.clone(), [.Active, .Completed]) }
+    let (readers, lists) = picked
+    let seen: Set<str> = Set.new()
+    for i in 0..signed_sessions.len() {
+        let session = signed_sessions[i].clone()
+        let (items, failed) = work[i].clone()
+        let quiet = !is_routed(found.routes, session, false)
+        for e in failed.clone() { if !quiet || !is_expected(e.clone()) { errors.push(e.clone()) } }
+        for w in items.clone() { if seen.insert("${w.org.lower()}|${w.id}") { snapshot.work_items.push(w.clone()) } }
+    }
+    snapshot.work_items.sort_by({ a, b => if a.changed > b.changed { .Less } else if a.changed == b.changed { .Equal } else { .Greater } })
+    let listed_items = errors.len()
+
+    let listed: Set<str> = Set.new()
+    let pending: Vec<(PullRequest, str, Session)> = []
+    for i in 0..readers.len() {
+        let session = readers[i].clone()
+        let (values, failed) = lists[i].clone()
+        let quiet = !reads_code(signed_sessions, session.clone(), found)
+        for e in failed.clone() { if !quiet || !is_expected(e.clone()) { errors.push(e.clone()) } }
+        let org_list = org_sessions(signed_sessions, session.connection.org.clone())
+        for value in values.clone() {
+            if pull_request(value.clone(), org_list, session) is .Some(pr) {
+                if listed.insert("${session.connection.org.lower()}|${pr.id}") { pending.push((pr.clone(), text_at(value.clone(), "/repository/id"), session.clone())) }
+            }
+        }
+    }
+    snapshot.errors = found.problems.clone()
+    ListedSnapshot { lists: snapshot, pending, errors, signed, listed_items }
+}
+
+/// Reads the threads of the listed pull requests, then gives the faults, the errors and the sorted pull requests.
+pub fn finish_snapshot(listed: ListedSnapshot) -> (Snapshot, Vec<AdoError>) needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    let errors = listed.errors.clone()
+    let pending = listed.pending.clone()
+    let counts: Vec<Result<(u32, str), AdoError>> = std.tasks.for_n_bounded(pending.len(), WIDTH) { i => try pr_thread_count(pending[i].clone()) }
+    let out = listed.lists.clone()
+    for i in 0..pending.len() {
+        let (first, _, _) = pending[i].clone()
+        let pr = first
+        match counts[i].clone() {
+            .Ok((count, latest)) => {
+                pr.open_threads = count
+                pr.threads_loaded = true
+                pr.updated = keep_later(pr.updated.clone(), latest)
+            },
+            .Err(error) => errors.push(AdoError { target: "PR ${pr.id}", ..error }),
+        }
+        out.pull_requests.push(pr)
+    }
+    out.pull_requests.sort_by({ a, b => by_need(a.clone(), b.clone()) })
+
+    let faults: Vec<Fault> = []
+    for i in 0..errors.len() {
+        let e = errors[i].clone()
+        let area = if i < listed.signed { Area.SignIn } else if i < listed.listed_items { Area.Items } else { Area.Code }
+        let refused = e.kind is .NotSignedIn || e.kind is .Unauthorized || e.kind is .Forbidden
+        faults.push(Fault { org: e.org.clone(), account: e.account.clone(), area, refused, text: e.text() })
+    }
+    out.faults = faults
+    let texts = listed.lists.errors.clone()
+    for e in errors.clone() { texts.push(e.text()) }
+    out.errors = texts
+    Web.sync_save()
+    (out, errors)
+}
+
+/// Gives the lists to the early callback, then reads the threads: one call for all of it.
+/// The service layer calls `list_snapshot`, `early_lists` and `finish_snapshot` itself when the lists must be shown first.
+pub fn load_snapshot_with(found: Import) -> (Snapshot, Vec<AdoError>) needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    finish_snapshot(list_snapshot(found))
+}
+
+/// The work items of each session, in the order of the sessions.
+priv fn work_per_session(sessions: [Session]) -> Vec<(Vec<WorkItem>, Vec<AdoError>)> needs { Web, std.tasks.Tasks, std.sys.Clock } {
+    std.tasks.for_n_bounded(sessions.len(), WIDTH) { i => my_work_items(sessions[i].clone()) }
+}

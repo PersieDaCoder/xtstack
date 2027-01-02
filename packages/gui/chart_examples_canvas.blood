@@ -1,0 +1,429 @@
+/// The chart part of the Canvas page, a list of charts by purpose and a surface that moves and zooms with the chosen
+/// ones on it.
+namespace gui
+
+const CHART_LIST_W: f32 = 208.0
+const CHART_HIGH: f32 = 620.0
+/// The bar above the canvas.
+const CHART_BAR_H: f32 = 40.0
+const CHART_GAP: f32 = 20.0
+/// What a frame adds to its chart: padding, the two lines of its head and the line at its foot.
+const CHART_AROUND_W: f32 = 32.0
+const CHART_AROUND_H: f32 = 116.0
+/// The smallest side of a button on the screen.
+const CHART_TARGET: f32 = 24.5
+const CHART_MIN_SCALE: f32 = 0.15
+const CHART_MAX_SCALE: f32 = 4.0
+/// The points that a fitted content keeps from the edges of the pane.
+const CHART_PAD: f32 = 16.0
+/// The width of the screen around the part: the paddings of the page and of its card.
+const CHART_INSETS: f32 = 58.0
+
+/// The size of the pane and of the content that it shows.
+@derive(Copy)
+pub struct ChartGeom { pub vw: f32, pub vh: f32, pub cw: f32, pub ch: f32 }
+
+/// What the user does on the chart canvas.
+pub enum ChartAct {
+    Show(Shown),
+    /// Zooms by `factor` about the point (ax, ay) of the pane.
+    Zoom { factor: f32, ax: f32, ay: f32, geom: ChartGeom },
+    Fit,
+    Grab { geom: ChartGeom },
+    Drag { dx: f32, dy: f32, geom: ChartGeom },
+    Pan { dx: f32, dy: f32, geom: ChartGeom },
+}
+
+/// Whether the view follows the pane: nothing has panned or zoomed it.
+priv fn chart_fitted(z: ZoomPan) -> bool { z.scale == 1.0 && z.x == 0.0 && z.y == 0.0 }
+
+priv fn chart_room(v: f32) -> f32 { std.f32.max(v - 2.0 * CHART_PAD, 1.0) }
+
+/// A pan kept so that content that overflows covers the pane, and content that fits stays centred.
+priv fn chart_clamp_axis(pan: f32, size: f32, room: f32) -> f32 {
+    let limit = std.f32.max((size - room) / 2.0, 0.0)
+    std.f32.clamp(pan, -limit, limit)
+}
+
+/// The scale and the pan from the middle that the canvas shows.
+pub fn chart_resolved(z: ZoomPan, g: ChartGeom) -> (f32, f32, f32) {
+    let room_w = chart_room(g.vw)
+    let room_h = chart_room(g.vh)
+    if chart_fitted(z) {
+        let fit = std.f32.min(room_w / std.f32.max(g.cw, 1.0), room_h / std.f32.max(g.ch, 1.0))
+        return (std.f32.clamp(std.f32.min(fit, 1.0), CHART_MIN_SCALE, CHART_MAX_SCALE), 0.0, 0.0)
+    }
+    (z.scale, chart_clamp_axis(z.x, g.cw * z.scale, room_w), chart_clamp_axis(z.y, g.ch * z.scale, room_h))
+}
+
+priv fn chart_hold(mut z: ZoomPan, g: ChartGeom, scale: f32, x: f32, y: f32) {
+    z.x = chart_clamp_axis(x, g.cw * scale, chart_room(g.vw))
+    z.y = chart_clamp_axis(y, g.ch * scale, chart_room(g.vh))
+    // A held view at exactly 1 and the middle must not read as a fitted one.
+    z.scale = if scale == 1.0 && z.x == 0.0 && z.y == 0.0 { 1.000001 } else { scale }
+}
+
+/// The one way from an act of the chart canvas to the state.
+pub fn chart_on_act(mut s: App, move act: ChartAct) {
+    match act {
+        .Show(shown) => {
+            s.showcase.chart = shown
+            s.showcase.charts = ZoomPan {}
+        }
+        .Fit => s.showcase.charts = ZoomPan {},
+        .Zoom { factor, ax, ay, geom } => {
+            let (scale, x, y) = chart_resolved(s.showcase.charts, geom)
+            let next = std.f32.clamp(scale * factor, CHART_MIN_SCALE, CHART_MAX_SCALE)
+            let left = (geom.vw - geom.cw * scale) / 2.0 + x
+            let top = (geom.vh - geom.ch * scale) / 2.0 + y
+            let next_left = ax - (ax - left) / scale * next
+            let next_top = ay - (ay - top) / scale * next
+            chart_hold(mut s.showcase.charts, geom, next, next_left - (geom.vw - geom.cw * next) / 2.0, next_top - (geom.vh - geom.ch * next) / 2.0)
+        }
+        .Grab { geom } => {
+            let (_, x, y) = chart_resolved(s.showcase.charts, geom)
+            s.showcase.charts.grab_x = x
+            s.showcase.charts.grab_y = y
+        }
+        .Drag { dx, dy, geom } => {
+            let (scale, _, _) = chart_resolved(s.showcase.charts, geom)
+            chart_hold(mut s.showcase.charts, geom, scale, s.showcase.charts.grab_x + dx, s.showcase.charts.grab_y + dy)
+        }
+        .Pan { dx, dy, geom } => {
+            let (scale, x, y) = chart_resolved(s.showcase.charts, geom)
+            chart_hold(mut s.showcase.charts, geom, scale, x + dx, y + dy)
+        }
+    }
+}
+
+priv fn chart_msg(move act: ChartAct) -> Msg { Msg.Demo(.ChartView(act)) }
+
+/// The chart part of the Canvas page, with the line below it.
+pub fn comp_chart_part(s: App, cx: Cx, mut v: ui.View<Msg>) {
+    let th = cx.theme
+    let room = cx.w - s.rail_w(cx.w) - CHART_INSETS
+    comp_wide(mut v, "chart-part", th, [], "Charts and diagrams by purpose. Press a name to see one chart. Drag to move, pinch or press + and - to zoom.", 1, |mut v| {
+        chart_panel(s, th, mut v, room)
+    })
+    kit.rule(mut v, "chart-part-rule", th)
+}
+
+/// The card of the part: a panel with a hairline all round that keeps its content at its edges.
+priv fn chart_card_style(mut v: ui.View<Msg>, theme: kit.Theme) -> ui.StyleId {
+    let t = theme.tone
+    v.style(ui.Style { bg: .Some(t.panel), border_w: 1.0, border: .Some(t.hairline), radius: kit.CORNER_CARD })
+}
+
+priv fn chart_panel(s: App, theme: kit.Theme, mut v: ui.View<Msg>, room: f32) {
+    let pane_w = std.f32.max(room - CHART_LIST_W - 2.0, 200.0)
+    let pane_h = CHART_HIGH - CHART_BAR_H - 2.0
+    let shown = s.showcase.chart
+    let list = Shown.examples(shown)
+    let alone = match shown {
+        .One(_) => true,
+        _ => false,
+    }
+    let sizes: Vec<(f32, f32)> = []
+    for i in 0..list.len() { sizes.push(chart_frame_size(mut v, theme, list[i], alone)) }
+    let (places, world_w, world_h) = chart_arrange(sizes, pane_w, pane_h)
+    let geom = ChartGeom { vw: pane_w, vh: pane_h, cw: world_w, ch: world_h }
+    let card = chart_card_style(mut v, theme)
+    v.row("chart-card", ui.Box { style: card, w: .Fill, h: .Fixed { pt: CHART_HIGH } }, |mut v| {
+        chart_list(s, theme, mut v)
+        v.col("chart-side", ui.Box { w: .Fill, h: .Fill, min_w: 0.0 }, |mut v| {
+            chart_bar(s, theme, mut v, geom)
+            chart_surface(s, theme, mut v, geom, list, sizes, places, alone)
+        })
+    })
+}
+
+priv fn chart_list(s: App, theme: kit.Theme, mut v: ui.View<Msg>) {
+    let now = s.showcase.chart
+    let open = Shown.open(now)
+    let line = v.style(ui.Style { bg: .Some(theme.tone.hairline) })
+    v.stack("chart-list-frame", ui.Box { w: .Fixed { pt: CHART_LIST_W }, h: .Fixed { pt: CHART_HIGH } }, |mut v| {
+        v.scroll("chart-list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(kit.SPACE_SM, kit.SPACE_SM), gap: kit.SPACE_XXS }, |mut v| {
+            v.describe_label("Charts")
+            chart_choice(mut v, theme, "chart-all", "All charts", .Some(chart_example_count()), now == Shown.All, Shown.All)
+            let purposes = ChartPurpose.all()
+            for i in 0..purposes.len() {
+                let purpose = purposes[i]
+                let group = Shown.Group(purpose)
+                let of = Shown.examples(group)
+                chart_choice(mut v, theme, "chart-group-$i", ChartPurpose.name(purpose), .Some(of.len()), now == group, group)
+                if open is .Some(at_purpose) {
+                    if at_purpose == purpose {
+                        for j in 0..of.len() {
+                            let at = of[j]
+                            let one = Shown.One(at)
+                            chart_choice(mut v, theme, "chart-pick-$at", chart_example(at).name, .None, now == one, one)
+                        }
+                    }
+                }
+            }
+        })
+        v.row("chart-list-edge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: CHART_LIST_W - 1.0, top: 0.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+            v.rect("line", ui.Box { style: line, w: .Fixed { pt: 1.0 }, h: .Fill })
+        })
+    })
+}
+
+priv fn chart_choice(mut v: ui.View<Msg>, theme: kit.Theme, key: str, name: str, count: Option<u64>, on: bool, shown: Shown) {
+    let t = theme.tone
+    let group = count.is_some()
+    let label = match count {
+        .Some(n) => "$name $n",
+        .None => name.clone(),
+    }
+    let font = if group { kit.body_medium_font() } else { kit.body_font() }
+    let ink = if group || on { t.ink } else { t.second }
+    let text = v.style(ui.Style { font: font, color: .Some(ink) })
+    let number = v.style(ui.Style { font: kit.data_font(), color: .Some(t.second) })
+    let fill = v.style(ui.Style { bg: if on { .Some(t.veil(t.ink, if theme.dark { 0.10 } else { 0.06 })) } else { .None }, radius: kit.CORNER_ROW })
+    let press = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.04)), radius: kit.CORNER_ROW })
+    let left = if group { kit.SPACE_MD } else { kit.SPACE_XXL }
+    v.stack("$key-row", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }, |mut v| {
+        v.row("body", ui.Box { style: fill, w: .Fill, h: .Fill, gap: kit.SPACE_SM, align: .Center, pad: ui.Insets { left: left, top: 0.0, right: kit.SPACE_MD, bottom: 0.0 } }, |mut v| {
+            v.text_box("name", name, .Fill, .Hug, text)
+            if count is .Some(n) { v.text("count", "$n", number) }
+        })
+        v.button_box(key, "", .Fill, .Fill, press, chart_msg(.Show(shown)))
+        v.describe_label(label)
+    })
+}
+
+priv fn chart_bar(s: App, theme: kit.Theme, mut v: ui.View<Msg>, geom: ChartGeom) {
+    let t = theme.tone
+    let title = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.ink) })
+    let line = v.style(ui.Style { bg: .Some(t.hairline) })
+    let name = match s.showcase.chart {
+        .All => "All charts",
+        .Group(p) => ChartPurpose.name(p),
+        .One(at) => chart_example(at).name,
+    }
+    let ax = geom.vw / 2.0
+    let ay = geom.vh / 2.0
+    v.stack("chart-bar", ui.Box { w: .Fill, h: .Fixed { pt: CHART_BAR_H } }, |mut v| {
+        v.row("body", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_XXS, align: .Center, pad: ui.Insets.xy(kit.SPACE_MD, 0.0) }, |mut v| {
+            v.text_box("chart-shown", name, .Fill, .Hug, title)
+            kit.quiet(mut v, "chart-zoom-out", "Smaller", theme, chart_msg(.Zoom { factor: 0.8, ax: ax, ay: ay, geom: geom }))
+            kit.quiet(mut v, "chart-zoom-in", "Larger", theme, chart_msg(.Zoom { factor: 1.25, ax: ax, ay: ay, geom: geom }))
+            kit.quiet(mut v, "chart-fit", "Fit", theme, chart_msg(.Fit))
+        })
+        v.col("edge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: CHART_BAR_H - 1.0, right: 0.0, bottom: 0.0 } }, |mut v| {
+            v.rect("line", ui.Box { style: line, w: .Fill, h: .Fixed { pt: 1.0 } })
+        })
+    })
+}
+
+/// The size of the art of one example, and of its frame.
+priv fn chart_art_size(mut v: ui.View<Msg>, theme: kit.Theme, at: u64, alone: bool) -> (f32, f32) {
+    let example = chart_example(at)
+    let small: (f32, f32) = if alone { (640.0, 380.0) } else { (344.0, 232.0) }
+    if example.diagram is .Some(source) {
+        let widest: f32 = if alone { 860.0 } else { 440.0 }
+        let scene = kit.mmd_scene_of(source, kit.mmd_style(theme, widest), |t: str, f: ui.Font| -> f32 { kit.measure(mut v, t, f) })
+        if scene is .Some(drawn) { return (drawn.w, drawn.h) }
+        return (344.0, 232.0)
+    }
+    small
+}
+
+priv fn chart_frame_size(mut v: ui.View<Msg>, theme: kit.Theme, at: u64, alone: bool) -> (f32, f32) {
+    let (w, h) = chart_art_size(mut v, theme, at, alone)
+    // A narrow diagram still has room for the words of its card.
+    (std.f32.max(w, 260.0) + CHART_AROUND_W, h + CHART_AROUND_H)
+}
+
+/// Puts the frames in rows that are at most `wide`. Returns their places and the size of all.
+pub fn chart_shelves(sizes: [(f32, f32)], wide: f32) -> (Vec<(f32, f32)>, f32, f32) {
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let high: f32 = 0.0
+    let world_w: f32 = 0.0
+    let world_h: f32 = 0.0
+    let places: Vec<(f32, f32)> = []
+    for i in 0..sizes.len() {
+        let (w, h) = sizes[i]
+        if x > 0.0 && x + w > wide {
+            y = y + high + CHART_GAP
+            x = 0.0
+            high = 0.0
+        }
+        places.push((x, y))
+        world_w = std.f32.max(world_w, x + w)
+        world_h = std.f32.max(world_h, y + h)
+        high = std.f32.max(high, h)
+        x = x + (w + CHART_GAP)
+    }
+    (places, world_w, world_h)
+}
+
+priv fn chart_scale_of(world_w: f32, world_h: f32, pane_w: f32, pane_h: f32) -> f32 {
+    std.f32.min(pane_w / std.f32.max(world_w, 1.0), pane_h / std.f32.max(world_h, 1.0))
+}
+
+/// The rows that let the frames be largest in the pane.
+pub fn chart_arrange(sizes: [(f32, f32)], pane_w: f32, pane_h: f32) -> (Vec<(f32, f32)>, f32, f32) {
+    let wide: f32 = 0.0
+    let best = 340282300000000000000000000000000000000.0
+    let (_, best_w, best_h) = chart_shelves(sizes, best)
+    let best_scale = chart_scale_of(best_w, best_h, pane_w, pane_h)
+    for i in 0..sizes.len() {
+        let (w, _) = sizes[i]
+        // Added in the order of the places above, so that the limit meets them without rounding.
+        wide = wide + (w + CHART_GAP)
+        let (_, next_w, next_h) = chart_shelves(sizes, wide - CHART_GAP)
+        let scale = chart_scale_of(next_w, next_h, pane_w, pane_h)
+        if scale > best_scale {
+            best_scale = scale
+            best = wide - CHART_GAP
+        }
+    }
+    chart_shelves(sizes, best)
+}
+
+/// Draws `body` of `w` by `h` points at `scale`, with its top left at (left, top) of the parent.
+priv fn chart_place(mut v: ui.View<Msg>, left: f32, top: f32, scale: f32, w: f32, h: f32, body: |mut ui.View<Msg>| -> ()) {
+    if left >= 0.0 && top >= 0.0 {
+        let st = v.style(ui.Style { scale: scale, anchor_x: 0.0, anchor_y: 0.0 })
+        v.row("chart-place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: left, top: top, right: 0.0, bottom: 0.0 } }, |mut v| {
+            v.stack("chart-world", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| { body(mut v) })
+        })
+        return
+    }
+    // A padding cannot be negative and an anchor stays inside its box, so a pan past the top left is
+    // two scales about two anchors of one large box: one large, and one that takes it back.
+    let big: f32 = 40000.0
+    let large: f32 = 8.0
+    let ax = if left >= 0.0 { left / (big * (large - scale)) } else { 0.0 }
+    let bx = if left >= 0.0 { 0.0 } else { -left / (big * (large - 1.0)) }
+    let ay = if top >= 0.0 { top / (big * (large - scale)) } else { 0.0 }
+    let by = if top >= 0.0 { 0.0 } else { -top / (big * (large - 1.0)) }
+    let outer = v.style(ui.Style { scale: large, anchor_x: bx, anchor_y: by })
+    let inner = v.style(ui.Style { scale: scale / large, anchor_x: ax, anchor_y: ay })
+    v.stack("chart-place-outer", ui.Box { style: outer, w: .Fixed { pt: big }, h: .Fixed { pt: big } }, |mut v| {
+        v.stack("chart-place-inner", ui.Box { style: inner, w: .Fixed { pt: big }, h: .Fixed { pt: big } }, |mut v| {
+            v.stack("chart-world", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| { body(mut v) })
+        })
+    })
+}
+
+priv fn chart_surface(s: App, theme: kit.Theme, mut v: ui.View<Msg>, geom: ChartGeom, list: [u64], sizes: [(f32, f32)], places: [(f32, f32)], alone: bool) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let (scale, x, y) = chart_resolved(s.showcase.charts, geom)
+    let left = (geom.vw - geom.cw * scale) / 2.0 + x
+    let top = (geom.vh - geom.ch * scale) / 2.0 + y
+    v.stack("chart-canvas", ui.Box { style: clip, w: .Fill, h: .Fixed { pt: geom.vh } }, |mut v| {
+        v.describe_label("Chart canvas. Plus and minus zoom, 0 fits")
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { chart_dragged(ev, geom) })
+        v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> { chart_input(ev, geom, left, top, scale) })
+        kit.dot_grid(mut v, "chart-dots", geom.vw, geom.vh, theme)
+        chart_place(mut v, left, top, scale, geom.cw, geom.ch, |mut v| {
+            for i in 0..list.len() {
+                let at = list[i]
+                let (px, py) = places[i]
+                let (w, h) = sizes[i]
+                chart_frame(mut v, theme, at, alone, px, py, w, h)
+                chart_opener(mut v, theme, at, alone, px, py, w, h, scale, geom)
+            }
+        })
+    })
+}
+
+priv fn chart_dragged(ev: ui.DragEvent, geom: ChartGeom) -> Option<Msg> {
+    match ev.kind {
+        .Start => .Some(chart_msg(.Grab { geom: geom })),
+        .Move => .Some(chart_msg(.Drag { dx: ev.dx, dy: ev.dy, geom: geom })),
+        _ => .None,
+    }
+}
+
+priv fn chart_input(ev: ui.InputEvent, geom: ChartGeom, left: f32, top: f32, scale: f32) -> ui.Reply<Msg> {
+    let step: f32 = 1.4142135
+    match ev.kind {
+        .Down { clicks, .. } => if clicks == 2u32 { .Send(chart_msg(.Fit)) } else { .Pass },
+        .Wheel { dx, dy, .. } => {
+            if ev.mods.cmd || ev.mods.ctrl {
+                let factor = (-std.f32.clamp(dy, -30.0, 30.0) / 100.0).exp()
+                return .Send(chart_msg(.Zoom { factor: factor, ax: ev.x, ay: ev.y, geom: geom }))
+            }
+            // A plain wheel pans content that overflows; else it scrolls the page.
+            let overflows = geom.cw * scale > chart_room(geom.vw) + 0.5 || geom.ch * scale > chart_room(geom.vh) + 0.5
+            if overflows { .Send(chart_msg(.Pan { dx: -dx, dy: -dy, geom: geom })) } else { .Pass }
+        }
+        .Text { text } => {
+            let ax = geom.vw / 2.0
+            let ay = geom.vh / 2.0
+            if text == "+" || text == "=" {
+                .Send(chart_msg(.Zoom { factor: step, ax: ax, ay: ay, geom: geom }))
+            } else if text == "-" || text == "_" {
+                .Send(chart_msg(.Zoom { factor: 1.0 / step, ax: ax, ay: ay, geom: geom }))
+            } else if text == "0" {
+                .Send(chart_msg(.Fit))
+            } else {
+                .Pass
+            }
+        }
+        _ => .Pass,
+    }
+}
+
+/// One chart in its card: its name, what it is for and the component that draws it.
+priv fn chart_frame(mut v: ui.View<Msg>, theme: kit.Theme, at: u64, alone: bool, x: f32, y: f32, w: f32, h: f32) {
+    let t = theme.tone
+    let example = chart_example(at)
+    let title = v.style(ui.Style { font: kit.section_title_font(), color: .Some(t.ink) })
+    let what = v.style(ui.Style { font: kit.body_small_font(), color: .Some(t.second) })
+    let foot = v.style(ui.Style { font: kit.code_font(), color: .Some(t.second) })
+    let card = chart_card_style(mut v, theme)
+    let (art_w, art_h) = chart_art_size(mut v, theme, at, alone)
+    v.row("chart-at-$at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }, |mut v| {
+        v.col("chart-$at", ui.Box { style: card, w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: kit.SPACE_LG, pad: ui.Insets.xy(kit.SPACE_XL, kit.SPACE_XL) }, |mut v| {
+            v.describe_label(example.name)
+            v.col("head", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 } }, |mut v| {
+                v.row("title", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center }, |mut v| {
+                    v.text("name", example.name, title)
+                })
+                v.text("what", example.what, what)
+            })
+            v.row("art", ui.Box { w: .Fill, h: .Fixed { pt: art_h }, justify: .Center }, |mut v| {
+                chart_art(mut v, theme, at, example, alone, art_w, art_h)
+            })
+            v.text("part-${example.part}", example.part, foot)
+        })
+    })
+}
+
+priv fn chart_art(mut v: ui.View<Msg>, theme: kit.Theme, at: u64, example: ChartExample, alone: bool, w: f32, h: f32) {
+    if example.diagram is .Some(source) {
+        let widest: f32 = if alone { 860.0 } else { 440.0 }
+        let scene = kit.mmd_scene_of(source, kit.mmd_style(theme, widest), |t: str, f: ui.Font| -> f32 { kit.measure(mut v, t, f) })
+        if scene is .Some(_) {
+            v.stack("diagram-$at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+                let _ = kit.diagram(mut v, "art", theme, widest, example.name, source)
+            })
+            return
+        }
+        v.col("diagram-$at", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }, |mut v| {
+            kit.empty_state(mut v, "art", "No diagram", "The text has no diagram.", theme)
+        })
+        return
+    }
+    chart_draw(mut v, "art-$at", theme, at, ui.Size.new(w, h), example.name)
+}
+
+/// The button over the head of a card. It opens the chart, or the group when the chart is alone. It
+/// is never smaller than a target for a finger, at any scale of the canvas.
+priv fn chart_opener(mut v: ui.View<Msg>, theme: kit.Theme, at: u64, alone: bool, x: f32, y: f32, w: f32, h: f32, scale: f32, geom: ChartGeom) {
+    let t = theme.tone
+    let least = CHART_TARGET / std.f32.max(scale, 0.01)
+    let high = std.f32.min(std.f32.max(least, 40.0 + kit.SPACE_MD), h - 2.0 * kit.SPACE_MD)
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(t.veil(t.ink, 0.06)), radius: kit.CORNER_MARK })
+    let example = chart_example(at)
+    let next = if alone { Shown.Group(example.purpose) } else { Shown.One(at) }
+    v.row("chart-open-at-$at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x + kit.SPACE_MD, top: y + kit.SPACE_MD, right: 0.0, bottom: 0.0 } }, |mut v| {
+        v.button_box("chart-open-$at", "", .Fixed { pt: w - 2.0 * kit.SPACE_MD }, .Fixed { pt: high }, st, chart_msg(.Show(next)))
+        v.describe_label(example.name)
+    })
+}

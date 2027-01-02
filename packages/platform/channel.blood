@@ -1,0 +1,211 @@
+/// The local channel between `xtstack gui` and the running app: a Unix socket on macOS and Linux, a named pipe on
+/// Windows. Only the same user on the same computer can use it.
+namespace platform
+
+/// The longest line that is read: no request or reply is near this size.
+const CHANNEL_LONGEST: u64 = 1048576
+/// How long the app waits for the next bytes of a caller, and for room to write its reply, in milliseconds.
+const CALLER_PATIENCE_MS: u64 = 5000
+/// How long `xtstack gui` waits for the next bytes of a reply, in milliseconds.
+const CALL_PATIENCE_MS: u64 = (core.WAIT_SECS + 15) * 1000
+/// The most that one write gives to the socket: a socket that says it has room takes this much and does not wait.
+const CHANNEL_PIECE: u64 = 1024
+/// The line that brings the window of the running app to the front, and the reply to it.
+pub const RAISE_LINE: str = "raise"
+pub const RAISE_REPLY: str = "ok"
+
+/// Why a channel call failed. `Missing`: no app listens there (not found or refused). `InUse`: another app has the address.
+@derive(Show, Eq)
+pub enum ChannelKind {
+    Missing,
+    InUse,
+    UnexpectedEof,
+    Failed,
+}
+
+@derive(Show)
+pub struct ChannelError {
+    pub kind: ChannelKind
+    pub text: str
+}
+
+/// Where one app listens. The live app and the demo have different addresses.
+pub struct ChannelAddress {
+    pub path: str
+}
+
+/// The address of the app that keeps its data in `data`: `gui.sock`, or `gui-demo.sock` for the demo.
+pub fn ChannelAddress.new(data: str, demo: bool) -> ChannelAddress {
+    let name = if demo { "gui-demo" } else { "gui" }
+    ChannelAddress { path: channel_place(data, name) }
+}
+
+/// The name of the listening place for `name` in the data folder `data`.
+pub fn channel_place(data: str, name: str) -> str {
+    match std.os.target() {
+        .Windows => win_pipe_name(data, name),
+        _ => std.path.join(data, "$name.sock"),
+    }
+}
+
+/// The text that the line protocol sends: one line, with its end.
+fn with_end(line: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(line)
+    b.push_byte(10)
+    b.into_vec()
+}
+
+/// Waits until the socket can read or write (`events`). False when nothing happens for `patience_ms`.
+fn channel_ready(fd: i32, events: i16, patience_ms: u64) -> bool needs { std.os.Libc } {
+    let wait = std.num.min(patience_ms, 2000000000).to_i64().to_i32()
+    loop {
+        let one = std.os.poll_batch(fd, events)
+        match try std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), wait) {
+            .Ok(n) => return n > 0,
+            // A signal ended the wait early: wait again.
+            .Err(e) => if e.code != std.os.EINTR { return false },
+        }
+    }
+}
+
+/// The reply of one line, read up to its end. The end is not part of the text. Fails when nothing comes for
+/// `patience_ms`.
+pub fn read_line_from(fd: std.os.Fd, patience_ms: u64 = CALL_PATIENCE_MS) -> str needs { std.sys.Fs, std.os.Libc } fails { ChannelError } {
+    let line = std.bytes.Bytes.new()
+    loop {
+        if !channel_ready(fd.borrow().raw_fd(), std.os.POLLIN, patience_ms) { fail ChannelError { kind: .Failed, text: "the app did not answer in time" } }
+        let one = std.bytes.Bytes.with_capacity(1)
+        let got = std.sys.Fs.read_some_max(fd, mut one, 1) catch { e => fail ChannelError { kind: .Failed, text: "the app did not answer: $e" } }
+        if got == 0 { fail ChannelError { kind: .UnexpectedEof, text: "the message is not complete" } }
+        let b = one.view_of()[0]
+        if b == 10 { break }
+        if line.len() >= CHANNEL_LONGEST { fail ChannelError { kind: .UnexpectedEof, text: "the message is too long" } }
+        line.push_byte(b)
+    }
+    line.to_str() catch { _ => fail ChannelError { kind: .Failed, text: "the message is not text" } }
+}
+
+/// Writes one line, with its end. Fails when the other side takes nothing for `patience_ms`, or is gone: a plain write to
+/// a closed socket would end the program on Linux.
+fn write_line_to(fd: std.os.Fd, line: str, patience_ms: u64) -> () needs { std.sys.Fs, std.os.Libc } fails { ChannelError } {
+    let bytes = with_end(line)
+    let at: u64 = 0
+    while at < bytes.len() {
+        if !channel_ready(fd.borrow().raw_fd(), std.os.POLLOUT, patience_ms) { fail ChannelError { kind: .Failed, text: "the line did not go out in time" } }
+        let end = std.num.min(at + CHANNEL_PIECE, bytes.len())
+        std.os.send_all(fd, bytes.view_of()[at..end]) catch { e => fail ChannelError { kind: .Failed, text: "the line did not go out: $e" } }
+        at = end
+    }
+}
+
+/// Sends one line on an open channel, and reads the reply.
+pub fn call_on(fd: std.os.Fd, line: str, patience_ms: u64 = CALL_PATIENCE_MS) -> str needs { std.sys.Fs, std.os.Libc } fails { ChannelError } {
+    write_line_to(fd, line, patience_ms)?
+    read_line_from(fd, patience_ms)?
+}
+
+/// Sends one line to the app at `at` and returns its reply.
+pub fn channel_call(at: ChannelAddress, line: str) -> str needs { std.sys.Fs, std.os.Libc, XtPipe } fails { ChannelError } {
+    if std.os.target() is .Windows { return win_channel_call(at.path.clone(), line)? }
+    let fd = channel_connect(at.path.clone())?
+    let reply = try call_on(fd, line)
+    let _ = try std.sys.Fs.close(move fd)
+    reply?
+}
+
+/// Asks the app at `at` to show its window. False when it did not answer, as an app of an older version.
+pub fn channel_raise(at: ChannelAddress) -> bool needs { std.sys.Fs, std.os.Libc, XtPipe } {
+    let got: Result<str, ChannelError> = try channel_call(at, RAISE_LINE)
+    match got {
+        .Ok(reply) => reply == RAISE_REPLY,
+        .Err(_) => false,
+    }
+}
+
+/// True when an app listens at `at`.
+pub fn channel_is_live(at: ChannelAddress) -> bool needs { std.os.Libc, std.sys.Fs, XtPipe } {
+    if std.os.target() is .Windows { return win_channel_is_live(at.path.clone()) }
+    match try channel_connect(at.path.clone()) {
+        .Ok(fd) => {
+            let _ = try std.sys.Fs.close(move fd)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Gives the answer of one connection: reads its line, writes the reply, and closes it.
+pub fn serve_connection(move fd: std.os.Fd, answer: (str) -> str, patience_ms: u64 = CALLER_PATIENCE_MS) -> () needs { std.sys.Fs, std.os.Libc } {
+    let asked = try read_line_from(fd, patience_ms)
+    if asked is .Ok(text) {
+        let reply = answer(text)
+        let _ = try write_line_to(fd, reply, patience_ms)
+    }
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+/// Answers the callers of a listener one after the other, until `channel_stop`. Several tasks may share the listener, each
+/// with one caller at a time, so that a caller that says nothing does not hold up the next one.
+pub fn serve_lane(listener: std.os.Fd, stop: std.sync.Atomic<u32>, answer: (str) -> str) -> () needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    while stop.load(.Acquire) == 0 {
+        match try std.os.unix_accept(listener) {
+            .Ok(fd) => serve_connection(move fd, answer),
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(200)),
+        }
+    }
+}
+
+/// Ends the `serve_lane` of every task: each gets one more caller, so that none of them waits.
+pub fn channel_stop(at: ChannelAddress, lanes: u64, stop: std.sync.Atomic<u32>) needs { std.sys.Fs, std.os.Libc, XtPipe } {
+    stop.store(1, .Release)
+    if std.os.target() is .Windows {
+        win_channel_wake(at.path.clone())
+        return
+    }
+    for _ in 0..lanes { let _ = channel_is_live(at) }
+}
+
+/// Opens the listener at `at`. Fails `InUse` when another app listens there; a socket file that nothing uses is replaced.
+pub fn channel_bind(at: ChannelAddress) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, XtPipe } fails { ChannelError } {
+    if channel_is_live(at.clone()) { fail ChannelError { kind: .InUse, text: "another XTStack listens there" } }
+    // A bare name has no folder to make.
+    let parent = try std.path.parent_in(std.path.host_flavor(), at.path)
+    if parent is .Ok(folder) && folder != "" { std.sys.Fs.make_dir_all(folder) catch { e => fail ChannelError { kind: .Failed, text: "could not make the channel folder ($e)" } } }
+    // When the old file cannot be looked at, the listen below fails and says why.
+    let present = std.sys.Fs.exists(at.path) catch { std.sys.IoError { .. } => false }
+    if present {
+        let stat = std.sys.Fs.stat(at.path.clone()) catch { _ => fail ChannelError { kind: .Failed, text: "could not read the old channel" } }
+        if stat.kind is .Other {
+            std.sys.Fs.remove(at.path.clone()) catch { e => fail ChannelError { kind: .Failed, text: "could not replace the old channel ($e)" } }
+        }
+    }
+    std.os.unix_listen_with_mode(at.path.clone(), 16, 384) catch { e => fail ChannelError { kind: .Failed, text: "could not open the channel (errno ${e.code})" } }
+}
+
+/// Connects to the Unix socket at `path`. Nothing listening is `Missing`.
+fn channel_connect(path: str) -> std.os.Fd needs { std.os.Libc } fails { ChannelError } {
+    std.os.unix_connect(path) catch { e => fail ChannelError { kind: errno_kind(e.code), text: "no XTStack listens there (error ${e.code})" } }
+}
+
+/// The kind of a socket error: no file and a refused connection both mean that nothing listens.
+fn errno_kind(code: i32) -> ChannelKind {
+    if code == 2 || code == refused_code() { .Missing } else if code == 17 { .InUse } else { .Failed }
+}
+
+/// ECONNREFUSED: 61 on macOS, 111 on Linux.
+fn refused_code() -> i32 {
+    if std.os.target() is .MacOs { 61 } else { 111 }
+}
+
+/// The name of the pipe on Windows: the data folder of the user is hashed (FNV-1a over its lowercase text).
+@overflow(wrap)
+pub fn win_pipe_name(data: str, name: str) -> str {
+    let hash: u64 = 14695981039346656037
+    for b in std.bytes.of_str(data.lower()) {
+        hash = (hash ^ b.to_u64()) * 1099511628211
+    }
+    let digits = std.bytes.Bytes.new()
+    digits.push_u64_be(hash)
+    "\\\\.\\pipe\\xtstack-$name-${std.enc.hex_str(digits.view_of())}"
+}

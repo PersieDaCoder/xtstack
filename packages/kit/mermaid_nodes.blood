@@ -1,0 +1,328 @@
+/// The nodes of the layered diagrams and how they are drawn: ports of `canvas/shape.rs` and the node part of
+/// `layout/draw.rs`.
+namespace kit
+
+/// One node. `kind`: 0 a shape with a label, 1 a start dot, 2 an end dot, 3 a class box, 4 an entity table,
+/// 5 a card. `shape`: 0 rectangle, 1 rounded, 2 stadium, 3 diamond, 4 circle, 5 cylinder, 6 note, 7 subroutine,
+/// 8 hexagon, 9 asymmetric, 10 double circle, 11 leaning right, 12 leaning left, 13 and 14 trapezoid (wide at the
+/// bottom and at the top).
+pub struct MmdNodeBox {
+    pub kind: u8
+    pub shape: u8
+    pub w: f32
+    pub h: f32
+    pub label: kit.MmdText
+    pub stereo: kit.MmdText
+    pub name: kit.MmdText
+    pub fields: Vec<kit.MmdText>
+    pub methods: Vec<kit.MmdText>
+    pub rows: Vec<Vec<kit.MmdText>>
+    pub cols: Vec<f32>
+    pub fonts: Vec<kit.MmdFont>
+    pub fill: ui.Color
+    pub border: ui.Color
+    pub ink: ui.Color
+    pub person: bool
+    /// The subgraph that holds the node.
+    pub cluster: Option<u64> = .None
+    /// How many times wider than usual its outline is.
+    pub stroke: f32 = 1.0
+}
+
+const MMD_ENTITY_X: f32 = 10.0
+const MMD_ENTITY_Y: f32 = 5.0
+const MMD_PERSON: f32 = 30.0
+
+pub fn mmd_node_blank(kind: u8, shape: u8, w: f32, h: f32, style: kit.MmdStyle) -> kit.MmdNodeBox {
+    kit.MmdNodeBox { kind, shape, w, h, label: kit.mmd_no_text(), stereo: kit.mmd_no_text(), name: kit.mmd_no_text(), fields: Vec.new(), methods: Vec.new(), rows: Vec.new(), cols: Vec.new(), fonts: Vec.new(), fill: style.node_fill, border: style.node_border, ink: style.text, person: false }
+}
+
+/// A label wrapped into lines of even length, as narrow as the same number of lines allows.
+pub fn mmd_balanced(text: str, font: kit.MmdFont, measure: |str, ui.Font| -> f32) -> kit.MmdText {
+    let m = kit.mmd_measure_wrap(text.clone(), font, 200.0, measure)
+    if m.h <= font.line + 0.5 { return m }
+    let lo: f32 = 0.0
+    let hi = m.w
+    let narrow: f32 = m.w
+    while hi - lo > 1.0 {
+        let mid = (lo + hi) / 2.0
+        let t = kit.mmd_measure_wrap(text, font, mid, measure)
+        if t.h > m.h + 0.5 {
+            lo = mid
+        } else {
+            hi = mid
+            narrow = t.w
+        }
+    }
+    let out = kit.mmd_measure_wrap(text, font, hi, measure)
+    kit.MmdText { w: narrow, ..out }
+}
+
+pub fn mmd_rim(w: f32) -> f32 { w / 2.0 / (2.5 + w / 50.0) }
+
+/// The width and height of a label with its room, and the width of a box that holds it.
+fn mmd_label_room(t: kit.MmdText) -> (f32, f32, f32) {
+    let w = t.w + 28.0
+    (w, std.f32.max(t.h + 16.0, 36.0), std.f32.max(w, 60.0))
+}
+
+/// The left, top, right and bottom of a box of size `s` around `c`.
+fn mmd_corners(c: ui.canvas.Pt, s: ui.canvas.Pt) -> (f32, f32, f32, f32) {
+    (c.x - s.x / 2.0, c.y - s.y / 2.0, c.x + s.x / 2.0, c.y + s.y / 2.0)
+}
+
+/// The box that a shape needs around a label.
+pub fn mmd_node_size(shape: u8, t: kit.MmdText) -> ui.canvas.Pt {
+    let (w, h, rect) = mmd_label_room(t)
+    if shape == 2u8 || shape == 8u8 { return kit.mmd_pt(w + h / 2.0, h) }
+    if shape == 7u8 { return kit.mmd_pt(w + 16.0, h) }
+    if shape == 9u8 { return kit.mmd_pt(w + h / 3.0, h) }
+    if shape >= 15u8 { return kit.mmd_v11_size(shape, t) }
+    if shape >= 11u8 { return kit.mmd_pt(w + h * 0.6, h) }
+    if shape == 4u8 || shape == 10u8 {
+        let pad: f32 = if shape == 10u8 { 30.0 } else { 20.0 }
+        let d = std.f32.max((t.w * t.w + t.h * t.h).sqrt() + pad, 48.0)
+        return kit.mmd_pt(d, d)
+    }
+    if shape == 3u8 {
+        let a = t.w / 2.0 + t.h + 12.0
+        let b = t.h / 2.0 * a / (t.h + 12.0) + 10.0
+        return kit.mmd_pt(2.0 * a, std.f32.max(2.0 * b, 40.0))
+    }
+    if shape == 5u8 { return kit.mmd_pt(rect, h + 3.0 * mmd_rim(rect)) }
+    kit.mmd_pt(rect, h)
+}
+
+pub fn mmd_node_outline(shape: u8, c: ui.canvas.Pt, s: ui.canvas.Pt, radius: f32) -> Vec<ui.canvas.Pt> {
+    let (x0, y0, x1, y1) = mmd_corners(c, s)
+    if shape >= 15u8 { return kit.mmd_v11_outline(shape, c, s) }
+    if shape == 1u8 { return kit.mmd_rounded_rect(x0, y0, x1, y1, 10.0) }
+    if shape == 2u8 { return kit.mmd_rounded_rect(x0, y0, x1, y1, s.y / 2.0) }
+    if shape == 3u8 { return kit.mmd_points([kit.mmd_pt(c.x, y0), kit.mmd_pt(x1, c.y), kit.mmd_pt(c.x, y1), kit.mmd_pt(x0, c.y)]) }
+    if shape == 4u8 || shape == 10u8 { return kit.mmd_ellipse(c, s.x / 2.0, s.y / 2.0) }
+    let slant = s.y * 0.3
+    if shape == 7u8 { return kit.mmd_rounded_rect(x0, y0, x1, y1, 3.0) }
+    if shape == 8u8 {
+        let i = s.y / 4.0
+        return kit.mmd_points([kit.mmd_pt(x0 + i, y0), kit.mmd_pt(x1 - i, y0), kit.mmd_pt(x1, c.y), kit.mmd_pt(x1 - i, y1), kit.mmd_pt(x0 + i, y1), kit.mmd_pt(x0, c.y)])
+    }
+    if shape == 9u8 { return kit.mmd_points([kit.mmd_pt(x0, y0), kit.mmd_pt(x1, y0), kit.mmd_pt(x1, y1), kit.mmd_pt(x0, y1), kit.mmd_pt(x0 + s.y / 3.0, c.y)]) }
+    if shape == 11u8 { return kit.mmd_points([kit.mmd_pt(x0 + slant, y0), kit.mmd_pt(x1, y0), kit.mmd_pt(x1 - slant, y1), kit.mmd_pt(x0, y1)]) }
+    if shape == 12u8 { return kit.mmd_points([kit.mmd_pt(x0, y0), kit.mmd_pt(x1 - slant, y0), kit.mmd_pt(x1, y1), kit.mmd_pt(x0 + slant, y1)]) }
+    if shape == 13u8 { return kit.mmd_points([kit.mmd_pt(x0 + slant, y0), kit.mmd_pt(x1 - slant, y0), kit.mmd_pt(x1, y1), kit.mmd_pt(x0, y1)]) }
+    if shape == 14u8 { return kit.mmd_points([kit.mmd_pt(x0, y0), kit.mmd_pt(x1, y0), kit.mmd_pt(x1 - slant, y1), kit.mmd_pt(x0 + slant, y1)]) }
+    if shape == 5u8 {
+        let rx = s.x / 2.0
+        let ry = mmd_rim(s.x)
+        let pts = kit.mmd_arc(kit.mmd_pt(c.x, y0 + ry), rx, ry, 180.0, 360.0, 20)
+        let low = kit.mmd_arc(kit.mmd_pt(c.x, y1 - ry), rx, ry, 0.0, 180.0, 20)
+        for i in 0..low.len() { pts.push(low[i]) }
+        return pts
+    }
+    if shape == 6u8 { return kit.mmd_points([kit.mmd_pt(x0, y0), kit.mmd_pt(x1 - 10.0, y0), kit.mmd_pt(x1, y0 + 10.0), kit.mmd_pt(x1, y1), kit.mmd_pt(x0, y1)]) }
+    kit.mmd_rounded_rect(x0, y0, x1, y1, radius)
+}
+
+/// The box of a class: its stereotype, name, fields and methods.
+pub fn mmd_class_box(stereo: str, name: str, fields: [str], methods: [str], style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> kit.MmdNodeBox {
+    let base = kit.mmd_base_font()
+    let small = kit.mmd_small_font()
+    let node = kit.mmd_node_blank(3u8, 0u8, 0.0, 0.0, style)
+    if stereo.len() > 0 { node.stereo = kit.mmd_measure_wrap("«$stereo»", kit.MmdFont { size: 10.0, line: 14.0, bold: false }, 240.0, measure) }
+    // A name with an underscore reads as code, so it is set in the code face, a point smaller.
+    let name_font = if name.contains("_") { kit.MmdFont { size: 11.0, line: 18.0, bold: true, mono: true } } else { kit.mmd_bold(base) }
+    node.name = kit.mmd_measure_wrap(name, name_font, 240.0, measure)
+    node.fonts.push(name_font)
+    for i in 0..fields.len() { node.fields.push(kit.mmd_measure_wrap(fields[i].clone(), small, 240.0, measure)) }
+    for i in 0..methods.len() { node.methods.push(kit.mmd_measure_wrap(methods[i].clone(), small, 240.0, measure)) }
+    let w = std.f32.max(node.name.w, node.stereo.w)
+    for i in 0..node.fields.len() { w = std.f32.max(w, node.fields[i].w) }
+    for i in 0..node.methods.len() { w = std.f32.max(w, node.methods[i].w) }
+    node.w = std.f32.max(w + 26.0, 84.0)
+    let h = 16.0 + node.name.h + (if node.stereo.text.len() > 0 { node.stereo.h + 2.0 } else { 0.0 })
+    if node.fields.len() > 0 {
+        h = h + 9.0
+        for i in 0..node.fields.len() { h = h + node.fields[i].h + 3.0 }
+    }
+    if node.methods.len() > 0 {
+        h = h + 9.0
+        for i in 0..node.methods.len() { h = h + node.methods[i].h + 3.0 }
+    }
+    node.h = std.f32.max(h, 38.0)
+    node
+}
+
+priv fn mmd_row_height(row: [kit.MmdText]) -> f32 {
+    let h: f32 = 0.0
+    for i in 0..row.len() { h = std.f32.max(h, row[i].h) }
+    h + MMD_ENTITY_Y * 2.0
+}
+
+/// The table of an entity: its name and a row of type, name and keys for each attribute.
+pub fn mmd_entity_box(name: str, rows: [Vec<str>], style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> kit.MmdNodeBox {
+    let node = kit.mmd_node_blank(4u8, 0u8, 0.0, 0.0, style)
+    let small = kit.mmd_small_font()
+    node.name = kit.mmd_measure_wrap(name, kit.mmd_bold(kit.mmd_base_font()), 220.0, measure)
+    let cols: Vec<f32> = Vec.filled(4, 0.0)
+    for r in 0..rows.len() {
+        let cells: Vec<kit.MmdText> = Vec.new()
+        for i in 0..rows[r].len() {
+            let m = kit.mmd_measure_wrap(rows[r][i].clone(), small, 180.0, measure)
+            if m.text.len() > 0 && i < 4 { cols[i] = std.f32.max(cols[i], m.w + MMD_ENTITY_X * 2.0) }
+            cells.push(m)
+        }
+        node.rows.push(cells)
+    }
+    let table: f32 = cols[0] + cols[1] + cols[2] + cols[3]
+    node.w = std.f32.max(std.f32.max(table, node.name.w + 28.0), 90.0)
+    let last: u64 = 4
+    for i in 0..4u64 { if cols[i] > 0.0 { last = i } }
+    if last < 4 { cols[last] = cols[last] + node.w - table }
+    node.cols = cols
+    let h = node.name.h + MMD_ENTITY_Y * 2.0
+    for r in 0..node.rows.len() { h = h + mmd_row_height(node.rows[r]) }
+    node.h = std.f32.max(h, 36.0)
+    node
+}
+
+/// A card of centred lines, as the C4 diagrams use.
+pub fn mmd_card_box(lines: [str], fonts: [kit.MmdFont], shape: u8, person: bool, fill: ui.Color, border: ui.Color, ink: ui.Color, style: kit.MmdStyle, measure: |str, ui.Font| -> f32) -> kit.MmdNodeBox {
+    let node = kit.mmd_node_blank(5u8, shape, 0.0, 0.0, style)
+    let w: f32 = 0.0
+    let h: f32 = 22.0 + (if person { MMD_PERSON } else { 0.0 })
+    for i in 0..lines.len() {
+        let m = kit.mmd_measure_wrap(lines[i].clone(), fonts[i], 190.0, measure)
+        w = std.f32.max(w, m.w)
+        h = h + m.h + 3.0
+        node.fields.push(m)
+        node.fonts.push(fonts[i])
+    }
+    let wide = w + (if shape == 28u8 { 52.0 } else { 32.0 })
+    if shape == 5u8 { h = h + 3.0 * mmd_rim(std.f32.max(wide, 150.0)) }
+    node.w = std.f32.max(wide, 150.0)
+    node.h = std.f32.max(h, 64.0)
+    node.person = person
+    node.fill = fill
+    node.border = border
+    node.ink = ink
+    node
+}
+
+pub fn mmd_draw_node(mut c: kit.MmdCanvas, node: kit.MmdNodeBox, ctr: ui.canvas.Pt, style: kit.MmdStyle, radius: f32) {
+    let base = kit.mmd_base_font()
+    let small = kit.mmd_small_font()
+    let size = kit.mmd_pt(node.w, node.h)
+    let (x0, y0, x1, y1) = mmd_corners(ctr, size)
+    if node.kind == 1u8 {
+        c.fill(kit.mmd_ellipse(ctr, 8.0, 8.0), style.line)
+        return
+    }
+    if node.kind == 2u8 {
+        c.shape(kit.mmd_ellipse(ctr, 10.0, 10.0), style.node_fill, style.line, 1.5)
+        c.fill(kit.mmd_ellipse(ctr, 5.5, 5.5), style.line)
+        return
+    }
+    if node.kind == 6u8 {
+        c.fill(kit.mmd_rounded_rect(x0, y0, x1, y1, 2.0), style.line)
+        return
+    }
+    if node.kind == 0u8 && node.shape >= 15u8 {
+        kit.mmd_v11_draw(mut c, node, ctr, style)
+        return
+    }
+    if node.kind == 0u8 {
+        let outline = kit.mmd_node_outline(node.shape, ctr, size, radius)
+        if node.shape == 6u8 {
+            c.shape(outline, style.note_fill, style.note_border, 1.0)
+            c.stroke([kit.mmd_pt(x1 - 10.0, y0), kit.mmd_pt(x1 - 10.0, y0 + 10.0), kit.mmd_pt(x1, y0 + 10.0)], false, 1.0, style.note_border)
+        } else {
+            c.shape(outline, node.fill, node.border, node.stroke)
+        }
+        let at = ctr
+        if node.shape == 5u8 {
+            let ry = mmd_rim(node.w)
+            c.shape(kit.mmd_ellipse(kit.mmd_pt(ctr.x, y0 + ry), node.w / 2.0, ry), kit.mmd_over_linear(kit.mmd_alpha(style.text, 0.06), node.fill), node.border, node.stroke)
+            at = kit.mmd_pt(ctr.x, ctr.y + ry / 2.0)
+        }
+        if node.shape == 7u8 {
+            c.line(kit.mmd_pt(x0 + 8.0, y0), kit.mmd_pt(x0 + 8.0, y1), node.stroke, node.border)
+            c.line(kit.mmd_pt(x1 - 8.0, y0), kit.mmd_pt(x1 - 8.0, y1), node.stroke, node.border)
+        }
+        if node.shape == 10u8 { c.stroke(kit.mmd_ellipse(ctr, node.w / 2.0 - 5.0, node.h / 2.0 - 5.0), true, node.stroke, node.border) }
+        c.label(kit.mmd_copy(node.label), at, base, node.ink, 1u8)
+        return
+    }
+    if node.kind == 3u8 {
+        c.shape(kit.mmd_rounded_rect(x0, y0, x1, y1, 4.0), node.fill, node.border, 1.0)
+        let y = y0 + 8.0
+        if node.stereo.text.len() > 0 {
+            c.label(kit.mmd_copy(node.stereo), kit.mmd_pt(ctr.x, y + node.stereo.h / 2.0), kit.MmdFont { size: 10.0, line: 14.0, bold: false }, style.muted, 1u8)
+            y = y + node.stereo.h + 2.0
+        }
+        c.label(kit.mmd_copy(node.name), kit.mmd_pt(ctr.x, y + node.name.h / 2.0), node.fonts[0], node.ink, 1u8)
+        y = y + node.name.h + 8.0
+        for section in 0..2u64 {
+            let many = if section == 0 { node.fields.len() } else { node.methods.len() }
+            if many == 0 { continue }
+            c.line(kit.mmd_pt(x0, y), kit.mmd_pt(x1, y), 1.0, node.border)
+            y = y + 6.0
+            for i in 0..many {
+                let m = if section == 0 { kit.mmd_copy(node.fields[i]) } else { kit.mmd_copy(node.methods[i]) }
+                let high = m.h
+                c.label_at(m, kit.mmd_pt(x0 + 12.0, y), small, node.ink, 0u8)
+                y = y + high + 3.0
+            }
+            y = y + 3.0
+        }
+        return
+    }
+    if node.kind == 4u8 {
+        let head_h = node.name.h + MMD_ENTITY_Y * 2.0
+        c.shape(kit.mmd_rounded_rect(x0, y0, x1, y1, 4.0), node.fill, node.border, 1.0)
+        c.label(kit.mmd_copy(node.name), kit.mmd_pt(ctr.x, y0 + head_h / 2.0), kit.mmd_bold(base), node.ink, 1u8)
+        let y = y0 + head_h
+        for r in 0..node.rows.len() {
+            let h = mmd_row_height(node.rows[r])
+            if r % 2 == 1 {
+                c.fill([kit.mmd_pt(x0 + 0.5, y), kit.mmd_pt(x1 - 0.5, y), kit.mmd_pt(x1 - 0.5, y + h), kit.mmd_pt(x0 + 0.5, y + h)], kit.mmd_alpha(node.ink, 0.035))
+            }
+            c.line(kit.mmd_pt(x0, y), kit.mmd_pt(x1, y), if r == 0 { 1.0 } else { 0.5 }, if r == 0 { node.border } else { kit.mmd_alpha(node.border, 0.5) })
+            let x = x0
+            for i in 0..node.rows[r].len() {
+                let cell = kit.mmd_copy(node.rows[r][i])
+                let high = cell.h
+                c.label_at(cell, kit.mmd_pt(x + MMD_ENTITY_X, y + (h - high) / 2.0), small, if i >= 2 { style.muted } else { node.ink }, 0u8)
+                x = x + node.cols[i]
+            }
+            y = y + h
+        }
+        return
+    }
+    // A card: a system is a round box, a store a cylinder, a queue a cylinder on its side.
+    let shift: f32 = 0.0
+    if node.shape == 28u8 {
+        kit.mmd_v11_draw(mut c, node, ctr, style)
+    } else {
+        c.shape(kit.mmd_node_outline(node.shape, ctr, size, radius), node.fill, node.border, 1.0)
+        if node.shape == 5u8 {
+            let ry = mmd_rim(node.w)
+            c.shape(kit.mmd_ellipse(kit.mmd_pt(ctr.x, y0 + ry), node.w / 2.0, ry), node.fill, node.border, 1.0)
+            shift = ry / 2.0
+        }
+    }
+    let glyph = if node.person { MMD_PERSON } else { 0.0 }
+    let total = glyph - 3.0
+    for i in 0..node.fields.len() { total = total + node.fields[i].h + 3.0 }
+    let y = ctr.y + shift - total / 2.0
+    if node.person {
+        c.fill(kit.mmd_ellipse(kit.mmd_pt(ctr.x, y + 6.0), 6.0, 6.0), node.ink)
+        c.fill(kit.mmd_arc(kit.mmd_pt(ctr.x, y + 23.0), 11.0, 8.5, 180.0, 360.0, 16), node.ink)
+        y = y + glyph
+    }
+    for i in 0..node.fields.len() {
+        let m = kit.mmd_copy(node.fields[i])
+        let high = m.h
+        c.label(m, kit.mmd_pt(ctr.x, y + high / 2.0), node.fonts[i], node.ink, 1u8)
+        y = y + high + 3.0
+    }
+}

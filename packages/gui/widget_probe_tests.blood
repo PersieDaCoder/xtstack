@@ -1,0 +1,184 @@
+/// A probe for the widgets: a window with the views of the widgets and their state, driven like `Page` drives the app.
+/// `Page` is bound to the app's message type; this keeps `WidgetMsg` so that a test reads what each view sent.
+namespace gui
+
+/// Every message of the widgets, in one type, so that the probe can record what a view sent.
+pub enum WidgetMsg {
+    Table(TableAct),
+    Diff(DiffAct),
+    Zoom(ZoomAct),
+    Combo(ComboAct),
+    Tree(TreeAct),
+}
+
+/// The view that a probe draws.
+@derive(Eq, Copy)
+pub enum WidgetScreen { Table, Diff, Zoom, Combo, Tree }
+
+/// What a probe holds: the state of each widget, what the views were given, and every message that was sent.
+pub struct WidgetSeat {
+    pub screen: WidgetScreen = .Table
+    pub table: TableState = TableState {}
+    pub cols: Vec<kit.Col> = []
+    pub rows: u64 = 0
+    pub marked: std.BTreeSet<u64> = std.BTreeSet.new()
+    pub zoom: ZoomPan = ZoomPan {}
+    pub diff: DiffState = DiffState {}
+    pub blocks: Vec<DiffBlock> = []
+    pub threads: Vec<DiffThread> = []
+    pub tree: TreeModel<u32> = TreeModel {}
+    pub combo: ComboboxState = ComboboxState {}
+    pub tx: Tx = Tx {}
+    pub sent: Vec<WidgetMsg> = []
+}
+
+/// Draws the view of the probe's screen.
+pub fn widget_draw(seat: WidgetSeat, mut v: ui.View<WidgetMsg>) {
+    let t = kit.default_theme(true)
+    match seat.screen {
+        .Table => v.col("probe", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            data_table(mut v, "table", table_arrange(seat.table, seat.cols), 428.0, seat.rows, 30.0, 48.0, 200.0, |r: u64, c: str| -> str { "${c}:${r}" }, seat.table.clone(), seat.marked.clone(), true, t, |a: TableAct| -> WidgetMsg { WidgetMsg.Table(a.clone()) })
+        }),
+        .Zoom => v.col("probe", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            let z = seat.zoom
+            zoom_controls(mut v, "zoom", 300.0, 200.0, 60.0, 30.0, t, |a: ZoomAct| -> WidgetMsg { WidgetMsg.Zoom(a.clone()) })
+            zoom_canvas(mut v, "canvas", 300.0, 200.0, |mut v| {
+                v.col("content-col", ui.Box { w: .Fill, h: .Fixed { pt: 200.0 } }, |mut v| {
+                    v.spacer("content-top", ui.Sizing.Fixed { pt: std.f32.max(z.y, 0.0) }, ui.Sizing.Fixed { pt: 1.0 })
+                    v.row("content-row", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                        v.spacer("content-left", ui.Sizing.Fixed { pt: std.f32.max(z.x, 0.0) }, ui.Sizing.Fixed { pt: 1.0 })
+                        let fill = v.style(ui.Style { bg: .Some(t.tone.marker) })
+                        v.rect("content", ui.Box { style: fill, w: .Fixed { pt: 60.0 * z.scale }, h: .Fixed { pt: 30.0 * z.scale } })
+                    })
+                })
+            }, |a: ZoomAct| -> WidgetMsg { WidgetMsg.Zoom(a.clone()) })
+        }),
+        .Diff => v.col("probe", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+            diff_view(mut v, "diff", seat.diff.clone(), seat.blocks.clone(), seat.threads.clone(), 20.0, 200.0, t, |a: DiffAct| -> WidgetMsg { WidgetMsg.Diff(a.clone()) })
+        }),
+        _ => {}
+    }
+}
+
+/// Applies a message that a view sent to the state of the probe.
+pub fn widget_apply(mut seat: WidgetSeat, msg: WidgetMsg) {
+    seat.sent.push(msg.clone())
+    match msg {
+        .Table(a) => {
+            match a {
+                .Check { row, extend } => {
+                    let (next, marks) = table_check(seat.table.clone(), seat.marked.clone(), row, extend)
+                    seat.table = next
+                    seat.marked = marks
+                }
+                other => seat.table = table_apply(seat.table.clone(), other, seat.rows),
+            }
+        }
+        .Zoom(a) => seat.zoom = zoom_apply(seat.zoom, a),
+        .Diff(a) => seat.diff = diff_apply(seat.diff.clone(), seat.blocks.clone(), a),
+        _ => {}
+    }
+}
+
+fn widget_seat_draw(seat: WidgetSeat, mut v: ui.View<WidgetMsg>) {
+    widget_draw(seat, mut v)
+}
+
+fn widget_seat_on(mut seat: WidgetSeat, move msg: WidgetMsg, move cmds: ui.Cmds<WidgetMsg>) -> ui.Cmds<WidgetMsg> {
+    widget_apply(mut seat, msg)
+    cmds
+}
+
+/// A window with a probe seat. Its steps are the ones `Page` takes: a press, a key, typed text, a drag and a wheel.
+pub struct WidgetPage { pub seat: WidgetSeat, pub scene: ui.Scene<WidgetMsg>, pub shell: ui.FakeShell }
+
+/// The probe in a window of `w` by `h` points, drawn once.
+pub fn WidgetPage.of(move seat: WidgetSeat, w: f32, h: f32) -> WidgetPage {
+    let scene = ui.Scene.open<WidgetMsg>(2048u64, w, h)
+    scene.prefer(.Instant)
+    let page = WidgetPage { seat, scene, shell: ui.FakeShell {} }
+    page.settle()
+    page
+}
+
+/// Draws the window until nothing changes.
+pub fn WidgetPage.settle(mut p: WidgetPage) {
+    for _ in 0..4 {
+        p.scene.invalidate()
+        let _ = p.scene.step_with(p.seat, mut p.shell, ui.OutlineText {}, widget_seat_draw)
+    }
+}
+
+/// Gives one input to the window and draws what it asks for.
+pub fn WidgetPage.input(mut p: WidgetPage, ev: ui.Input) {
+    p.scene.input_with(mut p.seat, ev, widget_seat_draw, widget_seat_on)
+}
+
+/// Where the element with this key is on the screen; an empty rectangle when it is not there.
+pub fn WidgetPage.rect(p: WidgetPage, key: str) -> ui.Rect {
+    match find_key(p.scene.slab.v.decl, key) {
+        .Some(at) => p.scene.rect_of(p.scene.slab.v.decl.id[at]) ?? ui.Rect.zero(),
+        .None => ui.Rect.zero(),
+    }
+}
+
+/// Whether the element with this key is on the screen.
+pub fn WidgetPage.has(p: WidgetPage, key: str) -> bool {
+    find_key(p.scene.slab.v.decl, key).is_some()
+}
+
+/// Whether the focus ring shows: only after the keyboard moved the focus.
+pub fn WidgetPage.focus_ring(p: WidgetPage) -> bool {
+    p.scene.focus_visible()
+}
+
+/// A press and its release at (x, y), as a pointer does it.
+pub fn WidgetPage.click_at(mut p: WidgetPage, x: f32, y: f32) {
+    for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] { p.input(ev) }
+    p.settle()
+}
+
+/// A press at (x, y) without its release: the start of a drag.
+pub fn WidgetPage.press_at(mut p: WidgetPage, x: f32, y: f32) {
+    p.input(ui.Input.Move { x, y })
+    p.input(ui.Input.Down { x, y })
+    p.settle()
+}
+
+/// A pointer move to (x, y) with its button held or not.
+pub fn WidgetPage.move_to(mut p: WidgetPage, x: f32, y: f32) {
+    p.input(ui.Input.Move { x, y })
+    p.settle()
+}
+
+/// The release at (x, y).
+pub fn WidgetPage.release_at(mut p: WidgetPage, x: f32, y: f32) {
+    p.input(ui.Input.Up { x, y })
+    p.settle()
+}
+
+/// A press in the middle of the element with this key.
+pub fn WidgetPage.click(mut p: WidgetPage, key: str) {
+    let r = p.rect(key)
+    p.click_at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+/// Drags from (x0, y0) to (x1, y1) with the button held.
+pub fn WidgetPage.drag(mut p: WidgetPage, x0: f32, y0: f32, x1: f32, y1: f32) {
+    p.press_at(x0, y0)
+    p.move_to((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+    p.move_to(x1, y1)
+    p.release_at(x1, y1)
+}
+
+/// A key press with its modifiers.
+pub fn WidgetPage.press(mut p: WidgetPage, key: ui.KeyIn, mods: ui.Mods) {
+    p.input(ui.Input.Key { key, mods })
+    p.settle()
+}
+
+/// A wheel turn of `dy` points over (x, y).
+pub fn WidgetPage.wheel(mut p: WidgetPage, x: f32, y: f32, dy: f32) {
+    p.input(ui.Input.Wheel { x, y, dy })
+    p.settle()
+}

@@ -1,0 +1,100 @@
+/// Where the tokens are.
+namespace platform
+
+/// The service name of every PAT in the store.
+pub const SERVICE: str = "dev.xtstack.pat"
+
+/// Where the store of this user is: the config folder (macOS files), the session bus and the user number (Linux).
+/// An empty field is not known on this computer.
+pub struct VaultPlace {
+    pub config: str
+    pub bus: str
+    pub uid: str
+}
+
+/// The place of this user, from the environment.
+pub fn VaultPlace.find() -> VaultPlace needs { std.sys.Env, std.sys.Fs } {
+    let config = match Folders.find() {
+        .Some(folders) => folders.config,
+        .None => "",
+    }
+    // An empty field is "not known": `bus_open` then reports that no store answers. Only Linux has `/proc`, and the
+    // other stores need neither.
+    let bus: Result<str, DbusError> = try bus_path()
+    let uid: Result<str, DbusError> = try user_number()
+    VaultPlace { config: config, bus: bus.ok() ?? "", uid: uid.ok() ?? "" }
+}
+
+/// What a user reads when no store answers.
+pub fn store_hint() -> str {
+    if std.os.target() is .Linux {
+        "no Secret Service is running. Install and start GNOME Keyring or KWallet, then try again"
+    } else {
+        "this system has no credential store"
+    }
+}
+
+/// A saved PAT must be text.
+pub fn secret_text(bytes: [u8]) -> core.Secret fails { core.VaultError } {
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail core.VaultError { reason: "the saved PAT is not text" } }
+    core.Secret.new(text)
+}
+
+/// The saved secret with this name, from the store of this system. `.None`: nothing is saved.
+pub fn read_entry(place: VaultPlace, service: str, name: str) -> Option<core.Secret> needs { std.sys.Fs, std.sys.Process, std.os.Libc, XtCred } fails { core.VaultError } {
+    match std.os.target() {
+        .MacOs => mac_read_entry(place, service, name)?,
+        .Linux => linux_read_entry(place, service, name)?,
+        .Windows => windows_read_entry(place, service, name)?,
+        .Wasm => fail core.VaultError { reason: store_hint() },
+    }
+}
+
+/// Saves the secret with this name in the store of this system.
+pub fn write_entry(place: VaultPlace, service: str, name: str, secret: core.Secret) -> () needs { std.sys.Fs, std.sys.Process, std.os.Libc, XtCred } fails { core.VaultError } {
+    match std.os.target() {
+        .MacOs => mac_write_entry(place, service, name, secret)?,
+        .Linux => linux_write_entry(place, service, name, secret)?,
+        .Windows => windows_write_entry(place, service, name, secret)?,
+        .Wasm => fail core.VaultError { reason: store_hint() },
+    }
+}
+
+/// Removes the secret with this name. Nothing saved is not an error.
+pub fn delete_entry(place: VaultPlace, service: str, name: str) -> () needs { std.sys.Fs, std.sys.Process, std.os.Libc, XtCred } fails { core.VaultError } {
+    match std.os.target() {
+        .MacOs => mac_delete_entry(place, service, name)?,
+        .Linux => linux_delete_entry(place, service, name)?,
+        .Windows => windows_delete_entry(place, service, name)?,
+        .Wasm => fail core.VaultError { reason: store_hint() },
+    }
+}
+
+/// The store of the app for the PATs, for the place of one user. Each system has its own store behind `read_entry`.
+pub layer Keychain(move place: VaultPlace): core.Vault needs { std.sys.Fs, std.sys.Process, std.os.Libc, XtCred } {
+    fn read_secret(name: str) -> Option<core.Secret> fails { core.VaultError } { read_entry(place, SERVICE, name)? }
+    fn write_secret(name: str, secret: core.Secret) fails { core.VaultError } { write_entry(place, SERVICE, name, secret)? }
+    fn delete_secret(name: str) fails { core.VaultError } { delete_entry(place, SERVICE, name)? }
+}
+
+/// Writes, reads back, and deletes a made-up secret. The lines say what each step did.
+pub fn keychain_smoke(place: VaultPlace) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, XtCred } fails { core.VaultError } {
+    let service = "dev.xtstack.smoke"
+    let account = "dummy"
+    let dummy = "dummy-not-a-token"
+    let lines: Vec<str> = []
+    let _ = try delete_entry(place.clone(), service, account)
+    write_entry(place.clone(), service, account, core.Secret.new(dummy.clone()))?
+    lines.push("write ok")
+    let read = read_entry(place.clone(), service, account)?
+    let same = match read {
+        .Some(secret) => secret.expose() == dummy,
+        .None => false,
+    }
+    lines.push(if same { "read ok" } else { "read fail" })
+    let gone = (try delete_entry(place.clone(), service, account)).is_ok()
+    lines.push(if gone { "delete ok" } else { "delete fail" })
+    let left = read_entry(place.clone(), service, account)? is .None
+    lines.push(if left { "read after delete ok, nothing left" } else { "read after delete fail" })
+    if same && gone && left { lines } else { fail core.VaultError { reason: "a step did not return the expected value" } }
+}

@@ -1,0 +1,451 @@
+namespace gui
+
+/// The reviewers, the branches and the new pull request dialog: asks, picks and plans.
+/// Asks for the people of the reviewers' box, in the project of the pull request.
+pub fn App.seek_reviewer(mut s: App, mut tx: Tx) {
+    let words = s.pulls.person.value.clone()
+    if s.open_pr is .Some(pr) {
+        s.seek_people(pr.key().place, words, mut tx)
+    }
+}
+
+/// Asks for the people of the new pull request's reviewers box.
+pub fn App.seek_pull_person(mut s: App, mut tx: Tx) {
+    if s.pulls.new is .Some(n) {
+        s.seek_people(n.place.clone(), n.person.value.clone(), mut tx)
+    }
+}
+
+/// Adds the person that the box names, when the search has one with an id.
+pub fn App.take_pull_person(mut s: App, mut tx: Tx) {
+    if s.pulls.new is .Some(n) {
+        let hit: Option<core.Person> = .None
+        for p in s.match_people(n.place.clone(), n.person.value.clone()) {
+            if hit.is_none() && !p.id.is_empty() { hit = .Some(p.clone()) }
+        }
+        if hit is .Some(person) {
+            s.add_pull_person(person, mut tx)
+        }
+    }
+}
+
+/// Adds a reviewer to the new pull request, once. The box is cleared.
+pub fn App.add_pull_person(mut s: App, move person: core.Person, mut tx: Tx) {
+    if s.pulls.new is .None { return }
+    let new = s.pulls.new.clone() ?? return
+    let kept: Vec<(core.Person, bool)> = new.reviewers.clone()
+    let known = false
+    for (p, _) in new.reviewers.clone() {
+        if p.id == person.id { known = true }
+    }
+    if !known { kept.push((person.clone(), false)) }
+    let changed = new.clone()
+    changed.reviewers = kept
+    changed.person = field_of("")
+    s.pulls.new = .Some(changed)
+}
+
+/// Takes a person off the reviewers of the new pull request.
+pub fn App.drop_pull_person(mut s: App, at: u64) {
+    if s.pulls.new is .Some(n) {
+        if at < n.reviewers.len() {
+            let changed = n.clone()
+            let kept: Vec<(core.Person, bool)> = []
+            for i in 0..n.reviewers.len() {
+                if i != at { kept.push(n.reviewers[i].clone()) }
+            }
+            changed.reviewers = kept
+            s.pulls.new = .Some(changed)
+        }
+    }
+}
+
+/// Asks for the branches of the source or of the target box.
+pub fn App.seek_branch(mut s: App, source: bool, mut tx: Tx) {
+    let words = match s.pulls.new.clone() {
+        .Some(n) => if source { n.branch.value.clone() } else { n.onto.value.clone() },
+        .None => "",
+    }
+    s.need_branches(words, mut tx)
+}
+
+/// Picks the branch at a place of the list of branches that the box shows.
+pub fn App.pick_branch(mut s: App, source: bool, at: u64, mut tx: Tx) {
+    let words = match s.pulls.new.clone() {
+        .Some(n) => if source { n.branch.value.clone() } else { n.onto.value.clone() },
+        .None => "",
+    }
+    let names = s.branches(words)
+    if at >= names.len() { return }
+    let name = names[at].clone()
+    if s.pulls.new is .None { return }
+    let new = s.pulls.new.clone() ?? return
+    let changed = new.clone()
+    if source {
+        changed.source = name
+        changed.branch = field_of("")
+    } else {
+        changed.target = name
+        changed.onto = field_of("")
+    }
+    s.pulls.new = .Some(changed)
+}
+
+/// The problem of the repositories of the new pull request, as the last read of them said, or none.
+pub fn App.repos_problem(s: App) -> Option<str> {
+    let place = s.pulls.new.clone()?.place.clone()
+    s.library.failed.lookup(Want.Repos((place.org.clone(), place.project.clone())))
+}
+
+/// True when the merge dialog or the new pull request dialog is open.
+pub fn App.has_pull_dialog(s: App) -> bool {
+    s.pulls.merge.is_some() || (s.pulls.open && s.pulls.new.is_some())
+}
+
+/// Hides the new pull request dialog. The form is kept.
+pub fn App.hide_pull(mut s: App, mut tx: Tx) {
+    s.pulls.open = false
+    s.open_menu = .None
+}
+
+/// The new pull request as it was typed, when something was typed in it.
+pub fn App.kept_pull(s: App) -> Option<core.NewPr> {
+    let new = s.pulls.new.clone()?
+    if new.title.value.trim().is_empty() && new.description.value.trim().is_empty() { return .None }
+    .Some(core.NewPr {
+        place: new.place.clone(),
+        repo: new.repo.clone(),
+        source: new.source.clone(),
+        target: new.target.clone(),
+        title: new.title.value.clone(),
+        description: new.description.value.clone(),
+        draft: new.draft,
+        reviewers: new.reviewers.clone(),
+        items: pr_item_numbers(new.items.value.clone()),
+    })
+}
+
+/// The numbers of the work items that a text names, by the comma or space parts.
+priv fn pr_item_numbers(text: str) -> Vec<u32> {
+    let spaced = text.replace(",", " ")
+    let out: Vec<u32> = []
+    for w in spaced.split(" ") {
+        let bare = w.trim().clone()
+        while bare.starts_with("#") { bare = bare[1..bare.len()].clone() }
+        if pr_number_of(bare) is .Some(n) { out.push(n) }
+    }
+    out
+}
+
+/// Opens the new pull request dialog. The place is the current project, or the first one that has pull requests.
+pub fn App.start_pull(mut s: App, mut tx: Tx) {
+    if !s.can_write() { return }
+    s.pulls.open = true
+    if s.pulls.new.is_none() {
+        let choice: Option<ProjectChoice> = s.current_project()
+        if choice is .None {
+            for p in s.projects.clone() {
+                if choice is .None {
+                    for r in s.prs {
+                        if r.org == p.org && r.project == p.project && choice is .None { choice = .Some(p.clone()) }
+                    }
+                }
+            }
+        }
+        if choice is .None {
+            let shown = s.projects_for(.PrList)
+            if shown.len() > 0 { choice = .Some(shown[0].clone()) }
+        }
+        if choice is .None { return }
+        let c = choice ?? return
+        let account = if c.accounts.len() > 0 { c.accounts[0].clone() } else { "" }
+        s.pulls.new = .Some(NewPull {
+            place: core.Project { org: c.org.clone(), project: c.project.clone(), account },
+            repo: "",
+            source: "",
+            target: "",
+            title: field_of(""),
+            description: field_of(""),
+            items: field_of(""),
+            draft: false,
+            reviewers: [],
+            person: field_of(""),
+            branch: field_of(""),
+            onto: field_of(""),
+        })
+    }
+    s.need_repos(mut tx)
+    tx.focus("pull-title")
+}
+
+/// Asks for the repositories of the place of the new pull request.
+priv fn App.need_repos(mut s: App, mut tx: Tx) {
+    if s.pulls.new is .Some(n) {
+        let place = n.place.clone()
+        s.want(Want.Repos((place.org.clone(), place.project.clone())), core.Read.Repos(place), mut tx)
+    }
+}
+
+/// The repositories of the place of the new pull request, as the library has them.
+pub fn App.pull_repos(s: App) -> Vec<core.Repo> {
+    if s.pulls.new is .Some(n) {
+        return s.library.repos.get_cloned((n.place.org.clone(), n.place.project.clone())) ?? []
+    }
+    []
+}
+
+/// Moves the new pull request to another project of the list. The repository and the branches are cleared.
+pub fn App.set_pull_place(mut s: App, choice: u64, mut tx: Tx) {
+    let shown = s.projects_for(.PrList)
+    if choice >= shown.len() { return }
+    if s.pulls.new is .None { return }
+    let c = shown[choice].clone()
+    let account = if c.accounts.len() > 0 { c.accounts[0].clone() } else { "" }
+    let new = s.pulls.new.clone() ?? return
+    let changed = new.clone()
+    changed.place = core.Project { org: c.org.clone(), project: c.project.clone(), account }
+    changed.repo = ""
+    changed.source = ""
+    changed.target = ""
+    s.pulls.new = .Some(changed)
+    s.need_repos(mut tx)
+}
+
+/// Chooses the repository. Its default branch is the target; the source is cleared.
+pub fn App.set_pull_repo(mut s: App, name: str, mut tx: Tx) {
+    let target = ""
+    for r in s.pull_repos() {
+        if r.name == name { target = r.default_branch.clone() }
+    }
+    if s.pulls.new is .None { return }
+    let new = s.pulls.new.clone() ?? return
+    let changed = new.clone()
+    changed.repo = name.clone()
+    changed.source = ""
+    changed.target = target
+    s.pulls.new = .Some(changed)
+    s.need_branches("", mut tx)
+}
+
+/// Asks for the branches of the chosen repository that match the words.
+pub fn App.need_branches(mut s: App, words: str, mut tx: Tx) {
+    let new = match s.pulls.new.clone() { .Some(n) => n, .None => return }
+    if new.repo.is_empty() { return }
+    let words_text = words.trim().clone()
+    let want = Want.Branches((new.place.org.clone(), new.place.project.clone()), new.repo.clone(), words_text.lower())
+    let read = core.Read.Branches { place: new.place.clone(), repo: new.repo.clone(), wanted: words_text.clone() }
+    s.want(want, read, mut tx)
+}
+
+/// The branches of the chosen repository that the words match, at most eight.
+pub fn App.branches(s: App, words: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let new = match s.pulls.new.clone() { .Some(n) => n, .None => return out }
+    let here = (new.place.org.clone(), new.place.project.clone())
+    let words_text = words.trim().lower()
+    let known = match s.library.branches.get_cloned((here.clone(), new.repo.clone(), words_text.clone())) {
+        .Some(b) => b,
+        .None => s.library.branches.get_cloned((here, new.repo.clone(), "")) ?? [],
+    }
+    for b in known {
+        if out.len() < 8 && b.name.lower().contains(words_text) { out.push(b.name.clone()) }
+    }
+    out
+}
+
+/// What is wrong with the new pull request, or none when it can be planned.
+pub fn App.pull_problem(s: App) -> Option<str> {
+    let new = s.pulls.new.clone()?
+    if new.repo.is_empty() { return .Some("Choose a repository.") }
+    if new.source.is_empty() { return .Some("Choose the source branch.") }
+    if new.target.is_empty() || new.target == new.source { return .Some("Choose a target branch that is not the source branch.") }
+    if new.title.value.trim().is_empty() { return .Some("Enter a title.") }
+    let long = pr_char_count(new.description.value.clone())
+    if long > core.PR_TEXT_LIMIT { return .Some("The description has ${long} characters. The limit is ${core.PR_TEXT_LIMIT}.") }
+    for w in pr_words_of(new.items.value.clone()) {
+        if s.pull_item(w.clone()).is_none() {
+            return .Some("${w} is not a work item ID of ${core.org_name(new.place.org.clone())}.")
+        }
+    }
+    .None
+}
+
+/// The work item number that a word names in the organization of the new pull request.
+priv fn App.pull_item(s: App, word: str) -> Option<u32> {
+    let new = s.pulls.new.clone()?
+    match core.parse_link(word)? {
+        .Bare(id) => .Some(id),
+        .Item { org, id } => if org.lower() == new.place.org.lower() { .Some(id) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Plans the new pull request, with its reviewers and its work items.
+pub fn App.plan_pull(mut s: App, mut tx: Tx) {
+    if s.pull_problem().is_some() { return }
+    let form = s.pulls.new.clone() ?? return
+    let place = s.write_place(form.place.org.clone(), form.place.project.clone(), true) ?? form.place.clone()
+    let items: Vec<u32> = []
+    for w in pr_words_of(form.items.value.clone()) {
+        if s.pull_item(w.clone()) is .Some(id) { items.push(id) }
+    }
+    let new = core.NewPr {
+        place: place.clone(),
+        repo: form.repo.clone(),
+        source: form.source.clone(),
+        target: form.target.clone(),
+        title: form.title.value.trim().clone(),
+        description: form.description.value.clone(),
+        draft: form.draft,
+        reviewers: form.reviewers.clone(),
+        items,
+    }
+    let people: Vec<str> = []
+    for (p, required) in new.reviewers.clone() {
+        people.push(if required { "${p.name} (required)" } else { p.name.clone() })
+    }
+    let people_text = std.text.join(people, ", ")
+    let item_text: Vec<str> = []
+    for id in new.items.clone() { item_text.push(std.text.show(id)) }
+    let items_shown = std.text.join(item_text, ", ")
+    let plan = pr_plan_new("Create pull request", "${core.place_name(place.org.clone(), place.project.clone())} \u{00B7} ${new.repo}", "Create pull request", core.Write.CreatePr(new.clone()))
+    pr_plan_row(mut plan, "Title", "", new.title.clone())
+    pr_plan_row(mut plan, "Merge", "", "${new.source} into ${new.target}")
+    pr_plan_row(mut plan, "State", "", if new.draft { "Draft" } else { "Published" })
+    pr_plan_row(mut plan, "Reviewers", "", pr_nobody(people_text))
+    pr_plan_row(mut plan, "Work items", "", pr_nobody(items_shown))
+    plan.then = .NewPr
+    if !new.description.trim().is_empty() {
+        pr_plan_text(mut plan, "Description", new.description.clone())
+    }
+    s.open_plan(plan, mut tx)
+}
+
+/// The store made the pull request: it joins the list, and the dialog closes.
+pub fn App.pull_created(mut s: App, state: core.PrState, move title: str, move source: str, move target: str, mut tx: Tx) {
+    s.pulls.new = .None
+    let me = state.place.account.clone()
+    for h in s.keyring.book.holders {
+        if h.account.lower() == state.place.account.lower() { me = h.display_name.clone() }
+    }
+    let created = core.utc(tx.now)
+    s.prs.push(core.PullRequest {
+        org: state.place.org.clone(),
+        project: state.place.project.clone(),
+        repo: state.repo.clone(),
+        account: state.place.account.clone(),
+        id: state.id,
+        title,
+        author: me,
+        source_branch: source,
+        target_branch: target,
+        created: created.clone(),
+        updated: created,
+        status: .Active,
+        draft: state.draft,
+        auto_complete: state.auto_complete.is_some(),
+        my_vote: .None,
+        required: false,
+        conflicts: state.merge == "conflicts",
+        open_threads: 0,
+        threads_loaded: true,
+        main_contributor: "",
+        main_contributor_commits: 0,
+        contributors_loaded: false,
+    })
+    s.refilter_prs(mut tx)
+    let key = s.pr_key(s.prs.len() - 1)
+    s.tell("Created pull request ${state.id}.", Act.Pr(key), mut tx)
+    if s.refresher {
+        s.refresh(mut tx)
+    }
+}
+
+/// The text, or "None" when it is empty.
+priv fn pr_nobody(text: str) -> str {
+    if text.is_empty() { "None" } else { text.clone() }
+}
+
+/// True when the pull request is the one that the store reports.
+priv fn pr_same_as(pr: core.PullRequest, state: core.PrState) -> bool {
+    pr.id == state.id && pr.org.lower() == state.place.org.lower() && pr.repo.lower() == state.repo.lower()
+}
+
+/// Opens the menu with this name, or closes it when it is open.
+pub fn App.toggle_menu(mut s: App, move name: str, mut tx: Tx) {
+    if s.open_menu == Option.Some(name.clone()) {
+        s.open_menu = Option.None
+    } else {
+        s.open_menu = Option.Some(name.clone())
+    }
+}
+
+/// Closes the merge dialog. Nothing is sent.
+pub fn App.close_merge(mut s: App, mut tx: Tx) {
+    s.pulls.merge = Option.None
+    s.open_menu = Option.None
+}
+
+/// Chooses the merge strategy of the open merge dialog.
+pub fn App.set_merge_strategy(mut s: App, move strategy: core.MergeStrategy, mut tx: Tx) {
+    if s.pulls.merge is .Some(m) {
+        let changed = m.clone()
+        changed.strategy = strategy
+        s.pulls.merge = .Some(changed)
+    }
+    s.open_menu = .None
+}
+
+/// Turns the delete-source-branch option of the merge dialog on or off.
+pub fn App.toggle_merge_delete(mut s: App, mut tx: Tx) {
+    if s.pulls.merge is .Some(m) {
+        let changed = m.clone()
+        changed.delete_source = !m.delete_source
+        s.pulls.merge = .Some(changed)
+    }
+}
+
+/// Turns the complete-linked-work-items option of the merge dialog on or off.
+pub fn App.toggle_merge_close(mut s: App, mut tx: Tx) {
+    if s.pulls.merge is .Some(m) {
+        let changed = m.clone()
+        changed.close_items = !m.close_items
+        s.pulls.merge = .Some(changed)
+    }
+}
+
+/// Turns the draft box of the new pull request on or off.
+pub fn App.toggle_new_draft(mut s: App, mut tx: Tx) {
+    if s.pulls.new is .Some(n) {
+        let changed = n.clone()
+        changed.draft = !n.draft
+        s.pulls.new = .Some(changed)
+    }
+}
+
+/// Turns the required flag of a reviewer of the new pull request on or off.
+pub fn App.toggle_reviewer_required(mut s: App, at: u64, mut tx: Tx) {
+    if s.pulls.new is .Some(n) {
+        if at < n.reviewers.len() {
+            let changed = n.clone()
+            changed.reviewers[at] = (n.reviewers[at].0.clone(), !n.reviewers[at].1)
+            s.pulls.new = .Some(changed)
+        }
+    }
+}
+
+/// Clears the source or the target branch of the new pull request, so it can be chosen again.
+pub fn App.clear_branch(mut s: App, source: bool, mut tx: Tx) {
+    if s.pulls.new is .Some(n) {
+        let changed = n.clone()
+        if source { changed.source = "" } else { changed.target = "" }
+        s.pulls.new = .Some(changed)
+        tx.focus(if source { "pull-source" } else { "pull-target" })
+    }
+}
+
+/// Opens the status menu of a pull request of the list.
+pub fn App.show_status_menu(mut s: App, id: u32, mut tx: Tx) {
+    s.status_for = Option.Some(id)
+    s.open_menu = Option.None
+}

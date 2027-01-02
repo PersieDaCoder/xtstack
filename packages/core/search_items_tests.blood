@@ -1,0 +1,123 @@
+namespace core
+
+
+test "a quote is doubled for a WIQL text" {
+    assert quoted("it's") == "it''s"
+}
+
+test "a mention is found in its markup" {
+    let comment = ItemComment { id: 1, version: 1, author: Person {}, html: "<a>version:2.0,7</a>", source: .None, mine: false, when: "" }
+    assert mentions(comment, "7")
+    let plain_mention = ItemComment { id: 2, version: 1, author: Person {}, html: "hi @<7> please", source: .None, mine: false, when: "" }
+    assert mentions(plain_mention, "7")
+    let escaped = ItemComment { id: 3, version: 1, author: Person {}, html: "hi @&lt;7&gt;", source: .None, mine: false, when: "" }
+    assert mentions(escaped, "7")
+    let other = ItemComment { id: 4, version: 1, author: Person {}, html: "hi @<8>", source: .None, mine: false, when: "" }
+    assert !mentions(other, "7")
+    assert !mentions(other, "")
+}
+
+test "links and ids are understood" {
+    assert parse_link("#45494") == .Some(Link.Bare(45494))
+    assert parse_link(" 45494 ") == .Some(Link.Bare(45494))
+    assert parse_link("https://dev.azure.com/contoso/Alpha%20B/_workitems/edit/12/") == .Some(Link.Item { org: "contoso", id: 12 })
+    assert parse_link("https://dev.azure.com/contoso/Alpha/_boards/board/t/Team/Stories/?workitem=13") == .Some(Link.Item { org: "contoso", id: 13 })
+    assert parse_link("https://contoso.visualstudio.com/Alpha/_workitems/edit/12") == .Some(Link.Item { org: "contoso", id: 12 })
+    assert parse_link("<https://dev.azure.com/contoso/Alpha/_git/web/pullrequest/9?_a=files>") == .Some(Link.Pr { org: "contoso", id: 9 })
+    assert parse_link("https://dev.azure.com/contoso/_git/web/pullrequest/9") == .Some(Link.Pr { org: "contoso", id: 9 })
+    assert parse_link("https://example.com/contoso/Alpha/_workitems/edit/12") == .None
+    assert parse_link("http://dev.azure.com/contoso/Alpha/_workitems/edit/12") == .None
+    assert parse_link("words") == .None
+}
+
+test "a git remote names the repository" {
+    assert parse_remote("https://dev.azure.com/contoso/Alpha%20-%20B/_git/web") == .Some(Remote { org: "contoso", project: "Alpha - B", repo: "web" })
+    assert parse_remote("https://contoso@dev.azure.com/contoso/Alpha/_git/web/") == .Some(Remote { org: "contoso", project: "Alpha", repo: "web" })
+    assert parse_remote("https://contoso.visualstudio.com/DefaultCollection/Alpha/_git/web") == .Some(Remote { org: "contoso", project: "Alpha", repo: "web" })
+    assert parse_remote("https://contoso.visualstudio.com/_git/web") == .Some(Remote { org: "contoso", project: "web", repo: "web" })
+    assert parse_remote("git@ssh.dev.azure.com:v3/contoso/Alpha%20B/web") == .Some(Remote { org: "contoso", project: "Alpha B", repo: "web" })
+    assert parse_remote("ssh://git@ssh.dev.azure.com/v3/contoso/Alpha/web") == .Some(Remote { org: "contoso", project: "Alpha", repo: "web" })
+    assert parse_remote("contoso@vs-ssh.visualstudio.com:v3/contoso/Alpha/web") == .Some(Remote { org: "contoso", project: "Alpha", repo: "web" })
+    assert parse_remote("https://example.com/contoso/web.git") == .None
+    assert parse_remote("git@ssh.dev.azure.com:v3/contoso/web") == .None
+    assert parse_remote("https://dev.azure.com/contoso/Alpha/_git/") == .None
+}
+
+test "the branch names of the Rust tests give their work items" {
+    assert branch_item("fix/25107-venue-check") == .Some(25107)
+    assert branch_item("22208-enhance-interests") == .Some(22208)
+    assert branch_item("users/sam/43731") == .Some(43731)
+    assert branch_item("release/2026-12") == .None
+    assert branch_item("backup/20261228") == .None
+    assert branch_item("feature/43731abc") == .None
+    assert branch_item("feature/v2-report") == .None
+    assert branch_item("main") == .None
+}
+
+priv fn sit_identity_route() -> FakeRoute {
+    FakeRoute { part: "connectionData", reply: FakeReply { body: items_json("{'authenticatedUser': {'id': 'id-a', 'providerDisplayName': 'Ann', 'properties': {'Account': {'$$value': 'a@x.com'}}}}") } }
+}
+
+priv fn sit_two_orgs() -> Import {
+    let list: Vec<Connection> = []
+    list.push(Connection { key: "a-ann", org: "contoso", project: "Alpha", token: Secret.new("tok-a"), account: .Some("a@x.com") })
+    list.push(Connection { key: "c-ann", org: "fabrikam", project: "Beta", token: Secret.new("tok-c"), account: .Some("a@x.com") })
+    Import { connections: list }
+}
+
+priv fn sit_place() -> Project { Project { org: "contoso", project: "Alpha", account: "a@x.com" } }
+
+/// The text of the body of a request, as it was sent.
+priv fn sit_body(r: HttpRequest) -> str { (r.body.clone() ?? []).into_str_lossy() }
+
+test "search words stay inside the query" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [
+        sit_identity_route(),
+        FakeRoute { part: "/wiql", reply: FakeReply { body: items_json("{'workItems': []}") } },
+    ]) } {
+        let set = search_items_with(ann_found(), sit_place(), "it's")?
+        assert set.items.is_empty()
+        let asked = FakeWeb.asked()
+        let wiql = asked.filter { r => r.url.contains("wiql") }
+        assert wiql.len() == 1
+        assert sit_body(wiql[0].clone()).contains("'it''s'")
+    }
+}
+
+test "changed items are asked with the time and the known ids" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [
+        sit_identity_route(),
+        FakeRoute { part: "/wiql?timePrecision=true", reply: FakeReply { body: items_json("{'workItems': []}") } },
+    ]) } {
+        let set = load_changed_with(ann_found(), sit_place(), "2026-01-02T03:04:05Z", [5, 6])?
+        assert set.items.is_empty()
+        let asked = FakeWeb.asked()
+        let wiql = asked.filter { r => r.url.contains("wiql") }
+        let body = sit_body(wiql[0].clone())
+        assert body.contains("[System.ChangedDate] > '2026-01-02T03:04:05Z'")
+        assert body.contains("[System.Id] IN (5, 6)")
+    }
+}
+
+test "an id is looked for in every organization" {
+    provide { std.tasks.PoolTasks, Web.Fake([], [
+        sit_identity_route(),
+        FakeRoute { part: "/contoso/_apis/wit/workitemsbatch", reply: FakeReply { body: items_json("{'value': [{'id': 7, 'rev': 1, 'fields': {'System.TeamProject': 'Alpha', 'System.State': 'Closed'}}]}") } },
+        FakeRoute { part: "/fabrikam/_apis/wit/workitemsbatch", reply: FakeReply { body: items_json("{'value': [{'id': 7, 'rev': 1, 'fields': {'System.TeamProject': 'Alpha', 'System.State': 'Closed'}}]}") } },
+        FakeRoute { part: "/fabrikam/_apis/git/pullrequests/7?", reply: FakeReply { body: items_json("{'pullRequestId': 7, 'repository': {'name': 'web'}}") } },
+    ]) } {
+        let all = load_any_with(sit_two_orgs(), Link.Bare(7))
+        assert all.items.len() == 2
+        assert all.prs.len() == 1
+        assert all.notes.is_empty()
+    }
+    provide { std.tasks.PoolTasks, Web.Fake([], [sit_identity_route()]) } {
+        let none = load_any_with(ann_found(), Link.Pr { org: "contoso", id: 8 })
+        assert none.items.is_empty()
+        assert none.prs.is_empty()
+        assert none.notes.len() == 1
+        let other = load_any_with(ann_found(), Link.Item { org: "other", id: 8 })
+        assert other.notes.len() == 1
+        assert other.notes[0] == "no PAT for organization other"
+    }
+}

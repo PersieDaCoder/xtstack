@@ -1,0 +1,167 @@
+namespace gui
+
+/// The bell of the top row. The menu that it opens is `BELL`.
+pub const BELL: str = "bell"
+
+/// The last events that were told, most recent first.
+const KEPT: u64 = 200
+
+/// More than this at once, such as after a weekend, go only to the list.
+const BANNERS: u64 = 5
+
+/// Events that are not read.
+pub fn App.unread(s: App) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.dash.told.len() {
+        if !s.dash.told[i].read { n += 1 }
+    }
+    n
+}
+
+/// You look at it now, so it is not news.
+priv fn App.is_in_view(s: App, target: core.Target) -> bool {
+    if s.is_away() { return false }
+    match target.clone() {
+        .Pr(_) => {
+            let .Some(open) = s.open_pr.clone() else { return false }
+            s.screen == .PrReview && core.Target.is_same(target.clone(), core.Target.Pr(core.PullRequest.key(open)))
+        },
+        .Item(_) => {
+            let .Some(at) = s.selected_index() else { return false }
+            s.screen == .Item && core.Target.is_same(target.clone(), core.Target.Item(core.WorkItem.reference(s.items[at].clone())))
+        },
+    }
+}
+
+/// Keeps the list of the events that were told.
+priv fn App.keep_told(s: App, mut tx: Tx) {
+    tx.run(.Keep(Keep.Told(s.dash.told.clone())))
+}
+
+/// New events: the ones that are not in view go to a banner of the system, up to five, and to the list.
+pub fn App.take_events(mut s: App, move events: Vec<core.Event>, mut tx: Tx) {
+    if events.is_empty() { return }
+    let at = s.now()
+    let banners: u64 = 0
+    for event in move events {
+        let read = s.is_in_view(event.target.clone())
+        if !read && banners < BANNERS && s.dash.banners != .Some(false) {
+            tx.run(.Notify(event.clone()))
+            banners += 1
+        }
+        let told = core.Told { event: event.clone(), at, read }
+        let next: Vec<core.Told> = []
+        next.push(told)
+        for i in 0..s.dash.told.len() {
+            next.push(s.dash.told[i].clone())
+        }
+        s.dash.told = next
+    }
+    s.dash.told.truncate(KEPT)
+    s.keep_told(mut tx)
+}
+
+/// The events of this target are read: the list and the bell show it so.
+pub fn App.read_told(mut s: App, target: core.Target, mut tx: Tx) {
+    let moved = false
+    for i in 0..s.dash.told.len() {
+        if !s.dash.told[i].read && core.Target.is_same(s.dash.told[i].event.target.clone(), target) {
+            s.dash.told[i].read = true
+            moved = true
+        }
+    }
+    if moved { s.keep_told(mut tx) }
+}
+
+/// Every event is read.
+pub fn App.read_all_told(mut s: App, mut tx: Tx) {
+    for i in 0..s.dash.told.len() {
+        s.dash.told[i].read = true
+    }
+    s.keep_told(mut tx)
+}
+
+/// Sends a test banner of the system.
+pub fn App.test_banner(mut s: App, mut tx: Tx) {
+    tx.run(.TestBanner)
+    tx.run(.CheckBanners)
+    s.dash.tested = true
+}
+
+/// After an account is removed: its events go with it.
+pub fn App.drop_told(mut s: App, org: str, account: str, mut tx: Tx) {
+    let kept: Vec<core.Told> = []
+    for i in 0..s.dash.told.len() {
+        let t = s.dash.told[i].clone()
+        let (o, a) = core.Target.reader(t.event.target.clone())
+        if !(o.eq_ignore_ascii_case(org) && a.eq_ignore_ascii_case(account)) {
+            kept.push(t)
+        }
+    }
+    s.dash.told = kept
+    s.keep_told(mut tx)
+}
+
+/// Opens or closes the bell.
+pub fn App.flip_bell(mut s: App, mut tx: Tx) {
+    if s.open_menu == .Some(BELL) {
+        s.open_menu = .None
+        return
+    }
+    s.open_menu = .Some(BELL)
+    tx.run(.CheckBanners)
+    tx.focus(if s.dash.told.is_empty() { "bell-switches" } else { "told-0" })
+}
+
+/// Opens the event at this place of the list.
+pub fn App.open_told(mut s: App, at: u64, mut tx: Tx) {
+    if at >= s.dash.told.len() { return }
+    let event = s.dash.told[at].event.clone()
+    s.open_menu = .None
+    s.open_event(event.target.clone(), event.thread, mut tx)
+}
+
+/// From the list, or from a banner of the system.
+pub fn App.open_event(mut s: App, target: core.Target, thread: Option<u32>, mut tx: Tx) {
+    if s.has_dialog() { return }
+    s.open_menu = .None
+    // A banner knows only where the item is. The list knows the rest.
+    let known: Option<core.Event> = .None
+    for i in 0..s.dash.told.len() {
+        if known is .None && core.Target.is_same(s.dash.told[i].event.target.clone(), target) {
+            known = .Some(s.dash.told[i].event.clone())
+        }
+    }
+    let talk = match known {
+        .Some(e) => e.kind == .Mentioned || e.kind == .ItemComments,
+        .None => false,
+    }
+    s.read_told(target.clone(), mut tx)
+    let goal = match known {
+        .Some(e) => e.target.clone(),
+        .None => target.clone(),
+    }
+    match goal {
+        .Pr(key) => {
+            let watched = false
+            if s.dash.data is .Some(d) {
+                for i in 0..d.prs.len() {
+                    if d.prs[i].pr.id == key.id && d.prs[i].pr.org.eq_ignore_ascii_case(key.place.org) { watched = true }
+                }
+            }
+            if s.known_pr(key.place.org.clone(), key.id).is_some() || watched {
+                s.open_watched(key, thread, .Overview, mut tx)
+            } else {
+                // Closed some time ago, so it is not in the lists.
+                browse(mut s, core.pull_page_of(key), mut tx)
+            }
+        },
+        .Item(item) => {
+            let home = s.screen == .Home
+            if home { s.leave_home(mut tx) }
+            s.open_reference(item, mut tx)
+            s.from_home = home
+            if talk { tx.reveal("item-comments") }
+        },
+    }
+}

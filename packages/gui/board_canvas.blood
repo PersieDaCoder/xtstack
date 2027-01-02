@@ -1,0 +1,404 @@
+/// The board: the way of a pull request from the work to the merge, on a dot grid that pans and zooms.
+/// Each card shows a live count and opens its queue. The cards have fixed
+/// places on a world of 690 by 890 points, and the whole world is drawn at the scale of the board.
+namespace gui
+
+/// A text of one of the fonts of the board, in `color`.
+priv fn board_ink(mut v: ui.View<Msg>, font: ui.Font, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font, color: .Some(color) })
+}
+
+/// A box of the world at its place, `rx` and `ry` points into the dotted ground.
+priv fn board_put(mut v: ui.View<Msg>, key: str, x: f32, y: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.col("${key}-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, align: .Start }, |mut v| { body(mut v) })
+}
+
+/// The press of a card: over the whole box, with the marker line on hover.
+priv fn board_press(theme: kit.Theme, mut v: ui.View<Msg>, label: str, radius: f32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ui.Color.clear())
+        pressed_bg: .Some(ui.Color.clear())
+        border_w: 1.0
+        border: .Some(ui.Color.clear())
+        hover_border: .Some(theme.tone.marker)
+        pressed_border: .Some(theme.tone.marker)
+        radius
+    })
+    v.button_box("press", "", .Fill, .Fill, st, move msg)
+    v.describe_label(label)
+}
+
+/// The surface of a card of the board.
+priv fn board_card(mut v: ui.View<Msg>, fill: ui.Color, stroke: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(fill), border_w: 1.0, border: .Some(stroke), radius: kit.CORNER_CARD })
+}
+
+/// A card of the keyed rect of `board_rect`, placed on the ground.
+priv fn board_frame(mut v: ui.View<Msg>, key: str, rx: f32, ry: f32, body: |mut ui.View<Msg>| -> ()) {
+    let r = board_rect(key)
+    board_put(mut v, key, rx + r.x, ry + r.y, |mut v| {
+        v.stack(key, ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h } }, |mut v| { body(mut v) })
+    })
+}
+
+priv fn board_plural(count: u64, one: str, many: str) -> str {
+    "${count} ${if count == 1 { one } else { many }}"
+}
+
+priv fn board_input(theme: kit.Theme, mut v: ui.View<Msg>, key: str, rx: f32, ry: f32, text: str, move msg: Msg) {
+    let t = theme.tone
+    board_frame(mut v, key, rx, ry, |mut v| {
+        let card = board_card(mut v, t.canvas, t.outline)
+        let ink = board_ink(mut v, kit.body_font(), t.ink)
+        v.col("face", ui.Box { style: card, w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 0.0) }, |mut v| {
+            v.text("text", text, ink)
+        })
+        board_press(theme, mut v, text, kit.CORNER_CARD, msg.clone())
+    })
+}
+
+/// A mascot with its name and a line of text under it.
+priv fn board_bot(s: App, theme: kit.Theme, mut v: ui.View<Msg>, key: str, bot: kit.BotKind, rx: f32, ry: f32, note: str) {
+    let t = theme.tone
+    let r = board_rect(key)
+    board_frame(mut v, key, rx, ry, |mut v| {
+        kit.mascot(mut v, "figure", bot, r.w)
+        board_press(theme, mut v, "${bot.name()}: ${s.bot_count(bot)}", kit.CORNER_CARD, Msg.Board(.OpenBot(bot)))
+    })
+    board_put(mut v, "${key}-name", rx + r.x + r.w / 2.0 - 80.0, ry + r.y + r.h + 8.0, |mut v| {
+        v.col("caption", ui.Box { w: .Fixed { pt: 160.0 }, h: .Hug, align: .Center }, |mut v| {
+            let name = board_ink(mut v, kit.body_semibold_font(), t.ink)
+            let small = board_ink(mut v, kit.body_small_font(), t.second)
+            v.text("name", bot.name(), name)
+            v.text("note", note, small)
+        })
+    })
+}
+
+priv fn board_verdict(s: App, theme: kit.Theme, mut v: ui.View<Msg>, key: str, bot: kit.BotKind, role: kit.Role, rx: f32, ry: f32, note: str) {
+    let t = theme.tone
+    let hue = kit.Role.tone(role, theme)
+    let count = s.bot_count(bot)
+    board_frame(mut v, key, rx, ry, |mut v| {
+        let card = board_card(mut v, hue.tint, hue.stroke)
+        v.row("face", ui.Box { style: card, w: .Fill, h: .Fill, pad: ui.Insets.xy(kit.SPACE_LG, 0.0), gap: kit.SPACE_DENSE, align: .Center }, |mut v| {
+            kit.disc_mark(mut v, "mark", hue.solid, role == kit.Role.Green, 24.0)
+            v.col("words", ui.Box { w: .Fill, h: .Hug, min_w: 0.0 }, |mut v| {
+                let name = board_ink(mut v, kit.body_semibold_font(), t.ink)
+                let small = board_ink(mut v, kit.body_small_font(), t.second)
+                v.text_box("count", "${count} ${bot.name().lower()}", .Fill, .Hug, name)
+                v.text_box("note", note, .Fill, .Hug, small)
+            })
+        })
+        board_press(theme, mut v, "${count} ${bot.name()} ${note}", kit.CORNER_CARD, Msg.Board(.OpenBot(bot)))
+    })
+}
+
+priv fn board_checks(s: App, theme: kit.Theme, mut v: ui.View<Msg>, rx: f32, ry: f32) {
+    let t = theme.tone
+    let hue = kit.Role.tone(kit.Role.Blue, theme)
+    let tally = s.tally()
+    let waits = s.bot_count(kit.BotKind.Scout)
+    board_frame(mut v, "node-checks", rx, ry, |mut v| {
+        let card = board_card(mut v, hue.tint, hue.stroke)
+        v.row("face", ui.Box { style: card, w: .Fill, h: .Fill, pad: ui.Insets.xy(kit.SPACE_XXXL, 0.0), gap: kit.SPACE_XL, align: .Center }, |mut v| {
+            v.col("bars", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: kit.SPACE_DENSE }, |mut v| {
+                let title = board_ink(mut v, kit.body_long_font(), t.ink)
+                v.text("title", "Checks on my open pull requests", title)
+                kit.share_bar_on(mut v, "pass", "Pass", tally.pass, tally.total, kit.Role.Green, hue.tint, theme)
+                kit.share_bar_on(mut v, "fail", "Fail", tally.fail, tally.total, kit.Role.Red, hue.tint, theme)
+            })
+            v.col("scout", ui.Box { w: .Fixed { pt: 92.0 }, h: .Hug, gap: kit.SPACE_SM, align: .Center }, |mut v| {
+                let name = board_ink(mut v, kit.body_semibold_font(), t.ink)
+                let small = board_ink(mut v, kit.body_small_font(), t.second)
+                kit.mascot(mut v, "figure", kit.BotKind.Scout, 62.0)
+                v.text("name", kit.BotKind.Scout.name(), name)
+                v.text("waits", "${waits} wait", small)
+            })
+        })
+        let label = "Checks on my open pull requests Pass ${tally.pass} of ${tally.total} Fail ${tally.fail} of ${tally.total} ${kit.BotKind.Scout.name()} ${waits} wait"
+        board_press(theme, mut v, label, kit.CORNER_CARD, Msg.Board(.OpenBot(kit.BotKind.Scout)))
+    })
+}
+
+/// The bubble with the pull request that waits for an answer, and the rule before a merge.
+priv fn board_answers(s: App, theme: kit.Theme, mut v: ui.View<Msg>, rx: f32, ry: f32) {
+    let t = theme.tone
+    let teal = kit.Role.tone(kit.Role.Teal, theme)
+    let rows = s.bot_rows(kit.BotKind.Replier)
+    let text: str = if rows.is_empty() { "No comment waits for you." } else { rows[0].title.clone() }
+    board_frame(mut v, "node-next", rx, ry, |mut v| {
+        let bubble = board_card(mut v, t.canvas, t.outline)
+        let clip = v.style(ui.Style { clip_children: true })
+        let ink = board_ink(mut v, kit.body_font(), t.ink)
+        v.col("face", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.col("bubble", ui.Box { style: bubble, w: .Fixed { pt: 188.0 }, h: .Fixed { pt: 72.0 }, pad: ui.Insets.xy(kit.SPACE_XL, kit.SPACE_LG) }, |mut v| {
+                v.col("two-lines", ui.Box { style: clip, w: .Fill, h: .Hug, max_h: 40.0 }, |mut v| {
+                    v.text_box("text", text, .Fill, .Hug, ink)
+                })
+            })
+        })
+        board_tail(mut v, t.canvas, t.outline)
+        board_press(theme, mut v, "Next to answer: ${text}", kit.CORNER_CARD, Msg.Board(.OpenBot(kit.BotKind.Replier)))
+        kit.help(mut v, "board-next-tip", text, theme)
+    })
+    let tally = s.tally()
+    board_frame(mut v, "node-rule", rx, ry, |mut v| {
+        let card = board_card(mut v, teal.tint, teal.stroke)
+        v.col("face", ui.Box { style: card, w: .Fill, h: .Fill, pad: ui.Insets.xy(kit.SPACE_XL, kit.SPACE_LG), gap: kit.SPACE_XS }, |mut v| {
+            v.describe_label("Before a merge")
+            let title = board_ink(mut v, kit.body_semibold_font(), t.ink)
+            let body = board_ink(mut v, kit.body_font(), t.ink)
+            v.text("title", "Before a merge", title)
+            let rules: [(str, str, u64)] = [("checks", "checks pass", tally.pass), ("answers", "comments are answered", tally.answered), ("conflicts", "no conflicts", tally.clean)]
+            for (key, name, done) in rules {
+                let all = done == tally.total
+                v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: kit.SPACE_MD, align: .Center }, |mut v| {
+                    kit.disc_mark(mut v, "mark", if all { teal.solid } else { t.third }, all, 16.0)
+                    v.text("text", "${done} of ${tally.total}: ${name}", body)
+                })
+            }
+        })
+    })
+    board_bot(s, theme, mut v, "node-replier", kit.BotKind.Replier, rx, ry, board_plural(s.bot_count(kit.BotKind.Replier), "waits", "wait"))
+}
+
+/// The commands that the card of the commands offers.
+priv fn board_skills(s: App) -> Vec<(str, Command)> {
+    let out: Vec<(str, Command)> = [("/sync", Command.Refresh)]
+    if s.can_write() {
+        out.push(("/new-pull-request", Command.NewPull))
+    }
+    if !s.edited_keys().is_empty() {
+        out.push(("/unsent-changes", Command.Edited))
+    }
+    out.push(("/show-keys", Command.Keys))
+    out
+}
+
+priv fn board_command(theme: kit.Theme, mut v: ui.View<Msg>, slash: str, command: Command, mark: ui.Color, ground: ui.Color) {
+    let t = theme.tone
+    v.stack("board${slash}", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 } }, |mut v| {
+        let hover = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(kit.veil(ground, t.ink, 0.06))
+            pressed_bg: .Some(kit.veil(ground, t.ink, 0.10))
+            radius: kit.CORNER_CHIP
+        })
+        v.button_box("press", "", .Fill, .Fill, hover, Msg.Board(.Run(command)))
+        v.describe_label(command.name())
+        kit.help(mut v, "board${slash}-tip", command.name(), theme)
+        v.row("words", ui.Box { w: .Fill, h: .Fill, gap: kit.SPACE_DENSE, align: .Center }, |mut v| {
+            let code = board_ink(mut v, kit.code_font(), t.ink)
+            kit.icon(mut v, "icon", kit.Glyph.Page, 16.0, mark)
+            v.text("slash", slash, code)
+        })
+    })
+}
+
+priv fn board_question(s: App, theme: kit.Theme, mut v: ui.View<Msg>, rx: f32, ry: f32) {
+    let t = theme.tone
+    let purple = kit.Role.tone(kit.Role.Purple, theme)
+    let green = kit.Role.tone(kit.Role.Green, theme)
+    board_frame(mut v, "node-skills", rx, ry, |mut v| {
+        let card = board_card(mut v, purple.tint, purple.stroke)
+        v.col("face", ui.Box { style: card, w: .Fill, h: .Fill, pad: ui.Insets.xy(kit.SPACE_XL, kit.SPACE_LG), gap: kit.SPACE_XS }, |mut v| {
+            v.describe_label("Commands")
+            let title = board_ink(mut v, kit.body_semibold_font(), t.ink)
+            v.text("title", "Commands", title)
+            let skills = board_skills(s)
+            for i in 0..skills.len() {
+                if i < 3 {
+                    let (slash, command) = skills[i].clone()
+                    board_command(theme, mut v, slash, command, purple.solid, purple.tint)
+                }
+            }
+        })
+    })
+    board_frame(mut v, "node-question", rx, ry, |mut v| {
+        board_diamond(mut v, t.canvas, t.ink)
+        v.col("words", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.describe_label("Does something need you?")
+            let ink = board_ink(mut v, kit.body_semibold_font(), t.ink)
+            v.text("first", "does something", ink)
+            v.text("second", "need you?", ink)
+        })
+    })
+    let decisions = s.decisions()
+    let first: Option<str> = if decisions.is_empty() { .None } else { .Some(row_id(decisions[0].1.clone())) }
+    let go = first.is_some()
+    // White on the solid green is below 4.5, so the pill takes the dark step of the hue.
+    let fill = if go { ui.Color.srgb(0x0Fu8, 0x7Au8, 0x4Cu8, 1.0) } else { t.lift }
+    board_frame(mut v, "node-open", rx, ry, |mut v| {
+        let pill = v.style(ui.Style { bg: .Some(fill), border_w: 1.0, border: .Some(if go { fill } else { t.hairline }), radius: kit.CORNER_PILL })
+        let ink = board_ink(mut v, kit.body_semibold_font(), if go { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) } else { t.second })
+        v.col("face", ui.Box { style: pill, w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            v.text("text", if go { "open it" } else { "all clear" }, ink)
+        })
+        if first is .Some(id) {
+            board_press(theme, mut v, "Open it: the next decision", kit.CORNER_PILL, Msg.Board(.Look(id.clone())))
+        }
+    })
+    let name: str = if s.accounts.is_empty() { "You" } else { s.accounts[0].display_name.clone() }
+    let done: u64 = 0
+    for group in s.dash.view.groups {
+        if group.kind == core.GroupKind.DoneToday {
+            done += group.rows.len()
+        }
+    }
+    board_frame(mut v, "node-you", rx, ry, |mut v| {
+        let ring = v.style(ui.Style { border_w: 1.5, border: .Some(t.ink), radius: kit.CORNER_PILL })
+        v.rect("ring", ui.Box { style: ring, w: .Fill, h: .Fill })
+        face_avatar(s, mut v, "face", name, 72.0, theme)
+    })
+    board_put(mut v, "board-you-words", rx + 411.0, ry + 823.0, |mut v| {
+        v.col("caption", ui.Box { w: .Fixed { pt: 242.0 }, h: .Hug }, |mut v| {
+            let strong = board_ink(mut v, kit.body_semibold_font(), t.ink)
+            let small = board_ink(mut v, kit.body_small_font(), t.second)
+            v.text("up", "You are up to date", strong)
+            v.text("done", "${done} done today", small)
+        })
+    })
+    let tags: [(str, str, f32, f32, ui.Color)] = [("board-yes", "yes", 492.0, 646.0, green.label), ("board-no", "no", 370.0, 774.0, t.ink), ("board-next", "next", 134.0, 384.0, t.second)]
+    for (key, text, x, y, ink) in tags {
+        board_put(mut v, key, rx + x, ry + y, |mut v| {
+            let st = board_ink(mut v, kit.body_medium_font(), ink)
+            v.text(key, text, st)
+        })
+    }
+}
+
+/// The cards of the world, drawn on a ground that starts `rx`, `ry` before the board.
+priv fn board_cards(s: App, theme: kit.Theme, mut v: ui.View<Msg>, rx: f32, ry: f32) {
+    let mine = s.tab_count(.Mine)
+    let asked = s.bot_count(kit.BotKind.Reviewer)
+    board_input(theme, mut v, "node-mine", rx, ry, board_plural(mine, "pull request of mine", "pull requests of mine"), Msg.Board(.OpenMine))
+    board_input(theme, mut v, "node-asked", rx, ry, board_plural(asked, "review for me", "reviews for me"), Msg.Board(.OpenBot(kit.BotKind.Reviewer)))
+    board_input(theme, mut v, "node-items", rx, ry, board_plural(s.in_scope, "work item", "work items"), Msg.Board(.Show(.Work)))
+    board_bot(s, theme, mut v, "node-sorter", kit.BotKind.Reviewer, rx, ry, board_plural(asked, "waits for you", "wait for you"))
+    board_verdict(s, theme, mut v, "node-ready", kit.BotKind.Lander, kit.Role.Green, rx, ry, "all checks pass")
+    board_verdict(s, theme, mut v, "node-blocked", kit.BotKind.Fixer, kit.Role.Red, rx, ry, "a failed check or a conflict")
+    board_checks(s, theme, mut v, rx, ry)
+    board_answers(s, theme, mut v, rx, ry)
+    board_question(s, theme, mut v, rx, ry)
+}
+
+/// What a key that the focused board takes does. `.None` leaves the key to the window.
+priv fn board_char(ch: u32, w: f32, h: f32) -> Option<BoardMsg> {
+    if ch == '+' || ch == '=' {
+        .Some(.Zoom { factor: BOARD_KEY_STEP, w, h })
+    } else if ch == '-' || ch == '_' {
+        .Some(.Zoom { factor: 1.0 / BOARD_KEY_STEP, w, h })
+    } else if ch == '0' {
+        .Some(.Fit)
+    } else {
+        .None
+    }
+}
+
+priv fn board_reply(move msg: Option<BoardMsg>) -> ui.Reply<Msg> {
+    match msg {
+        .Some(m) => .Send(Msg.Board(m)),
+        .None => .Pass,
+    }
+}
+
+/// The input of the pane: a drag pans, a double press fits, the wheel pans or zooms, and the keys zoom.
+priv fn board_input_of(zoom: BoardZoom, ev: ui.InputEvent) -> ui.Reply<Msg> {
+    let w = ev.rect.w
+    let h = ev.rect.h
+    match ev.kind {
+        .Down { button, clicks } => {
+            if !(button is .Left) {
+                .Pass
+            } else if clicks == 2 {
+                .Send(Msg.Board(.Fit))
+            } else {
+                .Send(Msg.Board(.Press { x: ev.x, y: ev.y, w, h }))
+            }
+        }
+        .Move => if zoom.pressed { .Send(Msg.Board(.Drag { x: ev.x, y: ev.y, w, h })) } else { .Pass },
+        .Up { .. } | .Cancel => if zoom.pressed { .Send(Msg.Board(.Release)) } else { .Pass },
+        // Cmd or Ctrl with the wheel zooms about the pointer. A plain wheel pans a board that overflows.
+        .Wheel { dx, dy, .. } => {
+            if (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.opt {
+                .Send(Msg.Board(.ZoomAt { factor: board_wheel_factor(dy), x: ev.x, y: ev.y, w, h }))
+            } else if zoom.overflows(w, h) {
+                .Send(Msg.Board(.Pan { dx: -dx, dy: -dy, w, h }))
+            } else {
+                .Pass
+            }
+        }
+        .Text { text } => {
+            match text {
+                "+" => board_reply(board_char('+', w, h)),
+                "=" => board_reply(board_char('=', w, h)),
+                "-" => board_reply(board_char('-', w, h)),
+                "_" => board_reply(board_char('_', w, h)),
+                "0" => board_reply(board_char('0', w, h)),
+                _ => .Pass,
+            }
+        }
+        // The board takes 0 with or without Cmd. Cmd+0 stays "All projects" on every screen.
+        .Key { key, .. } => {
+            if ev.mods.opt {
+                .Pass
+            } else {
+                match key {
+                    .Char { ch } => if ev.mods.cmd && ch == '0' {
+                        .Send(Msg.Board(.Everywhere))
+                    } else {
+                        board_reply(board_char(ch, w, h))
+                    },
+                    _ => .Pass,
+                }
+            }
+        }
+        _ => .Pass,
+    }
+}
+
+/// How far the dotted ground starts before the board, on one axis of a pane of `size` points.
+priv fn board_edge(size: f32, world: f32) -> f32 {
+    let reach = std.f32.max((size / BOARD_MIN_SCALE - world) / 2.0, 0.0) + 4.0 * kit.DOT_PITCH
+    (reach / kit.DOT_PITCH).ceil() * kit.DOT_PITCH
+}
+
+/// The pane of the board, `w` by `h` points, with the world at the place and the scale of the zoom.
+pub fn board_canvas(s: App, theme: kit.Theme, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let t = theme.tone
+    let zoom = s.zoom
+    let at = zoom.place(w, h)
+    // The dots reach past the cards so that they fill the pane.
+    let rx = board_edge(w, BOARD_WORLD_W)
+    let ry = board_edge(h, BOARD_WORLD_H)
+    let size = ui.Size { w: BOARD_WORLD_W + 2.0 * rx, h: BOARD_WORLD_H + 2.0 * ry }
+    // The world sits in the middle of the pane and grows about its middle. A pan moves that middle.
+    let pad = ui.Insets {
+        left: std.f32.max(2.0 * at.x, 0.0)
+        right: std.f32.max(-2.0 * at.x, 0.0)
+        top: std.f32.max(2.0 * at.y, 0.0)
+        bottom: std.f32.max(-2.0 * at.y, 0.0)
+    }
+    let pane = v.style(ui.Style { clip_children: true })
+    let scaled = v.style(ui.Style { scale: at.scale, anchor_x: 0.5, anchor_y: 0.5 })
+    v.col("board-canvas", ui.Box { style: pane, w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center, pad }, |mut v| {
+        v.describe_label("Board: the way of a pull request. Plus and minus zoom, 0 fits")
+        v.stack("board-world", ui.Box { style: scaled, w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }, |mut v| {
+            let left = w / 2.0 + at.x - size.w * at.scale / 2.0
+            let top = h / 2.0 + at.y - size.h * at.scale / 2.0
+            board_dots(mut v, size, kit.veil(t.canvas, t.ink, if theme.dark { 0.20 } else { 0.16 }), -left / at.scale, -top / at.scale, (w - left) / at.scale, (h - top) / at.scale)
+            board_cards(s, theme, mut v, rx, ry)
+            let inks = BoardInks {
+                ink: t.ink
+                red: kit.Role.tone(kit.Role.Red, theme).solid
+                green: kit.Role.tone(kit.Role.Green, theme).solid
+                purple: kit.Role.tone(kit.Role.Purple, theme).solid
+            }
+            board_links(mut v, size, rx, ry, inks)
+        })
+    })
+    // The toolkit has no grab cursor, so the pane keeps the default one.
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> { board_input_of(zoom, ev) })
+}

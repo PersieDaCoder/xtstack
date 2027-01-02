@@ -1,0 +1,656 @@
+/// The logic of each case, tested through the App methods and the `Tx`. What only a screen can show (texts, disabled
+/// controls, the focus of a list) waits for the Rune views.
+namespace gui
+
+/// 2026-12-25T09:00:00Z, the fixed clock of the demo. `App.review_expired` compares the time of a review with it.
+const RBW_NOW: i64 = 1798189200000
+
+/// The demo with an edited item, open on its screen.
+priv fn rbw_open_edited() -> (App, Tx, u64) needs { std.sys.Clock } {
+    let (app, tx) = (App.demo(), rbw_tx())
+    let index = rbw_edit(mut app, mut tx)
+    app.open_item(index, mut tx)
+    (app, tx, index)
+}
+
+priv fn rbw_tx() -> Tx { Tx { now: RBW_NOW } }
+
+/// A window with the demo data and no host.
+priv fn rbw_live() -> App {
+    let app = App.empty(.Live, today())
+    let tx = rbw_tx()
+    app.screen = .Work
+    app.receive(snapshot(), mut tx)
+    app
+}
+
+priv fn rbw_key(key: ui.KeyIn) -> KeyPress { KeyPress { key } }
+
+priv fn rbw_char(ch: u32) -> KeyPress { KeyPress { key: .Char { ch } } }
+
+priv fn rbw_cmd(key: ui.KeyIn) -> KeyPress { KeyPress { key, mods: ui.Mods { cmd: true } } }
+
+priv fn rbw_cmd_char(ch: u32) -> KeyPress { rbw_cmd(.Char { ch }) }
+
+/// Cmd+Enter: the confirm of the dialog or the screen in front.
+priv fn rbw_confirm(mut app: App, mut tx: Tx) { let _ = app.on_key(rbw_cmd(.Enter), mut tx) }
+
+/// The Rust scene step `select`: the first active item with this kind of description. Gives its index.
+priv fn rbw_select(mut app: App, kind: kit.HtmlFidelity, mut tx: Tx) -> u64 {
+    for index in app.visible.clone() {
+        let html = app.items[index].description_html.clone()
+        if app.items[index].state == "Active" && kit.html_fidelity(html, core.html_round_trip_safe(html)) == kind {
+            app.select_item(index, mut tx)
+            return index
+        }
+    }
+    assert false
+}
+
+/// The Rust scene step `edited`: state New, six hours left and a new line in the description. Gives the index.
+priv fn rbw_edit(mut app: App, mut tx: Tx) -> u64 {
+    let index = rbw_select(mut app, .Editable, mut tx)
+    let .Some(draft) = app.draft.clone() else { assert false }
+    let next = draft
+    next.state = "New"
+    next.remaining = field_of("6")
+    let html = "${next.description.html()}<div>DEMO: keep the filter too.</div>"
+    next.description.set(html)
+    app.draft = .Some(next)
+    index
+}
+
+/// The Rust scene step `conflict`: the server has a newer revision of the selected item.
+priv fn rbw_newer(mut app: App, index: u64) {
+    let server = app.items[index].clone()
+    server.rev += 1
+    server.title = "${server.title} and tablets"
+    server.remaining_work = core.Hours.new(9.0)
+    app.server.insert(app.item_key(index), server)
+}
+
+priv fn rbw_change(changes: [Change], field: str) -> Change {
+    for change in changes {
+        if change.field == field { return change.clone() }
+    }
+    assert false
+}
+
+priv fn rbw_type_id(mut app: App, text: str) {
+    let .Some(dialog) = app.delete.take() else { assert false }
+    let next = dialog
+    next.typed = field_of(text)
+    app.delete = .Some(next)
+}
+
+priv fn rbw_notice_says(app: App, text: str) -> bool {
+    match app.notice {
+        .Some(notice) => notice.contains(text),
+        .None => false,
+    }
+}
+
+/// Every item that the app asked the host for.
+priv fn rbw_asked(tx: Tx) -> Vec<core.ItemRef> {
+    let out: Vec<core.ItemRef> = []
+    for effect in tx.effects {
+        if effect is .Item(wanted) { out.push(wanted.clone()) }
+    }
+    out
+}
+
+/// Answers the last item that the app asked for, with the demo detail of it.
+priv fn rbw_answer(mut app: App, mut tx: Tx) {
+    let asked = rbw_asked(tx)
+    let wanted = asked[asked.len() - 1].clone()
+    let .Some(index) = app.index_of(key_of(wanted.org, wanted.id)) else { assert false }
+    let got = item_detail(app.items, app.items[index])
+    app.receive_item(wanted.org, wanted.id, .Ok(got), mut tx)
+}
+
+/// The Rust scene step `open`: the first pull request of the inbox, on its files. Gives its key.
+priv fn rbw_open_pr(mut app: App, mut tx: Tx) -> str {
+    app.go(.PrList, mut tx)
+    let key = app.pr_key(app.pr_visible[0])
+    app.open_pr_key(key, mut tx)
+    app.show_page(.Files, mut tx)
+    key
+}
+
+priv fn rbw_line(path: str) -> Target { .Lines(LineRange { path: path.clone(), side: .New, first: 20, last: 20 }) }
+
+/// The Rust scene step `drafted`: two draft comments and a vote.
+priv fn rbw_drafted(mut app: App, mut tx: Tx) {
+    let _ = rbw_open_pr(mut app, mut tx)
+    let .Some(read) = app.detail.clone() else { assert false }
+    let (one, two) = (read.files[0].path.clone(), read.files[1].path.clone())
+    app.drafts = [
+        DraftComment { id: 1, target: rbw_line(one), path: one, line: .Some(20), body: "DEMO: is this limit right?" },
+        DraftComment { id: 2, target: .Reply(1), path: two, line: .Some(20), body: "DEMO: thanks, that works for me." },
+    ]
+    app.vote = .ApprovedWithSuggestions
+}
+
+priv fn rbw_write_comment(mut app: App, text: str) {
+    let .Some(compose) = app.compose.take() else { assert false }
+    let next = compose
+    next.body = field_of(text)
+    app.compose = .Some(next)
+}
+
+test "delete needs the typed id" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let index = rbw_select(mut app, .Editable, mut tx)
+        let (key, id, before) = (app.item_key(index), app.items[index].id, app.visible.len())
+        app.open_delete(mut tx)
+        let .Some(dialog) = app.delete.clone() else { assert false }
+        assert dialog.item == key
+        assert !app.can_delete()
+        rbw_type_id(mut app, "999")
+        assert !app.can_delete()
+        let _ = app.on_key(rbw_key(.Enter), mut tx)
+        rbw_confirm(mut app, mut tx)
+        app.confirm_delete(mut tx)
+        assert app.visible.len() == before && app.delete.is_some()
+        rbw_type_id(mut app, "$id")
+        assert app.can_delete()
+        let _ = app.on_key(rbw_key(.Enter), mut tx)
+        // Plain Enter must not delete.
+        assert app.visible.len() == before
+        app.confirm_delete(mut tx)
+        assert app.visible.len() == before - 1 && app.deleted.contains(key)
+        assert rbw_notice_says(app, "nothing was sent")
+    }
+}
+
+test "a write needs the review step" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let index = rbw_select(mut app, .Editable, mut tx)
+        let before = app.items[index].clone()
+        assert !app.can_review()
+        let .Some(draft) = app.draft.clone() else { assert false }
+        let next = draft
+        next.state = "New"
+        next.remaining = field_of("6")
+        app.draft = .Some(next)
+        assert app.items[index] == before && app.can_review()
+        app.open_review(mut tx)
+        assert app.items[index] == before
+        let .Some(old_hours) = before.remaining_work else { assert false }
+        let .Some(review) = app.review.clone() else { assert false }
+        assert review.changes == [
+            Change { field: "State", old: "Active", new: "New", server: .None, mine: true },
+            Change { field: "Remaining", old: old_hours.show(), new: "6", server: .None, mine: true },
+        ]
+        assert app.writes_as(before.org, before.project, false) == .Some(before.account.clone())
+        app.close_review(mut tx)
+        assert app.items[index] == before && app.review.is_none()
+        rbw_confirm(mut app, mut tx)
+        assert app.review.is_some()
+        rbw_confirm(mut app, mut tx)
+        assert app.review.is_none()
+        let after = app.items[index].clone()
+        assert after.state == "New" && after.remaining_work == core.Hours.parse("6") && after.rev == before.rev + 1
+        assert rbw_notice_says(app, "nothing was sent")
+    }
+}
+
+test "an old review must be built again" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let index = rbw_edit(mut app, mut tx)
+        let before = app.items[index].clone()
+        app.open_review(mut tx)
+        assert !app.review_expired()
+        app.skew = (15 * 60 + 1) * 1000
+        assert app.review_expired()
+        rbw_confirm(mut app, mut tx)
+        assert app.items[index] == before && app.review.is_some()
+        app.open_review(mut tx)
+        assert app.review.is_some() && !app.review_expired()
+    }
+}
+
+test "a stale update writes nothing and keeps the draft" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let index = rbw_edit(mut app, mut tx)
+        rbw_newer(mut app, index)
+        app.open_review(mut tx)
+        app.confirm_review(mut tx)
+        let rev = app.items[index].rev
+        let .Some(review) = app.review.clone() else { assert false }
+        assert review.conflict == .Some(rev + 1)
+        let hours = rbw_change(review.changes, "Remaining")
+        assert hours.server == .Some("9") && hours.new == "6"
+        let .Some(draft) = app.draft.clone() else { assert false }
+        assert draft.remaining.value == "6"
+        rbw_confirm(mut app, mut tx)
+        assert app.items[index].rev == rev
+        app.rebase_review(mut tx)
+        assert app.items[index].rev == rev + 1
+        let .Some(again) = app.review.clone() else { assert false }
+        assert rbw_change(again.changes, "Remaining") == Change { field: "Remaining", old: "9", new: "6", server: .None, mine: true }
+        assert again.conflict.is_none() && !app.review_expired()
+    }
+}
+
+test "a locked part goes back byte for byte" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let index = rbw_select(mut app, .Table, mut tx)
+        let old = app.items[index].description_html.clone()
+        let (from, to): (Option<u64>, Option<u64>) = (try old.find("<table"), try old.find("</table>"))
+        let (.Some(a), .Some(b)) = (from, to) else { assert false }
+        let table = old[a..b + 8].clone()
+        let .Some(draft) = app.draft.clone() else { assert false }
+        let .Some(piece) = draft.description.first_piece() else { assert false }
+        app.pad_store(.Body(.Description, piece), field_of("New words"))
+        let .Some(changed) = app.draft.clone() else { assert false }
+        let html = changed.description.html()
+        assert html.contains("New words") && html.contains(table) && !html.contains("Staff need this")
+        assert app.pending().len() == 1
+    }
+}
+
+test "an id in several orgs shows every match" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        app.search = field_of("1234")
+        app.refilter(mut tx)
+        let orgs: Vec<str> = app.visible.map({ i => app.items[i].org.clone() })
+        assert orgs == ["north-demo", "river-demo", "summit-demo"]
+        assert app.selected == .None
+        app.search = field_of("https://dev.azure.com/river-demo/Lantern/_workitems/edit/1234")
+        app.refilter(mut tx)
+        assert app.visible.len() == 1
+    }
+}
+
+test "filter choices narrow the list" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        app.toggle_filter(.Org, app.choices(.Org)[1], mut tx)
+        assert app.visible.all({ i => app.items[i].org == "river-demo" })
+        let state = app.choices(.State)[0].clone()
+        app.toggle_filter(.State, state, mut tx)
+        assert !app.visible.is_empty() && app.visible.all({ i => app.items[i].state == state })
+        app.clear_filters(mut tx)
+        assert app.visible.len() == ITEM_COUNT
+    }
+}
+
+test "split and unified switch" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let _ = rbw_open_pr(mut app, mut tx)
+        assert app.diff.files.len() == FILE_COUNT
+        assert app.diff.mode == .Unified
+        app.set_split(true, mut tx)
+        assert app.diff.mode == .Split
+        app.set_split(false, mut tx)
+        assert app.diff.mode == .Unified
+    }
+}
+
+test "a comment goes into the local draft" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let _ = rbw_open_pr(mut app, mut tx)
+        assert app.screen == .PrReview && !app.has_review()
+        app.start_compose(rbw_line(app.diff.files[0].path), mut tx)
+        assert app.compose.is_some()
+        rbw_write_comment(mut app, "Check this")
+        rbw_confirm(mut app, mut tx)
+        assert app.drafts.len() == 1 && app.drafts[0].body == "Check this"
+        assert app.drafts[0].line.is_some() && !app.drafts[0].path.is_empty()
+        assert app.pulls.page == .Overview && app.compose.is_none()
+    }
+}
+
+test "submit names the account and sends nothing" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        rbw_drafted(mut app, mut tx)
+        app.set_vote(.Waiting, mut tx)
+        assert app.vote == .Waiting
+        rbw_confirm(mut app, mut tx)
+        assert app.submit == .Some(.Confirm)
+        let .Some(pr) = app.open_pr.clone() else { assert false }
+        assert app.writes_as(pr.org, pr.project, true) == .Some("robin.demo@example.com")
+        assert vote_label(app.old_vote()) == "No vote" && vote_label(app.vote) == "Waiting for author"
+        assert app.drafts.len() == 2
+        app.confirm_submit(mut tx)
+        assert app.drafts.is_empty() && app.submit.is_none()
+        assert rbw_notice_says(app, "nothing was sent")
+    }
+}
+
+test "a new push stops the submit and keeps the draft" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        rbw_drafted(mut app, mut tx)
+        app.pushed = [0, 1]
+        app.open_submit(mut tx)
+        app.confirm_submit(mut tx)
+        assert app.submit is .Some(.NewPush(_))
+        assert app.drafts.len() == 2
+        rbw_confirm(mut app, mut tx)
+        assert app.drafts.len() == 2 && app.submit is .Some(.NewPush(_))
+        app.close_submit(mut tx)
+        assert app.drafts.len() == 2 && app.submit.is_none()
+    }
+}
+
+test "a reply joins the draft" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let _ = rbw_open_pr(mut app, mut tx)
+        app.show_page(.Overview, mut tx)
+        let said = false
+        for thread in app.threads {
+            if thread.id == 1 { said = thread.comments.any({ c => c.body.contains("I will move it") }) }
+        }
+        assert said
+        app.start_compose(.Reply(1), mut tx)
+        rbw_write_comment(mut app, "Thanks")
+        app.add_to_draft(mut tx)
+        assert app.drafts.len() == 1
+        assert app.drafts[0].target == .Reply(1) && app.drafts[0].body == "Thanks"
+    }
+}
+
+test "several errors keep the row count and open as a list" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        scene_failed(mut app, mut tx)
+        assert app.visible.len() == 10000 && app.in_scope == 10000
+        let troubles = app.troubles()
+        assert troubles.len() == 3
+        assert troubles.any({ t => t.details.any({ d => d.contains("no Code scope") }) })
+        app.show_errors = true
+        rbw_confirm(mut app, mut tx)
+        assert app.review.is_none()
+    }
+}
+
+test "a file can be marked read" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let _ = rbw_open_pr(mut app, mut tx)
+        app.read_on(0, mut tx)
+        assert app.reviewed.len() == 1 && app.diff.files.len() == 300
+    }
+}
+
+test "inbox tabs hold different pull requests" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        app.go(.PrList, mut tx)
+        let mine = app.pr_visible.clone()
+        assert !mine.is_empty() && mine.all({ i => app.prs[i].status == .Active && app.holds_mine(app.prs[i]) })
+        app.set_tab(.Active, mut tx)
+        let active = app.pr_visible.clone()
+        assert active.len() > mine.len() && active.all({ i => app.prs[i].status == .Active })
+        app.set_tab(.Completed, mut tx)
+        assert !app.pr_visible.is_empty()
+        assert app.pr_visible.all({ i => app.prs[i].status == .Completed })
+        assert app.pr_visible.all({ i => !active.contains(i) })
+    }
+}
+
+test "keys switch screens and find" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        assert app.on_key(rbw_cmd_char('3'), mut tx) && app.screen == .PrList
+        assert app.on_key(rbw_cmd_char('2'), mut tx) && app.screen == .Work
+        tx.window = []
+        assert app.on_key(rbw_char('/'), mut tx)
+        assert tx.window.any({ act => act is .Focus("search") })
+        app.search = field_of("room picker")
+        app.refilter(mut tx)
+        assert app.visible.len() < 10000 && !app.visible.is_empty()
+    }
+}
+
+test "live mode cannot write" {
+    let (app, tx) = (rbw_live(), rbw_tx())
+    app.select_item(app.visible[0], mut tx)
+    let .Some(draft) = app.draft.clone() else { assert false }
+    let next = draft
+    next.state = "Changed"
+    app.draft = .Some(next)
+    assert !app.can_review() && !app.can_write() && !app.pending().is_empty()
+    rbw_confirm(mut app, mut tx)
+    app.open_review(mut tx)
+    app.open_delete(mut tx)
+    app.confirm_review(mut tx)
+    app.confirm_delete(mut tx)
+    app.open_submit(mut tx)
+    app.confirm_submit(mut tx)
+    assert app.review.is_none() && app.delete.is_none() && app.submit.is_none() && app.deleted.is_empty()
+    for effect in tx.effects { assert !(effect is .Write { .. }) }
+}
+
+test "links go to Azure DevOps only" {
+    let item = work_items()[0].clone()
+    item.org = "evil.example/?"
+    item.project = "A B"
+    assert item_url(item) == "https://dev.azure.com/evil.example%2F%3F/A%20B/_workitems/edit/${item.id}"
+    assert parse_target("https://example.com/river-demo/_workitems/edit/5") is .None
+}
+
+test "demo data is fixed" {
+    let (a, b) = (snapshot(), snapshot())
+    assert a == b
+    assert a.work_items.len() == ITEM_COUNT
+    assert a.work_items.all({ w => w.org.ends_with("-demo") && w.description_html.contains("DEMO") })
+}
+
+test "the project switcher keeps its project across screens" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        assert app.on_key(rbw_cmd_char('p'), mut tx) && app.switcher.open
+        let ids: Vec<str> = app.projects.map({ p => p.id() })
+        assert ids == ["north-demo/Orchard", "river-demo/Lantern", "summit-demo/Compass"]
+        assert app.projects.all({ p => p.accounts == ["alex.demo@example.com", "robin.demo@example.com"] })
+        app.choose_project("river-demo/Lantern", mut tx)
+        let .Some(now) = app.current_project() else { assert false }
+        assert now.id() == "river-demo/Lantern" && !app.switcher.open
+        assert app.visible.len() == 3333 && app.in_scope == 3333
+        assert app.visible.all({ i => app.items[i].org == "river-demo" })
+        assert app.on_key(rbw_cmd_char('3'), mut tx)
+        assert !app.pr_visible.is_empty() && app.pr_visible.all({ i => app.prs[i].org == "river-demo" })
+        assert app.project.is_some()
+        app.choose_project(ALL_PROJECTS, mut tx)
+        assert app.project == .None && app.visible.len() == ITEM_COUNT
+    }
+}
+
+/// The Rust case also comes back to the item and finds its draft: `App.tabs_wake_view` does not restore it yet.
+test "a project switch drops what does not fit" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let _ = rbw_edit(mut app, mut tx)
+        app.set_filter(.Org, .Some("summit-demo"), mut tx)
+        app.choose_project("river-demo/Lantern", mut tx)
+        assert app.selected.is_none() && app.filters.is_empty() && !app.visible.is_empty()
+    }
+}
+
+test "a project without a match can search all projects" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        app.choose_project("river-demo/Lantern", mut tx)
+        app.search = field_of("summit words")
+        app.refilter(mut tx)
+        assert app.visible.is_empty()
+        app.search_everywhere(mut tx)
+        assert app.project.is_none()
+    }
+}
+
+test "the item screen steps through the list and Escape returns to the same row" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        assert app.listed_at(60) == .Some(60)
+        app.select_item(60, mut tx)
+        app.open_item(60, mut tx)
+        assert app.screen == .Item && app.selected_index() == .Some(60)
+        let steps: Vec<u32> = ['j', 'j', 'k']
+        for ch in steps { assert app.on_key(rbw_char(ch), mut tx) }
+        assert app.selected_index() == .Some(61)
+        tx.window = []
+        assert app.on_key(rbw_key(.Escape), mut tx)
+        assert app.screen == .Work && app.selected_index() == .Some(61)
+        let row = app.item_key(61)
+        assert tx.window.any({ act => act is .Reveal(key) && key == row })
+        assert tx.window.any({ act => act is .Focus("work-rows") })
+    }
+}
+
+test "an item opens from its key and goes back to the list" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        app.open_item_key(app.item_key(3), mut tx)
+        assert app.screen == .Item && app.selected_index() == .Some(3)
+        app.go_back(mut tx)
+        assert app.screen == .Work
+        app.open_item_key(app.item_key(3), mut tx)
+        assert app.screen == .Item
+    }
+}
+
+test "parent and children open on the same screen and lead back" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        app.item_loader = true
+        let start = rbw_select(mut app, .Editable, mut tx)
+        app.open_item(start, mut tx)
+        rbw_answer(mut app, mut tx)
+        let .Some(first) = app.details.lookup(app.item_key(start)) else { assert false }
+        let child = first.children[0].clone()
+        app.follow(child, mut tx)
+        rbw_answer(mut app, mut tx)
+        let .Some(at) = app.selected_index() else { assert false }
+        assert app.screen == .Item && app.items[at].id == child.id
+        let .Some(second) = app.details.lookup(app.item_key(at)) else { assert false }
+        let .Some(parent) = second.parent.clone() else { assert false }
+        assert parent.id == app.items[start].id
+        app.follow(parent, mut tx)
+        assert app.selected_index() == .Some(start)
+        assert app.on_key(rbw_cmd_char('['), mut tx)
+        assert app.selected_index() == .Some(at)
+        assert app.on_key(rbw_key(.Escape), mut tx)
+        assert app.screen == .Item && app.selected_index() == .Some(start)
+        assert app.on_key(rbw_key(.Escape), mut tx)
+        assert app.screen == .Work && app.selected_index() == .Some(start)
+    }
+}
+
+test "review and typed delete work on the item screen" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx, index) = rbw_open_edited()
+        let (key, before) = (app.item_key(index), app.items[index].clone())
+        app.open_review(mut tx)
+        assert app.review.is_some() && app.items[index] == before
+        app.close_review(mut tx)
+        assert app.review.is_none() && app.screen == .Item
+        rbw_confirm(mut app, mut tx)
+        rbw_confirm(mut app, mut tx)
+        assert app.items[index].rev == before.rev + 1 && app.screen == .Item
+        app.open_delete(mut tx)
+        assert app.delete.is_some() && !app.can_delete()
+        rbw_type_id(mut app, "${before.id}")
+        app.confirm_delete(mut tx)
+        assert app.deleted.contains(key) && app.screen == .Work
+        assert rbw_notice_says(app, "nothing was sent")
+    }
+}
+
+test "a pull request link opens the review and Work returns to the item" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        app.item_loader = true
+        let index = rbw_select(mut app, .Editable, mut tx)
+        app.open_item(index, mut tx)
+        rbw_answer(mut app, mut tx)
+        let .Some(read) = app.details.lookup(app.item_key(index)) else { assert false }
+        let found: Option<u32> = .None
+        for link in read.links {
+            if link.target is .PullRequest { id, .. } && found.is_none() { found = .Some(id) }
+        }
+        let .Some(id) = found else { assert false }
+        let .Some(at) = app.known_pr(app.items[index].org, id) else { assert false }
+        app.open_pr_key(app.pr_key(at), mut tx)
+        assert app.screen == .PrReview
+        assert app.on_key(rbw_cmd_char('2'), mut tx)
+        assert app.screen == .Item && app.selected_index() == .Some(index)
+        assert app.on_key(rbw_cmd_char('2'), mut tx)
+        assert app.screen == .Work
+    }
+}
+
+test "live items load once and a child outside the list opens" {
+    let (app, tx) = (rbw_live(), rbw_tx())
+    app.item_loader = true
+    app.open_item(5, mut tx)
+    app.load_item(5, mut tx)
+    assert rbw_asked(tx).len() == 1 && app.item_loading.contains(app.item_key(5))
+    let read = item_detail(app.items, app.items[5])
+    read.item.title = "Newer title"
+    read.children[0].id = 990000
+    let child = read.children[0].clone()
+    let (org, id) = (read.item.org.clone(), read.item.id)
+    app.receive_item(org, id, .Ok(read), mut tx)
+    assert app.items[5].title == "Newer title" && !app.item_loading.contains(app.item_key(5))
+    app.follow(child, mut tx)
+    let asked = rbw_asked(tx)
+    assert asked.len() == 2 && asked[1].id == 990000
+    assert app.visible.len() == ITEM_COUNT
+    app.receive_item(asked[1].org, 990000, .Err("403 from the server"), mut tx)
+    assert app.item_errors.lookup(key_of(asked[1].org, 990000)) == .Some("403 from the server")
+}
+
+test "a late reply never replaces an edit" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx, index) = rbw_open_edited()
+        let before = app.items[index].clone()
+        let read = item_detail(app.items, before)
+        read.item.title = "From the server"
+        app.receive_item(before.org, before.id, .Ok(read), mut tx)
+        assert app.items[index] == before
+        assert app.pending().len() == 3
+    }
+}
+
+test "a cleared value still counts as my change in a conflict" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let index = rbw_edit(mut app, mut tx)
+        let server = app.items[index].clone()
+        server.rev += 1
+        server.remaining_work = core.Hours.parse("9")
+        app.server.insert(app.item_key(index), server)
+        let .Some(draft) = app.draft.clone() else { assert false }
+        let next = draft
+        next.remaining = field_of("")
+        app.draft = .Some(next)
+        app.open_review(mut tx)
+        app.confirm_review(mut tx)
+        let .Some(review) = app.review.clone() else { assert false }
+        assert rbw_change(review.changes, "Remaining") == Change { field: "Remaining", old: "8", new: "", server: .Some("9"), mine: true }
+    }
+}
+
+test "a shortcut on the inbox never opens a hidden item review" {
+    provide { std.sys.Clock.Fixed } {
+        let (app, tx) = (App.demo(), rbw_tx())
+        let _ = rbw_edit(mut app, mut tx)
+        assert app.on_key(rbw_cmd_char('3'), mut tx)
+        rbw_confirm(mut app, mut tx)
+        assert app.review.is_none()
+    }
+}

@@ -1,0 +1,458 @@
+namespace github
+
+// The item writes of the GitHub connector, from `github_write_tests.blood`. The pull request writes are not here:
+// another agent ports them. Each test answers from the fake web of `github_fake_web_tests.blood`.
+
+priv const WR_REV: u32 = 1767607200
+
+priv fn wr_json(text: str) -> std.json.Value {
+    let v: Option<std.json.Value> = try std.json.Value.parse(text)
+    v ?? std.json.Value.Null
+}
+
+/// A sent request: the method, the path, and the body.
+priv fn wr_change(r: core.HttpRequest) -> (core.Method, str, std.json.Value) {
+    let path = r.url.replace("https://api.github.com", "").replace("/repos/acme/rocket", "")
+    let body = match r.body.clone() {
+        .Some(b) => wr_json(std.text.from_utf8_slice(b.view_of()) ?? ""),
+        .None => std.json.Value.Null,
+    }
+    (r.method, path, body)
+}
+
+/// The requests that change something. GraphQL is not a change.
+priv fn wr_sent(asked: [core.HttpRequest]) -> Vec<(core.Method, str, std.json.Value)> {
+    asked.to_vec().filter({ r => r.method != core.Method.Get && !r.url.contains("/graphql") }).map({ r => wr_change(r) })
+}
+
+/// The JSON as text with the members sorted, so that the order of the members does not count.
+priv fn wr_canon(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            let k: u64 = 0
+            while k < keys.len() {
+                parts.push("${keys[k]}=${wr_canon(values[k].clone())}")
+                k += 1
+            }
+            parts.sort()
+            "{${std.text.join(parts, ",")}}"
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            let k: u64 = 0
+            while k < items.len() {
+                parts.push(wr_canon(items[k].clone()))
+                k += 1
+            }
+            "[${std.text.join(parts, ",")}]"
+        }
+        other => std.json.encode(other),
+    }
+}
+
+/// Whether two JSON values are the same, whatever the order of their members.
+priv fn wr_same(a: std.json.Value, b: std.json.Value) -> bool { wr_canon(a) == wr_canon(b) }
+
+priv fn wr_person(login: str) -> core.Person {
+    core.Person { id: login.clone(), name: login.clone(), unique: login.clone() }
+}
+
+priv fn wr_patch(move edits: Vec<core.FieldEdit>, move links: Vec<core.LinkEdit>) -> core.ItemPatch {
+    core.ItemPatch { place: fx_place(), id: 7, rev: WR_REV, edits: edits, links: links }
+}
+
+priv fn wr_spot() -> core.Spot {
+    core.Spot { place: fx_place(), id: 7 }
+}
+
+priv fn wr_new(kind: str, move edits: Vec<core.FieldEdit>) -> core.NewItem {
+    core.NewItem { kind: kind.clone(), title: "Land", description: "<p>Do <b>it</b></p>", edits: edits, parent: .None, links: [] }
+}
+
+priv fn wr_milestones() -> str {
+    fx_list([
+        fx_obj([("number", "1"), ("title", fx_s("v3")), ("state", fx_s("closed")), ("created_at", fx_s("2025-01-01T00:00:00Z"))]),
+        fx_obj([("number", "4"), ("title", fx_s("v3")), ("state", fx_s("open")), ("created_at", fx_s("2026-01-01T00:00:00Z"))]),
+    ])
+}
+
+test "an edit is one request with the words of github" {
+    let saved = fx_merge([("title", fx_s("Soar")), ("state", fx_s("closed")), ("state_reason", fx_s("completed")), ("assignees", fx_q("[{'login': 'bob'}]")), ("labels", fx_q("[{'name': 'bug'}, {'name': 'new'}]")), ("milestone", fx_q("{'number': 4, 'title': 'v3'}")), ("updated_at", fx_s("2026-01-06T00:00:00Z"))], [])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [("assignees", fx_q("[{'login': 'ana'}, {'login': 'cleo'}]"))])))
+    routes.push(fx_get("/milestones", wr_milestones()))
+    routes.push(fx_on(core.Method.Patch, "/issues/7", fx_issue(7, "Soar", saved), 200))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = []
+        edits.push(core.FieldEdit.text(core.FIELD_TITLE, "Soar"))
+        edits.push(core.FieldEdit.text(core.FIELD_STATE, "Closed"))
+        edits.push(core.FieldEdit.assignee(.Some(wr_person("bob"))))
+        edits.push(core.FieldEdit.text(core.FIELD_ITERATION, "v3"))
+        edits.push(core.FieldEdit.tags(["bug", "new"]))
+        edits.push(core.FieldEdit.html(core.FIELD_DESCRIPTION, "<p>New <b>words</b></p>"))
+        edits.push(core.FieldEdit.text(core.FIELD_AREA, "rocket"))
+        let receipt = gh_update(fx_found(), wr_patch(edits, []))?
+        let .Item { item, notes } = receipt else { assert false; return }
+        assert item.title == "Soar" && item.state == "Closed" && item.iteration == "v3"
+        assert notes.is_empty()
+        let sent = wr_sent(GhAsked.asked())
+        assert sent.len() == 1
+        assert sent[0].0 == core.Method.Patch && sent[0].1 == "/issues/7"
+        assert wr_same(sent[0].2.clone(), wr_json(fx_q("{'title': 'Soar', 'state': 'closed', 'state_reason': 'completed', 'assignees': ['cleo', 'bob'], 'milestone': 4, 'labels': ['bug', 'new'], 'body': 'New **words**'}")))
+    }
+}
+
+test "an edit of an old revision writes nothing" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Theirs", [("updated_at", fx_s("2026-01-05T10:00:01Z"))])))
+    routes.push(fx_get("/issues/7/timeline", fx_list([fx_q("{'event': 'renamed', 'actor': {'login': 'bob'}, 'created_at': '2026-01-05T10:00:01Z'}")])))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Mine")]
+        let r = try gh_update(fx_found(), wr_patch(edits, []))
+        let .Err(core.WriteError.Stale(stale)) = r else { assert false; return }
+        assert stale.by.name == "bob" && stale.server.title == "Theirs" && stale.server.rev == WR_REV + 1
+        assert stale.changes[0].now == "Theirs" && stale.changes[0].mine == .Some("Mine")
+        assert wr_sent(GhAsked.asked()).is_empty()
+    }
+}
+
+test "an edit that changes nothing is not sent" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = []
+        edits.push(core.FieldEdit.text(core.FIELD_TITLE, "Fly"))
+        edits.push(core.FieldEdit.tags(["urgent", "BUG"]))
+        edits.push(core.FieldEdit.html(core.FIELD_DESCRIPTION, "<p>Old <strong>words</strong></p>"))
+        let receipt = gh_update(fx_found(), wr_patch(edits, []))?
+        let .Item { notes, .. } = receipt else { assert false; return }
+        assert notes.len() == 1 && notes[0] == "the item already has these values"
+        assert wr_sent(GhAsked.asked()).is_empty()
+    }
+}
+
+/// A new title whose save gets no usable answer is unsure, and is sent once.
+priv fn wr_lost_save(move save: GhRoute) {
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake([GhRoute { method: core.Method.Get, part: "/issues/7", replies: [GhReply { body: fx_issue(7, "Fly", []) }] }, save], false) } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Soar")]
+        let r = try gh_update(fx_found(), wr_patch(edits, []))
+        let .Err(e) = r else { assert false; return }
+        assert e.unsure()
+        assert wr_sent(GhAsked.asked()).len() == 1
+    }
+}
+
+test "a write without an answer is unsure and sent once" {
+    wr_lost_save(GhRoute { method: core.Method.Patch, part: "/issues/7", replies: [GhReply { broken: true }] })
+    wr_lost_save(fx_on(core.Method.Patch, "/issues/7", "{}", 502))
+}
+
+test "a part that github left out is told" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    routes.push(fx_on(core.Method.Patch, "/issues/7", fx_issue(7, "Fly", []), 200))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.tags(["new"])]
+        let receipt = gh_update(fx_found(), wr_patch(edits, []))?
+        let .Item { notes, .. } = receipt else { assert false; return }
+        assert notes.len() > 0 && notes[0].contains("the labels: bug; urgent")
+    }
+}
+
+/// The write was refused before it was sent, in words of GitHub.
+priv fn wr_assert_refused<T>(r: Result<T, core.WriteError>) {
+    let .Err(e) = r else { assert false; return }
+    assert e is core.WriteError.Setup(_)
+    assert !core.WriteError.text(e).contains("Azure")
+}
+
+test "what an issue does not have is refused before the write" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    routes.push(fx_get("/milestones", wr_milestones()))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let title: core.FieldEdit = core.FieldEdit.text(core.FIELD_TITLE, "Soar")
+        let refused: Vec<core.ItemPatch> = []
+        refused.push(wr_patch([core.FieldEdit.text(core.FIELD_AREA, "rocket\\Wings")], []))
+        refused.push(wr_patch([core.FieldEdit.new(core.FIELD_PRIORITY, .Some(core.FieldValue.Number(1.0)))], []))
+        refused.push(wr_patch([core.FieldEdit.text(core.FIELD_STATE, "Resolved")], []))
+        refused.push(wr_patch([core.FieldEdit.text(core.FIELD_ITERATION, "v9")], []))
+        refused.push(wr_patch([title.clone()], [core.LinkEdit.Item { rel: core.ItemRel.Related, id: 8 }]))
+        for p in refused {
+            wr_assert_refused(try gh_update(fx_found(), p))
+        }
+        assert wr_sent(GhAsked.asked()).is_empty()
+    }
+}
+
+test "a description that the editor cannot keep is not overwritten" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [("body", fx_s("|a|\n|---|\n|1|"))])))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.html(core.FIELD_DESCRIPTION, "<p>x</p>")]
+        let r = try gh_update(fx_found(), wr_patch(edits, []))
+        let .Err(e) = r else { assert false; return }
+        assert core.WriteError.text(e).contains("Edit it on GitHub")
+        assert wr_sent(GhAsked.asked()).is_empty()
+    }
+}
+
+/// Issue 7, and issue 2 that the tests make its parent.
+priv fn wr_two_issues() -> Vec<GhRoute> {
+    [fx_get("/issues/7", fx_issue(7, "Fly", [])), fx_get("/issues/2", fx_issue(2, "Space", []))].to_vec()
+}
+
+/// Saves the links of issue 7, and gives the one change that was sent.
+priv fn wr_link_change(move links: Vec<core.LinkEdit>) -> (core.Method, str, std.json.Value) needs { core.Web, std.tasks.Tasks, GhAsked } fails { core.WriteError } {
+    let _ = gh_update(fx_found(), wr_patch([], links))?
+    let sent = wr_sent(GhAsked.asked())
+    assert sent.len() == 1
+    sent[0].clone()
+}
+
+test "a parent is a sub-issue link" {
+    let routes = wr_two_issues()
+    routes.push(fx_on(core.Method.Post, "/issues/2/sub_issues", "{}", 201))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let links: Vec<core.LinkEdit> = [core.LinkEdit.Parent(.Some(2))]
+        let sent = wr_link_change(links)?
+        assert sent.0 == core.Method.Post && sent.1 == "/issues/2/sub_issues"
+        assert wr_same(sent.2.clone(), wr_json("{\"sub_issue_id\": 9000000007, \"replace_parent\": true}"))
+    }
+    let routes2: Vec<GhRoute> = []
+    routes2.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    routes2.push(fx_get("/issues/7/parent", fx_issue(2, "Space", [])))
+    routes2.push(fx_on(core.Method.Delete, "/issues/2/sub_issue", "{}", 200))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes2, false) } {
+        let links: Vec<core.LinkEdit> = [core.LinkEdit.Parent(.None)]
+        let sent = wr_link_change(links)?
+        assert sent.0 == core.Method.Delete && sent.1 == "/issues/2/sub_issue"
+        assert wr_same(sent.2.clone(), wr_json("{\"sub_issue_id\": 9000000007}"))
+    }
+}
+
+test "a second step that fails says what is saved" {
+    let routes = wr_two_issues()
+    routes.push(fx_on(core.Method.Patch, "/issues/7", fx_issue(7, "Soar", []), 200))
+    routes.push(fx_on(core.Method.Post, "/issues/2/sub_issues", "{\"message\": \"no\"}", 403))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_TITLE, "Soar")]
+        let links: Vec<core.LinkEdit> = [core.LinkEdit.Parent(.Some(2))]
+        let r = try gh_update(fx_found(), wr_patch(edits, links))
+        let .Err(e) = r else { assert false; return }
+        let text = core.WriteError.text(e.clone())
+        assert e.unsure() && text.contains("first part of the change is saved")
+        assert !text.contains("Nothing was written")
+    }
+}
+
+test "many edits stop after a lost one and look before they go on" {
+    let routes: Vec<GhRoute> = []
+    routes.push(GhRoute { method: core.Method.Get, part: "/issues/7", replies: [GhReply { body: fx_issue(7, "Fly", []) }, GhReply { body: fx_issue(7, "Fly", [("state", fx_s("closed")), ("updated_at", fx_s("2026-01-06T00:00:00Z"))]) }] })
+    routes.push(fx_get("/issues/8", fx_issue(8, "Dig", [])))
+    routes.push(GhRoute { method: core.Method.Patch, part: "/issues/7", replies: [GhReply { broken: true }] })
+    routes.push(fx_on(core.Method.Patch, "/issues/8", fx_issue(8, "Dig", [("state", fx_s("closed")), ("updated_at", fx_s("2026-01-06T00:00:00Z"))]), 200))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits1: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_STATE, "Closed")]
+        let one = core.ItemPatch { place: fx_place(), id: 7, rev: WR_REV, edits: edits1, links: [] }
+        let edits2: Vec<core.FieldEdit> = [core.FieldEdit.text(core.FIELD_STATE, "Closed")]
+        let two = core.ItemPatch { place: fx_place(), id: 8, rev: WR_REV, edits: edits2, links: [] }
+        let patches = [one.clone(), two.clone()]
+        let receipt = gh_update_many(fx_found(), patches.clone(), [])?
+        let .Items(rows) = receipt else { assert false; return }
+        assert rows.len() == 2
+        assert rows[0] is .Unsure(_) && rows[1] is .NotSent
+        let again = gh_update_many(fx_found(), patches, rows)?
+        let .Items(rows2) = again else { assert false; return }
+        for r in rows2 { assert core.Row.done(r).is_some() }
+        let sent = wr_sent(GhAsked.asked())
+        assert sent.len() == 2 && sent[0].1 == "/issues/7" && sent[1].1 == "/issues/8"
+    }
+}
+
+test "a new issue has type, parent and criteria" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/orgs/acme/issue-types", fx_list([fx_obj([("name", fx_s("Bug"))])])))
+    routes.push(fx_get("/issues/2", fx_issue(2, "Space", [])))
+    routes.push(fx_on(core.Method.Post, "/issues", fx_issue(30, "Land", [("type", fx_q("{'name': 'Bug'}"))]), 201))
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = []
+        edits.push(core.FieldEdit.text(core.FIELD_ITERATION, "rocket"))
+        edits.push(core.FieldEdit.text(core.FIELD_AREA, "rocket"))
+        edits.push(core.FieldEdit.text(core.FIELD_ASSIGNEE, "ana"))
+        edits.push(core.FieldEdit.tags(["bug"]))
+        edits.push(core.FieldEdit.html(core.FIELD_CRITERIA, "<ul><li>lands</li></ul>"))
+        let first = core.NewItem { parent: .Some(2), ..wr_new("Bug", edits) }
+        let items = [first, wr_new("Task", [])]
+        let receipt = gh_create(fx_found(), fx_place(), items, [])?
+        let .Items(rows) = receipt else { assert false; return }
+        let .Some(made) = core.Row.done(rows[0].clone()) else { assert false; return }
+        assert made.id == 30 && made.kind == "Bug"
+        let sent = wr_sent(GhAsked.asked())
+        assert sent.len() == 2
+        assert wr_same(sent[0].2.clone(), wr_json(fx_q("{'title': 'Land', 'body': 'Do **it**\\n\\n## Acceptance criteria\\n\\n- lands', 'assignees': ['ana'], 'labels': ['bug'], 'type': 'Bug', 'parent_issue_id': 9000000002}")))
+        assert wr_same(sent[1].2.clone(), wr_json(fx_q("{'title': 'Land', 'body': 'Do **it**'}")))
+    }
+}
+
+test "comments are written as markdown and only yours change" {
+    let mine: u64 = 1099511627785
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [("comments", "2")])))
+    routes.push(fx_get("/issues/7/comments", fx_list([fx_comment(mine, "ana", "Mine"), fx_comment(10, "bob", "Theirs")])))
+    routes.push(fx_on(core.Method.Post, "/issues/7/comments", fx_comment(11, "ana", "Hi @bob"), 201))
+    routes.push(fx_on(core.Method.Patch, "/issues/comments/1099511627785", fx_comment(mine, "ana", "Better"), 200))
+    routes.push(fx_on(core.Method.Delete, "/issues/comments/1099511627785", "{}", 204))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let hello = "<p>Hi <a href=\"#\" data-vss-mention=\"version:2.0,bob\">@Bob</a></p>"
+        let made = gh_add_comment(fx_found(), wr_spot(), hello)?
+        let .Comment(c) = made else { assert false; return }
+        assert c.id == 11 && c.mine
+        let _ = gh_edit_comment(fx_found(), wr_spot(), 9, WR_REV, "<p>Better</p>")?
+        let stale = try gh_edit_comment(fx_found(), wr_spot(), 9, WR_REV - 1, "<p>Better</p>")
+        let .Err(core.WriteError.Plan(core.PlanError.Changed(what))) = stale else { assert false; return }
+        assert what == "comment"
+        let theirs = try gh_edit_comment(fx_found(), wr_spot(), 10, WR_REV, "<p>Better</p>")
+        assert theirs.is_err()
+        let gone_theirs = try gh_delete_comment(fx_found(), wr_spot(), 10)
+        assert gone_theirs.is_err()
+        let removed = gh_delete_comment(fx_found(), wr_spot(), 9)?
+        assert removed is .Gone(9)
+        let sent = wr_sent(GhAsked.asked())
+        assert sent.len() == 3
+        assert wr_same(sent[0].2.clone(), wr_json("{\"body\": \"Hi @bob\"}"))
+        assert sent[1].0 == core.Method.Patch && wr_same(sent[1].2.clone(), wr_json("{\"body\": \"Better\"}"))
+        assert sent[2].0 == core.Method.Delete && sent[2].1 == "/issues/comments/1099511627785"
+    }
+}
+
+test "a lost new issue is found and not made twice" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let now = core.iso_at(core.now_ms())
+        let made = fx_issue(31, "Land", [("body", fx_s("Do **it**")), ("created_at", fx_s(now)), ("user", fx_q("{'login': 'ana'}"))])
+        let routes: Vec<GhRoute> = []
+        routes.push(fx_get("/issues", fx_list([made])))
+        routes.push(GhRoute { method: core.Method.Post, part: "/issues", replies: [GhReply { broken: true }] })
+        provide { core.Web.GhFake(routes, false) } {
+            let items = [wr_new("Issue", [])]
+            let first = gh_create(fx_found(), fx_place(), items.clone(), [])?
+            let .Items(rows) = first else { assert false; return }
+            assert rows.len() == 1 && rows[0] is .Unsure(_)
+            let second = gh_create(fx_found(), fx_place(), items, rows)?
+            let .Items(rows2) = second else { assert false; return }
+            let .Some(done) = core.Row.done(rows2[0].clone()) else { assert false; return }
+            assert done.id == 31
+            assert wr_sent(GhAsked.asked()).len() == 1
+        }
+    }
+}
+
+test "nothing is made when one new issue is wrong" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, core.Web.GhFake([], false) } {
+        let items = [wr_new("Issue", []), wr_new("Issue", [core.FieldEdit.new(core.FIELD_ESTIMATE, .Some(core.FieldValue.Number(3.0)))])]
+        let r = try gh_create(fx_found(), fx_place(), items, [])
+        let .Err(e) = r else { assert false; return }
+        assert core.WriteError.text(e).contains("no hours")
+        assert wr_sent(GhAsked.asked()).is_empty()
+    }
+}
+
+test "only the account that you saw writes" {
+    let title = wr_patch([core.FieldEdit.text(core.FIELD_TITLE, "Soar")], [])
+    let both = core.Import {
+        connections: [fx_connection(FX_ORG, "t-ana", "ana"), fx_connection(FX_ORG, "t-bob", "bob")],
+        routes: [core.Place { org: FX_ORG, project: "rocket", work: .Some("bob"), code: .Some("ana"), confirmed: true }],
+    }
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let r = try gh_update(both, title.clone())
+        let .Err(e) = r else { assert false; return }
+        assert e == core.WriteError.Plan(core.PlanError.WrongAccount { project: "rocket", account: "bob" })
+        let other = core.Import { connections: [fx_connection(FX_ORG, "t-bob", "bob")] }
+        let r2 = try gh_update(other, title.clone())
+        let .Err(e2) = r2 else { assert false; return }
+        assert e2 is core.WriteError.Ado(_)
+        // The saved name says ana, and the token belongs to bob.
+        let renamed = core.Import { connections: [fx_connection(FX_ORG, "t-bob", "ana")] }
+        assert (try gh_update(renamed, title.clone())).is_err()
+        assert wr_sent(GhAsked.asked()).is_empty()
+    }
+}
+
+test "an edit that is too old is expired" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, core.Web.GhFake(routes, false) } {
+        let old = core.now_ms() - 16 * 60 * 1000
+        let title = wr_patch([core.FieldEdit.text(core.FIELD_TITLE, "Soar")], [])
+        let r = try write(fx_found(), core.Write.Update(title), old)
+        let .Err(e) = r else { assert false; return }
+        assert e == core.WriteError.Expired
+        assert wr_sent(GhAsked.asked()).is_empty()
+    }
+}
+
+test "what an issue does not have is refused before the write, as a whole" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live, core.Web.GhFake(routes, false) } {
+        let spot = wr_spot()
+        let bytes: Vec<u8> = []
+        bytes.push(1)
+        let refused: Vec<core.Write> = []
+        refused.push(core.Write.Delete { spot: spot.clone(), rev: WR_REV, typed: 7 })
+        refused.push(core.Write.Restore(spot.clone()))
+        refused.push(core.Write.AttachFiles { spot: spot.clone(), rev: WR_REV, files: [core.Upload { name: "a.png", bytes: bytes, url: .None }] })
+        for change in refused {
+            wr_assert_refused(try write(fx_found(), change, core.now_ms()))
+        }
+        assert wr_sent(GhAsked.asked()).is_empty()
+    }
+}
+
+test "a lost new issue is not one that this run made or found" {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Live } {
+        let now = core.iso_at(core.now_ms())
+        let twin = fx_issue(31, "Land", [("body", fx_s("Do **it**")), ("created_at", fx_s(now)), ("user", fx_q("{'login': 'ana'}"))])
+        let next = fx_issue(32, "Land", [("body", fx_s("Do **it**"))])
+        let routes: Vec<GhRoute> = []
+        routes.push(fx_get("/issues", fx_list([twin.clone()])))
+        routes.push(GhRoute { method: core.Method.Post, part: "/issues", replies: [GhReply { body: twin.clone() }, GhReply { broken: true }, GhReply { body: next }] })
+        provide { core.Web.GhFake(routes, false) } {
+            let items = [wr_new("Issue", []), wr_new("Issue", [])]
+            let first = gh_create(fx_found(), fx_place(), items.clone(), [])?
+            let .Items(rows) = first else { assert false; return }
+            assert rows[0] is .Done(_) && rows[1] is .Unsure(_)
+            let second = gh_create(fx_found(), fx_place(), items, rows)?
+            let .Items(rows2) = second else { assert false; return }
+            assert core.Row.done(rows2[1].clone()).map({ move i => i.id }) == .Some(32)
+            assert wr_sent(GhAsked.asked()).len() == 3
+        }
+    }
+}
+
+test "labels that github gives back in another order are the same labels" {
+    let saved = fx_issue(7, "Fly", [("labels", fx_q("[{'name': 'bug'}, {'name': 'new'}, {'name': 'urgent'}]"))])
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    routes.push(fx_on(core.Method.Patch, "/issues/7", saved, 200))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let edits: Vec<core.FieldEdit> = [core.FieldEdit.tags(["urgent", "new", "bug"])]
+        let receipt = gh_update(fx_found(), wr_patch(edits, []))?
+        let .Item { notes, .. } = receipt else { assert false; return }
+        assert notes.is_empty()
+    }
+}
+
+test "the error of a reply without the issue has only words for the user" {
+    let routes: Vec<GhRoute> = []
+    routes.push(fx_get("/issues/7", fx_issue(7, "Fly", [])))
+    routes.push(fx_on(core.Method.Patch, "/issues/7", "{}", 200))
+    provide { std.tasks.Tasks.Deterministic, core.Web.GhFake(routes, false) } {
+        let got = try gh_update(fx_found(), wr_patch([core.FieldEdit.text(core.FIELD_TITLE, "Soar")], []))
+        let .Err(core.WriteError.Ado(error)) = got else { assert false; return }
+        assert error.hint == "saved, but the reply has no issue. Read it again"
+    }
+}

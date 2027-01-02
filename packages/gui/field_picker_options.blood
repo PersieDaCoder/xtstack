@@ -1,0 +1,285 @@
+/// The options of the pickers.
+namespace gui
+
+/// The people of a place that a picker offers. A mention offers only the people with an id.
+fn picker_people(s: App, place: core.Project, words: str, mention: bool) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let low = words.lower()
+    if !mention {
+        let writer = match s.writes_as(place.org.clone(), place.project.clone(), false) {
+            .Some(w) => w,
+            .None => "",
+        }
+        for a in s.accounts.clone() {
+            let hit = low.is_empty() || a.sign_in_name.lower().contains(low) || a.display_name.lower().contains(low)
+            if !hit { continue }
+            let dup = false
+            for c in out.clone() {
+                if c.id.eq_ignore_ascii_case(a.sign_in_name) { dup = true }
+            }
+            if dup { continue }
+            let mine = a.sign_in_name.eq_ignore_ascii_case(writer)
+            let about = "You, ${a.sign_in_name}"
+            let row = Choice { id: a.sign_in_name.clone(), name: a.display_name.clone(), about }
+            if mine {
+                let front: Vec<Choice> = [row]
+                for c in move out { front.push(move c) }
+                out = front
+            } else {
+                out.push(move row)
+            }
+        }
+        if "nobody".contains(low.clone()) || low.is_empty() {
+            out.push(move Choice { id: "nobody", name: "Nobody", about: "" })
+        }
+    }
+    for person in s.match_people(place.clone(), words.clone()) {
+        if mention && person.id.is_empty() { continue }
+        let key = if mention { person.id.clone() } else { person.unique.clone() }
+        let dup = false
+        for c in out.clone() {
+            if c.id.eq_ignore_ascii_case(person.unique) { dup = true }
+        }
+        if !dup { out.push(move Choice { id: key, name: person.name.clone(), about: person.unique.clone() }) }
+    }
+    if mention {
+        out.truncate(40)
+        return out
+    }
+    for person in s.known_people() {
+        if !person.unique.is_empty() || !(low.is_empty() || person.name.lower().contains(low)) { continue }
+        let dup = false
+        for c in out.clone() {
+            if c.name == person.name { dup = true }
+        }
+        if !dup { out.push(move Choice { id: "name:${person.name}", name: person.name.clone(), about: "Seen in your items" }) }
+    }
+    if words.contains("@") && !words.contains(" ") {
+        let dup = false
+        for c in out.clone() {
+            if c.id.eq_ignore_ascii_case(words) { dup = true }
+        }
+        if !dup { out.push(move Choice { id: words.clone(), name: "Use ${words}", about: "The service checks this name when you send" }) }
+    }
+    out.truncate(60)
+    out
+}
+
+/// The parents that the item can have: the items of the project that are above it, or the ID that was typed.
+fn picker_parents(s: App, words: str) -> Vec<Choice> {
+    let index = match s.selected_index() {
+        .Some(i) => i,
+        .None => return [],
+    }
+    let item = s.items[index].clone()
+    let out: Vec<Choice> = [Choice { id: "none", name: "No parent", about: "" }]
+    let typed: Option<u32> = picker_typed_id(words.clone(), item.org.clone())
+    let low = words.lower()
+    for n in 0..s.items.len() {
+        let other = s.items[n].clone()
+        if other.org != item.org || other.project != item.project || other.id == item.id { continue }
+        if typed.is_none() && picker_rank(other.kind.clone()) >= picker_rank(item.kind) { continue }
+        let hit = match typed {
+            .Some(id) => other.id == id,
+            .None => {
+                let all = true
+                for w in std.text.split_whitespace(low) {
+                    if !s.haystack[n].contains(w) { all = false }
+                }
+                all
+            },
+        }
+        if hit { out.push(move Choice { id: "${other.id}", name: "${other.id} ${other.title}", about: other.kind.clone() }) }
+        if out.len() > 40 { break }
+    }
+    if typed is .Some(id) {
+        if id != item.id {
+            let dup = false
+            for c in out.clone() {
+                if c.id == "${id}" { dup = true }
+            }
+            if !dup { out.push(move Choice { id: "${id}", name: "Use ${id}", about: "This item is not loaded" }) }
+        }
+    }
+    out
+}
+
+/// The order of the kinds of item: an epic is the highest.
+fn picker_rank(kind: str) -> u64 {
+    if kind == "Epic" { return 0 }
+    if kind == "Feature" { return 1 }
+    if kind == "User Story" { return 2 }
+    if kind == "Bug" { return 3 }
+    if kind == "Task" { return 4 }
+    2
+}
+
+/// The id of a typed link to an item of the same organization, or nothing.
+fn picker_typed_id(words: str, org: str) -> Option<u32> {
+    match core.parse_link(words) {
+        .Some(core.Link.Bare(id)) => Option.Some(id),
+        .Some(core.Link.Item { org: o, id }) => if o.eq_ignore_ascii_case(org) { Option.Some(id) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+/// The options of a picker for a slot, filtered by the words that the user typed.
+pub fn App.options_for(s: App, slot: Slot) -> Vec<Choice> {
+    let words = s.chooser_words(slot)
+    let place = match s.slot_place(slot) {
+        .Some(p) => p,
+        .None => return [],
+    }
+    let here = (place.org.clone(), place.project.clone())
+    if Slot.is_person(slot) {
+        return picker_people(s, place.clone(), words.clone(), Slot.is_mention(slot))
+    }
+    match slot {
+        .Sprint | .NewSprint | .ManySprint => {
+            let read = match s.library.sprints.get_cloned(here.clone()) {
+                .Some(v) => v,
+                .None => [],
+            }
+            picker_filter(picker_paths(s, place.clone(), 0, read), words)
+        },
+        .Area | .NewArea | .ManyArea => {
+            let read = match s.library.areas.get_cloned(here.clone()) {
+                .Some(v) => v,
+                .None => [],
+            }
+            picker_filter(picker_paths(s, place.clone(), 1, read), words)
+        },
+        .Priority | .NewPriority | .ManyPriority => {
+            let out = picker_filter(["1", "2", "3", "4"], words.clone())
+            if slot != .ManyPriority && words.is_empty() { out.push(move Choice { id: "none", name: "Not set", about: "" }) }
+            out
+        },
+        .Tag | .NewTag | .ManyTag => {
+            let all: Vec<str> = []
+            let tagged: Vec<str> = match s.library.tags.get_cloned(here.clone()) {
+                .Some(v) => v,
+                .None => [],
+            }
+            for i in 0..tagged.len() { all.push(tagged[i].clone()) }
+            let have = s.slot_tags(slot)
+            let free: Vec<str> = []
+            for i in 0..all.len() {
+                let t = all[i].clone()
+                let held = false
+                for h in have {
+                    if h.eq_ignore_ascii_case(t) { held = true }
+                }
+                if !held { free.push(t) }
+            }
+            let out = picker_filter(free, words.clone())
+            out.truncate(60)
+            let fresh = words.trim().clone()
+            let known = false
+            for c in out.clone() {
+                if c.name.eq_ignore_ascii_case(fresh) { known = true }
+            }
+            for h in have {
+                if h.eq_ignore_ascii_case(fresh) { known = true }
+            }
+            if !fresh.is_empty() && !fresh.contains(";") && !fresh.contains(",") && !known {
+                out.push(move Choice { id: fresh.clone(), name: "Add the new tag ${fresh}", about: "" })
+            }
+            out
+        },
+        .Parent => picker_parents(s, words),
+        .Extra(at) => {
+            let .Some(extra) = s.extra_at(at) else { return [] }
+            let out = picker_filter(extra.allowed.clone(), words.clone())
+            if !extra.required && words.is_empty() { out.push(move Choice { id: "none", name: "Not set", about: "" }) }
+            out
+        },
+        .NewExtra(at) => {
+            let rules = s.needed_fields()
+            if at >= rules.len() { return [] }
+            picker_filter(rules[at].allowed.clone(), words)
+        },
+        .ManyState => {
+            match s.many.clone() {
+                .Some(m) => picker_filter(s.shared_states(m.items.clone()), words),
+                .None => [],
+            }
+        },
+        _ => [],
+    }
+}
+
+/// Whether a slot is a mention.
+fn Slot.is_mention(sl: Slot) -> bool {
+    match sl {
+        .Mention(_) => true,
+        _ => false,
+    }
+}
+
+/// The tags that the slot already holds.
+fn App.slot_tags(s: App, slot: Slot) -> Vec<str> {
+    match slot {
+        .Tag => match s.draft.clone() {
+            .Some(d) => d.tags.clone(),
+            .None => [],
+        },
+        .NewTag => match s.create.clone() {
+            .Some(c) => c.tags.clone(),
+            .None => [],
+        },
+        _ => match s.many.clone() {
+            .Some(m) => match m.tag.clone() {
+                .Some(t) => [t],
+                .None => [],
+            },
+            .None => [],
+        },
+    }
+}
+
+/// The note under the options of a slot: what is being read, what failed, or that nothing matches.
+pub fn App.choice_note(s: App, slot: Slot) -> str {
+    let place = match s.slot_place(slot) {
+        .Some(p) => p,
+        .None => return "Choose the project first.",
+    }
+    if Slot.is_person(slot) {
+        let words = s.chooser_words(slot)
+        if words.char_count() < 2 { return "Type two letters of the name." }
+        return picker_people_note(s, place, words)
+    }
+    let here = (place.org.clone(), place.project.clone())
+    let want = match slot {
+        .Sprint | .NewSprint | .ManySprint => Want.Sprints(here),
+        .Area | .NewArea | .ManyArea => Want.Areas(here),
+        .Tag | .NewTag | .ManyTag => Want.Tags(here),
+        _ => return "Nothing matches.",
+    }
+    if s.library.is_reading(want) {
+        "Reading ${picker_service(s)}."
+    } else if s.library.failed.lookup(want.clone()) is .Some(error) {
+        error
+    } else {
+        "Nothing matches."
+    }
+}
+
+/// The name of the service of the open item.
+fn picker_service(s: App) -> str {
+    match s.selected_index() {
+        .Some(i) => core.Provider.name(core.Provider.of(s.items[i].org.clone())),
+        .None => "",
+    }
+}
+
+/// The note of the people search: the same words as the filter of people.
+fn picker_people_note(s: App, place: core.Project, words: str) -> str {
+    let low = words.trim().lower()
+    if low.char_count() < 2 { return "Type two letters of a name." }
+    if s.library.failed.contains(Want.People((place.org.clone(), place.project.clone()), low.clone())) {
+        return "The people search is not allowed for this account. Type a full sign-in name, or choose a person that the app has seen."
+    }
+    if s.library.is_reading(Want.People((place.org.clone(), place.project.clone()), low.clone())) { return "Looking for people." }
+    "Nobody matches."
+}
+

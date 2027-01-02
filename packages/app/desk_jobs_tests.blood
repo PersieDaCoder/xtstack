@@ -1,0 +1,109 @@
+/// The banners, their clicks and the file dialogs, with a system that is invented.
+namespace app
+
+const DJ_ME: str = "work@example.com"
+
+priv fn dj_pr(thread: Option<u32>) -> core.Event {
+    let place = core.Project { org: "contoso", project: "Alpha", account: DJ_ME }
+    core.Event { kind: .Comments, text: "2 new comments", detail: "PR 11", title: "A \"title\"", target: .Pr(core.PrKey { place, repo: "Web App", id: 11 }), thread }
+}
+
+priv fn dj_told(event: core.Event) -> core.Told { core.Told { event: event.clone(), at: 0, read: false } }
+
+test "a click on a banner finds the pull request and the thread of its newest event" {
+    let event = dj_pr(.Some(4))
+    let note = toast(event)
+    assert note.title == "2 new comments" && note.body == "A \"title\"\nPR 11"
+    let name = note.identifier ?? ""
+    let .Some(found) = clicked(name, [dj_told(event), dj_told(dj_pr(.Some(2)))]) else { assert false; return }
+    assert found.0 == event.target && found.1 == .Some(4)
+    let .Some(alone) = clicked(name, []) else { assert false; return }
+    assert alone.0 == event.target && alone.1.is_none()
+    // A new banner of the same pull request replaces the old one.
+    assert toast(dj_pr(.None)).identifier == note.identifier
+}
+
+test "a click on a banner finds the work item, and the test banner opens nothing" {
+    let item = core.ItemRef { org: "contoso", project: "Alpha", account: DJ_ME, id: 7, kind: "", title: "", state: "", assigned_to: "", remaining: .None }
+    let event = core.Event { kind: .ItemComments, text: "New comment", detail: "", title: "Old title", target: .Item(item.clone()), thread: .None }
+    let note = toast(event)
+    assert note.body == "Old title"
+    let .Some(found) = clicked(note.identifier ?? "", []) else { assert false; return }
+    assert found.0 == core.Target.Item(item)
+    for name in ["test", "", "[]", "[\"a\",\"b\",\"c\",\"d\",\"x\"]"] { assert clicked(name, []).is_none() }
+}
+
+test "the window's thread posts the banners and keeps the other work for the workers" {
+    provide { ui.desktop.Host.Memory } {
+        assert desk_job(.Notify(dj_pr(.None))).rest.is_none()
+        assert desk_job(.TestBanner).rest.is_none()
+        let sent = ui.desktop.MemoryDesktopCtrl.notifications()
+        assert sent.len() == 2
+        assert sent[1].title == "XTStack can reach you" && sent[1].body == "This is a test banner."
+        assert desk_job(.Refresh).rest is .Some(.Refresh)
+        // A system without banners leaves them to its programs.
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+        assert desk_job(.TestBanner).rest is .Some(.TestBanner)
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Failed { message: "no bundle" }))
+        assert desk_job(.TestBanner).rest.is_none()
+    }
+}
+
+test "a file dialog answers with its files, with none when it is closed, and with the reason when it does not open" {
+    provide { ui.desktop.Host.Memory } {
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/made-up/a.txt", "/made-up/b.txt"]))
+        let step = desk_job(.PickFiles { ticket: 3, many: true })
+        assert step.replies.len() == 1
+        assert step.replies[0] is .Picked { ticket: 3, files } && files.len() == 2
+        let closed = desk_job(.PickSave { ticket: 4, name: "log.txt" })
+        assert closed.replies.len() == 1
+        assert closed.replies[0] is .Picked { ticket: 4, files } && files.is_empty()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/made-up/log.txt"))
+        assert desk_job(.PickSave { ticket: 5, name: "log.txt" }).replies[0] is .Picked { ticket: 5, files } && files[0] == "/made-up/log.txt"
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Failed { message: "no screen" }))
+        let broken = desk_job(.PickFiles { ticket: 6, many: true })
+        assert broken.replies.len() == 2
+        assert broken.replies[0] is .Picked { ticket: 6, files } && files.is_empty()
+        assert broken.replies[1] is .Trouble("The file dialog did not open: no screen")
+    }
+}
+
+test "the window attaches a picked file, pastes a picture and opens a clicked banner" {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.Host.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("xtstack-files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "log.txt")
+        std.sys.Fs.write(path, std.bytes.of_str("DEMO"))?
+        headless_demo({ mut st, mut sh, mut scene =>
+            scene.prefer(.Instant)
+            st.app.open_item(0, mut st.tx)
+            st.app.choose_files(mut st.tx)
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path.clone()]))
+            for _ in 0..3 {
+                assert st.turn(mut sh, mut scene, 0)
+                let todo = move st.jobs
+                st.jobs = []
+                for job in move todo {
+                    let DeskStep { replies, .. } = desk_job(move job)
+                    for reply in move replies { st.send(mut scene, .Host(move reply)) }
+                }
+                st.read_orders(mut scene)
+            }
+            assert st.app.plan is .Some(plan) && plan.names[0].contains("log.txt")
+            st.app.plan = .None
+            // On Linux a program of the desktop reads the pictures of the clipboard, and a test has none.
+            if !(std.os.target() is .Linux) {
+                ui.desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([1u8, 2u8, 3u8]))
+                st.app.paste_file(mut st.tx)
+                assert st.turn(mut sh, mut scene, 0)
+                assert st.app.plan is .Some(shot) && shot.names[0].contains("screenshot-")
+                st.app.plan = .None
+            }
+            let item = st.app.items[1].clone()
+            let target = core.Target.Item(core.ItemRef { org: item.org.clone(), project: item.project.clone(), account: item.account.clone(), id: item.id, kind: "", title: "", state: "", assigned_to: "", remaining: .None })
+            ui.desktop.MemoryDesktopCtrl.push_notification_click(banner_name(target))
+            st.take_clicks(mut scene)
+            assert st.app.selected_index() == .Some(1)
+        })
+    }
+}

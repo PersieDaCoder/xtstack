@@ -1,0 +1,91 @@
+/// Incremental reads of work items: the reporting revisions of a project say what changed since the last watermark, and
+/// only that is read again. Without a syncing cache (`Web.syncs()`), or when Azure DevOps refuses the revisions, every
+/// read goes to the server as before.
+namespace core
+
+/// The first watermark starts a little in the past, so a wrong local clock hides no change.
+pub const CLOCK_SKEW_MS: i64 = 300000
+
+/// Most pages of revisions that one sync reads.
+pub const CHANGE_PAGES: u64 = 10
+
+/// A project that is followed by the sync: the key of its cache and the version of its watermark.
+pub struct Followed {
+    pub key: str
+    pub version: u64
+}
+
+/// Starts following the changes of the project of this session, or `.None` when the cache does not sync
+/// it (or Azure DevOps refused the revisions).
+pub fn follow(session: Session) -> Option<Followed> needs { Web, std.sys.Clock } {
+    if !Web.syncs() { return .None }
+    let connection = session.connection
+    let org = connection.org.lower()
+    let key = "${org}|${connection.project}|${session.identity.sign_in_name}".lower()
+    if Web.sync_off(key) { return .None }
+    let token: Option<str> = Web.sync_mark(key)
+    let changed: Vec<u64> = []
+    for _ in 0..CHANGE_PAGES {
+        let from = if token is .Some(t) { "continuationToken=${segment(t)}" } else { "startDateTime=${segment(iso_at(now_ms() - CLOCK_SKEW_MS))}" }
+        let url = "${BASE}/${connection.org}/${segment(connection.project)}/_apis/wit/reporting/workitemrevisions?fields=System.Id&includeDeleted=true&includeLatestOnly=true&${from}&api-version=7.1"
+        let asked: Result<std.json.Value, AdoError> = try session.client.get_json(url, "read work item changes", WORK)
+        if asked is .Err(error) {
+            let off = is_expected(error.clone()) || error.status == .Some(400)
+            Web.sync_lose(key, org, off)
+            return .None
+        }
+        let reply = asked.ok() ?? .Null
+        for v in list_at(reply, "values") {
+            if u64_at(v, "id") is .Some(id) { changed.push(id) }
+        }
+        let next = text_at(reply, "continuationToken")
+        if next.is_empty() { break }
+        token = .Some(next.clone())
+        if bool_at(reply, "isLastBatch") {
+            let version = Web.sync_advance(key, org, next, changed)
+            return .Some(Followed { key, version })
+        }
+    }
+    Web.sync_lose(key, org, false)
+    .None
+}
+
+/// The ids of `query`. They are asked again only when the project changed. `day` is for `@Today`.
+pub fn wiql_since(session: Session, followed: Option<Followed>, query: str, day: str, top: u64) -> Vec<u64> needs { Web } fails { AdoError } {
+    let .Some(f) = followed else { return wiql(session, query, top)? }
+    let key = "${f.key}|${top}|${day}|${query}"
+    if Web.sync_list(key, f.version) is .Some(kept) { return kept }
+    let ids = wiql(session, query, top)?
+    Web.sync_keep_list(key, f.version, ids)
+    ids
+}
+
+/// The work items of `ids`, reading only those that are not kept or changed since they were.
+pub fn batch_since(session: Session, followed: Option<Followed>, ids: [u64], fields: [str], operation: str) -> Vec<std.json.Value> needs { Web } fails { AdoError } {
+    let .Some(f) = followed else { return batch(session, ids, fields, operation)? }
+    let key = "${session.connection.org}|${session.identity.sign_in_name}|${std.text.join(fields.to_vec(), ",")}".lower()
+    let have: Vec<KeptItem> = Web.sync_items(key, ids.to_vec())
+    let missing: Vec<u64> = []
+    for id in ids {
+        if !(have.any { k => k.id == id }) { missing.push(id) }
+    }
+    if !missing.is_empty() {
+        let epoch = Web.sync_epoch()
+        let read = batch(session, missing, fields, operation)?
+        Web.sync_keep_items(key, epoch, read.clone())
+        for v in read {
+            if u64_at(v, "id") is .Some(id) { have.push(KeptItem { id, value: v.clone() }) }
+        }
+    }
+    let out: Vec<std.json.Value> = []
+    let taken: Vec<u64> = []
+    for id in ids {
+        if taken.contains(id) { continue }
+        let at = have.find_index({ k => k.id == id })
+        if at is .Some(i) {
+            taken.push(id)
+            out.push(have[i].value.clone())
+        }
+    }
+    out
+}

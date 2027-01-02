@@ -1,0 +1,76 @@
+/// The services of the state, run on the tasks of the app. Each `gui.Effect` runs on a worker (never on the window's
+/// thread), and its answer goes back as `Msg.Host(..)`.
+namespace app
+
+/// The reads that ask the server now. The lists and Home share their replies for some seconds (`core.Web.Shared`), and
+/// these do not: this layer is made outside of the shared one.
+pub shareable service Direct {
+    fn detail(found: core.Import, pr: core.PullRequest) -> core.PrDetail fails { core.Problem }
+    fn item(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail fails { core.Problem }
+    fn answer(found: core.Import, request: core.Request) -> core.Reply fails { core.Problem }
+    fn pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse
+}
+
+pub layer Direct.Live: Direct needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    fn detail(found: core.Import, pr: core.PullRequest) -> core.PrDetail fails { core.Problem } { services.pr_detail(found, pr, core.Limits {})? }
+    fn item(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail fails { core.Problem } { services.item_detail(found, wanted)? }
+    fn answer(found: core.Import, request: core.Request) -> core.Reply fails { core.Problem } { services.answer(found, request)? }
+    fn pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse { services.pulse(found, ask) }
+}
+
+/// What a worker has: the folders, and the ways back to the window.
+pub struct Hub {
+    /// The folder of the data of the app (the updates are staged there).
+    pub data: str
+    /// The audit file of the writes, in the config folder.
+    pub audit: str
+    /// The messages for the window.
+    pub post: std.sync.Sink<gui.Msg>
+    /// The chores for `keep_house`.
+    pub chores: std.sync.Sink<Chore>
+}
+
+/// Gives an answer to the window, and wakes it.
+pub fn Hub.tell(hub: Hub, wake: WakePipe, move reply: gui.HostReply) needs { Posix } {
+    let _ = hub.post.send(gui.Msg.Host(move reply))
+    wake.call()
+}
+
+/// The answer of a worker for an effect of the state, or `None` when the effect has no answer.
+/// `desk_job` has the banners and the dialogs first: a worker gets them only on a system without them.
+/// The window does `Forget`, `Keep`, `Flush`, `SaveQueries` and `Restart` itself, in their order (see `do_job`). It opens
+/// a link itself too, but not on Windows.
+pub fn perform(hub: Hub, wake: WakePipe, move effect: gui.Effect) -> Option<gui.HostReply> needs { Direct, Posix, core.Desk, core.Web, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.tasks.Tasks, platform.XtBanner, std.os.Libc } {
+    if effect is .Notify(_) | .TestBanner | .PickFiles { .. } | .PickSave { .. } | .OpenUrl(_) {
+        for reply in program_job(effect) { hub.tell(wake, reply.clone()) }
+        return Option.None
+    }
+    match effect {
+        gui.Effect.Detail(pr) => Option.Some(gui.HostReply.Detail { key: "${pr.org}/${pr.repo}/${pr.id}", got: detail_text(pr) }),
+        gui.Effect.Item(item) => Option.Some(gui.HostReply.Item { org: item.org.clone(), id: item.id, got: item_text(item) }),
+        gui.Effect.Ask { ticket, request } => Option.Some(gui.HostReply.Answer { ticket, got: answer_text(request) }),
+        gui.Effect.Refresh => Option.Some(gui.HostReply.Snapshot(read_lists({ lists => hub.tell(wake, gui.HostReply.Early(lists.clone())) }))),
+        gui.Effect.Lists(skip) => Option.Some(gui.HostReply.Lists(lists_text(skip))),
+        gui.Effect.Read { ticket, read } => Option.Some(gui.HostReply.Data { ticket, got: read_text(read) }),
+        gui.Effect.Home(ask) => Option.Some(gui.HostReply.Home(home_text(ask))),
+        gui.Effect.Pulse(ask) => Option.Some(gui.HostReply.Pulse(pulse_text(ask))),
+        gui.Effect.Write { ticket, write, reviewed } => {
+            let got = try desk_write(write, reviewed)
+            // The next lists must show the change.
+            core.Web.stale()
+            Option.Some(gui.HostReply.Written { ticket, got })
+        },
+        gui.Effect.Account { ticket, order } => Option.Some(account_reply(hub, ticket, move order)),
+        gui.Effect.Runs(ask) => Option.Some(gui.HostReply.Runs(platform.answer(ask, hub.data))),
+        gui.Effect.ReadLog => Option.Some(gui.HostReply.Log(core.last_writes(hub.audit, 50))),
+        gui.Effect.CheckUpdate => Option.Some(gui.HostReply.Update(check_update_text())),
+        gui.Effect.Download { version, assets } => Option.Some(gui.HostReply.Staged { version: version.clone(), got: stage_text(hub.data, version, assets) }),
+        gui.Effect.SaveFile { path, bytes } => save_file_reply(path, bytes),
+        gui.Effect.ReadPicture { id, bytes } => Option.Some(gui.HostReply.Rasters { id: id.clone(), sizes: gui.read_rasters(bytes) }),
+        gui.Effect.CheckBanners => Option.Some(gui.HostReply.Banners(platform.banners_allowed())),
+        gui.Effect.OpenBannerSettings => if platform.open_banner_settings(APP_ID) { Option.None } else { Option.Some(gui.HostReply.Trouble("The settings of the system did not open.")) },
+        // Done above.
+        gui.Effect.Notify(_) | gui.Effect.TestBanner | gui.Effect.PickFiles { .. } | gui.Effect.PickSave { .. } => Option.None,
+        gui.Effect.Forget | gui.Effect.Keep(_) | gui.Effect.Flush | gui.Effect.SaveQueries(_) | gui.Effect.Restart { .. } | gui.Effect.OpenUrl(_) => Option.None,
+    }
+}

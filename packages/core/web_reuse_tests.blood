@@ -1,0 +1,148 @@
+namespace core
+
+/// Helpers of the reuse tests. Made-up data only: the requests go to the fake.
+priv fn reuse_t_headers(token: str, accept: str) -> Vec<Header> {
+    let out: Vec<Header> = []
+    out.push(Header { name: "Authorization", value: token.clone() })
+    if !accept.is_empty() { out.push(Header { name: "Accept", value: accept.clone() }) }
+    out
+}
+
+priv fn reuse_t_get(path: str) -> HttpRequest {
+    HttpRequest { method: .Get, url: "https://dev.azure.com/contoso$path", headers: reuse_t_headers("pat-1", ""), body: .None, max_bytes: 1000 }
+}
+
+priv fn reuse_t_wiql(body: str, token: str, max_bytes: u64, accept: str) -> HttpRequest {
+    let bytes = std.bytes.of_str(body)
+    HttpRequest { method: .Post, url: "https://dev.azure.com/contoso/Alpha/_apis/wit/wiql", headers: reuse_t_headers(token, accept), body: .Some(bytes), max_bytes }
+}
+
+priv fn reuse_t_twice(r: HttpRequest) needs { Web } fails { SendError } {
+    let _first = Web.send(r)?
+    let _second = Web.send(r)?
+}
+
+/// The status of a reply, or 0 when no reply came.
+priv fn reuse_t_status(r: HttpRequest) -> u16 needs { Web } {
+    let got = try Web.send(r)
+    match got { .Ok(x) => x.status, .Err(_) => 0 }
+}
+
+priv fn reuse_t_failed(r: HttpRequest) -> bool needs { Web } {
+    let got = try Web.send(r)
+    got.is_err()
+}
+
+/// A layer that takes time to answer, so that callers overlap.
+pub layer Web.TestNap: Web needs { Web, std.sys.Clock } {
+    fn send(request: HttpRequest) -> HttpResponse fails { SendError } {
+        // The reply is slow to come back, so that reads that start now overlap this one.
+        let reply: Result<HttpResponse, SendError> = try Web.send(request)
+        std.time.sleep(std.time.millis(100))
+        match reply {
+            .Ok(response) => response,
+            .Err(error) => fail error,
+        }
+    }
+
+    ..
+}
+
+test "a read is shared for a short time and a slow one for longer" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "/_apis/", reply: FakeReply {} }]), Web.Reuse } {
+        let list = reuse_t_get("/Alpha/_apis/git/pullrequests?api-version=7.1")
+        let me = reuse_t_get("/_apis/connectionData?api-version=7.1-preview")
+        reuse_t_twice(list)?
+        reuse_t_twice(me)?
+        assert FakeWeb.asked().len() == 2
+        std.sys.Clock.Test.advance(std.time.millis(SHARED_MS))
+        Web.send(list)?
+        Web.send(me)?
+        assert FakeWeb.asked().len() == 3
+        std.sys.Clock.Test.advance(std.time.millis(SLOW_MS - SHARED_MS))
+        Web.send(me)?
+        assert FakeWeb.asked().len() == 4
+    }
+}
+
+test "another credential, body, size limit or reply type is another read" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "/_apis/", reply: FakeReply {} }]), Web.Reuse } {
+        reuse_t_twice(reuse_t_wiql("a", "pat-1", 1000, ""))?
+        reuse_t_twice(reuse_t_wiql("b", "pat-1", 1000, ""))?
+        reuse_t_twice(reuse_t_wiql("a", "pat-2", 1000, ""))?
+        reuse_t_twice(reuse_t_wiql("a", "pat-1", 5, ""))?
+        reuse_t_twice(reuse_t_wiql("a", "pat-1", 1000, "application/octet-stream"))?
+        assert FakeWeb.asked().len() == 5
+    }
+}
+
+test "a write or forget makes the next read reach the server, but a file stays" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "/_apis/", reply: FakeReply {} }]), Web.Reuse } {
+        let item = reuse_t_get("/_apis/wit/workitems/5")
+        let file = reuse_t_get("/_apis/git/repositories/r/blobs/0000000000000000000000000000000000000001")
+        reuse_t_twice(item)?
+        reuse_t_twice(file)?
+        assert FakeWeb.asked().len() == 2
+        let write = HttpRequest { method: .Patch, url: "https://dev.azure.com/contoso/_apis/wit/workitems/5", headers: reuse_t_headers("pat-1", ""), body: .None, max_bytes: 1000 }
+        reuse_t_twice(write)?
+        reuse_t_twice(item)?
+        reuse_t_twice(file)?
+        assert FakeWeb.asked().len() == 5
+        Web.forget()
+        Web.send(item)?
+        Web.send(file)?
+        assert FakeWeb.asked().len() == 6
+    }
+}
+
+test "a refused credential drops what it had read" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "/refused", reply: FakeReply { status: 401 } }, FakeRoute { part: "/_apis/", reply: FakeReply {} }]), Web.Reuse } {
+        let me = reuse_t_get("/_apis/connectionData")
+        let other = HttpRequest { method: .Get, url: "https://dev.azure.com/contoso/_apis/connectionData", headers: reuse_t_headers("pat-2", ""), body: .None, max_bytes: 1000 }
+        reuse_t_twice(me)?
+        reuse_t_twice(other)?
+        Web.send(reuse_t_get("/_apis/refused"))?
+        Web.send(me)?
+        Web.send(other)?
+        // The two identities, the refusal, and only the refused identity again.
+        assert FakeWeb.asked().len() == 4
+    }
+}
+
+test "a failed reply is not kept and a wait is not repeated" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([FakeReply { status: 429, retry_after: .Some(9) }, FakeReply { retry_after: .Some(3) }], []), Web.Reuse } {
+        let me = reuse_t_get("/_apis/connectionData")
+        assert Web.send(me)?.status == 429
+        assert Web.send(me)?.retry_after == .Some(3)
+        assert Web.send(me)?.retry_after.is_none()
+        assert FakeWeb.asked().len() == 2
+    }
+}
+
+test "overlapping reads are sent once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "/_apis/", reply: FakeReply { body: "{\"n\":1}" } }]), Web.TestNap, Web.Reuse } {
+        let file = reuse_t_get("/_apis/git/repositories/r/blobs/0000000000000000000000000000000000000002")
+        let codes = std.tasks.for_n_bounded(8, 8) { _i => reuse_t_status(file) }
+        for c in codes { assert c == 200 }
+        assert FakeWeb.asked().len() == 1
+    }
+}
+
+test "overlapping reads share a failure and the next one tries again" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.Random.Fixed, Web.Fake([FakeReply { broken: true }, FakeReply { broken: true }], []), Web.TestNap, Web.Reuse } {
+        let me = reuse_t_get("/_apis/connectionData")
+        let fails = std.tasks.for_n_bounded(8, 8) { _i => reuse_t_failed(me) }
+        for f in fails { assert f }
+        assert FakeWeb.asked().len() == 1
+        assert reuse_t_failed(me)
+        assert FakeWeb.asked().len() == 2
+    }
+}
+
+test "an anonymous identity is not kept" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Web.Fake([], [FakeRoute { part: "connectionData", reply: FakeReply { body: "{\"id\":\"aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa\",\"providerDisplayName\":\"Anonymous\"}" } }]), Web.Reuse } {
+        let me = reuse_t_get("/_apis/connectionData")
+        reuse_t_twice(me)?
+        assert FakeWeb.asked().len() == 2
+    }
+}

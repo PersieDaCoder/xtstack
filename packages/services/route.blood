@@ -1,0 +1,376 @@
+/// The dispatch of XTStack over its services (Connector.Route): each operation picks the service of an org by its `Provider`
+/// and calls that service's entry point. A service without a function for an operation answers with `has_no` (the Rust text).
+/// `app` and `xtcli` depend on this package.
+namespace services
+
+/// How many services are asked at the same time: all of them.
+priv const SERVICES: u64 = 4
+
+/// The services that have a connection, each with the part of the import it reads. Without any connection it is
+/// Azure DevOps, which then says what is missing. The problems of the import go with the first part.
+pub fn parts_of(found: core.Import) -> Vec<(core.Provider, core.Import)> {
+    let out: Vec<(core.Provider, core.Import)> = []
+    for p in core.all_providers() {
+        let part = only(found, p)
+        if !part.connections.is_empty() { out.push((p, part)) }
+    }
+    if out.is_empty() { out.push((core.Provider.AzureDevOps, only(found, core.Provider.AzureDevOps))) }
+    out[0].1.problems = found.problems.clone()
+    out
+}
+
+/// The part of an import that one service reads: its connections and its routes, and no problems.
+pub fn only(found: core.Import, p: core.Provider) -> core.Import {
+    let connections: Vec<core.Connection> = []
+    for c in found.connections { if core.Provider.of(c.org) == p { connections.push(c.clone()) } }
+    let routes: Vec<core.Place> = []
+    for r in found.routes { if core.Provider.of(r.org) == p { routes.push(r.clone()) } }
+    core.Import { connections, problems: [], routes }
+}
+
+/// The org of a read. `.None` for a read that names no org: a bare link, or the contributors of many pull requests.
+pub fn read_org(read: core.Read) -> Option<str> {
+    match read {
+        .Any(link) => match link {
+            .Item { org, .. } => .Some(org.clone()),
+            .Pr { org, .. } => .Some(org.clone()),
+            _ => .None,
+        },
+        .Form(item) => .Some(item.org.clone()),
+        .Kinds(place) | .Areas(place) | .Iterations(place) | .Tags(place) | .Repos(place) => .Some(place.org.clone()),
+        .Kind { place, .. } | .People { place, .. } | .File { place, .. } | .Search { place, .. } => .Some(place.org.clone()),
+        .Changed { place, .. } | .Mentions { place, .. } | .Boards { place, .. } => .Some(place.org.clone()),
+        .Branches { place, .. } => .Some(place.org.clone()),
+        .Avatar { org, .. } => .Some(org.clone()),
+        .Overview(key) | .Builds(key) => .Some(key.place.org.clone()),
+        .Compare { pr, .. } => .Some(pr.org.clone()),
+        .Contributors(_) => .None,
+    }
+}
+
+/// Who the token belongs to, and what it reaches. The service of the organization checks it.
+pub fn verify(asked: core.Asked) -> core.Verdict needs { core.Web, std.tasks.Tasks } fails { core.Trouble } {
+    match core.Provider.of(asked.org) {
+        .AzureDevOps => core.verify_with(asked.org, asked.token, asked.projects.clone())?,
+        .GitHub => github.verify(asked)?,
+        .GitLab => gitlab.verify(asked)?,
+        .Jira => jira.verify(asked)?,
+    }
+}
+
+priv fn snapshot_of(p: core.Provider, part: core.Import) -> core.Snapshot needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    match p {
+        .AzureDevOps => {
+            let (lists, _) = core.load_snapshot_with(part)
+            lists
+        },
+        .GitHub => github.snapshot(part, .None),
+        .GitLab => gitlab.snapshot(part, .None),
+        .Jira => jira.snapshot(part, .None),
+    }
+}
+
+/// The same, and `early` gets the lists before the threads of Azure DevOps are read. It gets the lists of all
+/// services at once, so no list becomes shorter for a moment.
+pub fn snapshot_early(found: core.Import, early: |core.Snapshot| -> ()) -> core.Snapshot needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let parts = parts_of(found)
+    if !(parts[0].0 is .AzureDevOps) {
+        return join_snapshots(std.tasks.for_n_bounded(parts.len(), SERVICES) { i => snapshot_of(parts[i].0, parts[i].1.clone()) })
+    }
+    let (listed, others) = scope {
+        let others_task = fork { std.tasks.for_n_bounded(parts.len() - 1, SERVICES) { i => snapshot_of(parts[i + 1].0, parts[i + 1].1.clone()) } }
+        let listed = core.list_snapshot(parts[0].1.clone())
+        (listed, std.tasks.Task.join_ok(move others_task))
+    }
+    if core.early_lists(listed) is .Some(lists) {
+        let first: Vec<core.Snapshot> = [lists.clone()]
+        first.append_move(others.clone())
+        early(join_snapshots(first))
+    }
+    let (own, _) = core.finish_snapshot(listed)
+    let all: Vec<core.Snapshot> = [own]
+    all.append_move(others.clone())
+    join_snapshots(all)
+}
+
+/// The lists of all services, one after the other. An account that two services know is there once.
+pub fn join_snapshots(all: Vec<core.Snapshot>) -> core.Snapshot {
+    let out = core.Snapshot {}
+    for s in all {
+        for a in s.accounts {
+            if !out.accounts.any({ b => b.sign_in_name.lower() == a.sign_in_name.lower() }) { out.accounts.push(a.clone()) }
+        }
+        out.projects.append_move(s.projects.clone())
+        out.work_items.append_move(s.work_items.clone())
+        out.pull_requests.append_move(s.pull_requests.clone())
+        out.errors.append_move(s.errors.clone())
+        out.faults.append_move(s.faults.clone())
+    }
+    out.work_items.sort_by({ a, b => b.changed.cmp(a.changed) })
+    // The ones that need you come first, then the newest.
+    out.pull_requests.sort_by({ a, b => if a.required != b.required { if a.required { .Less } else { .Greater } } else { b.created.cmp(a.created) } })
+    out
+}
+
+priv fn items_of(p: core.Provider, part: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    match p {
+        .AzureDevOps => core.load_items_with(part, skip),
+        .GitHub => github.items(part, skip),
+        .GitLab => gitlab.items(part, skip),
+        .Jira => jira.items(part, skip),
+    }
+}
+
+/// Only the work items of the lists. A list that a service does not give is named as missing.
+pub fn items(found: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let parts = parts_of(found)
+    let out = core.ItemLists {}
+    for lists in std.tasks.for_n_bounded(parts.len(), SERVICES, { i => items_of(parts[i].0, parts[i].1.clone(), skip) }) {
+        out.items.append_move(lists.items.clone())
+        out.missing.append_move(lists.missing.clone())
+        out.again = out.again || lists.again
+    }
+    out.items.sort_by({ a, b => b.changed.cmp(a.changed) })
+    out
+}
+
+priv fn home_of(p: core.Provider, part: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    match p {
+        .AzureDevOps => core.load_home_with(part, ask),
+        .GitHub => github.home(part, ask),
+        .GitLab => gitlab.home(part, ask),
+        .Jira => jira.home(part, ask),
+    }
+}
+
+/// The data of Home from every service, joined. The longest wait that a service asks for counts.
+pub fn home(found: core.Import, ask: core.HomeAsk) -> core.HomeLoad needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let parts = parts_of(found)
+    let out = core.HomeLoad {}
+    for part in std.tasks.for_n_bounded(parts.len(), SERVICES, { i => home_of(parts[i].0, parts[i].1.clone(), ask.clone()) }) {
+        out.data.me.append_move(part.data.me.clone())
+        out.data.prs.append_move(part.data.prs.clone())
+        out.data.items.append_move(part.data.items.clone())
+        out.data.mentions.append_move(part.data.mentions.clone())
+        out.data.sprints.append_move(part.data.sprints.clone())
+        out.data.sources.append_move(part.data.sources.clone())
+        out.data.problems.append_move(part.data.problems.clone())
+        if part.retry_after is .Some(wait) { out.retry_after = .Some(std.num.max(out.retry_after ?? 0, wait)) }
+    }
+    out
+}
+
+priv fn pulse_of(p: core.Provider, part: core.Import, ask: core.PulseAsk) -> core.Pulse needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    match p {
+        .AzureDevOps => core.load_pulse_with(part, ask),
+        .GitHub => github.pulse(part, ask),
+        .GitLab => gitlab.pulse(part, ask),
+        .Jira => jira.pulse(part, ask),
+    }
+}
+
+/// What changed since the last look, from every service. It failed only when no service answered.
+pub fn pulse(found: core.Import, ask: core.PulseAsk) -> core.Pulse needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let parts = parts_of(found)
+    let out = core.Pulse { failed: true }
+    for one in std.tasks.for_n_bounded(parts.len(), SERVICES, { i => pulse_of(parts[i].0, parts[i].1.clone(), ask.clone()) }) {
+        out.failed = out.failed && one.failed
+        out.items.append_move(one.items.clone())
+        out.whole.append_move(one.whole.clone())
+        out.threads.append_move(one.threads.clone())
+        out.looked.append_move(one.looked.clone())
+        out.trouble.append_move(one.trouble.clone())
+        if one.prs is .Some(mine) {
+            let joined: Vec<(core.PullRequest, u64)> = out.prs.clone() ?? []
+            joined.append_move(mine.clone())
+            out.prs = .Some(joined)
+        }
+    }
+    out
+}
+
+/// The detail of one pull request, from the service of its organization.
+pub fn pr_detail(found: core.Import, pr: core.PullRequest, limits: core.Limits) -> core.PrDetail needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let p = core.Provider.of(pr.org)
+    let part = only(found, p)
+    match p {
+        .AzureDevOps => core.load_pr_detail_with(part, pr, limits)?,
+        .GitHub => github.pr_detail(part, pr, limits)?,
+        .GitLab => gitlab.pr_detail(part, pr, limits)?,
+        .Jira => jira.pr_detail(part, pr, limits)?,
+    }
+}
+
+/// One work item in detail.
+pub fn item_detail(found: core.Import, wanted: core.ItemRef) -> core.ItemDetail needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let p = core.Provider.of(wanted.org)
+    let part = only(found, p)
+    match p {
+        .AzureDevOps => core.load_item_detail_with(part, wanted)?,
+        .GitHub => github.item_detail(part, wanted)?,
+        .GitLab => gitlab.item_detail(part, wanted)?,
+        .Jira => jira.item_detail(part, wanted)?,
+    }
+}
+
+priv fn read_of(p: core.Provider, part: core.Import, read: core.Read) -> core.Data needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match p {
+        .AzureDevOps => core.read_with(part, read)?,
+        .GitHub => github.read(part, read)?,
+        .GitLab => gitlab.read(part, read.clone())?,
+        .Jira => jira.read(part, read)?,
+    }
+}
+
+/// The contributors of pull requests: each service answers for its own.
+priv fn contributors(found: core.Import, keys: [core.PrKey]) -> Vec<core.ContributorReply> needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let out: Vec<core.ContributorReply> = []
+    for p in core.all_providers() {
+        let mine: Vec<core.PrKey> = []
+        for key in keys { if core.Provider.of(key.place.org) == p { mine.push(key.clone()) } }
+        if mine.is_empty() { continue }
+        let got: Result<core.Data, core.Problem> = try read_of(p, only(found, p), core.Read.Contributors(mine.clone()))
+        match got {
+            .Ok(.Contributors(all)) => out.append_move(all.clone()),
+            .Ok(_) => {},
+            .Err(error) => for key in mine { out.push(core.ContributorReply { pr: key.clone(), who: .Err(error.text.clone()) }) },
+        }
+    }
+    out
+}
+
+/// A bare number can be an item or a pull request of any service, so all of them look.
+priv fn any_match(found: core.Import, read: core.Read) -> core.Matches needs { core.Web, std.tasks.Tasks, std.sys.Clock } {
+    let parts = parts_of(found)
+    let out = core.Matches {}
+    let all: Vec<Result<core.Data, core.Problem>> = std.tasks.for_n_bounded(parts.len(), SERVICES) { i => try read_of(parts[i].0, parts[i].1.clone(), read.clone()) }
+    for part in all {
+        match part {
+            .Ok(.Any(one)) => {
+                out.items.append_move(one.items.clone())
+                out.prs.append_move(one.prs.clone())
+                out.notes.append_move(one.notes.clone())
+            },
+            .Ok(_) => {},
+            .Err(error) => out.notes.push(error.text.clone()),
+        }
+    }
+    // One service has it. That the others do not is no news.
+    if !out.items.is_empty() || !out.prs.is_empty() { out.notes.clear() }
+    out
+}
+
+/// One read, sent to the service of its organization. A read about more than one place goes to each service.
+pub fn read(found: core.Import, read: core.Read) -> core.Data needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    if read_org(read) is .Some(org) {
+        let p = core.Provider.of(org)
+        return read_of(p, only(found, p), read)?
+    }
+    match read {
+        .Contributors(keys) => .Contributors(contributors(found, keys)),
+        _ => .Any(any_match(found, read)),
+    }
+}
+
+priv fn answer_of(p: core.Provider, part: core.Import, request: core.Request) -> core.Reply needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match p {
+        .AzureDevOps => core.answer_with(part, request)?,
+        .GitHub => github.answer(part, request)?,
+        .GitLab => gitlab.answer(part, request)?,
+        .Jira => jira.answer(part, request)?,
+    }
+}
+
+/// The items of a filter from every service that it names. It fails only when no service answered.
+priv fn filtered(found: core.Import, places: [core.Project], filter: core.TaskFilter) -> core.ItemSet needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let wanted: Vec<(core.Provider, core.Request)> = []
+    for p in core.all_providers() {
+        let mine: Vec<core.Project> = []
+        for place in places { if core.Provider.of(place.org) == p { mine.push(place.clone()) } }
+        if !mine.is_empty() { wanted.push((p, core.Request.FilterTasks { places: mine, filter: filter.clone() })) }
+    }
+    let all: Vec<Result<core.Reply, core.Problem>> = std.tasks.for_n_bounded(wanted.len(), SERVICES) { i => try answer_of(wanted[i].0, only(found.clone(), wanted[i].0), wanted[i].1.clone()) }
+    let out = core.ItemSet {}
+    let readers: Vec<str> = []
+    let failed: Vec<str> = []
+    let good = false
+    for one in all {
+        match one {
+            .Ok(.Items(set)) => {
+                good = true
+                out.items.append_move(set.items.clone())
+                out.rows.append_move(set.rows.clone())
+                out.notes.append_move(set.notes.clone())
+                if set.reader != "" && !readers.contains(set.reader) { readers.push(set.reader.clone()) }
+            },
+            .Ok(_) => failed.push("the answer has no items"),
+            .Err(error) => failed.push(error.text.clone()),
+        }
+    }
+    if !good && !failed.is_empty() { fail core.problem(std.text.join(failed, "; ")) }
+    out.notes.append_move(failed)
+    out.reader = std.text.join(readers, ", ")
+    out
+}
+
+/// One answer to a request of a panel, from the service of its place.
+pub fn answer(found: core.Import, request: core.Request) -> core.Reply needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let org = match request {
+        .Sprints { place, .. } | .SprintItems { place, .. } | .Queries { place } | .Run { place, .. } => place.org.clone(),
+        .FilterTasks { places, filter } => return .Items(filtered(found, places, filter)?),
+    }
+    let p = core.Provider.of(org)
+    answer_of(p, only(found, p), request)?
+}
+
+priv fn write_of(p: core.Provider, part: core.Import, write: core.Write, reviewed: i64) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    match p {
+        .AzureDevOps => core.write_with(part, write, reviewed)?,
+        .GitHub => github.write(part, write, reviewed)?,
+        .GitLab => gitlab.write(part, write.clone(), reviewed)?,
+        .Jira => jira.write(part, write, reviewed)?,
+    }
+}
+
+/// Each service writes its own items. The rows come back in the order of the patches.
+priv fn update_many(found: core.Import, services: [core.Provider], patches: [core.ItemPatch], before: [core.Row<core.WorkItem>], reviewed: i64) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    if !before.is_empty() && before.len() != patches.len() { fail core.WriteError.Plan(core.PlanError.Rows) }
+    let rows: Vec<core.Row<core.WorkItem>> = []
+    for i in 0..patches.len() { rows.push(if before.is_empty() { .NotSent } else { before[i].clone() }) }
+    for p in services {
+        let at: Vec<u64> = []
+        for i in 0..patches.len() { if core.Provider.of(patches[i].place.org.clone()) == p { at.push(i) } }
+        let mine: Vec<core.ItemPatch> = []
+        let old: Vec<core.Row<core.WorkItem>> = []
+        for i in at {
+            mine.push(patches[i].clone())
+            if !before.is_empty() { old.push(before[i].clone()) }
+        }
+        let got: Result<core.Receipt, core.WriteError> = try write_of(p, only(found, p), core.Write.UpdateMany { patches: mine, before: old }, reviewed)
+        match got {
+            .Ok(.Items(done)) => for k in 0..std.num.min(at.len(), done.len()) { rows[at[k]] = done[k].clone() },
+            .Ok(_) => {},
+            // Another service may have written already, so the whole batch cannot fail.
+            .Err(error) => for i in at {
+                if rows[i].done().is_none() { rows[i] = if error.unsure() { .Unsure(error.clone()) } else { .Failed(error.clone()) } }
+            },
+        }
+    }
+    .Items(rows)
+}
+
+/// One change, sent to the service of its places. Only a change of many items may be about more than one service.
+pub fn write(found: core.Import, write: core.Write, reviewed: i64) -> core.Receipt needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.WriteError } {
+    let places = core.Write.places(write)
+    if write is .LinkItems { pr, .. } { places.push(pr.place.clone()) }
+    let services: Vec<core.Provider> = []
+    for p in core.all_providers() {
+        if places.any({ place => core.Provider.of(place.org) == p }) { services.push(p) }
+    }
+    if services.is_empty() { fail core.WriteError.Plan(core.PlanError.NoChanges) }
+    if services.len() == 1 { return write_of(services[0], only(found, services[0]), write, reviewed)? }
+    match write {
+        .UpdateMany { patches, before } => update_many(found, services, patches, before, reviewed)?,
+        _ => fail core.WriteError.Setup("this change is about more than one service. Do it for each service."),
+    }
+}

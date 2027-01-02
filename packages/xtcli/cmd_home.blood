@@ -1,0 +1,176 @@
+namespace xtcli
+
+// The `paths`, `log`, `config` and `home` commands, ported from `cmd_home.blood`. `home` reads every service
+// through `services.home`, the same routing as the window.
+
+/// Local settings
+@derive(cli.Command)
+pub enum ConfigCmd {
+    /// Show local settings
+    Show,
+    /// Remember the email address for an account
+    SetEmail {
+        @cli.Command(positional: true)
+        account: str,
+        @cli.Command(positional: true)
+        email: str,
+    },
+}
+
+/// A text as a JSON string.
+priv fn home_json(text: str) -> str {
+    std.json.encode(text)
+}
+
+/// The switches: every field with its value, in the order of the struct.
+priv fn home_switches_text(s: core.Switches) -> str {
+    "Switches { comments: ${s.comments}, checks: ${s.checks}, merged: ${s.merged}, review: ${s.review}, answered: ${s.answered}, votes: ${s.votes}, mentions: ${s.mentions}, assigned: ${s.assigned}, items: ${s.items} }"
+}
+
+/// One audit entry as JSON, its keys in sorted order.
+priv fn home_log_json(e: core.WriteLog) -> str {
+    "{\"at\":${home_json(e.at)},\"result\":${home_json(e.result)},\"target\":${home_json(e.target)},\"what\":${home_json(e.what)},\"who\":${home_json(e.who)}}"
+}
+
+/// `paths`: the config, data and old PAT folders.
+pub fn run_paths(ctx: Context) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if ctx.format.json {
+        let body: str = "{\"config\":${home_json(ctx.folders.config.clone())},\"data\":${home_json(ctx.folders.data.clone())},\"old_pats\":${home_json(ctx.folders.old_pats.clone())}}"
+        Format.value_text(ctx.format, body)?
+    } else {
+        let text: str = "config   ${ctx.folders.config}\ndata     ${ctx.folders.data}\nold PATs ${ctx.folders.old_pats}"
+        Format.line_always(ctx.format, text)?
+    }
+}
+
+/// `log`: the newest entries of the audit file, with the newest last, as a table or as JSON.
+pub fn run_log(count: u64, ctx: Context) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let path: str = std.path.join(ctx.folders.config.clone(), "audit.jsonl")
+    let entries: Vec<core.WriteLog> = core.last_writes(path, count)
+    if ctx.format.json {
+        let rows: Vec<str> = []
+        for e in entries {
+            rows.push(home_log_json(e))
+        }
+        Format.value_text(ctx.format, "[${std.text.join(rows, ",")}]")?
+    } else {
+        let table: Vec<Vec<str>> = []
+        for e in entries {
+            let at: str = core.local_iso(e.at.clone()) catch { std.sys.IoError { .. } => e.at.clone() }
+            let row: Vec<str> = [at, e.who.clone(), e.target.clone(), e.what.clone(), e.result.clone()].to_vec()
+            table.push(row)
+        }
+        Format.line_always(ctx.format, text_columns(table, ["WHEN", "WHO", "TARGET", "WHAT", "RESULT"]))?
+    }
+}
+
+/// `config`: show the settings, or remember the email of an account.
+pub fn run_config(command: ConfigCmd, ctx: Context) -> () needs { std.sys.Fs, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let shelf: core.Shelf = core.Shelf.new(ctx.folders.data.clone())
+    match command {
+        ConfigCmd.Show => {
+            let settings: core.Settings = shelf.settings()?
+            if ctx.format.json {
+                Format.data(ctx.format, settings)?
+            } else {
+                Format.line(ctx.format, "emails: ${settings.emails.len()}")?
+                for (account, email) in settings.emails {
+                    Format.line(ctx.format, "  ${account} = ${email}")?
+                }
+                Format.line(ctx.format, "switches: ${home_switches_text(settings.switches)}")?
+            }
+        },
+        ConfigCmd.SetEmail { account, email } => {
+            let settings: core.Settings = shelf.settings()?
+            settings.emails.retain { p => !std.text.eq_ignore_ascii_case(p.0, account) }
+            settings.emails.push((account.clone(), email.clone()))
+            shelf.save_settings(settings)?
+            if ctx.format.json {
+                Format.value_text(ctx.format, "{\"account\":${home_json(account)},\"email\":${home_json(email)}}")?
+            } else {
+                Format.line(ctx.format, "Set email for ${account} to ${email}")?
+            }
+        },
+    }
+}
+
+
+/// The name of a group.
+priv fn home_group_name(kind: core.GroupKind) -> str {
+    match kind {
+        core.GroupKind.MyPrs => "MyPrs",
+        core.GroupKind.ToReview => "ToReview",
+        core.GroupKind.StillOpen => "StillOpen",
+        core.GroupKind.PlanGaps => "PlanGaps",
+        core.GroupKind.News => "News",
+        core.GroupKind.DoneToday => "DoneToday",
+    }
+}
+
+/// A text padded with spaces on the right to `width` characters (a longer text stays as it is).
+priv fn home_pad(text: str, width: u64) -> str {
+    let chars: u64 = 0
+    for c in text.chars() {
+        chars = chars + 1
+    }
+    let out: str = text.clone()
+    for _ in chars..width {
+        out.push(" ")
+    }
+    out
+}
+
+/// One row of the home view as JSON, its keys in sorted order.
+priv fn home_row_json(row: core.HomeRow) -> str {
+    let when: str = match row.when.clone() {
+        .Some(w) => std.json.encode(w),
+        .None => "null",
+    }
+    "{\"fresh\":${if row.fresh { "true" } else { "false" }},\"name\":${std.json.encode(row.name.clone())},\"reason\":${std.json.encode(core.Reason.text(row.reason.clone()))},\"title\":${std.json.encode(row.title.clone())},\"url\":${std.json.encode(row.url.clone())},\"when\":$when}"
+}
+
+/// `home`: the summary of every connected service.
+pub fn run_home(deep: bool, c: Context) -> () needs { core.Desk, core.Connector, core.Web, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { core.Problem, std.sys.IoError, std.json.Bad } {
+    let found = c.found()?
+    let shelf: core.Shelf = core.Shelf.new(c.folders.data.clone())
+    let settings: core.Settings = shelf.settings() catch { core.Problem { .. } => core.Settings {} }
+    let now: i64 = core.now_ms()
+    let today: core.Day = core.day_at(now)?
+    let day_start: i64 = core.day_start(now)?
+    let ask: core.HomeAsk = core.HomeAsk { emails: settings.emails.clone(), since: core.iso_at(day_start), deep: deep }
+    let load: core.HomeLoad = services.home(found, ask)
+    let data: core.HomeData = load.data.clone()
+    let lens: core.Lens = core.Lens { now: now, day_start: day_start, today: today, project: .None, focus: .None, switches: settings.switches }
+    let marks: core.Marks = shelf.marks() catch { core.Problem { .. } => core.Marks {} }
+    let result: core.Look = core.look(data.clone(), marks, lens)
+    if c.format.json {
+        let groups: Vec<str> = []
+        for group in result.view.groups.clone() {
+            let rows: Vec<str> = []
+            for row in group.rows.clone() {
+                rows.push(home_row_json(row))
+            }
+            groups.push("{\"group\":${std.json.encode(home_group_name(group.kind))},\"idle\":${group.idle},\"rows\":[${std.text.join(rows, ",")}]}")
+        }
+        let retry: str = match load.retry_after {
+            .Some(n) => "${n}",
+            .None => "null",
+        }
+        let view: str = "{\"elsewhere\":${result.view.elsewhere},\"fresh\":${result.view.fresh},\"groups\":[${std.text.join(groups, ",")}],\"need_you\":${result.view.need_you}}"
+        Format.value_text(c.format, "{\"data\":${std.json.encode(data.clone())},\"problem\":$retry,\"view\":$view}")?
+    } else {
+        Format.line(c.format, "Home: ${result.view.need_you} need you, ${result.view.fresh} fresh, ${result.view.elsewhere} elsewhere")?
+        for group in result.view.groups.clone() {
+            if group.rows.len() == 0 && group.idle == 0 {
+                continue
+            }
+            Format.line(c.format, "${home_group_name(group.kind)} (${group.idle} more idle)")?
+            for row in group.rows.clone() {
+                Format.line(c.format, "  ${home_pad(row.name.clone(), 12)} ${row.title} - ${core.Reason.text(row.reason.clone())} [${row.url}]")?
+            }
+        }
+        for problem in data.problems.clone() {
+            Format.line(c.format, "problem: ${problem}")?
+        }
+    }
+}

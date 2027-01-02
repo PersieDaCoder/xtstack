@@ -1,0 +1,566 @@
+/// Lists of issues, search, and the answers for the pickers.
+namespace jira
+
+priv const JIRA_SEARCHED: u64 = 200
+priv const JIRA_TALKED: u64 = 50
+
+/// Opens the sites of these connections at once. A connection that does not sign in is listed with its error.
+priv fn jira_open_all(conns: Vec<core.Connection>, once: bool) -> (Vec<Site>, Vec<(core.Connection, core.AdoError)>) needs { core.Web, std.tasks.Tasks } {
+    let opened = std.tasks.for_n_bounded(conns.len(), core.WIDTH) { i => try site_open_with(conns[i].clone(), once) }
+    let sites: Vec<Site> = []
+    let refused: Vec<(core.Connection, core.AdoError)> = []
+    for i in 0..opened.len() {
+        match opened[i].clone() {
+            .Ok(site) => sites.push(site),
+            .Err(error) => refused.push((conns[i].clone(), error)),
+        }
+    }
+    (sites, refused)
+}
+
+/// A fault of the snapshot: where it happened, in which area, and the words for the user.
+priv fn jira_fault(org: str, account: str, area: core.Area, error: core.AdoError) -> core.Fault {
+    let refused = error.kind == core.ErrorKind.NotSignedIn || error.kind == core.ErrorKind.Unauthorized || error.kind == core.ErrorKind.Forbidden
+    core.Fault { org: org.clone(), account: account.clone(), area, refused, text: error.text() }
+}
+
+/// The open issues of the user in one project, and whether there are more than the limit.
+priv fn jira_my_items(s: Site) -> (Vec<core.WorkItem>, bool) needs { core.Web } fails { core.AdoError } {
+    let shape = site_shape(s.clone())?
+    let jql = "${site_in_project(s.clone())} AND assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"
+    let found = site_sure(s.clone(), site_search(s.clone(), jql, jira_shape_fields(shape.clone(), []), JIRA_RESULTS, "read your issues")?)?
+    let items: Vec<core.WorkItem> = []
+    for issue in found.issues.clone() {
+        if jira_work_item(s, shape, issue) is .Some(item) { items.push(item) }
+    }
+    (items, found.cut)
+}
+
+/// The same item of the same organization is kept once.
+priv fn jira_has_item(items: Vec<core.WorkItem>, id: u32, org: str) -> bool {
+    for i in items {
+        if i.id == id && i.org.eq_ignore_ascii_case(org) { return true }
+    }
+    false
+}
+
+/// Items with the newest change first. A stable sort: equal times keep their order.
+priv fn jira_changed_first(move items: Vec<core.WorkItem>) -> Vec<core.WorkItem> {
+    let out = items
+    out.sort_by({ a, b => b.changed.cmp(a.changed) })
+    out
+}
+
+/// What went wrong with the issues of one site.
+priv enum JiraListTrouble {
+    /// Only the issues that changed last were read.
+    Cut(Site),
+    Failed(Site, core.AdoError),
+}
+
+/// Reads your issues of all sites at the same time, each issue once. The troubles are in the order of the sites.
+priv fn jira_my_issues(found: core.Import, sites: Vec<Site>) -> (Vec<core.WorkItem>, Vec<JiraListTrouble>) needs { core.Web, std.tasks.Tasks } {
+    let items: Vec<core.WorkItem> = []
+    let troubles: Vec<JiraListTrouble> = []
+    let reads = std.tasks.for_n_bounded(sites.len(), core.WIDTH) { i => try jira_my_items(sites[i].clone()) }
+    for i in 0..sites.len() {
+        let site = sites[i].clone()
+        match reads[i].clone() {
+            .Ok((read, cut)) => {
+                if cut { troubles.push(.Cut(site)) }
+                for item in read {
+                    if !jira_has_item(items.clone(), item.id, item.org.clone()) { items.push(item.clone()) }
+                }
+            },
+            .Err(error) => {
+                // A project that this account may not read is no trouble when another account reads it.
+                if !(core.is_expected(error.clone()) && !jira_is_routed(found, site.connection.clone())) {
+                    troubles.push(.Failed(site, error))
+                }
+            },
+        }
+    }
+    (items, troubles)
+}
+
+/// The snapshot of all sites that the file signs in to: accounts, projects, items and faults.
+pub fn jira_snapshot(found: core.Import) -> core.Snapshot needs { core.Web, std.tasks.Tasks } {
+    let accounts: Vec<core.Account> = []
+    let projects: Vec<core.Project> = []
+    let faults: Vec<core.Fault> = []
+    let errors: Vec<str> = found.problems.clone()
+    let (sites, refused) = jira_open_all(found.connections.clone(), false)
+    for site in sites.clone() {
+        if !accounts.any({ a => a.sign_in_name.eq_ignore_ascii_case(site.account.clone()) }) {
+            accounts.push(core.Account { sign_in_name: site.account.clone(), display_name: site.me.name.clone() })
+        }
+        let place = site_place(site.clone())
+        if !projects.contains(place.clone()) { projects.push(place) }
+    }
+    for (connection, error) in refused {
+        let account = connection.account.clone() ?? ""
+        faults.push(jira_fault(connection.org.clone(), account, core.Area.SignIn, error.clone()))
+        errors.push(error.text())
+    }
+    let (items, troubles) = jira_my_issues(found.clone(), sites.clone())
+    for trouble in troubles {
+        let fault = match trouble {
+            .Cut(site) => jira_fault(site.org.clone(), site.account.clone(), core.Area.Items, site.client.error(core.ErrorKind.Unexpected, "read your issues", "showing only the ${JIRA_RESULTS} issues that changed last")),
+            .Failed(site, error) => jira_fault(site.org.clone(), site.account.clone(), core.Area.Items, error),
+        }
+        errors.push(fault.text.clone())
+        faults.push(fault)
+    }
+    core.Snapshot { accounts, projects, work_items: jira_changed_first(items), pull_requests: [], errors, faults }
+}
+
+/// The work item lists of the accounts that answer. An account in skip is not asked.
+pub fn jira_items(found: core.Import, skip: [str]) -> core.ItemLists needs { core.Web, std.tasks.Tasks } {
+    let missing: Vec<(str, str)> = []
+    let connections: Vec<core.Connection> = []
+    for c in found.connections.clone() {
+        if jira_in_list(skip, core.reader(c.org.clone(), c.key.clone())) {
+            missing.push((c.org.clone(), c.project.clone()))
+        } else {
+            connections.push(c.clone())
+        }
+    }
+    let again = false
+    let (sites, refused) = jira_open_all(connections, false)
+    for (connection, error) in refused {
+        missing.push((connection.org.clone(), connection.project.clone()))
+        if !core.is_refused(error) { again = true }
+    }
+    let (items, troubles) = jira_my_issues(found.clone(), sites)
+    for trouble in troubles {
+        if trouble is .Failed(site, error) {
+            missing.push((site.connection.org.clone(), site.connection.project.clone()))
+            if !core.is_refused(error) { again = true }
+        }
+    }
+    core.ItemLists { items: jira_changed_first(items), missing, again }
+}
+
+/// The answer of Jira to one read of the app.
+pub fn jira_read(found: core.Import, read: core.Read) -> core.Data needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    match read {
+        core.Read.Any(link) => core.Data.Any(jira_any(found, link)),
+        core.Read.Form(item) => {
+            let place = core.ItemRef.as_project(item.clone())
+            let (form, reader) = jira_first(found, place, { s => try jira_form(s, item.id) })?
+            let shown = form
+            if !reader.eq_ignore_ascii_case(item.account.clone()) {
+                shown.notes.push("read with ${reader}; ${item.account} could not read it")
+            }
+            core.Data.Form(shown)
+        },
+        core.Read.Kinds(place) => {
+            let (kinds, _) = jira_first(found, place, { s => try site_kinds(s) })?
+            let infos: Vec<core.KindInfo> = []
+            for k in kinds { infos.push(jira_kind_info(k, jira_no_rules())) }
+            core.Data.Kinds(infos)
+        },
+        core.Read.Kind { place, kind } => {
+            let (info, _) = jira_first(found, place, { s => try jira_kind(s, kind.clone()) })?
+            core.Data.Kind(info)
+        },
+        core.Read.Areas(place) => {
+            let (tree, _) = jira_first(found, place, { s => try jira_areas(s) })?
+            core.Data.Tree(tree)
+        },
+        core.Read.Iterations(place) => {
+            let (tree, _) = jira_first(found, place, { s => try site_iterations(s) })?
+            core.Data.Tree(tree)
+        },
+        core.Read.Tags(place) => {
+            let (tags, _) = jira_first(found, place, { s => try jira_labels(s) })?
+            core.Data.Tags(tags)
+        },
+        core.Read.People { place, wanted } => {
+            let (people, _) = jira_first(found, place, { s => try jira_people(s, wanted.clone()) })?
+            core.Data.People(people)
+        },
+        // Jira keeps the pictures of people on other hosts, and a token goes only to its own.
+        core.Read.Avatar { org, wanted } => core.Data.File(jira_no_bytes()),
+        core.Read.File { place, url, max_bytes } => {
+            let (bytes, _) = jira_first(found, place, { s => try jira_file(s, url.clone(), max_bytes) })?
+            core.Data.File(bytes)
+        },
+        core.Read.Search { place, words } => core.Data.Items(jira_search(found, place, words)?),
+        core.Read.Changed { place, since, known } => {
+            let (set, _) = jira_first(found, place, { s => try jira_changed_site(s, since.clone(), known.clone()) })?
+            core.Data.Items(set)
+        },
+        core.Read.Mentions { place, days } => {
+            let (mentions, _) = jira_first(found, place, { s => try jira_mentioned(s, days) })?
+            core.Data.Mentions(mentions)
+        },
+        core.Read.Boards { place, team } => {
+            let (boards, _) = jira_first(found, place, { s => try site_columns(s, team.clone()) })?
+            core.Data.Boards(boards)
+        },
+        core.Read.Overview(_) => fail core.Problem { text: core.has_no(provider(), "pull requests") },
+        core.Read.Compare { pr, from, to } => fail core.Problem { text: core.has_no(provider(), "pull requests") },
+        core.Read.Contributors(_) => fail core.Problem { text: core.has_no(provider(), "pull requests") },
+        core.Read.Repos(_) => fail core.Problem { text: core.has_no(provider(), "code") },
+        core.Read.Branches { place, repo, wanted } => fail core.Problem { text: core.has_no(provider(), "code") },
+        core.Read.Builds(_) => fail core.Problem { text: core.has_no(provider(), "builds") },
+    }
+}
+
+/// The components of the project as the areas of the app.
+priv fn jira_areas(s: Site) -> core.TreeNode needs { core.Web } fails { core.AdoError } {
+    let children: Vec<core.TreeNode> = []
+    let comps = jira_components(s.clone())?
+    for c in comps {
+        children.push(core.TreeNode { id: c.0.clone(), path: c.1.clone(), name: c.1.clone(), children: [] })
+    }
+    core.TreeNode { name: s.key.clone(), path: s.key.clone(), children, ..core.TreeNode {} }
+}
+
+/// One issue of a site, or none when the site has no such work item.
+priv fn jira_one(s: Site, id: u32) -> Option<core.WorkItem> needs { core.Web } fails { core.AdoError } {
+    let shape = site_shape(s.clone())?
+    let issue = site_issue(s.clone(), id)?
+    jira_work_item(s, shape, issue)
+}
+
+/// Like jira_one, but an issue that the project does not have is no error.
+priv fn jira_one_or_none(s: Site, id: u32) -> Option<core.WorkItem> needs { core.Web } fails { core.AdoError } {
+    let attempt: Result<Option<core.WorkItem>, core.AdoError> = try jira_one(s, id)
+    match attempt {
+        .Ok(found) => found,
+        .Err(error) => {
+            if error.kind == core.ErrorKind.NotFound { return .None }
+            fail error
+        },
+    }
+}
+
+/// The issue with this number in every organization that has it.
+priv fn jira_any(found: core.Import, link: core.Link) -> core.Matches needs { core.Web, std.tasks.Tasks } {
+    let out = core.Matches {}
+    let only: Option<str> = .None
+    let id: u32 = 0
+    match link {
+        core.Link.Item { org, id: wanted } => {
+            only = .Some(org.clone())
+            id = wanted
+        },
+        core.Link.Bare(wanted) => id = wanted,
+        core.Link.Pr { org, id: ignored } => {
+            out.notes.push(core.has_no(provider(), "pull requests"))
+            return out
+        },
+    }
+    let orgs: Vec<str> = []
+    for c in found.connections.clone() {
+        let wanted = match only.clone() {
+            .Some(o) => o.eq_ignore_ascii_case(c.org.clone()),
+            .None => true,
+        }
+        if wanted && !orgs.any({ o => o.eq_ignore_ascii_case(c.org.clone()) }) { orgs.push(c.org.clone()) }
+    }
+    if orgs.is_empty() {
+        match only.clone() {
+            .Some(org) => out.notes.push("no account can read ${core.org_name(org)} in Jira. Add it in Accounts"),
+            .None => {},
+        }
+    }
+    let reads = std.tasks.for_n_bounded(orgs.len(), core.WIDTH) { i => try jira_first(found.clone(), core.Project { org: orgs[i].clone(), ..core.Project {} }, { s => try jira_one_or_none(s, id) }) }
+    for i in 0..orgs.len() {
+        match reads[i].clone() {
+            .Ok((item, _)) => {
+                match item {
+                    .Some(w) => out.items.push(w),
+                    .None => out.notes.push("Jira has no ${core.item_name_of(orgs[i].clone(), id)}, or it is hidden from your accounts"),
+                }
+            },
+            .Err(problem) => out.notes.push(problem.text),
+        }
+    }
+    out
+}
+
+/// The search of the words and the number of the issue, in one project.
+priv fn jira_search(found: core.Import, place: core.Project, words: str) -> core.ItemSet needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.Problem } {
+    let raw = words.trim()
+    if raw.is_empty() { fail core.Problem { text: "Enter a word to search for." } }
+    let (set, _) = jira_first(found, place, { s => try jira_search_site(s, raw.clone()) })?
+    set
+}
+
+priv fn jira_search_site(s: Site, raw: str) -> core.ItemSet needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.AdoError } {
+    let start = "${s.key.lower()}-"
+    let low = raw.lower()
+    let number = if low.starts_with(start.clone()) { low[start.len()..low.len()].clone() } else { low.clone() }
+    let id: Option<u32> = if core.is_number(number.clone()) {
+        let parsed: Option<u64> = try std.text.parse_u64(number)
+        match parsed {
+            .Some(n) => if n <= std.u32.MAX.to_u64() { Option.Some(n.to_u32()) } else { Option.None },
+            .None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+    let said = jira_plain_words(raw.clone())
+    let set = if said.is_empty() {
+        core.ItemSet { reader: s.account.clone() }
+    } else {
+        jira_item_set(s.clone(), "${site_in_project(s.clone())} AND text ~ ${jira_quoted(said)} ORDER BY updated DESC", JIRA_SEARCHED, "search issues")?
+    }
+    let wanted_id: Option<u32> = match id {
+        .Some(n) => if jira_has_item(set.items.clone(), n, s.org.clone()) { .None } else { .Some(n) },
+        .None => Option.None,
+    }
+    match wanted_id {
+        .Some(n) => {
+            let attempt: Result<Option<core.WorkItem>, core.AdoError> = try jira_one(s.clone(), n)
+            match attempt {
+                .Ok(found) => match found {
+                    .Some(item) => {
+                        let rows: Vec<(u32, Option<u32>)> = []
+                        rows.push((item.id, .None))
+                        for r in set.rows.clone() { rows.push(r) }
+                        let items: Vec<core.WorkItem> = [item].to_vec()
+                        for i in set.items.clone() { items.push(i.clone()) }
+                        return core.ItemSet { items, rows, reader: set.reader.clone(), notes: set.notes.clone() }
+                    },
+                    .None => {},
+                },
+                .Err(error) => {
+                    if error.kind != core.ErrorKind.NotFound { fail error }
+                },
+            }
+        },
+        .None => {},
+    }
+    set
+}
+
+/// The changes of one project since a moment: the items that are new, and the ones that are known or mine.
+priv fn jira_changed_site(s: Site, since: str, known: Vec<u32>) -> core.ItemSet needs { core.Web, std.tasks.Tasks, std.sys.Clock } fails { core.AdoError } {
+    let jql = "${site_in_project(s.clone())} AND ${jira_updated_since(since.clone())} ORDER BY updated DESC"
+    let set = jira_item_set(s.clone(), jql, JIRA_RESULTS, "read changed issues")?
+    let from = core.millis(since)
+    let items: Vec<core.WorkItem> = []
+    for i in set.items.clone() {
+        // A moment that is missing is earlier than any moment.
+        let fresh = core.millis(i.changed.clone()) > from
+        if fresh && (known.contains(i.id) || i.assigned_to == s.me.name) { items.push(i.clone()) }
+    }
+    let rows = set.rows.filter({ row => items.any({ i => i.id == row.0 }) })
+    core.ItemSet { items, rows, reader: set.reader.clone(), notes: set.notes.clone() }
+}
+
+/// Issues where a comment may mention the user. Jira does not document this query, so the comments decide.
+pub fn jira_mention_query(s: Site, days: u32) -> str {
+    "${site_in_project(s)} AND updated >= -${days}d AND comment ~ currentUser() ORDER BY updated DESC"
+}
+
+/// The comments that mention the user, newest first.
+pub fn jira_mentioned(s: Site, days: u32) -> Vec<(core.ItemRef, core.ItemComment)> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let fields: [str] = ["summary", "status", "issuetype", "assignee", "timeestimate"]
+    let asked: Result<Found, core.AdoError> = try site_search(s.clone(), jira_mention_query(s.clone(), days), fields, JIRA_TALKED, "find mentions")
+    let found = match asked {
+        .Ok(f) => f,
+        .Err(error) => {
+            if error.kind != core.ErrorKind.Rejected { fail error }
+            site_search(s.clone(), "${site_in_project(s.clone())} AND updated >= -${days}d ORDER BY updated DESC", fields, JIRA_TALKED, "find mentions")?
+        },
+    }
+    let items: Vec<core.ItemRef> = []
+    for issue in found.issues {
+        if jira_item_ref(s, issue) is .Some(r) { items.push(r) }
+    }
+    let replies = std.tasks.for_n_bounded(items.len(), core.WIDTH) { i => try jira_raw_comments(s.clone(), items[i].id) }
+    let out: Vec<(core.ItemRef, core.ItemComment)> = []
+    for i in 0..items.len() {
+        for c in replies[i].clone()? {
+            let body = core.value_at(c.clone(), "body")
+            let to_me = match body {
+                .Some(b) => text_mentions(b.to_owned(), s.me.id),
+                .None => false,
+            }
+            if to_me {
+                let comment = jira_comment(s, c.clone())
+                if !comment.mine { out.push((items[i].clone(), comment)) }
+            }
+        }
+    }
+    out.sort_by({ a, b => core.millis(b.1.when.clone()).cmp(core.millis(a.1.when.clone())) })
+    out
+}
+
+/// Words of a filter as lower-case values, split at semicolons.
+priv fn jira_given(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in values {
+        for part in v.split(";") {
+            let t = part.trim().lower()
+            if !t.is_empty() { out.push(t) }
+        }
+    }
+    out
+}
+
+/// The values of all that contain one of the wanted ones, sorted and without repeats.
+priv fn jira_hits(all: Vec<str>, wanted: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in all {
+        let low = v.lower()
+        let hit = false
+        for w in wanted {
+            if low.contains(w) { hit = true }
+        }
+        if hit && !out.contains(v.clone()) { out.push(v.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// The filter of the user as JQL. None: nothing in this project can match.
+pub fn jira_filter_query(s: Site, filter: core.TaskFilter) -> Option<str> needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let parts: Vec<str> = [site_in_project(s.clone())].to_vec()
+    let states = jira_given(filter.states.clone())
+    let kinds = jira_given(filter.kinds.clone())
+    if !states.is_empty() || !kinds.is_empty() {
+        // JQL refuses a name that the site does not have, so only names of this project go into it.
+        let known = site_kinds(s.clone())?
+        let all: Vec<str> = []
+        for k in known.clone() {
+            for st in k.states.clone() { all.push(st.name.clone()) }
+        }
+        if !states.is_empty() {
+            let hit = jira_hits(all, states.clone())
+            parts.push("status in (${jira_join_quoted(hit.clone())})")
+            if hit.is_empty() { return .None }
+        }
+        if !kinds.is_empty() {
+            let names: Vec<str> = []
+            for k in known { names.push(k.name.clone()) }
+            let hit = jira_hits(names, kinds.clone())
+            parts.push("issuetype in (${jira_join_quoted(hit.clone())})")
+            if hit.is_empty() { return .None }
+        }
+    }
+    let tags = jira_given(filter.tags.clone())
+    if !tags.is_empty() {
+        let hit = jira_hits(jira_labels(s.clone())?, tags)
+        parts.push("labels in (${jira_join_quoted(hit.clone())})")
+        if hit.is_empty() { return .None }
+    }
+    let names = jira_given(filter.assignees.clone())
+    if !names.is_empty() {
+        let ids: Vec<str> = []
+        for name in names {
+            if s.account.lower() == name {
+                ids.push(s.me.id.clone())
+            } else {
+                for p in jira_people(s, name)? { ids.push(p.id.clone()) }
+            }
+        }
+        parts.push("assignee in (${jira_join_quoted(ids.clone())})")
+        if ids.is_empty() { return .None }
+    }
+    let said = jira_plain_words(filter.text.clone())
+    if said.is_empty() && !filter.text.trim().is_empty() { return .None }
+    if !said.is_empty() { parts.push("summary ~ ${jira_quoted(said)}") }
+    Option.Some("${std.text.join(parts, " AND ")} ORDER BY updated DESC")
+}
+
+/// The values as quoted JQL, joined with commas.
+priv fn jira_join_quoted(values: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for v in values { quoted.push(jira_quoted(v)) }
+    std.text.join(quoted, ", ")
+}
+
+/// The items that match the filter, in each project of the places.
+pub fn jira_filter_tasks(found: core.Import, places: [core.Project], filter: core.TaskFilter) -> core.ItemSet needs { core.Web, std.tasks.Tasks } fails { core.Problem } {
+    let reads = std.tasks.for_n_bounded(places.len(), core.WIDTH) { i => try jira_first(found.clone(), places[i].clone(), { s => try jira_filter_site(s, filter.clone()) }) }
+    let out = core.ItemSet {}
+    let failed: Vec<str> = []
+    let answered = false
+    for i in 0..places.len() {
+        match reads[i].clone() {
+            .Ok((set, reader)) => {
+                answered = true
+                out.reader = reader
+                for item in set.items { out.items.push(item.clone()) }
+                for row in set.rows { out.rows.push(row) }
+                for note in set.notes { out.notes.push(note.clone()) }
+            },
+            .Err(problem) => failed.push(problem.text),
+        }
+    }
+    if !answered && !failed.is_empty() { fail core.Problem { text: std.text.join(failed, "; ") } }
+    for note in failed { out.notes.push(note.clone()) }
+    out
+}
+
+priv fn jira_filter_site(s: Site, filter: core.TaskFilter) -> core.ItemSet needs { core.Web, std.tasks.Tasks } fails { core.AdoError } {
+    let query = jira_filter_query(s.clone(), filter)?
+    match query {
+        .Some(jql) => jira_item_set(s.clone(), jql, JIRA_SEARCHED, "filter issues")?,
+        .None => core.ItemSet { reader: s.account.clone() },
+    }
+}
+
+/// The first site of the place that answers. Its reader is the account that answered.
+pub fn jira_first<T>(found: core.Import, place: core.Project, read: (Site) -> Result<T, core.AdoError>) -> (T, str) needs { core.Web } fails { core.Problem } {
+    let connections: Vec<core.Connection> = []
+    let matching: Vec<core.Connection> = []
+    for c in found.connections.clone() {
+        if c.org.eq_ignore_ascii_case(place.org) { connections.push(c.clone()) }
+    }
+    for c in connections.clone() {
+        let own = match c.account.clone() {
+            .Some(a) => a.eq_ignore_ascii_case(place.account),
+            .None => false,
+        }
+        if own { matching.push(c.clone()) }
+    }
+    for c in connections {
+        let own = matching.contains(c.clone())
+        if !own { matching.push(c.clone()) }
+    }
+    let failed: Vec<str> = []
+    for connection in matching {
+        let attempt: Result<(T, str), core.AdoError> = try jira_read_one(connection, read)
+        match attempt {
+            .Ok(done) => return done,
+            .Err(error) => {
+                let line = error.text()
+                if !failed.contains(line.clone()) { failed.push(line) }
+            },
+        }
+    }
+    if failed.is_empty() { failed.push("no account can read ${core.org_name(place.org.clone())} in Jira. Add it in Accounts") }
+    fail core.Problem { text: std.text.join(failed, "; ") }
+}
+
+/// One connection: its site, and what the read gives with it.
+priv fn jira_read_one<T>(connection: core.Connection, read: (Site) -> Result<T, core.AdoError>) -> (T, str) needs { core.Web } fails { core.AdoError } {
+    let site = site_open(connection)?
+    let value = read(site.clone())?
+    (value, site.account.clone())
+}
+
+/// Whether the list has this text.
+priv fn jira_in_list(items: [str], wanted: str) -> bool {
+    for i in items {
+        if i == wanted { return true }
+    }
+    false
+}
+
+priv fn jira_no_rules() -> Vec<core.FieldRule> {
+    let none: Vec<core.FieldRule> = []
+    none
+}
+
+priv fn jira_no_bytes() -> Vec<u8> {
+    let none: Vec<u8> = []
+    none
+}

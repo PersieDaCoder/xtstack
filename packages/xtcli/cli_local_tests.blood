@@ -1,0 +1,219 @@
+namespace xtcli
+
+// Tests of the command line that need no server and no credential: the parse of every option and command,
+// the help pages, the completions, and the checks that run before any read. They call the code in process.
+
+/// The spec of the root command with wide help lines, so that a phrase of the help stays on one line.
+priv fn xt_wide_spec() -> cli.Spec {
+    cli.with_wrap(cli.describe<Cli>("xtstack"), 400)
+}
+
+/// The help page (or the version, or the usage error) that the arguments print.
+priv fn xt_help_text(args: [str]) -> str {
+    try {
+        let _ = cli.parse_spec<Cli>(xt_wide_spec(), args)?
+        ""
+    } catch {
+        u => cli.show(u),
+    }
+}
+
+/// The number of times `needle` occurs in `text`.
+priv fn xt_count(text: str, needle: str) -> u64 {
+    text.split(needle).len() - 1
+}
+
+test "pr list help lists the query filters" {
+    let text: str = xt_help_text(["pr", "list", "--help"])
+    for flag in ["--repo", "--creator", "--contributor", "--main-contributor", "--reviewer", "--status", "--all", "--search", "--top"] {
+        assert text.contains(flag)
+    }
+    assert text.contains("merge-conflicts") && text.contains("abandoned")
+}
+
+test "item list help lists the repeatable filters" {
+    let text: str = xt_help_text(["item", "list", "--help"])
+    for flag in ["--state", "--type", "--assignee", "--iteration", "--tags", "--open", "--all", "--query", "--search", "--top", "--mine"] {
+        assert text.contains(flag)
+    }
+    assert xt_count(text, "repeatable or comma-separated") == 5
+    for phrase in ["any state matches", "any type matches", "any assignee matches", "short names or full paths", "any of these tags"] {
+        assert text.contains(phrase)
+    }
+    assert text.contains("Filters combine with AND; repeated or comma-separated values of the same filter combine with OR.")
+    assert text.contains("--state Active --state Resolved")
+    assert text.contains("--assignee alice@example.com,bob@example.com")
+}
+
+test "item list accepts repeated and comma separated filters" {
+    let c: Cli = cli.parse_spec<Cli>(xt_wide_spec(), [
+        "item", "list", "--state", "Active", "--state", "Resolved,Closed", "--type", "Task", "--type", "Bug",
+        "--assignee", "Alice", "--assignee", "Bob", "--iteration", "Sprint 1", "--iteration", "Sprint 2",
+        "--tags", "backend", "--tags", "api", "--org", "contoso", "--project", "Alpha", "--json",
+    ])?
+    assert c.org == .Some("contoso") && c.project == .Some("Alpha") && c.json
+    match c.command {
+        Command.Item(ItemCmd.List { state, kind, assignee, iteration, tags, .. }) => {
+            assert state == ["Active", "Resolved", "Closed"]
+            assert kind == ["Task", "Bug"]
+            assert assignee == ["Alice", "Bob"]
+            assert iteration == ["Sprint 1", "Sprint 2"]
+            assert tags == ["backend", "api"]
+        }
+        _ => assert false,
+    }
+}
+
+test "the completions script names the program" {
+    let script: str = cli.complete(cli.describe<Cli>("xtstack"), cli.Shell.Bash)
+    assert script.contains("_xtstack")
+}
+
+test "the home, api and version help run without a credential" {
+    assert xt_help_text(["home", "--help"]).contains("Usage: xtstack home")
+    assert xt_help_text(["api", "--help"]).contains("Usage: xtstack api")
+    assert xt_help_text(["-V"]).contains("xtstack 0.2.0")
+}
+
+test "pr list rejects unknown statuses before reading credentials" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config = xt_temp("pr-status")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let c: Cli = cli.parse_spec<Cli>(xt_wide_spec(), ["pr", "list", "--status", "bogus", "--json"])?
+                let ctx: Context = Context.new(options_of(c))?
+                let message: str = match c.command {
+                    Command.Pr(sub) => try {
+                        run_prs(sub, ctx)?
+                        ""
+                    } catch {
+                        core.Problem { text } => text,
+                        std.sys.IoError { .. } => "io failure",
+                        std.json.Bad { .. } => "json failure",
+                    },
+                    _ => "",
+                }
+                Context.close(move ctx)
+                assert message.contains("unknown pull request status") && message.contains("merge-conflicts")
+            }
+        }
+    }
+}
+
+test "gui filter words must be facet=value" {
+    let c: Cli = cli.parse_spec<Cli>(xt_wide_spec(), ["gui", "filter", "active"])?
+    let message: str = match c.command {
+        Command.Gui(args) => try {
+            let _ = gui_act(args.command)?
+            ""
+        } catch {
+            core.Problem { text } => text,
+        },
+        _ => "",
+    }
+    assert message.contains("facet=value")
+}
+
+test "auth remove takes the global options after its subcommand" {
+    let c: Cli = cli.parse_spec<Cli>(xt_wide_spec(), ["auth", "remove", "--account", "octo", "--dry-run", "--config-dir", "/tmp/xtstack-config", "--org", "https://github.com/octo/web"])?
+    assert c.account == .Some("octo") && c.dry_run && c.config_dir.is_some()
+    assert c.org == .Some("https://github.com/octo/web")
+    assert c.command is Command.Auth(AuthCmd.Remove)
+}
+
+test "auth drop-project takes --org and --yes" {
+    let c: Cli = cli.parse_spec<Cli>(xt_wide_spec(), ["auth", "drop-project", "--org", "github:octo/web", "--yes", "--config-dir", "/tmp/xtstack-config"])?
+    assert c.yes && c.org == .Some("github:octo/web")
+    assert c.command is Command.Auth(AuthCmd.DropProject { .. })
+}
+
+test "auth login reads its projects and the standard input flag" {
+    let c: Cli = cli.parse_spec<Cli>(xt_wide_spec(), ["auth", "login", "--org", "github:octo/web", "--projects", "api,web", "--pat-stdin"])?
+    match c.command {
+        Command.Auth(AuthCmd.Login { projects, pat_stdin, .. }) => {
+            assert projects == ["api", "web"]
+            assert pat_stdin
+        }
+        _ => assert false,
+    }
+}
+
+test "pr create parses its target and the dry run" {
+    let c: Cli = cli.parse_spec<Cli>(xt_wide_spec(), ["pr", "create", "--target", "develop", "--dry-run"])?
+    assert c.dry_run
+    match c.command {
+        Command.Pr(PrCmd.Create { target, .. }) => assert target == "develop",
+        _ => assert false,
+    }
+}
+
+test "api reads a method, a path and the organization given after them" {
+    let c: Cli = cli.parse_spec<Cli>(xt_wide_spec(), ["api", "GET", "/_apis/projects", "--org", "github:octo/web"])?
+    assert c.org == .Some("github:octo/web")
+    match c.command {
+        Command.Api(ApiCmd { method, path, api_version, raw, .. }) => {
+            assert method == "GET" && path == "/_apis/projects"
+            assert api_version == "7.1" && !raw
+        }
+        _ => assert false,
+    }
+}
+
+test "login without an organization fails with a message that names --org, and prints nothing" {
+    provide { services.Host } {
+        provide { std.sys.Stdio.Capture, core.Web.Fake([], []), core.Connector.Route, core.Vault.Fixed(.None) } {
+            let config: str = xt_temp("login")?
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let options: Options = Options { json: true, ..xt_options(config.clone()) }
+                let ctx = Context.new(options)?
+                let message: str = try { run_auth(AuthCmd.Login { projects: [], pat_stdin: false, expires: .None }, ctx)?; "" } catch { core.Problem { text } => text, std.sys.IoError { .. } => "io failure" }
+                Context.close(move ctx)
+                assert message.contains("--org")
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+            }
+        }
+    }
+}
+
+test "help before a command is the help of that command" {
+    assert help_args(["help", "pr", "create"]) == ["pr", "create", "--help"]
+    assert help_args(["help"]) == ["--help"]
+    assert help_args(["item", "show", "help"]) == ["item", "show", "help"]
+    assert help_args([]).len() == 0
+    // The options of the program can stand before it, and a group has its own.
+    assert help_args(["--json", "--org", "help", "help", "pr"]) == ["--json", "--org", "help", "pr", "--help"]
+    assert help_args(["item", "help", "list"]) == ["item", "list", "--help"]
+    assert help_args(["--", "help"]) == ["--", "help"]
+    assert help_args(["help", "help"]) == ["--help"]
+}
+
+test "the PowerShell and Elvish scripts offer each command with its options" {
+    let power: str = completions_of(ShellArg.Powershell)
+    assert power.contains("'xtstack;pr;list' {")
+    assert power.contains("[CompletionResult]::new('--org', '--org', [CompletionResultType]::ParameterName, 'Azure DevOps organization, github:owner/repo, gitlab:host/group/repo, jira:host/KEY, or a web address')")
+    assert power.contains("[CompletionResult]::new('paths', 'paths', [CompletionResultType]::ParameterValue, 'Show local folders')")
+    let elvish: str = completions_of(ShellArg.Elvish)
+    assert elvish.contains("&'xtstack;help;pr'= {") && elvish.contains("cand paths 'Show local folders'")
+}
+
+test "a command group alone prints its short help" {
+    let page: str = group_help(["auth"]) ?? ""
+    assert page.contains("Manage accounts and tokens") && page.contains("whoami")
+    assert group_help([]) is .Some(_)
+    assert group_help(["--json"]) is .None
+    assert group_help(["nosuch"]) is .None
+}
+
+test "an address with a hyphen is read as an address, not as KEY-12" {
+    provide { services.Host } {
+        let config = xt_temp("link")?
+        provide { core.Web.Fake([], []), core.Connector.Route, core.Vault.Fixed(.None) } {
+            provide { core.Desk.Live(config.clone(), .None) } {
+                let ctx = Context.new(xt_options(config.clone()))?
+                let found: Option<core.Link> = Context.link_of(ctx, "https://dev.azure.com/contoso/My-Project/_workitems/edit/5", false)
+                Context.close(move ctx)
+                assert found == core.parse_link("https://dev.azure.com/contoso/My-Project/_workitems/edit/5") && found.is_some()
+            }
+        }
+    }
+}

@@ -1,0 +1,394 @@
+namespace gui
+
+pub struct Many {
+    pub place: Option<core.Project> = .None
+    pub items: Vec<str> = []
+    pub state: Option<str> = .None
+    pub assignee: Option<Option<core.Person>> = .None
+    pub sprint: Option<str> = .None
+    pub area: Option<str> = .None
+    pub priority: Option<u32> = .None
+    pub tag: Option<str> = .None
+    pub remaining: ui.TextField = ui.TextField {}
+    pub estimate: ui.TextField = ui.TextField {}
+}
+
+pub struct SplitRow {
+    pub title: ui.TextField = ui.TextField {}
+    pub hours: ui.TextField = ui.TextField {}
+    pub done: ui.TextField = ui.TextField {}
+}
+
+pub struct Split {
+    pub parent: str = ""
+    pub rows: Vec<SplitRow> = []
+}
+
+/// Whether the bulk edit has nothing to change.
+pub fn Many.is_empty(m: Many) -> bool {
+    m.state.is_none() && m.assignee.is_none() && m.sprint.is_none() && m.area.is_none() && m.priority.is_none() && m.tag.is_none() && m.remaining.value.trim().is_empty() && m.estimate.value.trim().is_empty()
+}
+
+/// The problem of the bulk edit, or nothing when it can be planned.
+pub fn Many.problem(m: Many) -> Option<str> {
+    let bad_r = !m.remaining.value.trim().is_empty() && core.Hours.parse(m.remaining.value.clone()).is_none()
+    let bad_e = !m.estimate.value.trim().is_empty() && core.Hours.parse(m.estimate.value.clone()).is_none()
+    if bad_r || bad_e { return Option.Some("Enter hours, for example 6 or 1.5.") }
+    if Many.is_empty(m) { return Option.Some("Choose at least one change.") }
+    Option.None
+}
+
+/// Whether a row of the split has nothing in it.
+pub fn SplitRow.is_empty(r: SplitRow) -> bool {
+    r.title.value.trim().is_empty() && r.hours.value.trim().is_empty() && r.done.value.trim().is_empty()
+}
+
+/// The problem of the split, or nothing when the tasks can be planned.
+pub fn Split.problem(sp: Split) -> Option<str> {
+    let all_empty = true
+    for r in sp.rows.clone() {
+        if !SplitRow.is_empty(r) { all_empty = false }
+    }
+    if all_empty { return Option.Some("Enter the first task.") }
+    for i in 0..sp.rows.len() {
+        let row = sp.rows[i].clone()
+        if SplitRow.is_empty(row.clone()) { continue }
+        if row.title.value.trim().is_empty() { return Option.Some("Task ${i + 1} has no title.") }
+        if row.title.value.trim().char_count() > 255 { return Option.Some("The title of task ${i + 1} has more than 255 characters.") }
+        if core.Hours.parse(row.hours.value.clone()).is_none() { return Option.Some("Task ${i + 1} needs an estimate in hours.") }
+    }
+    Option.None
+}
+
+/// The hours of all the tasks of the split.
+pub fn Split.total(sp: Split) -> f64 {
+    let sum: f64 = 0.0
+    for r in sp.rows.clone() {
+        if core.Hours.parse(r.hours.value.clone()) is .Some(h) { sum += h.get() }
+    }
+    sum
+}
+
+/// The tag of a side that the title names with a prefix: FE, BE or AI.
+pub fn side_tag(title: str) -> Option<str> {
+    let head = title.trim().clone()
+    while head.starts_with("[") { head = head[1..head.len()].clone() }
+    let upper = head.upper()
+    for tag in ["FE", "BE", "AI"] {
+        if upper.starts_with(tag.clone()) {
+            let rest = upper[tag.len()..upper.len()].clone()
+            let ok = rest.starts_with("]") || rest.starts_with(":") || rest.starts_with(" ") || rest.starts_with("-")
+            if ok { return Option.Some(tag.clone()) }
+        }
+    }
+    Option.None
+}
+
+/// The states that two or more items share: the ones that each of them can move to.
+fn states_shared(move have: Vec<str>, next: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in move have {
+        if next.contains(h.clone()) { out.push(move h) }
+    }
+    out
+}
+
+/// Marks or unmarks an item for the bulk edit.
+pub fn App.flip_mark(mut s: App, move key: str, mut tx: Tx) {
+    if s.marked.remove(key.clone()) { return }
+    let _ = s.marked.insert(move key)
+}
+
+/// The states that all the items can move to.
+pub fn App.shared_states(s: App, items: [str]) -> Vec<str> {
+    let out: Option<Vec<str>> = .None
+    for k in items {
+        if s.index_of(k.clone()) is .Some(index) {
+            let next = s.next_states(index)
+            out = match std.mem.take(mut out) {
+                .Some(have) => .Some(states_shared(have, next)),
+                .None => .Some(next),
+            }
+        }
+    }
+    match out {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+/// Opens the bulk edit of the marked items, when they are in one project and have no unsent changes.
+pub fn App.open_many(mut s: App, mut tx: Tx) {
+    let all = s.marked.to_vec_cloned()
+    let items: Vec<str> = []
+    for i in 0..all.len() {
+        if s.index_of(all[i].clone()).is_some() { items.push(all[i].clone()) }
+    }
+    if items.len() == 0 { return }
+    let first = s.index_of(items[0].clone()).unwrap_or(0)
+    let one = s.items[first].clone()
+    let place = core.Project { org: one.org.clone(), project: one.project.clone(), account: one.account.clone() }
+    let same = true
+    for i in 0..items.len() {
+        if s.index_of(items[i].clone()) is .Some(at) {
+            if s.items[at].org != place.org || s.items[at].project != place.project { same = false }
+        }
+    }
+    if !same {
+        s.notice = .Some("The selected items are in different projects. Select items of one project.")
+        return
+    }
+    for i in 0..items.len() {
+        if s.is_edited(items[i].clone()) {
+            s.notice = .Some("${items[i]} has unsent changes. Send or undo them first.")
+            return
+        }
+    }
+    s.need_kinds(place.org.clone(), place.project.clone(), place.account.clone(), mut tx)
+    s.many = .Some(Many { place: .Some(place), items })
+    s.open_menu = .None
+}
+
+/// Plans the bulk edit: one write for all the items that change.
+pub fn App.plan_many(mut s: App, mut tx: Tx) {
+    let many = match s.many.clone() {
+        .Some(m) => m,
+        .None => return,
+    }
+    if Many.problem(many.clone()).is_some() { return }
+    let at = match many.place.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let place = match s.write_place(at.org.clone(), at.project.clone(), false) {
+        .Some(p) => p,
+        .None => at.clone(),
+    }
+    let patches: Vec<core.ItemPatch> = []
+    let names: Vec<str> = []
+    for k in move many.items.clone() {
+        let index = match s.index_of(k) {
+            .Some(i) => i,
+            .None => continue,
+        }
+        let item = s.items[index].clone()
+        let draft = Draft.new(item.clone())
+        match many.state.clone() {
+            .Some(st) => draft.state = st,
+            .None => {},
+        }
+        match many.assignee.clone() {
+            .Some(person) => draft.assignee = .Some(person),
+            .None => {},
+        }
+        match many.sprint.clone() {
+            .Some(path) => draft.sprint = path,
+            .None => {},
+        }
+        match many.area.clone() {
+            .Some(path) => draft.area = path,
+            .None => {},
+        }
+        if many.priority.is_some() { draft.priority = many.priority }
+        if many.tag.clone() is .Some(tag) {
+            let has = false
+            for h in draft.tags.clone() {
+                if h.eq_ignore_ascii_case(tag) { has = true }
+            }
+            if !has { draft.tags.push(move tag) }
+        }
+        if !many.remaining.value.trim().is_empty() { draft.remaining = many.remaining.clone() }
+        if !many.estimate.value.trim().is_empty() { draft.estimate = many.estimate.clone() }
+        let patch = Draft.patch(draft.clone(), item.clone(), place.account)
+        if patch.edits.is_empty() { continue }
+        let changes: Vec<str> = []
+        for c in Draft.changes(draft.clone(), item.clone()) {
+            let old = if c.old.is_empty() { "Empty" } else { c.old.clone() }
+            let new = if c.new.is_empty() { "Empty" } else { c.new.clone() }
+            changes.push("${c.field}: ${old} \u{2192} ${new}")
+        }
+        names.push("${item.id} ${item.title}\n${std.text.join(changes, ", ")}")
+        patches.push(move patch)
+    }
+    if patches.is_empty() {
+        s.notice = .Some("The selected items already have these values.")
+        return
+    }
+    let count = patches.len()
+    let noun = if count == 1 { "item" } else { "items" }
+    let plan = Plan { title: "Change items", about: core.place_name(place.org.clone(), place.project.clone()), rows: [], texts: [], warn: .None, button: "Update ${count} ${noun}", danger: false, code: false, names, write: core.Write.UpdateMany { patches, before: [] }, then: .Many, opened: 0 }
+    s.open_plan(plan, mut tx)
+}
+
+/// After the bulk edit: it is closed and the marks go.
+pub fn App.many_done(mut s: App, mut tx: Tx) {
+    s.many = .None
+    s.marked.clear()
+}
+
+/// Opens the split of the selected item into tasks, with three empty rows, or the split that was kept.
+pub fn App.open_split(mut s: App, mut tx: Tx) {
+    let index = match s.selected_index() {
+        .Some(i) => i,
+        .None => return,
+    }
+    if s.items[index].kind == "Task" { return }
+    let parent = s.item_key(index)
+    let kept = s.splits.remove(parent.clone())
+    let split = match kept {
+        .Some(k) => k,
+        .None => Split { parent: parent.clone(), rows: [SplitRow {}, SplitRow {}, SplitRow {}] },
+    }
+    s.split = .Some(split)
+    s.open_menu = .None
+    s.notice = .None
+    tx.focus("split-title-0")
+}
+
+/// Closes the split. Rows that have text are kept for the item.
+pub fn App.close_split(mut s: App, mut tx: Tx) {
+    let split = match std.mem.take(mut s.split) {
+        .Some(sp) => sp,
+        .None => return,
+    }
+    let any = false
+    for r in split.rows.clone() {
+        if !SplitRow.is_empty(r) { any = true }
+    }
+    if any {
+        s.notice = .Some("No task was created. The list is kept: use Break down on the same item.")
+        s.splits.insert(split.parent.clone(), split)
+    }
+}
+
+/// Adds a row to the split, when the last row has text and there are fewer than thirty rows.
+pub fn App.grow_split(mut s: App, mut tx: Tx) {
+    let split = match std.mem.take(mut s.split) {
+        .Some(sp) => sp,
+        .None => return,
+    }
+    let last_filled = true
+    if split.rows.len() > 0 {
+        last_filled = !SplitRow.is_empty(split.rows[split.rows.len() - 1].clone())
+    }
+    let next = split
+    if last_filled && next.rows.len() < 30 {
+        next.rows.push(SplitRow {})
+    }
+    s.split = .Some(next)
+}
+
+/// Removes a row of the split, and keeps the list with a free row at its end.
+pub fn App.drop_split_row(mut s: App, at: u64, mut tx: Tx) {
+    let split = match std.mem.take(mut s.split) {
+        .Some(sp) => sp,
+        .None => {
+            s.grow_split(mut tx)
+            return
+        },
+    }
+    let kept: Vec<SplitRow> = []
+    for i in 0..split.rows.len() {
+        if i != at { kept.push(split.rows[i].clone()) }
+    }
+    s.split = .Some(Split { parent: split.parent.clone(), rows: kept })
+    s.grow_split(mut tx)
+}
+
+/// Plans the tasks of the split under the item.
+pub fn App.plan_split(mut s: App, mut tx: Tx) {
+    let split = match s.split.clone() {
+        .Some(sp) => sp,
+        .None => return,
+    }
+    if Split.problem(split.clone()).is_some() { return }
+    let index = match s.index_of(split.parent.clone()) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let parent = s.items[index].clone()
+    let place = match s.write_place(parent.org.clone(), parent.project.clone(), false) {
+        .Some(p) => p,
+        .None => core.Project { org: parent.org.clone(), project: parent.project.clone(), account: parent.account.clone() },
+    }
+    let me = s.person_of(place.account.clone())
+    let items: Vec<core.NewItem> = []
+    let names: Vec<str> = []
+    for row in split.rows.clone() {
+        if SplitRow.is_empty(row.clone()) { continue }
+        let title = row.title.value.trim().clone()
+        let hours = core.Hours.parse(row.hours.value.clone())
+        let edits: Vec<core.FieldEdit> = []
+        edits.push(core.FieldEdit.text(core.FIELD_ITERATION, parent.iteration))
+        edits.push(core.FieldEdit.text(core.FIELD_AREA, parent.area))
+        edits.push(person_edit(me))
+        edits.push(core.FieldEdit.hours(core.FIELD_ESTIMATE, hours))
+        edits.push(core.FieldEdit.hours(core.FIELD_REMAINING, hours))
+        if side_tag(title.clone()) is .Some(tag) {
+            edits.push(core.FieldEdit.new(core.FIELD_TAGS, Option.Some(core.FieldValue.Tags([tag]))))
+        }
+        let kept = given_edits(edits)
+        let done = row.done.value.trim().clone()
+        let text = "Goal:\n${title}\n\nStory: ${parent.id} ${parent.title}"
+        if !done.is_empty() { text = "${text}\n\nDone when:\n${done}" }
+        names.push("${title}, ${plain_hours(row.hours.value.clone())} h")
+        items.push(core.NewItem { kind: "Task", title, description: kit.html_from_plain(text), edits: kept, parent: Option.Some(parent.id), links: [] })
+    }
+    let count = items.len()
+    let noun = if count == 1 { "task" } else { "tasks" }
+    let about = "${work_item_tag(parent.org.clone(), parent.id)} \u{00B7} ${parent.title}"
+    let me_name = match me {
+        .Some(p) => p.name.clone(),
+        .None => "",
+    }
+    let plan = Plan { title: "Break down", about, rows: [("Sprint", "", parent.iteration.clone()), ("Area", "", parent.area.clone()), ("Assignee", "", me_name)], texts: [], warn: .None, button: "Create ${count} ${noun}", danger: false, code: false, names, write: core.Write.Create { place, items, before: [] }, then: .Split(split.parent.clone()), opened: 0 }
+    s.open_plan(plan, mut tx)
+}
+
+/// After the tasks of the split are made, the rows that were made are taken out of the split.
+pub fn App.drop_made(mut s: App, mut tx: Tx) {
+    let plan = match s.plan.clone() {
+        .Some(p) => p,
+        .None => return,
+    }
+    let before: Vec<core.Row<core.WorkItem>> = []
+    let is_create = false
+    if plan.write.clone() is core.Write.Create { before: b, .. } {
+        before = b
+        is_create = true
+    }
+    if !is_create { return }
+    let key = ""
+    let is_split = false
+    if plan.then.clone() is .Split(k) {
+        key = k
+        is_split = true
+    }
+    if !is_split { return }
+    let split = match s.split.clone() {
+        .Some(sp) => sp,
+        .None => return,
+    }
+    let kept: Vec<SplitRow> = []
+    let at: u64 = 0
+    for i in 0..split.rows.len() {
+        let row = split.rows[i].clone()
+        if SplitRow.is_empty(row.clone()) {
+            kept.push(row)
+        } else {
+            let made = false
+            if before.get_cloned(at) is .Some(core.Row.Done(_)) { made = true }
+            at += 1
+            if !made { kept.push(row) }
+        }
+    }
+    s.split = .Some(Split { parent: split.parent.clone(), rows: kept })
+    let unsure = false
+    for i in 0..before.len() {
+        if before[i] is core.Row.Unsure(_) { unsure = true }
+    }
+    if unsure {
+        s.notice = .Some("The service did not answer for one task. Look at the children of this item before you send the list again.")
+    }
+    s.reload_open_item(key, mut tx)
+}

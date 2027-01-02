@@ -1,0 +1,341 @@
+namespace gui
+
+/// A key that no text field took, with the modifiers held with it.
+@derive(Eq, Copy)
+pub struct KeyPress { pub key: ui.KeyIn, pub mods: ui.Mods = ui.Mods {} }
+
+/// The keys of the window, sent as `Msg.Key` to `App.on_key`. A text field that has the keyboard takes its letters
+/// first (the toolkit gives a focused field the keys it claims), so a plain letter here is seen only when no field has it.
+/// Each key is bound with every combination of the modifiers that `on_key` tells apart.
+pub fn window_keys(s: App, _cx: Cx, mut v: ui.View<Msg>) {
+    let cmd_chars: Vec<u32> = ['k', 'p', 't', 'w', 'r', 'n', 'c', '0', '1', '2', '3', '4', '5', '6', '7', '8', '[', ']', '{', '}']
+    for ch in cmd_chars {
+        bind_cmd(mut v, ui.KeyIn.Char { ch })
+    }
+    bind_cmd(mut v, ui.KeyIn.Enter)
+    // The last ones are the keys of an open item, of the sprint and of Home.
+    let plain_chars: Vec<u32> = ['?', '/', 'x', 'j', 'k', 'o', '[', ']', 'b', 'a']
+    for ch in plain_chars {
+        bind_plain(mut v, ui.KeyIn.Char { ch })
+    }
+    if s.screen == .PrReview {
+        for ch in REVIEW_CHARS { bind_plain(mut v, ui.KeyIn.Char { ch }) }
+    }
+    bind_plain(mut v, ui.KeyIn.F { n: 5 })
+    bind_any(mut v, ui.KeyIn.Escape)
+    for key in [ui.KeyIn.Up, ui.KeyIn.Down, ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Home, ui.KeyIn.End, ui.KeyIn.PageUp, ui.KeyIn.PageDown, ui.KeyIn.Delete, ui.KeyIn.Backspace] {
+        bind_plain(mut v, key)
+    }
+    // Ctrl+Tab turns the project tabs. Plain Tab stays with the toolkit.
+    for mods in tab_turn_mods(std.os.target_os() == 1) {
+        v.key(ui.KeyIn.Tab, mods, Msg.Key(KeyPress { key: ui.KeyIn.Tab, mods }))
+    }
+}
+
+/// The modifiers of Ctrl+Tab and Ctrl+Shift+Tab. Off macOS the toolkit gives Ctrl as `cmd`.
+pub fn tab_turn_mods(mac: bool) -> Vec<ui.Mods> {
+    let out: Vec<ui.Mods> = []
+    for shift in [false, true] {
+        out.push(ui.Mods { cmd: false, shift, opt: false, ctrl: true })
+        out.push(ui.Mods { cmd: true, shift, opt: false, ctrl: true })
+        if !mac { out.push(ui.Mods { cmd: true, shift, opt: false, ctrl: false }) }
+    }
+    out
+}
+
+/// Whether the key turns the project tabs.
+pub fn KeyPress.turns_tabs(ev: KeyPress, mac: bool) -> bool {
+    ev.key == ui.KeyIn.Tab && (ev.mods.ctrl || (!mac && ev.mods.cmd)) && !ev.mods.opt
+}
+
+/// The key with Cmd held, and each combination of Shift, Option and Control with it.
+priv fn bind_cmd(mut v: ui.View<Msg>, key: ui.KeyIn) {
+    for shift in [false, true] {
+        for opt in [false, true] {
+            for ctrl in [false, true] {
+                let mods = ui.Mods { cmd: true, shift, opt, ctrl }
+                v.key(key, mods, Msg.Key(KeyPress { key, mods }))
+            }
+        }
+    }
+}
+
+/// The key with no Cmd, Option or Control; Shift either way.
+priv fn bind_plain(mut v: ui.View<Msg>, key: ui.KeyIn) {
+    for shift in [false, true] {
+        let mods = ui.Mods { cmd: false, shift, opt: false, ctrl: false }
+        v.key(key, mods, Msg.Key(KeyPress { key, mods }))
+    }
+}
+
+/// The key with every combination of the modifiers.
+priv fn bind_any(mut v: ui.View<Msg>, key: ui.KeyIn) {
+    for cmd in [false, true] {
+        for shift in [false, true] {
+            for opt in [false, true] {
+                for ctrl in [false, true] {
+                    let mods = ui.Mods { cmd, shift, opt, ctrl }
+                    v.key(key, mods, Msg.Key(KeyPress { key, mods }))
+                }
+            }
+        }
+    }
+}
+
+/// The key is this character, with Shift already applied.
+pub fn KeyPress.is_char(ev: KeyPress, ch: u32) -> bool {
+    match ev.key {
+        .Char { ch: c } => c == ch,
+        _ => false,
+    }
+}
+
+/// Cmd with this character. Shift and the other keys are the caller's to check.
+pub fn KeyPress.is_command(ev: KeyPress, ch: u32) -> bool { ev.mods.cmd && ev.is_char(ch) }
+
+/// The plain key, with no Cmd, Option or Control, and no text field that has the keyboard.
+priv fn plain_key(ev: KeyPress, tx: Tx) -> bool { !ev.mods.cmd && !ev.mods.opt && !ev.mods.ctrl && !tx.typing }
+
+/// The screen for Cmd+1 to Cmd+8.
+priv fn digit_screen(ev: KeyPress) -> Option<Screen> {
+    if ev.is_command('1') { return .Some(.Home) }
+    if ev.is_command('2') { return .Some(.Work) }
+    if ev.is_command('3') { return .Some(.PrList) }
+    if ev.is_command('4') { return .Some(.Sprint) }
+    if ev.is_command('5') { return .Some(.Query) }
+    if ev.is_command('6') { return .Some(.Board) }
+    if ev.is_command('7') { return .Some(.Repos) }
+    if ev.is_command('8') { return .Some(.Runs) }
+    .None
+}
+
+/// The screens where Cmd+Enter reviews and sends the changes of an item.
+priv fn takes_item_review(screen: Screen) -> bool {
+    match screen {
+        .Work | .Item | .Sprint | .Query => true,
+        _ => false,
+    }
+}
+
+/// The fields of an item that a review can change, in the order of the Rust app.
+pub const EDIT_KEYS: [str; 7] = ["edit-remaining", "edit-estimate", "edit-start", "edit-finish", "edit-title", "description-edit", "criteria-edit"]
+
+/// The first of these keys that has the keyboard.
+priv fn first_focused(tx: Tx, keys: [str]) -> Option<str> {
+    for key in keys {
+        if tx.focus_within(key) { return .Some(key.clone()) }
+    }
+    .None
+}
+
+/// Whether the create form is in its review.
+priv fn create_reviewed(s: App) -> bool {
+    match s.create {
+        .Some(form) => form.review.is_some(),
+        .None => false,
+    }
+}
+
+/// Shift with either of two characters: the bracket and the brace on one key.
+priv fn shifted_pair(ev: KeyPress, plain: u32, shifted: u32) -> bool {
+    ev.mods.shift && (ev.is_command(plain) || ev.is_command(shifted))
+}
+
+/// The keys of the project tabs. All projects does not close, so Cmd+W closes the window there.
+priv fn App.on_tab_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    let turn = ev.turns_tabs(std.os.target_os() == 1)
+    let bracket = shifted_pair(ev, ']', '}') || shifted_pair(ev, '[', '{')
+    if turn || bracket {
+        s.step_tab(if turn { !ev.mods.shift } else { shifted_pair(ev, ']', '}') }, mut tx)
+    } else if ev.is_command('w') && !ev.mods.shift && s.scope().is_some() {
+        s.close_active_tab(mut tx)
+    } else {
+        return false
+    }
+    s.focus_screen(mut tx)
+    true
+}
+
+/// The keys of the diff.
+pub fn App.diff_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool { s.diff_keys(ev, mut tx) }
+
+/// Every key that the window takes. Returns true when the key is used.
+pub fn App.on_key(mut s: App, ev: KeyPress, mut tx: Tx) -> bool {
+    let covered = s.has_dialog() || s.is_choosing() || s.switcher.open
+    // Without this, Cmd+W in a dialog of a project tab closes the window.
+    if covered && ev.is_command('w') && s.scope().is_some() {
+        return true
+    }
+    if s.show_errors || s.show_keys || s.leaving || s.keyring.removing.is_some() || s.is_choosing() {
+        return false
+    }
+    if ev.key == ui.KeyIn.Enter && ev.mods.cmd {
+        if s.create.is_some() {
+            if create_reviewed(s) { s.confirm_create(mut tx) } else { s.review_create(mut tx) }
+        } else if s.runs.start.is_some() {
+            s.confirm_task(mut tx)
+        } else if s.plan.is_some() {
+            s.confirm_plan(mut tx)
+        } else if s.many.is_some() {
+            s.plan_many(mut tx)
+        } else if s.split.is_some() {
+            s.plan_split(mut tx)
+        } else if s.pulls.merge.is_some() {
+            s.plan_merge(mut tx)
+        } else if s.has_pull_dialog() {
+            s.plan_pull(mut tx)
+        } else if s.review.is_some() {
+            s.send_review(mut tx)
+        } else if s.submit.is_some() {
+            s.confirm_submit(mut tx)
+        } else if s.delete.is_some() {
+            s.confirm_delete(mut tx)
+        } else if s.screen == .Accounts && s.keyring.flow.is_some() {
+            s.flow_next(mut tx)
+        } else if s.screen == .PrReview && s.compose.is_some() {
+            s.add_to_draft(mut tx)
+            tx.focus("diff")
+        } else if s.screen == .PrReview {
+            s.open_submit(mut tx)
+        } else if s.screen == .Query && !tx.focus_within("detail") {
+            s.run_query(mut tx)
+        } else if takes_item_review(s.screen) {
+            if tx.focus_within("comment-new") {
+                s.plan_comment(mut tx)
+                return true
+            }
+            if tx.focus_within("comment-edit") {
+                s.plan_edit_comment(mut tx)
+                return true
+            }
+            s.writing_in = first_focused(tx, EDIT_KEYS)
+            s.open_review(mut tx)
+        } else {
+            return false
+        }
+        return true
+    }
+    if ev.is_command('k') && !ev.mods.shift {
+        if s.palette.is_some() {
+            s.close_palette(mut tx)
+        } else if !s.has_dialog() {
+            s.open_palette(mut tx)
+        }
+        return true
+    }
+    if s.has_dialog() {
+        return false
+    }
+    if s.work_filter.open && ev.key == ui.KeyIn.Escape && s.open_menu.is_none() && !s.work_filter.assignee_pick.open && !s.work_filter.tag_pick.open {
+        s.close_work_filter(mut tx)
+        return true
+    }
+    if ev.is_command('p') && !ev.mods.shift {
+        s.open_switcher(mut tx)
+        return true
+    }
+    if ev.is_command('t') && !ev.mods.shift {
+        if !s.switcher.open {
+            s.open_switcher(mut tx)
+        }
+        return true
+    }
+    if s.switcher.open {
+        return false
+    }
+    if s.on_tab_key(ev, mut tx) {
+        return true
+    }
+    if ev.is_command('0') {
+        s.choose_project("all", mut tx)
+        s.focus_screen(mut tx)
+        return true
+    }
+    let reload = ev.key == ui.KeyIn.F { n: 5 } && !(ev.mods.cmd || ev.mods.opt || ev.mods.ctrl || ev.mods.shift)
+    if reload || (ev.is_command('r') && !ev.mods.shift) {
+        s.sync_now(mut tx)
+        return true
+    }
+    if s.open_menu == .Some(BELL) && ev.key == ui.KeyIn.Escape {
+        s.open_menu = .None
+        tx.focus(BELL)
+        return true
+    }
+    if ev.is_command('n') && ev.mods.shift {
+        s.flip_bell(mut tx)
+        return true
+    }
+    if ev.is_command('c') && ev.mods.shift {
+        s.copy_link(mut tx)
+        return true
+    }
+    if digit_screen(ev) is .Some(screen) {
+        s.show(screen, mut tx)
+        return true
+    }
+    let plain = plain_key(ev, tx)
+    if plain && ev.is_char('?') {
+        s.open_menu = .None
+        s.show_keys = true
+        return true
+    }
+    if plain && ev.is_char('x') && (s.screen == .Work || s.screen == .Sprint || s.screen == .Query || s.screen == .PrList) {
+        if s.screen == .PrList {
+            if s.picked_pr() is .Some(key) {
+                s.flip_pr_mark(key, mut tx)
+            }
+        } else if s.selected.clone() is .Some(key) {
+            s.flip_mark(key, mut tx)
+        }
+        return true
+    }
+    if s.screen == .Accounts {
+        return s.on_accounts_key(ev, mut tx)
+    }
+    if s.screen == .Home {
+        return s.on_home_key(ev, mut tx)
+    }
+    if s.screen == .Sprint && s.on_board_key(ev, mut tx) {
+        return true
+    }
+    if s.screen == .Item && s.on_item_key(ev, mut tx) {
+        return true
+    }
+    if plain && s.open_menu.is_none() && !tx.focus_within("detail") && list_rows_key(s.screen).is_some() {
+        let by: i64 = match ev.key {
+            .Up => -1,
+            .Down => 1,
+            .Home | .End | .PageUp | .PageDown => s.list_jump(s.screen, ev.key),
+            _ => 0,
+        }
+        if by != 0 {
+            s.step_row(s.screen, by, mut tx)
+            return true
+        }
+    }
+    if plain && ev.is_char('/') {
+        match s.screen {
+            .Work => tx.focus("search"),
+            .PrList => tx.focus("pr-search"),
+            .Query => tx.focus("query-search"),
+            _ => return false,
+        }
+        return true
+    }
+    if s.screen != .PrReview {
+        return false
+    }
+    if ev.key == ui.KeyIn.Escape && s.compose.is_some() {
+        s.keep_compose(mut tx)
+        tx.focus("diff")
+        return true
+    }
+    if s.on_review_key(ev, mut tx) || s.diff_key(ev, mut tx) {
+        return true
+    }
+    if ev.key == ui.KeyIn.Escape && s.open_menu.is_none() {
+        s.go_back(mut tx)
+        return true
+    }
+    false
+}
