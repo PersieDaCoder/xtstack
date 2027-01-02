@@ -1,6 +1,6 @@
 # Design System: XTStack
 
-> **Partly out of date.** The app does not use the "Night Ascent" look now. For colours, type, radii, the sidebar and the board, read `docs/ui-migration.md` and `crates/xtstack-kit/src/design_tokens.rs`. The rules below for words, states, keyboard and accessibility still apply.
+> **Partly out of date.** The app does not use the "Night Ascent" look now. For colours, type, radii, the sidebar and the board, read `docs/ui-migration.md` and `packages/kit/design_tokens.blood`. The rules below for words, states, keyboard and accessibility still apply.
 
 **Creative North Star: “Night Ascent, instrumented.”**
 
@@ -72,7 +72,7 @@ Green is not a UI colour. Success and additions are Limb/Glacier; approved and r
 
 ### 3.2 Theme tokens
 
-The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-kit/src/theme.rs). Components must not reach for raw brand hexes when a tone token exists.
+The app reads colour only through `tone(dark)` in [theme.blood](packages/kit/theme.blood). Components must not reach for raw brand hexes when a tone token exists.
 
 | Token | Night | Daylight | Use |
 |---|---|---|---|
@@ -96,7 +96,7 @@ The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-kit/
 
 ### 3.3 Named rules
 
-**The Amber Ration Rule.** On night, amber fills and graphics cover well under 5% of a resting viewport: a route tag, a 2px active rule, a selected row rule, one figure accent, a keyboard focus ring. Amber is never a large field and never generic chrome. `design::amber_fills_stay_small_on_dark` enforces the budget.
+**The Amber Ration Rule.** On night, amber fills and graphics cover well under 5% of a resting viewport: a route tag, a 2px active rule, a selected row rule, one figure accent, a keyboard focus ring. Amber is never a large field and never generic chrome.
 
 **The No-Amber-Hover Rule.** Hovering a row, card, field, filter, file-tree row or button never paints amber. Hover feedback is a neutral ink tint (4–8%) or a neutral surface shift; a primary button on night shifts Snow → Limb Pale → Mist. Amber stays on the current/selected marker, route tag and keyboard focus ring only, so moving the pointer never produces a yellow flash. `hover_fill`/`hover_border` helpers must use `t.ink`, `t.lift` or another neutral, never `t.marker`/`AMBER`.
 
@@ -116,7 +116,7 @@ The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-kit/
 
 ### 3.4 Contrast
 
-- All visible enabled text is tested at ≥ 4.5:1 against its composited background in every scene, both themes (`design::all_text_has_enough_contrast`).
+- All visible enabled text is tested at ≥ 4.5:1 against its composited background in every scene, both themes.
 - Diff grounds, ink, secondary and code colours are tested at ≥ 4.5:1 on every added/removed surface.
 - Error on Brand Navy in the Home hero is checked by the suite; do not introduce new text colours outside the tokens without measuring them.
 - Disabled controls remain legible; avoid 45%-opacity fills where an outline or quiet treatment can carry the disabled state.
@@ -129,8 +129,8 @@ The app reads colour only through `tone(dark)` in [theme.rs](crates/xtstack-kit/
 ### 4.1 Faces
 
 - **Default pairing (Night Ascent):** **Saira Variable** (self-hosted, width 125%, weights 700–800) is the display and structural voice: screen titles, PR routes and titles, item titles, section heads and figures. Saira at 125% has the squared, rounded-corner forms of the XIONTECH wordmark. **Host Grotesk Variable** (400/500/600) is the human voice: prose, row titles, names, explanations, quiet actions, empty-state hints. **Martian Mono Variable** (400/500, 100% width) is the machine voice: labels, controls, statuses, counts, IDs, dates, paths, keycaps, code. **11px is the mono floor; 13px is the UI-copy floor; 14px is reading prose.**
-- **Picked fonts:** Settings has two font lists, **Titles and text** and **Data and code**. Each list offers the XTStack default, the system font, every family installed on the computer (`rune::text::installed_families`) and the faces that ship with XTStack (Inter, JetBrains Mono, IBM Plex Sans, IBM Plex Mono). A picked text family sets the display role too. Each picked family is a list that ends with the default face, so a font that was uninstalled, or has no Latin letters, leaves readable text. All bundled faces ship in `assets/fonts` with their OFL files and register once in [theme.rs](crates/xtstack-kit/src/theme.rs); `AppSpec.fonts` lists every file. Type roles keep the same sizes, line heights and tracking for every family.
-- **Dynamic tokens:** typography tokens are functions (`body_style()`, `body_medium_style()`, `label_style()`, `screen_title_style()`, …) resolved against the active `Faces` (built from `FontPrefs`), and palette tokens resolve against the active `ThemeChoice`. `view` brackets each build in `theme::with_appearance`; `kit(dark)` keeps one Kit per theme × fonts × mode. `FontPrefs` also updates Rune's `Family::Sans` / `Family::Mono` slots through `tx.set_font_families` so kit controls using the default slots follow the same fonts. Single-line fields use `field_style()` so Rune's kit field geometry resolves to 30px; Rune's default multi-line field (13/17.5) is replaced by `body_long_style()` at 14/22 so editing a description never changes its rhythm. The Rune kit's segmented control (13/13 labels) is replaced by `controls::segmented` at 13/20.
+- **Picked fonts:** Settings has two font lists, **Titles and text** and **Data and code**. Each list offers the XTStack default, the system font, every family installed on the computer and the faces that ship with XTStack (Inter, JetBrains Mono, IBM Plex Sans, IBM Plex Mono). A picked text family sets the display role too. Each picked family is a list that ends with the default face, so a font that was uninstalled, or has no Latin letters, leaves readable text. All bundled faces are in `packages/kit/fonts` with their OFL files and register once in [fonts.blood](packages/kit/fonts.blood). Type roles keep the same sizes, line heights and tracking for every family.
+- **Dynamic tokens:** the type roles are functions in [type_styles.blood](packages/kit/type_styles.blood), and the colours are those of the chosen theme and mode in [palette.blood](packages/kit/palette.blood). Single-line fields are 30px high; prose editors use 14/22, so editing a description never changes its rhythm; segmented controls use 13/20 labels.
 
 ### 4.2 Roles
 
@@ -233,7 +233,7 @@ Existing keys such as `inbox-head`, `sprint-head`, `review-head`, `item-heading`
 
 - Page-level tabs are **underline tabs**: 30px high, `gap: 22px`, 2px `t.marker` bottom rule on the active tab, flush with the 1px hairline below. Inactive ink is `t.second`; active ink is `t.ink`. Counts are `DATA` in `t.second` and are never amber.
 - Use underline tabs for page views: PR `Overview / Files / Activity`, Inbox `Mine / Active / Completed`, and Sprint `Backlog / Taskboard` (their existing `page-*`, `tab-*` and `view-*` keys stay).
-- Keep compact in-content toggles as pill segmented controls: `Unified / Split` in Files, and Query's `Flat list / Tree` and `Rows / WIQL text`. They are built by `controls::segmented` (232px default, 148px in the narrow PR header), use 13/20 medium labels so they match surrounding controls, and keep their existing keys (`query-mode`, `query-shape`, `diff-mode`) and radio semantics. On-segment text uses `t.on_fill` on `t.fill`; those controls keep their on-fill exception in the contrast suite.
+- Keep compact in-content toggles as pill segmented controls: `Unified / Split` in Files, and Query's `Flat list / Tree` and `Rows / WIQL text`. They are built by `kit.segmented` (232px default, 148px in the narrow PR header), use 13/20 medium labels so they match surrounding controls, and keep their existing keys (`query-mode`, `query-shape`, `diff-mode`) and radio semantics. On-segment text uses `t.on_fill` on `t.fill`; those controls keep their on-fill exception in the contrast suite.
 - Every underline tab is focusable, has `role="tab"`, `a11y_selected`, and an accessible label that includes the count when a count is shown. Keyboard activation follows the screen's existing behaviour.
 
 ### 5.4 Fields and controls
@@ -310,8 +310,8 @@ No rotated shapes are used in the app. The mountain/ridge/dawn imagery is not re
 - Focus: immediate 2px marker rule/outline.
 - Active rules and selection: instant or a short grow from the start; no bounce.
 - Spinner/loading: only when a real operation is pending; the UI says what is being read.
-- No looping decorative motion, no parallax, no idle animation. `prefers-reduced-motion` removes non-essential transitions; Rune's settings honor it.
-- Rune's snapshot/settle harness requires stable end states; avoid infinite motion in screens.
+- No looping decorative motion, no parallax, no idle animation. `prefers-reduced-motion` removes non-essential transitions.
+- The pictures of the scenes (`packages/shots`) need stable end states; avoid infinite motion in screens.
 
 ---
 
@@ -515,7 +515,6 @@ One voice and one layout for all of them:
 - **Screen keys:** Home ↑/↓/Tab/Enter/x; Work `/`, Enter, `x`, arrows; Item `j`/`k`, `⌘[`, Esc, page scroll; Inbox `/`, Esc, Enter; Review `v` mark the current file read, `V` (Shift+v) mark it unread, `f` files, `]`/`[` file, `t` thread, `n`/`p` next/prev (following the Inbox's newest-updated order), Enter/draft, Vote menu via Tab to Vote and `1`–`5`, `⌘↵` submit; Sprint `[`/`]`, `b`, `a`, Shift+←/→; Query Enter/`⌘↵` run, Esc; dialogs Esc/`⌘↵` per rules. Shortcut hints stay in footers/tooltips, not decorative badges.
 - **Targets:** interactive cells ≥24px with 28px preferred; primary/decision pills 28px; row hit areas ≥40px on Home and ≥44px on Work/Sprint/Query/Pull requests; split handles 9px; checkboxes 16px inside ≥28px rows; no tiny icon-only controls without labels/tooltips.
 - **Text scaling and reduced motion:** layouts hold at 70–125%; motion is removed or reduced with `prefers-reduced-motion`; no essential information is carried only by an animation.
-- **Audit:** all scenes pass `rune_kit::a11y_audit` (known Rune issues excluded: split handles `SmallTarget`, `diff` `FocusRoleMismatch`, `all` `LabelInNameMismatch`); `design::screens_pass_the_accessibility_audit` guards this.
 
 ---
 
@@ -550,26 +549,9 @@ One voice and one layout for all of them:
 
 ### 12.1 Recipes
 
-**A new main screen**
-```rust
-// Header
-col().key("screen-head").w_full().px(space::XL).pt(10.0).pb(space::SM).gap(space::XS)
-  .child(row().w_full().items_center().gap(space::LG)
-    .child(controls::screen_title("My screen", t.ink).key("screen-title").role("heading"))
-    .child(controls::words(meta, DATA, t.second))
-    .child(row().grow(1.0))
-    .children(quiet_or_primary_actions))
-  .child(tab_row)
-// Content on canvas with hairline fields, section_title() and page/row rules
-```
-- Reuse `controls::page_tab` inside a `role("tablist")` row.
-- Use `controls::field(k, focused, input)` for underline fields; never re-box an input.
-- Use `Look::Quiet` for secondary actions; one `Look::Primary` per region; decision outlines only for decisions.
-- Use `section_title()` + hairline for sections; `words(..., DATA, t.second)` for machine meta.
-- Add keys to every focusable control and an accessible label to every icon-only/control; add the scene to `scenes::ALL` so contrast/a11y/amber tests cover it.
+The controls and their calls are in [packages/kit/README.md](packages/kit/README.md). Take each control from there, give each focusable control a key and each icon-only control an accessible label, and add a scene for a new screen.
 
-**A state (empty/loading/error)**
-- Saira `ITEM_TITLE` (or existing heading) + Host `BODY` explanation + at most one quiet action; inline errors in `t.danger`; no fake data.
+A state (empty, loading, error) has a heading, one sentence of explanation and at most one quiet action. Errors are inline; no fake data.
 
 ### 12.2 What is deliberately not in the app
 

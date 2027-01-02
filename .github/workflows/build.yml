@@ -8,43 +8,35 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-
 jobs:
   linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     steps:
-      - name: Free disk space
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
       - uses: actions/checkout@v5
       - name: Tag matches the app version
         if: startsWith(github.ref, 'refs/tags/v')
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+        run: |
+          grep -qx "pub const CURRENT_VERSION: str = \"${GITHUB_REF_NAME#v}\"" packages/core/release_check.blood
       - name: Test
         run: scripts/linux-docker.sh test
-        env:
-          CARGO_BUILD_JOBS: "4"
       - name: Test install PATH registration
         run: scripts/test-install-path.sh
-      - name: Headless snapshot
-        run: scripts/linux-docker.sh shell scripts/smoke-linux.sh
-      - name: Package x86_64
-        run: scripts/linux-docker.sh package x86_64
-      - name: Package aarch64
-        run: scripts/linux-docker.sh package aarch64
+      - name: Window, CLI and credential store
+        run: scripts/linux-docker.sh smoke
+      - name: Package
+        run: scripts/linux-docker.sh package
       - name: Install on each distribution
-        run: |
-          docker volume rm xtstack-linux-target >/dev/null 2>&1 || true
-          docker image rm xtstack-linux-build >/dev/null
-          docker builder prune -af >/dev/null
-          scripts/test-linux-packages.sh
+        run: scripts/test-linux-packages.sh ${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
-          name: xtstack-linux
+          name: xtstack-linux-${{ matrix.arch }}
           path: |
             dist/*.tar.gz
             dist/*.deb
@@ -60,15 +52,15 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Keep the line ends of the repository
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
       - uses: actions/checkout@v5
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
+      - name: Install Blood
+        run: cygpath -w "$(scripts/install-blood.sh "$(cygpath "$RUNNER_TEMP")/blood")" >> "$GITHUB_PATH"
       - name: Test
-        run: cargo test --workspace --locked -- --test-threads=1
-      - name: Credential Manager
-        run: cargo run --locked -p xtstack-app -- --keychain-smoke
+        run: blood test --timeout 500
       - name: Package
         run: |
           command -v makensis || [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ] || choco install nsis -y
@@ -98,6 +90,8 @@ jobs:
           $paths = Start-Process $exe -ArgumentList '--paths' -PassThru
           if (-not $paths.WaitForExit(60000)) { $paths.Kill(); throw "--paths did not exit" }
           if ($paths.ExitCode -ne 0) { throw "--paths failed with $($paths.ExitCode)" }
+          $vault = Start-Process $exe -ArgumentList '--keychain-smoke' -PassThru -Wait
+          if ($vault.ExitCode -ne 0) { throw "the Credential Manager failed with $($vault.ExitCode)" }
           $run = Start-Process $exe -ArgumentList '--demo' -PassThru
           $deadline = (Get-Date).AddSeconds(90)
           while ((Get-Date) -lt $deadline) {
@@ -115,6 +109,7 @@ jobs:
           Start-Sleep 5
           if (Test-Path $exe) { throw "not removed" }
           if (Test-Path $cli) { throw "CLI not removed" }
+          if (Test-Path "$env:LOCALAPPDATA\Programs\XTStack\fonts") { throw "fonts not removed" }
           $userPath = [Environment]::GetEnvironmentVariable('Path','User')
           if ($userPath -like "*$env:LOCALAPPDATA\Programs\XTStack\cli*") { throw "CLI folder still on user PATH" }
           if ($userPath -ne $beforeUserPath) { throw "user PATH was not restored: $userPath" }
@@ -131,12 +126,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v5
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
+      - name: Install Blood
+        run: scripts/install-blood.sh "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Test
-        run: cargo test --workspace --locked
+        run: blood test --timeout 500
       - name: Package
         run: scripts/package-macos.sh
       - name: Test CLI tarball and PATH setup
@@ -177,6 +170,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          rm -f smoke-*.png
           sha256sum * > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --title "XTStack ${GITHUB_REF_NAME#v}" --generate-notes

@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
-if [ "${OS:-}" = "Windows_NT" ]; then default=x86_64-pc-windows-msvc; else default=x86_64-pc-windows-gnu; fi
-triple=${1:-$default}
+release_build app.main "$build_dir/xtstack-gui.exe"
+release_build xtcli.main "$build_dir/xtstack.exe"
 
-hide_build_paths
-case "$triple" in *-msvc) export RUSTFLAGS="$RUSTFLAGS -C target-feature=+crt-static";; esac
-cargo build --release --locked -p xtstack-app -p xtstack-cli --target "$triple"
+# The icon and the version of the program, as Explorer and the shortcuts show them.
+rcedit="$build_dir/rcedit.exe"
+curl --fail --location --silent --show-error --retry 3 -o "$rcedit" https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe
+echo "3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2a  $rcedit" | sha256sum -c - >/dev/null
+chmod +x "$rcedit"
+"$rcedit" "$build_dir/xtstack-gui.exe" --set-icon packaging/icon/xtstack.ico --set-file-version "$version" --set-product-version "$version" \
+  --set-version-string ProductName XTStack --set-version-string FileDescription XTStack --set-version-string OriginalFilename XTStack.exe
 
 name="xtstack-$version-windows-x86_64"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 top="$stage/XTStack"
-mkdir -p "$top/licenses" "$top/cli"
-cp "$target_dir/$triple/release/xtstack-gui.exe" "$top/XTStack.exe"
-cp "$target_dir/$triple/release/xtstack.exe" "$top/cli/xtstack.exe"
+mkdir -p "$top/fonts" "$top/licenses" "$top/cli"
+cp "$build_dir/xtstack-gui.exe" "$top/XTStack.exe"
+cp "$build_dir/xtstack.exe" "$top/cli/xtstack.exe"
 cp packaging/windows/README.txt THIRD-PARTY.md "$top/"
-cp assets/fonts/OFL-*.txt assets/icons/LICENSE-*.txt "$top/licenses/"
+cp packages/kit/fonts/*.ttf "$top/fonts/"
+cp packages/kit/fonts/OFL-*.txt packaging/licenses/* "$top/licenses/"
 
 out="$dist/$name.zip"
 rm -f "$out"

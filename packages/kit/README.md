@@ -2,7 +2,7 @@
 
 The UI kit of XTStack in Blood: the themes, the text styles, the shapes and the controls. Namespace `kit`.
 Every component takes its data as arguments and takes the theme as `theme: kit.Theme`. No component
-reads global state. Each takes its `key` and its accessible label, as the Rust app did.
+reads global state. Each takes its `key` and its accessible label.
 Import: `ui`, `ui.tokens`, `ui.app` and `color` are deps of this package. Components draw into a
 `mut v: ui.View<Msg>`; `move msg: Msg` is the message sent on a press.
 
@@ -164,13 +164,13 @@ Every chart takes `mut v: ui.View<Msg>`, `key`, `theme: kit.Theme`, `size: ui.Si
 
 | Call | Does |
 |---|---|
-| `kit.help(mut v, key, text, theme)` | call it right after the control. When the pointer rests on that control for 450 ms (rune's delay, kept by the window, which then calls `kit.note_rest`), a bubble with `text` shows after it; the bubble takes no input and fades in over 120 ms. The text is also the description of the help node (`v.describe`), so it is the accessible help of the control. Help is not clamped to the window edge: keep it off controls at the right or bottom edge. |
+| `kit.help(mut v, key, text, theme)` | call it right after the control. When the pointer rests on that control for 450 ms (kept by the window, which then calls `kit.note_rest`), a bubble with `text` shows after it; the bubble takes no input and fades in over 120 ms. The text is also the description of the help node (`v.describe`), so it is the accessible help of the control. Help is not clamped to the window edge: keep it off controls at the right or bottom edge. |
 
 Example: `kit.pill(mut v, "refresh", "Refresh", kit.Look.Outline, theme, msg)` then `kit.help(mut v, "refresh", "Read the newest data (Cmd+R or F5)", theme)`.
 
 ## Icons (icons.blood, bot_icons.blood, fonts/)
 
-The icons are one bundled font, `packages/kit/fonts/xtstack-icons.ttf`, built by `packages/kit/fonts/build_icons.py` from the Rust sources (`crates/xtstack-kit/src/icons.rs`, `bot_icons.rs`, and `LOCK`/`CHEVRON_DOWN` from rune-kit). Each icon is one character: the `kit.Glyph` variant at index i is U+E000 + i; mascot bodies are U+E100 + `BotKind` index; mascot eyes are U+E200 + index; the app mark's amber swoosh is U+E300. `kit.icon` draws one glyph in a square box; `kit.icon_two` and `kit.mascot` stack two characters; `kit.app_mark` draws the app mark. The font is registered as `ui.FACE_USER` by `kit.register_fonts`. `icon_codes.blood` is generated: rerun the script after changing a source icon. Same look on macOS, Linux and Windows.
+The icons are one bundled font, `packages/kit/fonts/xtstack-icons.ttf`, built by `packages/kit/fonts/build_icons.py` from `packages/kit/fonts/icon_shapes.json`. Each icon is one character: the `kit.Glyph` variant at index i is U+E000 + i; mascot bodies are U+E100 + `BotKind` index; mascot eyes are U+E200 + index; the app mark's amber swoosh is U+E300. `kit.icon` draws one glyph in a square box; `kit.icon_two` and `kit.mascot` stack two characters; `kit.app_mark` draws the app mark. The font is registered as `ui.FACE_USER` by `kit.register_fonts`. `icon_codes.blood` is generated: run the script again after a change of `icon_shapes.json`. Same look on macOS, Linux and Windows.
 
 | Call | Does |
 |---|---|

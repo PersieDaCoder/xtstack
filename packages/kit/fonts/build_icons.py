@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Builds fonts/xtstack-icons.ttf and ../icon_codes_tests.blood for the kit.
 
-The icons are read from the Rust sources of the app with regular expressions (no Rust toolchain):
-  crates/xtstack-kit/src/icons.rs      carbon(...) / glyph(...) / Icon { ... } statics
-  crates/xtstack-kit/src/bot_icons.rs  the six mascot body paths and the eyes of figure()
-  rune-kit-core/src/tokens/glyphs.rs   LOCK, CHEVRON_DOWN and CHECK_SMALL
+The icons are in icon_shapes.json: for each glyph the size of its square view box and the SVG shapes in it, and for each
+mascot its body path and its two eyes as lines (top x, top y, foot x, foot y).
 Strokes become outlines with skia-pathops (Path.stroke); fills are simplified; the path data is
 converted to TrueType quadratic outlines with fontTools; FontBuilder writes the font.
 
@@ -13,10 +11,11 @@ Code points:
   U+E100 + index   mascot body per kit.BotKind (index = position in the enum of bot_icons.blood)
   U+E200 + index   mascot eyes per kit.BotKind (white, drawn over the body)
   U+E300           the amber swoosh of the app mark (drawn in its own colour over AppMark)
-  U+E400 + index   one per kit.ViewerGlyph variant, from rune's glyphs.rs and diff/view/chrome.rs
+  U+E400 + index   one per kit.ViewerGlyph variant
 
 Run with the venv that has fonttools, skia-pathops: python3 build_icons.py
 """
+import json
 import os
 import re
 
@@ -30,11 +29,7 @@ from fontTools.ttLib import TTFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.dirname(HERE)
-RUST_KIT = os.environ.get("XT_RUST_KIT", "/Users/persiedacoder/coding/xtstack/crates/xtstack-kit/src")
-RUNE_GLYPHS = os.environ.get(
-    "XT_RUNE_GLYPHS",
-    os.path.expanduser("~/.cargo/git/checkouts/rune-c9b805e9ed8a3730/fe9b5cf/crates/rune-kit-core/src/tokens/glyphs.rs"),
-)
+SHAPES_PATH = os.path.join(HERE, "icon_shapes.json")
 FONT_PATH = os.path.join(HERE, "xtstack-icons.ttf")
 CODES_PATH = os.path.join(KIT, "icon_codes_tests.blood")
 
@@ -43,42 +38,8 @@ BOT_BODY_BASE = 0xE100
 BOT_EYES_BASE = 0xE200
 ACCENT_CODE = 0xE300
 VIEWER_BASE = 0xE400
-# The expand buttons of rune's diff viewer, beside its token glyphs.
-RUNE_DIFF = os.path.join(os.path.dirname(os.path.dirname(RUNE_GLYPHS)), "diff", "view", "chrome.rs")
-# kit.ViewerGlyph variant -> Rust static.
-VIEWER_SOURCES = {
-    "Folder": "FOLDER", "FolderOpen": "FOLDER_OPEN", "File": "FILE", "FileCode": "FILE_CODE",
-    "FileText": "FILE_TEXT", "FileImage": "FILE_IMAGE", "ChevronRight": "CHEVRON_RIGHT",
-    "TriangleDown": "TRIANGLE_DOWN", "TriangleRight": "TRIANGLE_RIGHT", "ExpandUp": "EXPAND_UP",
-    "ExpandDown": "EXPAND_DOWN", "ExpandAll": "EXPAND_ALL", "ChevronLeft": "CHEVRON_LEFT",
-}
 EM = 1000
 EYE_WIDTH = 9.5  # the eyes are 0.095 of the 100 box, as in mascot()
-
-# kit.Glyph variant -> Rust static (icons.rs, or glyphs.rs for LOCK and CHEVRON_DOWN).
-GLYPH_SOURCES = {
-    "Home": "HOME", "Work": "WORK", "PullRequest": "PRS", "Sprint": "SPRINT", "Query": "QUERY",
-    "Settings": "SETTINGS", "Expand": "EXPAND", "Collapse": "COLLAPSE", "Back": "BACK",
-    "Filter": "FILTER", "Columns": "COLUMNS", "Plus": "PLUS", "AzureDevOps": "AZURE_DEVOPS",
-    "GitHub": "GITHUB", "GitLab": "GITLAB", "Jira": "JIRA", "Close": "CLOSE", "Sync": "SYNC",
-    "Bug": "BUG", "Story": "STORY", "Task": "TASK", "Feature": "FEATURE", "Epic": "EPIC",
-    "Issue": "ISSUE", "Test": "TEST", "StatusNew": "STATUS_NEW", "StatusActive": "STATUS_ACTIVE",
-    "StatusResolved": "STATUS_RESOLVED", "StatusClosed": "STATUS_CLOSED",
-    "StatusRemoved": "STATUS_REMOVED", "Auto": "AUTO", "Draft": "DRAFT", "Comment": "COMMENT",
-    "Bell": "BELL", "Warning": "WARNING", "Search": "SEARCH", "Board": "BOARD", "Repos": "REPOS",
-    "Grid": "GRID", "Page": "PAGE", "People": "PEOPLE", "Keys": "KEYS", "AppMark": "XT_MARK",
-    "Lock": "LOCK", "ChevronDown": "CHEVRON_DOWN", "Check": "CHECK_SMALL",
-    "DialogClose": "RUNE_CLOSE",  # the cross of Rune's dialogs and notices, smaller than CLOSE
-}
-
-ICON_RE = re.compile(
-    r'static\s+(\w+)\s*:\s*Icon\s*=\s*(?:'
-    r'(carbon|glyph)\(\s*"([^"]+)"\s*,\s*r(#+)"(.*?)"\4\s*,?\s*\)'
-    r'|Icon\s*\{\s*name:\s*"([^"]+)"\s*,\s*view:\s*([\d.]+)\s*,\s*body:\s*r(#+)"(.*?)"\8\s*,?\s*\}'
-    r')\s*;',
-    re.S,
-)
-VIEW_OF_HELPER = {"carbon": 32.0, "glyph": 16.0}
 
 
 def enum_variants(path, name):
@@ -88,63 +49,6 @@ def enum_variants(path, name):
         raise SystemExit("no enum " + name + " in " + path)
     body = re.sub(r"//[^\n]*", "", m.group(1))
     return [v.strip() for v in body.replace("\n", " ").split(",") if v.strip()]
-
-
-def joined(text):
-    """The source with each named body constant and each concat! of raw strings written out."""
-    page = re.search(r'const PAGE: &str = (r#".*?"#);', text, re.S)
-    if page:
-        text = re.sub(r"body: PAGE\b", lambda _: "body: " + page.group(1), text)
-
-    def one(m):
-        parts = re.findall(r'r#"(.*?)"#', m.group(1), re.S)
-        return 'body: r#"' + "".join(parts) + '"#'
-
-    return re.sub(r"body:\s*concat!\((.*?)\)\s*,?\s*\}", lambda m: one(m) + " }", text, flags=re.S)
-
-
-def read_icons(path):
-    """Rust static name -> (view, svg body)."""
-    text = joined(open(path, encoding="utf-8").read())
-    out = {}
-    for m in ICON_RE.finditer(text):
-        if m.group(2):
-            out[m.group(1)] = (VIEW_OF_HELPER[m.group(2)], m.group(5))
-        else:
-            out[m.group(1)] = (float(m.group(7)), m.group(9))
-    return out
-
-
-def read_bot_consts(path):
-    text = open(path, encoding="utf-8").read()
-    consts = {}
-    for m in re.finditer(r'const\s+(\w+)\s*:\s*&str\s*=\s*"((?:[^"\\]|\\.)*)";', text, re.S):
-        # a backslash at the end of a line continues the literal and drops the indent of the next line
-        consts[m.group(1)] = re.sub(r"\\\n\s*", "", m.group(2))
-    return consts
-
-
-def read_bot_figures(path, bot_order):
-    """BotKind name -> (body const name, [eye, eye]); an eye is (top_x, top_y, foot_x, foot_y)."""
-    text = open(path, encoding="utf-8").read()
-    figures = {}
-    pattern = re.compile(
-        r"^\s*((?:BotKind::\w+)(?:\s*\|\s*BotKind::\w+)*)\s*=>\s*\((\w+),\s*\[(.*?)\]\),?\s*$", re.M
-    )
-    for m in pattern.finditer(text):
-        names = re.findall(r"BotKind::(\w+)", m.group(1))
-        eyes = [
-            tuple(float(x) for x in e)
-            for e in re.findall(r"\(\[([\d.]+),\s*([\d.]+)\],\s*\[([\d.]+),\s*([\d.]+)\]\)", m.group(3))
-        ]
-        if len(eyes) != 2:
-            raise SystemExit("figure() arm without two eyes: " + m.group(0))
-        for n in names:
-            figures[n] = (m.group(2), eyes)
-    missing = [b for b in bot_order if b not in figures]
-    if missing:
-        raise SystemExit("figure() has no arm for " + ", ".join(missing))
-    return figures
 
 
 def attrs_of(tag):
@@ -260,48 +164,39 @@ def draw_glyph(path, view, pen):
     path.draw(tp)
 
 
-def build_glyph_table(glyph_order_enum, bot_order):
-    # Both files have a PLUS, a CLOSE and a WARNING. The icons of the app win.
-    rune = read_icons(RUNE_GLYPHS)
-    icons = dict(rune, RUNE_CLOSE=rune["CLOSE"])
-    icons.update(read_icons(os.path.join(RUST_KIT, "icons.rs")))
-    consts = read_bot_consts(os.path.join(RUST_KIT, "bot_icons.rs"))
-    figures = read_bot_figures(os.path.join(RUST_KIT, "bot_icons.rs"), bot_order)
+def build_glyph_table(glyph_order_enum, viewer_order, bot_order):
+    with open(SHAPES_PATH, encoding="utf-8") as f:
+        shapes = json.load(f)
+    for group, names in (("glyphs", glyph_order_enum), ("viewer", viewer_order), ("mascots", bot_order)):
+        if sorted(shapes[group]) != sorted(names):
+            raise SystemExit("the names of " + group + " in icon_shapes.json and the enum of the kit differ")
     glyphs = {}  # code -> (Path, view box size)
     for index, v in enumerate(glyph_order_enum):
-        rust = GLYPH_SOURCES[v]
-        if rust not in icons:
-            raise SystemExit("icon " + rust + " not found in the Rust sources")
-        view, body = icons[rust]
-        pieces = svg_pieces(body)
+        icon = shapes["glyphs"][v]
+        pieces = svg_pieces(icon["svg"])
         navy = [p for ink, p in pieces if ink == "navy"]
         accent = [p for ink, p in pieces if ink == "accent"]
-        glyphs[GLYPH_BASE + index] = (union_all(navy), view)
+        glyphs[GLYPH_BASE + index] = (union_all(navy), icon["view"])
         if accent:
             if v != "AppMark":
                 raise SystemExit("unexpected fixed colour in " + v)
-            glyphs[ACCENT_CODE] = (union_all(accent), view)
-    viewer = read_icons(RUNE_GLYPHS)
-    viewer.update(read_icons(RUNE_DIFF))
-    for index, v in enumerate(enum_variants(os.path.join(KIT, "icons.blood"), "ViewerGlyph")):
-        view, body = viewer[VIEWER_SOURCES[v]]
-        glyphs[VIEWER_BASE + index] = (union_all([p for _, p in svg_pieces(body)]), view)
+            glyphs[ACCENT_CODE] = (union_all(accent), icon["view"])
+    for index, v in enumerate(viewer_order):
+        icon = shapes["viewer"][v]
+        glyphs[VIEWER_BASE + index] = (union_all([p for _, p in svg_pieces(icon["svg"])]), icon["view"])
     for j, b in enumerate(bot_order):
-        shape_name, eyes = figures[b]
-        if shape_name not in consts:
-            raise SystemExit("mascot body " + shape_name + " not found")
-        body_pieces = [p for ink, p in svg_pieces('<path fill="currentColor" d="%s"/>' % consts[shape_name])]
+        mascot = shapes["mascots"][b]
+        body_pieces = [p for ink, p in svg_pieces('<path fill="currentColor" d="%s"/>' % mascot["body"])]
         glyphs[BOT_BODY_BASE + j] = (union_all(body_pieces), 100.0)
-        glyphs[BOT_EYES_BASE + j] = (eyes_path(eyes), 100.0)
+        glyphs[BOT_EYES_BASE + j] = (eyes_path(mascot["eyes"]), 100.0)
     return glyphs
 
 
 def main():
     glyph_order_enum = enum_variants(os.path.join(KIT, "icons.blood"), "Glyph")
     bot_order = enum_variants(os.path.join(KIT, "bot_icons.blood"), "BotKind")
-    if sorted(glyph_order_enum) != sorted(GLYPH_SOURCES):
-        raise SystemExit("Glyph enum and GLYPH_SOURCES differ")
-    glyphs = build_glyph_table(glyph_order_enum, bot_order)
+    viewer_order = enum_variants(os.path.join(KIT, "icons.blood"), "ViewerGlyph")
+    glyphs = build_glyph_table(glyph_order_enum, viewer_order, bot_order)
 
     names = {code: "uni%04X" % code for code in glyphs}
     order = [".notdef"] + [names[c] for c in sorted(glyphs)]
