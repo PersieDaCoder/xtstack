@@ -120,7 +120,7 @@ On macOS PATs are kept in a 0600 permission file in `~/.config/xtstack/secrets` 
 ## Current limits
 
 > [!WARNING]
-> Version 0.1.7. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
+> Version 0.2.0. Saving from the screens and the CLI is tested with fake data only. Make your first change of each kind on a test item or a test pull request.
 
 - **Sync** (top bar, Cmd+R on macOS, Ctrl+R elsewhere, or F5) reads the newest data now: lists, Home and the open work item or pull request. It does not use kept replies.
 - The app looks for changes by others every 2 seconds while its window has focus (every 5 seconds beside another window, every 30 seconds after 10 minutes, and at once when you come back) and reads only what changed: your work items, the items on the screen, and the open pull request. Votes, pushes and new pull requests show in about 8 seconds. Comments on pull requests that are not open are looked at in turns, so they can take a minute or two.
